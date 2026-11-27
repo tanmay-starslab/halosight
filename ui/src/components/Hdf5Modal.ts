@@ -1000,27 +1000,50 @@ export class Hdf5Modal {
       this.renderAttachedCatalogs();
     });
 
+    const syncOpenState = (open: boolean) => {
+      this.el.classList.toggle('open', open);
+      if (open) {
+        this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
+        this.feedbackEl.classList.remove('is-error');
+        void this.browseDir(this.currentDir ?? undefined);
+        void this.refreshAttachedCatalogs();
+        void this.tngTab.refreshMetadata();
+        requestAnimationFrame(() => {
+          if (this.activeTab === 'catalogs') {
+            this.catPathInput.focus();
+          } else if (this.activeTab === 'tng') {
+            this.tngTab.focusPrimaryInput();
+          } else {
+            this.pathInput.focus();
+          }
+        });
+      }
+    };
+
     store.subscribe((state, changed) => {
       if (changed.has('hdf5ModalOpen')) {
-        this.el.classList.toggle('open', state.hdf5ModalOpen);
-        if (state.hdf5ModalOpen) {
-          this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
-          this.feedbackEl.classList.remove('is-error');
-          void this.browseDir(this.currentDir ?? undefined);
-          void this.refreshAttachedCatalogs();
-          void this.tngTab.refreshMetadata();
-          requestAnimationFrame(() => {
-            if (this.activeTab === 'catalogs') {
-              this.catPathInput.focus();
-            } else if (this.activeTab === 'tng') {
-              this.tngTab.focusPrimaryInput();
-            } else {
-              this.pathInput.focus();
-            }
-          });
-        }
+        syncOpenState(state.hdf5ModalOpen);
       }
     });
+
+    if (store.get().hdf5ModalOpen) {
+      syncOpenState(true);
+    }
+  }
+
+  open(tab?: 'local' | 'tng' | 'catalogs'): void {
+    if (tab) this.setActiveTab(tab);
+    store.patch({ hdf5ModalOpen: true });
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!store.get().hdf5ModalOpen) return;
+    if (!opts?.silent) uisfx.play('popover-close');
+    store.patch({ hdf5ModalOpen: false });
+  }
+
+  isOpen(): boolean {
+    return store.get().hdf5ModalOpen;
   }
 
   setActiveTab(tab: 'local' | 'tng' | 'catalogs'): void {

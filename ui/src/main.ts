@@ -8,76 +8,20 @@ import {
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
-import {
-  AskChatDrawer,
-  type AskNavigateAction,
-  type AskStudioContext,
-} from './components/AskChatDrawer';
+import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
-import { DiskIsmModal } from './components/DiskIsmModal';
 import { ExplorerHud } from './components/ExplorerHud';
-import { ExportModal, type ExportContext } from './components/ExportModal';
-import {
-  FigureComposerModal,
-  type FigureComposerContext,
-} from './components/FigureComposerModal';
-import { Hdf5Modal } from './components/Hdf5Modal';
-import { HelpModal } from './components/HelpModal';
+import type { ExportContext } from './components/ExportModal';
+import type { FigureComposerContext } from './components/FigureComposerModal';
 import { mountIconSprite } from './components/IconSprite';
-import { IfuViewerModal } from './components/IfuViewerModal';
-import { LensingPhaseSpaceModal } from './components/LensingPhaseSpaceModal';
-import { LyaMcrtModal } from './components/LyaMcrtModal';
-import {
-  MacroRecorderModal,
-  type MacroPreviewTabId,
-} from './components/MacroRecorderModal';
-import { MergerHistoryModal } from './components/MergerHistoryModal';
-import { MorphEnvModal } from './components/MorphEnvModal';
-import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
-import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
-import { MultiMessengerModal } from './components/MultiMessengerModal';
-import { XrismSzModal } from './components/XrismSzModal';
-import { GwSmbhModal } from './components/GwSmbhModal';
-import { TransientsModal } from './components/TransientsModal';
-import { MultiSimCompareModal } from './components/MultiSimCompareModal';
+import type { MacroPreviewTabId } from './components/MacroRecorderModal';
 import { PerfHud } from './components/PerfHud';
-import { PerfProfilerModal } from './components/PerfProfilerModal';
-import { RadioObservatoryModal } from './components/RadioObservatoryModal';
-import { MhdTopologyModal } from './components/MhdTopologyModal';
-import { DustPolarizationModal } from './components/DustPolarizationModal';
-import { FrbTomographyModal } from './components/FrbTomographyModal';
-import { VoigtLabModal } from './components/VoigtLabModal';
-import { BlindFinderModal } from './components/BlindFinderModal';
-import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
-import { JwstAlmaModal } from './components/JwstAlmaModal';
-import { MockSpsModal } from './components/MockSpsModal';
-import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
-import { SubstructureLabModal } from './components/SubstructureLabModal';
-import { DmHaloLabModal } from './components/DmHaloLabModal';
-import { IgmEorModal } from './components/IgmEorModal';
-import { OutflowsLabModal } from './components/OutflowsLabModal';
-import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
-import { AgnSmbhModal } from './components/AgnSmbhModal';
-import { StarforgeGmcModal } from './components/StarforgeGmcModal';
-import { ProtoDiskModal } from './components/ProtoDiskModal';
-import { ExoplanetSpecModal } from './components/ExoplanetSpecModal';
-import { LssBaoModal } from './components/LssBaoModal';
-import { CosmicRaysModal } from './components/CosmicRaysModal';
-import { ChemEvoModal } from './components/ChemEvoModal';
-import { AdaptiveLodModal } from './components/AdaptiveLodModal';
-import { RemoteComputeModal } from './components/RemoteComputeModal';
-import { UniversalImporterModal } from './components/UniversalImporterModal';
-import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
+import type { ScaleLadderLabAction } from './components/ScaleLadderModal';
 import { ScaleRail } from './components/ScaleRail';
-import { ScalingExplorerModal } from './components/ScalingExplorerModal';
-import { SettingsModal } from './components/SettingsModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
-import {
-  SpectrumExplainerModal,
-  type ExplainerCaseId,
-} from './components/SpectrumExplainerModal';
+import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { installTooltipManager } from './components/TooltipManager';
@@ -90,10 +34,10 @@ import {
   type RayPickResult,
   type RoiSelectionResult,
 } from './components/Viewport3D';
-import { VoInteropModal, type VoInteropTabId } from './components/VoInteropModal';
+import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
-import { WorkflowWorkbenchModal } from './components/WorkflowWorkbenchModal';
 import { CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
+import { createLazyModal } from './lib/lazyModal';
 import {
   formatObservatoryWindow,
   getObservatoryPreset,
@@ -530,7 +474,7 @@ function extractNativePathFromDrop(file: File | null, dt: DataTransfer | null): 
 
 function installWindowHdf5DropOverlay(
   root: HTMLElement,
-  hdf5Modal: Hdf5Modal,
+  ensureHdf5Modal: () => Promise<{ el: HTMLElement }>,
   showToast: (message: string, sub?: string) => void,
 ): () => void {
   const overlay = document.createElement('div');
@@ -587,31 +531,33 @@ function installWindowHdf5DropOverlay(
     store.closeAllModals();
     store.patch({ hdf5ModalOpen: true });
 
-    const applyFields = () => {
-      const pathInput = hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]');
-      const feedbackEl = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="feedback"]');
-      if (pathInput) {
-        pathInput.value = filename;
-        pathInput.focus({ preventScroll: true });
-        try {
-          pathInput.setSelectionRange(0, 0);
-        } catch {
-          // ignore selection errors
+    void ensureHdf5Modal().then((hdf5Modal) => {
+      const applyFields = () => {
+        const pathInput = hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]');
+        const feedbackEl = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="feedback"]');
+        if (pathInput) {
+          pathInput.value = filename;
+          pathInput.focus({ preventScroll: true });
+          try {
+            pathInput.setSelectionRange(0, 0);
+          } catch {
+            // ignore selection errors
+          }
         }
-      }
-      if (feedbackEl) {
-        if (errorMessage) {
-          feedbackEl.classList.add('is-error');
-          feedbackEl.textContent = errorMessage;
-        } else {
-          feedbackEl.classList.remove('is-error');
-          feedbackEl.textContent = `Dropped "${filename}" — browsers hide local folder paths for security. Select it in Browse Local Files below, or prepend its directory path above and press Enter.`;
+        if (feedbackEl) {
+          if (errorMessage) {
+            feedbackEl.classList.add('is-error');
+            feedbackEl.textContent = errorMessage;
+          } else {
+            feedbackEl.classList.remove('is-error');
+            feedbackEl.textContent = `Dropped "${filename}" — browsers hide local folder paths for security. Select it in Browse Local Files below, or prepend its directory path above and press Enter.`;
+          }
         }
-      }
-    };
+      };
 
-    applyFields();
-    requestAnimationFrame(applyFields);
+      applyFields();
+      requestAnimationFrame(applyFields);
+    });
   };
 
   const loadNativePath = async (fullPath: string) => {
@@ -978,6 +924,7 @@ function bootstrap(): void {
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
   let openWorkflowWorkbench = (): void => {};
+  let openScaleLadder = (_initialRungId?: string): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
 
   const rail = new ScaleRail({
@@ -1062,6 +1009,7 @@ function bootstrap(): void {
     onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
     onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
+    onOpenScaleLadder: () => openScaleLadder(),
     onSetUiMode: (mode) => setUiMode(mode),
   });
 
@@ -1130,150 +1078,310 @@ function bootstrap(): void {
       setUiMode('research', { silentToast: true });
       openWorkflowWorkbench();
     },
+    onOpenScaleLadder: () => {
+      openScaleLadder();
+    },
     getActiveSpectra: () => spectra.getActiveSpectra(),
   });
   viewport.el.appendChild(explorerHud.el);
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
-  const hdf5Modal = new Hdf5Modal({
-    onOpenScalingExplorer: (mode) => openScalingExplorer(mode),
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const helpModal = new HelpModal();
   mountIconSprite();
-  const multiMessengerModal = new MultiMessengerModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const xrismSzModal = new XrismSzModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const gwSmbhModal = new GwSmbhModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const transientsModal = new TransientsModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const radioObservatoryModal = new RadioObservatoryModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const mhdTopologyModal = new MhdTopologyModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const dustPolarizationModal = new DustPolarizationModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const frbTomographyModal = new FrbTomographyModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const multiSimCompareModal = new MultiSimCompareModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const voigtLabModal = new VoigtLabModal({
-    getActiveSpectra: () => spectra.getActiveSpectra(),
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const blindFinderModal = new BlindFinderModal({
-    getActiveSpectra: () => spectra.getActiveSpectra(),
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const bayesianAbsorberModal = new BayesianAbsorberModal({
-    getActiveSpectra: () => spectra.getActiveSpectra(),
-    getActiveObject: () => store.get().activeObject,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const lensingPhaseSpaceModal = new LensingPhaseSpaceModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const lyaMcrtModal = new LyaMcrtModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const adaptiveLodModal = new AdaptiveLodModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-    onSyncViewportLod: (st) => viewport.setAdaptiveLodState(st),
-    onInspectHotspot: (_hotspot, st) => {
-      viewport.setAdaptiveLodState(st);
+  const lazyModalBase = {
+    modalManager,
+    mountRoot: root,
+    onError: (err: unknown, modalId: string) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(`Failed to load ${modalId} module`, msg);
     },
-  });
-  const jwstAlmaModal = new JwstAlmaModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const mockSpsModal = new MockSpsModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const substructureLabModal = new SubstructureLabModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const dmHaloLabModal = new DmHaloLabModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const igmEorModal = new IgmEorModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const outflowsLabModal = new OutflowsLabModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const mlPhaseSpaceModal = new MlPhaseSpaceModal({
-    getActiveObject: () => store.get().activeObject,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const agnSmbhModal = new AgnSmbhModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const starforgeGmcModal = new StarforgeGmcModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const protoDiskModal = new ProtoDiskModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const exoplanetSpecModal = new ExoplanetSpecModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const lssBaoModal = new LssBaoModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const cosmicRaysModal = new CosmicRaysModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const chemEvoModal = new ChemEvoModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const remoteComputeModal = new RemoteComputeModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-    onStatusChange: (st) => {
-      header.setComputeTarget({
-        mode: st.mode,
-        host: st.remote_node || st.profile?.ssh_host || null,
-        cpus: st.allocated_cpus,
-        ramGb: st.allocated_ram_gb,
-        jobId: st.job_id,
-      });
+  };
+
+  const hdf5Modal = createLazyModal(
+    'hdf5',
+    () => import('./components/Hdf5Modal'),
+    (m) =>
+      new m.Hdf5Modal({
+        onOpenScalingExplorer: (mode) => openScalingExplorer(mode),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    {
+      ...lazyModalBase,
+      isOpen: () => store.get().hdf5ModalOpen,
     },
-  });
-  const universalImporterModal = new UniversalImporterModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
-  const archiveCollectorModal = new ArchiveCollectorModal({
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  );
+
+  const helpModal = createLazyModal(
+    'help',
+    () => import('./components/HelpModal'),
+    (m) => {
+      const inst = new m.HelpModal();
+      if (!inst.updateEl.isConnected) {
+        root.appendChild(inst.updateEl);
+      }
+      return inst;
+    },
+    {
+      ...lazyModalBase,
+      isOpen: () => store.get().helpModalOpen,
+    },
+  );
+
+  const multiMessengerModal = createLazyModal(
+    'multiMessenger',
+    () => import('./components/MultiMessengerModal'),
+    (m) => new m.MultiMessengerModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const xrismSzModal = createLazyModal(
+    'xrismSz',
+    () => import('./components/XrismSzModal'),
+    (m) => new m.XrismSzModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const gwSmbhModal = createLazyModal(
+    'gwSmbh',
+    () => import('./components/GwSmbhModal'),
+    (m) => new m.GwSmbhModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const transientsModal = createLazyModal(
+    'transients',
+    () => import('./components/TransientsModal'),
+    (m) => new m.TransientsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const radioObservatoryModal = createLazyModal(
+    'radioObservatory',
+    () => import('./components/RadioObservatoryModal'),
+    (m) => new m.RadioObservatoryModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const mhdTopologyModal = createLazyModal(
+    'mhdTopology',
+    () => import('./components/MhdTopologyModal'),
+    (m) => new m.MhdTopologyModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const dustPolarizationModal = createLazyModal(
+    'dustPolarization',
+    () => import('./components/DustPolarizationModal'),
+    (m) => new m.DustPolarizationModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const frbTomographyModal = createLazyModal(
+    'frbTomography',
+    () => import('./components/FrbTomographyModal'),
+    (m) => new m.FrbTomographyModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const multiSimCompareModal = createLazyModal(
+    'multiSimCompare',
+    () => import('./components/MultiSimCompareModal'),
+    (m) => new m.MultiSimCompareModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const voigtLabModal = createLazyModal(
+    'voigtLab',
+    () => import('./components/VoigtLabModal'),
+    (m) =>
+      new m.VoigtLabModal({
+        getActiveSpectra: () => spectra.getActiveSpectra(),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const blindFinderModal = createLazyModal(
+    'blindFinder',
+    () => import('./components/BlindFinderModal'),
+    (m) =>
+      new m.BlindFinderModal({
+        getActiveSpectra: () => spectra.getActiveSpectra(),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const bayesianAbsorberModal = createLazyModal(
+    'bayesianLab',
+    () => import('./components/BayesianAbsorberModal'),
+    (m) =>
+      new m.BayesianAbsorberModal({
+        getActiveSpectra: () => spectra.getActiveSpectra(),
+        getActiveObject: () => store.get().activeObject,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const lensingPhaseSpaceModal = createLazyModal(
+    'lensingPhaseSpace',
+    () => import('./components/LensingPhaseSpaceModal'),
+    (m) => new m.LensingPhaseSpaceModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const lyaMcrtModal = createLazyModal(
+    'lyaMcrt',
+    () => import('./components/LyaMcrtModal'),
+    (m) => new m.LyaMcrtModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const adaptiveLodModal = createLazyModal(
+    'adaptiveLod',
+    () => import('./components/AdaptiveLodModal'),
+    (m) =>
+      new m.AdaptiveLodModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onSyncViewportLod: (st) => viewport.setAdaptiveLodState(st),
+        onInspectHotspot: (_hotspot, st) => {
+          viewport.setAdaptiveLodState(st);
+        },
+      }),
+    lazyModalBase,
+  );
+  const jwstAlmaModal = createLazyModal(
+    'jwstAlma',
+    () => import('./components/JwstAlmaModal'),
+    (m) => new m.JwstAlmaModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const mockSpsModal = createLazyModal(
+    'mockSps',
+    () => import('./components/MockSpsModal'),
+    (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const substructureLabModal = createLazyModal(
+    'substructureLab',
+    () => import('./components/SubstructureLabModal'),
+    (m) => new m.SubstructureLabModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const dmHaloLabModal = createLazyModal(
+    'dmHaloLab',
+    () => import('./components/DmHaloLabModal'),
+    (m) => new m.DmHaloLabModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const igmEorModal = createLazyModal(
+    'igmEor',
+    () => import('./components/IgmEorModal'),
+    (m) => new m.IgmEorModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const outflowsLabModal = createLazyModal(
+    'outflowsLab',
+    () => import('./components/OutflowsLabModal'),
+    (m) => new m.OutflowsLabModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const mlPhaseSpaceModal = createLazyModal(
+    'mlPhaseSpace',
+    () => import('./components/MlPhaseSpaceModal'),
+    (m) =>
+      new m.MlPhaseSpaceModal({
+        getActiveObject: () => store.get().activeObject,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const agnSmbhModal = createLazyModal(
+    'agnSmbh',
+    () => import('./components/AgnSmbhModal'),
+    (m) => new m.AgnSmbhModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const starforgeGmcModal = createLazyModal(
+    'starforgeGmc',
+    () => import('./components/StarforgeGmcModal'),
+    (m) => new m.StarforgeGmcModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const protoDiskModal = createLazyModal(
+    'protoDisk',
+    () => import('./components/ProtoDiskModal'),
+    (m) => new m.ProtoDiskModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const exoplanetSpecModal = createLazyModal(
+    'exoplanetSpec',
+    () => import('./components/ExoplanetSpecModal'),
+    (m) => new m.ExoplanetSpecModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const lssBaoModal = createLazyModal(
+    'lssBao',
+    () => import('./components/LssBaoModal'),
+    (m) => new m.LssBaoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cosmicRaysModal = createLazyModal(
+    'cosmicRays',
+    () => import('./components/CosmicRaysModal'),
+    (m) => new m.CosmicRaysModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const chemEvoModal = createLazyModal(
+    'chemEvo',
+    () => import('./components/ChemEvoModal'),
+    (m) => new m.ChemEvoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const remoteComputeModal = createLazyModal(
+    'remoteCompute',
+    () => import('./components/RemoteComputeModal'),
+    (m) =>
+      new m.RemoteComputeModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onStatusChange: (st) => {
+          header.setComputeTarget({
+            mode: st.mode,
+            host: st.remote_node || st.profile?.ssh_host || null,
+            cpus: st.allocated_cpus,
+            ramGb: st.allocated_ram_gb,
+            jobId: st.job_id,
+          });
+        },
+      }),
+    lazyModalBase,
+  );
+  const universalImporterModal = createLazyModal(
+    'universalImporter',
+    () => import('./components/UniversalImporterModal'),
+    (m) => new m.UniversalImporterModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const archiveCollectorModal = createLazyModal(
+    'archiveCollector',
+    () => import('./components/ArchiveCollectorModal'),
+    (m) => new m.ArchiveCollectorModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const shortcutsModal = new ShortcutsModal();
-  const settingsModal = new SettingsModal({
-    onOpenTngApiTab: () => {
-      modalManager.open('hdf5', () => {
-        hdf5Modal.setActiveTab('tng');
-        store.patch({ hdf5ModalOpen: true });
-      });
-    },
-    onOpenShortcuts: () => {
-      modalManager.open('shortcuts', () => shortcutsModal.open());
-    },
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  const settingsModal = createLazyModal(
+    'settings',
+    () => import('./components/SettingsModal'),
+    (m) =>
+      new m.SettingsModal({
+        onOpenTngApiTab: () => {
+          void hdf5Modal.open('tng');
+        },
+        onOpenShortcuts: () => {
+          modalManager.open('shortcuts', () => shortcutsModal.open());
+        },
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
   const perfHud = new PerfHud();
-  const perfProfilerModal = new PerfProfilerModal({
-    onToggleCompactHud: () => togglePerfHud(),
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  const perfProfilerModal = createLazyModal(
+    'perfProfiler',
+    () => import('./components/PerfProfilerModal'),
+    (m) =>
+      new m.PerfProfilerModal({
+        onToggleCompactHud: () => togglePerfHud(),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
   const roiBundlePanel = new RoiBundlePanel({
     getActiveObject: () => store.get().activeObject,
     getEngineMode: () => store.get().engineMode,
@@ -1501,23 +1609,35 @@ function bootstrap(): void {
     showToast('Restored research session', store.get().activeObject.name);
   };
 
-  const exportModal = new ExportModal({
-    getContext: getExportContext,
-    onImportSession: handleImportSession,
-    onOpenFigureComposer: () => openFigureComposer(),
-    onOpenVoInterop: (tab) => openVoInterop(tab),
-  });
+  const exportModal = createLazyModal(
+    'export',
+    () => import('./components/ExportModal'),
+    (m) =>
+      new m.ExportModal({
+        getContext: getExportContext,
+        onImportSession: handleImportSession,
+        onOpenFigureComposer: () => openFigureComposer(),
+        onOpenVoInterop: (tab) => openVoInterop(tab),
+      }),
+    lazyModalBase,
+  );
 
-  const voInteropModal = new VoInteropModal({
-    getContext: () => ({
-      serializeSession: () => getExportContext().serializeSession(),
-      getActiveSpectra: () => spectra.getActiveSpectra(),
-      getCatalogRows: () => spectra.getAnalysisView().getCatalogExportRows(),
-      getShareableUrl: () => store.getShareableUrl(),
-    }),
-    onImportSession: handleImportSession,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  const voInteropModal = createLazyModal(
+    'voInterop',
+    () => import('./components/VoInteropModal'),
+    (m) =>
+      new m.VoInteropModal({
+        getContext: () => ({
+          serializeSession: () => getExportContext().serializeSession(),
+          getActiveSpectra: () => spectra.getActiveSpectra(),
+          getCatalogRows: () => spectra.getAnalysisView().getCatalogExportRows(),
+          getShareableUrl: () => store.getShareableUrl(),
+        }),
+        onImportSession: handleImportSession,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
 
   const replayMacroStep = async (step: MacroStep): Promise<void> => {
     const k = step.kind;
@@ -1591,10 +1711,16 @@ function bootstrap(): void {
     }
   };
 
-  const macroRecorderModal = new MacroRecorderModal({
-    onReplayStep: replayMacroStep,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  const macroRecorderModal = createLazyModal(
+    'macroRecorder',
+    () => import('./components/MacroRecorderModal'),
+    (m) =>
+      new m.MacroRecorderModal({
+        onReplayStep: replayMacroStep,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
 
   const getWorkflowContext = (): WorkflowContextSnapshot => {
     const st = store.get();
@@ -1705,12 +1831,94 @@ function bootstrap(): void {
     );
   };
 
-  const workflowWorkbenchModal = new WorkflowWorkbenchModal({
-    getContext: getWorkflowContext,
-    onLaunchWorkflowStep: (wf, stepIdx) => launchWorkflowStep(wf, stepIdx),
-    onCopyText: copyTextReliable,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  const workflowWorkbenchModal = createLazyModal(
+    'workflowWorkbench',
+    () => import('./components/WorkflowWorkbenchModal'),
+    (m) =>
+      new m.WorkflowWorkbenchModal({
+        getContext: getWorkflowContext,
+        onLaunchWorkflowStep: (wf, stepIdx) => launchWorkflowStep(wf, stepIdx),
+        onCopyText: copyTextReliable,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+
+  const handleScaleLadderLaunch = (action: ScaleLadderLabAction): void => {
+    if (action === 'load3dCgmHalo') {
+      jumpToScale('CGM');
+      if (store.get().uiMode === 'research' && store.get().layoutMode === 'spectra') {
+        store.patch({ layoutMode: 'split' });
+      }
+      showToast('Loaded 3D CGM Halo', '10–350 kpc multiphase halo stage');
+      return;
+    }
+    if (store.get().uiMode !== 'research') {
+      setUiMode('research', { silentToast: true });
+    }
+    switch (action) {
+      case 'exoplanetSpec':
+        openExoplanetSpec();
+        break;
+      case 'protoDisk':
+        openProtoDisk();
+        break;
+      case 'starforgeGmc':
+        openStarforgeGmc();
+        break;
+      case 'dustPolarization':
+        openDustPolarization();
+        break;
+      case 'transients':
+        openTransients();
+        break;
+      case 'mockSps':
+        openMockSps();
+        break;
+      case 'diskIsm':
+        openDiskIsmLab();
+        break;
+      case 'agnSmbh':
+        openAgnSmbh();
+        break;
+      case 'gwSmbh':
+        openGwSmbh();
+        break;
+      case 'bayesianLab':
+        openBayesianLab();
+        break;
+      case 'adaptiveLod':
+        openAdaptiveLod();
+        break;
+      case 'workflowWorkbench':
+        openWorkflowWorkbench();
+        break;
+      case 'xrismSz':
+        openXrismSz();
+        break;
+      case 'lensingPhaseSpace':
+        openLensingPhaseSpace();
+        break;
+      case 'lssBao':
+        openLssBao();
+        break;
+      case 'frbTomography':
+        openFrbTomography();
+        break;
+    }
+  };
+
+  const scaleLadderModal = createLazyModal(
+    'scaleLadder',
+    () => import('./components/ScaleLadderModal'),
+    (m) =>
+      new m.ScaleLadderModal({
+        onLaunchLab: handleScaleLadderLaunch,
+        onJumpScale: (scale) => jumpToScale(scale),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
 
   const workflowStepper = new WorkflowStepper({
     onLaunchStep: (wf, step, idx) => {
@@ -1763,13 +1971,19 @@ function bootstrap(): void {
     };
   };
 
-  const figureComposerModal = new FigureComposerModal({
-    getContext: getFigureComposerContext,
-    onNotify: (msg, sub) => showToast(msg, sub),
-  });
+  const figureComposerModal = createLazyModal(
+    'figureComposer',
+    () => import('./components/FigureComposerModal'),
+    (m) =>
+      new m.FigureComposerModal({
+        getContext: getFigureComposerContext,
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
 
   openFigureComposer = () => {
-    modalManager.open('figureComposer', () => figureComposerModal.open());
+    void figureComposerModal.open();
   };
 
   const getAskContext = (): AskStudioContext => {
@@ -1819,11 +2033,17 @@ function bootstrap(): void {
     };
   };
 
-  const explainerModal = new SpectrumExplainerModal({
-    onExploreScale: (scale) => {
-      jumpToScale(scale);
-    },
-  });
+  const explainerModal = createLazyModal(
+    'explainer',
+    () => import('./components/SpectrumExplainerModal'),
+    (m) =>
+      new m.SpectrumExplainerModal({
+        onExploreScale: (scale) => {
+          jumpToScale(scale);
+        },
+      }),
+    lazyModalBase,
+  );
 
   const pinObjectAsComparisonReference = (refObj: CosmicObject): void => {
     const cur = store.get();
@@ -1854,64 +2074,106 @@ function bootstrap(): void {
     showToast('Pinned comparison reference', `${refObj.name} (${refObj.suite})`);
   };
 
-  const scalingExplorerModal = new ScalingExplorerModal({
-    onSelectObject: (obj) => {
-      store.selectObject(obj);
-    },
-    onPinRef: (obj) => {
-      pinObjectAsComparisonReference(obj);
-    },
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
-    },
-    onOpenCatalogManager: () => {
-      modalManager.open('hdf5', () => {
-        hdf5Modal.setActiveTab('catalogs');
-        store.patch({ hdf5ModalOpen: true });
-      });
-    },
-    onOpenMergerHistory: () => {
-      openMergerHistory();
-    },
-  });
+  const scalingExplorerModal = createLazyModal(
+    'scalingExplorer',
+    () => import('./components/ScalingExplorerModal'),
+    (m) =>
+      new m.ScalingExplorerModal({
+        onSelectObject: (obj) => {
+          store.selectObject(obj);
+        },
+        onPinRef: (obj) => {
+          pinObjectAsComparisonReference(obj);
+        },
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+        onOpenCatalogManager: () => {
+          void hdf5Modal.open('catalogs');
+        },
+        onOpenMergerHistory: () => {
+          openMergerHistory();
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const mergerHistoryModal = new MergerHistoryModal({
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
-    },
-  });
+  const mergerHistoryModal = createLazyModal(
+    'mergerHistory',
+    () => import('./components/MergerHistoryModal'),
+    (m) =>
+      new m.MergerHistoryModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const ifuViewerModal = new IfuViewerModal({
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
-    },
-  });
+  const ifuViewerModal = createLazyModal(
+    'ifuViewer',
+    () => import('./components/IfuViewerModal'),
+    (m) =>
+      new m.IfuViewerModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const morphEnvModal = new MorphEnvModal({
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
-    },
-  });
+  const morphEnvModal = createLazyModal(
+    'morphEnv',
+    () => import('./components/MorphEnvModal'),
+    (m) =>
+      new m.MorphEnvModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const shocksCavitiesModal = new ShocksCavitiesModal({
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
-    },
-  });
+  const shocksCavitiesModal = createLazyModal(
+    'shocksCavities',
+    () => import('./components/ShocksCavitiesModal'),
+    (m) =>
+      new m.ShocksCavitiesModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const timeSeriesModal = new TimeSeriesStudioModal({
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
-    },
-  });
+  const timeSeriesModal = createLazyModal(
+    'timeSeries',
+    () => import('./components/TimeSeriesStudioModal'),
+    (m) =>
+      new m.TimeSeriesStudioModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const diskIsmModal = new DiskIsmModal({
-    onNotify: (msg, sub) => {
-      showToast(msg, sub);
+  const diskIsmModal = createLazyModal(
+    'diskIsm',
+    () => import('./components/DiskIsmModal'),
+    (m) =>
+      new m.DiskIsmModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    {
+      ...lazyModalBase,
+      isOpen: (inst) => inst.isModalOpen(),
     },
-  });
+  );
   openDiskIsmLab = () => {
-    modalManager.open('diskIsm', () => diskIsmModal.open());
+    void diskIsmModal.open();
   };
   const handleAskNavigate = (action: AskNavigateAction): void => {
     if (action.scale) {
@@ -2404,40 +2666,52 @@ function bootstrap(): void {
     return { ok: false, error: `Tool '${name}' is not supported in this Cosmic Gas Studio view.` };
   };
 
-  const askDrawer = new AskChatDrawer({
-    getContext: getAskContext,
-    onNavigate: handleAskNavigate,
-    onToolCall: handleAskToolCall,
-    apiBase: API_BASE,
-    onClose: () => {
-      header.setAskOpen(false);
-    },
-  });
+  const askDrawer = createLazyModal(
+    'askDrawer',
+    () => import('./components/AskChatDrawer'),
+    (m) =>
+      new m.AskChatDrawer({
+        getContext: getAskContext,
+        onNavigate: handleAskNavigate,
+        onToolCall: handleAskToolCall,
+        apiBase: API_BASE,
+        onClose: () => {
+          header.setAskOpen(false);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  const notebookConsoleDrawer = new NotebookConsoleDrawer({
-    getContext: () => {
-      const ctx = getAskContext();
-      const st = store.get();
-      return {
-        object_id: st.activeObject.id,
-        object_name: ctx.galaxyName,
-        scale: ctx.scale,
-        suite: ctx.suite,
-        redshift: ctx.redshift,
-        b_kpc: ctx.bKpc,
-        sightline_id: ctx.sightlineId ?? null,
-        active_field: ctx.activeField,
-      };
-    },
-    apiBase: API_BASE,
-    onNotify: (msg, sub) => showToast(msg, sub),
-    onClose: () => {
-      header.setNotebookConsoleOpen(false);
-    },
-  });
+  const notebookConsoleDrawer = createLazyModal(
+    'notebookConsole',
+    () => import('./components/NotebookConsoleDrawer'),
+    (m) =>
+      new m.NotebookConsoleDrawer({
+        getContext: () => {
+          const ctx = getAskContext();
+          const st = store.get();
+          return {
+            object_id: st.activeObject.id,
+            object_name: ctx.galaxyName,
+            scale: ctx.scale,
+            suite: ctx.suite,
+            redshift: ctx.redshift,
+            b_kpc: ctx.bKpc,
+            sightline_id: ctx.sightlineId ?? null,
+            active_field: ctx.activeField,
+          };
+        },
+        apiBase: API_BASE,
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onClose: () => {
+          header.setNotebookConsoleOpen(false);
+        },
+      }),
+    lazyModalBase,
+  );
 
-  // Register EVERY studio modal, lab dialog, drawer, and overlay with centralized ModalManager
-  // for guaranteed mutual exclusion, LIFO Escape dismissal, shortcut suppression, and focus restoration.
+  // Register eager studio modals, drawers, and overlays with centralized ModalManager.
+  // All code-split Science Lab modals are already registered synchronously via `createLazyModal(...)`.
   modalManager.register({
     id: 'sightlineFinder',
     isOpen: () => spectra.isSightlineFinderOpen(),
@@ -2445,33 +2719,17 @@ function bootstrap(): void {
   });
   modalManager.register({
     id: 'ionZoom',
-    el: spectra.getIonZoomElement(),
+    get el() {
+      return spectra.getIonZoomElement();
+    },
     isOpen: () => spectra.isIonZoomOpen(),
     close: () => spectra.closeIonZoom(),
   });
   modalManager.register({
-    id: 'hdf5',
-    el: hdf5Modal.el,
-    isOpen: () => store.get().hdf5ModalOpen,
-    close: (opts) => {
-      if (!store.get().hdf5ModalOpen) return;
-      if (!opts?.silent) uisfx.play('popover-close');
-      store.patch({ hdf5ModalOpen: false });
-    },
-  });
-  modalManager.register({
-    id: 'help',
-    el: helpModal.el,
-    isOpen: () => store.get().helpModalOpen,
-    close: (opts) => {
-      if (!store.get().helpModalOpen) return;
-      if (!opts?.silent) uisfx.play('popover-close');
-      store.patch({ helpModalOpen: false });
-    },
-  });
-  modalManager.register({
     id: 'update',
-    el: helpModal.updateEl,
+    get el() {
+      return helpModal.getInstance()?.updateEl;
+    },
     isOpen: () => store.get().updateModalOpen,
     close: (opts) => {
       if (!store.get().updateModalOpen) return;
@@ -2480,310 +2738,10 @@ function bootstrap(): void {
     },
   });
   modalManager.register({
-    id: 'export',
-    el: exportModal.el,
-    isOpen: () => exportModal.isOpen(),
-    close: (opts) => exportModal.close(opts),
-  });
-  modalManager.register({
-    id: 'figureComposer',
-    el: figureComposerModal.el,
-    isOpen: () => figureComposerModal.isOpen(),
-    close: (opts) => figureComposerModal.close(opts),
-  });
-  modalManager.register({
     id: 'shortcuts',
     el: shortcutsModal.el,
     isOpen: () => shortcutsModal.isOpen(),
     close: (opts) => shortcutsModal.close(opts),
-  });
-  modalManager.register({
-    id: 'settings',
-    el: settingsModal.el,
-    isOpen: () => settingsModal.isOpen(),
-    close: (opts) => settingsModal.close(opts),
-  });
-  modalManager.register({
-    id: 'explainer',
-    el: explainerModal.el,
-    isOpen: () => explainerModal.isOpen(),
-    close: (opts) => explainerModal.close(opts),
-  });
-  modalManager.register({
-    id: 'scalingExplorer',
-    el: scalingExplorerModal.el,
-    isOpen: () => scalingExplorerModal.isOpen(),
-    close: (opts) => scalingExplorerModal.close(opts),
-  });
-  modalManager.register({
-    id: 'diskIsm',
-    el: diskIsmModal.el,
-    isOpen: () => diskIsmModal.isModalOpen(),
-    close: (opts) => diskIsmModal.close(opts),
-  });
-  modalManager.register({
-    id: 'mergerHistory',
-    el: mergerHistoryModal.el,
-    isOpen: () => mergerHistoryModal.isOpen(),
-    close: (opts) => mergerHistoryModal.close(opts),
-  });
-  modalManager.register({
-    id: 'ifuViewer',
-    el: ifuViewerModal.el,
-    isOpen: () => ifuViewerModal.isOpen(),
-    close: (opts) => ifuViewerModal.close(opts),
-  });
-  modalManager.register({
-    id: 'morphEnv',
-    el: morphEnvModal.el,
-    isOpen: () => morphEnvModal.isOpen(),
-    close: (opts) => morphEnvModal.close(opts),
-  });
-  modalManager.register({
-    id: 'multiMessenger',
-    el: multiMessengerModal.el,
-    isOpen: () => multiMessengerModal.isOpen(),
-    close: (opts) => multiMessengerModal.close(opts),
-  });
-  modalManager.register({
-    id: 'xrismSz',
-    el: xrismSzModal.el,
-    isOpen: () => xrismSzModal.isOpen(),
-    close: (opts) => xrismSzModal.close(opts),
-  });
-  modalManager.register({
-    id: 'gwSmbh',
-    el: gwSmbhModal.el,
-    isOpen: () => gwSmbhModal.isOpen(),
-    close: (opts) => gwSmbhModal.close(opts),
-  });
-  modalManager.register({
-    id: 'transients',
-    el: transientsModal.el,
-    isOpen: () => transientsModal.isOpen(),
-    close: (opts) => transientsModal.close(opts),
-  });
-  modalManager.register({
-    id: 'mockSps',
-    el: mockSpsModal.el,
-    isOpen: () => mockSpsModal.isOpen(),
-    close: (opts) => mockSpsModal.close(opts),
-  });
-  modalManager.register({
-    id: 'protoDisk',
-    el: protoDiskModal.el,
-    isOpen: () => protoDiskModal.isOpen(),
-    close: (opts) => protoDiskModal.close(opts),
-  });
-  modalManager.register({
-    id: 'exoplanetSpec',
-    el: exoplanetSpecModal.el,
-    isOpen: () => exoplanetSpecModal.isOpen(),
-    close: (opts) => exoplanetSpecModal.close(opts),
-  });
-  modalManager.register({
-    id: 'lssBao',
-    el: lssBaoModal.el,
-    isOpen: () => lssBaoModal.isOpen(),
-    close: (opts) => lssBaoModal.close(opts),
-  });
-  modalManager.register({
-    id: 'shocksCavities',
-    el: shocksCavitiesModal.el,
-    isOpen: () => shocksCavitiesModal.isOpen(),
-    close: (opts) => shocksCavitiesModal.close(opts),
-  });
-  modalManager.register({
-    id: 'timeSeries',
-    el: timeSeriesModal.el,
-    isOpen: () => timeSeriesModal.isOpen(),
-    close: (opts) => timeSeriesModal.close(opts),
-  });
-  modalManager.register({
-    id: 'radioObservatory',
-    el: radioObservatoryModal.el,
-    isOpen: () => radioObservatoryModal.isOpen(),
-    close: (opts) => radioObservatoryModal.close(opts),
-  });
-  modalManager.register({
-    id: 'mhdTopology',
-    el: mhdTopologyModal.el,
-    isOpen: () => mhdTopologyModal.isOpen(),
-    close: (opts) => mhdTopologyModal.close(opts),
-  });
-  modalManager.register({
-    id: 'dustPolarization',
-    el: dustPolarizationModal.el,
-    isOpen: () => dustPolarizationModal.isOpen(),
-    close: (opts) => dustPolarizationModal.close(opts),
-  });
-  modalManager.register({
-    id: 'frbTomography',
-    el: frbTomographyModal.el,
-    isOpen: () => frbTomographyModal.isOpen(),
-    close: (opts) => frbTomographyModal.close(opts),
-  });
-  modalManager.register({
-    id: 'multiSimCompare',
-    el: multiSimCompareModal.el,
-    isOpen: () => multiSimCompareModal.isOpen(),
-    close: (opts) => multiSimCompareModal.close(opts),
-  });
-  modalManager.register({
-    id: 'voigtLab',
-    el: voigtLabModal.el,
-    isOpen: () => voigtLabModal.isOpen(),
-    close: (opts) => voigtLabModal.close(opts),
-  });
-  modalManager.register({
-    id: 'bayesianLab',
-    el: bayesianAbsorberModal.el,
-    isOpen: () => bayesianAbsorberModal.isOpen(),
-    close: (opts) => bayesianAbsorberModal.close(opts),
-  });
-  modalManager.register({
-    id: 'voInterop',
-    el: voInteropModal.el,
-    isOpen: () => voInteropModal.isOpen(),
-    close: (opts) => voInteropModal.close(opts),
-  });
-  modalManager.register({
-    id: 'lensingPhaseSpace',
-    el: lensingPhaseSpaceModal.el,
-    isOpen: () => lensingPhaseSpaceModal.isOpen(),
-    close: (opts) => lensingPhaseSpaceModal.close(opts),
-  });
-  modalManager.register({
-    id: 'jwstAlma',
-    el: jwstAlmaModal.el,
-    isOpen: () => jwstAlmaModal.isOpen(),
-    close: (opts) => jwstAlmaModal.close(opts),
-  });
-  modalManager.register({
-    id: 'substructureLab',
-    el: substructureLabModal.el,
-    isOpen: () => substructureLabModal.isOpen(),
-    close: (opts) => substructureLabModal.close(opts),
-  });
-  modalManager.register({
-    id: 'dmHaloLab',
-    el: dmHaloLabModal.el,
-    isOpen: () => dmHaloLabModal.isOpen(),
-    close: (opts) => dmHaloLabModal.close(opts),
-  });
-  modalManager.register({
-    id: 'igmEor',
-    el: igmEorModal.el,
-    isOpen: () => igmEorModal.isOpen(),
-    close: (opts) => igmEorModal.close(opts),
-  });
-  modalManager.register({
-    id: 'outflowsLab',
-    el: outflowsLabModal.el,
-    isOpen: () => outflowsLabModal.isOpen(),
-    close: (opts) => outflowsLabModal.close(opts),
-  });
-  modalManager.register({
-    id: 'mlPhaseSpace',
-    el: mlPhaseSpaceModal.el,
-    isOpen: () => mlPhaseSpaceModal.isOpen(),
-    close: (opts) => mlPhaseSpaceModal.close(opts),
-  });
-  modalManager.register({
-    id: 'agnSmbh',
-    el: agnSmbhModal.el,
-    isOpen: () => agnSmbhModal.isOpen(),
-    close: (opts) => agnSmbhModal.close(opts),
-  });
-  modalManager.register({
-    id: 'starforgeGmc',
-    el: starforgeGmcModal.el,
-    isOpen: () => starforgeGmcModal.isOpen(),
-    close: (opts) => starforgeGmcModal.close(opts),
-  });
-  modalManager.register({
-    id: 'cosmicRays',
-    el: cosmicRaysModal.el,
-    isOpen: () => cosmicRaysModal.isOpen(),
-    close: (opts) => cosmicRaysModal.close(opts),
-  });
-  modalManager.register({
-    id: 'chemEvo',
-    el: chemEvoModal.el,
-    isOpen: () => chemEvoModal.isOpen(),
-    close: (opts) => chemEvoModal.close(opts),
-  });
-  modalManager.register({
-    id: 'remoteCompute',
-    el: remoteComputeModal.el,
-    isOpen: () => remoteComputeModal.isOpen(),
-    close: (opts) => remoteComputeModal.close(opts),
-  });
-  modalManager.register({
-    id: 'universalImporter',
-    el: universalImporterModal.el,
-    isOpen: () => universalImporterModal.isOpen(),
-    close: (opts) => universalImporterModal.close(opts),
-  });
-  modalManager.register({
-    id: 'lyaMcrt',
-    el: lyaMcrtModal.el,
-    isOpen: () => lyaMcrtModal.isOpen(),
-    close: (opts) => lyaMcrtModal.close(opts),
-  });
-  modalManager.register({
-    id: 'perfProfiler',
-    el: perfProfilerModal.el,
-    isOpen: () => perfProfilerModal.isOpen(),
-    close: (opts) => perfProfilerModal.close(opts),
-  });
-  modalManager.register({
-    id: 'archiveCollector',
-    el: archiveCollectorModal.el,
-    isOpen: () => archiveCollectorModal.isOpen(),
-    close: (opts) => archiveCollectorModal.close(opts),
-  });
-  modalManager.register({
-    id: 'macroRecorder',
-    el: macroRecorderModal.el,
-    isOpen: () => macroRecorderModal.isOpen(),
-    close: (opts) => macroRecorderModal.close(opts),
-  });
-  modalManager.register({
-    id: 'adaptiveLod',
-    el: adaptiveLodModal.el,
-    isOpen: () => adaptiveLodModal.isOpen(),
-    close: (opts) => adaptiveLodModal.close(opts),
-  });
-  modalManager.register({
-    id: 'blindFinder',
-    el: blindFinderModal.el,
-    isOpen: () => blindFinderModal.isOpen(),
-    close: (opts) => blindFinderModal.close(opts),
-  });
-  modalManager.register({
-    id: 'workflowWorkbench',
-    el: workflowWorkbenchModal.el,
-    isOpen: () => workflowWorkbenchModal.isOpen(),
-    close: (opts) => workflowWorkbenchModal.close(opts),
-  });
-  modalManager.register({
-    id: 'askDrawer',
-    el: askDrawer.el,
-    isOpen: () => askDrawer.isOpen(),
-    close: () => {
-      askDrawer.close();
-      header.setAskOpen(false);
-    },
-  });
-  modalManager.register({
-    id: 'notebookConsole',
-    el: notebookConsoleDrawer.el,
-    isOpen: () => notebookConsoleDrawer.isOpen(),
-    close: (opts) => {
-      notebookConsoleDrawer.close(opts);
-      header.setNotebookConsoleOpen(false);
-    },
   });
   modalManager.register({
     id: 'roiBundle',
@@ -2798,173 +2756,175 @@ function bootstrap(): void {
   });
 
   openScalingExplorer = (mode?: 'atlas' | 'supplementary') => {
-    modalManager.open('scalingExplorer', () => scalingExplorerModal.open(mode));
+    void scalingExplorerModal.open(mode);
   };
 
   openMergerHistory = () => {
-    modalManager.open('mergerHistory', () => mergerHistoryModal.open());
+    void mergerHistoryModal.open();
   };
 
   openIfuViewer = (initialPath?: string) => {
-    modalManager.open('ifuViewer', () => ifuViewerModal.open(initialPath));
+    void ifuViewerModal.open(initialPath);
   };
 
   openMorphEnv = () => {
-    modalManager.open('morphEnv', () => morphEnvModal.open());
+    void morphEnvModal.open();
   };
 
   openMultiMessenger = () => {
-    modalManager.open('multiMessenger', () => multiMessengerModal.open());
+    void multiMessengerModal.open();
   };
 
   openShocksCavities = () => {
-    modalManager.open('shocksCavities', () => shocksCavitiesModal.open());
+    void shocksCavitiesModal.open();
   };
 
   openTimeSeries = () => {
-    modalManager.open('timeSeries', () => timeSeriesModal.open());
+    void timeSeriesModal.open();
   };
 
   openRadioObservatory = () => {
-    modalManager.open('radioObservatory', () => radioObservatoryModal.open());
+    void radioObservatoryModal.open();
   };
 
   openMhdTopology = () => {
-    modalManager.open('mhdTopology', () => mhdTopologyModal.open());
+    void mhdTopologyModal.open();
   };
 
   openDustPolarization = () => {
-    modalManager.open('dustPolarization', () => dustPolarizationModal.open());
+    void dustPolarizationModal.open();
   };
 
   openFrbTomography = () => {
-    modalManager.open('frbTomography', () => frbTomographyModal.open());
+    void frbTomographyModal.open();
   };
 
   openMultiSimCompare = () => {
-    modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
+    void multiSimCompareModal.open();
   };
 
   openJwstAlma = () => {
-    modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+    void jwstAlmaModal.open();
   };
 
   openSubstructureLab = () => {
-    modalManager.open('substructureLab', () => substructureLabModal.open());
+    void substructureLabModal.open();
   };
 
   openDmHaloLab = () => {
-    modalManager.open('dmHaloLab', () => dmHaloLabModal.open());
+    void dmHaloLabModal.open();
   };
 
   openIgmEor = () => {
-    modalManager.open('igmEor', () => igmEorModal.open());
+    void igmEorModal.open();
   };
 
   openOutflowsLab = () => {
-    modalManager.open('outflowsLab', () => outflowsLabModal.open());
+    void outflowsLabModal.open();
   };
 
   openMlPhaseSpace = () => {
-    modalManager.open('mlPhaseSpace', () => mlPhaseSpaceModal.open());
+    void mlPhaseSpaceModal.open();
   };
 
   openAgnSmbh = () => {
-    modalManager.open('agnSmbh', () => agnSmbhModal.open());
+    void agnSmbhModal.open();
   };
 
   openStarforgeGmc = () => {
-    modalManager.open('starforgeGmc', () => starforgeGmcModal.open());
+    void starforgeGmcModal.open();
   };
 
   openCosmicRays = () => {
-    modalManager.open('cosmicRays', () => cosmicRaysModal.open());
+    void cosmicRaysModal.open();
   };
 
   openChemEvo = () => {
-    modalManager.open('chemEvo', () => chemEvoModal.open());
+    void chemEvoModal.open();
   };
 
   openXrismSz = () => {
-    modalManager.open('xrismSz', () => xrismSzModal.open());
+    void xrismSzModal.open();
   };
 
   openGwSmbh = () => {
-    modalManager.open('gwSmbh', () => gwSmbhModal.open());
+    void gwSmbhModal.open();
   };
 
   openTransients = () => {
-    modalManager.open('transients', () => transientsModal.open());
+    void transientsModal.open();
   };
 
   openMockSps = () => {
-    modalManager.open('mockSps', () => mockSpsModal.open());
+    void mockSpsModal.open();
   };
 
   openProtoDisk = () => {
-    modalManager.open('protoDisk', () => protoDiskModal.open());
+    void protoDiskModal.open();
   };
 
   openExoplanetSpec = () => {
-    modalManager.open('exoplanetSpec', () => exoplanetSpecModal.open());
+    void exoplanetSpecModal.open();
   };
 
   openLssBao = () => {
-    modalManager.open('lssBao', () => lssBaoModal.open());
+    void lssBaoModal.open();
   };
 
   openVoigtLab = () => {
-    modalManager.open('voigtLab', () => voigtLabModal.open('demo_cos_ovi'));
+    void voigtLabModal.open('demo_cos_ovi');
   };
 
   openBlindFinder = () => {
-    modalManager.open('blindFinder', () => blindFinderModal.open());
+    void blindFinderModal.open();
   };
 
   openBayesianLab = (presetId?: string) => {
-    modalManager.open('bayesianLab', () => {
-      void bayesianAbsorberModal.open(presetId);
-    });
+    void bayesianAbsorberModal.open(presetId);
   };
 
   openVoInterop = (tab: VoInteropTabId = 'votable') => {
-    modalManager.open('voInterop', () => voInteropModal.open(tab));
+    void voInteropModal.open(tab);
   };
 
   openLensingPhaseSpace = () => {
-    modalManager.open('lensingPhaseSpace', () => lensingPhaseSpaceModal.open());
+    void lensingPhaseSpaceModal.open();
   };
 
   openRemoteCompute = () => {
-    modalManager.open('remoteCompute', () => remoteComputeModal.open());
+    void remoteComputeModal.open();
   };
 
   openUniversalImporter = (demoId?: string) => {
-    modalManager.open('universalImporter', () => universalImporterModal.open(demoId));
+    void universalImporterModal.open(demoId);
   };
 
   openLyaMcrt = () => {
-    modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
+    void lyaMcrtModal.open();
   };
 
   openPerfProfiler = () => {
-    modalManager.open('perfProfiler', () => perfProfilerModal.open());
+    void perfProfilerModal.open();
   };
 
   openArchiveCollector = () => {
-    modalManager.open('archiveCollector', () => archiveCollectorModal.open());
+    void archiveCollectorModal.open();
   };
 
   openMacroRecorder = (tab?: MacroPreviewTabId) => {
-    modalManager.open('macroRecorder', () => macroRecorderModal.open(tab));
+    void macroRecorderModal.open(tab);
   };
 
   openAdaptiveLod = () => {
-    modalManager.open('adaptiveLod', () => adaptiveLodModal.open());
+    void adaptiveLodModal.open();
   };
 
   openWorkflowWorkbench = () => {
-    modalManager.open('workflowWorkbench', () => workflowWorkbenchModal.open());
+    void workflowWorkbenchModal.open();
+  };
+
+  openScaleLadder = (initialRungId?: string) => {
+    void scaleLadderModal.open(initialRungId);
   };
 
   launchWorkflowById = (workflowId: string, stepIndex?: number) => {
@@ -3045,16 +3005,17 @@ function bootstrap(): void {
     }
   });
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
-    modalManager.open('explainer', () => explainerModal.open(initialCase));
+    void explainerModal.open(initialCase);
   };
 
   toggleAskDrawer = () => {
     if (askDrawer.isOpen()) {
       modalManager.close('askDrawer');
+      header.setAskOpen(false);
       return;
     }
-    modalManager.open('askDrawer', () => {
-      askDrawer.open();
+    void askDrawer.openWith((inst) => {
+      inst.open();
       header.setAskOpen(true);
     });
   };
@@ -3062,16 +3023,17 @@ function bootstrap(): void {
   toggleNotebookConsole = (snippetId?: string) => {
     if (!snippetId && notebookConsoleDrawer.isOpen()) {
       modalManager.close('notebookConsole');
+      header.setNotebookConsoleOpen(false);
       return;
     }
-    modalManager.open('notebookConsole', () => {
-      notebookConsoleDrawer.open(snippetId);
+    void notebookConsoleDrawer.openWith((inst) => {
+      inst.open(snippetId);
       header.setNotebookConsoleOpen(true);
     });
   };
 
   const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
-    modalManager.open('export', () => exportModal.open(mode));
+    void exportModal.open(mode);
   };
 
   const toggleShortcutsModal = () => {
@@ -3087,7 +3049,7 @@ function bootstrap(): void {
       modalManager.close('settings');
       return;
     }
-    modalManager.open('settings', () => settingsModal.open());
+    void settingsModal.open();
   };
 
   const restoreHistoryEntry = async (
@@ -3693,6 +3655,7 @@ function bootstrap(): void {
       onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
       onToggleMacroRecording: () => toggleMacroRecording(),
       onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
+      onOpenScaleLadder: () => openScaleLadder(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
       onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
@@ -3971,60 +3934,8 @@ function bootstrap(): void {
   root.append(
     shell,
     palette.el,
-    hdf5Modal.el,
-    helpModal.el,
-    helpModal.updateEl,
-    exportModal.el,
-    figureComposerModal.el,
     shortcutsModal.el,
-    settingsModal.el,
-    explainerModal.el,
-    scalingExplorerModal.el,
-    diskIsmModal.el,
-    mergerHistoryModal.el,
-    ifuViewerModal.el,
-    morphEnvModal.el,
-    multiMessengerModal.el,
-    xrismSzModal.el,
-    gwSmbhModal.el,
-    transientsModal.el,
-    shocksCavitiesModal.el,
-    timeSeriesModal.el,
-    radioObservatoryModal.el,
-    mhdTopologyModal.el,
-    dustPolarizationModal.el,
-    frbTomographyModal.el,
-    multiSimCompareModal.el,
-    voigtLabModal.el,
-    blindFinderModal.el,
-    bayesianAbsorberModal.el,
-    voInteropModal.el,
-    lensingPhaseSpaceModal.el,
-    lyaMcrtModal.el,
-    adaptiveLodModal.el,
-    jwstAlmaModal.el,
-    mockSpsModal.el,
-    substructureLabModal.el,
-    dmHaloLabModal.el,
-    igmEorModal.el,
-    outflowsLabModal.el,
-    mlPhaseSpaceModal.el,
-    agnSmbhModal.el,
-    starforgeGmcModal.el,
-    protoDiskModal.el,
-    exoplanetSpecModal.el,
-    lssBaoModal.el,
-    cosmicRaysModal.el,
-    chemEvoModal.el,
-    remoteComputeModal.el,
-    universalImporterModal.el,
-    perfProfilerModal.el,
-    archiveCollectorModal.el,
-    macroRecorderModal.el,
-    workflowWorkbenchModal.el,
     workflowStepper.el,
-    askDrawer.el,
-    notebookConsoleDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
   );
@@ -4032,7 +3943,34 @@ function bootstrap(): void {
   installTooltipManager();
   installModalFocusTrap();
   initLiveRpcSync();
-  void remoteComputeModal.syncStatusSilently();
+
+  // Lightweight remote compute status probe without eagerly loading RemoteComputeModal chunk
+  void fetch(`${API_BASE}/api/remote/status`)
+    .then((res) => (res.ok ? res.json() : null))
+    .then(
+      (
+        st: {
+          mode?: 'local' | 'remote';
+          remote_node?: string | null;
+          profile?: { ssh_host?: string | null } | null;
+          allocated_cpus?: number | null;
+          allocated_ram_gb?: number | null;
+          job_id?: string | null;
+        } | null,
+      ) => {
+        if (!st || !st.mode) return;
+        header.setComputeTarget({
+          mode: st.mode,
+          host: st.remote_node || st.profile?.ssh_host || null,
+          cpus: st.allocated_cpus,
+          ramGb: st.allocated_ram_gb,
+          jobId: st.job_id,
+        });
+      },
+    )
+    .catch(() => {
+      // ignore offline or unconfigured remote compute endpoint
+    });
 
   settingsStore.subscribe((_s, changed) => {
     if (changed.has('showPerfFooter') || changed.has('uiDensity')) {
@@ -4057,9 +3995,7 @@ function bootstrap(): void {
       } | null>
     ).detail;
     if (detail?.spec) {
-      modalManager.open('voigtLab', () => {
-        voigtLabModal.openWithIonSpectrum(detail.spec!, detail.state);
-      });
+      void voigtLabModal.openWith((m) => m.openWithIonSpectrum(detail.spec!, detail.state));
     } else {
       openVoigtLab();
     }
@@ -4178,6 +4114,12 @@ function bootstrap(): void {
     }
     if (changed.has('telemetry')) {
       perfHud.updateMemoryMb(state.telemetry.memoryMb);
+    }
+    if (state.hdf5ModalOpen) {
+      void hdf5Modal.ensureLoaded();
+    }
+    if (state.helpModalOpen || state.updateModalOpen) {
+      void helpModal.ensureLoaded();
     }
     const activeStoreModalId = state.paletteOpen
       ? 'palette'
@@ -4629,7 +4571,7 @@ function bootstrap(): void {
     });
   });
 
-  installWindowHdf5DropOverlay(root, hdf5Modal, showToast);
+  installWindowHdf5DropOverlay(root, () => hdf5Modal.ensureLoaded(), showToast);
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
   const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();

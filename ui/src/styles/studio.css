@@ -18014,6 +18014,13 @@ input[type='range'].studio-range:focus-visible {
   flex-shrink: 0;
 }
 
+.exp-cta-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  pointer-events: none;
+}
+
 .exp-beam-cta {
   pointer-events: auto;
   height: 33px;
@@ -18028,6 +18035,41 @@ input[type='range'].studio-range:focus-visible {
   background: var(--gold);
   border: 1px solid rgba(255, 255, 255, 0.24);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36);
+}
+
+.exp-scale-ladder-btn {
+  pointer-events: auto;
+  height: 33px;
+  padding: 0 11px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 140ms ease, background 140ms ease;
+}
+
+.exp-scale-ladder-btn:hover {
+  border-color: var(--gold);
+  color: var(--gold);
+  transform: translateY(-1px);
+}
+
+[data-theme='light'] .exp-scale-ladder-btn {
+  color: #0f172a;
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(15, 23, 42, 0.18);
+  box-shadow: 0 8px 20px rgba(15, 18, 26, 0.12);
+}
+
+[data-theme='light'] .exp-scale-ladder-btn:hover {
+  border-color: #9a6508;
+  color: #9a6508;
 }
 
 [data-theme='light'] .exp-beam-cta {

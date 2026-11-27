@@ -155,6 +155,7 @@ export interface CommandPaletteActions {
   onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
   onOpenWorkflowWorkbench?: () => void;
+  onOpenScaleLadder?: () => void;
   onLaunchWorkflow?: (workflowId: string) => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -705,6 +706,15 @@ export class CommandPalette {
       'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
       31,
       () => this.extraActions.onOpenFrbTomography?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cosmic Scale Ladder (16 Orders of Magnitude)',
+      'Interactive logarithmic ruler from 10⁴ km exoplanets to 1 Gpc cosmic web with 1-click Science Lab launchers',
+      'scale ladder cosmic ruler orders of magnitude powers of ten exoplanet protodisk gmc ism smbh cgm icm cosmic web navigator',
+      34,
+      () => this.extraActions.onOpenScaleLadder?.(),
     );
     this.pushItem(
       items,

@@ -12,6 +12,7 @@ export interface ExplorerHudActions {
   onInspectInResearch: () => void;
   onSwitchToResearch: () => void;
   onOpenWorkflows?: () => void;
+  onOpenScaleLadder?: () => void;
   getActiveSpectra: () => IonSpectrum[];
 }
 
@@ -537,14 +538,24 @@ export class ExplorerHud {
             <span class="exp-dock-sep" aria-hidden="true"></span>
             <button type="button" class="exp-cam-btn" data-slot="orbit-btn" aria-pressed="false">Auto-Orbit</button>
           </div>
-          <button type="button" class="exp-beam-cta" data-action="shoot-beam" data-exp-beam-btn>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M2 13.5L13.5 2"/>
-              <circle cx="12.8" cy="2.7" r="1.4" fill="currentColor"/>
-              <path d="M5.5 7.5l2.5 2.5"/>
-            </svg>
-            <span>Shoot Starlight Beam</span>
-          </button>
+          <div class="exp-cta-row">
+            <button type="button" class="exp-beam-cta" data-action="shoot-beam" data-exp-beam-btn>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="M2 13.5L13.5 2"/>
+                <circle cx="12.8" cy="2.7" r="1.4" fill="currentColor"/>
+                <path d="M5.5 7.5l2.5 2.5"/>
+              </svg>
+              <span>Shoot Starlight Beam</span>
+            </button>
+            <button type="button" class="exp-glass exp-scale-ladder-btn" data-action="open-scale-ladder" data-exp-scale-ladder-btn>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="6"/>
+                <circle cx="8" cy="8" r="3"/>
+                <circle cx="8" cy="8" r="0.9" fill="currentColor"/>
+              </svg>
+              <span>Scale Ladder</span>
+            </button>
+          </div>
         </div>
 
         <div class="exp-glass exp-layer-dock" role="region" aria-label="Visual layers and legend">
@@ -690,6 +701,11 @@ export class ExplorerHud {
     this.el.querySelector('[data-action="shoot-beam"]')?.addEventListener('click', () => {
       uisfx.play('ray');
       this.shootStarlightBeam();
+    });
+
+    this.el.querySelector('[data-action="open-scale-ladder"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.actions.onOpenScaleLadder?.();
     });
 
     this.el.querySelector('[data-action="fire-another-beam"]')?.addEventListener('click', () => {
