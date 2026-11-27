@@ -141,6 +141,7 @@ export interface CommandPaletteActions {
   onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
+  onOpenStellarEvo?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
@@ -555,6 +556,15 @@ export class CommandPalette {
       'cosmic dawn reionization jwst uvlf luminosity function schechter dpl bursty fire2 sigma_uv jades ceers glass bouwens harikane robertson madau x_hi neutral fraction planck18 tau_e optical depth f_esc xi_ion clumping 21cm global signal saras3 reach prizm ska low wouthuysen field spin temperature thesan',
       32,
       () => this.extraActions.onOpenReionization?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Stellar Evolution, Gaia DR3 CMD & Asteroseismology',
+      'MIST/Hurley+00 isochrones, Gaia DR3 cluster CMDs (M67/Pleiades/Hyades/47 Tuc/NGC 6791) & Kepler/TESS Delta_nu / Delta_Pi_1 PSD',
+      'stellar evolution gaia dr3 cmd isochrone hr diagram hertzsprung russell mist hurley asteroseismology kepler tess delta nu numax delta pi1 bedding mosser kjeldsen m67 pleiades hyades 47 tuc ngc6791 red clump rgb white dwarf main sequence turnoff',
+      32,
+      () => this.extraActions.onOpenStellarEvo?.(),
     );
     this.pushItem(
       items,

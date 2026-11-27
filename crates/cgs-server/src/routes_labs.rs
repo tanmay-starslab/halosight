@@ -10,8 +10,8 @@ use crate::{
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api, obs_api,
     outflows_api, project_api, proto_disk_api, radio_api, regions_api, reionization_api,
-    selection_api, shocks_api,
-    starforge_api, substructure_api, svo_api, tap_archive_api, timeseries_api, tng_api,
+    selection_api, shocks_api, starforge_api, stellar_evo_api, substructure_api, svo_api,
+    tap_archive_api, timeseries_api, tng_api,
     transients_api, universal_import_api, vo_api, voigt_api, xray_maps_api, xrism_sz_api,
     AppState,
 };
@@ -677,6 +677,19 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/reionization/export",
             post(reionization_api::reionization_export_handler),
+        )
+        // Wave 60B: Stellar Evolution, Gaia DR3 Isochrones & Kepler/TESS Asteroseismology Studio
+        .route(
+            "/api/stellar-evo/analyze",
+            post(stellar_evo_api::stellar_evo_analyze_handler),
+        )
+        .route(
+            "/api/stellar-evo/benchmarks",
+            get(stellar_evo_api::stellar_evo_benchmarks_handler),
+        )
+        .route(
+            "/api/stellar-evo/export",
+            post(stellar_evo_api::stellar_evo_export_handler),
         )
         // Wave 60C: Studio Project Bundler (.cgsproj.json), Deep Links & Reproducibility
         .route(
