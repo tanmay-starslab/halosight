@@ -139,6 +139,7 @@ export interface CommandPaletteActions {
   onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
+  onOpenProtoDisk?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -566,6 +567,15 @@ export class CommandPalette {
       'starforge gmc giant molecular cloud sub-pc au protostar parttype5 sink jets bipolar imf chabrier kroupa npdf column density virial alpha_vir sfe feedback hii begrudic grudic guszejnov gizmo',
       32,
       () => this.extraActions.onOpenStarforgeGmc?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS Studio',
+      '0.1-300 AU flared disk, H2O/CO2/CO/N2 snowlines, Oberg+11 C/O, Kanagawa+15 planet gaps & Pinte+18 CO velocity kink',
+      'protoplanetary disk proto disk alma dsharp maps hl tau as 209 hd 163296 tw hya elias 24 snowline h2o co2 co n2 oberg c/o ratio toomre q kanagawa gap depth stokes pebble trap radial drift pinte velocity kink channel map band 6 band 7',
+      32,
+      () => this.extraActions.onOpenProtoDisk?.(),
     );
     this.pushItem(
       items,
