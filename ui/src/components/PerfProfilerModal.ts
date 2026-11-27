@@ -98,6 +98,42 @@ interface BenchmarkReport {
   stages: BenchmarkStage[];
 }
 
+interface SvoBenchmarkReport {
+  source_label: string;
+  snapshot_cells: number;
+  field: string;
+  max_depth: number;
+  brick_size: number;
+  padded_brick_size: number;
+  effective_uniform_dim: number;
+  rayon_threads: number;
+  octree_build_ms: number;
+  brick_build_ms: number;
+  brick_mcells_per_sec: number;
+  sampled_bricks: number;
+  voxels_per_brick: number;
+  total_voxels_built: number;
+  total_nodes: number;
+  total_leaf_bricks: number;
+  active_leaf_bricks: number;
+  empty_leaf_bricks: number;
+  empty_space_skip_fraction: number;
+  empty_space_skip_pct: number;
+  dense_equivalent_mb: number;
+  svo_sparse_mb: number;
+  memory_compression_ratio: number;
+  ray_count: number;
+  sightline_traversal_us: number;
+  dense_traversal_us: number;
+  traversal_speedup_x: number;
+  svo_voxel_samples: number;
+  dense_voxel_samples: number;
+  ray_nodes_visited: number;
+  ray_nodes_skipped: number;
+  column_density_rel_diff: number;
+  total_elapsed_ms: number;
+}
+
 interface FieldRamPlan {
   field: string;
   hdf5_dataset: string;
@@ -704,10 +740,13 @@ export class PerfProfilerModal {
 
   private telemetry: PerfTelemetryResponse | null = null;
   private benchmark: BenchmarkReport | null = null;
+  private svoBenchmark: SvoBenchmarkReport | null = null;
   private hdf5Plan: Hdf5StreamingPlan | null = null;
 
   private selectedCells = 16384;
   private benchRunning = false;
+  private selectedSvoDepth = 4;
+  private svoBenchRunning = false;
   private plannerPreset = 'tng50-1';
   private plannerBudgetMb = 1024;
   private plannerSubboxPct = 15;
@@ -1001,6 +1040,70 @@ export class PerfProfilerModal {
                 <tbody data-slot="bench-tbody"></tbody>
               </table>
             </div>
+
+            <div class="pp-section" data-section="svo-benchmark">
+              <div class="pp-toolbar">
+                <div>
+                  <div class="pp-section-title">Adaptive Spatial SVO LOD Benchmark</div>
+                  <div class="pp-section-sub" data-slot="svo-status-note">Measures octree construction, Rayon parallel brick voxelization, sparse VRAM compression, and 16-ray sightline traversal</div>
+                </div>
+                <div class="pp-btn-group">
+                  <button type="button" class="pp-btn" data-svo-depth="3"
+                    data-tip-title="Octree Max Depth 3" data-tip="Fast 128-cubed equivalent adaptive octree depth."
+                  >Depth 3</button>
+                  <button type="button" class="pp-btn is-active" data-svo-depth="4"
+                    data-tip-title="Octree Max Depth 4" data-tip="Standard 256-cubed equivalent adaptive octree depth."
+                  >Depth 4</button>
+                  <button type="button" class="pp-btn" data-svo-depth="5"
+                    data-tip-title="Octree Max Depth 5" data-tip="High-resolution 512-cubed equivalent adaptive octree depth."
+                  >Depth 5</button>
+                  <button type="button" class="pp-btn is-primary" data-action="run-svo-benchmark"
+                    data-tip-title="Run Adaptive Spatial SVO LOD Benchmark"
+                    data-tip="Executes POST /api/svo/benchmark on the active simulation snapshot to measure octree build time, Rayon brick throughput, sparse compression, and 16-ray traversal."
+                  >Run SVO Benchmark</button>
+                </div>
+              </div>
+
+              <div class="pp-kpi-grid">
+                <div class="pp-kpi">
+                  <span class="pp-kpi-label">Octree Build</span>
+                  <span class="pp-kpi-val" data-slot="svo-octree-ms">--</span>
+                  <span class="pp-kpi-sub" data-slot="svo-octree-sub">Run SVO benchmark to measure</span>
+                </div>
+                <div class="pp-kpi">
+                  <span class="pp-kpi-label">Parallel Brick Voxelization</span>
+                  <span class="pp-kpi-val" data-slot="svo-brick-mcells">--</span>
+                  <span class="pp-kpi-sub" data-slot="svo-brick-sub">Rayon ghost-apron bricks</span>
+                </div>
+                <div class="pp-kpi">
+                  <span class="pp-kpi-label">Sparse VRAM Compression</span>
+                  <span class="pp-kpi-val" data-slot="svo-compression">--</span>
+                  <span class="pp-kpi-sub" data-slot="svo-compression-sub">Dense vs. sparse footprint</span>
+                </div>
+                <div class="pp-kpi">
+                  <span class="pp-kpi-label">16-Ray Sightline Traversal</span>
+                  <span class="pp-kpi-val" data-slot="svo-ray-us">--</span>
+                  <span class="pp-kpi-sub" data-slot="svo-ray-sub">SVO vs. dense baseline</span>
+                </div>
+              </div>
+
+              <table class="pp-table" aria-label="Adaptive Spatial SVO benchmark breakdown">
+                <thead>
+                  <tr>
+                    <th>SVO Metric</th>
+                    <th class="num">Measured Value</th>
+                    <th>Comparison &amp; Telemetry Detail</th>
+                  </tr>
+                </thead>
+                <tbody data-slot="svo-tbody">
+                  <tr>
+                    <td><strong>Adaptive Octree &amp; Ghost-Apron Bricks</strong></td>
+                    <td class="num">--</td>
+                    <td style="color:var(--text-secondary);">Click "Run SVO Benchmark" to profile the active GasSnapshot on the Rust engine</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </section>
 
           <!-- TAB 3: Memory & Cache Breakdown -->
@@ -1219,6 +1322,21 @@ export class PerfProfilerModal {
 
     this.el.querySelector('[data-action="export-bench-csv"]')?.addEventListener('click', () => {
       this.exportBenchmarkCsv();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-svo-depth]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const depth = Number(btn.dataset.svoDepth || '4');
+        this.selectedSvoDepth = Number.isFinite(depth) ? Math.max(1, Math.min(5, depth)) : 4;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-svo-depth]').forEach((b) => {
+          b.classList.toggle('is-active', b === btn);
+        });
+        uisfx.play('click');
+      });
+    });
+
+    this.el.querySelector('[data-action="run-svo-benchmark"]')?.addEventListener('click', () => {
+      void this.runSvoBenchmark();
     });
 
     // Streaming HDF5 Planner controls
@@ -1598,6 +1716,139 @@ export class PerfProfilerModal {
             <td class="num" style="font-weight:700;color:var(--accent-text);">${st.speedup_x.toFixed(2)}x</td>
             <td class="num">${st.throughput_value.toFixed(2)} ${escapeHtml(st.throughput_unit)}</td>
             <td style="color:var(--text-secondary);font-size:11.5px;">${escapeHtml(st.detail)}</td>
+          </tr>`,
+        )
+        .join('');
+    }
+  }
+
+  private async runSvoBenchmark(): Promise<void> {
+    if (this.svoBenchRunning) return;
+    this.svoBenchRunning = true;
+    const runBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-svo-benchmark"]');
+    const noteEl = this.el.querySelector<HTMLElement>('[data-slot="svo-status-note"]');
+    if (runBtn) {
+      runBtn.disabled = true;
+      runBtn.textContent = 'Benchmarking SVO...';
+    }
+    if (noteEl) {
+      noteEl.textContent = `Running Depth ${this.selectedSvoDepth} octree build, Rayon brick voxelization, and 16-ray traversal...`;
+    }
+    uisfx.play('click');
+
+    try {
+      const res = await fetch(`${API_BASE}/api/svo/benchmark`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          max_depth: this.selectedSvoDepth,
+          brick_size: 16,
+          brick_count: 16,
+          ray_count: 16,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      this.svoBenchmark = (await res.json()) as SvoBenchmarkReport;
+      this.updateSvoBenchmarkDom();
+      void this.fetchTelemetry();
+      uisfx.play('select');
+      this.options.onNotify?.(
+        'SVO Benchmark Complete',
+        `${this.svoBenchmark.memory_compression_ratio.toFixed(1)}x compression | ${this.svoBenchmark.brick_mcells_per_sec.toFixed(2)} Mcells/s`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (noteEl) noteEl.textContent = `SVO benchmark failed: ${msg}`;
+      this.options.onNotify?.('SVO benchmark failed', msg);
+    } finally {
+      this.svoBenchRunning = false;
+      if (runBtn) {
+        runBtn.disabled = false;
+        runBtn.textContent = 'Run SVO Benchmark';
+      }
+    }
+  }
+
+  private updateSvoBenchmarkDom(): void {
+    const s = this.svoBenchmark;
+    if (!s) return;
+    const set = (slot: string, text: string) => {
+      const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      if (el) el.textContent = text;
+    };
+
+    const skipPct = s.empty_space_skip_fraction * 100;
+    const sourceClean = s.source_label.replace(/_/g, ' ');
+    const fieldClean = s.field.replace(/_/g, ' ');
+    const fmtRayTime = (us: number) =>
+      us >= 1000 ? `${(us / 1000).toFixed(1)} ms/ray` : `${us.toFixed(1)} \u00b5s/ray`;
+    const compLabel =
+      s.memory_compression_ratio >= 10
+        ? `${s.memory_compression_ratio.toFixed(1)}x`
+        : `${s.memory_compression_ratio.toFixed(2)}x`;
+
+    set('svo-octree-ms', `${s.octree_build_ms.toFixed(2)} ms`);
+    set(
+      'svo-octree-sub',
+      `${s.active_leaf_bricks.toLocaleString()} active leaves | ${s.total_nodes.toLocaleString()} nodes`,
+    );
+    set('svo-brick-mcells', `${s.brick_mcells_per_sec.toFixed(2)} Mcells/s`);
+    set(
+      'svo-brick-sub',
+      `${s.sampled_bricks} bricks in ${s.brick_build_ms.toFixed(2)} ms (${s.rayon_threads} threads)`,
+    );
+    set('svo-compression', compLabel);
+    set(
+      'svo-compression-sub',
+      `${s.svo_sparse_mb.toFixed(2)} MB sparse vs. ${s.dense_equivalent_mb.toFixed(1)} MB dense`,
+    );
+    set('svo-ray-us', fmtRayTime(s.sightline_traversal_us));
+    set(
+      'svo-ray-sub',
+      `Dense ${fmtRayTime(s.dense_traversal_us)} (${s.traversal_speedup_x.toFixed(1)}x speedup)`,
+    );
+    set(
+      'svo-status-note',
+      `${sourceClean} (${s.snapshot_cells.toLocaleString()} cells, field ${fieldClean}, Depth ${s.max_depth}, ${s.effective_uniform_dim}^3 equiv.) completed in ${s.total_elapsed_ms.toFixed(1)} ms`,
+    );
+
+    const tbody = this.el.querySelector<HTMLElement>('[data-slot="svo-tbody"]');
+    if (tbody) {
+      const rows = [
+        {
+          label: 'Octree Construction',
+          val: `${s.octree_build_ms.toFixed(2)} ms`,
+          detail: `Depth ${s.max_depth} (${s.effective_uniform_dim}^3 equivalent grid) | ${s.total_nodes.toLocaleString()} nodes, ${s.active_leaf_bricks.toLocaleString()} active leaves`,
+        },
+        {
+          label: 'Rayon Parallel Brick Voxelization',
+          val: `${s.brick_mcells_per_sec.toFixed(2)} Mcells/s`,
+          detail: `${s.sampled_bricks} ghost-apron bricks (${s.padded_brick_size}^3 = ${s.voxels_per_brick.toLocaleString()} voxels each, ${s.total_voxels_built.toLocaleString()} total) in ${s.brick_build_ms.toFixed(2)} ms`,
+        },
+        {
+          label: 'Sparse Memory Compression',
+          val: `${s.memory_compression_ratio.toFixed(2)}x`,
+          detail: `${s.svo_sparse_mb.toFixed(2)} MB sparse atlas vs. ${s.dense_equivalent_mb.toFixed(1)} MB uniform dense grid`,
+        },
+        {
+          label: 'Empty-Space Skipping',
+          val: `${skipPct.toFixed(1)}%`,
+          detail: `${s.empty_leaf_bricks.toLocaleString()} empty leaf octants skipped in O(1) out of ${s.total_leaf_bricks.toLocaleString()} total leaves`,
+        },
+        {
+          label: `${s.ray_count}-Ray Sightline Traversal`,
+          val: fmtRayTime(s.sightline_traversal_us),
+          detail: `SVO ${s.svo_voxel_samples.toLocaleString()} samples (${s.ray_nodes_skipped.toLocaleString()} empty nodes skipped) vs. dense ${fmtRayTime(s.dense_traversal_us)} | mean column diff ${(s.column_density_rel_diff * 100).toFixed(2)}%`,
+        },
+      ];
+
+      tbody.innerHTML = rows
+        .map(
+          (r) => `
+          <tr>
+            <td><strong>${escapeHtml(r.label)}</strong></td>
+            <td class="num" style="font-weight:700;color:var(--accent-text);">${escapeHtml(r.val)}</td>
+            <td style="color:var(--text-secondary);font-size:11.5px;">${escapeHtml(r.detail)}</td>
           </tr>`,
         )
         .join('');

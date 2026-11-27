@@ -180,6 +180,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/neutron-star/benchmarks",
         "/api/stellar-evo/benchmarks",
         "/api/project/templates",
+        "/api/cmb/benchmarks",
+        "/api/cosmo-evo/benchmarks",
         "/api/notebook/status",
         "/api/notebook/snippets",
         "/api/tng/cache",
@@ -365,6 +367,37 @@ async fn full_observatory_post_routes_contract() {
                 "params": { "preset": "m67" }
             }),
         ),
+        (
+            "/api/cmb/analyze",
+            json!({ "preset": "planck18_lcdm" }),
+        ),
+        (
+            "/api/cmb/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "planck18_lcdm" }
+            }),
+        ),
+        (
+            "/api/cosmo-evo/analyze",
+            json!({ "preset": "fire2_m12i_mw" }),
+        ),
+        (
+            "/api/cosmo-evo/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "fire2_m12i_mw" }
+            }),
+        ),
+        (
+            "/api/svo/benchmark",
+            json!({
+                "max_depth": 4,
+                "brick_size": 16,
+                "brick_count": 12,
+                "ray_count": 16
+            }),
+        ),
     ];
 
     for (uri, payload) in post_routes {
@@ -470,6 +503,11 @@ async fn observatory_security_and_error_contract_rejects_traversal_without_500()
             Method::POST,
             "/api/perf/hdf5-plan",
             Some(json!({ "path": "../../../etc/passwd" })),
+        ),
+        (
+            Method::POST,
+            "/api/cosmo-evo/scan-dir",
+            Some(json!({ "directory": "../../../etc" })),
         ),
         (
             Method::DELETE,
@@ -1295,6 +1333,406 @@ async fn wave60b_stellar_evo_gaia_seismo_full_contract() {
             "stellar-evo export missing filename for {fmt}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave61a_cmb_spectra_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave61a_cmb");
+
+    // 1. GET /api/cmb/benchmarks -> HTTP 200, 5 presets, Planck/ACT/SPT/BK18 bandpowers & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/cmb/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/cmb/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/cmb/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("cmb benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert!(
+        bm_val["planck18_tt"]
+            .as_array()
+            .expect("cmb benchmarks missing planck18_tt")
+            .len()
+            >= 25
+    );
+    assert!(
+        bm_val["bicep_keck_bk18_bb"]
+            .as_array()
+            .expect("cmb benchmarks missing bicep_keck_bk18_bb")
+            .len()
+            >= 9
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("cmb benchmarks missing bibtex_refs")
+            .len()
+            >= 9
+    );
+
+    // 2. POST /api/cmb/analyze -> finite theta_star_100, ell_a, ell_d, r_s_mpc, d_tt/d_te/d_ee/d_bb
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/cmb/analyze",
+        Some(json!({ "preset": "inflation_r003_bicep" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/cmb/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/cmb/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let geom = &an_val["geometry"];
+    let theta_star_100 = geom["hundred_theta_star"]
+        .as_f64()
+        .expect("missing geometry.hundred_theta_star");
+    let ell_a = geom["ell_a"].as_f64().expect("missing geometry.ell_a");
+    let ell_d = geom["ell_d_silk"]
+        .as_f64()
+        .expect("missing geometry.ell_d_silk");
+    let r_s_mpc = geom["r_s_star_mpc"]
+        .as_f64()
+        .expect("missing geometry.r_s_star_mpc");
+
+    assert!(
+        theta_star_100.is_finite() && theta_star_100 > 0.9 && theta_star_100 < 1.2,
+        "unexpected 100*theta_star={theta_star_100}"
+    );
+    assert!(
+        ell_a.is_finite() && ell_a > 250.0 && ell_a < 360.0,
+        "unexpected ell_a={ell_a}"
+    );
+    assert!(
+        ell_d.is_finite() && ell_d > 800.0 && ell_d < 3000.0,
+        "unexpected ell_d_silk={ell_d}"
+    );
+    assert!(
+        r_s_mpc.is_finite() && r_s_mpc > 120.0 && r_s_mpc < 170.0,
+        "unexpected r_s_star_mpc={r_s_mpc}"
+    );
+
+    let spectra = an_val["spectra"]
+        .as_array()
+        .expect("cmb analyze missing spectra array");
+    assert!(spectra.len() >= 300);
+    for (idx, pt) in spectra.iter().enumerate() {
+        let d_tt = pt["dl_tt_uk2"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("spectra[{idx}].dl_tt_uk2 missing"));
+        let d_te = pt["dl_te_uk2"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("spectra[{idx}].dl_te_uk2 missing"));
+        let d_ee = pt["dl_ee_uk2"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("spectra[{idx}].dl_ee_uk2 missing"));
+        let d_bb = pt["dl_bb_uk2"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("spectra[{idx}].dl_bb_uk2 missing"));
+        assert!(d_tt.is_finite() && d_tt >= 0.0, "invalid d_tt at [{idx}]: {d_tt}");
+        assert!(d_te.is_finite(), "invalid d_te at [{idx}]: {d_te}");
+        assert!(d_ee.is_finite() && d_ee >= 0.0, "invalid d_ee at [{idx}]: {d_ee}");
+        assert!(d_bb.is_finite() && d_bb >= 0.0, "invalid d_bb at [{idx}]: {d_bb}");
+    }
+
+    // 3. POST /api/cmb/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/cmb/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "planck18_lcdm" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/cmb/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/cmb/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("cmb export missing content string");
+        assert!(!content.trim().is_empty(), "empty cmb export content for {fmt}");
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "cmb export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "cmb export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave61b_cosmo_evolution_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave61b_cosmo_evo");
+
+    // 1. GET /api/cosmo-evo/benchmarks -> HTTP 200, 5 simulation presets, SHMR & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/cosmo-evo/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/cosmo-evo/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/cosmo-evo/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("cosmo-evo benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert!(
+        !bm_val["shmr_curve"]
+            .as_array()
+            .expect("cosmo-evo benchmarks missing shmr_curve")
+            .is_empty()
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("cosmo-evo benchmarks missing bibtex_refs")
+            .len()
+            >= 9
+    );
+
+    // 2. POST /api/cosmo-evo/analyze -> finite 90-epoch assembly, baryon closure < 1%, zero NaN/Inf
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/cosmo-evo/analyze",
+        Some(json!({ "preset": "fire2_m12i_mw" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/cosmo-evo/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/cosmo-evo/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let max_err = an_val["max_baryon_conservation_err"]
+        .as_f64()
+        .expect("missing max_baryon_conservation_err");
+    assert!(
+        max_err.is_finite() && max_err < 0.01,
+        "baryon closure error exceeded 1%: {max_err}"
+    );
+    let steps = an_val["steps"]
+        .as_array()
+        .expect("cosmo-evo analyze missing steps array");
+    assert_eq!(steps.len(), 90);
+    for (idx, step) in steps.iter().enumerate() {
+        let closure = step["baryon_closure_ratio"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("steps[{idx}].baryon_closure_ratio missing"));
+        let z = step["z"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("steps[{idx}].z missing"));
+        let m_vir = step["m_vir_msun"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("steps[{idx}].m_vir_msun missing"));
+        assert!(z.is_finite() && z >= 0.0, "invalid z at [{idx}]: {z}");
+        assert!(m_vir.is_finite() && m_vir > 0.0, "invalid m_vir at [{idx}]: {m_vir}");
+        assert!(
+            closure.is_finite() && (closure - 1.0).abs() < 0.01,
+            "baryon closure out of <1% tolerance at [{idx}]: {closure}"
+        );
+    }
+
+    // 3. POST /api/cosmo-evo/scan-dir -> rejects `..` traversal AND scans valid snapshot dir
+    for bad_dir in ["../../../etc", "/tmp/cgs_invalid/../secret", ""] {
+        let (status_bad, bad_val, _) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/cosmo-evo/scan-dir",
+            Some(json!({ "directory": bad_dir })),
+        )
+        .await;
+        assert_ne!(
+            status_bad,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scan-dir traversal probe {bad_dir:?} must never return 500"
+        );
+        assert_eq!(
+            status_bad,
+            StatusCode::BAD_REQUEST,
+            "scan-dir traversal probe {bad_dir:?} should return 400, got {status_bad}: {bad_val}"
+        );
+    }
+
+    let valid_scan_dir = cache_dir.join("mock_sim_sequence");
+    std::fs::create_dir_all(valid_scan_dir.join("snapdir_600")).unwrap();
+    std::fs::write(valid_scan_dir.join("snap_m50n512_143.hdf5"), vec![0u8; 512]).unwrap();
+    let (status_ok, scan_val, elapsed_scan) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/cosmo-evo/scan-dir",
+        Some(json!({ "directory": valid_scan_dir.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(
+        status_ok,
+        StatusCode::OK,
+        "POST /api/cosmo-evo/scan-dir valid dir failed: {scan_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/cosmo-evo/scan-dir", &scan_val, "$");
+    assert!(elapsed_scan < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(scan_val["matched_count"].as_u64(), Some(2));
+
+    // 4. POST /api/cosmo-evo/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/cosmo-evo/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "fire2_m12i_mw" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/cosmo-evo/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/cosmo-evo/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("cosmo-evo export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty cosmo-evo export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "cosmo-evo export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "cosmo-evo export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave62c_svo_benchmark_contract() {
+    let (app, cache_dir) = build_demo_app("wave62c_svo_bench");
+
+    let (status, val, elapsed_ms) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/svo/benchmark",
+        Some(json!({
+            "max_depth": 4,
+            "brick_size": 16,
+            "brick_count": 16,
+            "ray_count": 16
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "POST /api/svo/benchmark failed: {val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/svo/benchmark", &val, "$");
+    assert!(
+        elapsed_ms < MAX_ROUTE_LATENCY_MS,
+        "POST /api/svo/benchmark exceeded latency ceiling: {elapsed_ms:.1} ms"
+    );
+
+    let octree_build_ms = val["octree_build_ms"]
+        .as_f64()
+        .expect("missing octree_build_ms");
+    let brick_build_ms = val["brick_build_ms"]
+        .as_f64()
+        .expect("missing brick_build_ms");
+    let brick_mcells_per_sec = val["brick_mcells_per_sec"]
+        .as_f64()
+        .expect("missing brick_mcells_per_sec");
+    let active_leaf_bricks = val["active_leaf_bricks"]
+        .as_u64()
+        .expect("missing active_leaf_bricks");
+    let empty_skip = val["empty_space_skip_fraction"]
+        .as_f64()
+        .expect("missing empty_space_skip_fraction");
+    let dense_mb = val["dense_equivalent_mb"]
+        .as_f64()
+        .expect("missing dense_equivalent_mb");
+    let sparse_mb = val["svo_sparse_mb"]
+        .as_f64()
+        .expect("missing svo_sparse_mb");
+    let compression = val["memory_compression_ratio"]
+        .as_f64()
+        .expect("missing memory_compression_ratio");
+    let sightline_us = val["sightline_traversal_us"]
+        .as_f64()
+        .expect("missing sightline_traversal_us");
+    let dense_us = val["dense_traversal_us"]
+        .as_f64()
+        .expect("missing dense_traversal_us");
+
+    assert!(
+        octree_build_ms.is_finite() && octree_build_ms > 0.0,
+        "invalid octree_build_ms={octree_build_ms}"
+    );
+    assert!(
+        brick_build_ms.is_finite() && brick_build_ms > 0.0,
+        "invalid brick_build_ms={brick_build_ms}"
+    );
+    assert!(
+        brick_mcells_per_sec.is_finite() && brick_mcells_per_sec > 0.0,
+        "invalid brick_mcells_per_sec={brick_mcells_per_sec}"
+    );
+    assert!(active_leaf_bricks >= 1, "expected >= 1 active leaf brick");
+    assert!(
+        empty_skip.is_finite() && (0.0..=1.0).contains(&empty_skip),
+        "empty_space_skip_fraction out of [0, 1]: {empty_skip}"
+    );
+    assert!(dense_mb.is_finite() && dense_mb > 0.0);
+    assert!(sparse_mb.is_finite() && sparse_mb > 0.0);
+    assert!(
+        compression.is_finite() && compression >= 1.0,
+        "memory_compression_ratio must be >= 1.0, got {compression}"
+    );
+    assert!(
+        sightline_us.is_finite() && sightline_us > 0.0,
+        "invalid sightline_traversal_us={sightline_us}"
+    );
+    assert!(
+        dense_us.is_finite() && dense_us > 0.0,
+        "invalid dense_traversal_us={dense_us}"
+    );
+    assert_eq!(val["ray_count"].as_u64(), Some(16));
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

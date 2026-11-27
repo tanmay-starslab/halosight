@@ -1,0 +1,416 @@
+/**
+ * Pure `.cgsproj.json` project bundle schema definitions, sanitization,
+ * serialization round-trip, and deep-link fallback helpers.
+ *
+ * Zero DOM dependencies so these helpers are shared cleanly between
+ * `ProjectBundleModal.ts` and Node-executed frontend unit tests.
+ */
+
+import type { ColormapId, FieldId, ThemeMode, UiMode } from '../types';
+import {
+  formatDeepLinkQuery,
+  normalizeDeepLinkLabId,
+  normalizeDeepLinkLayer,
+} from './deepLinks';
+
+export const CGS_PROJECT_SCHEMA_VERSION = '1.0.0';
+
+export interface ProjectDatasetSpec {
+  id: string;
+  simulation_code: string;
+  halo_id: string;
+  redshift: number;
+}
+
+export interface ProjectViewportSpec {
+  layer: string;
+  palette: string;
+  stretch: string;
+  azimuth_deg: number;
+  elevation_deg: number;
+  zoom_kpc: number;
+  adaptive_svo_enabled: boolean;
+}
+
+export interface ProjectSightlineSpec {
+  enabled: boolean;
+  impact_kpc: number;
+  angle_deg: number;
+  ions: string[];
+}
+
+export interface ProjectActiveLabSpec {
+  lab_id: string;
+  preset_id?: string | null;
+}
+
+export interface CgsProjectBundle {
+  schema_version: string;
+  app_version: string;
+  title: string;
+  author: string;
+  notes: string;
+  created_utc: string;
+  ui_mode: string;
+  theme: string;
+  dataset: ProjectDatasetSpec;
+  viewport: ProjectViewportSpec;
+  sightline: ProjectSightlineSpec;
+  active_lab?: ProjectActiveLabSpec | null;
+  tags: string[];
+  fingerprint: string;
+}
+
+export interface ProjectReproducibilityCard {
+  fingerprint: string;
+  short_fnv1a: string;
+  methods_text: string;
+  bibtex: string;
+  markdown: string;
+  suite_citation_key: string;
+}
+
+export interface ProjectValidationReport {
+  valid: boolean;
+  schema_compatible: boolean;
+  fingerprint_verified: boolean;
+  fingerprint_status: string;
+  tamper_detected: boolean;
+  computed_fingerprint: string;
+  short_fnv1a: string;
+  deep_link_query: string;
+  errors: string[];
+  warnings: string[];
+  normalized: CgsProjectBundle;
+  reproducibility: ProjectReproducibilityCard;
+}
+
+export interface ProjectTemplateEntry {
+  template_id: string;
+  name: string;
+  category: string;
+  scale_badge: string;
+  summary: string;
+  deep_link_query: string;
+  bundle: CgsProjectBundle;
+}
+
+export const VALID_STRETCH_MODES: ReadonlySet<string> = new Set([
+  'log',
+  'asinh',
+  'linear',
+  'sqrt',
+]);
+
+export function isValidColormapId(v: string): v is ColormapId {
+  return (
+    v === 'inferno' ||
+    v === 'viridis' ||
+    v === 'plasma' ||
+    v === 'magma' ||
+    v === 'cividis' ||
+    v === 'tng_dusk' ||
+    v === 'ice' ||
+    v === 'coolwarm' ||
+    v === 'grayscale'
+  );
+}
+
+export function isValidFieldId(v: string): v is FieldId {
+  return (
+    v === 'nH' ||
+    v === 'T' ||
+    v === 'Z' ||
+    v === 'Pth' ||
+    v === 'K' ||
+    v === 'EM' ||
+    v === 'tcool' ||
+    v === 'Mach' ||
+    v === 'HI' ||
+    v === 'MgII' ||
+    v === 'CIV' ||
+    v === 'OVI' ||
+    v === 'NeVIII' ||
+    v === 'OVII' ||
+    v === 'OVIII'
+  );
+}
+
+export function isValidThemeMode(v: string): v is ThemeMode {
+  return v === 'dark' || v === 'light';
+}
+
+export function isValidUiMode(v: string): v is UiMode {
+  return v === 'explorer' || v === 'research';
+}
+
+/** Generate a safe ASCII filename slug from a project title for `.cgsproj.json` export. */
+export function buildProjectSlug(title: string, fallback = 'cosmic-gas-project'): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 42);
+  return slug || fallback;
+}
+
+/** Build a canonical `?mode=...` deep-link query from a project bundle without server access. */
+export function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
+  const mode: UiMode = isValidUiMode(bundle.ui_mode) ? bundle.ui_mode : 'research';
+  const theme: ThemeMode = isValidThemeMode(bundle.theme) ? bundle.theme : 'dark';
+  const layer = normalizeDeepLinkLayer(bundle.viewport?.layer) ?? 'OVI';
+  const palette: ColormapId = isValidColormapId(bundle.viewport?.palette)
+    ? bundle.viewport.palette
+    : 'inferno';
+  const dataset = bundle.dataset?.id?.trim() || undefined;
+  const lab = normalizeDeepLinkLabId(bundle.active_lab?.lab_id) ?? undefined;
+  const preset = lab ? bundle.active_lab?.preset_id?.trim() || undefined : undefined;
+
+  return formatDeepLinkQuery({
+    mode,
+    theme,
+    layer,
+    palette,
+    dataset,
+    lab,
+    preset,
+  });
+}
+
+function cleanText(raw: unknown, fallback: string, maxLen: number): string {
+  if (typeof raw !== 'string') return fallback;
+  const stripped = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  if (!stripped) return fallback;
+  return stripped.slice(0, maxLen);
+}
+
+function clampFinite(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  fieldLabel: string,
+  warnings: string[],
+): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) {
+    if (raw !== undefined && raw !== null) {
+      warnings.push(`${fieldLabel} was non-finite and reset to ${fallback}`);
+    }
+    return fallback;
+  }
+  const clamped = Math.max(min, Math.min(max, n));
+  if (clamped !== n) {
+    warnings.push(`${fieldLabel} clamped from ${n} to ${clamped}`);
+  }
+  return clamped;
+}
+
+export interface SanitizedProjectBundleResult {
+  bundle: CgsProjectBundle;
+  warnings: string[];
+}
+
+/**
+ * Sanitize and normalize an untrusted `.cgsproj.json` payload into a strict,
+ * finite, schema-compatible `CgsProjectBundle`.
+ */
+export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResult {
+  const warnings: string[] = [];
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawDataset =
+    obj.dataset && typeof obj.dataset === 'object'
+      ? (obj.dataset as Record<string, unknown>)
+      : {};
+  const rawViewport =
+    obj.viewport && typeof obj.viewport === 'object'
+      ? (obj.viewport as Record<string, unknown>)
+      : {};
+  const rawSightline =
+    obj.sightline && typeof obj.sightline === 'object'
+      ? (obj.sightline as Record<string, unknown>)
+      : {};
+  const rawLab =
+    obj.active_lab && typeof obj.active_lab === 'object'
+      ? (obj.active_lab as Record<string, unknown>)
+      : null;
+
+  const rawMode = typeof obj.ui_mode === 'string' ? obj.ui_mode.trim().toLowerCase() : '';
+  let ui_mode: UiMode = 'research';
+  if (isValidUiMode(rawMode)) {
+    ui_mode = rawMode;
+  } else if (rawMode) {
+    warnings.push(`Unsupported ui_mode "${rawMode}" defaulted to "research"`);
+  }
+
+  const rawTheme = typeof obj.theme === 'string' ? obj.theme.trim().toLowerCase() : '';
+  let theme: ThemeMode = 'dark';
+  if (isValidThemeMode(rawTheme)) {
+    theme = rawTheme;
+  } else if (rawTheme) {
+    warnings.push(`Unsupported theme "${rawTheme}" defaulted to "dark"`);
+  }
+
+  const rawLayer = typeof rawViewport.layer === 'string' ? rawViewport.layer.trim() : '';
+  const normalizedLayer = normalizeDeepLinkLayer(rawLayer);
+  const layer = normalizedLayer ?? 'OVI';
+  if (rawLayer && !normalizedLayer) {
+    warnings.push(`Unsupported viewport layer "${rawLayer}" defaulted to "OVI"`);
+  }
+
+  const rawPalette =
+    typeof rawViewport.palette === 'string' ? rawViewport.palette.trim().toLowerCase() : '';
+  let palette: ColormapId = 'inferno';
+  if (isValidColormapId(rawPalette)) {
+    palette = rawPalette;
+  } else if (rawPalette) {
+    warnings.push(`Unsupported viewport palette "${rawPalette}" defaulted to "inferno"`);
+  }
+
+  const rawStretch =
+    typeof rawViewport.stretch === 'string' ? rawViewport.stretch.trim().toLowerCase() : '';
+  let stretch = 'log';
+  if (VALID_STRETCH_MODES.has(rawStretch)) {
+    stretch = rawStretch;
+  } else if (rawStretch) {
+    warnings.push(`Unsupported viewport stretch "${rawStretch}" defaulted to "log"`);
+  }
+
+  const ionsRaw = Array.isArray(rawSightline.ions) ? rawSightline.ions : [];
+  const ionsSet = new Set<string>();
+  for (const item of ionsRaw) {
+    if (typeof item !== 'string') continue;
+    const token = item.trim();
+    if (/^[A-Za-z0-9_+-]{1,16}$/.test(token)) {
+      ionsSet.add(token);
+      if (ionsSet.size >= 16) break;
+    }
+  }
+
+  const tagsRaw = Array.isArray(obj.tags) ? obj.tags : [];
+  const tagsSet = new Set<string>();
+  for (const item of tagsRaw) {
+    if (typeof item !== 'string') continue;
+    const tag = cleanText(item, '', 32);
+    if (tag) {
+      tagsSet.add(tag);
+      if (tagsSet.size >= 12) break;
+    }
+  }
+
+  let active_lab: ProjectActiveLabSpec | null = null;
+  if (rawLab) {
+    const rawLabId = typeof rawLab.lab_id === 'string' ? rawLab.lab_id.trim() : '';
+    const normLab = normalizeDeepLinkLabId(rawLabId);
+    if (normLab) {
+      const rawPreset = typeof rawLab.preset_id === 'string' ? rawLab.preset_id.trim() : '';
+      const validPreset = rawPreset && /^[A-Za-z0-9._-]+$/.test(rawPreset) ? rawPreset : null;
+      active_lab = { lab_id: normLab, preset_id: validPreset };
+    } else if (rawLabId) {
+      warnings.push(`Unsupported active_lab.lab_id "${rawLabId}" cleared`);
+    }
+  }
+
+  const fingerprintRaw = typeof obj.fingerprint === 'string' ? obj.fingerprint.trim() : '';
+  const fingerprint = /^[a-fA-F0-9]{16,128}$/.test(fingerprintRaw)
+    ? fingerprintRaw.toLowerCase()
+    : '';
+
+  const bundle: CgsProjectBundle = {
+    schema_version: cleanText(obj.schema_version, CGS_PROJECT_SCHEMA_VERSION, 24),
+    app_version: cleanText(obj.app_version, '0.6.0', 24),
+    title: cleanText(obj.title, 'Untitled Cosmic Gas Studio Project', 120),
+    author: cleanText(obj.author, '', 80),
+    notes: cleanText(obj.notes, '', 1000),
+    created_utc: cleanText(obj.created_utc, new Date(0).toISOString(), 40),
+    ui_mode,
+    theme,
+    dataset: {
+      id: cleanText(rawDataset.id, 'native-tng50-472', 80),
+      simulation_code: cleanText(rawDataset.simulation_code, 'TNG50-1', 48),
+      halo_id: cleanText(rawDataset.halo_id, 'Subhalo 472', 64),
+      redshift: clampFinite(rawDataset.redshift, 0.0, 0.0, 20.0, 'dataset.redshift', warnings),
+    },
+    viewport: {
+      layer,
+      palette,
+      stretch,
+      azimuth_deg: clampFinite(
+        rawViewport.azimuth_deg,
+        35.0,
+        -360.0,
+        360.0,
+        'viewport.azimuth_deg',
+        warnings,
+      ),
+      elevation_deg: clampFinite(
+        rawViewport.elevation_deg,
+        22.0,
+        -89.0,
+        89.0,
+        'viewport.elevation_deg',
+        warnings,
+      ),
+      zoom_kpc: clampFinite(
+        rawViewport.zoom_kpc,
+        240.0,
+        0.01,
+        100000.0,
+        'viewport.zoom_kpc',
+        warnings,
+      ),
+      adaptive_svo_enabled: Boolean(rawViewport.adaptive_svo_enabled),
+    },
+    sightline: {
+      enabled: Boolean(rawSightline.enabled),
+      impact_kpc: clampFinite(
+        rawSightline.impact_kpc,
+        45.0,
+        0.0,
+        5000.0,
+        'sightline.impact_kpc',
+        warnings,
+      ),
+      angle_deg: clampFinite(
+        rawSightline.angle_deg,
+        0.0,
+        -360.0,
+        360.0,
+        'sightline.angle_deg',
+        warnings,
+      ),
+      ions: Array.from(ionsSet),
+    },
+    active_lab,
+    tags: Array.from(tagsSet),
+    fingerprint,
+  };
+
+  return { bundle, warnings };
+}
+
+/** Serialize a `CgsProjectBundle` cleanly to pretty-printed `.cgsproj.json` text. */
+export function serializeProjectBundle(bundle: CgsProjectBundle): string {
+  const { bundle: clean } = sanitizeProjectBundle(bundle);
+  return `${JSON.stringify(clean, null, 2)}\n`;
+}
+
+/** Parse and sanitize `.cgsproj.json` text, returning either a validated bundle or an error string. */
+export function parseProjectBundleJson(
+  rawJson: string,
+): { ok: true; bundle: CgsProjectBundle; warnings: string[] } | { ok: false; error: string } {
+  if (typeof rawJson !== 'string' || !rawJson.trim()) {
+    return { ok: false, error: 'Project bundle JSON is empty' };
+  }
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Project bundle root must be a JSON object' };
+    }
+    const { bundle, warnings } = sanitizeProjectBundle(parsed);
+    return { ok: true, bundle, warnings };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `Invalid JSON: ${msg}` };
+  }
+}

@@ -18,8 +18,9 @@ use axum::{
     Json,
 };
 use cgs_core::adaptive_svo::{
-    AdaptiveSvo, AdaptiveSvoConfig, CameraFrustum, RefinementHotspot, RefinementMode, SightlineRay,
-    SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, WireframeBrick3D, BRICK_VRAM_BYTES_PER_VOXEL,
+    run_svo_benchmark, AdaptiveSvo, AdaptiveSvoConfig, CameraFrustum, RefinementHotspot,
+    RefinementMode, SightlineRay, SliceBrickBox, SvoBenchmarkConfig, SvoLevelStat,
+    SvoMidplaneSlice, WireframeBrick3D, BRICK_VRAM_BYTES_PER_VOXEL,
 };
 use cgs_core::volume::VolumeField;
 use serde::{Deserialize, Serialize};
@@ -671,9 +672,97 @@ pub async fn svo_bricks_handler(
     (StatusCode::OK, Json(resp)).into_response()
 }
 
+/// Request payload for `POST /api/svo/benchmark` (Wave 62C).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SvoBenchmarkRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size_kpc: Option<f64>,
+    #[serde(default = "default_field_name")]
+    pub field: String,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u8,
+    #[serde(default = "default_brick_size")]
+    pub brick_size: usize,
+    #[serde(default = "default_benchmark_brick_count")]
+    pub brick_count: usize,
+    #[serde(default = "default_benchmark_ray_count")]
+    pub ray_count: usize,
+    #[serde(default = "default_h_alpha")]
+    pub h_alpha: f64,
+    #[serde(default = "default_grad_threshold")]
+    pub grad_threshold: f64,
+}
+
+fn default_benchmark_brick_count() -> usize {
+    16
+}
+
+fn default_benchmark_ray_count() -> usize {
+    16
+}
+
+/// `POST /api/svo/benchmark` — Run a deterministic Adaptive Spatial SVO micro-benchmark
+/// (octree build, Rayon-parallel brick voxelization, sparse VRAM compression, and 16-ray
+/// sightline traversal vs. dense equivalence) on the active loaded `GasSnapshot`.
+pub async fn svo_benchmark_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SvoBenchmarkRequest>,
+) -> Response {
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Unknown SVO benchmark field '{}'", req.field) })),
+        )
+            .into_response();
+    };
+    if matches!(field, VolumeField::StarsGri) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "SVO benchmark requires a scalar gas field (e.g., nH, T, Z, OVI)" })),
+        )
+            .into_response();
+    }
+
+    let loaded = resolve_svo_snapshot(
+        &state,
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    );
+
+    let cfg = SvoBenchmarkConfig {
+        field,
+        max_depth: req.max_depth.clamp(1, 5),
+        brick_size: if req.brick_size <= 8 { 8 } else { 16 },
+        brick_count: req.brick_count.clamp(1, 32),
+        ray_count: req.ray_count.clamp(4, 64),
+        h_alpha: req.h_alpha.clamp(0.1, 4.0),
+        grad_threshold: req.grad_threshold.clamp(0.05, 3.0),
+    };
+
+    let result =
+        tokio::task::spawn_blocking(move || run_svo_benchmark(&loaded.snapshot, cfg)).await;
+    match result {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("SVO benchmark task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SvoBricksResponse, SvoManifestResponse};
+    use cgs_core::adaptive_svo::SvoBenchmarkReport;
     use crate::{build_router, AppState};
     use axum::{
         body::Body,
@@ -853,5 +942,49 @@ mod tests {
             wide.frustum_visible_bricks
         );
         assert!(narrow.frustum_culled_bricks > 0);
+    }
+
+    #[tokio::test]
+    async fn svo_benchmark_endpoint_returns_200_and_finite_metrics() {
+        let app = build_router(test_state());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/svo/benchmark")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "max_depth": 4,
+                            "brick_size": 16,
+                            "brick_count": 12,
+                            "ray_count": 16
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_no_nan_or_inf(&val);
+        let report: SvoBenchmarkReport = serde_json::from_value(val).unwrap();
+        assert!(report.octree_build_ms > 0.0);
+        assert!(report.brick_build_ms > 0.0);
+        assert!(report.brick_mcells_per_sec > 0.0);
+        assert!(report.active_leaf_bricks > 0);
+        assert!(report.sampled_bricks > 0 && report.sampled_bricks <= 12);
+        assert!(
+            report.empty_space_skip_fraction >= 0.0 && report.empty_space_skip_fraction <= 1.0
+        );
+        assert!(report.dense_equivalent_mb > 0.0);
+        assert!(report.svo_sparse_mb > 0.0);
+        assert!(report.memory_compression_ratio >= 1.0);
+        assert_eq!(report.ray_count, 16);
+        assert!(report.sightline_traversal_us > 0.0);
+        assert!(report.dense_traversal_us > 0.0);
     }
 }

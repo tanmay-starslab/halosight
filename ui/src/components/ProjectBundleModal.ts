@@ -1,90 +1,40 @@
 import { API_BASE } from '../api/client';
 import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
+import {
+  buildLocalFallbackQuery,
+  buildProjectSlug,
+  type CgsProjectBundle,
+  isValidColormapId,
+  isValidFieldId,
+  isValidThemeMode,
+  isValidUiMode,
+  type ProjectActiveLabSpec,
+  type ProjectDatasetSpec,
+  type ProjectReproducibilityCard,
+  type ProjectSightlineSpec,
+  type ProjectTemplateEntry,
+  type ProjectValidationReport,
+  type ProjectViewportSpec,
+} from '../lib/projectBundle';
 import { store } from '../state/store';
-import type { ColormapId, FieldId, ThemeMode, UiMode } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
-export interface ProjectDatasetSpec {
-  id: string;
-  simulation_code: string;
-  halo_id: string;
-  redshift: number;
-}
-
-export interface ProjectViewportSpec {
-  layer: string;
-  palette: string;
-  stretch: string;
-  azimuth_deg: number;
-  elevation_deg: number;
-  zoom_kpc: number;
-  adaptive_svo_enabled: boolean;
-}
-
-export interface ProjectSightlineSpec {
-  enabled: boolean;
-  impact_kpc: number;
-  angle_deg: number;
-  ions: string[];
-}
-
-export interface ProjectActiveLabSpec {
-  lab_id: string;
-  preset_id?: string | null;
-}
-
-export interface CgsProjectBundle {
-  schema_version: string;
-  app_version: string;
-  title: string;
-  author: string;
-  notes: string;
-  created_utc: string;
-  ui_mode: string;
-  theme: string;
-  dataset: ProjectDatasetSpec;
-  viewport: ProjectViewportSpec;
-  sightline: ProjectSightlineSpec;
-  active_lab?: ProjectActiveLabSpec | null;
-  tags: string[];
-  fingerprint: string;
-}
-
-export interface ProjectReproducibilityCard {
-  fingerprint: string;
-  short_fnv1a: string;
-  methods_text: string;
-  bibtex: string;
-  markdown: string;
-  suite_citation_key: string;
-}
-
-export interface ProjectValidationReport {
-  valid: boolean;
-  schema_compatible: boolean;
-  fingerprint_verified: boolean;
-  fingerprint_status: string;
-  tamper_detected: boolean;
-  computed_fingerprint: string;
-  short_fnv1a: string;
-  deep_link_query: string;
-  errors: string[];
-  warnings: string[];
-  normalized: CgsProjectBundle;
-  reproducibility: ProjectReproducibilityCard;
-}
-
-export interface ProjectTemplateEntry {
-  template_id: string;
-  name: string;
-  category: string;
-  scale_badge: string;
-  summary: string;
-  deep_link_query: string;
-  bundle: CgsProjectBundle;
-}
+export {
+  isValidColormapId,
+  isValidFieldId,
+  isValidThemeMode,
+  isValidUiMode,
+  type CgsProjectBundle,
+  type ProjectActiveLabSpec,
+  type ProjectDatasetSpec,
+  type ProjectReproducibilityCard,
+  type ProjectSightlineSpec,
+  type ProjectTemplateEntry,
+  type ProjectValidationReport,
+  type ProjectViewportSpec,
+};
 
 interface RecentProjectRecord {
   savedAtUtc: string;
@@ -204,22 +154,6 @@ function buildAbsoluteDeepLink(query: string): string {
       : 'http://127.0.0.1:8795';
   const pathname = window.location.pathname || '/';
   return `${origin}${pathname}${cleanQuery}`;
-}
-
-function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
-  const sp = new URLSearchParams();
-  sp.set('mode', bundle.ui_mode || 'research');
-  sp.set('theme', bundle.theme || 'dark');
-  sp.set('layer', bundle.viewport.layer || 'OVI');
-  sp.set('palette', bundle.viewport.palette || 'inferno');
-  if (bundle.dataset.id) sp.set('dataset', bundle.dataset.id);
-  if (bundle.active_lab?.lab_id) {
-    sp.set('lab', bundle.active_lab.lab_id);
-    if (bundle.active_lab.preset_id) {
-      sp.set('preset', bundle.active_lab.preset_id);
-    }
-  }
-  return `?${sp.toString()}`;
 }
 
 function triggerFileDownload(filename: string, content: string, mime = 'application/json'): void {
@@ -1466,11 +1400,7 @@ export class ProjectBundleModal {
   private async downloadCurrentBundle(): Promise<void> {
     const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
-    const slug = bundle.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 42) || 'cosmic-gas-project';
+    const slug = buildProjectSlug(bundle.title, 'cosmic-gas-project');
     triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(bundle, null, 2)}\n`, 'application/json');
     this.setStatus(
       'ok',
@@ -1699,12 +1629,7 @@ export class ProjectBundleModal {
         const rec = this.recentProjects[idx];
         if (!rec) return;
         uisfx.play('click');
-        const slug =
-          rec.bundle.title
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 42) || 'saved-project';
+        const slug = buildProjectSlug(rec.bundle.title, 'saved-project');
         triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(rec.bundle, null, 2)}\n`);
         this.opts.onNotify?.('Exported saved project', `${slug}.cgsproj.json`);
       });
@@ -1771,46 +1696,4 @@ export function resolveCatalogObjectById(id: string | null | undefined) {
     all.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
     null
   );
-}
-
-export function isValidColormapId(v: string): v is ColormapId {
-  return (
-    v === 'inferno' ||
-    v === 'viridis' ||
-    v === 'plasma' ||
-    v === 'magma' ||
-    v === 'cividis' ||
-    v === 'tng_dusk' ||
-    v === 'ice' ||
-    v === 'coolwarm' ||
-    v === 'grayscale'
-  );
-}
-
-export function isValidFieldId(v: string): v is FieldId {
-  return (
-    v === 'nH' ||
-    v === 'T' ||
-    v === 'Z' ||
-    v === 'Pth' ||
-    v === 'K' ||
-    v === 'EM' ||
-    v === 'tcool' ||
-    v === 'Mach' ||
-    v === 'HI' ||
-    v === 'MgII' ||
-    v === 'CIV' ||
-    v === 'OVI' ||
-    v === 'NeVIII' ||
-    v === 'OVII' ||
-    v === 'OVIII'
-  );
-}
-
-export function isValidThemeMode(v: string): v is ThemeMode {
-  return v === 'dark' || v === 'light';
-}
-
-export function isValidUiMode(v: string): v is UiMode {
-  return v === 'explorer' || v === 'research';
 }

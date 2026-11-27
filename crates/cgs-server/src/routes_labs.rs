@@ -654,6 +654,7 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/volume/svo-bricks",
             post(svo_api::svo_bricks_handler),
         )
+        .route("/api/svo/benchmark", post(svo_api::svo_benchmark_handler))
         .route(
             "/api/compare/multisim",
             post(compare_api::multisim_compare_handler),
