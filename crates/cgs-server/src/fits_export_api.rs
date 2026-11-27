@@ -1,0 +1,633 @@
+//! Wave 65A (Issue #288): Pure-Rust Standard FITS 4.0 WCS 2D/3D Export API (`cgs-server`).
+//!
+//! Endpoints:
+//! - `POST /api/export/fits-2d`: Renders a 2D projected physical map (`nx × ny`, default `128×128`,
+//!   max `512×512`) of any supported gas/ion/X-ray field (`nH`, `T`, `Z`, `OVI`, `MgII`, `HI`,
+//!   `CIV`, `Xray`, TEMET thermodynamic fields, or client-inspected 2D observatory arrays) along
+//!   axis (`x`, `y`, `z`) on the active `GasSnapshot`, serializes a standards-compliant FITS 4.0
+//!   Primary HDU with physical kpc WCS headers, and streams `application/fits`.
+//! - `POST /api/export/fits-cube`: Voxelizes a 3D datacube (`grid_n^3`, default `48`, max `128`)
+//!   on the active `GasSnapshot`, serializes a standards-compliant 3D FITS 4.0 (`NAXIS = 3`) cube
+//!   with physical kpc WCS headers, and streams `application/fits`.
+
+use crate::{routes_spectra::resolve_snapshot_or_default, AppState};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    fits_export::{
+        fits_simcode_label, project_snapshot_2d_fits_field, write_fits_2d, write_fits_3d,
+        Fits2DField, FitsProjectionAxis, FitsWcsMetadata, FITS_BLOCK_BYTES,
+    },
+    volume::{voxelize_cube, VolumeField, VolumeRequest},
+};
+use serde::Deserialize;
+
+fn sanitize_slug(raw: &str) -> String {
+    let slug: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "map".to_string()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+/// Request payload for `POST /api/export/fits-2d`.
+#[derive(Debug, Deserialize)]
+pub struct FitsExport2DRequest {
+    /// Physical field name (`nH`, `T`, `Z`, `OVI`, `MgII`, `HI`, `CIV`, `Xray`, etc.).
+    #[serde(default, alias = "layer")]
+    pub field: Option<String>,
+    /// Projection line-of-sight axis (`"x"`, `"y"`, `"z"`; default `"z"`).
+    #[serde(default)]
+    pub axis: Option<String>,
+    /// Image width (`NAXIS1`, default `128`, clamped `16..=512`).
+    #[serde(default)]
+    pub nx: Option<usize>,
+    /// Image height (`NAXIS2`, default `128`, clamped `16..=512`).
+    #[serde(default)]
+    pub ny: Option<usize>,
+    /// Optional square size fallback when `nx`/`ny` are omitted.
+    #[serde(default)]
+    pub size: Option<usize>,
+    /// Optional physical half-extent in kpc (defaults to active snapshot half-box).
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    /// Optional projection center in kpc.
+    #[serde(default)]
+    pub center_kpc: Option<[f64; 3]>,
+    /// Optional redshift override.
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    /// Optional catalog object parameters.
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    /// Optional direct 2D pixel array supplied by `Observatory2DInspector` (length `nx * ny`).
+    #[serde(default)]
+    pub values: Option<Vec<Option<f32>>>,
+    /// Optional explicit physical unit (`BUNIT`) when exporting client-supplied 2D arrays.
+    #[serde(default)]
+    pub bunit: Option<String>,
+    /// Optional explicit object / map title (`OBJECT`) when exporting client-supplied 2D arrays.
+    #[serde(default)]
+    pub object_label: Option<String>,
+}
+
+/// Request payload for `POST /api/export/fits-cube`.
+#[derive(Debug, Deserialize)]
+pub struct FitsExportCubeRequest {
+    /// Physical field name (`nH`, `T`, `Z`, `OVI`, `MgII`, `HI`, `CIV`, `Xray`, etc.).
+    #[serde(default, alias = "layer")]
+    pub field: Option<String>,
+    /// Cubic voxel resolution `N` (`NAXIS1 = NAXIS2 = NAXIS3 = N`, default `48`, clamped `8..=128`).
+    #[serde(default, alias = "resolution")]
+    pub grid_n: Option<usize>,
+    /// Optional physical half-extent in kpc (defaults to active snapshot half-box).
+    #[serde(default, alias = "half_width_kpc")]
+    pub half_extent_kpc: Option<f64>,
+    /// Optional cube center in kpc.
+    #[serde(default)]
+    pub center_kpc: Option<[f64; 3]>,
+    /// Optional redshift override.
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    /// Optional catalog object parameters.
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+fn build_fits_response(fits_bytes: Vec<u8>, filename: &str, shape_header: &str) -> Response {
+    let blocks = fits_bytes.len() / FITS_BLOCK_BYTES;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/fits"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(shape_header) {
+        headers.insert("x-cgs-fits-shape", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&blocks.to_string()) {
+        headers.insert("x-cgs-fits-blocks", val);
+    }
+    (StatusCode::OK, headers, fits_bytes).into_response()
+}
+
+/// `POST /api/export/fits-2d` — Render 2D projected map (or wrap inspected 2D map) as FITS 4.0 WCS.
+pub async fn export_fits_2d_handler(
+    State(state): State<AppState>,
+    Json(req): Json<FitsExport2DRequest>,
+) -> Response {
+    // Fast path: Observatory2DInspector exporting an inspected 2D array directly with WCS metadata
+    if let Some(raw_vals) = req.values {
+        let nx = req.nx.or(req.size).unwrap_or(0);
+        let ny = req.ny.or(req.size).unwrap_or(0);
+        if nx == 0 || ny == 0 || nx > 2048 || ny > 2048 || raw_vals.len() != nx * ny {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Invalid 2D array dimensions ({nx}x{ny}) for {} values",
+                        raw_vals.len()
+                    )
+                })),
+            )
+                .into_response();
+        }
+        let layer_raw = req
+            .field
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("observatory_2d")
+            .to_string();
+        let object_label = req
+            .object_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&layer_raw)
+            .to_string();
+        let bunit = req
+            .bunit
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("dimensionless")
+            .to_string();
+        let half_kpc = req
+            .half_extent_kpc
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(100.0);
+        let redshift = req.redshift.filter(|z| z.is_finite()).unwrap_or(0.0);
+        let slug = sanitize_slug(&layer_raw);
+
+        let res = tokio::task::spawn_blocking(move || {
+            let pixels: Vec<f32> = raw_vals
+                .into_iter()
+                .map(|opt| opt.filter(|v| v.is_finite()).unwrap_or(f32::NAN))
+                .collect();
+            let mut meta = FitsWcsMetadata::physical_kpc_2d(
+                object_label,
+                layer_raw,
+                bunit,
+                "CosmicGasStudio",
+                nx,
+                ny,
+                half_kpc,
+                half_kpc,
+                [0.0, 0.0],
+                ["X-KPC", "Y-KPC"],
+                redshift,
+            );
+            meta.comments
+                .push("Exported from Cosmic Gas Studio 2D Observatory Inspector".to_string());
+            meta.history
+                .push("FITS 4.0 Primary HDU generated by cgs-core::fits_export".to_string());
+            write_fits_2d(&pixels, nx, ny, &meta)
+        })
+        .await;
+
+        return match res {
+            Ok(Ok(bytes)) => {
+                build_fits_response(bytes, &format!("cgs_{slug}_2d.fits"), &format!("{nx}x{ny}"))
+            }
+            Ok(Err(msg)) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("FITS 2D export worker failed: {e}") })),
+            )
+                .into_response(),
+        };
+    }
+
+    let field_raw = req.field.as_deref().unwrap_or("nH");
+    let Some(field) = Fits2DField::from_name(field_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unsupported 2D FITS field '{field_raw}'. Supported: nH, T, Z, OVI, MgII, HI, CIV, Xray, and TEMET/ion fields."
+                )
+            })),
+        )
+            .into_response();
+    };
+
+    let axis = match FitsProjectionAxis::from_name(req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let default_n = req.size.unwrap_or(128).clamp(16, 512);
+    let nx = req.nx.unwrap_or(default_n).clamp(16, 512);
+    let ny = req.ny.unwrap_or(default_n).clamp(16, 512);
+
+    let (loaded, source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let half_req = req.half_extent_kpc;
+    let center_req = req.center_kpc;
+    let redshift_req = req.redshift;
+    let layer_name = field.layer_name();
+    let slug = sanitize_slug(&layer_name);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let snap = &loaded.snapshot;
+        let half_extent_kpc = half_req
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or_else(|| (snap.meta.box_size_kpc * 0.5).max(snap.meta.rvir_kpc).max(1.0));
+        let center = center_req.unwrap_or(snap.meta.center_kpc);
+        let redshift = redshift_req
+            .filter(|z| z.is_finite())
+            .unwrap_or(snap.meta.redshift);
+
+        let pixels = project_snapshot_2d_fits_field(
+            snap,
+            field,
+            axis,
+            nx,
+            ny,
+            half_extent_kpc,
+            center,
+            redshift,
+        );
+
+        let center_xy = match axis {
+            FitsProjectionAxis::Z => [center[0], center[1]],
+            FitsProjectionAxis::Y => [center[0], center[2]],
+            FitsProjectionAxis::X => [center[1], center[2]],
+        };
+        let mut meta = FitsWcsMetadata::physical_kpc_2d(
+            snap.meta.name.clone(),
+            layer_name,
+            field.bunit(),
+            fits_simcode_label(snap.meta.format),
+            nx,
+            ny,
+            half_extent_kpc,
+            half_extent_kpc,
+            center_xy,
+            axis.ctypes(),
+            redshift,
+        );
+        meta.comments.push(format!(
+            "2D M4 cubic-spline projection along {}-axis (source: {source})",
+            axis.label()
+        ));
+        meta.history
+            .push("Exported via Cosmic Gas Studio POST /api/export/fits-2d".to_string());
+
+        write_fits_2d(&pixels, nx, ny, &meta)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(bytes)) => {
+            build_fits_response(bytes, &format!("cgs_{slug}_2d.fits"), &format!("{nx}x{ny}"))
+        }
+        Ok(Err(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("FITS 2D export worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// Resolve a 3D cube field name, allowing `"Xray"` as an alias for X-ray emission measure (`EM`).
+fn resolve_cube_field(raw: &str) -> Option<(VolumeField, String)> {
+    let trimmed = raw.trim();
+    let compact: String = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect();
+    if matches!(compact.as_str(), "xray" | "xraysoft" | "xraysoftsb") {
+        return Some((VolumeField::EM, "Xray".to_string()));
+    }
+    let vf = VolumeField::from_name(trimmed)?;
+    if vf == VolumeField::StarsGri {
+        return None;
+    }
+    Some((vf, vf.canonical_name()))
+}
+
+/// `POST /api/export/fits-cube` — Voxelize 3D datacube (`NAXIS = 3`) and return FITS 4.0 WCS.
+pub async fn export_fits_cube_handler(
+    State(state): State<AppState>,
+    Json(req): Json<FitsExportCubeRequest>,
+) -> Response {
+    let field_raw = req.field.as_deref().unwrap_or("nH");
+    let Some((vfield, layer_name)) = resolve_cube_field(field_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unsupported 3D FITS cube field '{field_raw}'. Supported: nH, T, Z, OVI, MgII, HI, CIV, Xray, Pth, K, EM, tcool, Mach, SB_<line>."
+                )
+            })),
+        )
+            .into_response();
+    };
+
+    let grid_n = req.grid_n.unwrap_or(48).clamp(8, 128);
+    let (loaded, source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let half_req = req.half_extent_kpc;
+    let center_req = req.center_kpc;
+    let redshift_req = req.redshift;
+    let slug = sanitize_slug(&layer_name);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let snap = &loaded.snapshot;
+        let half_width_kpc = half_req
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or_else(|| (snap.meta.box_size_kpc * 0.5).max(1e-3));
+        let center = center_req.unwrap_or(snap.meta.center_kpc);
+        let redshift = redshift_req
+            .filter(|z| z.is_finite())
+            .unwrap_or(snap.meta.redshift);
+
+        let vreq = VolumeRequest {
+            center_kpc: center,
+            half_width_kpc,
+            resolution: grid_n,
+            field: vfield,
+            redshift: Some(redshift),
+        };
+        let cube = voxelize_cube(snap, &loaded.index, &vreq);
+
+        let mut meta = FitsWcsMetadata::physical_kpc_3d(
+            snap.meta.name.clone(),
+            layer_name,
+            cube.units.clone(),
+            fits_simcode_label(snap.meta.format),
+            grid_n,
+            grid_n,
+            grid_n,
+            half_width_kpc,
+            center,
+            redshift,
+        );
+        meta.comments.push(format!(
+            "3D N^3 voxelized datacube (source: {source}, cells: {})",
+            cube.active_cells_used
+        ));
+        meta.history
+            .push("Exported via Cosmic Gas Studio POST /api/export/fits-cube".to_string());
+
+        write_fits_3d(&cube.data, grid_n, grid_n, grid_n, &meta)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(bytes)) => build_fits_response(
+            bytes,
+            &format!("cgs_{slug}_3d.fits"),
+            &format!("{grid_n}x{grid_n}x{grid_n}"),
+        ),
+        Ok(Err(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("FITS 3D cube export worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use cgs_core::fits_export::{inspect_fits_header, read_fits_f32_pixels, FITS_BLOCK_BYTES};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_router() -> axum::Router {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-w65a-fits-test"),
+        );
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn test_api_export_fits_2d_roundtrip() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "field": "OVI",
+            "axis": "z",
+            "nx": 64,
+            "ny": 48
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/fits")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-fits-shape")
+                .and_then(|v| v.to_str().ok()),
+            Some("64x48")
+        );
+        let blocks_hdr: usize = resp
+            .headers()
+            .get("x-cgs-fits-blocks")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        assert_eq!(bytes.len() / FITS_BLOCK_BYTES, blocks_hdr);
+        assert!(bytes.starts_with(b"SIMPLE  =                    T"));
+
+        let (summary, pixels) = read_fits_f32_pixels(&bytes).expect("valid 2D FITS round-trip");
+        assert_eq!(summary.naxis, 2);
+        assert_eq!(summary.axes, vec![64, 48]);
+        assert_eq!(summary.layer, "OVI");
+        assert_eq!(summary.bunit, "cm^-2");
+        assert_eq!(summary.ctype, vec!["X-KPC", "Y-KPC"]);
+        assert_eq!(pixels.len(), 64 * 48);
+        assert!(pixels.iter().all(|v| v.is_finite()));
+    }
+
+    #[tokio::test]
+    async fn test_api_export_fits_2d_xray_and_direct_values() {
+        let app = test_router();
+        let raw_values: Vec<Option<f32>> = (0..16 * 12).map(|i| Some(i as f32 * 0.5)).collect();
+        let body = serde_json::json!({
+            "field": "ComptonY",
+            "object_label": "Cluster-SZ-Map",
+            "bunit": "dimensionless",
+            "nx": 16,
+            "ny": 12,
+            "half_extent_kpc": 500.0,
+            "redshift": 0.15,
+            "values": raw_values
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        let (summary, pixels) = read_fits_f32_pixels(&bytes).unwrap();
+        assert_eq!(summary.axes, vec![16, 12]);
+        assert_eq!(summary.object, "Cluster-SZ-Map");
+        assert!((pixels[10] - 5.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_api_export_fits_cube_roundtrip() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "field": "nH",
+            "grid_n": 24
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-cube")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/fits")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-fits-shape")
+                .and_then(|v| v.to_str().ok()),
+            Some("24x24x24")
+        );
+
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        assert!(bytes.starts_with(b"SIMPLE  =                    T"));
+
+        let summary = inspect_fits_header(&bytes).expect("valid 3D FITS round-trip");
+        assert_eq!(summary.naxis, 3);
+        assert_eq!(summary.axes, vec![24, 24, 24]);
+        assert_eq!(summary.ctype, vec!["X-KPC", "Y-KPC", "Z-KPC"]);
+        assert_eq!(summary.cunit, vec!["kpc", "kpc", "kpc"]);
+        assert_eq!(summary.layer, "nH");
+        assert_eq!(summary.origin, "Cosmic Gas Studio");
+    }
+
+    #[tokio::test]
+    async fn test_api_export_fits_rejects_unknown_field() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "field": "not_a_real_astrophysical_field",
+            "nx": 32,
+            "ny": 32
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}

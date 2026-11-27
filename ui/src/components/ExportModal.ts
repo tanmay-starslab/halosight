@@ -22,6 +22,7 @@ export interface ExportContext {
   bKpc: number;
   rVirKpc: number;
   redshift: number;
+  activeField?: string;
   activeTab: string;
   theme: 'dark' | 'light';
   rUV?: number;
@@ -699,6 +700,90 @@ function ensureExportModalStyles(): void {
       gap: 7px;
       flex-wrap: wrap;
     }
+    .export-fits-strip {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 16px;
+      border-top: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface-2) 78%, transparent);
+      flex-shrink: 0;
+    }
+    [data-theme='light'] .export-fits-strip {
+      background: #f4f2ec;
+    }
+    .export-fits-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .export-fits-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .export-fits-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+    .export-fits-select {
+      height: 26px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 600;
+      outline: none;
+    }
+    .export-fits-select:focus {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 2px var(--focus-ring-soft);
+    }
+    .export-fits-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .export-fits-btn {
+      height: 26px;
+      padding: 0 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border-color: var(--accent-border);
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+    .export-fits-btn:hover:not(:disabled) {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .export-fits-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    .export-fits-status {
+      font-size: 11px;
+      min-height: 15px;
+      line-height: 1.35;
+      color: var(--text-muted);
+    }
   `;
   document.head.appendChild(style);
 }
@@ -738,6 +823,11 @@ export class ExportModal {
   private sessionSummaryEl!: HTMLElement;
   private sessionStatusEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
+  private fitsFieldSelectEl!: HTMLSelectElement;
+  private fitsAxisSelectEl!: HTMLSelectElement;
+  private fits2dBtn!: HTMLButtonElement;
+  private fitsCubeBtn!: HTMLButtonElement;
+  private fitsStatusEl!: HTMLElement;
 
   private openState = false;
   private activeMode: ExportModalMode = 'figure';
@@ -1105,6 +1195,57 @@ export class ExportModal {
           </section>
         </div>
 
+        <div class="export-fits-strip" data-export-fits-strip>
+          <div class="export-fits-row">
+            <div class="export-fits-left">
+              <span
+                class="export-fits-badge mono"
+                title="Standards-compliant NASA/GSFC FITS 4.0 Primary HDU with physical kpc WCS headers (DS9, CARTA, Astropy)"
+              >FITS 4.0 WCS</span>
+              <select
+                class="export-fits-select mono"
+                data-export-fits-field
+                aria-label="FITS physical field layer"
+                title="Physical field or ion layer to export in FITS 4.0 WCS format"
+              >
+                <option value="nH">nH Density</option>
+                <option value="T">Temperature (T)</option>
+                <option value="Z">Metallicity (Z)</option>
+                <option value="OVI">O VI</option>
+                <option value="MgII">Mg II</option>
+                <option value="HI">H I</option>
+                <option value="CIV">C IV</option>
+                <option value="Xray">X-Ray SB</option>
+              </select>
+              <select
+                class="export-fits-select mono"
+                data-export-fits-axis
+                aria-label="2D FITS projection axis"
+                title="Line-of-sight projection axis for 2D FITS map"
+              >
+                <option value="z">Z Axis (XY)</option>
+                <option value="y">Y Axis (XZ)</option>
+                <option value="x">X Axis (YZ)</option>
+              </select>
+            </div>
+            <div class="export-fits-actions">
+              <button
+                type="button"
+                class="mini-pill-btn export-fits-btn"
+                data-export-fits-2d
+                title="Export 128×128 2D projected physical map as standard FITS 4.0 with kpc WCS headers"
+              >Download 2D FITS (WCS)</button>
+              <button
+                type="button"
+                class="mini-pill-btn export-fits-btn"
+                data-export-fits-cube
+                title="Export 48×48×48 3D voxelized datacube as standard FITS 4.0 (NAXIS=3) with kpc WCS headers"
+              >Download 3D FITS Cube (WCS)</button>
+            </div>
+          </div>
+          <span class="export-status export-fits-status mono" data-export-fits-status role="status" aria-live="polite">DS9 / CARTA / Astropy compatible</span>
+        </div>
+
         <div class="export-footer-bar">
           <div class="export-footer-left">
             <input
@@ -1187,6 +1328,11 @@ export class ExportModal {
     this.sessionSummaryEl = this.el.querySelector('[data-session-summary]')!;
     this.sessionStatusEl = this.el.querySelector('[data-session-status]')!;
     this.fileInputEl = this.el.querySelector('[data-session-load-input]')!;
+    this.fitsFieldSelectEl = this.el.querySelector('[data-export-fits-field]')!;
+    this.fitsAxisSelectEl = this.el.querySelector('[data-export-fits-axis]')!;
+    this.fits2dBtn = this.el.querySelector('[data-export-fits-2d]')!;
+    this.fitsCubeBtn = this.el.querySelector('[data-export-fits-cube]')!;
+    this.fitsStatusEl = this.el.querySelector('[data-export-fits-status]')!;
   }
 
   private bindEvents(): void {
@@ -1331,6 +1477,16 @@ export class ExportModal {
       void this.downloadPublicationPng();
     });
 
+    this.fits2dBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.downloadFitsWcs('2d');
+    });
+
+    this.fitsCubeBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.downloadFitsWcs('cube');
+    });
+
     this.el.querySelector('[data-session-save]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.saveSessionJson();
@@ -1384,6 +1540,8 @@ export class ExportModal {
     this.setSessionStatus('');
     this.setCatalogStatus('');
     this.setEnsembleStatus('');
+    this.syncFitsFieldFromContext(ctx);
+    this.setFitsStatus('DS9 / CARTA / Astropy compatible');
     this.scriptStatusEl.textContent = '';
 
     this.openState = true;
@@ -1584,6 +1742,85 @@ export class ExportModal {
     this.ensembleStatusEl.textContent = text;
     this.ensembleStatusEl.classList.toggle('is-ok', tone === 'ok');
     this.ensembleStatusEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private setFitsStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    this.fitsStatusEl.textContent = text;
+    this.fitsStatusEl.classList.toggle('is-ok', tone === 'ok');
+    this.fitsStatusEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private syncFitsFieldFromContext(ctx: ExportContext): void {
+    const raw = (ctx.activeField ?? '').trim();
+    if (!raw) return;
+    const exists = Array.from(this.fitsFieldSelectEl.options).some((opt) => opt.value === raw);
+    if (exists) {
+      this.fitsFieldSelectEl.value = raw;
+    }
+  }
+
+  private async downloadFitsWcs(kind: '2d' | 'cube'): Promise<void> {
+    const ctx = this.opts.getContext();
+    const field = this.fitsFieldSelectEl.value || ctx.activeField || 'nH';
+    const axis = this.fitsAxisSelectEl.value || 'z';
+    const endpoint = kind === '2d' ? `${API_BASE}/api/export/fits-2d` : `${API_BASE}/api/export/fits-cube`;
+    const body =
+      kind === '2d'
+        ? {
+            field,
+            axis,
+            nx: 128,
+            ny: 128,
+            object_id: ctx.objectId,
+            scale: ctx.scale,
+            suite: ctx.suite,
+            redshift: ctx.redshift,
+          }
+        : {
+            field,
+            grid_n: 48,
+            object_id: ctx.objectId,
+            scale: ctx.scale,
+            suite: ctx.suite,
+            redshift: ctx.redshift,
+          };
+
+    this.fits2dBtn.disabled = true;
+    this.fitsCubeBtn.disabled = true;
+    this.setFitsStatus(kind === '2d' ? `Writing ${field} 2D FITS...` : `Voxelizing ${field} 3D FITS...`);
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        let errDetail = `HTTP ${res.status}`;
+        try {
+          const j = (await res.json()) as { error?: string };
+          if (j.error) errDetail = j.error;
+        } catch {
+          // ignore JSON parse failure
+        }
+        throw new Error(errDetail);
+      }
+
+      const blob = await res.blob();
+      const shape = res.headers.get('x-cgs-fits-shape') || (kind === '2d' ? '128x128' : '48x48x48');
+      const blocks = res.headers.get('x-cgs-fits-blocks');
+      const slug = sanitizeFilenameSlug(field).replace(/-/g, '');
+      const filename = kind === '2d' ? `cgs_${slug}_2d.fits` : `cgs_${slug}_3d.fits`;
+      triggerBlobDownload(new Blob([blob], { type: 'application/fits' }), filename);
+      const blkTag = blocks ? `, ${blocks} blocks` : '';
+      this.setFitsStatus(`Saved ${filename} (${shape}${blkTag})`, 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setFitsStatus(`FITS export failed: ${msg}`, 'error');
+    } finally {
+      this.fits2dBtn.disabled = false;
+      this.fitsCubeBtn.disabled = false;
+    }
   }
 
   private extractEnsembleIons(rows: Array<Record<string, string | number>>): string[] {

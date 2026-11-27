@@ -43,6 +43,7 @@ pub mod dust_pol;
 pub mod emissivity;
 pub mod environment;
 pub mod exoplanet_spec;
+pub mod fits_export;
 pub mod frb_tomography;
 pub mod galactic_dynamics;
 pub mod galaxy_props;
@@ -268,6 +269,12 @@ pub use environment::{
     analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
     eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
     EnvironmentAnalysisResponse, TWebGridResult,
+};
+pub use fits_export::{
+    fits_simcode_label, inspect_fits_header, project_snapshot_2d_fits_field, read_fits_f32_pixels,
+    write_fits_2d, write_fits_3d, write_fits_image_extension_2d, Fits2DField, FitsHeaderSummary,
+    FitsProjectionAxis, FitsWcsMetadata, FITS_BLOCK_BYTES, FITS_CARDS_PER_BLOCK, FITS_CARD_BYTES,
+    FITS_DEFAULT_ORIGIN,
 };
 pub use frb_tomography::{
     analytical_halo_ne_cm3, builtin_frb_catalog, compute_analytical_halo_curve,

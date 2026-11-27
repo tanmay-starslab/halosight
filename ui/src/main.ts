@@ -1541,6 +1541,7 @@ function bootstrap(): void {
       bKpc,
       rVirKpc,
       redshift: obj.redshift,
+      activeField: st.activeField,
       activeTab,
       theme: st.theme,
       rUV: st.spectraControls.rUV,
