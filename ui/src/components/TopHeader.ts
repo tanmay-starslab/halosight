@@ -57,6 +57,7 @@ export interface TopHeaderActions {
   onOpenNeutronStar?: () => void;
   onOpenXrayBinary?: () => void;
   onOpenGrbAfterglow?: () => void;
+  onOpenBlazarNeutrino?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -561,6 +562,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-grb-afterglow">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GRB Relativistic Jets &amp; Afterglow Observatory</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blazar-neutrino">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Multi-Messenger Blazar &amp; IceCube Neutrino Lab</span></span>
                     </button>
                   </div>
 
@@ -1416,6 +1420,9 @@ export class TopHeader {
         break;
       case 'open-grb-afterglow':
         this.actions.onOpenGrbAfterglow?.();
+        break;
+      case 'open-blazar-neutrino':
+        this.actions.onOpenBlazarNeutrino?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();

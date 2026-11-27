@@ -909,6 +909,7 @@ function bootstrap(): void {
   let openNeutronStar = (): void => {};
   let openXrayBinary = (): void => {};
   let openGrbAfterglow = (): void => {};
+  let openBlazarNeutrino = (): void => {};
   let openStellarEvo = (): void => {};
   let openCosmoEvolution = (): void => {};
   let openGalacticDynamics = (): void => {};
@@ -1007,6 +1008,7 @@ function bootstrap(): void {
     onOpenNeutronStar: () => openNeutronStar(),
     onOpenXrayBinary: () => openXrayBinary(),
     onOpenGrbAfterglow: () => openGrbAfterglow(),
+    onOpenBlazarNeutrino: () => openBlazarNeutrino(),
     onOpenStellarEvo: () => openStellarEvo(),
     onOpenCosmoEvolution: () => openCosmoEvolution(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
@@ -1365,6 +1367,12 @@ function bootstrap(): void {
     'grbAfterglow',
     () => import('./components/GrbAfterglowModal'),
     (m) => new m.GrbAfterglowModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const blazarNeutrinoModal = createLazyModal(
+    'blazarNeutrino',
+    () => import('./components/BlazarNeutrinoModal'),
+    (m) => new m.BlazarNeutrinoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const stellarEvoModal = createLazyModal(
@@ -3322,6 +3330,10 @@ function bootstrap(): void {
     void grbAfterglowModal.open();
   };
 
+  openBlazarNeutrino = () => {
+    void blazarNeutrinoModal.open();
+  };
+
   openStellarEvo = () => {
     void stellarEvoModal.open();
   };
@@ -4107,6 +4119,7 @@ function bootstrap(): void {
       onOpenNeutronStar: () => openNeutronStar(),
       onOpenXrayBinary: () => openXrayBinary(),
       onOpenGrbAfterglow: () => openGrbAfterglow(),
+      onOpenBlazarNeutrino: () => openBlazarNeutrino(),
       onOpenStellarEvo: () => openStellarEvo(),
       onOpenCosmoEvolution: () => openCosmoEvolution(),
       onOpenGalacticDynamics: () => openGalacticDynamics(),
