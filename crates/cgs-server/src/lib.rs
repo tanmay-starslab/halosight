@@ -54,6 +54,7 @@ pub mod transients_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
+pub mod xray_binary_api;
 pub mod xray_maps_api;
 pub mod xrism_sz_api;
 pub mod routes_hosted;
