@@ -1,10 +1,10 @@
 # Cosmic Gas Studio Reproducible Verification Benchmark Summary
 
 - **Software Version:** `0.6.0` (MIT License)
-- **Generated (UTC):** `2026-11-26T22:21:18Z`
+- **Generated (UTC):** `2026-11-27T08:25:47Z`
 - **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`
 - **Benchmarks Passed:** `10 / 10` (100%)
-- **JOSS Citations Resolved:** `49 / 49` (0 unresolved)
+- **JOSS Citations Resolved:** `54 / 54` (0 unresolved)
 
 | Verification Benchmark | `cgs-core` Module | Measured Metric | Acceptance Bound | Status |
 | :--- | :--- | :--- | :--- | :---: |
@@ -16,5 +16,5 @@
 | Pure-Rust 1D Radix-2 FFT Parseval & Round-Trip Identity | `cgs_core::igm_eor` | `1.25e-14 / 4.64e-14` | `< 1e-12 / < 1e-12` | PASS |
 | Lyman-alpha Resonant MCRT Dust-Free Conservation & Outflow | `cgs_core::lya_mcrt` | `1.000000 / 0.474` | `1.000000 exact / (0, 1)` | PASS |
 | Planck 2018 Flat Lambda-CDM Distance & Lensing Kernel | `cgs_core::{igm_eor,lensing,regions}` | `3402.69 Mpc (err 2.75e-12)` | `3402.69 Mpc, < 1e-7` | PASS |
-| 63-Bit Morton Brick Culling & KD-Tree Voronoi Raycast Speedup | `cgs_core::{io::brick_index,raycast}` | `98.4% culled / 29.9x speedup` | `> 95% culled, > 5x speedup, exact NN match` | PASS |
+| 63-Bit Morton Brick Culling & KD-Tree Voronoi Raycast Speedup | `cgs_core::{io::brick_index,raycast}` | `98.4% culled / 25.3x speedup` | `> 95% culled, > 5x speedup, exact NN match` | PASS |
 | FP64 Weideman Voigt & 4-Wide Batch Quadrature | `cgs_core::voigt` | `9.99e-16 / 3.10e-8` | `< 1e-12 / < 1e-6` | PASS |
