@@ -141,6 +141,7 @@ export interface CommandPaletteActions {
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenProtoDisk?: () => void;
+  onOpenExoplanetSpec?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -586,6 +587,15 @@ export class CommandPalette {
       'protoplanetary disk proto disk alma dsharp maps hl tau as 209 hd 163296 tw hya elias 24 snowline h2o co2 co n2 oberg c/o ratio toomre q kanagawa gap depth stokes pebble trap radial drift pinte velocity kink channel map band 6 band 7',
       32,
       () => this.extraActions.onOpenProtoDisk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Exoplanet Spectroscopy & JWST Biosignatures',
+      '1D Guillot T(P), transmission & secondary eclipse RT, H2O/CO2/CH4/SO2/O3 opacity, NIRSpec PRISM/G395H & MIRI LRS (WASP-39b, K2-18b, TRAPPIST-1e)',
+      'exoplanet atmosphere transmission emission spectroscopy jwst nirspec prism g395h miri lrs wasp39b wasp-39b k2-18b k218b trappist-1e trappist1e hd209458b wasp96b biosignature co2 4.3 so2 4.05 ch4 3.3 o3 9.6 h2o guillot tp profile secondary eclipse brightness temperature scale height cloud deck rayleigh haze',
+      32,
+      () => this.extraActions.onOpenExoplanetSpec?.(),
     );
     this.pushItem(
       items,
