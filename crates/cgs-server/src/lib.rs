@@ -36,6 +36,7 @@ pub mod perf_api;
 pub mod proto_disk_api;
 pub mod radio_api;
 pub mod regions_api;
+pub mod reionization_api;
 pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;

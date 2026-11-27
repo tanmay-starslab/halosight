@@ -69,6 +69,7 @@ pub mod proto_disk;
 pub mod radio;
 pub mod raycast;
 pub mod regions;
+pub mod reionization;
 pub mod roi;
 pub mod selection;
 pub mod shocks;
@@ -492,6 +493,19 @@ pub use exoplanet_spec::{
     ExoplanetObsBenchmark, ExoplanetPreset, ExoplanetPresetSpec, ExoplanetSpecRequest,
     ExoplanetSpecResult, GasSpecies, JwstInstrument, MockJwstDataPoint, SpeciesBreakdownCurve,
     SpectralPoint, TpLayerPoint, TransitSnPoint,
+};
+pub use reionization::{
+    alpha_b_case_b_cm3_s, analyze_reionization, builtin_radio_21cm_experiments,
+    builtin_uvlf_obs_points, builtin_xhi_obs_constraints, clumping_factor_at_z, cosmic_age_gyr,
+    effective_sigma_uv, evaluate_uvlf, f_esc_at_z, format_reionization_apj_latex,
+    format_reionization_bibtex, format_reionization_csv, get_reionization_benchmarks,
+    hubble_0_s_inv, hubble_z_s_inv, integrate_rho_uv_cgs_mpc3, kappa_hh_10_cm3_s, m_uv_to_l_uv_cgs,
+    mean_nh_comoving_cm3, mean_nh_comoving_mpc3, recombination_time_s, reionization_bibtex_refs,
+    uv_dust_attenuation_mag, uvlf_base_params, uvlf_intrinsic_raw, Global21cmPoint,
+    PresetComparisonRow, Radio21cmExperiment, ReionizationBenchmarksBundle, ReionizationBibtexRef,
+    ReionizationHistoryPoint, ReionizationPreset, ReionizationPresetSpec, ReionizationRequest,
+    ReionizationResult, UvlfCurvePoint, UvlfModelKind, UvlfObsPoint, UvlfRedshiftSlice,
+    XhiObsConstraint, PLANCK18_TAU_E, PLANCK18_TAU_E_ERR,
 };
 pub use proto_disk::{
     convolve_gaussian_2d, dust_radial_drift_ms, format_proto_disk_apj_latex,

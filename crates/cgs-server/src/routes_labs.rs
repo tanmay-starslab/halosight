@@ -9,7 +9,8 @@ use crate::{
     cosmic_rays_api, dm_halos_api, dust_pol_api, exoplanet_api, frb_api, galaxy_props_api,
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api, obs_api,
-    outflows_api, proto_disk_api, radio_api, regions_api, selection_api, shocks_api,
+    outflows_api, proto_disk_api, radio_api, regions_api, reionization_api, selection_api,
+    shocks_api,
     starforge_api, substructure_api, svo_api, tap_archive_api, timeseries_api, tng_api,
     transients_api, universal_import_api, vo_api, voigt_api, xray_maps_api, xrism_sz_api,
     AppState,
@@ -663,5 +664,18 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/compare/dual-volume",
             post(compare_api::dual_volume_compare_handler),
+        )
+        // Wave 59B: Cosmic Dawn, JWST High-z UVLF & Reionization Lab
+        .route(
+            "/api/reionization/analyze",
+            post(reionization_api::reionization_analyze_handler),
+        )
+        .route(
+            "/api/reionization/benchmarks",
+            get(reionization_api::reionization_benchmarks_handler),
+        )
+        .route(
+            "/api/reionization/export",
+            post(reionization_api::reionization_export_handler),
         )
 }

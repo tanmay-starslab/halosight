@@ -55,6 +55,7 @@ import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
 import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
+import { ReionizationModal } from './components/ReionizationModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
 import { AgnSmbhModal } from './components/AgnSmbhModal';
@@ -956,6 +957,7 @@ function bootstrap(): void {
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
+  let openReionization = (): void => {};
   let openOutflowsLab = (): void => {};
   let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
@@ -1044,6 +1046,7 @@ function bootstrap(): void {
     onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
+    onOpenReionization: () => openReionization(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
@@ -1230,6 +1233,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const lssBaoModal = new LssBaoModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const reionizationModal = new ReionizationModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const cosmicRaysModal = new CosmicRaysModal({
@@ -2588,6 +2594,12 @@ function bootstrap(): void {
     close: (opts) => lssBaoModal.close(opts),
   });
   modalManager.register({
+    id: 'reionization',
+    el: reionizationModal.el,
+    isOpen: () => reionizationModal.isOpen(),
+    close: (opts) => reionizationModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2911,6 +2923,10 @@ function bootstrap(): void {
 
   openLssBao = () => {
     modalManager.open('lssBao', () => lssBaoModal.open());
+  };
+
+  openReionization = () => {
+    modalManager.open('reionization', () => reionizationModal.open());
   };
 
   openVoigtLab = () => {
@@ -3674,6 +3690,7 @@ function bootstrap(): void {
       onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
+    onOpenReionization: () => openReionization(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
@@ -4007,6 +4024,7 @@ function bootstrap(): void {
     substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
+    reionizationModal.el,
     outflowsLabModal.el,
     mlPhaseSpaceModal.el,
     agnSmbhModal.el,

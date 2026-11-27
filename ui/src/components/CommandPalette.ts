@@ -136,6 +136,7 @@ export interface CommandPaletteActions {
   onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
+  onOpenReionization?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
@@ -543,6 +544,15 @@ export class CommandPalette {
       'igm lya lyman alpha forest p1d power spectrum desi edr eboss dr14 xqr30 bosman becker tau eff thermal state t0 gamma hui gnedin dark gap heii 21cm eor reionization hera lofar mwa foreground wedge bubble tomography',
       31,
       () => this.extraActions.onOpenIgmEor?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cosmic Dawn, JWST UVLF & Reionization Lab',
+      'High-z UVLF (Schechter/DPL + bursty sigma_UV), Madau+99 Q_HII(z) ODE, Planck18 tau_e & 40-220 MHz 21 cm global signal',
+      'cosmic dawn reionization jwst uvlf luminosity function schechter dpl bursty fire2 sigma_uv jades ceers glass bouwens harikane robertson madau x_hi neutral fraction planck18 tau_e optical depth f_esc xi_ion clumping 21cm global signal saras3 reach prizm ska low wouthuysen field spin temperature thesan',
+      32,
+      () => this.extraActions.onOpenReionization?.(),
     );
     this.pushItem(
       items,
