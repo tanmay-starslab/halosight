@@ -903,6 +903,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openReionization = (): void => {};
+  let openStellarEvo = (): void => {};
   let openOutflowsLab = (): void => {};
   let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
@@ -993,6 +994,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenReionization: () => openReionization(),
+    onOpenStellarEvo: () => openStellarEvo(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
@@ -1319,6 +1321,12 @@ function bootstrap(): void {
     'reionization',
     () => import('./components/ReionizationModal'),
     (m) => new m.ReionizationModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const stellarEvoModal = createLazyModal(
+    'stellarEvo',
+    () => import('./components/StellarEvoModal'),
+    (m) => new m.StellarEvoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cosmicRaysModal = createLazyModal(
@@ -2886,6 +2894,10 @@ function bootstrap(): void {
     void reionizationModal.open();
   };
 
+  openStellarEvo = () => {
+    void stellarEvoModal.open();
+  };
+
   openVoigtLab = () => {
     void voigtLabModal.open('demo_cos_ovi');
   };
@@ -3652,6 +3664,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
     onOpenReionization: () => openReionization(),
+      onOpenStellarEvo: () => openStellarEvo(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
