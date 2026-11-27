@@ -9,6 +9,7 @@ pub mod chat;
 pub mod chem_evo_api;
 pub mod cmb_api;
 pub mod compare_api;
+pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;

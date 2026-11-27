@@ -177,6 +177,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/lss/benchmarks",
         "/api/exoplanet/benchmarks",
         "/api/reionization/benchmarks",
+        "/api/neutron-star/benchmarks",
+        "/api/stellar-evo/benchmarks",
         "/api/project/templates",
         "/api/notebook/status",
         "/api/notebook/snippets",
@@ -325,6 +327,42 @@ async fn full_observatory_post_routes_contract() {
             json!({
                 "format": "csv",
                 "params": { "preset": "wasp39b", "instrument": "nirspec_prism" }
+            }),
+        ),
+        (
+            "/api/reionization/analyze",
+            json!({ "preset": "fiducial_jwst_planck" }),
+        ),
+        (
+            "/api/reionization/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "fiducial_jwst_planck" }
+            }),
+        ),
+        (
+            "/api/neutron-star/analyze",
+            json!({
+                "eos_preset": "sly4",
+                "stiffness_scale": 1.0,
+                "target_mass_msun": 1.4,
+                "pulsar_id": "crab",
+                "dm_pc_cm3": 56.77
+            }),
+        ),
+        (
+            "/api/neutron-star/export",
+            json!({
+                "format": "csv",
+                "params": { "eos_preset": "sly4" }
+            }),
+        ),
+        ("/api/stellar-evo/analyze", json!({ "preset": "m67" })),
+        (
+            "/api/stellar-evo/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "m67" }
             }),
         ),
     ];
@@ -974,6 +1012,287 @@ async fn wave60c_project_bundler_full_contract() {
         assert!(
             content.contains(needle),
             "export-citation ({fmt}) missing expected marker '{needle}'"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave60a_neutron_star_tov_pulsar_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave60a_neutron_star");
+
+    // 1. GET /api/neutron-star/benchmarks -> HTTP 200, 5 EoS presets, NICER/GW170817, 14 pulsars
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/neutron-star/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/neutron-star/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/neutron-star/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+
+    let eos_presets = bm_val["eos_presets"]
+        .as_array()
+        .expect("neutron-star benchmarks missing eos_presets");
+    assert_eq!(eos_presets.len(), 5);
+    let pulsars = bm_val["pulsars"]
+        .as_array()
+        .expect("neutron-star benchmarks missing pulsars");
+    assert!(
+        pulsars.len() >= 14,
+        "expected >= 14 curated ATNF/McGill pulsars, got {}",
+        pulsars.len()
+    );
+    let constraints = bm_val["nicer_gw_constraints"]
+        .as_array()
+        .expect("neutron-star benchmarks missing nicer_gw_constraints");
+    assert!(!constraints.is_empty());
+
+    // 2. POST /api/neutron-star/analyze -> finite m_tov_msun, r_14_km, lambda_14, non-empty mr_sequence
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/neutron-star/analyze",
+        Some(json!({
+            "eos_preset": "sly4",
+            "stiffness_scale": 1.0,
+            "target_mass_msun": 1.4,
+            "pulsar_id": "crab",
+            "dm_pc_cm3": 56.77,
+            "pulse_width_ms": 3.0
+        })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/neutron-star/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/neutron-star/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let m_tov = an_val["m_tov_msun"].as_f64().expect("missing m_tov_msun");
+    assert!(
+        m_tov.is_finite() && m_tov > 1.8 && m_tov < 3.0,
+        "unexpected m_tov_msun={m_tov}"
+    );
+    let r_14 = an_val["r_14_km"].as_f64().expect("missing r_14_km");
+    assert!(
+        r_14.is_finite() && r_14 > 8.0 && r_14 < 16.0,
+        "unexpected r_14_km={r_14}"
+    );
+    let lambda_14 = an_val["lambda_14"].as_f64().expect("missing lambda_14");
+    assert!(
+        lambda_14.is_finite() && lambda_14 > 10.0 && lambda_14 < 3000.0,
+        "unexpected lambda_14={lambda_14}"
+    );
+    let mr_curve = an_val["mr_sequence"]
+        .as_array()
+        .expect("missing mr_sequence array");
+    assert!(
+        mr_curve.len() >= 15,
+        "expected >= 15 TOV M(R) sequence points, got {}",
+        mr_curve.len()
+    );
+    assert_eq!(
+        an_val["comparison_eos"]
+            .as_array()
+            .expect("missing comparison_eos")
+            .len(),
+        5
+    );
+    assert!(
+        !an_val["interior_profile"]
+            .as_array()
+            .expect("missing interior_profile")
+            .is_empty()
+    );
+    assert!(an_val["selected_pulsar"]["name"]
+        .as_str()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false));
+
+    // 3. POST /api/neutron-star/export (csv, latex, bibtex) -> HTTP 200, non-empty finite payload
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/neutron-star/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "eos_preset": "sly4", "target_mass_msun": 1.4 }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/neutron-star/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/neutron-star/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("neutron-star export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty neutron-star export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "neutron-star export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "neutron-star export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave60b_stellar_evo_gaia_seismo_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave60b_stellar_evo");
+
+    // 1. GET /api/stellar-evo/benchmarks -> HTTP 200, 5 Gaia DR3 clusters & Kepler seismic giants
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/stellar-evo/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/stellar-evo/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/stellar-evo/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("stellar-evo benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert!(
+        bm_val["seismic_giants"]
+            .as_array()
+            .expect("stellar-evo benchmarks missing seismic_giants")
+            .len()
+            >= 90
+    );
+    assert_eq!(
+        bm_val["cluster_comparison"]
+            .as_array()
+            .expect("stellar-evo benchmarks missing cluster_comparison")
+            .len(),
+        5
+    );
+
+    // 2. POST /api/stellar-evo/analyze -> finite turnoff_mass_msun, delta_nu_uhz, nu_max_uhz,
+    //    delta_pi1_s, non-empty isochrone, tracks, and asteroseismology PSD
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/stellar-evo/analyze",
+        Some(json!({ "preset": "m67" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/stellar-evo/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/stellar-evo/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let turnoff_mass = an_val["turnoff_mass_msun"]
+        .as_f64()
+        .expect("missing turnoff_mass_msun");
+    assert!(
+        turnoff_mass.is_finite() && turnoff_mass > 0.5 && turnoff_mass < 5.0,
+        "unexpected turnoff_mass_msun={turnoff_mass}"
+    );
+
+    let seismo_star = &an_val["asteroseismology"]["star"];
+    let delta_nu = seismo_star["delta_nu_uhz"]
+        .as_f64()
+        .expect("missing asteroseismology.star.delta_nu_uhz");
+    let nu_max = seismo_star["nu_max_uhz"]
+        .as_f64()
+        .expect("missing asteroseismology.star.nu_max_uhz");
+    let delta_pi1 = seismo_star["delta_pi1_s"]
+        .as_f64()
+        .expect("missing asteroseismology.star.delta_pi1_s");
+    assert!(delta_nu.is_finite() && delta_nu > 0.0, "invalid delta_nu_uhz={delta_nu}");
+    assert!(nu_max.is_finite() && nu_max > 0.0, "invalid nu_max_uhz={nu_max}");
+    assert!(
+        delta_pi1.is_finite() && delta_pi1 > 0.0,
+        "invalid delta_pi1_s={delta_pi1}"
+    );
+
+    let isochrone = an_val["isochrone"]
+        .as_array()
+        .expect("missing isochrone array");
+    assert!(
+        isochrone.len() >= 100,
+        "expected >= 100 isochrone points, got {}",
+        isochrone.len()
+    );
+    assert_eq!(
+        an_val["tracks"]
+            .as_array()
+            .expect("missing tracks array")
+            .len(),
+        6
+    );
+    assert!(
+        !an_val["asteroseismology"]["psd"]
+            .as_array()
+            .expect("missing asteroseismology.psd")
+            .is_empty()
+    );
+
+    // 3. POST /api/stellar-evo/export (csv, latex, bibtex) -> HTTP 200, non-empty finite payload
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/stellar-evo/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "m67" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/stellar-evo/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/stellar-evo/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("stellar-evo export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty stellar-evo export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "stellar-evo export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "stellar-evo export missing filename for {fmt}"
         );
     }
 

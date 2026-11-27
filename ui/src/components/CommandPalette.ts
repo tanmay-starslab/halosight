@@ -143,6 +143,7 @@ export interface CommandPaletteActions {
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenStellarEvo?: () => void;
+  onOpenCosmoEvolution?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
@@ -576,6 +577,15 @@ export class CommandPalette {
       'stellar evolution gaia dr3 cmd isochrone hr diagram hertzsprung russell mist hurley asteroseismology kepler tess delta nu numax delta pi1 bedding mosser kjeldsen m67 pleiades hyades 47 tuc ngc6791 red clump rgb white dwarf main sequence turnoff',
       32,
       () => this.extraActions.onOpenStellarEvo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cosmological Halo Assembly & Baryon-Cycle Lab',
+      'Fakhouri+10 halo growth (z=10 to 0), Dekel+06 cold streams, multiphase CGM/ISM/AGN baryon cycle, SFMS, SHMR & HDF5 snapshot scanner',
+      'cosmological halo assembly baryon cycle redshift time slider fire2 m12i m11 tng50 simba agn jet cluster bcg fakhouri dekel birnboim cold stream virial shock speagle popesso sfms quenching behroozi moster shmr peeples tumlinson metal retention snapshot scanner',
+      33,
+      () => this.extraActions.onOpenCosmoEvolution?.(),
     );
     this.pushItem(
       items,

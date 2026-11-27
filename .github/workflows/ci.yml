@@ -54,3 +54,10 @@ jobs:
 
       - name: Typecheck and build Vite bundle
         run: npm run build
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Audit UI and README invariants
+        working-directory: .
+        run: python3 scripts/audit_ui_invariants.py

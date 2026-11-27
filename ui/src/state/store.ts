@@ -300,9 +300,11 @@ export class StudioStore {
     const scaleCfg = SCALE_PHYSICS[initial.scale];
     const isLocal = Boolean(initial.object.hdf5Path) || initial.object.id.startsWith('native-');
 
-    document.documentElement.setAttribute('data-theme', initial.theme);
-    document.documentElement.setAttribute('data-cvd', String(initial.colorblindSafe));
-    document.documentElement.dataset.uiMode = initial.uiMode;
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', initial.theme);
+      document.documentElement.setAttribute('data-cvd', String(initial.colorblindSafe));
+      document.documentElement.dataset.uiMode = initial.uiMode;
+    }
     if (uisfx.isEnabled() === initial.soundMuted) {
       uisfx.setEnabled(!initial.soundMuted);
     }
@@ -366,7 +368,7 @@ export class StudioStore {
       lodLevel: 3,
       telemetry: {
         connected: false,
-        cores: navigator.hardwareConcurrency || 16,
+        cores: (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 0) || 16,
         rayLatencyMs: 4.2,
         voxelizeLatencyMs: 14.8,
         memoryMb: 312,
