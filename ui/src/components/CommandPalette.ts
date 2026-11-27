@@ -147,6 +147,7 @@ export interface CommandPaletteActions {
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
+  onOpenCmbSpectra?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -648,6 +649,15 @@ export class CommandPalette {
       'lss bao rsd large scale structure matter power spectrum pk sound horizon rd desi y1 euclid planck18 w0wa dark energy halofit baryonic feedback tng300 simba flamingo kaiser finger of god multipoles quadrupole correlation function xi fsigma8 growth rate halo mass function tinker bias',
       32,
       () => this.extraActions.onOpenLssBao?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'CMB Power Spectra & Inflationary Polarization Lab',
+      'Planck 2018 / ACT DR6 / SPT-3G / BICEP-Keck BK18 / CMB-S4 / LiteBIRD TT, TE, EE, BB & Lensing spectra with acoustic peaks & neutrino mass',
+      'cmb cosmic microwave background power spectra temperature polarization tt te ee bb lensing planck18 planck act dr6 spt-3g bicep keck bk18 cmb-s4 litebird acoustic peaks silk damping baryon loading reionization tau tensor r005 inflation neutrino mass neff hubble tension',
+      32,
+      () => this.extraActions.onOpenCmbSpectra?.(),
     );
     this.pushItem(
       items,

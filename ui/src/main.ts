@@ -916,6 +916,7 @@ function bootstrap(): void {
   let openProtoDisk = (): void => {};
   let openExoplanetSpec = (): void => {};
   let openLssBao = (): void => {};
+  let openCmbSpectra = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
@@ -1010,6 +1011,7 @@ function bootstrap(): void {
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenExoplanetSpec: () => openExoplanetSpec(),
     onOpenLssBao: () => openLssBao(),
+    onOpenCmbSpectra: () => openCmbSpectra(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
@@ -1327,6 +1329,12 @@ function bootstrap(): void {
     'lssBao',
     () => import('./components/LssBaoModal'),
     (m) => new m.LssBaoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cmbSpectraModal = createLazyModal(
+    'cmbSpectra',
+    () => import('./components/CmbSpectraModal'),
+    (m) => new m.CmbSpectraModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const reionizationModal = createLazyModal(
@@ -2047,6 +2055,10 @@ function bootstrap(): void {
       case 'lss-bao':
       case 'lss':
         openLssBao();
+        return true;
+      case 'cmb-spectra':
+      case 'cmb':
+        openCmbSpectra();
         return true;
       case 'starforge-gmc':
       case 'starforge':
@@ -3202,6 +3214,10 @@ function bootstrap(): void {
     void lssBaoModal.open();
   };
 
+  openCmbSpectra = () => {
+    void cmbSpectraModal.open();
+  };
+
   openReionization = () => {
     void reionizationModal.open();
   };
@@ -3998,6 +4014,7 @@ function bootstrap(): void {
       onOpenProtoDisk: () => openProtoDisk(),
       onOpenExoplanetSpec: () => openExoplanetSpec(),
       onOpenLssBao: () => openLssBao(),
+      onOpenCmbSpectra: () => openCmbSpectra(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
