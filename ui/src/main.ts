@@ -84,6 +84,8 @@ import {
   type RoiSelectionResult,
 } from './components/Viewport3D';
 import { VoInteropModal, type VoInteropTabId } from './components/VoInteropModal';
+import { WorkflowStepper } from './components/WorkflowStepper';
+import { WorkflowWorkbenchModal } from './components/WorkflowWorkbenchModal';
 import { CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
 import {
   formatObservatoryWindow,
@@ -110,6 +112,13 @@ import {
   UndoHistoryStack,
   type UndoSnapshot,
 } from './state/undoHistory';
+import {
+  getWorkflowById,
+  workflowEngine,
+  type ScienceWorkflowDef,
+  type WorkflowActionId,
+  type WorkflowContextSnapshot,
+} from './state/workflowEngine';
 import {
   getActiveWorkspacePresetId,
   getWorkspacePresetById,
@@ -282,7 +291,7 @@ export function installModalFocusTrap(): () => void {
       return;
     }
     const top = stack[stack.length - 1];
-    if (target && !top.backdrop.contains(target)) {
+    if (target && !top.backdrop.contains(target) && !target.closest('[data-workflow-stepper]')) {
       const dialog = getModalDialogContainer(top.backdrop);
       const focusables = getFocusableElements(dialog);
       (focusables[0] ?? dialog).focus({ preventScroll: true });
@@ -955,6 +964,8 @@ function bootstrap(): void {
   let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
+  let openWorkflowWorkbench = (): void => {};
+  let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -1030,6 +1041,7 @@ function bootstrap(): void {
     onOpenPerfProfiler: () => openPerfProfiler(),
     onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
+    onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
     onSetUiMode: (mode) => setUiMode(mode),
   });
 
@@ -1093,6 +1105,10 @@ function bootstrap(): void {
     },
     onSwitchToResearch: () => {
       setUiMode('research');
+    },
+    onOpenWorkflows: () => {
+      setUiMode('research', { silentToast: true });
+      openWorkflowWorkbench();
     },
     getActiveSpectra: () => spectra.getActiveSpectra(),
   });
@@ -1539,6 +1555,133 @@ function bootstrap(): void {
 
   const macroRecorderModal = new MacroRecorderModal({
     onReplayStep: replayMacroStep,
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+
+  const getWorkflowContext = (): WorkflowContextSnapshot => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+    return {
+      objectId: obj.id,
+      objectName: obj.name,
+      scale: st.activeScale,
+      suite: obj.suite,
+      redshift: obj.redshift,
+      bKpc,
+      activeField: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
+      apiBase: API_BASE,
+    };
+  };
+
+  const executeWorkflowStepAction = (actionId: WorkflowActionId): void => {
+    if (store.get().uiMode !== 'research') {
+      setUiMode('research', { silentToast: true });
+    }
+    switch (actionId) {
+      case 'spectra': {
+        modalManager.closeAll({ silent: true });
+        if (store.get().layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        setActiveRightTab(spectra.el, 'spectra');
+        void spectra.castRay();
+        requestAnimationFrame(handleResize);
+        break;
+      }
+      case 'blindFinder':
+        openBlindFinder();
+        break;
+      case 'bayesianLab':
+        openBayesianLab();
+        break;
+      case 'voInterop':
+        openVoInterop('votable');
+        break;
+      case 'universalImporter':
+        openUniversalImporter();
+        break;
+      case 'adaptiveLod':
+        openAdaptiveLod();
+        break;
+      case 'perfProfiler':
+        openPerfProfiler();
+        break;
+      case 'dmHaloLab':
+        openDmHaloLab();
+        break;
+      case 'substructureLab':
+        openSubstructureLab();
+        break;
+      case 'chemEvo':
+        openChemEvo();
+        break;
+      case 'igmEor':
+        openIgmEor();
+        break;
+      case 'lyaMcrt':
+        openLyaMcrt();
+        break;
+      case 'frbTomography':
+        openFrbTomography();
+        break;
+      case 'xrismSz':
+        openXrismSz();
+        break;
+      case 'agnSmbh':
+        openAgnSmbh();
+        break;
+      case 'gwSmbh':
+        openGwSmbh();
+        break;
+      case 'starforgeGmc':
+        openStarforgeGmc();
+        break;
+      case 'mhdTopology':
+        openMhdTopology();
+        break;
+      case 'outflowsLab':
+        openOutflowsLab();
+        break;
+    }
+  };
+
+  const launchWorkflowStep = (workflow: ScienceWorkflowDef, stepIndex: number): void => {
+    if (store.get().uiMode !== 'research') {
+      setUiMode('research', { silentToast: true });
+    }
+    const clampedIdx = Math.max(0, Math.min(workflow.steps.length - 1, stepIndex));
+    if (clampedIdx === 0 && store.get().activeScale !== workflow.targetScale) {
+      jumpToScale(workflow.targetScale);
+    }
+    workflowEngine.startWorkflow(workflow.id, clampedIdx);
+    const step = workflow.steps[clampedIdx];
+    if (!step) return;
+    executeWorkflowStepAction(step.actionId);
+    const cleanStepTitle = step.title.replace(/\$/g, '').replace(/\\mathrm\{([^}]*)\}/g, '$1').replace(/\\alpha/g, 'α');
+    showToast(
+      `Step ${clampedIdx + 1}/${workflow.steps.length}: ${cleanStepTitle}`,
+      workflow.title,
+    );
+  };
+
+  const workflowWorkbenchModal = new WorkflowWorkbenchModal({
+    getContext: getWorkflowContext,
+    onLaunchWorkflowStep: (wf, stepIdx) => launchWorkflowStep(wf, stepIdx),
+    onCopyText: copyTextReliable,
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+
+  const workflowStepper = new WorkflowStepper({
+    onLaunchStep: (wf, step, idx) => {
+      executeWorkflowStepAction(step.actionId);
+      const cleanStepTitle = step.title.replace(/\$/g, '').replace(/\\mathrm\{([^}]*)\}/g, '$1').replace(/\\alpha/g, 'α');
+      showToast(`Step ${idx + 1}/${wf.steps.length}: ${cleanStepTitle}`, wf.title);
+    },
+    onOpenWorkbench: () => openWorkflowWorkbench(),
+    onCopyText: copyTextReliable,
     onNotify: (msg, sub) => showToast(msg, sub),
   });
 
@@ -2545,6 +2688,12 @@ function bootstrap(): void {
     close: (opts) => blindFinderModal.close(opts),
   });
   modalManager.register({
+    id: 'workflowWorkbench',
+    el: workflowWorkbenchModal.el,
+    isOpen: () => workflowWorkbenchModal.isOpen(),
+    close: (opts) => workflowWorkbenchModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2714,6 +2863,23 @@ function bootstrap(): void {
 
   openAdaptiveLod = () => {
     modalManager.open('adaptiveLod', () => adaptiveLodModal.open());
+  };
+
+  openWorkflowWorkbench = () => {
+    modalManager.open('workflowWorkbench', () => workflowWorkbenchModal.open());
+  };
+
+  launchWorkflowById = (workflowId: string, stepIndex?: number) => {
+    const wf = getWorkflowById(workflowId);
+    if (!wf) {
+      openWorkflowWorkbench();
+      return;
+    }
+    const targetIdx =
+      typeof stepIndex === 'number' && Number.isFinite(stepIndex)
+        ? stepIndex
+        : workflowEngine.getNextIncompleteStepIndex(wf.id);
+    launchWorkflowStep(wf, targetIdx);
   };
 
   toggleMacroRecording = () => {
@@ -3422,6 +3588,8 @@ function bootstrap(): void {
       onOpenArchiveCollector: () => openArchiveCollector(),
       onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
       onToggleMacroRecording: () => toggleMacroRecording(),
+      onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
+      onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
       onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3743,6 +3911,8 @@ function bootstrap(): void {
     perfProfilerModal.el,
     archiveCollectorModal.el,
     macroRecorderModal.el,
+    workflowWorkbenchModal.el,
+    workflowStepper.el,
     askDrawer.el,
     notebookConsoleDrawer.el,
     perfHud.el,
@@ -4350,6 +4520,17 @@ function bootstrap(): void {
   });
 
   installWindowHdf5DropOverlay(root, hdf5Modal, showToast);
+
+  // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
+  const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+  if (deepLinkedWorkflow) {
+    if (store.get().uiMode !== 'research') {
+      setUiMode('research', { silentToast: true });
+    }
+    requestAnimationFrame(() => {
+      launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
+    });
+  }
 
   requestAnimationFrame(handleResize);
   void checkBackendHealth().then((health) => {

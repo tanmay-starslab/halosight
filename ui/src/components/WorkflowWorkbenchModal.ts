@@ -1,0 +1,473 @@
+import {
+  buildWorkflowShareUrl,
+  exportWorkflowPython,
+  getWorkflowById,
+  SCIENCE_WORKFLOWS,
+  WORKFLOW_CATEGORIES,
+  workflowEngine,
+  type ScienceWorkflowDef,
+  type WorkflowCategoryId,
+  type WorkflowContextSnapshot,
+} from '../state/workflowEngine';
+import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export interface WorkflowWorkbenchModalOptions {
+  getContext: () => WorkflowContextSnapshot;
+  onLaunchWorkflowStep: (workflow: ScienceWorkflowDef, stepIndex: number) => void;
+  onCopyText: (text: string) => Promise<boolean>;
+  onNotify?: (message: string, sub?: string) => void;
+}
+
+const CHEVRON_ARROW_SVG = `
+<svg class="wf-flow-arrow" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3 8h9.5"/>
+  <path d="M9.2 4.6L12.6 8l-3.4 3.4"/>
+</svg>
+`;
+
+const LINK_ICON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M6.6 9.4l2.8-2.8"/>
+  <path d="M8.8 11.4l-1.5 1.5a2.6 2.6 0 0 1-3.7-3.7l1.5-1.5"/>
+  <path d="M7.2 4.6l1.5-1.5a2.6 2.6 0 0 1 3.7 3.7l-1.5 1.5"/>
+</svg>
+`;
+
+const CHECK_ICON_SVG = `
+<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3.2 8.4l3.1 3.1 6.5-6.8"/>
+</svg>
+`;
+
+export class WorkflowWorkbenchModal {
+  readonly el: HTMLElement;
+  private openState = false;
+  private activeCategory: WorkflowCategoryId = 'all';
+  private contextBarEl!: HTMLElement;
+  private filterBarEl!: HTMLElement;
+  private gridEl!: HTMLElement;
+  private activeResumeWrapEl!: HTMLElement;
+  private footerMetaEl!: HTMLElement;
+
+  constructor(private options: WorkflowWorkbenchModalOptions) {
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop wf-backdrop';
+    this.el.setAttribute('data-workflow-workbench', '');
+    this.renderShell();
+
+    workflowEngine.subscribe(() => {
+      if (this.openState) {
+        this.renderDynamic();
+      }
+    });
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="wf-card" role="dialog" aria-modal="true" aria-labelledby="wf-modal-title">
+        <div class="wf-header">
+          <div class="wf-header-left">
+            <div class="wf-title-row">
+              <span class="wf-title-icon" aria-hidden="true">${iconSvg('history-tree', 17)}</span>
+              <h2 id="wf-modal-title" class="wf-title">Guided Science Workflows</h2>
+              <span class="wf-count-pill mono">${SCIENCE_WORKFLOWS.length} Curated Pipelines</span>
+            </div>
+            <p class="wf-subtitle">
+              Chain specialized astrophysics labs end-to-end while preserving active galaxy, redshift, and sightline context.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="icon-btn wf-close-btn"
+            data-action="close"
+            aria-label="Close Guided Science Workflows"
+            title="Close (Esc)"
+          >
+            ${iconSvg('close', 15)}
+          </button>
+        </div>
+
+        <div class="wf-context-strip" data-slot="context-bar" aria-label="Shared studio context"></div>
+
+        <div class="wf-toolbar">
+          <div class="wf-filters" data-slot="filter-bar" role="tablist" aria-label="Workflow categories"></div>
+          <div class="wf-active-resume" data-slot="active-resume"></div>
+        </div>
+
+        <div class="wf-body">
+          <div class="wf-grid" data-slot="grid"></div>
+        </div>
+
+        <div class="wf-footer">
+          <span class="wf-footer-meta mono" data-slot="footer-meta">
+            Deep-linkable via ?workflow=&lt;id&gt;&amp;step=&lt;n&gt; | Progress saved locally
+          </span>
+          <div class="wf-footer-right">
+            <span class="wf-footer-hint">Click any pipeline step node to jump directly into that lab</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.contextBarEl = this.el.querySelector('[data-slot="context-bar"]')!;
+    this.filterBarEl = this.el.querySelector('[data-slot="filter-bar"]')!;
+    this.gridEl = this.el.querySelector('[data-slot="grid"]')!;
+    this.activeResumeWrapEl = this.el.querySelector('[data-slot="active-resume"]')!;
+    this.footerMetaEl = this.el.querySelector('[data-slot="footer-meta"]')!;
+
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) {
+        this.close();
+      }
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.filterBarEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-wf-cat]');
+      if (!btn) return;
+      const cat = btn.dataset.wfCat as WorkflowCategoryId;
+      if (cat && cat !== this.activeCategory) {
+        uisfx.play('click');
+        this.activeCategory = cat;
+        this.renderFilters();
+        this.renderGrid();
+      }
+    });
+
+    this.activeResumeWrapEl.addEventListener('click', (e) => {
+      const resumeBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-action="resume-active"]');
+      if (resumeBtn) {
+        const activeWf = workflowEngine.getActiveWorkflow();
+        if (!activeWf) return;
+        const stepIdx = workflowEngine.getState().currentStepIndex;
+        uisfx.play('select');
+        this.close({ silent: true });
+        this.options.onLaunchWorkflowStep(activeWf, stepIdx);
+      }
+    });
+
+    this.gridEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const stepNode = target.closest<HTMLButtonElement>('[data-wf-step-launch]');
+      if (stepNode) {
+        const wfId = stepNode.dataset.wfId ?? '';
+        const stepIdx = Number.parseInt(stepNode.dataset.wfStepLaunch ?? '0', 10);
+        const wf = getWorkflowById(wfId);
+        if (!wf) return;
+        uisfx.play('select');
+        this.close({ silent: true });
+        this.options.onLaunchWorkflowStep(wf, Number.isFinite(stepIdx) ? stepIdx : 0);
+        return;
+      }
+
+      const actionBtn = target.closest<HTMLButtonElement>('[data-wf-action]');
+      if (!actionBtn) return;
+      const wfId = actionBtn.dataset.wfId ?? '';
+      const action = actionBtn.dataset.wfAction;
+      const wf = getWorkflowById(wfId);
+      if (!wf) return;
+
+      if (action === 'launch') {
+        uisfx.play('select');
+        const st = workflowEngine.getState();
+        const isCurrentActive = st.activeWorkflowId === wf.id;
+        const startIdx = isCurrentActive
+          ? st.currentStepIndex
+          : workflowEngine.getNextIncompleteStepIndex(wf.id);
+        this.close({ silent: true });
+        this.options.onLaunchWorkflowStep(wf, startIdx);
+      } else if (action === 'copy-link') {
+        const st = workflowEngine.getState();
+        const stepIdx = st.activeWorkflowId === wf.id ? st.currentStepIndex : 0;
+        const url = buildWorkflowShareUrl(wf.id, stepIdx);
+        void this.options.onCopyText(url).then((ok) => {
+          uisfx.play(ok ? 'select' : 'click');
+          this.flashButtonLabel(actionBtn, ok ? 'Copied ✓' : 'Link Ready');
+          this.options.onNotify?.(
+            ok ? 'Copied shareable workflow link' : 'Workflow link ready',
+            `?workflow=${wf.id}&step=${stepIdx + 1}`,
+          );
+        });
+      } else if (action === 'copy-python') {
+        const script = exportWorkflowPython(wf.id, this.options.getContext());
+        void this.options.onCopyText(script).then((ok) => {
+          uisfx.play(ok ? 'select' : 'click');
+          this.flashButtonLabel(actionBtn, ok ? 'Copied .py ✓' : 'Script Ready');
+          this.options.onNotify?.(
+            ok ? 'Copied Python pipeline script' : 'Python pipeline ready',
+            `${wf.title} (${wf.steps.length} steps, cgs_client)`,
+          );
+        });
+      } else if (action === 'reset') {
+        uisfx.play('click');
+        workflowEngine.resetWorkflowProgress(wf.id);
+        this.options.onNotify?.('Reset workflow progress', wf.title);
+      }
+    });
+  }
+
+  private flashButtonLabel(btn: HTMLButtonElement, tempText: string): void {
+    const labelEl = btn.querySelector<HTMLElement>('[data-btn-label]');
+    if (!labelEl) return;
+    const orig = labelEl.dataset.origLabel ?? labelEl.textContent ?? '';
+    labelEl.dataset.origLabel = orig;
+    labelEl.textContent = tempText;
+    btn.classList.add('is-copied');
+    window.setTimeout(() => {
+      if (labelEl.isConnected) {
+        labelEl.textContent = orig;
+        btn.classList.remove('is-copied');
+      }
+    }, 1700);
+  }
+
+  private renderContextBar(): void {
+    const ctx = this.options.getContext();
+    this.contextBarEl.innerHTML = `
+      <span class="wf-ctx-kicker">Shared Context</span>
+      <span class="wf-ctx-sep" aria-hidden="true"></span>
+      <span class="wf-ctx-item">
+        <span class="wf-ctx-lbl">Target</span>
+        <strong class="wf-ctx-val">${escapeHtml(ctx.objectName)}</strong>
+      </span>
+      <span class="wf-ctx-sep" aria-hidden="true"></span>
+      <span class="wf-ctx-item">
+        <span class="wf-ctx-lbl">Scale</span>
+        <strong class="wf-ctx-val mono">${escapeHtml(ctx.scale)}</strong>
+      </span>
+      <span class="wf-ctx-sep" aria-hidden="true"></span>
+      <span class="wf-ctx-item">
+        <span class="wf-ctx-lbl">Redshift</span>
+        <strong class="wf-ctx-val mono">z = ${ctx.redshift.toFixed(2)}</strong>
+      </span>
+      <span class="wf-ctx-sep" aria-hidden="true"></span>
+      <span class="wf-ctx-item">
+        <span class="wf-ctx-lbl">Impact</span>
+        <strong class="wf-ctx-val mono">b = ${ctx.bKpc.toFixed(1)} kpc</strong>
+      </span>
+      <span class="wf-ctx-sep" aria-hidden="true"></span>
+      <span class="wf-ctx-item">
+        <span class="wf-ctx-lbl">Field</span>
+        <strong class="wf-ctx-val mono">${escapeHtml(ctx.activeField)}</strong>
+      </span>
+    `;
+  }
+
+  private renderFilters(): void {
+    const counts: Record<WorkflowCategoryId, number> = {
+      all: SCIENCE_WORKFLOWS.length,
+      'cgm-spectra': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cgm-spectra').length,
+      'simulations-lod': SCIENCE_WORKFLOWS.filter((w) => w.category === 'simulations-lod').length,
+      'galaxies-dm': SCIENCE_WORKFLOWS.filter((w) => w.category === 'galaxies-dm').length,
+      'cosmology-mm': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cosmology-mm').length,
+    };
+
+    this.filterBarEl.innerHTML = WORKFLOW_CATEGORIES.map((cat) => {
+      const active = cat.id === this.activeCategory;
+      return `
+        <button
+          type="button"
+          class="wf-filter-pill${active ? ' active' : ''}"
+          role="tab"
+          aria-selected="${active ? 'true' : 'false'}"
+          data-wf-cat="${cat.id}"
+        >
+          <span>${escapeHtml(cat.label)}</span>
+          <span class="wf-filter-count mono">${counts[cat.id]}</span>
+        </button>
+      `;
+    }).join('');
+  }
+
+  private renderActiveResume(): void {
+    const activeWf = workflowEngine.getActiveWorkflow();
+    if (!activeWf) {
+      this.activeResumeWrapEl.innerHTML = '';
+      return;
+    }
+    const st = workflowEngine.getState();
+    const stepNum = Math.min(activeWf.steps.length, st.currentStepIndex + 1);
+    this.activeResumeWrapEl.innerHTML = `
+      <button type="button" class="wf-resume-pill" data-action="resume-active">
+        <span class="wf-resume-dot" aria-hidden="true"></span>
+        <span>Active: ${escapeHtml(activeWf.title)}</span>
+        <span class="wf-resume-step mono">Step ${stepNum}/${activeWf.steps.length}</span>
+        <span aria-hidden="true">→</span>
+      </button>
+    `;
+  }
+
+  private renderGrid(): void {
+    const st = workflowEngine.getState();
+    const visible =
+      this.activeCategory === 'all'
+        ? SCIENCE_WORKFLOWS
+        : SCIENCE_WORKFLOWS.filter((w) => w.category === this.activeCategory);
+
+    this.gridEl.innerHTML = visible
+      .map((wf) => {
+        const doneCount = workflowEngine.getCompletedCount(wf.id);
+        const total = wf.steps.length;
+        const isComplete = doneCount >= total;
+        const isActive = st.activeWorkflowId === wf.id;
+        const hasProgress = doneCount > 0 && !isComplete;
+        const activeStepIdx = isActive ? st.currentStepIndex : -1;
+
+        const progressLabel = isComplete
+          ? `Complete (${total}/${total})`
+          : doneCount > 0
+            ? `${doneCount}/${total} done`
+            : `${total} steps`;
+
+        const progressClass = isComplete
+          ? 'wf-progress-pill is-complete'
+          : doneCount > 0
+            ? 'wf-progress-pill is-partial'
+            : 'wf-progress-pill';
+
+        const primaryLabel = isActive
+          ? `Resume Step ${st.currentStepIndex + 1} →`
+          : hasProgress
+            ? `Resume (${doneCount}/${total}) →`
+            : isComplete
+              ? 'Re-run Workflow →'
+              : 'Launch Workflow →';
+
+        const flowHtml = wf.steps
+          .map((step, idx) => {
+            const completed = workflowEngine.isStepCompleted(wf.id, step.id);
+            const current = isActive && idx === activeStepIdx;
+            const nodeCls = [
+              'wf-step-node',
+              completed ? 'is-done' : '',
+              current ? 'is-current' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+
+            return `
+              <button
+                type="button"
+                class="${nodeCls}"
+                data-wf-id="${escapeHtml(wf.id)}"
+                data-wf-step-launch="${idx}"
+                title="Jump to Step ${idx + 1}: ${escapeHtml(step.title.replace(/\$/g, ''))} — ${escapeHtml(step.description.replace(/\$/g, ''))}"
+              >
+                <span class="wf-step-idx mono">${completed ? CHECK_ICON_SVG : idx + 1}</span>
+                <span class="wf-step-meta">
+                  <span class="wf-step-label">${formatMathHtml(step.shortLabel)}</span>
+                  <span class="wf-step-badge mono">${formatMathHtml(step.labBadge)}</span>
+                </span>
+              </button>
+              ${idx < wf.steps.length - 1 ? CHEVRON_ARROW_SVG : ''}
+            `;
+          })
+          .join('');
+
+        return `
+          <article class="wf-pipeline-card${isActive ? ' is-active' : ''}" data-wf-card="${escapeHtml(wf.id)}">
+            <div class="wf-card-top">
+              <div class="wf-card-badges">
+                <span class="wf-scale-badge wf-scale-${wf.targetScale.toLowerCase()} mono">${escapeHtml(wf.targetScale)}</span>
+                <span class="wf-time-badge mono">~${wf.estimatedMinutes} min</span>
+                ${isActive ? '<span class="wf-live-badge">Active</span>' : ''}
+              </div>
+              <div class="wf-card-progress-wrap">
+                <span class="${progressClass} mono">${escapeHtml(progressLabel)}</span>
+                ${
+                  doneCount > 0
+                    ? `<button type="button" class="wf-reset-link" data-wf-id="${escapeHtml(wf.id)}" data-wf-action="reset" title="Reset completion progress">Reset</button>`
+                    : ''
+                }
+              </div>
+            </div>
+
+            <h3 class="wf-card-title">${formatMathHtml(wf.title)}</h3>
+            <p class="wf-card-goal">${formatMathHtml(wf.scientificGoal)}</p>
+
+            <div class="wf-flow-diagram" role="list" aria-label="${escapeHtml(wf.title)} steps">
+              ${flowHtml}
+            </div>
+
+            <div class="wf-card-context">
+              <span class="wf-card-context-lbl">Shared context:</span>
+              <span class="wf-card-context-text">${formatMathHtml(wf.sharedContextSummary)}</span>
+            </div>
+
+            <div class="wf-card-actions">
+              <button
+                type="button"
+                class="wf-btn wf-btn-primary"
+                data-wf-id="${escapeHtml(wf.id)}"
+                data-wf-action="launch"
+              >
+                <span>${escapeHtml(primaryLabel)}</span>
+              </button>
+              <button
+                type="button"
+                class="wf-btn wf-btn-secondary"
+                data-wf-id="${escapeHtml(wf.id)}"
+                data-wf-action="copy-link"
+                title="Copy shareable deep-link URL (?workflow=${escapeHtml(wf.id)})"
+              >
+                ${LINK_ICON_SVG}
+                <span data-btn-label>Copy Link</span>
+              </button>
+              <button
+                type="button"
+                class="wf-btn wf-btn-secondary"
+                data-wf-id="${escapeHtml(wf.id)}"
+                data-wf-action="copy-python"
+                title="Copy reproducible Python cgs_client pipeline script"
+              >
+                ${iconSvg('terminal', 13)}
+                <span data-btn-label>Python Script</span>
+              </button>
+            </div>
+          </article>
+        `;
+      })
+      .join('');
+
+    const totalCompletedSteps = SCIENCE_WORKFLOWS.reduce(
+      (acc, w) => acc + workflowEngine.getCompletedCount(w.id),
+      0,
+    );
+    const totalAllSteps = SCIENCE_WORKFLOWS.reduce((acc, w) => acc + w.steps.length, 0);
+    this.footerMetaEl.textContent = `Deep-linkable via ?workflow=<id>&step=<n> | ${totalCompletedSteps}/${totalAllSteps} total steps completed across ${SCIENCE_WORKFLOWS.length} pipelines`;
+  }
+
+  private renderDynamic(): void {
+    this.renderContextBar();
+    this.renderFilters();
+    this.renderActiveResume();
+    this.renderGrid();
+  }
+
+  open(): void {
+    this.openState = true;
+    this.renderDynamic();
+    this.el.classList.add('open');
+    uisfx.play('popover-open');
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('open');
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+    }
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+}

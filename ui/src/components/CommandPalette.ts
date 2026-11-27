@@ -9,6 +9,7 @@ import {
 } from '../data/catalog';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
+import { SCIENCE_WORKFLOWS } from '../state/workflowEngine';
 import { listWorkspacePresets } from '../state/workspacePresets';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -147,6 +148,8 @@ export interface CommandPaletteActions {
   onOpenLyaMcrt?: () => void;
   onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
+  onOpenWorkflowWorkbench?: () => void;
+  onLaunchWorkflow?: (workflowId: string) => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -643,6 +646,27 @@ export class CommandPalette {
       31,
       () => this.extraActions.onOpenFrbTomography?.(),
     );
+    this.pushItem(
+      items,
+      'Actions',
+      'Guided Science Workflows & Linked Research Workbench',
+      '6 curated multi-lab astrophysics pipelines with floating stepper, ?workflow= links & Python export',
+      'guided science workflows linked research workbench pipeline multi-lab stepper deep link python cgs_client',
+      33,
+      () => this.extraActions.onOpenWorkflowWorkbench?.(),
+    );
+    for (const wf of SCIENCE_WORKFLOWS) {
+      const stepChain = wf.steps.map((s) => s.shortLabel.replace(/\$/g, '')).join(' -> ');
+      this.pushItem(
+        items,
+        'Workflows',
+        `Workflow: ${wf.title}`,
+        `${wf.targetScale} | ${stepChain}`,
+        `workflow guided pipeline ${wf.id} ${wf.categoryLabel} ${wf.targetScale} ${wf.keywords}`,
+        31,
+        () => this.extraActions.onLaunchWorkflow?.(wf.id),
+      );
+    }
     this.pushItem(
       items,
       'Actions',

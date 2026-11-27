@@ -1,0 +1,236 @@
+import {
+  buildWorkflowShareUrl,
+  workflowEngine,
+  type ActiveWorkflowState,
+  type ScienceWorkflowDef,
+  type WorkflowStepDef,
+} from '../state/workflowEngine';
+import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export interface WorkflowStepperOptions {
+  onLaunchStep: (workflow: ScienceWorkflowDef, step: WorkflowStepDef, stepIndex: number) => void;
+  onOpenWorkbench: () => void;
+  onCopyText: (text: string) => Promise<boolean>;
+  onNotify?: (message: string, sub?: string) => void;
+}
+
+const CHECK_MINI_SVG = `
+<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M3.2 8.4l3.1 3.1 6.5-6.8"/>
+</svg>
+`;
+
+const SHARE_MINI_SVG = `
+<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M6.6 9.4l2.8-2.8"/>
+  <path d="M8.8 11.4l-1.5 1.5a2.6 2.6 0 0 1-3.7-3.7l1.5-1.5"/>
+  <path d="M7.2 4.6l1.5-1.5a2.6 2.6 0 0 1 3.7 3.7l-1.5 1.5"/>
+</svg>
+`;
+
+export class WorkflowStepper {
+  readonly el: HTMLElement;
+
+  constructor(private options: WorkflowStepperOptions) {
+    this.el = document.createElement('aside');
+    this.el.className = 'wf-stepper';
+    this.el.setAttribute('data-workflow-stepper', '');
+    this.el.setAttribute('aria-label', 'Active Guided Science Workflow');
+    this.el.hidden = true;
+
+    this.bindEvents();
+    this.sync(workflowEngine.getState());
+    workflowEngine.subscribe((st) => this.sync(st));
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const stepBtn = target.closest<HTMLButtonElement>('[data-stepper-index]');
+      if (stepBtn) {
+        const idx = Number.parseInt(stepBtn.dataset.stepperIndex ?? '0', 10);
+        const wf = workflowEngine.getActiveWorkflow();
+        if (!wf || !Number.isFinite(idx)) return;
+        const step = workflowEngine.goToStep(idx);
+        if (step) {
+          uisfx.play('select');
+          this.options.onLaunchStep(wf, step, idx);
+        }
+        return;
+      }
+
+      const actionBtn = target.closest<HTMLButtonElement>('[data-stepper-action]');
+      if (!actionBtn) return;
+      const action = actionBtn.dataset.stepperAction;
+      const wf = workflowEngine.getActiveWorkflow();
+
+      if (action === 'open-workbench') {
+        uisfx.play('click');
+        this.options.onOpenWorkbench();
+        return;
+      }
+
+      if (action === 'close') {
+        uisfx.play('popover-close');
+        workflowEngine.closeActiveWorkflow();
+        this.options.onNotify?.('Closed workflow stepper', 'Progress remains saved in Guided Science Workflows');
+        return;
+      }
+
+      if (!wf) return;
+
+      if (action === 'launch-current') {
+        const st = workflowEngine.getState();
+        const step = workflowEngine.getCurrentStep();
+        if (step) {
+          uisfx.play('select');
+          this.options.onLaunchStep(wf, step, st.currentStepIndex);
+        }
+      } else if (action === 'done-next') {
+        uisfx.play('select');
+        const res = workflowEngine.markCurrentDoneAndNext();
+        if (res.nextStep) {
+          this.options.onLaunchStep(wf, res.nextStep, res.nextStepIndex);
+        } else if (res.completedWorkflow) {
+          this.options.onNotify?.(`Workflow Complete: ${wf.title}`, `${wf.steps.length}/${wf.steps.length} steps finished`);
+        }
+      } else if (action === 'share-url') {
+        const st = workflowEngine.getState();
+        const url = buildWorkflowShareUrl(wf.id, st.currentStepIndex);
+        void this.options.onCopyText(url).then((ok) => {
+          uisfx.play(ok ? 'select' : 'click');
+          const lbl = actionBtn.querySelector<HTMLElement>('[data-share-lbl]');
+          if (lbl) {
+            const orig = lbl.textContent ?? 'Share';
+            lbl.textContent = ok ? 'Copied ✓' : 'Ready';
+            window.setTimeout(() => {
+              if (lbl.isConnected) lbl.textContent = orig;
+            }, 1600);
+          }
+          this.options.onNotify?.(
+            ok ? 'Copied shareable workflow URL' : 'Workflow deep-link ready',
+            `?workflow=${wf.id}&step=${st.currentStepIndex + 1}`,
+          );
+        });
+      }
+    });
+  }
+
+  private sync(state: ActiveWorkflowState): void {
+    const wf = workflowEngine.getActiveWorkflow();
+    if (!wf || !state.activeWorkflowId) {
+      this.el.hidden = true;
+      this.el.classList.remove('visible');
+      return;
+    }
+
+    const curIdx = Math.max(0, Math.min(wf.steps.length - 1, state.currentStepIndex));
+    const curStep = wf.steps[curIdx];
+    const isLast = curIdx >= wf.steps.length - 1;
+    const allDone = workflowEngine.getCompletedCount(wf.id) >= wf.steps.length;
+    const curDone = curStep ? workflowEngine.isStepCompleted(wf.id, curStep.id) : false;
+
+    const pillsHtml = wf.steps
+      .map((step, idx) => {
+        const done = workflowEngine.isStepCompleted(wf.id, step.id);
+        const active = idx === curIdx;
+        const cls = [
+          'wf-stepper-pill',
+          active ? 'is-active' : '',
+          done ? 'is-done' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const cleanTitle = step.title.replace(/\$/g, '');
+        return `
+          <button
+            type="button"
+            class="${cls}"
+            data-stepper-index="${idx}"
+            aria-current="${active ? 'step' : 'false'}"
+            aria-label="Step ${idx + 1}: ${escapeHtml(cleanTitle)}"
+            title="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
+          >
+            <span class="wf-stepper-num mono">${done ? CHECK_MINI_SVG : idx + 1}</span>
+            ${active ? `<span class="wf-stepper-step-name">${formatMathHtml(step.shortLabel)}</span>` : ''}
+          </button>
+          ${idx < wf.steps.length - 1 ? '<span class="wf-stepper-conn" aria-hidden="true"></span>' : ''}
+        `;
+      })
+      .join('');
+
+    const doneNextLabel =
+      isLast && curDone && allDone
+        ? 'Completed ✓'
+        : isLast
+          ? 'Mark Done ✓'
+          : 'Mark Done & Next →';
+
+    this.el.innerHTML = `
+      <div class="wf-stepper-inner">
+        <button
+          type="button"
+          class="wf-stepper-brand"
+          data-stepper-action="open-workbench"
+          title="Open Guided Science Workflows gallery"
+        >
+          <span class="wf-stepper-icon" aria-hidden="true">${iconSvg('history-tree', 13)}</span>
+          <span class="wf-stepper-title">${formatMathHtml(wf.title)}</span>
+          <span class="wf-stepper-counter mono">Step ${curIdx + 1} of ${wf.steps.length}</span>
+        </button>
+
+        <span class="wf-stepper-divider" aria-hidden="true"></span>
+
+        <div class="wf-stepper-pills" role="list" aria-label="Workflow steps">
+          ${pillsHtml}
+        </div>
+
+        <span class="wf-stepper-divider" aria-hidden="true"></span>
+
+        <div class="wf-stepper-actions">
+          <button
+            type="button"
+            class="wf-stepper-btn wf-stepper-btn-ghost"
+            data-stepper-action="launch-current"
+            title="Open ${escapeHtml(curStep ? curStep.title.replace(/\$/g, '') : 'current step')}"
+          >
+            <span>Launch Step</span>
+          </button>
+          <button
+            type="button"
+            class="wf-stepper-btn wf-stepper-btn-primary${isLast && allDone ? ' is-complete' : ''}"
+            data-stepper-action="done-next"
+          >
+            <span>${escapeHtml(doneNextLabel)}</span>
+          </button>
+          <button
+            type="button"
+            class="wf-stepper-btn wf-stepper-btn-ghost wf-stepper-share-btn"
+            data-stepper-action="share-url"
+            title="Copy shareable deep-link URL"
+            aria-label="Copy shareable workflow URL"
+          >
+            ${SHARE_MINI_SVG}
+            <span data-share-lbl>Share</span>
+          </button>
+          <button
+            type="button"
+            class="wf-stepper-close"
+            data-stepper-action="close"
+            title="Close workflow stepper"
+            aria-label="Close active workflow stepper"
+          >
+            ${iconSvg('close', 12)}
+          </button>
+        </div>
+      </div>
+    `;
+
+    this.el.hidden = false;
+    this.el.classList.add('visible');
+  }
+}
