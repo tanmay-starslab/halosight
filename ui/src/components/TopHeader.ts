@@ -66,6 +66,7 @@ export interface TopHeaderActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenMockSps?: () => void;
   onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
@@ -422,6 +423,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-jwst-alma">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>JWST / ALMA Nebular &amp; SED Observatory</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mock-sps">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Mock SPS, Lick Indices &amp; JWST / LSST Studio</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
@@ -1320,6 +1324,9 @@ export class TopHeader {
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
+        break;
+      case 'open-mock-sps':
+        this.actions.onOpenMockSps?.();
         break;
       case 'open-substructure-lab':
         this.actions.onOpenSubstructureLab?.();

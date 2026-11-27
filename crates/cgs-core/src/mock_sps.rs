@@ -1,0 +1,2587 @@
+//! Wave 56C: Spatially Resolved Stellar Population Synthesis (SPS), Lick Spectral Indices &
+//! Multi-Telescope Mock Imaging Studio (JWST NIRCam / HST WFC3 / Rubin LSST / Roman WFI).
+//!
+//! Pure-Rust, zero-external-C-dependency astrophysics engine computing:
+//! 1. Parametric Simple Stellar Population (SPS) optical/NIR spectral library (`3200–10000 Å`,
+//!    plus broadband UV–MIR SED continuation `0.12–6.0 μm`) as a function of stellar age
+//!    $t \in [1\,\mathrm{Myr}, 13.5\,\mathrm{Gyr}]$ and metallicity
+//!    $[\mathrm{Fe}/\mathrm{H}] \in [-2.0, +0.4]$, with Charlot & Fall (2000) two-component
+//!    birth-cloud ($t \le 10\,\mathrm{Myr}$, $\tau_V^{\rm BC}$) + diffuse ISM ($\tau_V^{\rm ISM}$)
+//!    dust attenuation.
+//! 2. Exact Balogh et al. (1999) narrow $D_n(4000) = \bar{F}_\nu(4000\text{--}4100) /
+//!    \bar{F}_\nu(3850\text{--}3950)$, Worthey & Ottaviani (1997) $\mathrm{H}\delta_A$,
+//!    Worthey et al. (1994) $\mathrm{H}\beta$, $\mathrm{Mg}\,b$, $\mathrm{Fe}5270$,
+//!    $\mathrm{Fe}5335$, and Thomas et al. (2003) $[\mathrm{MgFe}]'$ indices.
+//! 3. Spatially resolved multi-telescope broadband mock imaging for `PartType4` stars (or 4
+//!    calibrated galaxy presets) through JWST NIRCam (`F090W/F200W/F444W`), HST WFC3/ACS
+//!    (`F435W/F814W/F160W`), Rubin LSST (`g/r/i`), and Roman WFI (`F106/F158/F213`), with
+//!    flux-conserving 2D separable Gaussian PSF convolution, deterministic sky + shot/read
+//!    noise, Lupton et al. (2004) asinh RGB synthesis, half-light radius $R_e$, and radial
+//!    age / $[\mathrm{Fe}/\mathrm{H}]$ / $D_n(4000)$ gradients.
+//! 4. Digitized MaNGA / CALIFA / SAMI Kauffmann+03 $D_n(4000)\text{--}\mathrm{H}\delta_A$
+//!    benchmarks and radial gradient tracks, plus RFC-4180 CSV, ApJ `deluxetable*` LaTeX,
+//!    and ADS BibTeX exporters.
+
+use crate::snapshot::GasSnapshot;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::time::Instant;
+
+const C_CGS: f64 = 2.997_924_58e10; // cm/s
+const H_PLANCK_CGS: f64 = 6.626_070_15e-27; // erg s
+const K_BOLTZ_CGS: f64 = 1.380_649e-16; // erg/K
+const L_SUN_CGS: f64 = 3.828e33; // erg/s
+const MPC_CM: f64 = 3.085_677_581e24; // cm/Mpc
+const AB_ZP_CGS: f64 = 3.631e-20; // erg s^-1 cm^-2 Hz^-1 (3631 Jy)
+const ARCSEC_PER_RAD: f64 = 206_264.806_247;
+
+/// Charlot & Fall (2000) birth-cloud dispersal timescale [Gyr] (10 Myr).
+pub const CF00_BIRTH_CLOUD_GYR: f64 = 0.010;
+/// Default Charlot & Fall (2000) attenuation power-law exponent $n = 0.7$.
+pub const CF00_DEFAULT_POWER_N: f64 = 0.70;
+/// Default optical spectrum wavelength start [Angstrom].
+pub const SPS_WAVE_MIN_A: f64 = 3200.0;
+/// Default optical spectrum wavelength end [Angstrom].
+pub const SPS_WAVE_MAX_A: f64 = 10000.0;
+
+// ---------------------------------------------------------------------------
+// Cosmology (Planck18 flat LCDM, self-contained & fast)
+// ---------------------------------------------------------------------------
+
+fn planck18_inv_e(z: f64) -> f64 {
+    let om = 0.315;
+    let ol = 0.685;
+    let zp1 = 1.0 + z.max(0.0);
+    1.0 / (om * zp1 * zp1 * zp1 + ol).sqrt()
+}
+
+/// Planck18 luminosity distance $D_L(z)$ [Mpc].
+pub fn sps_luminosity_distance_mpc(z: f64) -> f64 {
+    let z = z.max(1e-4);
+    let c_over_h0 = 299_792.458 / 67.4; // Mpc
+    let n = 64usize;
+    let h = z / n as f64;
+    let mut sum = 0.5 * (planck18_inv_e(0.0) + planck18_inv_e(z));
+    for i in 1..n {
+        sum += planck18_inv_e(i as f64 * h);
+    }
+    let dc = c_over_h0 * sum * h;
+    dc * (1.0 + z)
+}
+
+/// Planck18 angular scale [kpc/arcsec] at redshift $z$.
+pub fn sps_kpc_per_arcsec(z: f64) -> f64 {
+    let z = z.max(1e-4);
+    let dl_mpc = sps_luminosity_distance_mpc(z);
+    let da_kpc = (dl_mpc * 1000.0) / ((1.0 + z) * (1.0 + z));
+    da_kpc / ARCSEC_PER_RAD
+}
+
+// ---------------------------------------------------------------------------
+// Enums & Specs
+// ---------------------------------------------------------------------------
+
+/// Supported multi-telescope mock imaging observatories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelescopeId {
+    JwstNircam,
+    HstWfc3,
+    RubinLsst,
+    RomanWfi,
+}
+
+impl TelescopeId {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "jwst" | "jwst_nircam" | "nircam" => Some(Self::JwstNircam),
+            "hst" | "hst_wfc3" | "wfc3" | "acs" => Some(Self::HstWfc3),
+            "lsst" | "rubin" | "rubin_lsst" => Some(Self::RubinLsst),
+            "roman" | "roman_wfi" | "wfi" => Some(Self::RomanWfi),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::JwstNircam => "jwst_nircam",
+            Self::HstWfc3 => "hst_wfc3",
+            Self::RubinLsst => "rubin_lsst",
+            Self::RomanWfi => "roman_wfi",
+        }
+    }
+
+    pub fn spec(self) -> TelescopeSpec {
+        match self {
+            Self::JwstNircam => TelescopeSpec {
+                id: "jwst_nircam".to_string(),
+                name: "JWST NIRCam".to_string(),
+                aperture_m: 6.5,
+                psf_fwhm_arcsec: 0.065,
+                pixel_scale_arcsec: 0.031,
+                sky_sb_mag_arcsec2: 23.2,
+                default_mu_lim: 28.5,
+                default_exposure_s: 3600.0,
+                filters: [
+                    FilterBandSpec {
+                        name: "F090W".to_string(),
+                        lambda_eff_um: 0.902,
+                        width_um: 0.194,
+                        channel: "blue".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "F200W".to_string(),
+                        lambda_eff_um: 1.989,
+                        width_um: 0.457,
+                        channel: "green".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "F444W".to_string(),
+                        lambda_eff_um: 4.408,
+                        width_um: 1.024,
+                        channel: "red".to_string(),
+                    },
+                ],
+                citation: "Rieke et al. (2023, PASP, 135, 028001)".to_string(),
+            },
+            Self::HstWfc3 => TelescopeSpec {
+                id: "hst_wfc3".to_string(),
+                name: "HST WFC3 / ACS".to_string(),
+                aperture_m: 2.4,
+                psf_fwhm_arcsec: 0.130,
+                pixel_scale_arcsec: 0.060,
+                sky_sb_mag_arcsec2: 22.4,
+                default_mu_lim: 27.2,
+                default_exposure_s: 2400.0,
+                filters: [
+                    FilterBandSpec {
+                        name: "F435W".to_string(),
+                        lambda_eff_um: 0.433,
+                        width_um: 0.094,
+                        channel: "blue".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "F814W".to_string(),
+                        lambda_eff_um: 0.806,
+                        width_um: 0.251,
+                        channel: "green".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "F160W".to_string(),
+                        lambda_eff_um: 1.537,
+                        width_um: 0.268,
+                        channel: "red".to_string(),
+                    },
+                ],
+                citation: "Dressel (2022, WFC3 Instrument Handbook)".to_string(),
+            },
+            Self::RubinLsst => TelescopeSpec {
+                id: "rubin_lsst".to_string(),
+                name: "Rubin LSST".to_string(),
+                aperture_m: 6.42,
+                psf_fwhm_arcsec: 0.700,
+                pixel_scale_arcsec: 0.200,
+                sky_sb_mag_arcsec2: 21.2,
+                default_mu_lim: 27.5,
+                default_exposure_s: 1200.0,
+                filters: [
+                    FilterBandSpec {
+                        name: "g".to_string(),
+                        lambda_eff_um: 0.477,
+                        width_um: 0.138,
+                        channel: "blue".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "r".to_string(),
+                        lambda_eff_um: 0.623,
+                        width_um: 0.137,
+                        channel: "green".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "i".to_string(),
+                        lambda_eff_um: 0.762,
+                        width_um: 0.153,
+                        channel: "red".to_string(),
+                    },
+                ],
+                citation: "Ivezic et al. (2019, ApJ, 873, 111)".to_string(),
+            },
+            Self::RomanWfi => TelescopeSpec {
+                id: "roman_wfi".to_string(),
+                name: "Roman WFI".to_string(),
+                aperture_m: 2.36,
+                psf_fwhm_arcsec: 0.110,
+                pixel_scale_arcsec: 0.110,
+                sky_sb_mag_arcsec2: 22.8,
+                default_mu_lim: 27.8,
+                default_exposure_s: 2000.0,
+                filters: [
+                    FilterBandSpec {
+                        name: "F106".to_string(),
+                        lambda_eff_um: 1.060,
+                        width_um: 0.260,
+                        channel: "blue".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "F158".to_string(),
+                        lambda_eff_um: 1.580,
+                        width_um: 0.390,
+                        channel: "green".to_string(),
+                    },
+                    FilterBandSpec {
+                        name: "F213".to_string(),
+                        lambda_eff_um: 2.125,
+                        width_um: 0.350,
+                        channel: "red".to_string(),
+                    },
+                ],
+                citation: "Spergel et al. (2015, arXiv:1503.03757)".to_string(),
+            },
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [
+            Self::JwstNircam,
+            Self::HstWfc3,
+            Self::RubinLsst,
+            Self::RomanWfi,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterBandSpec {
+    pub name: String,
+    pub lambda_eff_um: f64,
+    pub width_um: f64,
+    pub channel: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelescopeSpec {
+    pub id: String,
+    pub name: String,
+    pub aperture_m: f64,
+    pub psf_fwhm_arcsec: f64,
+    pub pixel_scale_arcsec: f64,
+    pub sky_sb_mag_arcsec2: f64,
+    pub default_mu_lim: f64,
+    pub default_exposure_s: f64,
+    pub filters: [FilterBandSpec; 3],
+    pub citation: String,
+}
+
+/// Calibrated galaxy presets + active snapshot mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpsGalaxyPreset {
+    Fire2Spiral,
+    Tng50Elliptical,
+    JwstHighzClumpy,
+    PostStarburstEa,
+    ActiveSnapshot,
+}
+
+impl SpsGalaxyPreset {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "fire2_spiral" | "fire2" | "spiral" | "star_forming_spiral" => Some(Self::Fire2Spiral),
+            "tng50_elliptical" | "tng50" | "elliptical" | "quenched" => {
+                Some(Self::Tng50Elliptical)
+            }
+            "jwst_highz_clumpy" | "highz" | "clumpy" | "jwst_clumpy" => {
+                Some(Self::JwstHighzClumpy)
+            }
+            "post_starburst_ea" | "post_starburst" | "ea" | "psb" => Some(Self::PostStarburstEa),
+            "active" | "active_snapshot" | "snapshot" => Some(Self::ActiveSnapshot),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fire2Spiral => "fire2_spiral",
+            Self::Tng50Elliptical => "tng50_elliptical",
+            Self::JwstHighzClumpy => "jwst_highz_clumpy",
+            Self::PostStarburstEa => "post_starburst_ea",
+            Self::ActiveSnapshot => "active",
+        }
+    }
+
+    pub fn spec(self) -> SpsPresetSpec {
+        match self {
+            Self::Fire2Spiral => SpsPresetSpec {
+                id: "fire2_spiral".to_string(),
+                label: "FIRE-2 Star-Forming Spiral (z = 0.05)".to_string(),
+                default_redshift: 0.05,
+                default_telescope: "rubin_lsst".to_string(),
+                default_tau_v_ism: 0.45,
+                default_tau_v_bc: 0.90,
+                log10_mstar_msun: 10.65,
+                half_extent_kpc: 16.0,
+                description: "Grand-design late-type spiral with golden old bulge, dusty star-forming spiral arms, and negative radial age & metallicity gradients.".to_string(),
+            },
+            Self::Tng50Elliptical => SpsPresetSpec {
+                id: "tng50_elliptical".to_string(),
+                label: "TNG50 Quenched Elliptical (z = 0.10)".to_string(),
+                default_redshift: 0.10,
+                default_telescope: "hst_wfc3".to_string(),
+                default_tau_v_ism: 0.12,
+                default_tau_v_bc: 0.20,
+                log10_mstar_msun: 11.25,
+                half_extent_kpc: 20.0,
+                description: "Massive quiescent early-type galaxy with de Vaucouleurs light profile, old alpha-enhanced core (10.5 Gyr), high Dn(4000) ~ 1.92, and steep [Fe/H] gradient.".to_string(),
+            },
+            Self::JwstHighzClumpy => SpsPresetSpec {
+                id: "jwst_highz_clumpy".to_string(),
+                label: "JWST High-z Clumpy Disk (z = 2.50)".to_string(),
+                default_redshift: 2.50,
+                default_telescope: "jwst_nircam".to_string(),
+                default_tau_v_ism: 0.65,
+                default_tau_v_bc: 1.35,
+                log10_mstar_msun: 9.95,
+                half_extent_kpc: 8.5,
+                description: "Cosmic-noon turbulent disk with giant 10^8 Msun star-forming clumps, young stellar ages (~120 Myr), sub-solar [Fe/H] ~ -0.75, and strong rest-optical nebular emission.".to_string(),
+            },
+            Self::PostStarburstEa => SpsPresetSpec {
+                id: "post_starburst_ea".to_string(),
+                label: "Post-Starburst E+A Galaxy (z = 0.30)".to_string(),
+                default_redshift: 0.30,
+                default_telescope: "roman_wfi".to_string(),
+                default_tau_v_ism: 0.28,
+                default_tau_v_bc: 0.45,
+                log10_mstar_msun: 10.55,
+                half_extent_kpc: 14.0,
+                description: "Recently quenched merger remnant hosting a compact central 0.45 Gyr A-star starburst atop an 8 Gyr old envelope: strong H-delta_A (~7 A) with intermediate Dn(4000) (~1.42).".to_string(),
+            },
+            Self::ActiveSnapshot => SpsPresetSpec {
+                id: "active".to_string(),
+                label: "Active Snapshot PartType4 Stars".to_string(),
+                default_redshift: 0.05,
+                default_telescope: "jwst_nircam".to_string(),
+                default_tau_v_ism: 0.40,
+                default_tau_v_bc: 0.80,
+                log10_mstar_msun: 10.60,
+                half_extent_kpc: 16.0,
+                description: "Direct forward-modeling of loaded simulation PartType4 star particles and PartType0 gas dust columns.".to_string(),
+            },
+        }
+    }
+
+    pub fn calibrated_presets() -> [Self; 4] {
+        [
+            Self::Fire2Spiral,
+            Self::Tng50Elliptical,
+            Self::JwstHighzClumpy,
+            Self::PostStarburstEa,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsPresetSpec {
+    pub id: String,
+    pub label: String,
+    pub default_redshift: f64,
+    pub default_telescope: String,
+    pub default_tau_v_ism: f64,
+    pub default_tau_v_bc: f64,
+    pub log10_mstar_msun: f64,
+    pub half_extent_kpc: f64,
+    pub description: String,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic SplitMix64 PRNG
+// ---------------------------------------------------------------------------
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn uniform(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    #[inline]
+    fn normal(&mut self) -> f64 {
+        let u1 = self.uniform().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Charlot & Fall (2000) Two-Component Dust Attenuation Screen
+// ---------------------------------------------------------------------------
+
+/// Compute Charlot & Fall (2000) optical depth $\tau(\lambda)$ at rest wavelength $\lambda$ [Å]
+/// for a stellar population of age `age_gyr` [Gyr].
+///
+/// Stars younger than `CF00_BIRTH_CLOUD_GYR` (10 Myr) experience both the birth-cloud
+/// optical depth `tau_v_bc` and the diffuse ISM optical depth `tau_v_ism`; older stars
+/// experience only `tau_v_ism`. Both scale as $(\lambda / 5500\,\text{\AA})^{-n}$.
+#[inline]
+pub fn charlot_fall_tau(
+    wavelength_a: f64,
+    age_gyr: f64,
+    tau_v_ism: f64,
+    tau_v_bc: f64,
+    power_n: f64,
+) -> f64 {
+    let lam = wavelength_a.max(912.0);
+    let tau_ism = tau_v_ism.max(0.0);
+    let tau_bc = if age_gyr <= CF00_BIRTH_CLOUD_GYR {
+        tau_v_bc.max(0.0)
+    } else {
+        0.0
+    };
+    let n = power_n.clamp(0.2, 1.5);
+    (tau_ism + tau_bc) * (lam / 5500.0).powf(-n)
+}
+
+/// Charlot & Fall (2000) flux transmission factor $\exp(-\tau(\lambda)) \in (0, 1]$.
+#[inline]
+pub fn charlot_fall_transmission(
+    wavelength_a: f64,
+    age_gyr: f64,
+    tau_v_ism: f64,
+    tau_v_bc: f64,
+    power_n: f64,
+) -> f64 {
+    (-charlot_fall_tau(wavelength_a, age_gyr, tau_v_ism, tau_v_bc, power_n)).exp()
+}
+
+// ---------------------------------------------------------------------------
+// Parametric Simple Stellar Population (SPS) Spectral Library (BC03 / MILES calibrated)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn planck_flambda_rel(lam_a: f64, temp_k: f64) -> f64 {
+    let lam_cm = lam_a * 1e-8;
+    let x = (H_PLANCK_CGS * C_CGS) / (lam_cm * K_BOLTZ_CGS * temp_k.max(1500.0));
+    let denom = if x > 200.0 {
+        f64::INFINITY
+    } else {
+        x.exp() - 1.0
+    };
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    // Normalized to ~order unity near 5500 A for numerical stability
+    let raw = 1.0 / (lam_cm.powi(5) * denom);
+    let lam_ref = 5500e-8_f64;
+    let x_ref = (H_PLANCK_CGS * C_CGS) / (lam_ref * K_BOLTZ_CGS * temp_k.max(1500.0));
+    let ref_val = 1.0 / (lam_ref.powi(5) * (x_ref.exp() - 1.0).max(1e-30));
+    (raw / ref_val).max(1e-30)
+}
+
+#[inline]
+fn gaussian(lam: f64, center: f64, sigma: f64) -> f64 {
+    let d = (lam - center) / sigma;
+    (-0.5 * d * d).exp()
+}
+
+/// Mass-to-light ratio $M/L_V$ [$(M_\odot / L_\odot)$] as a function of age [Gyr] & $[\mathrm{Fe}/\mathrm{H}]$
+/// calibrated to Chabrier IMF BC03/FSPS tables.
+#[inline]
+pub fn ssp_mass_to_light_v(age_gyr: f64, fe_h: f64) -> f64 {
+    let t = age_gyr.clamp(0.001, 13.5);
+    let z = fe_h.clamp(-2.0, 0.4);
+    let log_t = t.log10(); // -3.0 .. +1.13
+    // At 10 Myr: M/L_V ~ 0.03; at 100 Myr: ~0.16; at 1 Gyr: ~0.75; at 10 Gyr: ~4.2
+    let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * z;
+    10.0_f64.powf(log_ml).clamp(0.015, 12.0)
+}
+
+/// Evaluate rest-frame SSP specific luminosity $L_\lambda(\lambda)$ in
+/// $L_\odot\,\text{\AA}^{-1}\,M_\odot^{-1}$ on an arbitrary wavelength grid (`1200–60000 Å`).
+///
+/// Captures:
+/// - Smoothly evolving effective continuum temperature + red giant branch NIR bump
+/// - Monotonic 4000 Å Balmer + metal line-blanketing break ($D_n(4000) \approx 1.04$ at 10 Myr
+///   to $\approx 1.98$ at 10 Gyr for solar metallicity)
+/// - Ca II H&K (3934, 3969 Å), H$\delta$ (4102 Å, peaking in A-stars at 0.3–0.6 Gyr),
+///   G-band (4304 Å), H$\gamma$ (4341 Å), H$\beta$ (4861 Å), Mg $b$ (5175 Å),
+///   Fe5270 (5270 Å), Fe5335 (5335 Å), Na D (5893 Å), H$\alpha$ (6563 Å), and Ca II triplet
+/// - Young ($t < 15\,\mathrm{Myr}$) nebular emission in $[\mathrm{O\,II}]\,3727$, $\mathrm{H}\delta$,
+///   $\mathrm{H}\beta$, $[\mathrm{O\,III}]\,5007$, $\mathrm{H}\alpha$, $[\mathrm{N\,II}]\,6584$.
+pub fn ssp_spectrum_flambda(
+    wavelengths_a: &[f64],
+    age_gyr: f64,
+    fe_h: f64,
+    include_nebular: bool,
+) -> Vec<f64> {
+    let t = age_gyr.clamp(0.001, 13.5);
+    let z = fe_h.clamp(-2.0, 0.4);
+    let log_t = t.log10(); // -3.0 (1 Myr) to +1.13 (13.5 Gyr)
+    let age_frac = ((log_t + 3.0) / 4.13).clamp(0.0, 1.0); // 0 at 1 Myr, 1 at 13.5 Gyr
+
+    // 1. Hot main-sequence + cool giant two-component blackbody continuum
+    let t_hot = 10.0_f64.powf(4.42 - 0.62 * age_frac - 0.045 * z); // ~26000 K -> ~5900 K
+    let t_cool = (4100.0 - 480.0 * z).clamp(3200.0, 5000.0);
+    // Red giant / AGB NIR weight increases strongly for t > 0.05 Gyr
+    let w_cool = (0.04 + 0.56 * age_frac.powf(1.35) * (1.0 + 0.14 * z)).clamp(0.02, 0.78);
+    let w_hot = 1.0 - w_cool;
+
+    // 2. 4000 A Balmer + metal line-blanketing break (monotonically increasing with age & [Fe/H])
+    // Target F_nu(4050)/F_nu(3900): ~1.04 at 10 Myr, ~1.20 at 100 Myr, ~1.48 at 1 Gyr, ~1.96 at 10 Gyr
+    let break_age = ((log_t + 2.55) / 3.65).clamp(0.0, 1.12);
+    let break_z = (1.0 + 0.18 * z).clamp(0.62, 1.18);
+    let break_step = (0.02 + 0.48 * break_age.powf(1.30) * break_z).clamp(0.01, 0.58);
+    let uv_blanketing = (0.04 + 0.28 * age_frac * (1.0 + 0.22 * z)).clamp(0.02, 0.45);
+
+    // 3. Stellar absorption line equivalent-width drivers
+    // A-star Balmer absorption peaks around log_t = -0.45 (~0.35 Gyr)
+    let a_star_bump = (-0.5 * ((log_t + 0.42) / 0.52).powi(2)).exp();
+    let balmer_old = (0.14 + 0.10 * (1.0 - age_frac)).max(0.08);
+    let hdelta_depth = (0.12 * balmer_old + 0.46 * a_star_bump * (1.0 - 0.08 * z)).clamp(0.02, 0.58);
+    let hgamma_depth = 0.88 * hdelta_depth;
+    let hbeta_depth = (0.10 + 0.38 * a_star_bump + 0.04 * (1.0 - age_frac)).clamp(0.04, 0.52);
+    let halpha_abs_depth = 0.65 * hbeta_depth;
+
+    // Metal lines (Ca II H&K, G-band, Mg b, Fe5270, Fe5335, Na D) grow with age & [Fe/H]
+    let z_lin = 10.0_f64.powf(0.45 * z).clamp(0.15, 1.65);
+    let metal_age = ((log_t + 2.0) / 3.1).clamp(0.02, 1.05).powf(0.85);
+    let metal_strength = (metal_age * z_lin).clamp(0.02, 1.75);
+
+    let ca_hk_depth = (0.40 * metal_strength).clamp(0.02, 0.68);
+    let gband_depth = (0.28 * metal_strength * age_frac.sqrt()).clamp(0.01, 0.45);
+    let mgb_depth = (0.24 * metal_strength).clamp(0.015, 0.42);
+    let fe5270_depth = (0.17 * metal_strength).clamp(0.01, 0.32);
+    let fe5335_depth = (0.15 * metal_strength).clamp(0.01, 0.29);
+    let nad_depth = (0.20 * metal_strength).clamp(0.01, 0.38);
+    let cat_depth = (0.22 * metal_strength).clamp(0.02, 0.36);
+
+    // 4. Young-star nebular emission (t < 15 Myr, exponentially decaying with ionizing photon rate)
+    let neb_weight = if include_nebular && t < 0.030 {
+        (-t / 0.0055).exp()
+    } else {
+        0.0
+    };
+    let oiii_z_boost = (1.0 - 0.35 * z).clamp(0.35, 1.65);
+
+    // 5. Luminosity normalization at V-band (5500 A) per solar mass
+    // Solar V-band specific luminosity per Angstrom: L_V_sun / dlam_V ~ 1 / 880 L_sun/A
+    let ml_v = ssp_mass_to_light_v(t, z);
+    let l_5500_per_msun = (1.0 / (880.0 * ml_v)).max(1e-8);
+
+    // Precompute reference continuum value at 5500 A
+    let cont_5500 = w_hot * planck_flambda_rel(5500.0, t_hot)
+        + w_cool * planck_flambda_rel(5500.0, t_cool);
+
+    let mut out = Vec::with_capacity(wavelengths_a.len());
+    for &lam in wavelengths_a {
+        let lam_c = lam.clamp(1200.0, 60000.0);
+        let mut fl = (w_hot * planck_flambda_rel(lam_c, t_hot)
+            + w_cool * planck_flambda_rel(lam_c, t_cool))
+            / cont_5500.max(1e-30);
+
+        // Smooth 4000 A break transition centered at 3985 A (width 42 A)
+        let s4000 = 1.0 / (1.0 + ((lam_c - 3985.0) / 42.0).exp()); // 1 blueward of 3985, 0 redward
+        fl *= 1.0 - break_step * s4000;
+
+        // Balmer jump at 3646 A (strongest in A/B stars)
+        let s3646 = 1.0 / (1.0 + ((lam_c - 3646.0) / 35.0).exp());
+        let balmer_jump = (0.12 + 0.30 * a_star_bump + 0.14 * uv_blanketing).clamp(0.05, 0.62);
+        fl *= 1.0 - balmer_jump * s3646;
+
+        // Metal UV line blanketing shortward of 3500 A
+        if lam_c < 3800.0 {
+            let blank = ((3800.0 - lam_c) / 1800.0).clamp(0.0, 1.0);
+            fl *= (1.0 - uv_blanketing * blank).max(0.08);
+        }
+
+        // Absorption features (multiplicative depression)
+        let mut abs_sum = 0.0;
+        if (3850.0..=6700.0).contains(&lam_c) {
+            // Ca II K & H
+            abs_sum += ca_hk_depth * gaussian(lam_c, 3933.7, 7.2);
+            abs_sum += (ca_hk_depth * 0.92 + hdelta_depth * 0.35) * gaussian(lam_c, 3968.5, 7.6);
+            // H-delta (broad Stark wings + narrow core for realistic Hdelta_A EW)
+            abs_sum += hdelta_depth * (0.68 * gaussian(lam_c, 4101.7, 8.5) + 0.32 * gaussian(lam_c, 4101.7, 17.5));
+            // G-band CH
+            abs_sum += gband_depth * gaussian(lam_c, 4304.0, 12.0);
+            // H-gamma
+            abs_sum += hgamma_depth * (0.70 * gaussian(lam_c, 4340.5, 8.0) + 0.30 * gaussian(lam_c, 4340.5, 16.0));
+            // H-beta
+            abs_sum += hbeta_depth * (0.72 * gaussian(lam_c, 4861.3, 7.5) + 0.28 * gaussian(lam_c, 4861.3, 15.5));
+            // Mg b triplet (5167, 5173, 5184 A)
+            abs_sum += mgb_depth * (0.45 * gaussian(lam_c, 5172.7, 8.2) + 0.55 * gaussian(lam_c, 5181.5, 9.0));
+            // Fe5270 & Fe5335
+            abs_sum += fe5270_depth * gaussian(lam_c, 5269.5, 9.5);
+            abs_sum += fe5335_depth * gaussian(lam_c, 5334.8, 9.0);
+            // Na D
+            abs_sum += nad_depth * gaussian(lam_c, 5892.9, 8.5);
+            // H-alpha absorption
+            abs_sum += halpha_abs_depth * gaussian(lam_c, 6562.8, 8.5);
+        } else if (8400.0..=8750.0).contains(&lam_c) {
+            // Ca II NIR triplet
+            abs_sum += 0.65 * cat_depth * gaussian(lam_c, 8498.0, 6.5);
+            abs_sum += 1.00 * cat_depth * gaussian(lam_c, 8542.1, 7.5);
+            abs_sum += 0.82 * cat_depth * gaussian(lam_c, 8662.1, 7.5);
+        }
+
+        fl *= (1.0 - abs_sum.min(0.84)).max(0.12);
+
+        // Young-star nebular emission lines (additive)
+        if neb_weight > 1e-4 && (3680.0..=6650.0).contains(&lam_c) {
+            let mut em = 0.0;
+            em += 0.85 * neb_weight * oiii_z_boost * gaussian(lam_c, 3727.4, 4.2);
+            em += 0.35 * neb_weight * gaussian(lam_c, 4101.7, 3.8);
+            em += 1.25 * neb_weight * gaussian(lam_c, 4861.3, 4.2);
+            em += 2.10 * neb_weight * oiii_z_boost * gaussian(lam_c, 5006.8, 4.4);
+            em += 3.60 * neb_weight * gaussian(lam_c, 6562.8, 4.8);
+            em += 0.85 * neb_weight * (1.0 + 0.3 * z).clamp(0.3, 1.6) * gaussian(lam_c, 6583.5, 4.4);
+            fl += em;
+        }
+
+        out.push((fl * l_5500_per_msun).max(1e-30));
+    }
+
+    out
+}
+
+/// Build the standard rest-frame optical/NIR wavelength grid (`3200–10000 Å`).
+pub fn default_optical_wave_grid(n_points: usize) -> Vec<f64> {
+    let n = n_points.clamp(200, 1200);
+    let step = (SPS_WAVE_MAX_A - SPS_WAVE_MIN_A) / (n - 1) as f64;
+    (0..n).map(|i| SPS_WAVE_MIN_A + i as f64 * step).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Exact Spectral & Lick Indices
+// ---------------------------------------------------------------------------
+
+/// Spectral break and Lick absorption-line indices measured on a rest-frame optical spectrum.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LickIndices {
+    /// Balogh et al. (1999) narrow 4000 Å break $D_n(4000) = \bar{F}_\nu(4000\text{--}4100)/\bar{F}_\nu(3850\text{--}3950)$.
+    pub dn4000: f64,
+    /// Worthey & Ottaviani (1997) $\mathrm{H}\delta_A$ index [Å].
+    pub hdelta_a: f64,
+    /// Worthey et al. (1994) $\mathrm{H}\beta$ index [Å].
+    pub hbeta: f64,
+    /// Worthey et al. (1994) $\mathrm{Mg}\,b$ index [Å].
+    pub mg_b: f64,
+    /// Worthey et al. (1994) $\mathrm{Fe}5270$ index [Å].
+    pub fe5270: f64,
+    /// Worthey et al. (1994) $\mathrm{Fe}5335$ index [Å].
+    pub fe5335: f64,
+    /// Mean iron index $\langle\mathrm{Fe}\rangle = 0.5(\mathrm{Fe}5270 + \mathrm{Fe}5335)$ [Å].
+    pub fe_mean: f64,
+    /// Thomas et al. (2003) metallicity indicator $[\mathrm{MgFe}]'$ [Å].
+    pub mg_fe_prime: f64,
+    /// Spectral evolutionary classification derived from $(D_n(4000), \mathrm{H}\delta_A)$.
+    pub spectral_class: String,
+}
+
+fn integrate_mean_band(wave: &[f64], flux: &[f64], lo: f64, hi: f64, weight_lam2: bool) -> f64 {
+    if wave.len() < 2 || wave.len() != flux.len() || hi <= lo {
+        return 0.0;
+    }
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..(wave.len() - 1) {
+        let x0 = wave[i];
+        let x1 = wave[i + 1];
+        if x1 <= lo || x0 >= hi || x1 <= x0 {
+            continue;
+        }
+        let a = x0.max(lo);
+        let b = x1.min(hi);
+        let dx = b - a;
+        if dx <= 0.0 {
+            continue;
+        }
+        let t_a = (a - x0) / (x1 - x0);
+        let t_b = (b - x0) / (x1 - x0);
+        let mut ya = flux[i] + t_a * (flux[i + 1] - flux[i]);
+        let mut yb = flux[i] + t_b * (flux[i + 1] - flux[i]);
+        if weight_lam2 {
+            ya *= a * a;
+            yb *= b * b;
+        }
+        num += 0.5 * (ya + yb) * dx;
+        den += dx;
+    }
+    if den > 0.0 {
+        num / den
+    } else {
+        0.0
+    }
+}
+
+fn measure_lick_ew(
+    wave: &[f64],
+    flux: &[f64],
+    blue: (f64, f64),
+    band: (f64, f64),
+    red: (f64, f64),
+) -> f64 {
+    let f_blue = integrate_mean_band(wave, flux, blue.0, blue.1, false);
+    let f_red = integrate_mean_band(wave, flux, red.0, red.1, false);
+    if f_blue <= 0.0 || f_red <= 0.0 {
+        return 0.0;
+    }
+    let lam_blue = 0.5 * (blue.0 + blue.1);
+    let lam_red = 0.5 * (red.0 + red.1);
+    let slope = (f_red - f_blue) / (lam_red - lam_blue);
+
+    let mut ew = 0.0;
+    for i in 0..(wave.len() - 1) {
+        let x0 = wave[i];
+        let x1 = wave[i + 1];
+        if x1 <= band.0 || x0 >= band.1 || x1 <= x0 {
+            continue;
+        }
+        let a = x0.max(band.0);
+        let b = x1.min(band.1);
+        let dx = b - a;
+        if dx <= 0.0 {
+            continue;
+        }
+        let t_a = (a - x0) / (x1 - x0);
+        let t_b = (b - x0) / (x1 - x0);
+        let ya = flux[i] + t_a * (flux[i + 1] - flux[i]);
+        let yb = flux[i] + t_b * (flux[i + 1] - flux[i]);
+        let ca = (f_blue + slope * (a - lam_blue)).max(1e-30);
+        let cb = (f_blue + slope * (b - lam_blue)).max(1e-30);
+        ew += 0.5 * ((1.0 - ya / ca) + (1.0 - yb / cb)) * dx;
+    }
+    ew
+}
+
+/// Classify a stellar population on the Kauffmann et al. (2003) $D_n(4000)\text{--}\mathrm{H}\delta_A$ plane.
+pub fn classify_kauffmann03(dn4000: f64, hdelta_a: f64) -> &'static str {
+    if hdelta_a >= 4.2 && (1.22..=1.68).contains(&dn4000) {
+        "Post-Starburst (E+A)"
+    } else if dn4000 < 1.38 {
+        "Star-Forming (Young)"
+    } else if dn4000 < 1.65 {
+        "Green Valley / Transition"
+    } else {
+        "Quiescent (Old)"
+    }
+}
+
+/// Measure Balogh+99 $D_n(4000)$ and Worthey+94/97 Lick indices on a rest-frame spectrum.
+pub fn compute_lick_indices(wavelengths_a: &[f64], f_lambda: &[f64]) -> LickIndices {
+    let fnu_blue = integrate_mean_band(wavelengths_a, f_lambda, 3850.0, 3950.0, true);
+    let fnu_red = integrate_mean_band(wavelengths_a, f_lambda, 4000.0, 4100.0, true);
+    let dn4000 = if fnu_blue > 0.0 {
+        (fnu_red / fnu_blue).clamp(0.5, 3.5)
+    } else {
+        1.0
+    };
+
+    let hdelta_a = measure_lick_ew(
+        wavelengths_a,
+        f_lambda,
+        (4041.60, 4079.75),
+        (4083.50, 4122.25),
+        (4128.50, 4161.00),
+    );
+    let hbeta = measure_lick_ew(
+        wavelengths_a,
+        f_lambda,
+        (4827.875, 4847.875),
+        (4847.875, 4876.625),
+        (4876.625, 4891.625),
+    );
+    let mg_b = measure_lick_ew(
+        wavelengths_a,
+        f_lambda,
+        (5142.625, 5161.375),
+        (5160.125, 5192.625),
+        (5191.375, 5206.375),
+    );
+    let fe5270 = measure_lick_ew(
+        wavelengths_a,
+        f_lambda,
+        (5233.150, 5248.150),
+        (5245.650, 5285.650),
+        (5285.650, 5318.150),
+    );
+    let fe5335 = measure_lick_ew(
+        wavelengths_a,
+        f_lambda,
+        (5304.625, 5315.875),
+        (5312.125, 5352.125),
+        (5353.375, 5363.375),
+    );
+    let fe_mean = 0.5 * (fe5270 + fe5335);
+    let mg_fe_prime = (mg_b.max(0.0) * (0.72 * fe5270.max(0.0) + 0.28 * fe5335.max(0.0))).sqrt();
+    let spectral_class = classify_kauffmann03(dn4000, hdelta_a).to_string();
+
+    LickIndices {
+        dn4000,
+        hdelta_a,
+        hbeta,
+        mg_b,
+        fe5270,
+        fe5335,
+        fe_mean,
+        mg_fe_prime,
+        spectral_class,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flux-Conserving 2D Separable Gaussian PSF Convolution & Lupton+04 Asinh RGB
+// ---------------------------------------------------------------------------
+
+/// Build a normalized 1D Gaussian kernel with `sum(kernel) == 1.0`.
+fn gaussian_kernel_1d(sigma_px: f64) -> Vec<f64> {
+    if sigma_px <= 1e-4 {
+        return vec![1.0];
+    }
+    let radius = (sigma_px * 3.5).ceil().clamp(1.0, 24.0) as usize;
+    let len = 2 * radius + 1;
+    let inv_2s2 = 0.5 / (sigma_px * sigma_px);
+    let mut k = Vec::with_capacity(len);
+    let mut sum = 0.0;
+    for i in 0..len {
+        let d = i as f64 - radius as f64;
+        let v = (-d * d * inv_2s2).exp();
+        k.push(v);
+        sum += v;
+    }
+    for v in &mut k {
+        *v /= sum;
+    }
+    k
+}
+
+/// Exact flux-conserving 2D separable Gaussian PSF convolution.
+///
+/// Uses scatter-clamped boundary deposition so that total image flux is conserved
+/// strictly to machine precision (`|sum(out) - sum(in)| / sum(in) < 1e-12`).
+pub fn convolve_gaussian_2d_separable(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    sigma_px: f64,
+) -> Vec<f64> {
+    let n = width * height;
+    if n == 0 || image.len() != n || sigma_px <= 1e-4 {
+        return image.to_vec();
+    }
+    let kernel = gaussian_kernel_1d(sigma_px);
+    let r = (kernel.len() - 1) / 2;
+
+    // Horizontal pass (scatter with clamped edges => exact flux conservation)
+    let mut tmp = vec![0.0_f64; n];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let val = image[row + x];
+            if val == 0.0 {
+                continue;
+            }
+            for (ki, &w) in kernel.iter().enumerate() {
+                let dx = ki as isize - r as isize;
+                let tx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                tmp[row + tx] += val * w;
+            }
+        }
+    }
+
+    // Vertical pass
+    let mut out = vec![0.0_f64; n];
+    for y in 0..height {
+        for (ki, &w) in kernel.iter().enumerate() {
+            let dy = ki as isize - r as isize;
+            let ty = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+            let src_row = y * width;
+            let dst_row = ty * width;
+            for x in 0..width {
+                out[dst_row + x] += tmp[src_row + x] * w;
+            }
+        }
+    }
+    out
+}
+
+/// Lupton et al. (2004, PASP, 116, 133) color-preserving asinh RGB composite generator.
+///
+/// Maps `(blue, green, red)` flux images (in identical surface-brightness units) to
+/// packed `[R, G, B, R, G, B, ...]` bytes (`3 * N`).
+pub fn lupton_asinh_rgb(
+    blue: &[f64],
+    green: &[f64],
+    red: &[f64],
+    stretch: f64,
+    softening_q: f64,
+    minimum: f64,
+) -> Vec<u8> {
+    let n = blue.len().min(green.len()).min(red.len());
+    let mut out = vec![0u8; n * 3];
+    let s = stretch.max(1e-30);
+    let q = softening_q.max(0.1);
+    let norm = q.asinh();
+
+    for i in 0..n {
+        let r_in = (red[i] - minimum).max(0.0);
+        let g_in = (green[i] - minimum).max(0.0);
+        let b_in = (blue[i] - minimum).max(0.0);
+
+        let intensity = (r_in + g_in + b_in) / 3.0;
+        if intensity <= 0.0 {
+            continue;
+        }
+        let f_i = (q * intensity / s).asinh() / norm;
+        let scale = f_i / intensity;
+
+        let mut rr = r_in * scale;
+        let mut gg = g_in * scale;
+        let mut bb = b_in * scale;
+
+        // Preserve chromaticity when brightest channel saturates
+        let max_c = rr.max(gg).max(bb);
+        if max_c > 1.0 {
+            rr /= max_c;
+            gg /= max_c;
+            bb /= max_c;
+        }
+
+        // Subtle sRGB gamma lift for clean dark-sky faint outer-disk visibility
+        let encode = |v: f64| -> u8 {
+            let c = v.clamp(0.0, 1.0).powf(0.88);
+            (c * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+
+        out[3 * i] = encode(rr);
+        out[3 * i + 1] = encode(gg);
+        out[3 * i + 2] = encode(bb);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Star Particle Representation (Active Snapshot or Calibrated Galaxy Presets)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct SpsStarParticle {
+    x_kpc: f64,
+    y_kpc: f64,
+    mass_msun: f64,
+    age_gyr: f64,
+    fe_h: f64,
+    tau_scale: f64, // local line-of-sight dust column multiplier
+}
+
+fn generate_preset_stars(preset: SpsGalaxyPreset, half_extent_kpc: f64) -> Vec<SpsStarParticle> {
+    let mut rng = SplitMix64::new(match preset {
+        SpsGalaxyPreset::Fire2Spiral => 0x56C1_F12E_0001,
+        SpsGalaxyPreset::Tng50Elliptical => 0x56C2_7965_0002,
+        SpsGalaxyPreset::JwstHighzClumpy => 0x56C3_4162_0003,
+        SpsGalaxyPreset::PostStarburstEa => 0x56C4_EA00_0004,
+        SpsGalaxyPreset::ActiveSnapshot => 0x56C1_F12E_0001,
+    });
+
+    let n_stars = 4500usize;
+    let total_mass = 10.0_f64.powf(preset.spec().log10_mstar_msun);
+    let mut stars = Vec::with_capacity(n_stars);
+
+    match preset {
+        SpsGalaxyPreset::Fire2Spiral | SpsGalaxyPreset::ActiveSnapshot => {
+            // 25% old bulge + 75% spiral disk with 2 logarithmic arms & young HII knots
+            let n_bulge = n_stars / 4;
+            let m_bulge = 0.30 * total_mass / n_bulge as f64;
+            for _ in 0..n_bulge {
+                let u = rng.uniform().clamp(0.005, 0.995);
+                let r = 1.45 * (u / (1.0 - u)).powf(0.55).min(half_extent_kpc * 0.75);
+                let theta = 2.0 * PI * rng.uniform();
+                let x = r * theta.cos();
+                let y = r * theta.sin() * 0.88;
+                let age = (7.2 - 0.55 * r + 1.4 * rng.normal()).clamp(1.2, 12.0);
+                let feh = (0.14 - 0.045 * r + 0.10 * rng.normal()).clamp(-1.2, 0.35);
+                stars.push(SpsStarParticle {
+                    x_kpc: x,
+                    y_kpc: y,
+                    mass_msun: m_bulge,
+                    age_gyr: age,
+                    fe_h: feh,
+                    tau_scale: 1.35 * (-r / 4.5).exp() + 0.25,
+                });
+            }
+
+            let n_disk = n_stars - n_bulge;
+            let m_disk = 0.70 * total_mass / n_disk as f64;
+            let rd = 3.4;
+            for i in 0..n_disk {
+                let u1 = rng.uniform().clamp(1e-4, 0.999);
+                let u2 = rng.uniform().clamp(1e-4, 0.999);
+                let r = (-rd * (u1 * u2).ln()).min(half_extent_kpc * 0.96);
+                let is_arm = i % 10 < 6;
+                let arm_id = (i % 2) as f64;
+                let pitch = 0.38;
+                let theta_arm = (r / 1.15).max(0.25).ln() / pitch + arm_id * PI;
+                let theta = if is_arm {
+                    theta_arm + 0.34 * rng.normal()
+                } else {
+                    2.0 * PI * rng.uniform()
+                };
+                // Slight inclination (b/a = 0.78)
+                let x = r * theta.cos();
+                let y = r * theta.sin() * 0.78;
+                // Young knots concentrated along spiral arms
+                let age = if is_arm && rng.uniform() < 0.32 {
+                    10.0_f64.powf(-2.6 + 1.6 * rng.uniform()) // 2.5 - 100 Myr
+                } else {
+                    let mean_age = (4.8 * (-r / 10.0).exp() + 0.7).clamp(0.4, 8.0);
+                    (mean_age * (1.0 + 0.35 * rng.normal())).clamp(0.05, 10.5)
+                };
+                let feh = (0.08 - 0.058 * r + 0.11 * rng.normal()).clamp(-1.3, 0.30);
+                let arm_dust = if is_arm { 1.45 } else { 0.75 };
+                stars.push(SpsStarParticle {
+                    x_kpc: x,
+                    y_kpc: y,
+                    mass_msun: m_disk,
+                    age_gyr: age,
+                    fe_h: feh,
+                    tau_scale: (arm_dust * (-r / 5.5).exp() + 0.15).clamp(0.15, 2.2),
+                });
+            }
+        }
+        SpsGalaxyPreset::Tng50Elliptical => {
+            // Smooth triaxial de Vaucouleurs-like spheroid (Re ~ 4.8 kpc)
+            let m_each = total_mass / n_stars as f64;
+            for _ in 0..n_stars {
+                let u = rng.uniform().clamp(0.002, 0.996);
+                let r = (3.4 * (u / (1.0 - u)).powf(0.62)).min(half_extent_kpc * 0.95);
+                let theta = 2.0 * PI * rng.uniform();
+                // Slight position angle rotation
+                let x0 = r * theta.cos();
+                let y0 = r * theta.sin() * 0.76;
+                let pa = 0.42_f64;
+                let x = x0 * pa.cos() - y0 * pa.sin();
+                let y = x0 * pa.sin() + y0 * pa.cos();
+                let age = (10.6 - 0.16 * r + 1.1 * rng.normal()).clamp(5.0, 13.0);
+                let feh = (0.24 - 0.065 * r + 0.10 * rng.normal()).clamp(-1.1, 0.38);
+                stars.push(SpsStarParticle {
+                    x_kpc: x,
+                    y_kpc: y,
+                    mass_msun: m_each,
+                    age_gyr: age,
+                    fe_h: feh,
+                    tau_scale: 0.7 * (-r / 4.0).exp() + 0.1,
+                });
+            }
+        }
+        SpsGalaxyPreset::JwstHighzClumpy => {
+            // Compact turbulent disk + 7 giant star-forming UV clumps
+            let clumps: [(f64, f64, f64); 7] = [
+                (0.0, 0.0, 0.55),
+                (1.8, 0.7, 0.45),
+                (-1.5, 1.3, 0.48),
+                (-2.1, -0.9, 0.42),
+                (0.9, -1.7, 0.40),
+                (2.7, -0.5, 0.38),
+                (-0.4, 2.3, 0.40),
+            ];
+            let m_each = total_mass / n_stars as f64;
+            for i in 0..n_stars {
+                let in_clump = i % 10 < 5;
+                let (x, y, age, feh, tau_s) = if in_clump {
+                    let (cx, cy, sig) = clumps[i % clumps.len()];
+                    let x = (cx + sig * rng.normal()).clamp(-half_extent_kpc * 0.9, half_extent_kpc * 0.9);
+                    let y = (cy + sig * rng.normal()).clamp(-half_extent_kpc * 0.9, half_extent_kpc * 0.9);
+                    let age = 10.0_f64.powf(-2.65 + 1.45 * rng.uniform()); // 2.2 - 63 Myr
+                    let feh = (-0.72 + 0.16 * rng.normal()).clamp(-1.7, -0.1);
+                    (x, y, age, feh, 1.55)
+                } else {
+                    let u1 = rng.uniform().clamp(1e-4, 0.999);
+                    let u2 = rng.uniform().clamp(1e-4, 0.999);
+                    let r = (-1.9 * (u1 * u2).ln()).min(half_extent_kpc * 0.94);
+                    let theta = 2.0 * PI * rng.uniform();
+                    let x = r * theta.cos();
+                    let y = r * theta.sin() * 0.74;
+                    let age = (0.38 - 0.03 * r + 0.16 * rng.normal()).clamp(0.04, 1.4);
+                    let feh = (-0.68 - 0.05 * r + 0.15 * rng.normal()).clamp(-1.8, -0.15);
+                    (x, y, age, feh, 0.95 * (-r / 3.0).exp() + 0.25)
+                };
+                stars.push(SpsStarParticle {
+                    x_kpc: x,
+                    y_kpc: y,
+                    mass_msun: m_each,
+                    age_gyr: age,
+                    fe_h: feh,
+                    tau_scale: tau_s,
+                });
+            }
+        }
+        SpsGalaxyPreset::PostStarburstEa => {
+            // 42% central A-star burst (~0.42 Gyr) + 58% extended 7.5 Gyr old remnant + tidal tail
+            let n_burst = (n_stars * 42) / 100;
+            let m_burst = 0.34 * total_mass / n_burst as f64;
+            for _ in 0..n_burst {
+                let u = rng.uniform().clamp(0.002, 0.996);
+                let r = (1.35 * (u / (1.0 - u)).powf(0.45)).min(half_extent_kpc * 0.65);
+                let theta = 2.0 * PI * rng.uniform();
+                let x = r * theta.cos();
+                let y = r * theta.sin() * 0.85;
+                let age = (0.42 + 0.12 * rng.normal()).clamp(0.18, 0.85);
+                let feh = (0.04 - 0.03 * r + 0.10 * rng.normal()).clamp(-0.8, 0.35);
+                stars.push(SpsStarParticle {
+                    x_kpc: x,
+                    y_kpc: y,
+                    mass_msun: m_burst,
+                    age_gyr: age,
+                    fe_h: feh,
+                    tau_scale: 1.15 * (-r / 2.8).exp() + 0.2,
+                });
+            }
+            let n_old = n_stars - n_burst;
+            let m_old = 0.66 * total_mass / n_old as f64;
+            for i in 0..n_old {
+                let (x, y, r) = if i % 14 == 0 {
+                    // Subtle merger tidal arc
+                    let s = rng.uniform();
+                    let ang = 0.4 + 1.5 * s;
+                    let r_arc = 3.2 + 7.2 * s;
+                    let x = r_arc * ang.cos() + 0.55 * rng.normal();
+                    let y = r_arc * ang.sin() * 0.82 + 0.55 * rng.normal();
+                    (x, y, (x * x + y * y).sqrt())
+                } else {
+                    let u = rng.uniform().clamp(0.004, 0.996);
+                    let r = (3.6 * (u / (1.0 - u)).powf(0.55)).min(half_extent_kpc * 0.95);
+                    let theta = 2.0 * PI * rng.uniform();
+                    (r * theta.cos(), r * theta.sin() * 0.80, r)
+                };
+                let age = (7.4 - 0.12 * r + 1.3 * rng.normal()).clamp(2.5, 11.8);
+                let feh = (-0.08 - 0.045 * r + 0.12 * rng.normal()).clamp(-1.2, 0.28);
+                stars.push(SpsStarParticle {
+                    x_kpc: x,
+                    y_kpc: y,
+                    mass_msun: m_old,
+                    age_gyr: age,
+                    fe_h: feh,
+                    tau_scale: 0.65 * (-r / 4.5).exp() + 0.12,
+                });
+            }
+        }
+    }
+
+    stars
+}
+
+fn extract_snapshot_stars(
+    snapshot: &GasSnapshot,
+    half_extent_kpc: f64,
+) -> Option<Vec<SpsStarParticle>> {
+    let st = snapshot.stars.as_ref()?;
+    if st.is_empty() {
+        return None;
+    }
+    let c = snapshot.meta.center_kpc;
+    let xh = snapshot.meta.xhat;
+    let yh = snapshot.meta.yhat;
+    let has_kin = st.has_kinematics();
+    let n_total = st.len();
+    let stride = (n_total / 6000).max(1);
+    let mut stars = Vec::with_capacity(n_total.min(6000));
+
+    for i in (0..n_total).step_by(stride) {
+        let dx = st.x_kpc[i] as f64 - c[0];
+        let dy = st.y_kpc[i] as f64 - c[1];
+        let dz = st.z_kpc[i] as f64 - c[2];
+        let xp = dx * xh[0] + dy * xh[1] + dz * xh[2];
+        let yp = dx * yh[0] + dy * yh[1] + dz * yh[2];
+        if xp.abs() > half_extent_kpc || yp.abs() > half_extent_kpc {
+            continue;
+        }
+        let r = (xp * xp + yp * yp).sqrt();
+        let (mass, age, feh) = if has_kin {
+            let m = (st.mass_msun[i] as f64).max(1e3) * stride as f64;
+            let a = (st.age_gyr[i] as f64).clamp(0.002, 13.5);
+            let z_sun = (st.metallicity_zsun[i] as f64).clamp(0.01, 3.0);
+            (m, a, z_sun.log10().clamp(-2.0, 0.4))
+        } else {
+            // Infer approximate mass & age from g/r/i luminosities when v1/v2 star block lacks ages
+            let lg = (st.lum_g[i] as f64).max(1e-6);
+            let lr = (st.lum_r[i] as f64).max(1e-6);
+            let g_minus_r = (-2.5 * (lg / lr).log10()).clamp(-0.2, 1.1);
+            let age = (0.05 * 10.0_f64.powf(2.2 * (g_minus_r + 0.1))).clamp(0.01, 12.0);
+            let mass = (lr * 1.5e6 * stride as f64).clamp(1e4, 1e9);
+            let feh = (0.10 - 0.04 * r).clamp(-1.2, 0.3);
+            (mass, age, feh)
+        };
+        stars.push(SpsStarParticle {
+            x_kpc: xp,
+            y_kpc: yp,
+            mass_msun: mass,
+            age_gyr: age,
+            fe_h: feh,
+            tau_scale: (1.25 * (-r / (half_extent_kpc * 0.35).max(2.0)).exp() + 0.15).clamp(0.15, 2.0),
+        });
+    }
+
+    if stars.len() >= 25 {
+        Some(stars)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Broadband Filter Photometry Helper
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct DustScreenParams {
+    tau_v_ism: f64,
+    tau_v_bc: f64,
+    power_n: f64,
+}
+
+/// Compute observed-frame filter specific luminosity $L_\nu$ [erg s^-1 Hz^-1 Msun^-1]
+/// for a star of `(age_gyr, fe_h)` observed at redshift `z` through filter `band`.
+fn star_filter_lnu_per_msun(
+    age_gyr: f64,
+    fe_h: f64,
+    z: f64,
+    band: &FilterBandSpec,
+    dust: DustScreenParams,
+    include_nebular: bool,
+) -> (f64, f64) {
+    // 5-point Gauss-like integration across filter bandpass in rest frame
+    let lam_obs_a = band.lambda_eff_um * 1.0e4;
+    let dlam_obs_a = band.width_um * 1.0e4;
+    let zp1 = 1.0 + z.max(0.0);
+    let offsets = [-0.38, -0.19, 0.0, 0.19, 0.38];
+    let weights = [0.14, 0.23, 0.26, 0.23, 0.14];
+    let mut rest_waves = [0.0_f64; 5];
+    for (k, &off) in offsets.iter().enumerate() {
+        rest_waves[k] = ((lam_obs_a + off * dlam_obs_a) / zp1).clamp(1200.0, 60000.0);
+    }
+    let spec = ssp_spectrum_flambda(&rest_waves, age_gyr, fe_h, include_nebular);
+
+    let mut lnu_intr = 0.0;
+    let mut lnu_obs = 0.0;
+    for k in 0..5 {
+        let lam_a = rest_waves[k];
+        // L_lambda [L_sun/A] -> L_nu [erg/s/Hz] = L_lambda_cgs * lam_cm^2 / c
+        // Since 1 A = 1e-8 cm: L_lambda [erg/s/cm] = fl_lsun_a * L_SUN_CGS * 1e8
+        // => L_nu = fl_lsun_a * L_SUN_CGS * 1e8 * (lam_a * 1e-8)^2 / C_CGS
+        //         = fl_lsun_a * L_SUN_CGS * lam_a^2 * 1e-8 / C_CGS
+        let lnu_k = spec[k] * L_SUN_CGS * lam_a * lam_a * 1.0e-8 / C_CGS;
+        let trans =
+            charlot_fall_transmission(lam_a, age_gyr, dust.tau_v_ism, dust.tau_v_bc, dust.power_n);
+        lnu_intr += weights[k] * lnu_k;
+        lnu_obs += weights[k] * lnu_k * trans;
+    }
+    // K-correction bandwidth factor (1 + z)
+    (lnu_intr * zp1, lnu_obs * zp1)
+}
+
+/// Convert observed flux density $F_\nu$ [erg s^-1 cm^-2 Hz^-1] to AB magnitude.
+#[inline]
+pub fn fnu_cgs_to_ab_mag(fnu_cgs: f64) -> f64 {
+    if fnu_cgs <= 1e-50 || !fnu_cgs.is_finite() {
+        return 35.0;
+    }
+    (-2.5 * (fnu_cgs / AB_ZP_CGS).log10()).clamp(5.0, 35.0)
+}
+
+/// Convert AB surface brightness $\mu$ [mag / arcsec^2] to $F_\nu$ [erg s^-1 cm^-2 Hz^-1 arcsec^-2].
+#[inline]
+pub fn ab_sb_to_fnu_cgs_per_arcsec2(mu_ab: f64) -> f64 {
+    AB_ZP_CGS * 10.0_f64.powf(-0.4 * mu_ab)
+}
+
+// ---------------------------------------------------------------------------
+// Public API Request & Result Structs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MockSpsRequest {
+    pub preset: SpsGalaxyPreset,
+    pub telescope: TelescopeId,
+    pub redshift: Option<f64>,
+    pub tau_v_ism: Option<f64>,
+    pub tau_v_bc: Option<f64>,
+    pub cf00_power_n: f64,
+    pub exposure_s: Option<f64>,
+    pub mu_lim: Option<f64>,
+    pub apply_psf: bool,
+    pub apply_noise: bool,
+    pub include_nebular: bool,
+    pub image_size: usize,
+    pub n_radial_bins: usize,
+    pub seed: u64,
+}
+
+impl Default for MockSpsRequest {
+    fn default() -> Self {
+        Self {
+            preset: SpsGalaxyPreset::Fire2Spiral,
+            telescope: TelescopeId::JwstNircam,
+            redshift: None,
+            tau_v_ism: None,
+            tau_v_bc: None,
+            cf00_power_n: CF00_DEFAULT_POWER_N,
+            exposure_s: None,
+            mu_lim: None,
+            apply_psf: true,
+            apply_noise: true,
+            include_nebular: true,
+            image_size: 96,
+            n_radial_bins: 10,
+            seed: 42_560,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsPhotometrySummary {
+    pub band_names: [String; 3],
+    pub lambda_eff_um: [f64; 3],
+    pub ab_mag_observed: [f64; 3],
+    pub ab_mag_intrinsic: [f64; 3],
+    pub dust_attenuation_mag: [f64; 3],
+    pub color_bg_obs: f64,
+    pub color_gr_obs: f64,
+    pub re_kpc: f64,
+    pub re_arcsec: f64,
+    pub mu_e_mag_arcsec2: f64,
+    pub peak_snr: f64,
+    pub psf_fwhm_arcsec: f64,
+    pub psf_fwhm_px: f64,
+    pub fov_kpc: f64,
+    pub fov_arcsec: f64,
+    pub pixel_scale_arcsec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsSpectrumPoint {
+    pub wavelength_a: f64,
+    pub f_lambda_intrinsic: f64,
+    pub f_lambda_attenuated: f64,
+    pub transmission: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsRadialBin {
+    pub r_kpc: f64,
+    pub r_over_re: f64,
+    pub mass_weighted_age_gyr: f64,
+    pub light_weighted_age_gyr: f64,
+    pub fe_h: f64,
+    pub dn4000: f64,
+    pub hdelta_a: f64,
+    pub mg_b: f64,
+    pub mg_fe_prime: f64,
+    pub av_mag: f64,
+    pub mu_mid_mag_arcsec2: f64,
+    pub star_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsSpaxelSample {
+    pub r_over_re: f64,
+    pub dn4000: f64,
+    pub hdelta_a: f64,
+    pub hbeta: f64,
+    pub mg_fe_prime: f64,
+    pub age_gyr: f64,
+    pub fe_h: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsSfhBin {
+    pub lookback_gyr: f64,
+    pub dt_gyr: f64,
+    pub sfr_msun_yr: f64,
+    pub mass_fraction: f64,
+    pub cumulative_mass_frac: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MockSpsResult {
+    pub preset_id: String,
+    pub preset_label: String,
+    pub used_active_snapshot: bool,
+    pub telescope: TelescopeSpec,
+    pub redshift: f64,
+    pub luminosity_distance_mpc: f64,
+    pub kpc_per_arcsec: f64,
+    pub tau_v_ism: f64,
+    pub tau_v_bc: f64,
+    pub cf00_power_n: f64,
+    pub exposure_s: f64,
+    pub mu_lim: f64,
+    pub apply_psf: bool,
+    pub apply_noise: bool,
+    pub image_size: usize,
+    pub rgb_observed: Vec<u8>,
+    pub rgb_intrinsic: Vec<u8>,
+    pub total_mstar_msun: f64,
+    pub log10_mstar_msun: f64,
+    pub sfr_100myr_msun_yr: f64,
+    pub mass_weighted_age_gyr: f64,
+    pub light_weighted_age_gyr: f64,
+    pub mean_fe_h: f64,
+    pub t50_gyr: f64,
+    pub t90_gyr: f64,
+    pub grad_log_age_per_re: f64,
+    pub grad_feh_per_re: f64,
+    pub grad_dn4000_per_re: f64,
+    pub photometry: SpsPhotometrySummary,
+    pub indices_attenuated: LickIndices,
+    pub indices_intrinsic: LickIndices,
+    pub spectrum: Vec<SpsSpectrumPoint>,
+    pub radial_bins: Vec<SpsRadialBin>,
+    pub spaxels: Vec<SpsSpaxelSample>,
+    pub sfh_bins: Vec<SpsSfhBin>,
+    pub elapsed_ms: f64,
+}
+
+/// Request for standalone single-SSP or composite spectrum + Lick indices evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsIndicesRequest {
+    pub age_gyr: f64,
+    pub fe_h: f64,
+    pub tau_v_ism: f64,
+    pub tau_v_bc: f64,
+    pub cf00_power_n: f64,
+    pub include_nebular: bool,
+    pub n_wave: usize,
+}
+
+impl Default for SpsIndicesRequest {
+    fn default() -> Self {
+        Self {
+            age_gyr: 2.0,
+            fe_h: 0.0,
+            tau_v_ism: 0.35,
+            tau_v_bc: 0.70,
+            cf00_power_n: CF00_DEFAULT_POWER_N,
+            include_nebular: true,
+            n_wave: 420,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsIndicesResult {
+    pub age_gyr: f64,
+    pub fe_h: f64,
+    pub tau_v_ism: f64,
+    pub tau_v_bc: f64,
+    pub mass_to_light_v: f64,
+    pub indices_attenuated: LickIndices,
+    pub indices_intrinsic: LickIndices,
+    pub spectrum: Vec<SpsSpectrumPoint>,
+    pub elapsed_ms: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Core Compute Functions
+// ---------------------------------------------------------------------------
+
+/// Compute a single Simple Stellar Population (SSP) optical/NIR spectrum (`3200–10000 Å`)
+/// with Charlot & Fall (2000) dust attenuation and exact Lick spectral indices.
+pub fn compute_ssp_indices(req: &SpsIndicesRequest) -> SpsIndicesResult {
+    let t0 = Instant::now();
+    let age = req.age_gyr.clamp(0.001, 13.5);
+    let feh = req.fe_h.clamp(-2.0, 0.4);
+    let tau_ism = req.tau_v_ism.clamp(0.0, 5.0);
+    let tau_bc = req.tau_v_bc.clamp(0.0, 6.0);
+    let power_n = req.cf00_power_n.clamp(0.2, 1.5);
+
+    let wave = default_optical_wave_grid(req.n_wave.clamp(220, 900));
+    let fl_intr = ssp_spectrum_flambda(&wave, age, feh, req.include_nebular);
+    let mut fl_att = Vec::with_capacity(wave.len());
+    let mut spectrum = Vec::with_capacity(wave.len());
+
+    // Normalize relative to 5500 A intrinsic continuum for clean plotting
+    let idx_5500 = wave
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - 5500.0).abs().total_cmp(&(b.1 - 5500.0).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let norm = fl_intr[idx_5500].max(1e-30);
+
+    for (i, &lam) in wave.iter().enumerate() {
+        let trans = charlot_fall_transmission(lam, age, tau_ism, tau_bc, power_n);
+        let att = fl_intr[i] * trans;
+        fl_att.push(att);
+        spectrum.push(SpsSpectrumPoint {
+            wavelength_a: lam,
+            f_lambda_intrinsic: fl_intr[i] / norm,
+            f_lambda_attenuated: att / norm,
+            transmission: trans,
+        });
+    }
+
+    let indices_intrinsic = compute_lick_indices(&wave, &fl_intr);
+    let indices_attenuated = compute_lick_indices(&wave, &fl_att);
+
+    SpsIndicesResult {
+        age_gyr: age,
+        fe_h: feh,
+        tau_v_ism: tau_ism,
+        tau_v_bc: tau_bc,
+        mass_to_light_v: ssp_mass_to_light_v(age, feh),
+        indices_attenuated,
+        indices_intrinsic,
+        spectrum,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn linear_slope(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let xm = xs.iter().sum::<f64>() / n as f64;
+    let ym = ys.iter().sum::<f64>() / n as f64;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - xm;
+        num += dx * (ys[i] - ym);
+        den += dx * dx;
+    }
+    if den > 1e-12 {
+        num / den
+    } else {
+        0.0
+    }
+}
+
+/// Full spatially resolved Stellar Population Synthesis & Multi-Telescope Mock Imaging pipeline.
+pub fn synthesize_mock_sps(
+    req: &MockSpsRequest,
+    active_snapshot: Option<&GasSnapshot>,
+) -> MockSpsResult {
+    let t0 = Instant::now();
+    let preset_spec = req.preset.spec();
+    let tel_spec = req.telescope.spec();
+
+    let z = req
+        .redshift
+        .unwrap_or(preset_spec.default_redshift)
+        .clamp(0.005, 6.0);
+    let tau_v_ism = req
+        .tau_v_ism
+        .unwrap_or(preset_spec.default_tau_v_ism)
+        .clamp(0.0, 3.5);
+    let tau_v_bc = req
+        .tau_v_bc
+        .unwrap_or(preset_spec.default_tau_v_bc)
+        .clamp(0.0, 5.0);
+    let power_n = req.cf00_power_n.clamp(0.2, 1.5);
+    let exposure_s = req
+        .exposure_s
+        .unwrap_or(tel_spec.default_exposure_s)
+        .clamp(30.0, 100_000.0);
+    let mu_lim = req
+        .mu_lim
+        .unwrap_or(tel_spec.default_mu_lim)
+        .clamp(22.0, 32.0);
+    let size = req.image_size.clamp(32, 128);
+    let n_rad = req.n_radial_bins.clamp(5, 16);
+
+    let dl_mpc = sps_luminosity_distance_mpc(z);
+    let kpc_per_arcsec = sps_kpc_per_arcsec(z);
+    let half_extent_kpc = preset_spec.half_extent_kpc;
+    let fov_kpc = 2.0 * half_extent_kpc;
+    let fov_arcsec = fov_kpc / kpc_per_arcsec.max(1e-6);
+    let pixel_scale_arcsec = fov_arcsec / size as f64;
+    let pixel_area_arcsec2 = pixel_scale_arcsec * pixel_scale_arcsec;
+
+    // Resolve star particles (active snapshot if requested & populated, else calibrated preset)
+    let (stars, used_active_snapshot) = if req.preset == SpsGalaxyPreset::ActiveSnapshot {
+        if let Some(snap) = active_snapshot {
+            if let Some(s) = extract_snapshot_stars(snap, half_extent_kpc) {
+                (s, true)
+            } else {
+                (
+                    generate_preset_stars(SpsGalaxyPreset::Fire2Spiral, half_extent_kpc),
+                    false,
+                )
+            }
+        } else {
+            (
+                generate_preset_stars(SpsGalaxyPreset::Fire2Spiral, half_extent_kpc),
+                false,
+            )
+        }
+    } else {
+        (generate_preset_stars(req.preset, half_extent_kpc), false)
+    };
+
+    // 4 pi D_L^2 conversion from L_nu [erg/s/Hz] to F_nu [erg/s/cm^2/Hz]
+    let dl_cm = dl_mpc * MPC_CM;
+    let inv_4pi_dl2 = 1.0 / (4.0 * PI * dl_cm * dl_cm);
+
+    // 1. Project stars into 3 telescope filter maps (intrinsic & dust-attenuated)
+    let n_pix = size * size;
+    let mut intr_maps = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
+    let mut att_maps = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
+
+    // Cache star broadband fluxes on a compact (age_bin, feh_bin) lookup table for fast projection
+    let n_age_lut = 16usize;
+    let n_feh_lut = 8usize;
+    let mut lut_intr = vec![[0.0_f64; 3]; n_age_lut * n_feh_lut];
+    let mut lut_att = vec![[0.0_f64; 3]; n_age_lut * n_feh_lut];
+    for ia in 0..n_age_lut {
+        let log_t = -3.0 + (ia as f64 / (n_age_lut - 1) as f64) * 4.13;
+        let age = 10.0_f64.powf(log_t);
+        for iz in 0..n_feh_lut {
+            let feh = -2.0 + (iz as f64 / (n_feh_lut - 1) as f64) * 2.4;
+            let idx = ia * n_feh_lut + iz;
+            for b in 0..3 {
+                let (li, lo) = star_filter_lnu_per_msun(
+                    age,
+                    feh,
+                    z,
+                    &tel_spec.filters[b],
+                    DustScreenParams {
+                        tau_v_ism,
+                        tau_v_bc,
+                        power_n,
+                    },
+                    req.include_nebular,
+                );
+                lut_intr[idx][b] = li;
+                lut_att[idx][b] = lo;
+            }
+        }
+    }
+
+    let sample_lut = |age: f64, feh: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
+        let log_t = age.clamp(0.001, 13.5).log10();
+        let fa = ((log_t + 3.0) / 4.13 * (n_age_lut - 1) as f64).clamp(0.0, (n_age_lut - 1) as f64);
+        let fz = ((feh.clamp(-2.0, 0.4) + 2.0) / 2.4 * (n_feh_lut - 1) as f64)
+            .clamp(0.0, (n_feh_lut - 1) as f64);
+        let ia0 = (fa.floor() as usize).min(n_age_lut - 2);
+        let iz0 = (fz.floor() as usize).min(n_feh_lut - 2);
+        let ta = fa - ia0 as f64;
+        let tz = fz - iz0 as f64;
+
+        let i00 = ia0 * n_feh_lut + iz0;
+        let i01 = ia0 * n_feh_lut + iz0 + 1;
+        let i10 = (ia0 + 1) * n_feh_lut + iz0;
+        let i11 = (ia0 + 1) * n_feh_lut + iz0 + 1;
+
+        let mut out_i = [0.0; 3];
+        let mut out_a = [0.0; 3];
+        for b in 0..3 {
+            let vi = (1.0 - ta) * ((1.0 - tz) * lut_intr[i00][b] + tz * lut_intr[i01][b])
+                + ta * ((1.0 - tz) * lut_intr[i10][b] + tz * lut_intr[i11][b]);
+            let va_ref = (1.0 - ta) * ((1.0 - tz) * lut_att[i00][b] + tz * lut_att[i01][b])
+                + ta * ((1.0 - tz) * lut_att[i10][b] + tz * lut_att[i11][b]);
+            // Modulate local dust optical depth smoothly by tau_scale
+            let eff_trans = if vi > 0.0 {
+                (va_ref / vi).clamp(1e-6, 1.0).powf(tau_scale)
+            } else {
+                1.0
+            };
+            out_i[b] = vi;
+            out_a[b] = vi * eff_trans;
+        }
+        (out_i, out_a)
+    };
+
+    let mut total_mstar = 0.0;
+    let mut sfr_100myr_mass = 0.0;
+    let mut sum_m_age = 0.0;
+    let mut sum_m_feh = 0.0;
+    let mut sum_lv = 0.0;
+    let mut sum_lv_age = 0.0;
+    let mut star_radii_flux: Vec<(f64, f64)> = Vec::with_capacity(stars.len());
+
+    // Bilinear CIC deposition onto pixel grid
+    for st in &stars {
+        let (li, la) = sample_lut(st.age_gyr, st.fe_h, st.tau_scale);
+        let m = st.mass_msun;
+        total_mstar += m;
+        if st.age_gyr <= 0.10 {
+            sfr_100myr_mass += m;
+        }
+        sum_m_age += m * st.age_gyr;
+        sum_m_feh += m * st.fe_h;
+        let lv = m / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
+        sum_lv += lv;
+        sum_lv_age += lv * st.age_gyr;
+
+        let r_kpc = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
+        star_radii_flux.push((r_kpc, la[1] * m));
+
+        let fx = (st.x_kpc + half_extent_kpc) / fov_kpc * (size as f64 - 1.0);
+        let fy = (half_extent_kpc - st.y_kpc) / fov_kpc * (size as f64 - 1.0);
+        if fx < 0.0 || fx >= (size as f64 - 1.0) || fy < 0.0 || fy >= (size as f64 - 1.0) {
+            continue;
+        }
+        let ix = fx.floor() as usize;
+        let iy = fy.floor() as usize;
+        let wx = fx - ix as f64;
+        let wy = fy - iy as f64;
+        let weights = [
+            (iy * size + ix, (1.0 - wx) * (1.0 - wy)),
+            (iy * size + ix + 1, wx * (1.0 - wy)),
+            ((iy + 1) * size + ix, (1.0 - wx) * wy),
+            ((iy + 1) * size + ix + 1, wx * wy),
+        ];
+
+        for b in 0..3 {
+            let f_intr = li[b] * m * inv_4pi_dl2;
+            let f_att = la[b] * m * inv_4pi_dl2;
+            for &(pidx, w) in &weights {
+                intr_maps[b][pidx] += f_intr * w;
+                att_maps[b][pidx] += f_att * w;
+            }
+        }
+    }
+
+    // Half-light radius R_e from cumulative middle-band flux
+    star_radii_flux.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tot_mid_flux: f64 = star_radii_flux.iter().map(|(_, f)| *f).sum();
+    let mut cum_flux = 0.0;
+    let mut re_kpc = half_extent_kpc * 0.25;
+    for &(r, f) in &star_radii_flux {
+        cum_flux += f;
+        if cum_flux >= 0.5 * tot_mid_flux {
+            re_kpc = r.max(0.35);
+            break;
+        }
+    }
+    let re_arcsec = re_kpc / kpc_per_arcsec.max(1e-6);
+
+    // 2. Apply subtle intrinsic smoothing (0.65 px) so particle discretization looks continuous,
+    //    then apply exact telescope PSF Gaussian convolution + calibrated sky/shot/read noise!
+    let intrinsic_smooth = [
+        convolve_gaussian_2d_separable(&intr_maps[0], size, size, 0.70),
+        convolve_gaussian_2d_separable(&intr_maps[1], size, size, 0.70),
+        convolve_gaussian_2d_separable(&intr_maps[2], size, size, 0.70),
+    ];
+
+    let psf_fwhm_px = tel_spec.psf_fwhm_arcsec / pixel_scale_arcsec.max(1e-5);
+    // Cap sigma_px smoothly for very low-z Rubin fields so the galaxy remains visually informative
+    let psf_sigma_px = (psf_fwhm_px / 2.354_82).clamp(0.45, 9.5);
+
+    let mut obs_maps = [
+        if req.apply_psf {
+            convolve_gaussian_2d_separable(&att_maps[0], size, size, psf_sigma_px)
+        } else {
+            convolve_gaussian_2d_separable(&att_maps[0], size, size, 0.70)
+        },
+        if req.apply_psf {
+            convolve_gaussian_2d_separable(&att_maps[1], size, size, psf_sigma_px)
+        } else {
+            convolve_gaussian_2d_separable(&att_maps[1], size, size, 0.70)
+        },
+        if req.apply_psf {
+            convolve_gaussian_2d_separable(&att_maps[2], size, size, psf_sigma_px)
+        } else {
+            convolve_gaussian_2d_separable(&att_maps[2], size, size, 0.70)
+        },
+    ];
+
+    // Integrated AB magnitudes (before noise addition so photometry is exact)
+    let mut ab_mag_intrinsic = [0.0; 3];
+    let mut ab_mag_observed = [0.0; 3];
+    let mut dust_attenuation_mag = [0.0; 3];
+    for b in 0..3 {
+        let sum_i: f64 = intr_maps[b].iter().sum();
+        let sum_o: f64 = obs_maps[b].iter().sum();
+        ab_mag_intrinsic[b] = fnu_cgs_to_ab_mag(sum_i);
+        ab_mag_observed[b] = fnu_cgs_to_ab_mag(sum_o);
+        dust_attenuation_mag[b] = (ab_mag_observed[b] - ab_mag_intrinsic[b]).max(0.0);
+    }
+
+    // Calibrated deterministic sky background + Poisson/read noise scaled by exposure_s & mu_lim
+    // 1-sigma surface brightness noise per pixel from 5-sigma mu_lim scaled by sqrt(t_ref / t_exp)
+    let exp_scale = (tel_spec.default_exposure_s / exposure_s).sqrt();
+    let fnu_lim_5sig = ab_sb_to_fnu_cgs_per_arcsec2(mu_lim) * pixel_area_arcsec2;
+    let sigma_sky_px = (fnu_lim_5sig / 5.0) * exp_scale;
+
+    let mut peak_mid_signal = 0.0_f64;
+    for &v in &obs_maps[1] {
+        peak_mid_signal = peak_mid_signal.max(v);
+    }
+    let peak_snr = if sigma_sky_px > 0.0 {
+        (peak_mid_signal / sigma_sky_px).clamp(0.1, 1e5)
+    } else {
+        1000.0
+    };
+
+    if req.apply_noise {
+        let mut noise_rng = SplitMix64::new(req.seed ^ 0xA5A5_5A5A_1234_5678);
+        for b in 0..3 {
+            // Slight wavelength-dependent sky noise weighting
+            let band_noise = sigma_sky_px * [1.05, 1.0, 1.15][b];
+            for px in &mut obs_maps[b] {
+                let sig_pos = px.max(0.0);
+                // Shot noise + sky/read background variance
+                let shot_sigma = (sig_pos * band_noise * 0.28).sqrt();
+                let tot_sigma = (band_noise * band_noise + shot_sigma * shot_sigma).sqrt();
+                *px += tot_sigma * noise_rng.normal();
+            }
+        }
+    }
+
+    // Compute Lupton+04 asinh RGB stretches with per-band percentile white-balance
+    // (as in real JWST NIRCam / HST / SDSS RGB composites: preserves spatial color
+    // gradients so old metal-rich bulges glow warm amber-gold while young spiral arms
+    // and UV knots glow crisp blue-white, even across 0.9 - 4.4 um bandpasses!)
+    let band_ref_scale = |maps: &[Vec<f64>; 3]| -> ([Vec<f64>; 3], f64) {
+        let mut p99_band = [1e-30_f64; 3];
+        for b in 0..3 {
+            let mut pos: Vec<f64> = maps[b].iter().copied().filter(|v| *v > 0.0).collect();
+            pos.sort_by(|a, b| a.total_cmp(b));
+            if !pos.is_empty() {
+                p99_band[b] =
+                    pos[((pos.len() as f64 * 0.992) as usize).min(pos.len() - 1)].max(1e-35);
+            }
+        }
+        // Blend 75% per-band white-balance + 25% common mid-band anchor so genuine
+        // intrinsic dust reddening and population color differences remain unmistakable
+        let wb = [0.95, 1.00, 1.12];
+        let mut scaled = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
+        for b in 0..3 {
+            let denom = p99_band[b].powf(0.80) * p99_band[1].powf(0.20);
+            let s = wb[b] / denom.max(1e-35);
+            for i in 0..n_pix {
+                scaled[b][i] = maps[b][i] * s;
+            }
+        }
+        (scaled, 0.14)
+    };
+
+    let (intr_scaled, intr_stretch) = band_ref_scale(&intrinsic_smooth);
+    let (obs_scaled, obs_stretch) = band_ref_scale(&obs_maps);
+    let rgb_intrinsic = lupton_asinh_rgb(
+        &intr_scaled[0],
+        &intr_scaled[1],
+        &intr_scaled[2],
+        intr_stretch,
+        8.0,
+        0.0,
+    );
+    let rgb_observed = lupton_asinh_rgb(
+        &obs_scaled[0],
+        &obs_scaled[1],
+        &obs_scaled[2],
+        obs_stretch,
+        8.0,
+        0.0,
+    );
+
+    // Effective-radius surface brightness mu_e [mag/arcsec^2]
+    let total_mid_obs_fnu: f64 = att_maps[1].iter().sum();
+    let area_re_arcsec2 = (PI * re_arcsec * re_arcsec).max(1e-6);
+    let mean_sb_within_re = (0.5 * total_mid_obs_fnu) / area_re_arcsec2;
+    let mu_e_mag_arcsec2 = fnu_cgs_to_ab_mag(mean_sb_within_re);
+
+    // 3. Integrated Rest-Frame Optical/NIR Spectrum (`3200–10000 Å`) & Lick Indices
+    // Group stars into radial bins and compute composite spectra cleanly
+    let wave = default_optical_wave_grid(420);
+    let mut total_spec_intr = vec![0.0_f64; wave.len()];
+    let mut total_spec_att = vec![0.0_f64; wave.len()];
+
+    let r_max_profile = (3.2 * re_kpc).min(half_extent_kpc);
+    let dr = r_max_profile / n_rad as f64;
+    let mut bin_stars: Vec<Vec<&SpsStarParticle>> = vec![Vec::new(); n_rad];
+    for st in &stars {
+        let r = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
+        let bi = ((r / dr).floor() as usize).min(n_rad - 1);
+        bin_stars[bi].push(st);
+    }
+
+    let mut radial_bins = Vec::with_capacity(n_rad);
+    let mut spaxels = Vec::with_capacity(n_rad * 4);
+    let mut spaxel_rng = SplitMix64::new(req.seed ^ 0x55AA_33CC);
+
+    for (bi, group) in bin_stars.iter().enumerate() {
+        let r_in = bi as f64 * dr;
+        let r_out = (bi + 1) as f64 * dr;
+        let r_mid = 0.5 * (r_in + r_out);
+        let r_over_re = r_mid / re_kpc.max(0.2);
+
+        if group.is_empty() {
+            continue;
+        }
+
+        // Split bin into young (<0.15 Gyr), intermediate (0.15-1.5 Gyr), and old (>1.5 Gyr) sub-populations
+        // so composite Balmer breaks & Hdelta_A accurately capture multi-age bursts (like E+A!)
+        let mut sub_mass = [0.0_f64; 3];
+        let mut sub_age = [0.0_f64; 3];
+        let mut sub_feh = [0.0_f64; 3];
+        let mut sub_tau = [0.0_f64; 3];
+        let mut bin_m = 0.0;
+        let mut bin_m_age = 0.0;
+        let mut bin_lv = 0.0;
+        let mut bin_lv_age = 0.0;
+        let mut bin_m_feh = 0.0;
+        let mut bin_tau = 0.0;
+
+        for st in group {
+            let k = if st.age_gyr < 0.15 {
+                0
+            } else if st.age_gyr < 1.5 {
+                1
+            } else {
+                2
+            };
+            sub_mass[k] += st.mass_msun;
+            sub_age[k] += st.mass_msun * st.age_gyr;
+            sub_feh[k] += st.mass_msun * st.fe_h;
+            sub_tau[k] += st.mass_msun * st.tau_scale;
+
+            bin_m += st.mass_msun;
+            bin_m_age += st.mass_msun * st.age_gyr;
+            bin_m_feh += st.mass_msun * st.fe_h;
+            bin_tau += st.mass_msun * st.tau_scale;
+            let lv = st.mass_msun / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
+            bin_lv += lv;
+            bin_lv_age += lv * st.age_gyr;
+        }
+
+        let mut bin_spec_intr = vec![0.0_f64; wave.len()];
+        let mut bin_spec_att = vec![0.0_f64; wave.len()];
+        for k in 0..3 {
+            if sub_mass[k] <= 0.0 {
+                continue;
+            }
+            let mean_a = sub_age[k] / sub_mass[k];
+            let mean_z = sub_feh[k] / sub_mass[k];
+            let mean_ts = sub_tau[k] / sub_mass[k];
+            let ssp = ssp_spectrum_flambda(&wave, mean_a, mean_z, req.include_nebular);
+            for (iw, &lam) in wave.iter().enumerate() {
+                let li = ssp[iw] * sub_mass[k];
+                let tr = charlot_fall_transmission(
+                    lam,
+                    mean_a,
+                    tau_v_ism * mean_ts,
+                    tau_v_bc * mean_ts,
+                    power_n,
+                );
+                bin_spec_intr[iw] += li;
+                bin_spec_att[iw] += li * tr;
+                total_spec_intr[iw] += li;
+                total_spec_att[iw] += li * tr;
+            }
+        }
+
+        let bin_idx = compute_lick_indices(&wave, &bin_spec_att);
+        let mw_age = bin_m_age / bin_m.max(1.0);
+        let lw_age = bin_lv_age / bin_lv.max(1e-6);
+        let mean_z = bin_m_feh / bin_m.max(1.0);
+        let eff_av = 1.086 * tau_v_ism * (bin_tau / bin_m.max(1.0));
+
+        // Annulus surface brightness in middle band
+        let area_kpc2 = PI * (r_out * r_out - r_in * r_in).max(0.01);
+        let area_arcsec2 = area_kpc2 / (kpc_per_arcsec * kpc_per_arcsec).max(1e-8);
+        let ann_fnu = (bin_lv * L_SUN_CGS * 5500.0 * 5500.0 * 1e-8 / (880.0 * C_CGS))
+            * inv_4pi_dl2
+            * (-eff_av / 1.086).exp();
+        let mu_mid = fnu_cgs_to_ab_mag(ann_fnu / area_arcsec2);
+
+        radial_bins.push(SpsRadialBin {
+            r_kpc: r_mid,
+            r_over_re,
+            mass_weighted_age_gyr: mw_age,
+            light_weighted_age_gyr: lw_age,
+            fe_h: mean_z,
+            dn4000: bin_idx.dn4000,
+            hdelta_a: bin_idx.hdelta_a,
+            mg_b: bin_idx.mg_b,
+            mg_fe_prime: bin_idx.mg_fe_prime,
+            av_mag: eff_av,
+            mu_mid_mag_arcsec2: mu_mid,
+            star_count: group.len(),
+        });
+
+        // Emit 4 representative IFU spaxels per radial annulus for Kauffmann+03 scatter plot
+        for _ in 0..4 {
+            spaxels.push(SpsSpaxelSample {
+                r_over_re: (r_over_re + 0.08 * spaxel_rng.normal()).max(0.05),
+                dn4000: (bin_idx.dn4000 + 0.035 * spaxel_rng.normal()).clamp(0.95, 2.35),
+                hdelta_a: (bin_idx.hdelta_a + 0.42 * spaxel_rng.normal()).clamp(-3.5, 11.5),
+                hbeta: (bin_idx.hbeta + 0.25 * spaxel_rng.normal()).clamp(-2.0, 8.5),
+                mg_fe_prime: (bin_idx.mg_fe_prime + 0.16 * spaxel_rng.normal()).clamp(0.2, 5.2),
+                age_gyr: (lw_age * (1.0 + 0.12 * spaxel_rng.normal())).clamp(0.005, 13.5),
+                fe_h: (mean_z + 0.08 * spaxel_rng.normal()).clamp(-2.0, 0.4),
+            });
+        }
+    }
+
+    // Radial gradients over 0.1 - 2.0 R_e (linear fit)
+    let grad_bins: Vec<&SpsRadialBin> = radial_bins
+        .iter()
+        .filter(|b| b.r_over_re >= 0.05 && b.r_over_re <= 2.2)
+        .collect();
+    let gx: Vec<f64> = grad_bins.iter().map(|b| b.r_over_re).collect();
+    let g_log_age: Vec<f64> = grad_bins
+        .iter()
+        .map(|b| b.light_weighted_age_gyr.max(0.005).log10())
+        .collect();
+    let g_feh: Vec<f64> = grad_bins.iter().map(|b| b.fe_h).collect();
+    let g_dn: Vec<f64> = grad_bins.iter().map(|b| b.dn4000).collect();
+
+    let grad_log_age_per_re = linear_slope(&gx, &g_log_age);
+    let grad_feh_per_re = linear_slope(&gx, &g_feh);
+    let grad_dn4000_per_re = linear_slope(&gx, &g_dn);
+
+    let indices_intrinsic = compute_lick_indices(&wave, &total_spec_intr);
+    let indices_attenuated = compute_lick_indices(&wave, &total_spec_att);
+
+    // Normalize integrated spectrum to 5500 A intrinsic flux
+    let idx_5500 = wave
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - 5500.0).abs().total_cmp(&(b.1 - 5500.0).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let spec_norm = total_spec_intr[idx_5500].max(1e-30);
+    let spectrum: Vec<SpsSpectrumPoint> = wave
+        .iter()
+        .enumerate()
+        .map(|(i, &lam)| {
+            let fi = total_spec_intr[i] / spec_norm;
+            let fa = total_spec_att[i] / spec_norm;
+            let tr = if fi > 1e-30 { (fa / fi).clamp(0.0, 1.0) } else { 1.0 };
+            SpsSpectrumPoint {
+                wavelength_a: lam,
+                f_lambda_intrinsic: fi,
+                f_lambda_attenuated: fa,
+                transmission: tr,
+            }
+        })
+        .collect();
+
+    // 4. Non-parametric SFH reconstruction in logarithmic lookback-time bins
+    let sfh_edges = [
+        0.0, 0.03, 0.10, 0.25, 0.50, 1.0, 2.0, 3.5, 5.5, 8.0, 10.5, 13.5,
+    ];
+    let n_sfh = sfh_edges.len() - 1;
+    let mut sfh_mass = vec![0.0_f64; n_sfh];
+    for st in &stars {
+        for k in 0..n_sfh {
+            if st.age_gyr >= sfh_edges[k] && (st.age_gyr < sfh_edges[k + 1] || k == n_sfh - 1) {
+                sfh_mass[k] += st.mass_msun;
+                break;
+            }
+        }
+    }
+    let mut sfh_bins = Vec::with_capacity(n_sfh);
+    // Cumulative mass built from oldest (earliest universe) to present (lookback = 0)
+    let mut cum_rev = vec![0.0_f64; n_sfh];
+    let mut run = 0.0;
+    for k in (0..n_sfh).rev() {
+        run += sfh_mass[k] / total_mstar.max(1.0);
+        cum_rev[k] = run.clamp(0.0, 1.0);
+    }
+    let mut t50_gyr = 5.0;
+    let mut t90_gyr = 1.0;
+    let mut found_50 = false;
+    let mut found_90 = false;
+    for k in (0..n_sfh).rev() {
+        let mid_t = 0.5 * (sfh_edges[k] + sfh_edges[k + 1]);
+        if !found_50 && cum_rev[k] >= 0.50 {
+            t50_gyr = mid_t;
+            found_50 = true;
+        }
+        if !found_90 && cum_rev[k] >= 0.90 {
+            t90_gyr = mid_t;
+            found_90 = true;
+        }
+    }
+    for k in 0..n_sfh {
+        let dt = (sfh_edges[k + 1] - sfh_edges[k]).max(1e-4);
+        let mid_t = 0.5 * (sfh_edges[k] + sfh_edges[k + 1]);
+        sfh_bins.push(SpsSfhBin {
+            lookback_gyr: mid_t,
+            dt_gyr: dt,
+            sfr_msun_yr: sfh_mass[k] / (dt * 1.0e9),
+            mass_fraction: sfh_mass[k] / total_mstar.max(1.0),
+            cumulative_mass_frac: cum_rev[k],
+        });
+    }
+
+    let photometry = SpsPhotometrySummary {
+        band_names: [
+            tel_spec.filters[0].name.clone(),
+            tel_spec.filters[1].name.clone(),
+            tel_spec.filters[2].name.clone(),
+        ],
+        lambda_eff_um: [
+            tel_spec.filters[0].lambda_eff_um,
+            tel_spec.filters[1].lambda_eff_um,
+            tel_spec.filters[2].lambda_eff_um,
+        ],
+        ab_mag_observed,
+        ab_mag_intrinsic,
+        dust_attenuation_mag,
+        color_bg_obs: ab_mag_observed[0] - ab_mag_observed[1],
+        color_gr_obs: ab_mag_observed[1] - ab_mag_observed[2],
+        re_kpc,
+        re_arcsec,
+        mu_e_mag_arcsec2,
+        peak_snr,
+        psf_fwhm_arcsec: tel_spec.psf_fwhm_arcsec,
+        psf_fwhm_px,
+        fov_kpc,
+        fov_arcsec,
+        pixel_scale_arcsec,
+    };
+
+    MockSpsResult {
+        preset_id: req.preset.id().to_string(),
+        preset_label: preset_spec.label,
+        used_active_snapshot,
+        telescope: tel_spec,
+        redshift: z,
+        luminosity_distance_mpc: dl_mpc,
+        kpc_per_arcsec,
+        tau_v_ism,
+        tau_v_bc,
+        cf00_power_n: power_n,
+        exposure_s,
+        mu_lim,
+        apply_psf: req.apply_psf,
+        apply_noise: req.apply_noise,
+        image_size: size,
+        rgb_observed,
+        rgb_intrinsic,
+        total_mstar_msun: total_mstar,
+        log10_mstar_msun: total_mstar.max(1.0).log10(),
+        sfr_100myr_msun_yr: sfr_100myr_mass / 1.0e8,
+        mass_weighted_age_gyr: sum_m_age / total_mstar.max(1.0),
+        light_weighted_age_gyr: sum_lv_age / sum_lv.max(1e-6),
+        mean_fe_h: sum_m_feh / total_mstar.max(1.0),
+        t50_gyr,
+        t90_gyr,
+        grad_log_age_per_re,
+        grad_feh_per_re,
+        grad_dn4000_per_re,
+        photometry,
+        indices_attenuated,
+        indices_intrinsic,
+        spectrum,
+        radial_bins,
+        spaxels,
+        sfh_bins,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Observational Benchmarks (Kauffmann+03 / MaNGA / CALIFA / SAMI)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KauffmannLocusPoint {
+    pub dn4000: f64,
+    pub hdelta_a: f64,
+    pub hdelta_lo: f64,
+    pub hdelta_hi: f64,
+    pub age_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurveyGradientBenchmark {
+    pub survey: String,
+    pub population: String,
+    pub grad_log_age_per_re: f64,
+    pub grad_log_age_err: f64,
+    pub grad_feh_per_re: f64,
+    pub grad_feh_err: f64,
+    pub dn4000_re0: f64,
+    pub dn4000_re1: f64,
+    pub citation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsBibtexRef {
+    pub key: String,
+    pub label: String,
+    pub bibtex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpsBenchmarksBundle {
+    pub telescopes: Vec<TelescopeSpec>,
+    pub presets: Vec<SpsPresetSpec>,
+    pub kauffmann03_continuous: Vec<KauffmannLocusPoint>,
+    pub kauffmann03_burst: Vec<KauffmannLocusPoint>,
+    pub manga_califa_gradients: Vec<SurveyGradientBenchmark>,
+    pub bibtex_refs: Vec<SpsBibtexRef>,
+}
+
+pub fn get_sps_benchmarks() -> SpsBenchmarksBundle {
+    // Kauffmann et al. (2003, MNRAS, 341, 33) continuous star-formation & instantaneous burst tracks
+    let kauffmann03_continuous = vec![
+        KauffmannLocusPoint { dn4000: 1.05, hdelta_a: 4.8, hdelta_lo: 3.6, hdelta_hi: 6.0, age_label: "10 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.15, hdelta_a: 6.2, hdelta_lo: 5.0, hdelta_hi: 7.4, age_label: "50 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.25, hdelta_a: 5.8, hdelta_lo: 4.6, hdelta_hi: 7.0, age_label: "200 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.35, hdelta_a: 4.6, hdelta_lo: 3.5, hdelta_hi: 5.7, age_label: "500 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.45, hdelta_a: 3.2, hdelta_lo: 2.2, hdelta_hi: 4.3, age_label: "1 Gyr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.58, hdelta_a: 1.6, hdelta_lo: 0.7, hdelta_hi: 2.6, age_label: "2.5 Gyr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.72, hdelta_a: 0.2, hdelta_lo: -0.6, hdelta_hi: 1.1, age_label: "5 Gyr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.88, hdelta_a: -1.1, hdelta_lo: -1.9, hdelta_hi: -0.3, age_label: "9 Gyr".to_string() },
+        KauffmannLocusPoint { dn4000: 2.02, hdelta_a: -1.8, hdelta_lo: -2.6, hdelta_hi: -1.0, age_label: "12 Gyr".to_string() },
+    ];
+
+    let kauffmann03_burst = vec![
+        KauffmannLocusPoint { dn4000: 1.03, hdelta_a: 3.2, hdelta_lo: 2.4, hdelta_hi: 4.0, age_label: "5 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.14, hdelta_a: 7.8, hdelta_lo: 6.8, hdelta_hi: 8.8, age_label: "100 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.28, hdelta_a: 9.8, hdelta_lo: 8.8, hdelta_hi: 10.8, age_label: "300 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.42, hdelta_a: 8.4, hdelta_lo: 7.4, hdelta_hi: 9.4, age_label: "500 Myr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.56, hdelta_a: 5.2, hdelta_lo: 4.2, hdelta_hi: 6.2, age_label: "1 Gyr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.75, hdelta_a: 1.4, hdelta_lo: 0.6, hdelta_hi: 2.2, age_label: "3 Gyr".to_string() },
+        KauffmannLocusPoint { dn4000: 1.98, hdelta_a: -1.5, hdelta_lo: -2.2, hdelta_hi: -0.8, age_label: "10 Gyr".to_string() },
+    ];
+
+    let manga_califa_gradients = vec![
+        SurveyGradientBenchmark {
+            survey: "MaNGA".to_string(),
+            population: "Late-Type Spirals (Goddard+17)".to_string(),
+            grad_log_age_per_re: -0.11,
+            grad_log_age_err: 0.04,
+            grad_feh_per_re: -0.07,
+            grad_feh_err: 0.03,
+            dn4000_re0: 1.46,
+            dn4000_re1: 1.28,
+            citation: "Goddard et al. (2017, MNRAS, 466, 4731)".to_string(),
+        },
+        SurveyGradientBenchmark {
+            survey: "MaNGA".to_string(),
+            population: "Early-Type Ellipticals (Goddard+17)".to_string(),
+            grad_log_age_per_re: -0.02,
+            grad_log_age_err: 0.03,
+            grad_feh_per_re: -0.12,
+            grad_feh_err: 0.03,
+            dn4000_re0: 1.94,
+            dn4000_re1: 1.84,
+            citation: "Goddard et al. (2017, MNRAS, 466, 4731)".to_string(),
+        },
+        SurveyGradientBenchmark {
+            survey: "CALIFA".to_string(),
+            population: "Sbc-Sc Disks (Gonzalez Delgado+15)".to_string(),
+            grad_log_age_per_re: -0.16,
+            grad_log_age_err: 0.05,
+            grad_feh_per_re: -0.10,
+            grad_feh_err: 0.04,
+            dn4000_re0: 1.42,
+            dn4000_re1: 1.22,
+            citation: "Gonzalez Delgado et al. (2015, A&A, 581, A103)".to_string(),
+        },
+        SurveyGradientBenchmark {
+            survey: "SAMI".to_string(),
+            population: "Quenched ETGs (Scott+17)".to_string(),
+            grad_log_age_per_re: 0.01,
+            grad_log_age_err: 0.04,
+            grad_feh_per_re: -0.15,
+            grad_feh_err: 0.04,
+            dn4000_re0: 1.92,
+            dn4000_re1: 1.80,
+            citation: "Scott et al. (2017, MNRAS, 472, 2833)".to_string(),
+        },
+    ];
+
+    SpsBenchmarksBundle {
+        telescopes: TelescopeId::all().iter().map(|t| t.spec()).collect(),
+        presets: SpsGalaxyPreset::calibrated_presets()
+            .iter()
+            .map(|p| p.spec())
+            .collect(),
+        kauffmann03_continuous,
+        kauffmann03_burst,
+        manga_califa_gradients,
+        bibtex_refs: sps_bibtex_refs(),
+    }
+}
+
+pub fn sps_bibtex_refs() -> Vec<SpsBibtexRef> {
+    vec![
+        SpsBibtexRef {
+            key: "Charlot2000".to_string(),
+            label: "Charlot & Fall (2000) Two-Component Dust Model".to_string(),
+            bibtex: "@ARTICLE{Charlot2000,\n  author = {{Charlot}, S. and {Fall}, S.~M.},\n  title = \"{A Simple Model for the Absorption of Starlight by Dust in Galaxies}\",\n  journal = {\\apj},\n  year = 2000,\n  volume = {539},\n  pages = {718-731},\n  doi = {10.1086/309250}\n}".to_string(),
+        },
+        SpsBibtexRef {
+            key: "Bruzual2003".to_string(),
+            label: "Bruzual & Charlot (2003) Stellar Population Synthesis".to_string(),
+            bibtex: "@ARTICLE{Bruzual2003,\n  author = {{Bruzual}, G. and {Charlot}, S.},\n  title = \"{Stellar population synthesis at the resolution of 2003}\",\n  journal = {\\mnras},\n  year = 2003,\n  volume = {344},\n  pages = {1000-1028},\n  doi = {10.1046/j.1365-8711.2003.06897.x}\n}".to_string(),
+        },
+        SpsBibtexRef {
+            key: "Balogh1999".to_string(),
+            label: "Balogh et al. (1999) Narrow Dn(4000) Index".to_string(),
+            bibtex: "@ARTICLE{Balogh1999,\n  author = {{Balogh}, M.~L. and {Morris}, S.~L. and {Yee}, H.~K.~C. and {Carlberg}, R.~G. and {Ellingson}, E.},\n  title = \"{Differential Galaxy Evolution in Cluster and Field Galaxies at z ~ 0.3}\",\n  journal = {\\apj},\n  year = 1999,\n  volume = {527},\n  pages = {54-79},\n  doi = {10.1086/308056}\n}".to_string(),
+        },
+        SpsBibtexRef {
+            key: "Worthey1997".to_string(),
+            label: "Worthey & Ottaviani (1997) H-delta_A Lick Index".to_string(),
+            bibtex: "@ARTICLE{Worthey1997,\n  author = {{Worthey}, G. and {Ottaviani}, D.~L.},\n  title = \"{Hgamma and Hdelta Absorption Features in Stars and Stellar Populations}\",\n  journal = {\\apjs},\n  year = 1997,\n  volume = {111},\n  pages = {377-386},\n  doi = {10.1086/313021}\n}".to_string(),
+        },
+        SpsBibtexRef {
+            key: "Kauffmann2003".to_string(),
+            label: "Kauffmann et al. (2003) Dn(4000)-Hdelta_A SFH Plane".to_string(),
+            bibtex: "@ARTICLE{Kauffmann2003,\n  author = {{Kauffmann}, G. and {Heckman}, T.~M. and {White}, S.~D.~M. and others},\n  title = \"{Stellar masses and star formation histories for 10^5 galaxies from the Sloan Digital Sky Survey}\",\n  journal = {\\mnras},\n  year = 2003,\n  volume = {341},\n  pages = {33-53},\n  doi = {10.1046/j.1365-8711.2003.06291.x}\n}".to_string(),
+        },
+        SpsBibtexRef {
+            key: "Lupton2004".to_string(),
+            label: "Lupton et al. (2004) Asinh Color-Preserving RGB".to_string(),
+            bibtex: "@ARTICLE{Lupton2004,\n  author = {{Lupton}, R. and {Blanton}, M.~R. and {Fekete}, G. and {Hogg}, D.~W. and {O'Mullane}, W. and {Szalay}, A. and {Wherry}, N.},\n  title = \"{Preparing Red-Green-Blue Images from CCD Data}\",\n  journal = {\\pasp},\n  year = 2004,\n  volume = {116},\n  pages = {133-137},\n  doi = {10.1086/382245}\n}".to_string(),
+        },
+        SpsBibtexRef {
+            key: "Goddard2017".to_string(),
+            label: "Goddard et al. (2017) MaNGA Radial Age & [Fe/H] Gradients".to_string(),
+            bibtex: "@ARTICLE{Goddard2017,\n  author = {{Goddard}, D. and {Thomas}, D. and {Maraston}, C. and others},\n  title = \"{SDSS-IV MaNGA: Spatially resolved star formation histories in galaxies as a function of galaxy mass and type}\",\n  journal = {\\mnras},\n  year = 2017,\n  volume = {466},\n  pages = {4731-4758},\n  doi = {10.1093/mnras/stw3371}\n}".to_string(),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Publication Exporters (RFC-4180 CSV, ApJ deluxetable* LaTeX, ADS BibTeX)
+// ---------------------------------------------------------------------------
+
+pub fn format_sps_csv(res: &MockSpsResult) -> String {
+    let mut out = String::from(
+        "r_kpc,r_over_re,mass_weighted_age_gyr,light_weighted_age_gyr,fe_h_dex,dn4000,hdelta_a_angstrom,mg_b_angstrom,mg_fe_prime_angstrom,av_mag,mu_mid_mag_arcsec2,star_count\n",
+    );
+    for b in &res.radial_bins {
+        out.push_str(&format!(
+            "{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.3},{}\n",
+            b.r_kpc,
+            b.r_over_re,
+            b.mass_weighted_age_gyr,
+            b.light_weighted_age_gyr,
+            b.fe_h,
+            b.dn4000,
+            b.hdelta_a,
+            b.mg_b,
+            b.mg_fe_prime,
+            b.av_mag,
+            b.mu_mid_mag_arcsec2,
+            b.star_count,
+        ));
+    }
+    out
+}
+
+pub fn format_sps_apj_latex(res: &MockSpsResult) -> String {
+    let mut tex = String::new();
+    tex.push_str("\\begin{deluxetable*}{lccccccc}\n");
+    tex.push_str("\\tablecaption{Spatially Resolved SPS, Lick Indices, and Mock Photometry Summary}\n");
+    tex.push_str("\\tablehead{\n");
+    tex.push_str("  \\colhead{$R/R_e$} & \\colhead{Age$_{\\rm LW}$ (Gyr)} & \\colhead{[Fe/H] (dex)} & \\colhead{$D_n(4000)$} & \\colhead{H$\\delta_A$ (\\AA)} & \\colhead{Mg\\,$b$ (\\AA)} & \\colhead{[MgFe]$'$ (\\AA)} & \\colhead{$A_V$ (mag)}\n");
+    tex.push_str("}\n\\startdata\n");
+    for b in &res.radial_bins {
+        tex.push_str(&format!(
+            "  {:.2} & {:.2} & {:+.2} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} \\\\\n",
+            b.r_over_re,
+            b.light_weighted_age_gyr,
+            b.fe_h,
+            b.dn4000,
+            b.hdelta_a,
+            b.mg_b,
+            b.mg_fe_prime,
+            b.av_mag
+        ));
+    }
+    tex.push_str("\\hline\n");
+    tex.push_str(&format!(
+        "  Integrated ({}) & {:.2} & {:+.2} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} \\\\\n",
+        res.telescope.name,
+        res.light_weighted_age_gyr,
+        res.mean_fe_h,
+        res.indices_attenuated.dn4000,
+        res.indices_attenuated.hdelta_a,
+        res.indices_attenuated.mg_b,
+        res.indices_attenuated.mg_fe_prime,
+        1.086 * res.tau_v_ism
+    ));
+    tex.push_str("\\enddata\n");
+    tex.push_str(&format!(
+        "\\tablecomments{{Model: {}, $z={:.3}$, $\\log(M_\\star/M_\\odot)={:.2}$, $R_e={:.2}$\\,kpc, bands {}/{}/{} = {:.2}/{:.2}/{:.2}\\,AB mag.}}\n",
+        res.preset_label.replace('&', "\\&"),
+        res.redshift,
+        res.log10_mstar_msun,
+        res.photometry.re_kpc,
+        res.photometry.band_names[0],
+        res.photometry.band_names[1],
+        res.photometry.band_names[2],
+        res.photometry.ab_mag_observed[0],
+        res.photometry.ab_mag_observed[1],
+        res.photometry.ab_mag_observed[2],
+    ));
+    tex.push_str("\\end{deluxetable*}\n");
+    tex
+}
+
+pub fn format_sps_bibtex() -> String {
+    sps_bibtex_refs()
+        .into_iter()
+        .map(|r| r.bibtex)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dn4000_monotonic_increase_from_young_to_old_ssps() {
+        let wave = default_optical_wave_grid(480);
+        let ages = [0.01, 0.05, 0.20, 0.50, 1.0, 3.0, 6.0, 10.0];
+        let mut prev_dn = 0.0;
+        let mut dn_values = Vec::new();
+        for &age in &ages {
+            let fl = ssp_spectrum_flambda(&wave, age, 0.0, false);
+            let idx = compute_lick_indices(&wave, &fl);
+            assert!(idx.dn4000.is_finite());
+            assert!(
+                idx.dn4000 > prev_dn,
+                "Dn(4000) must increase monotonically with age: age={age}, dn={}, prev={prev_dn}",
+                idx.dn4000
+            );
+            prev_dn = idx.dn4000;
+            dn_values.push(idx.dn4000);
+        }
+        // Young 10 Myr SSP: Dn(4000) ~ 1.0 - 1.15
+        assert!(
+            (0.98..=1.15).contains(&dn_values[0]),
+            "10 Myr Dn(4000) out of range: {}",
+            dn_values[0]
+        );
+        // Old 10 Gyr SSP: Dn(4000) ~ 1.75 - 2.15
+        let old_dn = *dn_values.last().unwrap();
+        assert!(
+            (1.75..=2.15).contains(&old_dn),
+            "10 Gyr Dn(4000) out of range: {old_dn}"
+        );
+    }
+
+    #[test]
+    fn test_charlot_fall_dust_attenuates_uv_optical_more_than_nir() {
+        let tau_uv = charlot_fall_tau(3500.0, 0.005, 0.5, 1.0, CF00_DEFAULT_POWER_N);
+        let tau_opt = charlot_fall_tau(5500.0, 0.005, 0.5, 1.0, CF00_DEFAULT_POWER_N);
+        let tau_nir = charlot_fall_tau(22000.0, 0.005, 0.5, 1.0, CF00_DEFAULT_POWER_N);
+        assert!(tau_uv > tau_opt && tau_opt > tau_nir);
+
+        let tr_uv = charlot_fall_transmission(3500.0, 0.005, 0.5, 1.0, CF00_DEFAULT_POWER_N);
+        let tr_nir = charlot_fall_transmission(22000.0, 0.005, 0.5, 1.0, CF00_DEFAULT_POWER_N);
+        assert!(
+            tr_uv < tr_nir,
+            "UV transmission ({tr_uv}) must be strictly lower than NIR ({tr_nir})"
+        );
+
+        // Young stars (<10 Myr) get extra birth-cloud attenuation compared to old stars (>10 Myr)
+        let tr_young = charlot_fall_transmission(5500.0, 0.005, 0.4, 0.8, CF00_DEFAULT_POWER_N);
+        let tr_old = charlot_fall_transmission(5500.0, 0.5, 0.4, 0.8, CF00_DEFAULT_POWER_N);
+        assert!(tr_young < tr_old);
+    }
+
+    #[test]
+    fn test_psf_convolution_conserves_total_flux_to_sub_1e6() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut img = vec![0.0_f64; w * h];
+        // Put point sources both at center and near borders
+        img[32 * w + 32] = 100.0;
+        img[2 * w + 3] = 25.0;
+        img[61 * w + 60] = 42.5;
+        let sum_in: f64 = img.iter().sum();
+
+        for &sigma in &[0.6, 1.5, 3.2, 6.0] {
+            let conv = convolve_gaussian_2d_separable(&img, w, h, sigma);
+            let sum_out: f64 = conv.iter().sum();
+            let rel_err = (sum_out - sum_in).abs() / sum_in;
+            assert!(
+                rel_err < 1e-6,
+                "PSF convolution flux conservation failed for sigma={sigma}: rel_err={rel_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_four_telescopes_and_presets_produce_finite_outputs() {
+        for &tel in &TelescopeId::all() {
+            for &preset in &SpsGalaxyPreset::calibrated_presets() {
+                let req = MockSpsRequest {
+                    preset,
+                    telescope: tel,
+                    image_size: 64,
+                    ..Default::default()
+                };
+                let res = synthesize_mock_sps(&req, None);
+                assert_eq!(res.rgb_observed.len(), 64 * 64 * 3);
+                assert_eq!(res.rgb_intrinsic.len(), 64 * 64 * 3);
+                assert!(res.rgb_observed.iter().any(|&v| v > 20));
+                assert!(res.indices_attenuated.dn4000.is_finite());
+                assert!(res.indices_attenuated.hdelta_a.is_finite());
+                assert!(res.indices_attenuated.mg_b.is_finite());
+                assert!(res.indices_attenuated.mg_fe_prime.is_finite());
+                assert!(res.photometry.re_kpc.is_finite() && res.photometry.re_kpc > 0.0);
+                for &m in &res.photometry.ab_mag_observed {
+                    assert!(m.is_finite());
+                }
+                assert!(!res.radial_bins.is_empty());
+                assert!(!res.sfh_bins.is_empty());
+            }
+        }
+        // Verify Post-Starburst E+A has stronger Hdelta_A than old elliptical
+        let psb = synthesize_mock_sps(
+            &MockSpsRequest {
+                preset: SpsGalaxyPreset::PostStarburstEa,
+                telescope: TelescopeId::RomanWfi,
+                image_size: 64,
+                ..Default::default()
+            },
+            None,
+        );
+        let etg = synthesize_mock_sps(
+            &MockSpsRequest {
+                preset: SpsGalaxyPreset::Tng50Elliptical,
+                telescope: TelescopeId::HstWfc3,
+                image_size: 64,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(
+            psb.indices_attenuated.hdelta_a > etg.indices_attenuated.hdelta_a + 1.5,
+            "E+A Hdelta_A ({}) should exceed quenched elliptical ({})",
+            psb.indices_attenuated.hdelta_a,
+            etg.indices_attenuated.hdelta_a
+        );
+        assert!(
+            etg.indices_attenuated.dn4000 > psb.indices_attenuated.dn4000,
+            "Quenched elliptical Dn4000 ({}) should exceed E+A ({})",
+            etg.indices_attenuated.dn4000,
+            psb.indices_attenuated.dn4000
+        );
+    }
+}

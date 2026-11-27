@@ -48,6 +48,7 @@ import { VoigtLabModal } from './components/VoigtLabModal';
 import { BlindFinderModal } from './components/BlindFinderModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { MockSpsModal } from './components/MockSpsModal';
 import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
 import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
@@ -946,6 +947,7 @@ function bootstrap(): void {
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openMockSps = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
@@ -1027,6 +1029,7 @@ function bootstrap(): void {
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenMockSps: () => openMockSps(),
     onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
@@ -1176,6 +1179,9 @@ function bootstrap(): void {
     },
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const mockSpsModal = new MockSpsModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const substructureLabModal = new SubstructureLabModal({
@@ -2526,6 +2532,12 @@ function bootstrap(): void {
     close: (opts) => gwSmbhModal.close(opts),
   });
   modalManager.register({
+    id: 'mockSps',
+    el: mockSpsModal.el,
+    isOpen: () => mockSpsModal.isOpen(),
+    close: (opts) => mockSpsModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2829,6 +2841,10 @@ function bootstrap(): void {
 
   openGwSmbh = () => {
     modalManager.open('gwSmbh', () => gwSmbhModal.open());
+  };
+
+  openMockSps = () => {
+    modalManager.open('mockSps', () => mockSpsModal.open());
   };
 
   openVoigtLab = () => {
@@ -3587,6 +3603,7 @@ function bootstrap(): void {
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenMockSps: () => openMockSps(),
       onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
@@ -3915,6 +3932,7 @@ function bootstrap(): void {
     lyaMcrtModal.el,
     adaptiveLodModal.el,
     jwstAlmaModal.el,
+    mockSpsModal.el,
     substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
