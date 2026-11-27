@@ -1,8 +1,8 @@
-//! Wave 57C + Wave 59A — Full-Observatory Axum API Contract Regression Suite (`Closes #242`, `#252`).
+//! Wave 57C + Wave 59A + Wave 64C — Full-Observatory Axum API Contract Regression Suite (`Closes #242`, `#252`, `#284`).
 //!
 //! Boots the real `build_router(AppState)` in-process (backed by a lightweight synthetic
-//! CGM snapshot) and systematically exercises 60+ major GET and POST observatory routes across
-//! Waves 1–58 via `tower::ServiceExt::oneshot`, verifying:
+//! CGM snapshot) and systematically exercises 90+ major GET and POST observatory routes across
+//! Waves 1–63 via `tower::ServiceExt::oneshot`, verifying:
 //! 1. `HTTP 200 OK` status code on every valid observatory endpoint.
 //! 2. Valid UTF-8 JSON payloads with strictly zero `NaN` / `Infinity` numeric leaks.
 //! 3. Generous CI-safe latency bounds (`< 5.0 s` per route even in debug builds).
@@ -184,6 +184,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/cosmo-evo/benchmarks",
         "/api/galactic-dynamics/benchmarks",
         "/api/xray-binary/benchmarks",
+        "/api/grb/benchmarks",
+        "/api/stellar-wind/benchmarks",
         "/api/notebook/status",
         "/api/notebook/snippets",
         "/api/tng/cache",
@@ -411,6 +413,28 @@ async fn full_observatory_post_routes_contract() {
             json!({
                 "format": "csv",
                 "params": { "preset": "cygnus_x1" }
+            }),
+        ),
+        (
+            "/api/grb/analyze",
+            json!({ "preset": "grb170817a_gw" }),
+        ),
+        (
+            "/api/grb/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "grb170817a_gw" }
+            }),
+        ),
+        (
+            "/api/stellar-wind/analyze",
+            json!({ "preset": "earth_sun_1au" }),
+        ),
+        (
+            "/api/stellar-wind/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "subneptune_valley" }
             }),
         ),
         (
@@ -2028,6 +2052,313 @@ async fn wave62b_xray_binary_full_contract() {
         assert!(
             !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
             "xray-binary export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave63a_grb_afterglow_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave63a_grb_afterglow");
+
+    // 1. GET /api/grb/benchmarks -> HTTP 200, 5 GRB presets, 14 Amati entries, GW170817 obs & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/grb/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/grb/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/grb/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("grb benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert_eq!(
+        bm_val["amati_catalog"]
+            .as_array()
+            .expect("grb benchmarks missing amati_catalog")
+            .len(),
+        14
+    );
+    assert!(
+        bm_val["gw170817_obs_points"]
+            .as_array()
+            .expect("grb benchmarks missing gw170817_obs_points")
+            .len()
+            >= 14
+    );
+    assert!(
+        !bm_val["observatories"]
+            .as_array()
+            .expect("grb benchmarks missing observatories")
+            .is_empty()
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("grb benchmarks missing bibtex_refs")
+            .len()
+            >= 9
+    );
+
+    // 2. POST /api/grb/analyze -> finite e_true_erg, t_jet_days, t_peak_radio_days,
+    //    non-empty light_curves & sed, zero NaN/Inf
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/grb/analyze",
+        Some(json!({ "preset": "grb170817a_gw" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/grb/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/grb/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let log10_e_true_erg = an_val["log10_e_true_erg"]
+        .as_f64()
+        .expect("missing log10_e_true_erg");
+    let e_true_erg = 10f64.powf(log10_e_true_erg);
+    let t_jet_break_days = an_val["t_jet_days"]
+        .as_f64()
+        .expect("missing t_jet_days");
+    let peak_time_days = an_val["t_peak_radio_days"]
+        .as_f64()
+        .expect("missing t_peak_radio_days");
+
+    assert!(
+        log10_e_true_erg.is_finite()
+            && (45.0..=55.0).contains(&log10_e_true_erg)
+            && e_true_erg.is_finite()
+            && e_true_erg > 0.0,
+        "unexpected beaming-corrected GRB energy: log10_e_true_erg={log10_e_true_erg}, e_true_erg={e_true_erg}"
+    );
+    assert!(
+        t_jet_break_days.is_finite() && t_jet_break_days > 0.0,
+        "unexpected t_jet_days={t_jet_break_days}"
+    );
+    assert!(
+        peak_time_days.is_finite() && peak_time_days > 0.0,
+        "unexpected t_peak_radio_days={peak_time_days}"
+    );
+
+    let light_curves = an_val["light_curves"]
+        .as_array()
+        .expect("missing light_curves array");
+    let sed = an_val["sed"].as_array().expect("missing sed array");
+    assert!(
+        !light_curves.is_empty(),
+        "POST /api/grb/analyze returned empty light_curves"
+    );
+    assert!(
+        !sed.is_empty(),
+        "POST /api/grb/analyze returned empty sed"
+    );
+    assert!(
+        !an_val["jet_profile"]
+            .as_array()
+            .expect("missing jet_profile array")
+            .is_empty()
+    );
+    assert!(
+        !an_val["closure_table"]
+            .as_array()
+            .expect("missing closure_table array")
+            .is_empty()
+    );
+
+    // 3. POST /api/grb/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/grb/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "grb170817a_gw" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/grb/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/grb/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("grb export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty grb export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "grb export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "grb export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave63b_stellar_wind_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave63b_stellar_wind");
+
+    // 1. GET /api/stellar-wind/benchmarks -> HTTP 200, 5 presets, 5 benchmark rows & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/stellar-wind/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/stellar-wind/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/stellar-wind/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("stellar-wind benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert_eq!(
+        bm_val["benchmarks"]
+            .as_array()
+            .expect("stellar-wind benchmarks missing benchmarks")
+            .len(),
+        5
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("stellar-wind benchmarks missing bibtex_refs")
+            .len()
+            >= 8
+    );
+
+    // 2. POST /api/stellar-wind/analyze -> exact Parker max_parker_residual < 1e-10,
+    //    finite v_wind_orbit_kms, r_mp_rp, mach_alfven_orbit, non-empty wind profile & evolution track
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/stellar-wind/analyze",
+        Some(json!({ "preset": "earth_sun_1au" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/stellar-wind/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/stellar-wind/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let summary = &an_val["summary"];
+    let max_parker_residual = summary["max_parker_residual"]
+        .as_f64()
+        .expect("missing summary.max_parker_residual");
+    let wind_speed_at_planet_kms = summary["v_wind_orbit_kms"]
+        .as_f64()
+        .expect("missing summary.v_wind_orbit_kms");
+    let r_mp_rp = summary["r_mp_rp"]
+        .as_f64()
+        .expect("missing summary.r_mp_rp");
+    let alfven_mach = summary["mach_alfven_orbit"]
+        .as_f64()
+        .expect("missing summary.mach_alfven_orbit");
+
+    assert!(
+        max_parker_residual.is_finite() && (0.0..1e-10).contains(&max_parker_residual),
+        "Parker transonic solver residual exceeded 1e-10: {max_parker_residual}"
+    );
+    assert!(
+        wind_speed_at_planet_kms.is_finite() && wind_speed_at_planet_kms > 0.0,
+        "unexpected v_wind_orbit_kms={wind_speed_at_planet_kms}"
+    );
+    assert!(
+        r_mp_rp.is_finite() && r_mp_rp > 1.0,
+        "unexpected Earth magnetopause standoff r_mp_rp={r_mp_rp}"
+    );
+    assert!(
+        alfven_mach.is_finite() && alfven_mach > 0.0,
+        "unexpected mach_alfven_orbit={alfven_mach}"
+    );
+
+    let radial_profile = an_val["radial_profile"]
+        .as_array()
+        .expect("missing radial_profile array");
+    let photoevap_track = an_val["photoevap_track"]
+        .as_array()
+        .expect("missing photoevap_track array");
+    assert!(
+        radial_profile.len() >= 100,
+        "expected >= 100 radial wind profile points, got {}",
+        radial_profile.len()
+    );
+    assert!(
+        photoevap_track.len() >= 50,
+        "expected >= 50 photoevaporation evolution track points, got {}",
+        photoevap_track.len()
+    );
+    assert!(
+        !an_val["fulton_population"]
+            .as_array()
+            .expect("missing fulton_population array")
+            .is_empty()
+    );
+
+    // 3. POST /api/stellar-wind/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/stellar-wind/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "subneptune_valley" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/stellar-wind/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(
+            &format!("POST /api/stellar-wind/export ({fmt})"),
+            &ex_val,
+            "$",
+        );
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("stellar-wind export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty stellar-wind export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "stellar-wind export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "stellar-wind export missing filename for {fmt}"
         );
     }
 
