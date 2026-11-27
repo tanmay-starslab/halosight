@@ -58,6 +58,7 @@ export interface TopHeaderActions {
   onOpenXrayBinary?: () => void;
   onOpenGrbAfterglow?: () => void;
   onOpenBlazarNeutrino?: () => void;
+  onOpenPdrAstrochem?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -466,6 +467,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-jwst-alma">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>JWST / ALMA Nebular &amp; SED Observatory</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-pdr-astrochem">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>PDR / XDR Astrochemistry &amp; Non-LTE CO SLED Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mock-sps">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Mock SPS, Lick Indices &amp; JWST / LSST Studio</span></span>
@@ -1427,6 +1431,9 @@ export class TopHeader {
         break;
       case 'open-blazar-neutrino':
         this.actions.onOpenBlazarNeutrino?.();
+        break;
+      case 'open-pdr-astrochem':
+        this.actions.onOpenPdrAstrochem?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();

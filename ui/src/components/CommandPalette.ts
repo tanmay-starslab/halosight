@@ -123,6 +123,7 @@ export interface CommandPaletteActions {
   onOpenXrayBinary?: () => void;
   onOpenGrbAfterglow?: () => void;
   onOpenBlazarNeutrino?: () => void;
+  onOpenPdrAstrochem?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -600,6 +601,15 @@ export class CommandPalette {
       'blazar neutrino icecube txs 0506 txs0506 ngc 1068 ngc1068 seyfert corona mrk 421 mrk421 3c 279 3c279 pks 1424 pks1424 fermi lat cta magic hadronic pgamma pp doppler beaming ssc ec ebl dominguez ghisellini blazar sequence multi messenger',
       33,
       () => this.extraActions.onOpenBlazarNeutrino?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'PDR / XDR Astrochemistry & Non-LTE CO SLED Lab',
+      'Draine-Bertoldi H2 self-shielding, CO-dark H2 & alpha_CO, RADEX LVG CO(1-0 to 10-9), [C II]/FIR deficit & HCN/CO (Orion Bar / M82 / Arp 220)',
+      'pdr xdr astrochemistry non-lte lvg radex co sled molecular excitation orion bar m82 arp220 ulirg lmc smc dwarf co-dark h2 alpha_co cii 158 oi 63 hcn hco+ alma herschel jwst draine bertoldi bakes tielens',
+      33,
+      () => this.extraActions.onOpenPdrAstrochem?.(),
     );
     this.pushItem(
       items,

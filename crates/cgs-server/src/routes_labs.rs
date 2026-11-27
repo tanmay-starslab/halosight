@@ -11,9 +11,9 @@ use crate::{
     galactic_dynamics_api, galaxy_props_api, grb_afterglow_api,
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api,
-    neutron_star_api, obs_api, outflows_api, project_api, proto_disk_api, radio_api, regions_api,
-    reionization_api, selection_api, shocks_api, starforge_api, stellar_evo_api,
-    stellar_wind_api, substructure_api,
+    neutron_star_api, obs_api, outflows_api, pdr_astrochem_api, project_api, proto_disk_api,
+    radio_api, regions_api, reionization_api, selection_api, shocks_api, starforge_api,
+    stellar_evo_api, stellar_wind_api, substructure_api,
     svo_api, tap_archive_api, timeseries_api, tng_api,
     transients_api, universal_import_api, vo_api, voigt_api, xray_binary_api, xray_maps_api,
     xrism_sz_api, AppState,
@@ -806,5 +806,18 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/blazar-neutrino/export",
             post(blazar_neutrino_api::blazar_neutrino_export_handler),
+        )
+        // Wave 64B: Astrochemistry, Non-LTE LVG CO SLED & PDR/XDR Line-Ratio Studio
+        .route(
+            "/api/pdr/analyze",
+            post(pdr_astrochem_api::pdr_analyze_handler),
+        )
+        .route(
+            "/api/pdr/benchmarks",
+            get(pdr_astrochem_api::pdr_benchmarks_handler),
+        )
+        .route(
+            "/api/pdr/export",
+            post(pdr_astrochem_api::pdr_export_handler),
         )
 }
