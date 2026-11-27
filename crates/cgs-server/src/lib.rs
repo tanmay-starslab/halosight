@@ -14,6 +14,7 @@ pub mod dm_halos_api;
 pub mod dust_pol_api;
 pub mod exoplanet_api;
 pub mod frb_api;
+pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
 pub mod gw_smbh_api;
 pub mod history_api;
