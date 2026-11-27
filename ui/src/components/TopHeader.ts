@@ -78,6 +78,7 @@ export interface TopHeaderActions {
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenStellarEvo?: () => void;
+  onOpenCosmoEvolution?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
@@ -529,6 +530,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmo-evolution">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Cosmological Halo Assembly &amp; Baryon-Cycle Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-agn-smbh">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>AGN Disk, Reverberation &amp; SMBH Scaling</span></span>
@@ -1405,6 +1409,9 @@ export class TopHeader {
         break;
       case 'open-stellar-evo':
         this.actions.onOpenStellarEvo?.();
+        break;
+      case 'open-cosmo-evolution':
+        this.actions.onOpenCosmoEvolution?.();
         break;
       case 'open-proto-disk':
         this.actions.onOpenProtoDisk?.();
