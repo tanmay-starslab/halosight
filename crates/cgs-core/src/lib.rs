@@ -76,6 +76,7 @@ pub mod selection;
 pub mod shocks;
 pub mod snapshot;
 pub mod starforge_gmc;
+pub mod stellar_evo;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
@@ -475,6 +476,22 @@ pub use starforge_gmc::{
     ScaleLadderTier, SfeTimePoint, StarforgeAnalyzeRequest, StarforgeAnalyzeResult,
     StarforgeCloudPreset, StarforgeDataGuide, StarforgePresetId, StarforgeSchemaInspection,
     StarforgeSinkParticle, VirialStateSummary, G_PC_KMS2_PER_MSUN, PC_TO_AU,
+};
+pub use stellar_evo::{
+    analyze_stellar_evo, builtin_gaia_cluster_members, builtin_seismic_giant_benchmarks,
+    compute_cluster_comparison, compute_cmd_rms_mag, compute_evolutionary_track, compute_isochrone,
+    compute_phase_timings, evaluate_star_at_age, feh_to_z, format_stellar_evo_apj_latex,
+    format_stellar_evo_bibtex, format_stellar_evo_csv, gaia_bc_g, gaia_bp_rp_intrinsic,
+    get_stellar_evo_benchmarks, main_sequence_lifetime_gyr, seismic_delta_nu_uhz,
+    seismic_delta_pi1_s, seismic_nu_max_uhz, stefan_boltzmann_teff_k, stellar_evo_bibtex_refs,
+    turnoff_mass_msun, white_dwarf_mass_msun, white_dwarf_radius_rsun, zams_luminosity_lsun,
+    zams_radius_rsun, zams_teff_k, AsteroseismologyResult, ClusterComparisonRow, EvolutionaryPhase,
+    EvolutionaryTrack, GaiaClusterPreset, GaiaClusterSpec, GaiaMemberStar, MassLifetimePoint,
+    PhaseTimings, SeismicGiantBenchmark, SeismicModePeak, SeismicPsdPoint, SeismicTargetMode,
+    SolarAnchorConstants, StellarEvoBenchmarksBundle, StellarEvoBibtexRef, StellarEvoRequest,
+    StellarEvoResult, StellarStatePoint, BINARY_EQUAL_MASS_DMAG, DELTA_NU_SUN_UHZ,
+    GAIA_AG_PER_EBV, GAIA_E_BPRP_PER_EBV, LOG_G_SUN, M_BOL_SUN, NU_MAX_SUN_UHZ, SOLAR_AGE_GYR,
+    SOLAR_TAU_MS_GYR, T_EFF_SUN_K, Z_SUN,
 };
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,

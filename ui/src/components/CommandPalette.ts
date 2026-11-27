@@ -142,6 +142,7 @@ export interface CommandPaletteActions {
   onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
+  onOpenStellarEvo?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
@@ -564,6 +565,15 @@ export class CommandPalette {
       'neutron star eos equation of state tov tolman oppenheimer volkoff tidal deformability lambda love number k2 hinderer sly4 ap4 mpa1 h4 dd2 nicer j0030 j0740 j0437 gw170817 buchdahl causal pulsar p pdot magnetar crab vela sgr 1935 atnf mcgill dispersion measure dm scattering radio waterfall',
       32,
       () => this.extraActions.onOpenNeutronStar?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Stellar Evolution, Gaia DR3 CMD & Asteroseismology',
+      'MIST/Hurley+00 isochrones, Gaia DR3 cluster CMDs (M67/Pleiades/Hyades/47 Tuc/NGC 6791) & Kepler/TESS Delta_nu / Delta_Pi_1 PSD',
+      'stellar evolution gaia dr3 cmd isochrone hr diagram hertzsprung russell mist hurley asteroseismology kepler tess delta nu numax delta pi1 bedding mosser kjeldsen m67 pleiades hyades 47 tuc ngc6791 red clump rgb white dwarf main sequence turnoff',
+      32,
+      () => this.extraActions.onOpenStellarEvo?.(),
     );
     this.pushItem(
       items,
