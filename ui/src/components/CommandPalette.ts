@@ -138,6 +138,7 @@ export interface CommandPaletteActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenUniversalImporter?: () => void;
   onToggleNotebookConsole?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onToggleMacroRecording?: () => void;
@@ -559,6 +560,15 @@ export class CommandPalette {
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
       31,
       () => this.extraActions.onOpenRemoteCompute?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Universal Multi-Code Simulation Importer & Schema Mapper',
+      'Auto-detect & load SWIFT, Gadget-4, AREPO, RAMSES, Enzo, ChaNGa/Tipsy, Astropy ECSV & CSV/TSV',
+      'universal importer simulation schema mapper unit converter swift eagle gadget4 arepo gizmo ramses info enzo amr tipsy changa gasoline ecsv astropy csv tsv ipac',
+      32,
+      () => this.extraActions.onOpenUniversalImporter?.(),
     );
     this.pushItem(
       items,

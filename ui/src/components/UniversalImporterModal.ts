@@ -1,0 +1,1181 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import type { CosmicObject, ScaleId } from '../types';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type UnitPresetId =
+  | 'astro_kpc_msun_kms'
+  | 'cgs'
+  | 'gadget4'
+  | 'swift'
+  | 'ramses'
+  | 'enzo'
+  | 'tipsy';
+
+interface UnitConversionSpec {
+  preset: UnitPresetId;
+  length_unit: 'kpc' | 'mpc' | 'pc' | 'cm' | 'code_unit';
+  mass_unit: 'msun' | 'msun1e10' | 'gram' | 'code_unit';
+  velocity_unit: 'km_per_s' | 'cm_per_s' | 'code_unit';
+  density_unit: 'nh_cm3' | 'g_per_cm3' | 'msun_per_kpc3' | 'msun1e10_per_kpc3' | 'code_unit';
+  thermal_unit:
+    | 'kelvin'
+    | 'electron_volt'
+    | 'specific_internal_energy_kms2'
+    | 'specific_internal_energy_cgs'
+    | 'code_unit';
+  metallicity_unit: 'z_solar' | 'mass_fraction' | 'log_z_solar';
+  bfield_unit: 'micro_gauss' | 'gauss' | 'code_unit';
+  unit_length_cm: number;
+  unit_mass_g: number;
+  unit_velocity_cms: number;
+  unit_density_cgs?: number | null;
+  unit_time_s?: number | null;
+  scale_factor_a: number;
+  hubble_h: number;
+  comoving_a_scaling: boolean;
+  little_h_scaling: boolean;
+  gamma: number;
+  mu: number;
+  hydrogen_mass_fraction: number;
+  solar_metallicity: number;
+}
+
+interface SchemaMapping {
+  x?: string | null;
+  y?: string | null;
+  z?: string | null;
+  vx?: string | null;
+  vy?: string | null;
+  vz?: string | null;
+  density?: string | null;
+  temperature?: string | null;
+  mass?: string | null;
+  metallicity?: string | null;
+  hsml?: string | null;
+  x_hi?: string | null;
+  bx?: string | null;
+  by?: string | null;
+  bz?: string | null;
+}
+
+interface DiscoveredColumn {
+  name: string;
+  dtype: string;
+  inferred_unit?: string | null;
+  suggested_target?: string | null;
+  sample_min: number;
+  sample_max: number;
+  sample_median: number;
+  non_finite_count: number;
+}
+
+interface Histogram1D {
+  label: string;
+  unit: string;
+  min: number;
+  max: number;
+  edges: number[];
+  counts: number[];
+  p16: number;
+  p50: number;
+  p84: number;
+}
+
+interface ImportDiagnostics {
+  dataset_name: string;
+  format_id: string;
+  format_label: string;
+  num_gas_cells: number;
+  num_dm_particles: number;
+  num_star_particles: number;
+  redshift: number;
+  box_size_kpc: number;
+  rvir_kpc: number;
+  inferred_scale: string;
+  bbox_min_kpc: [number, number, number];
+  bbox_max_kpc: [number, number, number];
+  total_gas_mass_msun: number;
+  has_velocities: boolean;
+  has_metallicity: boolean;
+  has_bfield: boolean;
+  log_nh_hist: Histogram1D;
+  log_temp_hist: Histogram1D;
+  log_mass_hist: Histogram1D;
+  warnings: string[];
+  elapsed_ms: number;
+}
+
+interface FormatDetectionResult {
+  format: string;
+  format_id: string;
+  display_name: string;
+  confidence: number;
+  evidence: string[];
+  byte_order?: string | null;
+  delimiter?: string | null;
+}
+
+interface ImportInspectionReport {
+  detection: FormatDetectionResult;
+  dataset_name: string;
+  row_count: number;
+  discovered_columns: DiscoveredColumn[];
+  suggested_mapping: SchemaMapping;
+  suggested_units: UnitConversionSpec;
+  diagnostics: ImportDiagnostics;
+  preview_rows: Record<string, number>[];
+  notes: string[];
+}
+
+interface DemoFixtureInfo {
+  id: string;
+  title: string;
+  code: string;
+  format_id: string;
+  subtitle: string;
+  filename: string;
+  scale: string;
+  redshift: number;
+  gas_cells: number;
+  unit_preset: UnitPresetId;
+}
+
+interface UnitPresetInfo {
+  id: string;
+  preset: UnitPresetId;
+  label: string;
+  spec: UnitConversionSpec;
+}
+
+interface ImportFormatsCatalog {
+  supported_formats: Array<{
+    id: string;
+    display_name: string;
+    extensions: string[];
+    default_unit_preset: UnitPresetId;
+    description: string;
+  }>;
+  unit_presets: UnitPresetInfo[];
+  demo_fixtures: DemoFixtureInfo[];
+  canonical_targets: string[];
+}
+
+interface ImportLoadResponse {
+  status: string;
+  source: string;
+  snapshot_version: number;
+  kdtree_build_ms: number;
+  inferred_scale: string;
+  meta: {
+    name: string;
+    num_cells: number;
+    redshift: number;
+    box_size_kpc: number;
+    rvir_kpc: number;
+  };
+  diagnostics: ImportDiagnostics;
+}
+
+type ActiveSourcePayload =
+  | { kind: 'demo'; demo_id: string }
+  | { kind: 'path'; path: string }
+  | { kind: 'text'; filename: string; content_text: string }
+  | { kind: 'binary'; filename: string; content_base64: string };
+
+interface MappingFieldSpec {
+  key: keyof SchemaMapping;
+  label: string;
+  required: boolean;
+  hint: string;
+}
+
+const MAPPING_FIELDS: readonly MappingFieldSpec[] = [
+  { key: 'x', label: 'Position X', required: true, hint: 'x_kpc' },
+  { key: 'y', label: 'Position Y', required: true, hint: 'y_kpc' },
+  { key: 'z', label: 'Position Z', required: true, hint: 'z_kpc' },
+  { key: 'density', label: 'Density (rho / n_H)', required: false, hint: 'cm^-3' },
+  { key: 'temperature', label: 'Temp / Int. Energy (T / u)', required: false, hint: 'K' },
+  { key: 'mass', label: 'Cell / Particle Mass', required: false, hint: 'Msun' },
+  { key: 'metallicity', label: 'Metallicity (Z)', required: false, hint: 'Z_sun' },
+  { key: 'hsml', label: 'Smoothing / Cell Size', required: false, hint: 'kpc' },
+  { key: 'vx', label: 'Velocity Vx', required: false, hint: 'km/s' },
+  { key: 'vy', label: 'Velocity Vy', required: false, hint: 'km/s' },
+  { key: 'vz', label: 'Velocity Vz', required: false, hint: 'km/s' },
+  { key: 'bx', label: 'Magnetic Field Bx', required: false, hint: 'uG' },
+  { key: 'by', label: 'Magnetic Field By', required: false, hint: 'uG' },
+  { key: 'bz', label: 'Magnetic Field Bz', required: false, hint: 'uG' },
+];
+
+const FALLBACK_DEMOS: DemoFixtureInfo[] = [
+  {
+    id: 'swift_eagle',
+    title: 'SWIFT EAGLE Halo',
+    code: 'SWIFT',
+    format_id: 'swift_hdf5',
+    subtitle: 'Mpc / 1e10 Msun / InternalEnergies (z = 0.25)',
+    filename: 'eagle_L0025N0376_snap_0028.swift.json',
+    scale: 'CGM',
+    redshift: 0.25,
+    gas_cells: 2400,
+    unit_preset: 'swift',
+  },
+  {
+    id: 'gadget4_arepo',
+    title: 'Gadget-4 / AREPO Galaxy',
+    code: 'Gadget-4',
+    format_id: 'gadget4_arepo',
+    subtitle: 'Comoving ckpc/h, a = 0.5, B-field MHD (z = 1.0)',
+    filename: 'snapshot_050_arepo_mhd.gadget.json',
+    scale: 'CGM',
+    redshift: 1.0,
+    gas_cells: 2400,
+    unit_preset: 'gadget4',
+  },
+  {
+    id: 'ramses_disk',
+    title: 'RAMSES AMR Disk',
+    code: 'RAMSES',
+    format_id: 'ramses_amr',
+    subtitle: 'info_00042.txt + multi-level hydro cells (z = 0.05)',
+    filename: 'info_00042.txt',
+    scale: 'ISM',
+    redshift: 0.05,
+    gas_cells: 2200,
+    unit_preset: 'ramses',
+  },
+  {
+    id: 'enzo_filament',
+    title: 'Enzo Cosmic Filament',
+    code: 'Enzo',
+    format_id: 'enzo_amr',
+    subtitle: 'AMR 3-level hierarchy, LengthUnits/DensityUnits (z = 2.0)',
+    filename: 'RD0036_filament.enzo',
+    scale: 'IGM',
+    redshift: 2.0,
+    gas_cells: 2000,
+    unit_preset: 'enzo',
+  },
+  {
+    id: 'tipsy_changa',
+    title: 'ChaNGa / Tipsy Dwarf',
+    code: 'Tipsy',
+    format_id: 'tipsy_binary',
+    subtitle: '32-byte BE binary: gas + DM + stars (z = 0.0)',
+    filename: 'h258_changa.001024.tipsy',
+    scale: 'CGM',
+    redshift: 0.0,
+    gas_cells: 1800,
+    unit_preset: 'tipsy',
+  },
+  {
+    id: 'astropy_ecsv',
+    title: 'Astropy ECSV Catalog',
+    code: 'ECSV',
+    format_id: 'astropy_ecsv',
+    subtitle: '# %ECSV 1.0 YAML units (kpc, cm^-3, K, uG)',
+    filename: 'cgm_multiphase_clouds.ecsv',
+    scale: 'CGM',
+    redshift: 0.15,
+    gas_cells: 1500,
+    unit_preset: 'astro_kpc_msun_kms',
+  },
+];
+
+function formatMassMsun(msun: number): string {
+  if (!Number.isFinite(msun) || msun <= 0) return '0 Msun';
+  const exp = Math.floor(Math.log10(msun));
+  const mant = msun / Math.pow(10, exp);
+  return `${mant.toFixed(2)}e${exp} Msun`;
+}
+
+function formatCompact(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  if (Math.abs(n) >= 1e4 || (Math.abs(n) > 0 && Math.abs(n) < 1e-3)) {
+    return n.toExponential(2);
+  }
+  return Number(n.toFixed(3)).toString();
+}
+
+function normalizeScale(raw: string): ScaleId {
+  const up = raw.trim().toUpperCase();
+  if (up === 'ISM' || up === 'CGM' || up === 'ICM' || up === 'IGM') return up;
+  return 'CGM';
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    const slice = bytes.subarray(i, i + chunk);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export interface UniversalImporterModalCallbacks {
+  onNotify?: (message: string, sub?: string) => void;
+}
+
+export class UniversalImporterModal {
+  readonly el: HTMLElement;
+  private openState = false;
+  private catalog: ImportFormatsCatalog | null = null;
+  private unitPresets = new Map<UnitPresetId, UnitConversionSpec>();
+  private activeSource: ActiveSourcePayload = { kind: 'demo', demo_id: 'swift_eagle' };
+  private report: ImportInspectionReport | null = null;
+  private currentMapping: SchemaMapping = {};
+  private currentUnits: UnitConversionSpec | null = null;
+  private busy = false;
+  private loadingSnapshot = false;
+
+  private demoRowEl!: HTMLElement;
+  private pathInputEl!: HTMLInputElement;
+  private fileInputEl!: HTMLInputElement;
+  private dropZoneEl!: HTMLElement;
+  private formatBadgeEl!: HTMLElement;
+  private statusEl!: HTMLElement;
+  private presetSelectEl!: HTMLSelectElement;
+  private lengthUnitEl!: HTMLSelectElement;
+  private densityUnitEl!: HTMLSelectElement;
+  private thermalUnitEl!: HTMLSelectElement;
+  private metUnitEl!: HTMLSelectElement;
+  private scaleFactorEl!: HTMLInputElement;
+  private hubbleEl!: HTMLInputElement;
+  private comovingAEl!: HTMLInputElement;
+  private littleHEl!: HTMLInputElement;
+  private mappingBodyEl!: HTMLElement;
+  private kpiStripEl!: HTMLElement;
+  private histCanvasEl!: HTMLCanvasElement;
+  private metaBoxEl!: HTMLElement;
+  private warningsEl!: HTMLElement;
+  private loadBtnEl!: HTMLButtonElement;
+  private resetBtnEl!: HTMLButtonElement;
+
+  constructor(private callbacks: UniversalImporterModalCallbacks = {}) {
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop uimp-backdrop';
+    this.renderShell();
+    this.bindEvents();
+
+    store.subscribe((_state, changed) => {
+      if (changed.has('theme') && this.openState && this.report) {
+        requestAnimationFrame(() => this.drawHistograms());
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(initialDemoId?: string): void {
+    this.openState = true;
+    this.el.classList.add('open');
+    uisfx.play('popover-open');
+    if (initialDemoId) {
+      this.activeSource = { kind: 'demo', demo_id: initialDemoId };
+    }
+    void this.ensureCatalogAndInspect();
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('open');
+    if (!opts?.silent) uisfx.play('popover-close');
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="modal-card uimp-card" role="dialog" aria-modal="true" aria-labelledby="uimp-title">
+        <div class="uimp-header">
+          <div class="uimp-title-group">
+            <span class="uimp-icon">${iconSvg('folder-layers', 16)}</span>
+            <div>
+              <h2 id="uimp-title" class="uimp-title">Universal Multi-Code Simulation Importer</h2>
+              <p class="uimp-subtitle">Pure-Rust format fingerprinting, unit conversion &amp; live schema mapping into 3D Studio</p>
+            </div>
+          </div>
+          <div class="uimp-header-right">
+            <span class="uimp-format-badge" data-slot="format-badge">Auto-Detect Ready</span>
+            <button type="button" class="icon-btn uimp-close-btn" data-action="close" aria-label="Close Universal Importer">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </div>
+
+        <div class="uimp-source-bar">
+          <div class="uimp-demo-section">
+            <span class="uimp-section-label">1-Click Multi-Code Demos</span>
+            <div class="uimp-demo-pills" data-slot="demo-pills"></div>
+          </div>
+
+          <div class="uimp-input-row">
+            <div class="uimp-drop-zone" data-slot="drop-zone" tabindex="0" role="button" aria-label="Drop or select simulation file">
+              <input type="file" class="uimp-file-input" data-slot="file-input" accept=".tipsy,.std,.txt,.enzo,.ecsv,.csv,.tsv,.ipac,.tbl,.json,.bin,.cgs-snap,.npz,.hdf5,.h5" hidden />
+              <span class="uimp-drop-icon">${iconSvg('file', 14)}</span>
+              <span class="uimp-drop-text">Drop file or click to browse (.tipsy, info_*.txt, .enzo, .ecsv, .csv, .tsv, .json)</span>
+            </div>
+            <div class="uimp-path-wrap">
+              <input type="text" class="uimp-path-input" data-slot="path-input" placeholder="/path/to/snapshot or info_00042.txt or halo.tipsy" spellcheck="false" autocomplete="off" />
+              <button type="button" class="uimp-btn uimp-btn-secondary" data-action="inspect-path">Inspect Path</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="uimp-body">
+          <section class="uimp-col uimp-col-mapper" aria-label="Live Schema and Unit Mapper">
+            <div class="uimp-panel-head">
+              <span class="uimp-panel-title">Live Schema &amp; Physical Unit Mapper</span>
+              <span class="uimp-panel-hint">Edits live-update diagnostics</span>
+            </div>
+
+            <div class="uimp-units-grid">
+              <label class="uimp-field uimp-field-wide">
+                <span>Unit System Preset</span>
+                <select class="uimp-select" data-slot="unit-preset">
+                  <option value="swift">SWIFT (Mpc, 1e10 Msun, km/s, u)</option>
+                  <option value="gadget4">Gadget-4 / AREPO (ckpc/h, 1e10 Msun/h, km/s, u)</option>
+                  <option value="ramses">RAMSES Code Units (unit_l, unit_d, unit_t)</option>
+                  <option value="enzo">Enzo Code Units (LengthUnits, DensityUnits, TimeUnits)</option>
+                  <option value="tipsy">Tipsy / ChaNGa (kpc, Msun, km/s, g/cm^3, K)</option>
+                  <option value="astro_kpc_msun_kms">Astro (kpc, Msun, km/s, cm^-3, K)</option>
+                  <option value="cgs">CGS (cm, g, cm/s, g/cm^3, K)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Length Unit</span>
+                <select class="uimp-select" data-slot="length-unit">
+                  <option value="kpc">kpc</option>
+                  <option value="mpc">Mpc</option>
+                  <option value="pc">pc</option>
+                  <option value="cm">cm</option>
+                  <option value="code_unit">Code Unit (U_L)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Density Unit</span>
+                <select class="uimp-select" data-slot="density-unit">
+                  <option value="nh_cm3">n_H [cm^-3]</option>
+                  <option value="g_per_cm3">rho [g/cm^3]</option>
+                  <option value="msun_per_kpc3">Msun / kpc^3</option>
+                  <option value="msun1e10_per_kpc3">1e10 Msun / kpc^3</option>
+                  <option value="code_unit">Code Unit (U_rho)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Thermal Unit</span>
+                <select class="uimp-select" data-slot="thermal-unit">
+                  <option value="kelvin">Temperature [K]</option>
+                  <option value="electron_volt">Energy [eV]</option>
+                  <option value="specific_internal_energy_kms2">u [(km/s)^2]</option>
+                  <option value="specific_internal_energy_cgs">u [erg/g]</option>
+                  <option value="code_unit">Code u (U_v^2)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Metallicity</span>
+                <select class="uimp-select" data-slot="met-unit">
+                  <option value="z_solar">Z / Z_sun</option>
+                  <option value="mass_fraction">Mass Fraction</option>
+                  <option value="log_z_solar">log10(Z / Z_sun)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field uimp-field-num">
+                <span>Scale a</span>
+                <input type="number" step="0.01" min="0.01" max="2" class="uimp-num-input" data-slot="scale-a" value="1.00" />
+              </label>
+
+              <label class="uimp-field uimp-field-num">
+                <span>Hubble h</span>
+                <input type="number" step="0.001" min="0.1" max="1.5" class="uimp-num-input" data-slot="hubble-h" value="0.6774" />
+              </label>
+
+              <div class="uimp-checks-row">
+                <label class="uimp-check"><input type="checkbox" data-slot="comoving-a" /><span>Comoving a scaling</span></label>
+                <label class="uimp-check"><input type="checkbox" data-slot="little-h" /><span>Little-h (h^-1) scaling</span></label>
+              </div>
+            </div>
+
+            <div class="uimp-table-wrap">
+              <table class="uimp-table">
+                <thead>
+                  <tr>
+                    <th>Canonical Field</th>
+                    <th>Source Column / Dataset</th>
+                    <th>Source Range &amp; Unit</th>
+                  </tr>
+                </thead>
+                <tbody data-slot="mapping-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="uimp-col uimp-col-diag" aria-label="Pre-Load Diagnostics and Phase Histograms">
+            <div class="uimp-panel-head">
+              <span class="uimp-panel-title">Pre-Load Diagnostics &amp; Phase Sanity Check</span>
+              <span class="uimp-panel-hint">Physical CGS / kpc preview</span>
+            </div>
+
+            <div class="uimp-kpi-strip" data-slot="kpi-strip"></div>
+
+            <div class="uimp-hist-box">
+              <canvas class="uimp-hist-canvas" data-slot="hist-canvas"></canvas>
+            </div>
+
+            <div class="uimp-meta-box" data-slot="meta-box"></div>
+
+            <div class="uimp-warnings-box" data-slot="warnings-box"></div>
+          </section>
+        </div>
+
+        <div class="uimp-footer">
+          <div class="uimp-status" data-slot="status">Ready to inspect multi-code simulation snapshots.</div>
+          <div class="uimp-footer-actions">
+            <button type="button" class="uimp-btn uimp-btn-secondary" data-action="reset-map">Reset Auto-Map</button>
+            <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D Studio</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.demoRowEl = this.el.querySelector('[data-slot="demo-pills"]')!;
+    this.pathInputEl = this.el.querySelector('[data-slot="path-input"]')!;
+    this.fileInputEl = this.el.querySelector('[data-slot="file-input"]')!;
+    this.dropZoneEl = this.el.querySelector('[data-slot="drop-zone"]')!;
+    this.formatBadgeEl = this.el.querySelector('[data-slot="format-badge"]')!;
+    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
+    this.presetSelectEl = this.el.querySelector('[data-slot="unit-preset"]')!;
+    this.lengthUnitEl = this.el.querySelector('[data-slot="length-unit"]')!;
+    this.densityUnitEl = this.el.querySelector('[data-slot="density-unit"]')!;
+    this.thermalUnitEl = this.el.querySelector('[data-slot="thermal-unit"]')!;
+    this.metUnitEl = this.el.querySelector('[data-slot="met-unit"]')!;
+    this.scaleFactorEl = this.el.querySelector('[data-slot="scale-a"]')!;
+    this.hubbleEl = this.el.querySelector('[data-slot="hubble-h"]')!;
+    this.comovingAEl = this.el.querySelector('[data-slot="comoving-a"]')!;
+    this.littleHEl = this.el.querySelector('[data-slot="little-h"]')!;
+    this.mappingBodyEl = this.el.querySelector('[data-slot="mapping-tbody"]')!;
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
+    this.histCanvasEl = this.el.querySelector('[data-slot="hist-canvas"]')!;
+    this.metaBoxEl = this.el.querySelector('[data-slot="meta-box"]')!;
+    this.warningsEl = this.el.querySelector('[data-slot="warnings-box"]')!;
+    this.loadBtnEl = this.el.querySelector('[data-action="load-studio"]')!;
+    this.resetBtnEl = this.el.querySelector('[data-action="reset-map"]')!;
+
+    this.renderDemoPills(FALLBACK_DEMOS);
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) this.close();
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+
+    this.el.querySelector('[data-action="inspect-path"]')?.addEventListener('click', () => {
+      const p = this.pathInputEl.value.trim();
+      if (!p) {
+        this.setStatus('Enter a local file path first.', true);
+        return;
+      }
+      uisfx.play('click');
+      this.activeSource = { kind: 'path', path: p };
+      this.syncActiveDemoPills();
+      void this.runInspect(false);
+    });
+
+    this.pathInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const p = this.pathInputEl.value.trim();
+        if (p) {
+          this.activeSource = { kind: 'path', path: p };
+          this.syncActiveDemoPills();
+          void this.runInspect(false);
+        }
+      }
+    });
+
+    this.dropZoneEl.addEventListener('click', () => this.fileInputEl.click());
+    this.dropZoneEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.fileInputEl.click();
+      }
+    });
+    this.dropZoneEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      this.dropZoneEl.classList.add('is-dragover');
+    });
+    this.dropZoneEl.addEventListener('dragleave', () => {
+      this.dropZoneEl.classList.remove('is-dragover');
+    });
+    this.dropZoneEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      this.dropZoneEl.classList.remove('is-dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+    });
+    this.fileInputEl.addEventListener('change', () => {
+      const file = this.fileInputEl.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      this.fileInputEl.value = '';
+    });
+
+    this.presetSelectEl.addEventListener('change', () => {
+      const presetId = this.presetSelectEl.value as UnitPresetId;
+      const presetSpec = this.unitPresets.get(presetId);
+      if (presetSpec) {
+        this.currentUnits = { ...presetSpec };
+        this.syncUnitInputsFromSpec(this.currentUnits);
+        uisfx.play('select');
+        void this.runInspect(true);
+      }
+    });
+
+    const onUnitFieldChange = () => {
+      if (!this.currentUnits) return;
+      this.currentUnits = {
+        ...this.currentUnits,
+        length_unit: this.lengthUnitEl.value as UnitConversionSpec['length_unit'],
+        density_unit: this.densityUnitEl.value as UnitConversionSpec['density_unit'],
+        thermal_unit: this.thermalUnitEl.value as UnitConversionSpec['thermal_unit'],
+        metallicity_unit: this.metUnitEl.value as UnitConversionSpec['metallicity_unit'],
+        scale_factor_a: Math.max(0.01, Number(this.scaleFactorEl.value) || 1.0),
+        hubble_h: Math.max(0.1, Number(this.hubbleEl.value) || 0.6774),
+        comoving_a_scaling: this.comovingAEl.checked,
+        little_h_scaling: this.littleHEl.checked,
+      };
+      void this.runInspect(true);
+    };
+
+    for (const el of [
+      this.lengthUnitEl,
+      this.densityUnitEl,
+      this.thermalUnitEl,
+      this.metUnitEl,
+      this.scaleFactorEl,
+      this.hubbleEl,
+      this.comovingAEl,
+      this.littleHEl,
+    ]) {
+      el.addEventListener('change', onUnitFieldChange);
+    }
+
+    this.resetBtnEl.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.runInspect(false);
+    });
+
+    this.loadBtnEl.addEventListener('click', () => {
+      void this.loadIntoStudio();
+    });
+  }
+
+  private renderDemoPills(demos: DemoFixtureInfo[]): void {
+    this.demoRowEl.innerHTML = demos
+      .map(
+        (d) => `
+          <button
+            type="button"
+            class="uimp-demo-pill"
+            data-demo-id="${escapeHtml(d.id)}"
+            title="${escapeHtml(d.subtitle)}"
+          >
+            <span class="uimp-demo-code">${escapeHtml(d.code)}</span>
+            <span class="uimp-demo-name">${escapeHtml(d.title)}</span>
+          </button>
+        `,
+      )
+      .join('');
+
+    this.demoRowEl.querySelectorAll<HTMLButtonElement>('[data-demo-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.demoId!;
+        uisfx.play('select');
+        this.activeSource = { kind: 'demo', demo_id: id };
+        this.syncActiveDemoPills();
+        void this.runInspect(false);
+      });
+    });
+    this.syncActiveDemoPills();
+  }
+
+  private syncActiveDemoPills(): void {
+    const activeId = this.activeSource.kind === 'demo' ? this.activeSource.demo_id : null;
+    this.demoRowEl.querySelectorAll<HTMLButtonElement>('[data-demo-id]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.demoId === activeId);
+    });
+  }
+
+  private async ensureCatalogAndInspect(): Promise<void> {
+    if (!this.catalog) {
+      try {
+        const res = await fetch(`${API_BASE}/api/import/formats`);
+        if (res.ok) {
+          const cat = (await res.json()) as ImportFormatsCatalog;
+          this.catalog = cat;
+          this.unitPresets.clear();
+          for (const up of cat.unit_presets) {
+            this.unitPresets.set(up.preset, up.spec);
+          }
+          if (cat.demo_fixtures.length > 0) {
+            this.renderDemoPills(cat.demo_fixtures);
+          }
+        }
+      } catch {
+        // Fallback demo list already rendered
+      }
+    }
+    await this.runInspect(false);
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    const lower = file.name.toLowerCase();
+    const isBinary =
+      lower.endsWith('.tipsy') ||
+      lower.endsWith('.std') ||
+      lower.endsWith('.bin') ||
+      lower.endsWith('.hdf5') ||
+      lower.endsWith('.h5') ||
+      lower.endsWith('.npz') ||
+      lower.endsWith('.cgs-snap');
+    try {
+      if (isBinary) {
+        const buf = await file.arrayBuffer();
+        const b64 = uint8ToBase64(new Uint8Array(buf));
+        this.activeSource = { kind: 'binary', filename: file.name, content_base64: b64 };
+      } else {
+        const text = await file.text();
+        this.activeSource = { kind: 'text', filename: file.name, content_text: text };
+      }
+      this.syncActiveDemoPills();
+      this.setStatus(`Inspecting uploaded file: ${file.name}...`, false);
+      await this.runInspect(false);
+    } catch (err) {
+      this.setStatus(`Failed reading file: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  }
+
+  private buildSourceBody(): Record<string, unknown> {
+    switch (this.activeSource.kind) {
+      case 'demo':
+        return { demo_id: this.activeSource.demo_id };
+      case 'path':
+        return { path: this.activeSource.path };
+      case 'text':
+        return { filename: this.activeSource.filename, content_text: this.activeSource.content_text };
+      case 'binary':
+        return {
+          filename: this.activeSource.filename,
+          content_base64: this.activeSource.content_base64,
+        };
+    }
+  }
+
+  private async runInspect(useOverrides: boolean): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.loadBtnEl.disabled = true;
+    this.setStatus('Fingerprinting format & computing pre-load diagnostics...', false);
+
+    try {
+      const payload: Record<string, unknown> = this.buildSourceBody();
+      if (useOverrides && this.currentUnits) {
+        payload.mapping_override = this.currentMapping;
+        payload.units_override = this.currentUnits;
+      }
+
+      const resp = await fetch(`${API_BASE}/api/import/inspect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+
+      const report = data as ImportInspectionReport;
+      this.report = report;
+      this.currentMapping = { ...report.suggested_mapping };
+      this.currentUnits = { ...report.suggested_units };
+
+      this.renderReport(report);
+      this.loadBtnEl.disabled = false;
+      this.setStatus(
+        `Inspected ${report.dataset_name} (${report.diagnostics.num_gas_cells.toLocaleString()} gas cells) in ${report.diagnostics.elapsed_ms.toFixed(1)} ms`,
+        false,
+      );
+    } catch (err) {
+      this.setStatus(`Inspect failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private syncUnitInputsFromSpec(u: UnitConversionSpec): void {
+    this.presetSelectEl.value = u.preset;
+    this.lengthUnitEl.value = u.length_unit;
+    this.densityUnitEl.value = u.density_unit;
+    this.thermalUnitEl.value = u.thermal_unit;
+    this.metUnitEl.value = u.metallicity_unit;
+    this.scaleFactorEl.value = u.scale_factor_a.toFixed(3);
+    this.hubbleEl.value = u.hubble_h.toFixed(4);
+    this.comovingAEl.checked = u.comoving_a_scaling;
+    this.littleHEl.checked = u.little_h_scaling;
+  }
+
+  private renderReport(rep: ImportInspectionReport): void {
+    this.formatBadgeEl.textContent = `${rep.detection.display_name} (${Math.round(rep.detection.confidence * 100)}%)`;
+    this.syncUnitInputsFromSpec(rep.suggested_units);
+
+    const colMap = new Map<string, DiscoveredColumn>();
+    for (const c of rep.discovered_columns) {
+      colMap.set(c.name, c);
+    }
+
+    this.mappingBodyEl.innerHTML = MAPPING_FIELDS.map((field) => {
+      const selected = this.currentMapping[field.key] ?? '';
+      const colInfo = selected ? colMap.get(selected) : undefined;
+      const rangeStr = colInfo
+        ? `${formatCompact(colInfo.sample_min)} to ${formatCompact(colInfo.sample_max)}${colInfo.inferred_unit ? ` [${colInfo.inferred_unit}]` : ''}`
+        : 'Default fallback';
+      const optionsHtml = [
+        `<option value="">-- Unmapped (auto default) --</option>`,
+        ...rep.discovered_columns.map(
+          (c) =>
+            `<option value="${escapeHtml(c.name)}"${c.name === selected ? ' selected' : ''}>${escapeHtml(c.name)}${c.inferred_unit ? ` (${escapeHtml(c.inferred_unit)})` : ''}</option>`,
+        ),
+      ].join('');
+
+      return `
+        <tr>
+          <td class="uimp-td-target">
+            <span class="uimp-field-name">${escapeHtml(field.label)}</span>
+            ${field.required ? '<span class="uimp-req-tag">REQ</span>' : ''}
+          </td>
+          <td>
+            <select class="uimp-select uimp-map-select" data-map-key="${field.key}" aria-label="Map source column to ${escapeHtml(field.label)}">
+              ${optionsHtml}
+            </select>
+          </td>
+          <td class="uimp-td-range mono">${escapeHtml(rangeStr)}</td>
+        </tr>
+      `;
+    }).join('');
+
+    this.mappingBodyEl.querySelectorAll<HTMLSelectElement>('[data-map-key]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const key = sel.dataset.mapKey as keyof SchemaMapping;
+        this.currentMapping = {
+          ...this.currentMapping,
+          [key]: sel.value ? sel.value : null,
+        };
+        void this.runInspect(true);
+      });
+    });
+
+    const d = rep.diagnostics;
+    const dmStarNote =
+      d.num_dm_particles > 0 || d.num_star_particles > 0
+        ? `DM ${d.num_dm_particles.toLocaleString()} | Stars ${d.num_star_particles.toLocaleString()}`
+        : `${d.has_bfield ? 'MHD B-field' : 'Hydro'} | ${d.has_velocities ? '3D Vel' : 'Static'}`;
+
+    this.kpiStripEl.innerHTML = `
+      <div class="uimp-kpi">
+        <span class="uimp-kpi-label">Gas Cells</span>
+        <strong class="uimp-kpi-val mono">${d.num_gas_cells.toLocaleString()}</strong>
+        <span class="uimp-kpi-sub">${escapeHtml(dmStarNote)}</span>
+      </div>
+      <div class="uimp-kpi">
+        <span class="uimp-kpi-label">Box / R_vir</span>
+        <strong class="uimp-kpi-val mono">${d.box_size_kpc.toFixed(1)} kpc</strong>
+        <span class="uimp-kpi-sub">R_vir ${d.rvir_kpc.toFixed(1)} kpc | ${escapeHtml(d.inferred_scale)}</span>
+      </div>
+      <div class="uimp-kpi">
+        <span class="uimp-kpi-label">Total Gas Mass</span>
+        <strong class="uimp-kpi-val mono">${escapeHtml(formatMassMsun(d.total_gas_mass_msun))}</strong>
+        <span class="uimp-kpi-sub">med log n_H ${d.log_nh_hist.p50.toFixed(2)}</span>
+      </div>
+      <div class="uimp-kpi">
+        <span class="uimp-kpi-label">Redshift / Temp</span>
+        <strong class="uimp-kpi-val mono">z = ${d.redshift.toFixed(3)}</strong>
+        <span class="uimp-kpi-sub">med log T ${d.log_temp_hist.p50.toFixed(2)} K</span>
+      </div>
+    `;
+
+    const bmin = d.bbox_min_kpc.map((v) => v.toFixed(1)).join(', ');
+    const bmax = d.bbox_max_kpc.map((v) => v.toFixed(1)).join(', ');
+    const evidenceHtml = rep.detection.evidence
+      .slice(0, 2)
+      .map((ev) => `<span class="uimp-ev-chip">${escapeHtml(ev)}</span>`)
+      .join('');
+    this.metaBoxEl.innerHTML = `
+      <div class="uimp-bbox-line">
+        <span class="uimp-bbox-label">Bounding Box [kpc]</span>
+        <span class="mono">[${escapeHtml(bmin)}] to [${escapeHtml(bmax)}]</span>
+      </div>
+      <div class="uimp-ev-row">${evidenceHtml}</div>
+    `;
+
+    if (d.warnings.length === 0) {
+      this.warningsEl.innerHTML = `
+        <div class="uimp-valid-ok">All required spatial, thermodynamic, and metallicity fields validated for 3D WebGL &amp; CLOUDY raycasting.</div>
+      `;
+    } else {
+      this.warningsEl.innerHTML = d.warnings
+        .map((w) => `<div class="uimp-warn-item">${escapeHtml(w)}</div>`)
+        .join('');
+    }
+
+    requestAnimationFrame(() => this.drawHistograms());
+  }
+
+  private drawHistograms(): void {
+    if (!this.report) return;
+    const canvas = this.histCanvasEl;
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(320, Math.round(rect.width || 520));
+    const height = Math.max(170, Math.round(rect.height || 190));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const isLight = store.get().theme === 'light';
+    const bg = isLight ? '#f7f7f2' : '#0b0c10';
+    const gridColor = isLight ? 'rgba(17, 19, 24, 0.10)' : 'rgba(255, 255, 255, 0.08)';
+    const axisColor = isLight ? 'rgba(17, 19, 24, 0.30)' : 'rgba(255, 255, 255, 0.24)';
+    const textPrimary = isLight ? '#111318' : '#f4f5f7';
+    const textMuted = isLight ? '#4b515e' : '#9aa3b2';
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, width, height);
+
+    const diag = this.report.diagnostics;
+    const padX = 12;
+    const gap = 16;
+    const panelW = (width - padX * 2 - gap) / 2;
+
+    this.drawSingleHist(
+      ctx,
+      diag.log_nh_hist,
+      padX,
+      10,
+      panelW,
+      height - 18,
+      isLight ? '#0f766e' : '#38bdf8',
+      isLight ? 'rgba(15, 118, 110, 0.24)' : 'rgba(56, 189, 248, 0.28)',
+      gridColor,
+      axisColor,
+      textPrimary,
+      textMuted,
+      'log10 n_H [cm^-3]',
+    );
+
+    this.drawSingleHist(
+      ctx,
+      diag.log_temp_hist,
+      padX + panelW + gap,
+      10,
+      panelW,
+      height - 18,
+      isLight ? '#b45309' : '#f59e0b',
+      isLight ? 'rgba(180, 83, 9, 0.24)' : 'rgba(245, 158, 11, 0.28)',
+      gridColor,
+      axisColor,
+      textPrimary,
+      textMuted,
+      'log10 T [K]',
+    );
+  }
+
+  private drawSingleHist(
+    ctx: CanvasRenderingContext2D,
+    hist: Histogram1D,
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    strokeColor: string,
+    fillColor: string,
+    gridColor: string,
+    axisColor: string,
+    textPrimary: string,
+    textMuted: string,
+    title: string,
+  ): void {
+    const topPad = 24;
+    const bottomPad = 24;
+    const leftPad = 28;
+    const rightPad = 8;
+    const pw = Math.max(40, w - leftPad - rightPad);
+    const ph = Math.max(40, h - topPad - bottomPad);
+    const px = x0 + leftPad;
+    const py = y0 + topPad;
+
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = textPrimary;
+    ctx.textAlign = 'left';
+    ctx.fillText(title, px, y0 + 13);
+
+    ctx.font = '500 10px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = textMuted;
+    ctx.textAlign = 'right';
+    ctx.fillText(`p50 = ${hist.p50.toFixed(2)}`, px + pw, y0 + 13);
+
+    // Subtle horizontal grid lines
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    for (let g = 0; g <= 3; g++) {
+      const gy = py + (ph * g) / 3;
+      ctx.beginPath();
+      ctx.moveTo(px, gy);
+      ctx.lineTo(px + pw, gy);
+      ctx.stroke();
+    }
+
+    const maxCount = Math.max(1, ...hist.counts);
+    const nBins = hist.counts.length;
+    const binW = pw / Math.max(1, nBins);
+
+    // Draw filled bars
+    ctx.fillStyle = fillColor;
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 1.25;
+    for (let i = 0; i < nBins; i++) {
+      const bh = (hist.counts[i] / maxCount) * (ph - 4);
+      const bx = px + i * binW;
+      const by = py + ph - bh;
+      ctx.fillRect(bx + 0.5, by, Math.max(1, binW - 1), bh);
+      if (bh > 0.5) {
+        ctx.beginPath();
+        ctx.moveTo(bx + 0.5, by);
+        ctx.lineTo(bx + Math.max(1, binW - 0.5), by);
+        ctx.stroke();
+      }
+    }
+
+    // Median vertical line
+    const span = Math.max(1e-6, hist.max - hist.min);
+    const medFrac = Math.max(0, Math.min(1, (hist.p50 - hist.min) / span));
+    const mx = px + medFrac * pw;
+    ctx.save();
+    ctx.strokeStyle = strokeColor;
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.moveTo(mx, py);
+    ctx.lineTo(mx, py + ph);
+    ctx.stroke();
+    ctx.restore();
+
+    // Axes
+    ctx.strokeStyle = axisColor;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(px, py + ph);
+    ctx.lineTo(px + pw, py + ph);
+    ctx.stroke();
+
+    // X-axis tick labels
+    ctx.font = '500 9.5px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillStyle = textMuted;
+    ctx.textAlign = 'left';
+    ctx.fillText(hist.min.toFixed(1), px, py + ph + 14);
+    ctx.textAlign = 'center';
+    ctx.fillText(((hist.min + hist.max) * 0.5).toFixed(1), px + pw * 0.5, py + ph + 14);
+    ctx.textAlign = 'right';
+    ctx.fillText(hist.max.toFixed(1), px + pw, py + ph + 14);
+
+    // Y max tick
+    ctx.textAlign = 'right';
+    ctx.fillText(String(maxCount), px - 4, py + 8);
+    ctx.fillText('0', px - 4, py + ph);
+  }
+
+  private async loadIntoStudio(): Promise<void> {
+    if (this.loadingSnapshot || !this.report) return;
+    this.loadingSnapshot = true;
+    this.loadBtnEl.disabled = true;
+    this.loadBtnEl.textContent = 'Loading into 3D Studio...';
+    this.setStatus('Converting physical units & building KD-tree index in Rust...', false);
+
+    try {
+      const payload: Record<string, unknown> = {
+        ...this.buildSourceBody(),
+        mapping: this.currentMapping,
+        units: this.currentUnits,
+        dataset_name: this.report.dataset_name,
+      };
+      const resp = await fetch(`${API_BASE}/api/import/load`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+      const loaded = data as ImportLoadResponse;
+      const scale = normalizeScale(loaded.inferred_scale);
+      const boxKpc = Math.max(1.0, loaded.meta.box_size_kpc || 200.0);
+      const useMpc = scale === 'IGM' && boxKpc >= 1500.0;
+      const obj: CosmicObject = {
+        id: `native-uimp-${loaded.diagnostics.format_id}-${Date.now()}`,
+        name: loaded.meta.name || this.report.dataset_name,
+        scale,
+        suite: loaded.diagnostics.format_label,
+        redshift: loaded.meta.redshift,
+        massLabel: formatMassMsun(loaded.diagnostics.total_gas_mass_msun),
+        r200c: useMpc ? loaded.meta.rvir_kpc / 1000.0 : loaded.meta.rvir_kpc,
+        boxSize: useMpc ? boxKpc / 1000.0 : boxKpc,
+        unit: useMpc ? 'Mpc' : 'kpc',
+        cells: loaded.meta.num_cells,
+        hdf5Path: loaded.source,
+      };
+
+      const existing = store.get().nativeSnapshots.filter((s) => s.id !== obj.id);
+      store.patch({
+        engineMode: 'rust-local',
+        nativeSnapshots: [obj, ...existing],
+      });
+      store.selectObject(obj);
+      store.updateTelemetry({
+        voxelizeLatencyMs: loaded.kdtree_build_ms,
+        lastError: null,
+      });
+
+      uisfx.play('select');
+      this.callbacks.onNotify?.(
+        `Loaded ${obj.name} into 3D Studio`,
+        `${obj.cells.toLocaleString()} cells | ${loaded.diagnostics.format_label} | KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
+      );
+      this.close({ silent: true });
+    } catch (err) {
+      this.setStatus(`Load failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      this.loadingSnapshot = false;
+      this.loadBtnEl.disabled = false;
+      this.loadBtnEl.textContent = 'Load into 3D Studio';
+    }
+  }
+
+  private setStatus(msg: string, isError: boolean): void {
+    this.statusEl.textContent = msg;
+    this.statusEl.classList.toggle('is-error', isError);
+  }
+}

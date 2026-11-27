@@ -39,6 +39,7 @@ pub mod svo_api;
 pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
@@ -716,6 +717,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
+        .route(
+            "/api/import/formats",
+            get(universal_import_api::import_formats_handler),
+        )
+        .route(
+            "/api/import/inspect",
+            post(universal_import_api::import_inspect_handler),
+        )
+        .route(
+            "/api/import/load",
+            post(universal_import_api::import_load_handler),
+        )
         .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
         .route(
             "/api/tng/search-fields",

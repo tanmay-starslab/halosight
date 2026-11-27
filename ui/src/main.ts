@@ -58,6 +58,7 @@ import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { AdaptiveLodModal } from './components/AdaptiveLodModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
+import { UniversalImporterModal } from './components/UniversalImporterModal';
 import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -944,6 +945,7 @@ function bootstrap(): void {
   let openXrismSz = (): void => {};
   let openGwSmbh = (): void => {};
   let openRemoteCompute = (): void => {};
+  let openUniversalImporter = (_demoId?: string): void => {};
   let openAdaptiveLod = (): void => {};
   let toggleNotebookConsole = (_snippetId?: string): void => {};
   let openLyaMcrt = (): void => {};
@@ -1018,6 +1020,7 @@ function bootstrap(): void {
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenUniversalImporter: () => openUniversalImporter(),
     onOpenAdaptiveLod: () => openAdaptiveLod(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
     onOpenLyaMcrt: () => openLyaMcrt(),
@@ -1185,6 +1188,9 @@ function bootstrap(): void {
         jobId: st.job_id,
       });
     },
+  });
+  const universalImporterModal = new UniversalImporterModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
   const archiveCollectorModal = new ArchiveCollectorModal({
     onNotify: (msg, sub) => showToast(msg, sub),
@@ -1826,6 +1832,9 @@ function bootstrap(): void {
         case 'remote_compute':
           openRemoteCompute();
           return { ok: true, lab, opened: 'Remote SSH & HPC Cluster Compute' };
+        case 'universal_importer':
+          openUniversalImporter();
+          return { ok: true, lab, opened: 'Universal Multi-Code Simulation Importer' };
         case 'vo_interop': {
           const validVoTabs: ReadonlySet<VoInteropTabId> = new Set([
             'votable',
@@ -2478,6 +2487,12 @@ function bootstrap(): void {
     close: (opts) => remoteComputeModal.close(opts),
   });
   modalManager.register({
+    id: 'universalImporter',
+    el: universalImporterModal.el,
+    isOpen: () => universalImporterModal.isOpen(),
+    close: (opts) => universalImporterModal.close(opts),
+  });
+  modalManager.register({
     id: 'lyaMcrt',
     el: lyaMcrtModal.el,
     isOpen: () => lyaMcrtModal.isOpen(),
@@ -2655,6 +2670,10 @@ function bootstrap(): void {
 
   openRemoteCompute = () => {
     modalManager.open('remoteCompute', () => remoteComputeModal.open());
+  };
+
+  openUniversalImporter = (demoId?: string) => {
+    modalManager.open('universalImporter', () => universalImporterModal.open(demoId));
   };
 
   openLyaMcrt = () => {
@@ -3374,6 +3393,7 @@ function bootstrap(): void {
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onOpenUniversalImporter: () => openUniversalImporter(),
       onOpenAdaptiveLod: () => openAdaptiveLod(),
       onToggleNotebookConsole: () => toggleNotebookConsole(),
       onOpenLyaMcrt: () => openLyaMcrt(),
@@ -3697,6 +3717,7 @@ function bootstrap(): void {
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,
+    universalImporterModal.el,
     perfProfilerModal.el,
     archiveCollectorModal.el,
     macroRecorderModal.el,
