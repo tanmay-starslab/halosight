@@ -75,6 +75,7 @@ export interface TopHeaderActions {
   onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
+  onOpenProtoDisk?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -418,6 +419,9 @@ export class TopHeader {
                     <div class="menu-cat-head">ISM, Disks &amp; Multi-Messenger</div>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-starforge-gmc">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>STARFORGE Sub-pc GMC &amp; Star Formation</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-proto-disk">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Protoplanetary Disks, Snowlines &amp; ALMA DSHARP</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-disk-ism">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Disk / ISM &amp; HI–H<sub>2</sub> Lab</span></span>
@@ -1355,6 +1359,9 @@ export class TopHeader {
         break;
       case 'open-starforge-gmc':
         this.actions.onOpenStarforgeGmc?.();
+        break;
+      case 'open-proto-disk':
+        this.actions.onOpenProtoDisk?.();
         break;
       case 'open-cosmic-rays':
         this.actions.onOpenCosmicRays?.();

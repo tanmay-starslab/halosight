@@ -31,6 +31,7 @@ pub mod nebular_sed_api;
 pub mod obs_api;
 pub mod outflows_api;
 pub mod perf_api;
+pub mod proto_disk_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod remote_ssh;
@@ -808,6 +809,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/sps/indices", post(mock_sps_api::sps_indices_handler))
         .route("/api/sps/benchmarks", get(mock_sps_api::sps_benchmarks_handler))
         .route("/api/sps/export", post(mock_sps_api::sps_export_handler))
+        .route(
+            "/api/proto-disk/synthesize",
+            post(proto_disk_api::proto_disk_synthesize_handler),
+        )
+        .route(
+            "/api/proto-disk/benchmarks",
+            get(proto_disk_api::proto_disk_benchmarks_handler),
+        )
+        .route(
+            "/api/proto-disk/export",
+            post(proto_disk_api::proto_disk_export_handler),
+        )
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))

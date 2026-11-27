@@ -58,6 +58,7 @@ import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
 import { AgnSmbhModal } from './components/AgnSmbhModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
+import { ProtoDiskModal } from './components/ProtoDiskModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { AdaptiveLodModal } from './components/AdaptiveLodModal';
@@ -956,6 +957,7 @@ function bootstrap(): void {
   let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
   let openStarforgeGmc = (): void => {};
+  let openProtoDisk = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
@@ -1040,6 +1042,7 @@ function bootstrap(): void {
     onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenStarforgeGmc: () => openStarforgeGmc(),
+    onOpenProtoDisk: () => openProtoDisk(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
@@ -1210,6 +1213,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const starforgeGmcModal = new StarforgeGmcModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const protoDiskModal = new ProtoDiskModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const cosmicRaysModal = new CosmicRaysModal({
@@ -2550,6 +2556,12 @@ function bootstrap(): void {
     close: (opts) => mockSpsModal.close(opts),
   });
   modalManager.register({
+    id: 'protoDisk',
+    el: protoDiskModal.el,
+    isOpen: () => protoDiskModal.isOpen(),
+    close: (opts) => protoDiskModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2861,6 +2873,10 @@ function bootstrap(): void {
 
   openMockSps = () => {
     modalManager.open('mockSps', () => mockSpsModal.open());
+  };
+
+  openProtoDisk = () => {
+    modalManager.open('protoDisk', () => protoDiskModal.open());
   };
 
   openVoigtLab = () => {
@@ -3628,6 +3644,7 @@ function bootstrap(): void {
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
       onOpenStarforgeGmc: () => openStarforgeGmc(),
+    onOpenProtoDisk: () => openProtoDisk(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
@@ -3958,6 +3975,7 @@ function bootstrap(): void {
     mlPhaseSpaceModal.el,
     agnSmbhModal.el,
     starforgeGmcModal.el,
+    protoDiskModal.el,
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,

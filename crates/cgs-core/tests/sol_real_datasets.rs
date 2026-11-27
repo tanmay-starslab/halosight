@@ -2,6 +2,7 @@
 //! for Wave 17 `cgs_core::io` (multi-file shard discovery, pure-Rust FITS 2D/3D/4D
 //! parsing, 63-bit Morton spatial brick directories, and schema-agnostic field aliases).
 
+use cgs_core::adaptive_svo::{build_adaptive_svo, AdaptiveSvoConfig};
 use cgs_core::io::{
     inspect_fits_header, inspect_path_fast, load_fits_cube, load_hdf5_subvolume, morton3_decode,
     morton3_encode, morton3_from_pos, parse_fits_cube_from_bytes, resolve_snapshot_shards,
@@ -9,6 +10,11 @@ use cgs_core::io::{
     RecommendedLoadMode, SimCodeKind, SpatialBrick, SubvolumeFilter, CGS_IDX_MAGIC,
     FITS_BLOCK_BYTES, FITS_CARD_BYTES, HDF5_SIGNATURE,
 };
+use cgs_core::perf_accel::{
+    brute_force_column_projection, brute_force_ray_query, inspect_hdf5_streaming_plan,
+    MortonBvhIndex, StreamingPlanRequest,
+};
+use cgs_core::snapshot::GasSnapshot;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -561,4 +567,220 @@ fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
         halo_stats.shards_total,
         halo_stats.elapsed_ms
     );
+}
+
+// ============================================================================
+// Wave 57C: Morton BVH Ray Query Parity & Adaptive SVO Regression Tests
+// ============================================================================
+
+fn assert_morton_bvh_and_svo_invariants(snap: &GasSnapshot, label: &str, rays: &[([f32; 3], [f32; 3], f32)]) {
+    assert!(!snap.is_empty(), "{label}: snapshot must not be empty");
+
+    // 1. Wave 49B Morton BVH build & exact ray query parity vs brute-force linear scan
+    let bvh = MortonBvhIndex::build(snap);
+    assert_eq!(bvh.len(), snap.len());
+    assert!(!bvh.nodes.is_empty());
+    assert!(bvh.domain_min.iter().all(|v| v.is_finite()));
+    assert!(bvh.domain_max.iter().all(|v| v.is_finite()));
+    assert!(bvh.build_ms.is_finite());
+
+    let mut total_hits = 0usize;
+    for &(origin, dir, max_dist) in rays {
+        let mut bvh_hits = bvh.accelerated_ray_query(origin, dir, max_dist);
+        let mut brute_hits = brute_force_ray_query(snap, origin, dir, max_dist);
+        bvh_hits.sort_unstable();
+        brute_hits.sort_unstable();
+        assert_eq!(
+            bvh_hits, brute_hits,
+            "{label}: Morton BVH ray query diverged from brute-force reference for origin={origin:?}, dir={dir:?}"
+        );
+        total_hits += bvh_hits.len();
+    }
+    assert!(
+        total_hits > 0,
+        "{label}: expected at least one gas-cell ray intersection across test rays"
+    );
+
+    // 2. Morton-coherent 2D column projection numerical parity (< 1e-5 relative error)
+    let accel_map = bvh.accelerated_column_projection(snap, 24, 24, 2);
+    let brute_map = brute_force_column_projection(snap, bvh.domain_min, bvh.domain_max, 24, 24, 2);
+    assert_eq!(accel_map.len(), brute_map.len());
+    let peak = brute_map
+        .iter()
+        .copied()
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()))
+        .max(1e-30);
+    for (idx, (&a, &b)) in accel_map.iter().zip(brute_map.iter()).enumerate() {
+        assert!(a.is_finite() && b.is_finite(), "{label}: non-finite pixel at {idx}");
+        let rel_err = (a - b).abs() / peak;
+        assert!(
+            rel_err < 1e-5,
+            "{label}: column projection pixel {idx} diverged: accel={a}, brute={b}, rel_err={rel_err}"
+        );
+    }
+
+    // 3. Wave 53A Simulation-Driven Adaptive SVO build & structural/finiteness audit
+    let svo_cfg = AdaptiveSvoConfig {
+        max_depth: 3,
+        brick_size: 8,
+        ..AdaptiveSvoConfig::default()
+    };
+    let svo = build_adaptive_svo(snap, None, svo_cfg);
+    assert!(svo.total_nodes > 1, "{label}: SVO must subdivide beyond root");
+    assert!(svo.leaf_nodes > 0, "{label}: SVO must produce leaf nodes");
+    assert!(
+        svo.non_empty_leaf_nodes > 0,
+        "{label}: SVO must have non-empty leaves"
+    );
+    assert!(svo.domain_half_size_kpc.is_finite() && svo.domain_half_size_kpc > 0.0);
+    assert!(svo.empty_space_skip_pct.is_finite() && (0.0..=100.0).contains(&svo.empty_space_skip_pct));
+    assert!(svo.total_bricks_vram_mb.is_finite() && svo.total_bricks_vram_mb > 0.0);
+    assert!(svo.memory_savings_factor.is_finite() && svo.memory_savings_factor >= 1.0);
+    assert!(svo.estimated_raymarch_speedup.is_finite() && svo.estimated_raymarch_speedup >= 1.0);
+    assert!(svo.build_ms.is_finite());
+    for node in &svo.nodes {
+        assert!(node.center_kpc.iter().all(|v| v.is_finite()));
+        assert!(node.half_size_kpc.is_finite() && node.half_size_kpc > 0.0);
+        assert!(node.voxel_size_kpc.is_finite() && node.voxel_size_kpc > 0.0);
+    }
+    eprintln!(
+        "[{label}] cells={}, bvh_nodes={} ({:.1} ms), total_ray_hits={}, svo_nodes={}, non_empty_leaves={}, savings={:.2}x ({:.1} ms)",
+        snap.len(),
+        bvh.nodes.len(),
+        bvh.build_ms,
+        total_hits,
+        svo.total_nodes,
+        svo.non_empty_leaf_nodes,
+        svo.memory_savings_factor,
+        svo.build_ms
+    );
+}
+
+#[test]
+fn synthetic_morton_bvh_ray_parity_and_adaptive_svo() {
+    let snap = GasSnapshot::load_preset("demo-cgm", Some(4_096))
+        .expect("demo-cgm synthetic preset must build");
+    let rays: &[([f32; 3], [f32; 3], f32)] = &[
+        ([-180.0, 0.0, 0.0], [1.0, 0.0, 0.0], 360.0),
+        ([0.0, -180.0, 20.0], [0.0, 1.0, 0.0], 360.0),
+        ([35.0, -25.0, -180.0], [0.0, 0.0, 1.0], 360.0),
+        ([-150.0, -150.0, -150.0], [1.0, 1.0, 1.0], 520.0),
+    ];
+    assert_morton_bvh_and_svo_invariants(&snap, "synthetic_demo_cgm", rays);
+}
+
+#[test]
+fn sol_tng50_cutout_590218_morton_bvh_ray_parity_and_adaptive_svo() {
+    let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
+    if !path.exists() {
+        return;
+    }
+
+    // Load a bounded 120 kpc / 25,000-cell real TNG50-1 subvolume so parity runs quickly in debug builds
+    let filter = SubvolumeFilter {
+        center_kpc: None,
+        radius_kpc: Some(120.0),
+        max_cells: Some(25_000),
+    };
+    let (snap, stats) =
+        load_hdf5_subvolume(path, &filter).expect("load real TNG50-1 cutout_590218 subvolume");
+    assert_eq!(stats.shards_read, 1);
+    assert!(snap.len() >= 1_000 && snap.len() <= 25_000);
+
+    let rays: &[([f32; 3], [f32; 3], f32)] = &[
+        ([-130.0, 0.0, 0.0], [1.0, 0.0, 0.0], 260.0),
+        ([0.0, -130.0, 15.0], [0.0, 1.0, 0.0], 260.0),
+        ([25.0, -20.0, -130.0], [0.0, 0.0, 1.0], 260.0),
+        ([55.0, 35.0, -130.0], [0.0, 0.0, 1.0], 260.0),
+        ([-120.0, -120.0, -120.0], [1.0, 1.0, 1.0], 420.0),
+        ([90.0, -90.0, 40.0], [-0.7, 0.7, -0.2], 260.0),
+    ];
+    assert_morton_bvh_and_svo_invariants(&snap, "sol_tng50_590218", rays);
+}
+
+#[test]
+fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
+    let tng_path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
+    let fire2_path = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
+    let simba_path = Path::new("/scratch/tsingh65/SIMBA_143_normal/snap_m50n512_143.hdf5");
+    let m61_fits_path = Path::new(
+        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
+    );
+
+    let present_count = [tng_path, fire2_path, simba_path, m61_fits_path]
+        .iter()
+        .filter(|p| p.exists())
+        .count();
+    if present_count == 0 {
+        // Gracefully skip on GitHub Actions CI when /scratch/tsingh65 is not mounted.
+        return;
+    }
+
+    // 1. TNG50-1 cutout inspect + streaming plan
+    if tng_path.exists() {
+        let m = inspect_path_fast(tng_path).expect("inspect TNG50-1 cutout");
+        assert_eq!(m.format, FileFormat::Hdf5);
+        assert_eq!(m.shard_count, 1);
+        assert!(m.inspect_ms.is_finite());
+
+        let plan = inspect_hdf5_streaming_plan(
+            &StreamingPlanRequest {
+                path: Some(tng_path.to_string_lossy().into_owned()),
+                ..StreamingPlanRequest::default()
+            },
+            None,
+        );
+        assert!(plan.full_load_ram_mb.is_finite() && plan.full_load_ram_mb > 0.0);
+        assert!(plan.streaming_peak_ram_mb.is_finite() && plan.streaming_peak_ram_mb > 0.0);
+    }
+
+    // 2. FIRE-2 8-shard snapdir_600 inspect + streaming plan
+    if fire2_path.exists() {
+        let m = inspect_path_fast(fire2_path).expect("inspect FIRE-2 snapdir_600");
+        assert_eq!(m.format, FileFormat::Hdf5);
+        assert_eq!(m.shard_count, 8);
+        assert!(m.is_multifile);
+        assert!(m.inspect_ms.is_finite());
+
+        let plan = inspect_hdf5_streaming_plan(
+            &StreamingPlanRequest {
+                path: Some(fire2_path.to_string_lossy().into_owned()),
+                ..StreamingPlanRequest::default()
+            },
+            None,
+        );
+        assert_eq!(plan.shard_count, 8);
+        assert!(plan.streaming_peak_ram_mb.is_finite() && plan.streaming_peak_ram_mb > 0.0);
+    }
+
+    // 3. SIMBA 31 GB full box inspect + streaming plan
+    if simba_path.exists() {
+        let m = inspect_path_fast(simba_path).expect("inspect SIMBA snap_m50n512_143.hdf5");
+        assert_eq!(m.format, FileFormat::Hdf5);
+        assert!(m.total_bytes > 30_000_000_000);
+        assert!(m.inspect_ms.is_finite());
+
+        let plan = inspect_hdf5_streaming_plan(
+            &StreamingPlanRequest {
+                path: Some(simba_path.to_string_lossy().into_owned()),
+                ..StreamingPlanRequest::default()
+            },
+            None,
+        );
+        assert!(plan.full_load_ram_mb.is_finite() && plan.full_load_ram_mb > 0.0);
+        assert!(plan.stride_step >= 1);
+    }
+
+    // 4. M61 3D/4D FITS cube inspect + pure-Rust load check
+    if m61_fits_path.exists() {
+        let m = inspect_path_fast(m61_fits_path).expect("inspect M61 FITS cube");
+        assert_eq!(m.format, FileFormat::Fits);
+        assert_eq!(m.sim_code, SimCodeKind::FitsCube);
+        assert_eq!(m.grid_dims, Some([71, 71, 26]));
+        assert!(m.inspect_ms.is_finite());
+
+        let cube = load_fits_cube(m61_fits_path).expect("load M61 FITS cube");
+        assert_eq!(cube.finite_count, 71 * 71 * 26);
+        assert!(cube.vmin.is_finite() && cube.vmax.is_finite() && cube.vmin < cube.vmax);
+    }
 }
