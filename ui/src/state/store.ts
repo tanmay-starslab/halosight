@@ -123,6 +123,17 @@ function readQueryUiMode(): UiMode | undefined {
   return undefined;
 }
 
+function readQueryTheme(): ThemeMode | undefined {
+  try {
+    if (typeof window === 'undefined') return undefined;
+    const raw = (new URLSearchParams(window.location.search).get('theme') ?? '').trim().toLowerCase();
+    if (isValidTheme(raw)) return raw;
+  } catch {
+    // ignore URL errors
+  }
+  return undefined;
+}
+
 function readPersistedUiMode(): UiMode | undefined {
   try {
     const saved = localStorage.getItem(UI_MODE_STORAGE_KEY);
@@ -223,9 +234,10 @@ function resolveInitialWorkspace(): {
   const hashState = parseWorkspaceHash();
   const savedState = readPersistedWorkspace();
   const queryUiMode = readQueryUiMode();
+  const queryTheme = readQueryTheme();
   const persistedUiMode = readPersistedUiMode();
 
-  const theme: ThemeMode = hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
+  const theme: ThemeMode = queryTheme ?? hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
   const layoutMode: LayoutMode = hashState.layoutMode ?? savedState.layoutMode ?? 'split';
   const uiMode: UiMode = queryUiMode ?? hashState.uiMode ?? persistedUiMode ?? savedState.uiMode ?? 'research';
   const colorblindSafe: boolean = Boolean(savedState.colorblindSafe);

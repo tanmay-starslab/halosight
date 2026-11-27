@@ -64,6 +64,7 @@ pub mod outflows;
 pub mod perf_accel;
 pub mod phase_space;
 pub mod profiles;
+pub mod project_bundle;
 pub mod projections;
 pub mod proto_disk;
 pub mod radio;
@@ -432,6 +433,13 @@ pub use profiles::{
     nfw_enclosed_fraction, rho_crit_msun_kpc3, CoolCoreScorecard, HaloReferenceMeta,
     RadialProfileRequest, RadialProfileResult, RadialProfileSector, RadialShellBin,
     DEFAULT_PROFILE_BINS, MAX_PROFILE_BINS, MIN_PROFILE_BINS,
+};
+pub use project_bundle::{
+    build_deeplink_query, build_reproducibility_card, builtin_project_templates,
+    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, parse_deeplink_query,
+    validate_and_normalize_bundle, CgsProjectBundle, DeepLinkParams, ProjectActiveLabSpec,
+    ProjectDatasetSpec, ProjectReproducibilityCard, ProjectSightlineSpec, ProjectTemplateEntry,
+    ProjectValidationReport, ProjectViewportSpec, PROJECT_BUNDLE_SCHEMA_VERSION,
 };
 pub use raycast::{
     LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,

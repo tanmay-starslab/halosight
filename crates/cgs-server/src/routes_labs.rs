@@ -9,9 +9,9 @@ use crate::{
     cosmic_rays_api, dm_halos_api, dust_pol_api, exoplanet_api, frb_api, galaxy_props_api,
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api, obs_api,
-    outflows_api, proto_disk_api, radio_api, regions_api, reionization_api, selection_api,
-    shocks_api,
-    starforge_api, stellar_evo_api, substructure_api, svo_api, tap_archive_api, timeseries_api, tng_api,
+    outflows_api, project_api, proto_disk_api, radio_api, regions_api, reionization_api,
+    selection_api, shocks_api, starforge_api, stellar_evo_api, substructure_api, svo_api,
+    tap_archive_api, timeseries_api, tng_api,
     transients_api, universal_import_api, vo_api, voigt_api, xray_maps_api, xrism_sz_api,
     AppState,
 };
@@ -690,5 +690,18 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/stellar-evo/export",
             post(stellar_evo_api::stellar_evo_export_handler),
+        )
+        // Wave 60C: Studio Project Bundler (.cgsproj.json), Deep Links & Reproducibility
+        .route(
+            "/api/project/templates",
+            get(project_api::project_templates_handler),
+        )
+        .route(
+            "/api/project/validate",
+            post(project_api::project_validate_handler),
+        )
+        .route(
+            "/api/project/export-citation",
+            post(project_api::project_export_citation_handler),
         )
 }
