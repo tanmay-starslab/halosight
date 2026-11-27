@@ -37,6 +37,7 @@ import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { XrismSzModal } from './components/XrismSzModal';
 import { GwSmbhModal } from './components/GwSmbhModal';
+import { TransientsModal } from './components/TransientsModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { PerfProfilerModal } from './components/PerfProfilerModal';
@@ -959,6 +960,7 @@ function bootstrap(): void {
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
   let openGwSmbh = (): void => {};
+  let openTransients = (): void => {};
   let openRemoteCompute = (): void => {};
   let openUniversalImporter = (_demoId?: string): void => {};
   let openAdaptiveLod = (): void => {};
@@ -1016,6 +1018,7 @@ function bootstrap(): void {
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenXrismSz: () => openXrismSz(),
     onOpenGwSmbh: () => openGwSmbh(),
+    onOpenTransients: () => openTransients(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
@@ -1135,6 +1138,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const gwSmbhModal = new GwSmbhModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const transientsModal = new TransientsModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const radioObservatoryModal = new RadioObservatoryModal({
@@ -2532,6 +2538,12 @@ function bootstrap(): void {
     close: (opts) => gwSmbhModal.close(opts),
   });
   modalManager.register({
+    id: 'transients',
+    el: transientsModal.el,
+    isOpen: () => transientsModal.isOpen(),
+    close: (opts) => transientsModal.close(opts),
+  });
+  modalManager.register({
     id: 'mockSps',
     el: mockSpsModal.el,
     isOpen: () => mockSpsModal.isOpen(),
@@ -2841,6 +2853,10 @@ function bootstrap(): void {
 
   openGwSmbh = () => {
     modalManager.open('gwSmbh', () => gwSmbhModal.open());
+  };
+
+  openTransients = () => {
+    modalManager.open('transients', () => transientsModal.open());
   };
 
   openMockSps = () => {
@@ -3590,6 +3606,7 @@ function bootstrap(): void {
       onOpenMultiMessenger: () => openMultiMessenger(),
       onOpenXrismSz: () => openXrismSz(),
       onOpenGwSmbh: () => openGwSmbh(),
+      onOpenTransients: () => openTransients(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
@@ -3917,6 +3934,7 @@ function bootstrap(): void {
     multiMessengerModal.el,
     xrismSzModal.el,
     gwSmbhModal.el,
+    transientsModal.el,
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
