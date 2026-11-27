@@ -122,6 +122,7 @@ export interface CommandPaletteActions {
   onOpenNeutronStar?: () => void;
   onOpenXrayBinary?: () => void;
   onOpenGrbAfterglow?: () => void;
+  onOpenBlazarNeutrino?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -590,6 +591,15 @@ export class CommandPalette {
       'grb gamma ray burst afterglow relativistic jet structured off-axis gw170817 grb170817a boat grb221009a magic grb190114c grb130427a grb090510 blandford mckee sari piran narayan granot synchrotron ssc tev lhaaso cta vla chandra swift closure relations amati relation jet break',
       33,
       () => this.extraActions.onOpenGrbAfterglow?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Multi-Messenger Blazar & IceCube Neutrino Lab',
+      'Lepto-hadronic jet & obscured Seyfert corona (TXS 0506+056, NGC 1068, Mrk 421, 3C 279, PKS 1424+240), IceCube effective area, Blazar Sequence & EBL horizon',
+      'blazar neutrino icecube txs 0506 txs0506 ngc 1068 ngc1068 seyfert corona mrk 421 mrk421 3c 279 3c279 pks 1424 pks1424 fermi lat cta magic hadronic pgamma pp doppler beaming ssc ec ebl dominguez ghisellini blazar sequence multi messenger',
+      33,
+      () => this.extraActions.onOpenBlazarNeutrino?.(),
     );
     this.pushItem(
       items,

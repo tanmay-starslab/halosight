@@ -26,6 +26,7 @@ pub mod adaptive_svo;
 pub mod agn_smbh;
 pub mod atlas;
 pub mod bayesian_absorber;
+pub mod blazar_neutrino;
 pub mod blind_finder;
 pub mod catalog;
 pub mod chem_evo;
@@ -130,6 +131,18 @@ pub use bayesian_absorber::{
     AbsorberPreset, BayesianInferRequest, BayesianInferResult, CornerPair2D, GenericNestedOutput,
     IonConstraint, IonPredictiveCheck, McmcDiagnostics, ModelCompareRequest, ModelComparisonResult,
     NestedEvidenceResult, ObsCensorFlag, ParameterPosterior, ParameterTrace, PriorBounds,
+};
+pub use blazar_neutrino::{
+    analyze_blazar_neutrino, apparent_superluminal_beta, blazar_bibtex_refs,
+    blazar_luminosity_distance_mpc, build_benchmark_scorecard, build_blazar_sequence_track,
+    builtin_blazar_sequence_catalog, builtin_neutrino_obs_points, builtin_sensitivities,
+    dominguez11_ebl_tau, ebl_horizon_redshift, format_blazar_apj_latex, format_blazar_bibtex,
+    format_blazar_csv, get_blazar_benchmarks, icecube_effective_area_m2, internal_gamma_gamma_tau,
+    relativistic_doppler_factor, BlazarBenchmarkRow, BlazarBenchmarksBundle, BlazarBibtexRef,
+    BlazarNeutrinoRequest, BlazarNeutrinoResult, BlazarPreset, BlazarPresetSpec, BlazarSedPoint,
+    BlazarSequencePoint, BlazarSequenceTrackPoint, DopplerBeamingPoint, EblHorizonPoint,
+    InstrumentSensitivitySeries, JetPowerBudget, NeutrinoObsPoint, NeutrinoSpectrumPoint,
+    SensitivityCurvePoint, N_DOPPLER_BINS, N_HORIZON_BINS, N_NU_BINS, N_SED_BINS,
 };
 pub use blind_finder::{
     auto_deblend_voigt, build_benchmark_spectrum, builtin_finder_presets, detect_absorption_lines,

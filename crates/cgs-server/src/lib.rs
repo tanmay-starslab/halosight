@@ -2,6 +2,7 @@
 
 pub mod agn_smbh_api;
 pub mod bayesian_api;
+pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod cache;
 pub mod catalog_api;
