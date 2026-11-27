@@ -13,8 +13,8 @@ use crate::{
     neutron_star_api, obs_api, outflows_api, project_api, proto_disk_api, radio_api, regions_api,
     reionization_api, selection_api, shocks_api, starforge_api, stellar_evo_api, substructure_api,
     svo_api, tap_archive_api, timeseries_api, tng_api,
-    transients_api, universal_import_api, vo_api, voigt_api, xray_maps_api, xrism_sz_api,
-    AppState,
+    transients_api, universal_import_api, vo_api, voigt_api, xray_binary_api, xray_maps_api,
+    xrism_sz_api, AppState,
 };
 use axum::{
     routing::{delete, get, post},
@@ -738,5 +738,18 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/cosmo-evo/export",
             post(cosmo_evo_api::cosmo_evo_export_handler),
+        )
+        // Wave 62B: Relativistic Black Hole X-Ray Binaries, Fe K-alpha Spin & HID Hysteresis Observatory
+        .route(
+            "/api/xray-binary/analyze",
+            post(xray_binary_api::xray_binary_analyze_handler),
+        )
+        .route(
+            "/api/xray-binary/benchmarks",
+            get(xray_binary_api::xray_binary_benchmarks_handler),
+        )
+        .route(
+            "/api/xray-binary/export",
+            post(xray_binary_api::xray_binary_export_handler),
         )
 }

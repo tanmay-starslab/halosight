@@ -55,6 +55,7 @@ export interface TopHeaderActions {
   onOpenGwSmbh?: () => void;
   onOpenTransients?: () => void;
   onOpenNeutronStar?: () => void;
+  onOpenXrayBinary?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -549,6 +550,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-neutron-star">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Neutron Star EoS, NICER M-R &amp; Pulsar Observatory</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-xray-binary">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Black Hole X-Ray Binaries &amp; Relativistic Fe K&#945; Spin Lab</span></span>
                     </button>
                   </div>
 
@@ -1398,6 +1402,9 @@ export class TopHeader {
         break;
       case 'open-neutron-star':
         this.actions.onOpenNeutronStar?.();
+        break;
+      case 'open-xray-binary':
+        this.actions.onOpenXrayBinary?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();

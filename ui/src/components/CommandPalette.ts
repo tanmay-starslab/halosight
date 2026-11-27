@@ -120,6 +120,7 @@ export interface CommandPaletteActions {
   onOpenGwSmbh?: () => void;
   onOpenTransients?: () => void;
   onOpenNeutronStar?: () => void;
+  onOpenXrayBinary?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -568,6 +569,15 @@ export class CommandPalette {
       'neutron star eos equation of state tov tolman oppenheimer volkoff tidal deformability lambda love number k2 hinderer sly4 ap4 mpa1 h4 dd2 nicer j0030 j0740 j0437 gw170817 buchdahl causal pulsar p pdot magnetar crab vela sgr 1935 atnf mcgill dispersion measure dm scattering radio waterfall',
       32,
       () => this.extraActions.onOpenNeutronStar?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Black Hole X-Ray Binaries & Relativistic Fe Kα Spin Lab',
+      'Kerr BPT72 ISCO, ray-traced broad Fe Kα 6.4 keV red wing, diskbb + nthComp + Compton hump SED, HID Q-diagram & Merloni+03 Fundamental Plane',
+      'black hole x-ray binary bhxrb xrb kerr spin isco bpt72 novikov thorne fe ka kalpha iron line relativistic reflection comptonization nthcomp diskbb compton hump nustar nicer xrism hid hardness intensity q diagram turtle head jet line fundamental plane merloni cygnus x-1 gx 339-4 grs 1915 maxi j1820 lmc x-1',
+      33,
+      () => this.extraActions.onOpenXrayBinary?.(),
     );
     this.pushItem(
       items,
