@@ -21,6 +21,7 @@ pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
 pub mod grb_afterglow_api;
 pub mod gw_smbh_api;
+pub mod habitability_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;

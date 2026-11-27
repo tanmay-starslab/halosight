@@ -1,8 +1,8 @@
-//! Wave 57C + Wave 59A + Wave 64C — Full-Observatory Axum API Contract Regression Suite (`Closes #242`, `#252`, `#284`).
+//! Wave 57C + Wave 59A + Wave 64C + Wave 65C — Full-Observatory Axum API Contract Regression Suite (`Closes #242`, `#252`, `#284`, `#290`).
 //!
 //! Boots the real `build_router(AppState)` in-process (backed by a lightweight synthetic
-//! CGM snapshot) and systematically exercises 90+ major GET and POST observatory routes across
-//! Waves 1–63 via `tower::ServiceExt::oneshot`, verifying:
+//! CGM snapshot) and systematically exercises 95+ major GET and POST observatory routes across
+//! Waves 1–64 via `tower::ServiceExt::oneshot`, verifying:
 //! 1. `HTTP 200 OK` status code on every valid observatory endpoint.
 //! 2. Valid UTF-8 JSON payloads with strictly zero `NaN` / `Infinity` numeric leaks.
 //! 3. Generous CI-safe latency bounds (`< 5.0 s` per route even in debug builds).
@@ -186,6 +186,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/xray-binary/benchmarks",
         "/api/grb/benchmarks",
         "/api/stellar-wind/benchmarks",
+        "/api/blazar-neutrino/benchmarks",
+        "/api/pdr/benchmarks",
         "/api/notebook/status",
         "/api/notebook/snippets",
         "/api/tng/cache",
@@ -435,6 +437,28 @@ async fn full_observatory_post_routes_contract() {
             json!({
                 "format": "csv",
                 "params": { "preset": "subneptune_valley" }
+            }),
+        ),
+        (
+            "/api/blazar-neutrino/analyze",
+            json!({ "preset": "txs0506_056" }),
+        ),
+        (
+            "/api/blazar-neutrino/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "txs0506_056" }
+            }),
+        ),
+        (
+            "/api/pdr/analyze",
+            json!({ "preset": "orion_bar_pdr" }),
+        ),
+        (
+            "/api/pdr/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "orion_bar_pdr" }
             }),
         ),
         (
@@ -2359,6 +2383,372 @@ async fn wave63b_stellar_wind_full_contract() {
         assert!(
             !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
             "stellar-wind export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave64a_blazar_neutrino_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave64a_blazar_neutrino");
+
+    // 1. GET /api/blazar-neutrino/benchmarks -> HTTP 200, 5 presets, Blazar Sequence, IceCube obs & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/blazar-neutrino/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/blazar-neutrino/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/blazar-neutrino/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("blazar-neutrino benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert!(
+        bm_val["sequence_catalog"]
+            .as_array()
+            .expect("blazar-neutrino benchmarks missing sequence_catalog")
+            .len()
+            >= 10
+    );
+    assert!(
+        !bm_val["sequence_track"]
+            .as_array()
+            .expect("blazar-neutrino benchmarks missing sequence_track")
+            .is_empty()
+    );
+    assert!(
+        bm_val["neutrino_obs_points"]
+            .as_array()
+            .expect("blazar-neutrino benchmarks missing neutrino_obs_points")
+            .len()
+            >= 6
+    );
+    assert!(
+        !bm_val["sensitivities"]
+            .as_array()
+            .expect("blazar-neutrino benchmarks missing sensitivities")
+            .is_empty()
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("blazar-neutrino benchmarks missing bibtex_refs")
+            .len()
+            >= 7
+    );
+
+    // 2. POST /api/blazar-neutrino/analyze -> finite doppler_delta_d, expected_numu_events_per_yr,
+    //    compton_dominance, non-empty photon SED & neutrino spectrum, zero NaN/Inf
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/blazar-neutrino/analyze",
+        Some(json!({ "preset": "txs0506_056" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/blazar-neutrino/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/blazar-neutrino/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let doppler_factor = an_val["doppler_delta_d"]
+        .as_f64()
+        .expect("missing doppler_delta_d");
+    let expected_events_per_yr = an_val["expected_numu_events_per_yr"]
+        .as_f64()
+        .expect("missing expected_numu_events_per_yr");
+    let compton_dominance = an_val["compton_dominance"]
+        .as_f64()
+        .expect("missing compton_dominance");
+
+    assert!(
+        doppler_factor.is_finite() && doppler_factor > 1.0,
+        "unexpected TXS 0506+056 doppler_delta_d={doppler_factor}"
+    );
+    assert!(
+        expected_events_per_yr.is_finite() && expected_events_per_yr > 0.0,
+        "unexpected expected_numu_events_per_yr={expected_events_per_yr}"
+    );
+    assert!(
+        compton_dominance.is_finite() && compton_dominance > 0.0,
+        "unexpected compton_dominance={compton_dominance}"
+    );
+
+    let sed = an_val["sed"].as_array().expect("missing sed array");
+    let neutrino_spectrum = an_val["neutrino_spectrum"]
+        .as_array()
+        .expect("missing neutrino_spectrum array");
+    assert!(
+        !sed.is_empty(),
+        "POST /api/blazar-neutrino/analyze returned empty photon SED"
+    );
+    assert!(
+        !neutrino_spectrum.is_empty(),
+        "POST /api/blazar-neutrino/analyze returned empty neutrino_spectrum"
+    );
+    for (idx, pt) in sed.iter().enumerate() {
+        let freq = pt["freq_hz"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("sed[{idx}].freq_hz missing"));
+        let flux = pt["nu_fnu_total_obs_cgs"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("sed[{idx}].nu_fnu_total_obs_cgs missing"));
+        assert!(freq.is_finite() && freq > 0.0, "invalid sed[{idx}].freq_hz={freq}");
+        assert!(flux.is_finite() && flux >= 0.0, "invalid sed[{idx}].nu_fnu_total_obs_cgs={flux}");
+    }
+    for (idx, pt) in neutrino_spectrum.iter().enumerate() {
+        let e_gev = pt["energy_gev"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("neutrino_spectrum[{idx}].energy_gev missing"));
+        let numu = pt["e2_phi_numu_cgs"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("neutrino_spectrum[{idx}].e2_phi_numu_cgs missing"));
+        assert!(
+            e_gev.is_finite() && e_gev > 0.0,
+            "invalid neutrino_spectrum[{idx}].energy_gev={e_gev}"
+        );
+        assert!(
+            numu.is_finite() && numu >= 0.0,
+            "invalid neutrino_spectrum[{idx}].e2_phi_numu_cgs={numu}"
+        );
+    }
+    assert!(
+        !an_val["doppler_curve"]
+            .as_array()
+            .expect("missing doppler_curve array")
+            .is_empty()
+    );
+    assert!(
+        !an_val["ebl_horizon"]
+            .as_array()
+            .expect("missing ebl_horizon array")
+            .is_empty()
+    );
+    assert_eq!(
+        an_val["benchmark_scorecard"]
+            .as_array()
+            .expect("missing benchmark_scorecard array")
+            .len(),
+        5
+    );
+
+    // 3. POST /api/blazar-neutrino/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/blazar-neutrino/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "txs0506_056" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/blazar-neutrino/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(
+            &format!("POST /api/blazar-neutrino/export ({fmt})"),
+            &ex_val,
+            "$",
+        );
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("blazar-neutrino export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty blazar-neutrino export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "blazar-neutrino export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "blazar-neutrino export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave64b_pdr_astrochem_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave64b_pdr_astrochem");
+
+    // 1. GET /api/pdr/benchmarks -> HTTP 200, 5 presets, ALMA/Herschel obs, 3 SLED templates & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/pdr/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/pdr/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/pdr/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("pdr benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert_eq!(
+        bm_val["sled_templates"]
+            .as_array()
+            .expect("pdr benchmarks missing sled_templates")
+            .len(),
+        3
+    );
+    assert!(
+        bm_val["obs_benchmarks"]
+            .as_array()
+            .expect("pdr benchmarks missing obs_benchmarks")
+            .len()
+            >= 8
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("pdr benchmarks missing bibtex_refs")
+            .len()
+            >= 8
+    );
+
+    // 2. POST /api/pdr/analyze -> finite alpha_co, co_dark_h2_fraction, co_j_peak,
+    //    non-empty depth stratification & 10-transition CO SLED, zero NaN/Inf
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/pdr/analyze",
+        Some(json!({ "preset": "orion_bar_pdr" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/pdr/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/pdr/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let alpha_co = an_val["alpha_co"].as_f64().expect("missing alpha_co");
+    let co_dark_h2_fraction = an_val["co_dark_h2_fraction"]
+        .as_f64()
+        .expect("missing co_dark_h2_fraction");
+    let j_peak = an_val["co_j_peak"].as_u64().expect("missing co_j_peak");
+
+    assert!(
+        alpha_co.is_finite() && alpha_co > 0.0,
+        "unexpected alpha_co={alpha_co}"
+    );
+    assert!(
+        co_dark_h2_fraction.is_finite() && (0.0..=1.0).contains(&co_dark_h2_fraction),
+        "unexpected co_dark_h2_fraction={co_dark_h2_fraction}"
+    );
+    assert!(
+        (1..=10).contains(&j_peak),
+        "unexpected CO SLED co_j_peak={j_peak}"
+    );
+
+    let slabs = an_val["slabs"].as_array().expect("missing slabs array");
+    let co_sled = an_val["co_sled"].as_array().expect("missing co_sled array");
+    assert!(
+        !slabs.is_empty(),
+        "POST /api/pdr/analyze returned empty depth stratification slabs"
+    );
+    assert_eq!(
+        co_sled.len(),
+        10,
+        "expected 10-transition CO SLED (J=1-0..10-9), got {}",
+        co_sled.len()
+    );
+    for (idx, slab) in slabs.iter().enumerate() {
+        let av = slab["av_mag"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("slabs[{idx}].av_mag missing"));
+        let t_gas = slab["t_gas_k"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("slabs[{idx}].t_gas_k missing"));
+        let f_h2 = slab["f_h2"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("slabs[{idx}].f_h2 missing"));
+        let f_co = slab["f_co"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("slabs[{idx}].f_co missing"));
+        assert!(av.is_finite() && av > 0.0, "invalid slabs[{idx}].av_mag={av}");
+        assert!(t_gas.is_finite() && t_gas > 0.0, "invalid slabs[{idx}].t_gas_k={t_gas}");
+        assert!(f_h2.is_finite() && (0.0..=1.0001).contains(&f_h2), "invalid f_h2={f_h2}");
+        assert!(f_co.is_finite() && (0.0..=1.0001).contains(&f_co), "invalid f_co={f_co}");
+    }
+    for (idx, tr) in co_sled.iter().enumerate() {
+        let j_upper = tr["j_upper"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("co_sled[{idx}].j_upper missing"));
+        let intensity = tr["intensity_w_m2_sr"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("co_sled[{idx}].intensity_w_m2_sr missing"));
+        let t_ex = tr["t_ex_k"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("co_sled[{idx}].t_ex_k missing"));
+        assert_eq!(j_upper, (idx + 1) as u64);
+        assert!(intensity.is_finite() && intensity >= 0.0, "invalid intensity={intensity}");
+        assert!(t_ex.is_finite() && t_ex > 0.0, "invalid t_ex_k={t_ex}");
+    }
+    assert_eq!(
+        an_val["benchmark_scorecard"]
+            .as_array()
+            .expect("missing benchmark_scorecard array")
+            .len(),
+        5
+    );
+
+    // 3. POST /api/pdr/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/pdr/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "orion_bar_pdr" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/pdr/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/pdr/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("pdr export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty pdr export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "pdr export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "pdr export missing filename for {fmt}"
         );
     }
 
