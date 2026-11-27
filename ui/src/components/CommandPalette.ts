@@ -122,6 +122,7 @@ export interface CommandPaletteActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenDustPolarization?: () => void;
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
@@ -411,6 +412,15 @@ export class CommandPalette {
       'mhd magnetic field topology lic line integral convolution drapery rk4 streamlines helicity turbulence power spectrum kolmogorov burgers helmholtz solenoidal compressive faraday rm synthesis rm-clean rmtf rmsf brentjens de bruyn burn slab vla meerkat lofar ska plasma beta alfven mach',
       31,
       () => this.extraActions.onOpenMhdTopology?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Dust Polarization, Zeeman B_LOS & ALMA / Planck / SOFIA Studio',
+      'Thermal dust Stokes I/Q/U drapery, HRO xi(N_H), RAT depolarization, DCF vs ST21 & Crutcher (2012) Zeeman plane',
+      'dust polarization polarimetry stokes i q u alma band 6 band 7 planck 353 ghz sofia hawc jcmt pol2 pol-2 bistro zeeman b_los crutcher 2012 hro histogram relative orientations soler rat radiative torque depolarization dcf davis chandrasekhar fermi skalidis tassis st21 magnetic field orion starforge fire2',
+      31,
+      () => this.extraActions.onOpenDustPolarization?.(),
     );
     this.pushItem(
       items,
