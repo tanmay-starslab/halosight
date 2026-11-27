@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { decodeSvoBrickBufferCore, decodeVolumeBufferCore } from '../volumeDecodeCore';
+
+function buildCgs3Header(opts: {
+  dim: number;
+  dtype: 'f32' | 'u8';
+  minVal: number;
+  maxVal: number;
+  version?: number;
+}): ArrayBuffer {
+  const header = new ArrayBuffer(32);
+  const bytes = new Uint8Array(header);
+  bytes[0] = 0x43; // 'C'
+  bytes[1] = 0x47; // 'G'
+  bytes[2] = 0x53; // 'S'
+  bytes[3] = 0x33; // '3'
+  const dv = new DataView(header);
+  dv.setUint32(4, opts.version ?? 1, true);
+  dv.setUint32(8, opts.dim, true);
+  dv.setUint32(12, opts.dim, true);
+  dv.setUint32(16, opts.dim, true);
+  dv.setUint32(20, opts.dtype === 'u8' ? 1 : 0, true);
+  dv.setFloat32(24, opts.minVal, true);
+  dv.setFloat32(28, opts.maxVal, true);
+  return header;
+}
+
+function concatBuffers(...parts: ArrayBuffer[]): ArrayBuffer {
+  const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(new Uint8Array(part), offset);
+    offset += part.byteLength;
+  }
+  return out.buffer;
+}
+
+function sumUint32(arr: Uint32Array): number {
+  let total = 0;
+  for (let i = 0; i < arr.length; i++) total += arr[i];
+  return total;
+}
+
+describe('volumeDecodeCore', () => {
+  it('decodes a single-level raw Float32 cube with min/max normalization, histogram, and u8 LUT', () => {
+    const dim = 4;
+    const count = dim * dim * dim;
+    const raw = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      raw[i] = -6.0 + (i / (count - 1)) * 8.0; // log-density range [-6, +2]
+    }
+
+    const res = decodeVolumeBufferCore(raw.buffer, {
+      levelCount: 1,
+      encoding: 'f32',
+      packUint8: true,
+      histogramBins: 16,
+    });
+
+    assert.equal(res.hasCgs3Header, false);
+    assert.equal(res.levelCount, 1);
+    assert.equal(res.dim, dim);
+    assert.equal(res.levels.length, 1);
+    assert.equal(res.totalBytes, count * 4);
+    assert.ok(res.decodeMs > 0);
+
+    const lv = res.levels[0];
+    assert.equal(lv.dim, dim);
+    assert.equal(lv.finiteCount, count);
+    assert.ok(Math.abs(lv.minVal - -6.0) < 1e-5);
+    assert.ok(Math.abs(lv.maxVal - 2.0) < 1e-5);
+    assert.equal(lv.data.length, count);
+    assert.ok(Math.abs(lv.data[0] - 0.0) < 1e-6);
+    assert.ok(Math.abs(lv.data[count - 1] - 1.0) < 1e-6);
+    assert.ok(lv.packedU8 !== null);
+    assert.equal(lv.packedU8[0], 0);
+    assert.equal(lv.packedU8[count - 1], 255);
+    assert.equal(lv.histogram.length, 16);
+    assert.equal(sumUint32(lv.histogram), count);
+  });
+
+  it('decodes a 3-level nested L0|L1|L2 Float32 cube with independent per-level ranges', () => {
+    const dim = 3;
+    const perLevel = dim * dim * dim;
+    const raw = new Float32Array(perLevel * 3);
+    for (let lv = 0; lv < 3; lv++) {
+      const baseMin = -10 + lv * 5;
+      for (let i = 0; i < perLevel; i++) {
+        raw[lv * perLevel + i] = baseMin + i * 0.25;
+      }
+    }
+
+    const res = decodeVolumeBufferCore(raw.buffer, {
+      levelCount: 3,
+      encoding: 'f32',
+      histogramBins: 8,
+    });
+
+    assert.equal(res.hasCgs3Header, false);
+    assert.equal(res.levelCount, 3);
+    assert.equal(res.dim, dim);
+    assert.equal(res.levels.length, 3);
+
+    for (let lv = 0; lv < 3; lv++) {
+      const expectedMin = -10 + lv * 5;
+      const expectedMax = expectedMin + (perLevel - 1) * 0.25;
+      assert.ok(Math.abs(res.levels[lv].minVal - expectedMin) < 1e-5);
+      assert.ok(Math.abs(res.levels[lv].maxVal - expectedMax) < 1e-5);
+      assert.equal(res.levels[lv].packedU8, null);
+      assert.equal(sumUint32(res.levels[lv].histogram), perLevel);
+      assert.ok(Math.abs(res.levels[lv].data[0]) < 1e-6);
+      assert.ok(Math.abs(res.levels[lv].data[perLevel - 1] - 1.0) < 1e-6);
+    }
+  });
+
+  it('decodes CGS3-headered u8 and f32 cubes while honoring header metadata', () => {
+    const dim = 4;
+    const perLevel = dim * dim * dim;
+
+    // 3-level CGS3 u8 cube
+    const u8Payload = new Uint8Array(perLevel * 3);
+    for (let i = 0; i < u8Payload.length; i++) {
+      u8Payload[i] = i % 256;
+    }
+    const u8Header = buildCgs3Header({ dim, dtype: 'u8', minVal: -7.5, maxVal: 1.25 });
+    const u8Buf = concatBuffers(u8Header, u8Payload.buffer);
+
+    const u8Res = decodeVolumeBufferCore(u8Buf, {
+      levelCount: 3,
+      packUint8: true,
+      histogramBins: 32,
+    });
+
+    assert.equal(u8Res.hasCgs3Header, true);
+    assert.equal(u8Res.dim, dim);
+    assert.equal(u8Res.levelCount, 3);
+    assert.equal(u8Res.levels.length, 3);
+    assert.ok(Math.abs(u8Res.levels[0].minVal - -7.5) < 1e-5);
+    assert.ok(Math.abs(u8Res.levels[0].maxVal - 1.25) < 1e-5);
+    assert.ok(u8Res.levels[0].packedU8 !== null);
+    assert.equal(u8Res.levels[0].packedU8[10], 10);
+    assert.ok(Math.abs(u8Res.levels[0].data[10] - 10 / 255) < 1e-6);
+    assert.equal(sumUint32(u8Res.levels[2].histogram), perLevel);
+
+    // Single-level CGS3 f32 cube
+    const f32Payload = new Float32Array(perLevel);
+    f32Payload.fill(4.5);
+    f32Payload[0] = 2.5;
+    f32Payload[perLevel - 1] = 6.5;
+    const f32Header = buildCgs3Header({ dim, dtype: 'f32', minVal: 2.5, maxVal: 6.5 });
+    const f32Res = decodeVolumeBufferCore(concatBuffers(f32Header, f32Payload.buffer));
+
+    assert.equal(f32Res.hasCgs3Header, true);
+    assert.equal(f32Res.dim, dim);
+    assert.ok(Math.abs(f32Res.levels[0].data[0] - 0.0) < 1e-6);
+    assert.ok(Math.abs(f32Res.levels[0].data[1] - 0.5) < 1e-6);
+    assert.ok(Math.abs(f32Res.levels[0].data[perLevel - 1] - 1.0) < 1e-6);
+  });
+
+  it('scales physical emission cubes by 1e25 and zeroes non-positive or NaN voxels', () => {
+    const dim = 2;
+    const raw = new Float32Array([1e-25, 4e-25, 0, -2e-25, Number.NaN, Number.POSITIVE_INFINITY, 2e-25, 8e-25]);
+
+    const res = decodeVolumeBufferCore(raw.buffer, {
+      isEmission: true,
+      packUint8: true,
+      histogramBins: 8,
+    });
+
+    const lv = res.levels[0];
+    assert.equal(res.dim, dim);
+    assert.equal(lv.finiteCount, 6);
+    assert.ok(Math.abs(lv.data[0] - 1.0) < 1e-5);
+    assert.ok(Math.abs(lv.data[1] - 4.0) < 1e-5);
+    assert.equal(lv.data[2], 0);
+    assert.equal(lv.data[3], 0);
+    assert.equal(lv.data[4], 0);
+    assert.equal(lv.data[5], 0);
+    assert.ok(Math.abs(lv.data[7] - 8.0) < 1e-5);
+    assert.ok(lv.packedU8 !== null);
+    assert.equal(lv.packedU8[4], 0);
+    assert.equal(sumUint32(lv.histogram), 8);
+  });
+
+  it('handles all-NaN f32 cubes safely with finite [0, 1] fallback range', () => {
+    const raw = new Float32Array(8).fill(Number.NaN);
+    const res = decodeVolumeBufferCore(raw.buffer);
+    const lv = res.levels[0];
+    assert.equal(lv.finiteCount, 0);
+    assert.equal(lv.minVal, 0);
+    assert.equal(lv.maxVal, 1);
+    for (let i = 0; i < lv.data.length; i++) {
+      assert.equal(lv.data[i], 0);
+    }
+  });
+
+  it('unpacks SVO ghost-apron quantized bricks with occupancy count and normalized voxels', () => {
+    const paddedDim = 4; // 64 voxels including 1-voxel ghost apron
+    const expected = paddedDim * paddedDim * paddedDim;
+    const brick = new Uint8Array(expected);
+    brick[0] = 0;
+    brick[1] = 0;
+    brick[2] = 128;
+    brick[3] = 255;
+    for (let i = 4; i < expected; i++) {
+      brick[i] = i % 2 === 0 ? 64 : 0;
+    }
+
+    const decoded = decodeSvoBrickBufferCore(brick.buffer, {
+      paddedDim,
+      minVal: -8.0,
+      maxVal: -1.0,
+      histogramBins: 16,
+    });
+
+    assert.equal(decoded.paddedDim, paddedDim);
+    assert.equal(decoded.normalizedF32.length, expected);
+    assert.equal(decoded.quantizedU8.length, expected);
+    assert.equal(decoded.minVal, -8.0);
+    assert.equal(decoded.maxVal, -1.0);
+    assert.equal(decoded.quantizedU8[2], 128);
+    assert.ok(Math.abs(decoded.normalizedF32[2] - 128 / 255) < 1e-6);
+    assert.ok(Math.abs(decoded.normalizedF32[3] - 1.0) < 1e-6);
+    // Non-empty voxels: indices 2, 3, plus 30 even indices in [4..63] = 32
+    assert.equal(decoded.nonEmptyVoxels, 32);
+    assert.equal(sumUint32(decoded.histogram), expected);
+
+    // Non-finite min/max options fall back safely
+    const fallback = decodeSvoBrickBufferCore(brick.buffer, {
+      paddedDim,
+      minVal: Number.NaN,
+      maxVal: Number.POSITIVE_INFINITY,
+    });
+    assert.equal(fallback.minVal, 0);
+    assert.equal(fallback.maxVal, 1);
+  });
+
+  it('rejects corrupt, misaligned, and truncated f32/u8/CGS3 payloads', () => {
+    // Non-4-byte-aligned f32 buffer
+    assert.throws(
+      () => decodeVolumeBufferCore(new ArrayBuffer(13), { encoding: 'f32' }),
+      /not 4-byte aligned/,
+    );
+
+    // Non-cubic / truncated f32 payload (10 floats != N^3)
+    assert.throws(
+      () => decodeVolumeBufferCore(new Float32Array(10).buffer, { encoding: 'f32' }),
+      /Invalid f32 volume buffer length/,
+    );
+
+    // Truncated u8 payload (too small for dim >= 2)
+    assert.throws(
+      () => decodeVolumeBufferCore(new Uint8Array(3).buffer, { encoding: 'u8' }),
+      /Invalid u8 volume buffer length/,
+    );
+
+    // CGS3 header claiming dim=4 (64 bytes) but payload truncated to 12 bytes
+    const header = buildCgs3Header({ dim: 4, dtype: 'u8', minVal: 0, maxVal: 1 });
+    const truncated = concatBuffers(header, new Uint8Array(12).buffer);
+    assert.throws(() => decodeVolumeBufferCore(truncated), /Invalid u8 volume buffer length/);
+  });
+});

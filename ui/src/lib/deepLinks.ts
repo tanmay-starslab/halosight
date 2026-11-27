@@ -1,0 +1,236 @@
+/**
+ * Pure URL deep-link parameter validation and formatting helpers for Cosmic Gas Studio.
+ *
+ * Covers the Wave 60C query contract (`?mode=&theme=&dataset=&layer=&palette=&lab=&preset=`)
+ * shared across studio hydration and reproducible `.cgsproj.json` project bundles.
+ */
+
+import type { ColormapId, FieldId, ThemeMode, UiMode } from '../types';
+
+export type DeepLinkExplorerLayerId =
+  | 'density'
+  | 'temperature'
+  | 'starlight'
+  | 'metals'
+  | 'velocity'
+  | 'magnetic';
+
+export const VALID_DEEP_LINK_MODES: ReadonlySet<UiMode> = new Set(['explorer', 'research']);
+
+export const VALID_DEEP_LINK_THEMES: ReadonlySet<ThemeMode> = new Set(['dark', 'light']);
+
+export const VALID_DEEP_LINK_EXPLORER_LAYERS: ReadonlySet<DeepLinkExplorerLayerId> = new Set([
+  'density',
+  'temperature',
+  'starlight',
+  'metals',
+  'velocity',
+  'magnetic',
+]);
+
+export const VALID_DEEP_LINK_FIELD_LAYERS: ReadonlyArray<FieldId> = [
+  'nH',
+  'T',
+  'Z',
+  'Pth',
+  'K',
+  'EM',
+  'tcool',
+  'Mach',
+  'HI',
+  'MgII',
+  'CIV',
+  'OVI',
+  'NeVIII',
+  'OVII',
+  'OVIII',
+];
+
+export const VALID_DEEP_LINK_PALETTES: ReadonlySet<ColormapId> = new Set([
+  'inferno',
+  'viridis',
+  'plasma',
+  'magma',
+  'cividis',
+  'tng_dusk',
+  'ice',
+  'coolwarm',
+  'grayscale',
+]);
+
+const FIELD_BY_LOWER = new Map<string, FieldId>(
+  VALID_DEEP_LINK_FIELD_LAYERS.map((field) => [field.toLowerCase(), field]),
+);
+
+const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
+  'scale-ladder': 'scale-ladder',
+  scaleladder: 'scale-ladder',
+  'project-bundler': 'project-bundler',
+  'project-bundle': 'project-bundler',
+  projectbundle: 'project-bundler',
+  projects: 'project-bundler',
+  reionization: 'reionization',
+  'cosmic-dawn': 'reionization',
+  'exoplanet-spec': 'exoplanet-spec',
+  exoplanet: 'exoplanet-spec',
+  'lss-bao': 'lss-bao',
+  lss: 'lss-bao',
+  'neutron-star': 'neutron-star',
+  neutronstar: 'neutron-star',
+  tov: 'neutron-star',
+  'stellar-evo': 'stellar-evo',
+  stellarevo: 'stellar-evo',
+  isochrone: 'stellar-evo',
+  'starforge-gmc': 'starforge-gmc',
+  starforge: 'starforge-gmc',
+  'outflows-lab': 'outflows-lab',
+  outflows: 'outflows-lab',
+  'adaptive-lod': 'adaptive-lod',
+  svo: 'adaptive-lod',
+  'bayesian-lab': 'bayesian-lab',
+  bayesian: 'bayesian-lab',
+  'voigt-lab': 'voigt-lab',
+  voigt: 'voigt-lab',
+  'agn-smbh': 'agn-smbh',
+  agn: 'agn-smbh',
+  'gw-smbh': 'gw-smbh',
+  gw: 'gw-smbh',
+  'proto-disk': 'proto-disk',
+  protodisk: 'proto-disk',
+  transients: 'transients',
+  'xrism-sz': 'xrism-sz',
+  xrism: 'xrism-sz',
+  'dust-polarization': 'dust-polarization',
+  'dust-pol': 'dust-polarization',
+  'mhd-topology': 'mhd-topology',
+  mhd: 'mhd-topology',
+  'frb-tomography': 'frb-tomography',
+  frb: 'frb-tomography',
+  'workflow-workbench': 'workflow-workbench',
+  workflows: 'workflow-workbench',
+  'disk-ism': 'disk-ism',
+  'mock-sps': 'mock-sps',
+  lensing: 'lensing',
+  'lensing-phase-space': 'lensing',
+  'igm-eor': 'igm-eor',
+  'dm-halos': 'dm-halos',
+  'dm-halo-lab': 'dm-halos',
+  substructure: 'substructure',
+  'substructure-lab': 'substructure',
+  'cosmic-rays': 'cosmic-rays',
+  'chem-evo': 'chem-evo',
+  'ml-phase-space': 'ml-phase-space',
+  'blind-finder': 'blind-finder',
+  'lya-mcrt': 'lya-mcrt',
+  'multisim-compare': 'multisim-compare',
+};
+
+export interface ParsedDeepLinkParams {
+  mode?: UiMode;
+  theme?: ThemeMode;
+  dataset?: string;
+  layer?: DeepLinkExplorerLayerId | FieldId;
+  palette?: ColormapId;
+  lab?: string;
+  preset?: string;
+}
+
+/** Normalize a lab deep-link identifier (or alias) to its canonical slug, or null if unsupported. */
+export function normalizeDeepLinkLabId(rawLab: string | null | undefined): string | null {
+  const key = (rawLab ?? '').trim().toLowerCase();
+  if (!key) return null;
+  return LAB_ALIAS_MAP[key] ?? null;
+}
+
+/** Validate a `?layer=` / `?field=` parameter against Explorer layers and Research physical fields. */
+export function normalizeDeepLinkLayer(
+  rawLayer: string | null | undefined,
+): DeepLinkExplorerLayerId | FieldId | null {
+  const clean = (rawLayer ?? '').trim();
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  if (VALID_DEEP_LINK_EXPLORER_LAYERS.has(lower as DeepLinkExplorerLayerId)) {
+    return lower as DeepLinkExplorerLayerId;
+  }
+  return FIELD_BY_LOWER.get(lower) ?? null;
+}
+
+/**
+ * Parse and validate deep-link URL query parameters (`?mode=&theme=&dataset=&layer=&palette=&lab=&preset=`).
+ * Unknown or malformed enum values are omitted cleanly rather than throwing.
+ */
+export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
+  const cleaned = search.trim().replace(/^\?/, '');
+  if (!cleaned) return {};
+
+  const params = new URLSearchParams(cleaned);
+  const out: ParsedDeepLinkParams = {};
+
+  const rawMode = (params.get('mode') ?? params.get('uiMode') ?? '').trim().toLowerCase();
+  if (VALID_DEEP_LINK_MODES.has(rawMode as UiMode)) {
+    out.mode = rawMode as UiMode;
+  }
+
+  const rawTheme = (params.get('theme') ?? '').trim().toLowerCase();
+  if (VALID_DEEP_LINK_THEMES.has(rawTheme as ThemeMode)) {
+    out.theme = rawTheme as ThemeMode;
+  }
+
+  const rawDataset = (params.get('dataset') ?? params.get('obj') ?? '').trim();
+  if (rawDataset && /^[A-Za-z0-9._:/-]+$/.test(rawDataset)) {
+    out.dataset = rawDataset;
+  }
+
+  const layer = normalizeDeepLinkLayer(params.get('layer') ?? params.get('field'));
+  if (layer) {
+    out.layer = layer;
+  }
+
+  const rawPalette = (params.get('palette') ?? params.get('colormap') ?? '').trim().toLowerCase();
+  if (VALID_DEEP_LINK_PALETTES.has(rawPalette as ColormapId)) {
+    out.palette = rawPalette as ColormapId;
+  }
+
+  const lab = normalizeDeepLinkLabId(params.get('lab'));
+  if (lab) {
+    out.lab = lab;
+    const rawPreset = (params.get('preset') ?? '').trim();
+    if (rawPreset && /^[A-Za-z0-9._-]+$/.test(rawPreset)) {
+      out.preset = rawPreset;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Format validated deep-link parameters into a canonical `?mode=...` query string.
+ */
+export function formatDeepLinkQuery(input: ParsedDeepLinkParams): string {
+  const sp = new URLSearchParams();
+  if (input.mode && VALID_DEEP_LINK_MODES.has(input.mode)) {
+    sp.set('mode', input.mode);
+  }
+  if (input.theme && VALID_DEEP_LINK_THEMES.has(input.theme)) {
+    sp.set('theme', input.theme);
+  }
+  const layer = normalizeDeepLinkLayer(input.layer);
+  if (layer) {
+    sp.set('layer', layer);
+  }
+  if (input.palette && VALID_DEEP_LINK_PALETTES.has(input.palette)) {
+    sp.set('palette', input.palette);
+  }
+  if (input.dataset && /^[A-Za-z0-9._:/-]+$/.test(input.dataset.trim())) {
+    sp.set('dataset', input.dataset.trim());
+  }
+  const lab = normalizeDeepLinkLabId(input.lab);
+  if (lab) {
+    sp.set('lab', lab);
+    if (input.preset && /^[A-Za-z0-9._-]+$/.test(input.preset.trim())) {
+      sp.set('preset', input.preset.trim());
+    }
+  }
+  const serialized = sp.toString();
+  return serialized ? `?${serialized}` : '';
+}
