@@ -15,6 +15,7 @@ pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;
 pub mod exoplanet_api;
+pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;

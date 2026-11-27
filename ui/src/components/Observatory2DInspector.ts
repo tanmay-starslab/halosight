@@ -1565,6 +1565,7 @@ export class Observatory2DInspector {
         <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" title="Toggle Planck18 physical WCS grid, kpc/arcsec scalebar, and N/E compass">WCS Grid</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" title="Freeze X/Y cursor profile as gold reference (hotkey F)">Freeze (F)</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 title="Import or Export SAOImage DS9 v4.1 .reg region files">DS9 .reg</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-export-fits title="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy)">Export FITS (WCS)</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-clear title="Clear drawn regions">Clear</button>
       </div>
 
@@ -1750,6 +1751,12 @@ export class Observatory2DInspector {
     this.toolbarEl.querySelector('[data-obs2d-ds9]')?.addEventListener('click', () => {
       uisfx.play('click');
       void this.openDs9Dialog();
+    });
+
+    const exportFitsBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-export-fits]');
+    exportFitsBtn?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.exportActiveMapFits(exportFitsBtn);
     });
 
     this.toolbarEl.querySelector('[data-obs2d-clear]')?.addEventListener('click', () => {
@@ -2319,6 +2326,67 @@ export class Observatory2DInspector {
     ctx.textBaseline = 'middle';
     ctx.fillText(`v_rot centroid (${this.lastPvUnit || 'flux'})`, padL + 10, padT + 12.5);
     void this.lastPvCubeName;
+  }
+
+  private async exportActiveMapFits(btn: HTMLButtonElement): Promise<void> {
+    const map = this.opts.getActiveMap();
+    if (!map || map.width <= 0 || map.height <= 0) {
+      this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting FITS');
+      return;
+    }
+
+    const prevLabel = btn.textContent || 'Export FITS (WCS)';
+    btn.disabled = true;
+    btn.textContent = 'Exporting FITS...';
+
+    try {
+      const payloadVals = new Array<number | null>(map.width * map.height);
+      for (let i = 0; i < payloadVals.length; i++) {
+        const v = map.values[i];
+        payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+      }
+
+      const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          field: map.label || this.opts.scopeId,
+          object_label: map.label || `CGS-${this.opts.scopeId}`,
+          bunit: map.unit || 'dimensionless',
+          nx: map.width,
+          ny: map.height,
+          half_extent_kpc: map.halfExtentKpc,
+          redshift: map.redshift,
+          values: payloadVals,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+      const blob = await res.blob();
+      const slug = (map.label || this.opts.scopeId)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 28) || 'map';
+      const filename = `cgs_${slug}_2d.fits`;
+      const url = URL.createObjectURL(new Blob([blob], { type: 'application/fits' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+
+      const shape = res.headers.get('x-cgs-fits-shape') || `${map.width}x${map.height}`;
+      this.opts.onNotify?.('Exported 2D FITS (WCS)', `${filename} (${shape})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('FITS export failed', msg);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
   }
 
   private async openDs9Dialog(): Promise<void> {

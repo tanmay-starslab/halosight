@@ -1,0 +1,1612 @@
+//! Pure-Rust Standards-Compliant FITS 4.0 (NASA/GSFC) 2D Image & 3D Datacube WCS Exporter.
+//!
+//! Zero external FITS C dependencies (no `cfitsio`). Produces strict FITS 4.0 Primary HDUs and
+//! optional `IMAGE` extensions compatible with **SAOImageDS9**, **CARTA**, and **Astropy**
+//! (`astropy.io.fits` / `astropy.wcs.WCS`):
+//!
+//! - Exact 80-byte printable ASCII header cards (`KEYWORD = VALUE / COMMENT`), with proper
+//!   single-quote escaping (`''`), 8-character minimum padded strings, right-aligned logical
+//!   (`T`/`F`), integer, and IEEE floating-point fixed-format values, multi-card `COMMENT` and
+//!   `HISTORY` provenance wrapping, terminated by `END` and space-padded (`0x20`) to an exact
+//!   multiple of **2880 bytes**.
+//! - Exact big-endian IEEE-754 single-precision (`BITPIX = -32`) pixel/voxel payload in FITS
+//!   Fortran order (`x` fastest: `idx = x + nx * (y + ny * z)`), null-padded (`0x00`) to an exact
+//!   multiple of **2880 bytes**.
+//! - Pure-Rust round-trip validator (`inspect_fits_header` and `read_fits_f32_pixels`) verifying
+//!   block alignment, header syntax, WCS cards, and payload integrity.
+
+use crate::ionization::{ion_number_density, IonId};
+use crate::snapshot::{GasSnapshot, SimFormat};
+use crate::volume::{evaluate_cell_field, VolumeField};
+use crate::xray::{cell_volume_kpc3, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM, XRAY_T_MIN_K};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// Standard FITS 4.0 logical block size in bytes.
+pub const FITS_BLOCK_BYTES: usize = 2880;
+/// Standard FITS 4.0 header card length in bytes.
+pub const FITS_CARD_BYTES: usize = 80;
+/// Number of 80-byte cards per 2880-byte header block.
+pub const FITS_CARDS_PER_BLOCK: usize = FITS_BLOCK_BYTES / FITS_CARD_BYTES;
+/// Default originator string for `ORIGIN` header card.
+pub const FITS_DEFAULT_ORIGIN: &str = "Cosmic Gas Studio";
+
+/// Physical WCS & astrophysical provenance metadata for FITS 4.0 2D images and 3D cubes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitsWcsMetadata {
+    /// Target object / halo / cluster identifier (`OBJECT` card).
+    pub object: String,
+    /// Originating software (`ORIGIN` card, defaults to `"Cosmic Gas Studio"`).
+    pub origin: String,
+    /// Physical pixel / voxel brightness or quantity unit (`BUNIT` card).
+    pub bunit: String,
+    /// Axis coordinate types (`CTYPE1`, `CTYPE2`, `CTYPE3`), e.g. `["X-KPC", "Y-KPC", "Z-KPC"]`
+    /// or `["RA---TAN", "DEC--TAN", "VRAD"]`.
+    pub ctype: [String; 3],
+    /// Reference pixel coordinates (1-indexed FITS convention: `CRPIX1`, `CRPIX2`, `CRPIX3`).
+    pub crpix: [f64; 3],
+    /// World coordinate values at reference pixel (`CRVAL1`, `CRVAL2`, `CRVAL3`).
+    pub crval: [f64; 3],
+    /// World coordinate pixel increments (`CDELT1`, `CDELT2`, `CDELT3`).
+    pub cdelt: [f64; 3],
+    /// Physical coordinate units (`CUNIT1`, `CUNIT2`, `CUNIT3`), e.g. `["kpc", "kpc", "kpc"]`
+    /// or `["deg", "deg", "km/s"]`.
+    pub cunit: [String; 3],
+    /// Cosmological redshift (`REDSHIFT` card).
+    pub redshift: Option<f64>,
+    /// Simulation code / dataset identifier (`SIMCODE` card, e.g. `"AREPO/IllustrisTNG"`).
+    pub simcode: Option<String>,
+    /// Physical field or layer identifier (`LAYER` card, e.g. `"nH"`, `"OVI"`, `"Xray"`).
+    pub layer: Option<String>,
+    /// Optional explicit `DATAMIN` override (auto-computed NaN-safely from finite data if `None`).
+    pub datamin: Option<f64>,
+    /// Optional explicit `DATAMAX` override (auto-computed NaN-safely from finite data if `None`).
+    pub datamax: Option<f64>,
+    /// Optional free-form `COMMENT` cards (automatically wrapped across 72-char cards).
+    pub comments: Vec<String>,
+    /// Optional provenance `HISTORY` cards (automatically wrapped across 72-char cards).
+    pub history: Vec<String>,
+}
+
+impl Default for FitsWcsMetadata {
+    fn default() -> Self {
+        Self {
+            object: "CGS-Snapshot".to_string(),
+            origin: FITS_DEFAULT_ORIGIN.to_string(),
+            bunit: "dimensionless".to_string(),
+            ctype: [
+                "X-KPC".to_string(),
+                "Y-KPC".to_string(),
+                "Z-KPC".to_string(),
+            ],
+            crpix: [1.0, 1.0, 1.0],
+            crval: [0.0, 0.0, 0.0],
+            cdelt: [1.0, 1.0, 1.0],
+            cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
+            redshift: Some(0.0),
+            simcode: Some("CGS".to_string()),
+            layer: Some("nH".to_string()),
+            datamin: None,
+            datamax: None,
+            comments: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl FitsWcsMetadata {
+    /// Construct centered physical Cartesian kpc WCS metadata for a 2D projected map.
+    #[allow(clippy::too_many_arguments)]
+    pub fn physical_kpc_2d(
+        object: impl Into<String>,
+        layer: impl Into<String>,
+        bunit: impl Into<String>,
+        simcode: impl Into<String>,
+        nx: usize,
+        ny: usize,
+        half_extent_x_kpc: f64,
+        half_extent_y_kpc: f64,
+        center_xy_kpc: [f64; 2],
+        axis_labels: [&str; 2],
+        redshift: f64,
+    ) -> Self {
+        let dx = if nx > 0 {
+            (2.0 * half_extent_x_kpc.max(1e-6)) / (nx as f64)
+        } else {
+            1.0
+        };
+        let dy = if ny > 0 {
+            (2.0 * half_extent_y_kpc.max(1e-6)) / (ny as f64)
+        } else {
+            1.0
+        };
+        Self {
+            object: object.into(),
+            origin: FITS_DEFAULT_ORIGIN.to_string(),
+            bunit: bunit.into(),
+            ctype: [
+                axis_labels[0].to_string(),
+                axis_labels[1].to_string(),
+                "Z-KPC".to_string(),
+            ],
+            crpix: [(nx as f64 + 1.0) * 0.5, (ny as f64 + 1.0) * 0.5, 1.0],
+            crval: [center_xy_kpc[0], center_xy_kpc[1], 0.0],
+            cdelt: [dx, dy, 1.0],
+            cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
+            redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
+            simcode: Some(simcode.into()),
+            layer: Some(layer.into()),
+            datamin: None,
+            datamax: None,
+            comments: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    /// Construct centered physical Cartesian kpc WCS metadata for a 3D datacube.
+    #[allow(clippy::too_many_arguments)]
+    pub fn physical_kpc_3d(
+        object: impl Into<String>,
+        layer: impl Into<String>,
+        bunit: impl Into<String>,
+        simcode: impl Into<String>,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        half_extent_kpc: f64,
+        center_kpc: [f64; 3],
+        redshift: f64,
+    ) -> Self {
+        let span = 2.0 * half_extent_kpc.max(1e-6);
+        let dx = if nx > 0 { span / (nx as f64) } else { 1.0 };
+        let dy = if ny > 0 { span / (ny as f64) } else { 1.0 };
+        let dz = if nz > 0 { span / (nz as f64) } else { 1.0 };
+        Self {
+            object: object.into(),
+            origin: FITS_DEFAULT_ORIGIN.to_string(),
+            bunit: bunit.into(),
+            ctype: [
+                "X-KPC".to_string(),
+                "Y-KPC".to_string(),
+                "Z-KPC".to_string(),
+            ],
+            crpix: [
+                (nx as f64 + 1.0) * 0.5,
+                (ny as f64 + 1.0) * 0.5,
+                (nz as f64 + 1.0) * 0.5,
+            ],
+            crval: center_kpc,
+            cdelt: [dx, dy, dz],
+            cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
+            redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
+            simcode: Some(simcode.into()),
+            layer: Some(layer.into()),
+            datamin: None,
+            datamax: None,
+            comments: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    /// Construct celestial gnomonic tangent-plane (`RA---TAN` / `DEC--TAN`) WCS metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sky_tan_2d(
+        object: impl Into<String>,
+        layer: impl Into<String>,
+        bunit: impl Into<String>,
+        nx: usize,
+        ny: usize,
+        ra_deg: f64,
+        dec_deg: f64,
+        pixel_scale_deg: f64,
+        redshift: f64,
+    ) -> Self {
+        let scale = if pixel_scale_deg.is_finite() && pixel_scale_deg > 0.0 {
+            pixel_scale_deg
+        } else {
+            1.0 / 3600.0
+        };
+        Self {
+            object: object.into(),
+            origin: FITS_DEFAULT_ORIGIN.to_string(),
+            bunit: bunit.into(),
+            ctype: [
+                "RA---TAN".to_string(),
+                "DEC--TAN".to_string(),
+                "VELO".to_string(),
+            ],
+            crpix: [(nx as f64 + 1.0) * 0.5, (ny as f64 + 1.0) * 0.5, 1.0],
+            crval: [ra_deg, dec_deg, 0.0],
+            cdelt: [-scale, scale, 1.0],
+            cunit: ["deg".to_string(), "deg".to_string(), "km/s".to_string()],
+            redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
+            simcode: Some("CGS".to_string()),
+            layer: Some(layer.into()),
+            datamin: None,
+            datamax: None,
+            comments: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+/// Summary produced by [`inspect_fits_header`] when validating a FITS 4.0 byte stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitsHeaderSummary {
+    pub simple: bool,
+    pub bitpix: i32,
+    pub naxis: usize,
+    pub axes: Vec<usize>,
+    pub extend: bool,
+    pub header_blocks: usize,
+    pub data_blocks: usize,
+    pub total_blocks: usize,
+    pub header_cards: usize,
+    pub data_offset_bytes: usize,
+    pub expected_pixel_count: usize,
+    pub object: String,
+    pub origin: String,
+    pub bunit: String,
+    pub simcode: String,
+    pub layer: String,
+    pub redshift: Option<f64>,
+    pub datamin: Option<f64>,
+    pub datamax: Option<f64>,
+    pub ctype: Vec<String>,
+    pub cunit: Vec<String>,
+    pub crpix: Vec<f64>,
+    pub crval: Vec<f64>,
+    pub cdelt: Vec<f64>,
+    pub comments: Vec<String>,
+    pub history: Vec<String>,
+}
+
+/// Sanitize a string to strict printable 7-bit ASCII (`0x20..=0x7E`) for FITS 4.0 compliance.
+fn sanitize_fits_ascii(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    for ch in raw.chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) {
+            out.push(ch);
+        } else if ch == '\t' || ch == '\n' || ch == '\r' {
+            out.push(' ');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Pad or truncate a raw card string to exactly 80 printable ASCII bytes.
+fn finalize_card(card_str: &str) -> [u8; FITS_CARD_BYTES] {
+    let mut buf = [b' '; FITS_CARD_BYTES];
+    for (i, b) in card_str.bytes().take(FITS_CARD_BYTES).enumerate() {
+        buf[i] = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
+    }
+    buf
+}
+
+/// Format an uppercase 8-character FITS keyword field (bytes 0..8).
+fn format_keyword(keyword: &str) -> String {
+    let clean: String = keyword
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(8)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    format!("{clean:<8}")
+}
+
+/// Build a FITS 4.0 logical card (`T` / `F` right-aligned at column 30).
+fn card_logical(keyword: &str, val: bool, comment: &str) -> [u8; FITS_CARD_BYTES] {
+    let kw = format_keyword(keyword);
+    let sym = if val { 'T' } else { 'F' };
+    let line = format!("{kw}= {sym:>20} / {comment}");
+    finalize_card(&line)
+}
+
+/// Build a FITS 4.0 integer card (right-aligned in columns 11..=30).
+fn card_int(keyword: &str, val: i64, comment: &str) -> [u8; FITS_CARD_BYTES] {
+    let kw = format_keyword(keyword);
+    let line = format!("{kw}= {val:>20} / {comment}");
+    finalize_card(&line)
+}
+
+/// Format an IEEE-754 floating-point number cleanly within 20 characters for FITS fixed format.
+fn format_fits_f64(val: f64) -> String {
+    let v = if val.is_finite() { val } else { 0.0 };
+    if v == 0.0 {
+        return "0.0".to_string();
+    }
+    let abs = v.abs();
+    if (1e-4..1e9).contains(&abs) {
+        let s = format!("{v:.6}");
+        let trimmed = s.trim_end_matches('0');
+        let normalized = if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_string()
+        };
+        if normalized.len() <= 20 {
+            return normalized;
+        }
+    }
+    format!("{v:.10E}")
+}
+
+/// Build a FITS 4.0 floating-point card (right-aligned in columns 11..=30).
+fn card_float(keyword: &str, val: f64, comment: &str) -> [u8; FITS_CARD_BYTES] {
+    let kw = format_keyword(keyword);
+    let num = format_fits_f64(val);
+    let line = format!("{kw}= {num:>20} / {comment}");
+    finalize_card(&line)
+}
+
+/// Build a FITS 4.0 string card (single-quoted, internal `'` escaped as `''`, min 8 chars).
+fn card_string(keyword: &str, val: &str, comment: &str) -> [u8; FITS_CARD_BYTES] {
+    let kw = format_keyword(keyword);
+    // Max content length inside quotes so `KEYWORD = '...'` never exceeds 80 bytes
+    let clean = sanitize_fits_ascii(val, 64);
+    let mut escaped = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if ch == '\'' {
+            if escaped.len() + 2 > 66 {
+                break;
+            }
+            escaped.push_str("''");
+        } else {
+            if escaped.len() + 1 > 66 {
+                break;
+            }
+            escaped.push(ch);
+        }
+    }
+    let padded = if escaped.len() < 8 {
+        format!("{escaped:<8}")
+    } else {
+        escaped
+    };
+    let quoted = format!("'{padded}'");
+    let line = if quoted.len() < 20 {
+        format!("{kw}= {quoted:<20} / {comment}")
+    } else if comment.is_empty() || kw.len() + 2 + quoted.len() + 3 >= FITS_CARD_BYTES {
+        format!("{kw}= {quoted}")
+    } else {
+        format!("{kw}= {quoted} / {comment}")
+    };
+    finalize_card(&line)
+}
+
+/// Append one or more 80-byte `COMMENT ` or `HISTORY ` cards, wrapping at 72 chars per card.
+fn push_commentary_cards(cards: &mut Vec<[u8; FITS_CARD_BYTES]>, kind: &str, text: &str) {
+    let prefix = format_keyword(kind);
+    let clean = sanitize_fits_ascii(text, 512);
+    if clean.is_empty() {
+        return;
+    }
+    let bytes = clean.as_bytes();
+    for chunk in bytes.chunks(72) {
+        let s = std::str::from_utf8(chunk).unwrap_or("");
+        let line = format!("{prefix}{s}");
+        cards.push(finalize_card(&line));
+    }
+}
+
+/// Compute NaN-safe finite `(min, max)` over an `f32` slice.
+fn finite_min_max(data: &[f32]) -> Option<(f64, f64)> {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut any = false;
+    for &v in data {
+        if v.is_finite() {
+            let vf = v as f64;
+            if vf < min_v {
+                min_v = vf;
+            }
+            if vf > max_v {
+                max_v = vf;
+            }
+            any = true;
+        }
+    }
+    if any {
+        Some((min_v, max_v))
+    } else {
+        None
+    }
+}
+
+/// Build the complete header + big-endian IEEE-754 `BITPIX = -32` data bytes for a Primary HDU
+/// or `IMAGE` extension.
+fn build_hdu_bytes(
+    data: &[f32],
+    axes: &[usize],
+    meta: &FitsWcsMetadata,
+    extname: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let naxis = axes.len();
+    if naxis != 2 && naxis != 3 {
+        return Err(format!(
+            "Unsupported FITS NAXIS={naxis}: expected 2 (image) or 3 (datacube)"
+        ));
+    }
+    let mut expected_len: usize = 1;
+    for (idx, &dim) in axes.iter().enumerate() {
+        if dim == 0 {
+            return Err(format!(
+                "Invalid FITS axis dimension NAXIS{} = 0 (must be >= 1)",
+                idx + 1
+            ));
+        }
+        expected_len = expected_len
+            .checked_mul(dim)
+            .ok_or_else(|| "FITS axis dimensions overflow usize".to_string())?;
+    }
+    if data.len() != expected_len {
+        return Err(format!(
+            "FITS data length mismatch: got {} elements, expected {} for shape {:?}",
+            data.len(),
+            expected_len,
+            axes
+        ));
+    }
+
+    let mut cards: Vec<[u8; FITS_CARD_BYTES]> = Vec::with_capacity(32 + meta.comments.len() + meta.history.len());
+
+    if let Some(ext) = extname {
+        cards.push(card_string("XTENSION", "IMAGE", "FITS 4.0 IMAGE extension"));
+        cards.push(card_int("BITPIX", -32, "IEEE-754 32-bit floating point"));
+        cards.push(card_int("NAXIS", naxis as i64, "Number of data array dimensions"));
+        for (i, &dim) in axes.iter().enumerate() {
+            cards.push(card_int(
+                &format!("NAXIS{}", i + 1),
+                dim as i64,
+                &format!("Length of data axis {}", i + 1),
+            ));
+        }
+        cards.push(card_int("PCOUNT", 0, "Number of random group parameters"));
+        cards.push(card_int("GCOUNT", 1, "Number of random groups"));
+        let ext_clean = if ext.trim().is_empty() { "IMAGE" } else { ext.trim() };
+        cards.push(card_string("EXTNAME", ext_clean, "Extension name"));
+    } else {
+        cards.push(card_logical("SIMPLE", true, "Conforms to FITS 4.0 standard"));
+        cards.push(card_int("BITPIX", -32, "IEEE-754 32-bit floating point"));
+        cards.push(card_int("NAXIS", naxis as i64, "Number of data array dimensions"));
+        for (i, &dim) in axes.iter().enumerate() {
+            cards.push(card_int(
+                &format!("NAXIS{}", i + 1),
+                dim as i64,
+                &format!("Length of data axis {}", i + 1),
+            ));
+        }
+        cards.push(card_logical("EXTEND", true, "FITS dataset may contain extensions"));
+    }
+
+    let object_str = if meta.object.trim().is_empty() {
+        "CGS-Snapshot"
+    } else {
+        meta.object.trim()
+    };
+    let origin_str = if meta.origin.trim().is_empty() {
+        FITS_DEFAULT_ORIGIN
+    } else {
+        meta.origin.trim()
+    };
+    let bunit_str = if meta.bunit.trim().is_empty() {
+        "dimensionless"
+    } else {
+        meta.bunit.trim()
+    };
+
+    cards.push(card_string("OBJECT", object_str, "Target astrophysical object"));
+    cards.push(card_string("ORIGIN", origin_str, "FITS file originator"));
+    cards.push(card_string("BUNIT", bunit_str, "Physical unit of pixel values"));
+
+    // Standard WCS coordinate cards for axes 1..=NAXIS
+    let default_ctypes = ["X-KPC", "Y-KPC", "Z-KPC"];
+    for i in 0..naxis {
+        let ax = i + 1;
+        let ct = if meta.ctype[i].trim().is_empty() {
+            default_ctypes[i]
+        } else {
+            meta.ctype[i].trim()
+        };
+        let cu = if meta.cunit[i].trim().is_empty() {
+            "kpc"
+        } else {
+            meta.cunit[i].trim()
+        };
+        let crpix = if meta.crpix[i].is_finite() {
+            meta.crpix[i]
+        } else {
+            (axes[i] as f64 + 1.0) * 0.5
+        };
+        let crval = if meta.crval[i].is_finite() {
+            meta.crval[i]
+        } else {
+            0.0
+        };
+        let cdelt = if meta.cdelt[i].is_finite() && meta.cdelt[i] != 0.0 {
+            meta.cdelt[i]
+        } else {
+            1.0
+        };
+
+        cards.push(card_string(
+            &format!("CTYPE{ax}"),
+            ct,
+            &format!("Axis {ax} coordinate type"),
+        ));
+        cards.push(card_float(
+            &format!("CRPIX{ax}"),
+            crpix,
+            &format!("Axis {ax} reference pixel (1-indexed)"),
+        ));
+        cards.push(card_float(
+            &format!("CRVAL{ax}"),
+            crval,
+            &format!("Axis {ax} coordinate at reference pixel"),
+        ));
+        cards.push(card_float(
+            &format!("CDELT{ax}"),
+            cdelt,
+            &format!("Axis {ax} coordinate increment per pixel"),
+        ));
+        cards.push(card_string(
+            &format!("CUNIT{ax}"),
+            cu,
+            &format!("Axis {ax} physical coordinate unit"),
+        ));
+    }
+
+    if let Some(z) = meta.redshift.filter(|v| v.is_finite()) {
+        cards.push(card_float("REDSHIFT", z, "Cosmological redshift"));
+    }
+    if let Some(sim) = meta.simcode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cards.push(card_string("SIMCODE", sim, "Hydrodynamic simulation code"));
+    }
+    if let Some(layer) = meta.layer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cards.push(card_string("LAYER", layer, "Physical field or ion layer"));
+    }
+
+    // NaN-safe DATAMIN / DATAMAX
+    let auto_mm = finite_min_max(data);
+    let datamin = meta
+        .datamin
+        .filter(|v| v.is_finite())
+        .or_else(|| auto_mm.map(|(lo, _)| lo));
+    let datamax = meta
+        .datamax
+        .filter(|v| v.is_finite())
+        .or_else(|| auto_mm.map(|(_, hi)| hi));
+    if let Some(lo) = datamin {
+        cards.push(card_float("DATAMIN", lo, "Minimum finite pixel value"));
+    }
+    if let Some(hi) = datamax {
+        cards.push(card_float("DATAMAX", hi, "Maximum finite pixel value"));
+    }
+
+    for comment in &meta.comments {
+        push_commentary_cards(&mut cards, "COMMENT", comment);
+    }
+    for hist in &meta.history {
+        push_commentary_cards(&mut cards, "HISTORY", hist);
+    }
+
+    cards.push(finalize_card("END"));
+
+    let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
+    let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
+    let header_padded_bytes = header_blocks * FITS_BLOCK_BYTES;
+
+    let data_raw_bytes = expected_len
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| "FITS payload byte size overflows usize".to_string())?;
+    let data_blocks = data_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
+    let data_padded_bytes = data_blocks * FITS_BLOCK_BYTES;
+
+    let total_bytes = header_padded_bytes
+        .checked_add(data_padded_bytes)
+        .ok_or_else(|| "FITS total byte size overflows usize".to_string())?;
+
+    let mut out = Vec::with_capacity(total_bytes);
+    for card in &cards {
+        out.extend_from_slice(card);
+    }
+    // Pad header block remainder with ASCII spaces (0x20)
+    out.resize(header_padded_bytes, b' ');
+
+    // Write big-endian IEEE-754 float32 pixels verbatim (preserves NaN as FITS undefined pixel)
+    for &val in data {
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+    // Pad data block remainder with null bytes (0x00)
+    out.resize(total_bytes, 0u8);
+
+    Ok(out)
+}
+
+/// Write a standards-compliant 2D FITS 4.0 Primary HDU (`BITPIX = -32`, `NAXIS = 2`,
+/// `NAXIS1 = nx`, `NAXIS2 = ny`) with physical WCS metadata.
+///
+/// Pixel order is FITS Fortran order (`x` fastest): `data[y * nx + x]`.
+pub fn write_fits_2d(
+    data: &[f32],
+    nx: usize,
+    ny: usize,
+    meta: &FitsWcsMetadata,
+) -> Result<Vec<u8>, String> {
+    build_hdu_bytes(data, &[nx, ny], meta, None)
+}
+
+/// Write a standards-compliant 3D FITS 4.0 Primary HDU datacube (`BITPIX = -32`, `NAXIS = 3`,
+/// `NAXIS1 = nx`, `NAXIS2 = ny`, `NAXIS3 = nz`) with physical 3D WCS metadata.
+///
+/// Voxel order is FITS Fortran order (`x` fastest): `data[x + nx * (y + ny * z)]`.
+pub fn write_fits_3d(
+    data: &[f32],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    meta: &FitsWcsMetadata,
+) -> Result<Vec<u8>, String> {
+    build_hdu_bytes(data, &[nx, ny, nz], meta, None)
+}
+
+/// Write a standards-compliant FITS 4.0 2D `IMAGE` Extension HDU (`XTENSION = 'IMAGE   '`)
+/// that can be concatenated directly onto a Primary HDU with `EXTEND = T`.
+pub fn write_fits_image_extension_2d(
+    data: &[f32],
+    nx: usize,
+    ny: usize,
+    extname: &str,
+    meta: &FitsWcsMetadata,
+) -> Result<Vec<u8>, String> {
+    build_hdu_bytes(data, &[nx, ny], meta, Some(extname))
+}
+
+/// Parse a FITS string literal (`'...'` with `''` escapes) from the right-hand side of `=`.
+fn parse_fits_string_value(rhs: &str) -> Option<String> {
+    let trimmed = rhs.trim_start();
+    if !trimmed.starts_with('\'') {
+        return None;
+    }
+    let mut chars = trimmed[1..].chars().peekable();
+    let mut out = String::new();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                closed = true;
+                break;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if !closed {
+        return None;
+    }
+    Some(out.trim_end().to_string())
+}
+
+/// Extract the value token before any `/` comment delimiter for non-string cards.
+fn parse_fits_scalar_token(rhs: &str) -> &str {
+    rhs.split('/').next().unwrap_or(rhs).trim()
+}
+
+/// Pure-Rust FITS 4.0 Primary HDU validator & header inspector.
+///
+/// Verifies:
+/// 1. Byte length is a non-zero exact multiple of 2880 bytes.
+/// 2. Header begins with `SIMPLE  =                    T`.
+/// 3. All header cards are valid 80-byte printable ASCII terminated by an `END` card.
+/// 4. `BITPIX`, `NAXIS`, and `NAXIS1..NAXISk` are present and consistent with the payload size.
+pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
+    if bytes.is_empty() || bytes.len() < FITS_BLOCK_BYTES {
+        return Err(format!(
+            "FITS payload too short: {} bytes (minimum {})",
+            bytes.len(),
+            FITS_BLOCK_BYTES
+        ));
+    }
+    if !bytes.len().is_multiple_of(FITS_BLOCK_BYTES) {
+        return Err(format!(
+            "FITS file size {} is not a multiple of {} bytes",
+            bytes.len(),
+            FITS_BLOCK_BYTES
+        ));
+    }
+
+    let first_card = std::str::from_utf8(&bytes[..FITS_CARD_BYTES])
+        .map_err(|_| "FITS first header card is not valid ASCII/UTF-8".to_string())?;
+    if !first_card.starts_with("SIMPLE  =") {
+        return Err("Missing mandatory SIMPLE card at byte 0 of FITS Primary HDU".to_string());
+    }
+
+    let mut simple = false;
+    let mut bitpix: Option<i32> = None;
+    let mut naxis: Option<usize> = None;
+    let mut axes_map: Vec<(usize, usize)> = Vec::new();
+    let mut extend = false;
+    let mut object = String::new();
+    let mut origin = String::new();
+    let mut bunit = String::new();
+    let mut simcode = String::new();
+    let mut layer = String::new();
+    let mut redshift: Option<f64> = None;
+    let mut datamin: Option<f64> = None;
+    let mut datamax: Option<f64> = None;
+    let mut ctype_map: Vec<(usize, String)> = Vec::new();
+    let mut cunit_map: Vec<(usize, String)> = Vec::new();
+    let mut crpix_map: Vec<(usize, f64)> = Vec::new();
+    let mut crval_map: Vec<(usize, f64)> = Vec::new();
+    let mut cdelt_map: Vec<(usize, f64)> = Vec::new();
+    let mut comments: Vec<String> = Vec::new();
+    let mut history: Vec<String> = Vec::new();
+
+    let total_blocks = bytes.len() / FITS_BLOCK_BYTES;
+    let mut found_end = false;
+    let mut header_blocks = 0usize;
+    let mut header_cards = 0usize;
+
+    'blocks: for blk in 0..total_blocks {
+        header_blocks = blk + 1;
+        let blk_start = blk * FITS_BLOCK_BYTES;
+        for c in 0..FITS_CARDS_PER_BLOCK {
+            let offset = blk_start + c * FITS_CARD_BYTES;
+            let raw = &bytes[offset..offset + FITS_CARD_BYTES];
+            if !raw.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+                return Err(format!(
+                    "Non-printable ASCII byte in FITS header card at offset {offset}"
+                ));
+            }
+            let card = std::str::from_utf8(raw).map_err(|_| "Invalid ASCII card".to_string())?;
+            header_cards += 1;
+            let kw = card[..8].trim();
+            if kw == "END" && card[8..].trim().is_empty() {
+                found_end = true;
+                break 'blocks;
+            }
+            if kw == "COMMENT" {
+                comments.push(card[8..].trim().to_string());
+                continue;
+            }
+            if kw == "HISTORY" {
+                history.push(card[8..].trim().to_string());
+                continue;
+            }
+            if &card[8..10] != "= " {
+                continue;
+            }
+            let rhs = &card[10..];
+            match kw {
+                "SIMPLE" => {
+                    simple = parse_fits_scalar_token(rhs) == "T";
+                }
+                "EXTEND" => {
+                    extend = parse_fits_scalar_token(rhs) == "T";
+                }
+                "BITPIX" => {
+                    bitpix = parse_fits_scalar_token(rhs).parse::<i32>().ok();
+                }
+                "NAXIS" => {
+                    naxis = parse_fits_scalar_token(rhs).parse::<usize>().ok();
+                }
+                "OBJECT" => {
+                    if let Some(v) = parse_fits_string_value(rhs) {
+                        object = v;
+                    }
+                }
+                "ORIGIN" => {
+                    if let Some(v) = parse_fits_string_value(rhs) {
+                        origin = v;
+                    }
+                }
+                "BUNIT" => {
+                    if let Some(v) = parse_fits_string_value(rhs) {
+                        bunit = v;
+                    }
+                }
+                "SIMCODE" => {
+                    if let Some(v) = parse_fits_string_value(rhs) {
+                        simcode = v;
+                    }
+                }
+                "LAYER" => {
+                    if let Some(v) = parse_fits_string_value(rhs) {
+                        layer = v;
+                    }
+                }
+                "REDSHIFT" => {
+                    redshift = parse_fits_scalar_token(rhs).parse::<f64>().ok();
+                }
+                "DATAMIN" => {
+                    datamin = parse_fits_scalar_token(rhs).parse::<f64>().ok();
+                }
+                "DATAMAX" => {
+                    datamax = parse_fits_scalar_token(rhs).parse::<f64>().ok();
+                }
+                _ => {
+                    if let Some(rest) = kw.strip_prefix("NAXIS") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Ok(val) = parse_fits_scalar_token(rhs).parse::<usize>() {
+                                axes_map.push((idx, val));
+                            }
+                        }
+                    } else if let Some(rest) = kw.strip_prefix("CTYPE") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Some(v) = parse_fits_string_value(rhs) {
+                                ctype_map.push((idx, v));
+                            }
+                        }
+                    } else if let Some(rest) = kw.strip_prefix("CUNIT") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Some(v) = parse_fits_string_value(rhs) {
+                                cunit_map.push((idx, v));
+                            }
+                        }
+                    } else if let Some(rest) = kw.strip_prefix("CRPIX") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
+                                crpix_map.push((idx, v));
+                            }
+                        }
+                    } else if let Some(rest) = kw.strip_prefix("CRVAL") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
+                                crval_map.push((idx, v));
+                            }
+                        }
+                    } else if let Some(rest) = kw.strip_prefix("CDELT") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
+                                cdelt_map.push((idx, v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_end {
+        return Err("FITS Primary HDU header missing mandatory END card".to_string());
+    }
+    if !simple {
+        return Err("FITS Primary HDU SIMPLE card is not T".to_string());
+    }
+
+    let bitpix = bitpix.ok_or_else(|| "Missing mandatory BITPIX card".to_string())?;
+    let bytes_per_pixel = match bitpix {
+        8 => 1usize,
+        16 => 2usize,
+        32 | -32 => 4usize,
+        64 | -64 => 8usize,
+        other => return Err(format!("Unsupported FITS BITPIX value: {other}")),
+    };
+    let naxis = naxis.ok_or_else(|| "Missing mandatory NAXIS card".to_string())?;
+
+    let mut axes = Vec::with_capacity(naxis);
+    for ax in 1..=naxis {
+        let dim = axes_map
+            .iter()
+            .find(|(k, _)| *k == ax)
+            .map(|(_, v)| *v)
+            .ok_or_else(|| format!("Missing mandatory NAXIS{ax} card"))?;
+        axes.push(dim);
+    }
+
+    let expected_pixel_count: usize = if naxis == 0 {
+        0
+    } else {
+        axes.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| "FITS pixel count overflow".to_string())?
+    };
+
+    let data_offset_bytes = header_blocks * FITS_BLOCK_BYTES;
+    let raw_data_bytes = expected_pixel_count
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| "FITS data byte size overflow".to_string())?;
+    let data_blocks = raw_data_bytes.div_ceil(FITS_BLOCK_BYTES);
+    let required_bytes = data_offset_bytes + data_blocks * FITS_BLOCK_BYTES;
+    if bytes.len() < required_bytes {
+        return Err(format!(
+            "FITS data section truncated: have {} bytes, need at least {} bytes",
+            bytes.len(),
+            required_bytes
+        ));
+    }
+
+    let ctype = (1..=naxis)
+        .map(|ax| {
+            ctype_map
+                .iter()
+                .find(|(k, _)| *k == ax)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    let cunit = (1..=naxis)
+        .map(|ax| {
+            cunit_map
+                .iter()
+                .find(|(k, _)| *k == ax)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    let crpix = (1..=naxis)
+        .map(|ax| {
+            crpix_map
+                .iter()
+                .find(|(k, _)| *k == ax)
+                .map(|(_, v)| *v)
+                .unwrap_or(1.0)
+        })
+        .collect();
+    let crval = (1..=naxis)
+        .map(|ax| {
+            crval_map
+                .iter()
+                .find(|(k, _)| *k == ax)
+                .map(|(_, v)| *v)
+                .unwrap_or(0.0)
+        })
+        .collect();
+    let cdelt = (1..=naxis)
+        .map(|ax| {
+            cdelt_map
+                .iter()
+                .find(|(k, _)| *k == ax)
+                .map(|(_, v)| *v)
+                .unwrap_or(1.0)
+        })
+        .collect();
+
+    Ok(FitsHeaderSummary {
+        simple,
+        bitpix,
+        naxis,
+        axes,
+        extend,
+        header_blocks,
+        data_blocks,
+        total_blocks,
+        header_cards,
+        data_offset_bytes,
+        expected_pixel_count,
+        object,
+        origin,
+        bunit,
+        simcode,
+        layer,
+        redshift,
+        datamin,
+        datamax,
+        ctype,
+        cunit,
+        crpix,
+        crval,
+        cdelt,
+        comments,
+        history,
+    })
+}
+
+/// Round-trip decode helper: validate the Primary HDU header and decode big-endian `BITPIX = -32`
+/// pixels back into a `Vec<f32>`.
+pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>), String> {
+    let summary = inspect_fits_header(bytes)?;
+    if summary.bitpix != -32 {
+        return Err(format!(
+            "Expected BITPIX = -32 for f32 pixel decoding, got {}",
+            summary.bitpix
+        ));
+    }
+    let start = summary.data_offset_bytes;
+    let count = summary.expected_pixel_count;
+    let mut pixels = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = start + i * 4;
+        let arr: [u8; 4] = bytes[off..off + 4]
+            .try_into()
+            .map_err(|_| "Unexpected EOF decoding FITS f32 payload".to_string())?;
+        pixels.push(f32::from_be_bytes(arr));
+    }
+    Ok((summary, pixels))
+}
+
+const MAX_FITS_2D_KERNEL_PIX: i32 = 16;
+
+/// Principal line-of-sight axis for 2D FITS projection maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FitsProjectionAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl FitsProjectionAxis {
+    pub fn from_name(raw: Option<&str>) -> Result<Self, String> {
+        let s = raw.unwrap_or("z").trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "z" | "xy" | "face" | "face-on" | "face_on" => Ok(Self::Z),
+            "y" | "xz" | "edge" | "edge-on" | "edge_on" => Ok(Self::Y),
+            "x" | "yz" => Ok(Self::X),
+            other => Err(format!(
+                "Unsupported projection axis '{other}'. Expected 'x', 'y', or 'z'."
+            )),
+        }
+    }
+
+    pub const fn ctypes(self) -> [&'static str; 2] {
+        match self {
+            Self::Z => ["X-KPC", "Y-KPC"],
+            Self::Y => ["X-KPC", "Z-KPC"],
+            Self::X => ["Y-KPC", "Z-KPC"],
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::Z => "z",
+        }
+    }
+}
+
+/// Supported physical fields for 2D FITS WCS projections on a `GasSnapshot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fits2DField {
+    NH,
+    Temp,
+    Metallicity,
+    Ion(IonId),
+    Xray,
+    Derived(VolumeField),
+}
+
+impl Fits2DField {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let compact: String = lower
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '_' | '-'))
+            .collect();
+        match compact.as_str() {
+            "nh" | "lognh" | "density" => Some(Self::NH),
+            "t" | "temp" | "temperature" | "logt" => Some(Self::Temp),
+            "z" | "metallicity" | "logz" => Some(Self::Metallicity),
+            "xray" | "xraysoft" | "xraysoftsb" | "sxsoft" => Some(Self::Xray),
+            _ => match VolumeField::from_name(trimmed) {
+                Some(VolumeField::Ion(ion)) => Some(Self::Ion(ion)),
+                Some(VolumeField::NH) => Some(Self::NH),
+                Some(VolumeField::T) => Some(Self::Temp),
+                Some(VolumeField::Z) => Some(Self::Metallicity),
+                Some(VolumeField::StarsGri) => None,
+                Some(other) => Some(Self::Derived(other)),
+                None => None,
+            },
+        }
+    }
+
+    pub fn layer_name(self) -> String {
+        match self {
+            Self::NH => "nH".to_string(),
+            Self::Temp => "T".to_string(),
+            Self::Metallicity => "Z".to_string(),
+            Self::Ion(ion) => ion.spec().name.to_string(),
+            Self::Xray => "Xray".to_string(),
+            Self::Derived(vf) => vf.canonical_name(),
+        }
+    }
+
+    pub fn bunit(self) -> &'static str {
+        match self {
+            Self::NH | Self::Ion(_) => "cm^-2",
+            Self::Temp => "K",
+            Self::Metallicity => "Zsun",
+            Self::Xray => "erg s^-1 cm^-2 arcmin^-2",
+            Self::Derived(vf) => vf.units(),
+        }
+    }
+
+    fn is_weighted_average(self) -> bool {
+        matches!(self, Self::Temp | Self::Metallicity | Self::Derived(_))
+    }
+}
+
+/// Human-readable `SIMCODE` header string for a `SimFormat`.
+pub const fn fits_simcode_label(fmt: SimFormat) -> &'static str {
+    match fmt {
+        SimFormat::ArepoTng => "AREPO/IllustrisTNG",
+        SimFormat::Gadget4 => "GADGET-4",
+        SimFormat::GizmoFire => "GIZMO/FIRE",
+        SimFormat::Simba => "SIMBA",
+        SimFormat::Eagle => "EAGLE",
+        SimFormat::AthenaPP => "Athena++",
+        SimFormat::Ramses => "RAMSES",
+        SimFormat::CgsBinary => "CGS1",
+        SimFormat::NumpyNpz => "NumPy-NPZ",
+        SimFormat::Synthetic => "CGS-Synthetic",
+    }
+}
+
+#[inline]
+fn m4_kernel_2d(q: f64) -> f64 {
+    if q >= 1.0 {
+        0.0
+    } else if q < 0.5 {
+        1.0 - 6.0 * q * q + 6.0 * q * q * q
+    } else {
+        let omq = 1.0 - q;
+        2.0 * omq * omq * omq
+    }
+}
+
+/// Rayon-parallel conservative M4 cubic-spline 2D projection of a [`GasSnapshot`] onto an
+/// `nx × ny` grid along principal axis `x`, `y`, or `z`.
+#[allow(clippy::too_many_arguments)]
+pub fn project_snapshot_2d_fits_field(
+    snapshot: &GasSnapshot,
+    field: Fits2DField,
+    axis: FitsProjectionAxis,
+    nx: usize,
+    ny: usize,
+    half_extent_kpc: f64,
+    center_kpc: [f64; 3],
+    redshift: f64,
+) -> Vec<f32> {
+    let n_pix = nx * ny;
+    let pix_x = (2.0 * half_extent_kpc) / (nx as f64);
+    let pix_y = (2.0 * half_extent_kpc) / (ny as f64);
+    let pix_avg = 0.5 * (pix_x + pix_y);
+    let inv_pix_x = 1.0 / pix_x;
+    let inv_pix_y = 1.0 / pix_y;
+    let inv_pix_area = 1.0 / (pix_x * pix_y);
+    let weighted = field.is_weighted_average();
+    let sb_prefactor =
+        1.0 / (4.0 * std::f64::consts::PI * (1.0 + redshift.max(0.0)).powi(4) * ARCMIN2_PER_SR);
+
+    let (num_grid, den_grid) = (0..snapshot.len())
+        .into_par_iter()
+        .fold(
+            || {
+                (
+                    vec![0.0_f64; n_pix],
+                    if weighted {
+                        vec![0.0_f64; n_pix]
+                    } else {
+                        Vec::new()
+                    },
+                )
+            },
+            |(mut num, mut den), i| {
+                let dx = snapshot.x_kpc[i] as f64 - center_kpc[0];
+                let dy = snapshot.y_kpc[i] as f64 - center_kpc[1];
+                let dz = snapshot.z_kpc[i] as f64 - center_kpc[2];
+
+                let (u, v) = match axis {
+                    FitsProjectionAxis::Z => (dx, dy),
+                    FitsProjectionAxis::Y => (dx, dz),
+                    FitsProjectionAxis::X => (dy, dz),
+                };
+
+                let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_avg);
+                let r_max_kpc = (2.0 * h_kpc)
+                    .max(1.35 * pix_avg)
+                    .min((MAX_FITS_2D_KERNEL_PIX as f64) * pix_avg);
+
+                if u + r_max_kpc < -half_extent_kpc
+                    || u - r_max_kpc > half_extent_kpc
+                    || v + r_max_kpc < -half_extent_kpc
+                    || v - r_max_kpc > half_extent_kpc
+                {
+                    return (num, den);
+                }
+
+                let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
+                let temp_k = (snapshot.temp_k[i] as f64).max(0.0);
+                let z_met = (snapshot.metallicity_zsun[i] as f64).max(0.0);
+                let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+
+                let (val_num, val_den) = match field {
+                    Fits2DField::NH => (nh * (vol_kpc3 * KPC_TO_CM), 0.0),
+                    Fits2DField::Temp => {
+                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
+                        (temp_k * w, w)
+                    }
+                    Fits2DField::Metallicity => {
+                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
+                        (z_met * w, w)
+                    }
+                    Fits2DField::Ion(ion) => {
+                        let n_ion = if ion == IonId::HI {
+                            nh * (snapshot.x_hi[i] as f64).clamp(0.0, 1.0)
+                        } else {
+                            ion_number_density(ion, nh, temp_k, z_met, redshift)
+                        };
+                        (n_ion.max(0.0) * (vol_kpc3 * KPC_TO_CM), 0.0)
+                    }
+                    Fits2DField::Xray => {
+                        if temp_k >= XRAY_T_MIN_K {
+                            let ne = snapshot.electron_density(i);
+                            let eps = ne * nh * xray_cooling_soft_cgs(temp_k, z_met);
+                            (eps * (vol_kpc3 * KPC_TO_CM) * sb_prefactor, 0.0)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                    Fits2DField::Derived(vf) => {
+                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
+                        let val = evaluate_cell_field(
+                            vf,
+                            nh,
+                            temp_k,
+                            z_met,
+                            snapshot.vx_kms[i] as f64,
+                            snapshot.vy_kms[i] as f64,
+                            snapshot.vz_kms[i] as f64,
+                            redshift,
+                        );
+                        (val * w, w)
+                    }
+                };
+
+                if !weighted && val_num == 0.0 {
+                    return (num, den);
+                }
+
+                let px_f = (u + half_extent_kpc) * inv_pix_x - 0.5;
+                let py_f = (v + half_extent_kpc) * inv_pix_y - 0.5;
+                let rx_pix = (r_max_kpc * inv_pix_x).ceil() as i32;
+                let ry_pix = (r_max_kpc * inv_pix_y).ceil() as i32;
+                let cx = px_f.round() as i32;
+                let cy = py_f.round() as i32;
+                let inv_rx = pix_x / r_max_kpc;
+                let inv_ry = pix_y / r_max_kpc;
+
+                let mut w_sum = 0.0_f64;
+                for oy in -ry_pix..=ry_pix {
+                    let dy_q = ((cy + oy) as f64 - py_f) * inv_ry;
+                    let dy2 = dy_q * dy_q;
+                    for ox in -rx_pix..=rx_pix {
+                        let dx_q = ((cx + ox) as f64 - px_f) * inv_rx;
+                        let q = (dx_q * dx_q + dy2).sqrt();
+                        w_sum += m4_kernel_2d(q);
+                    }
+                }
+                if w_sum <= 1e-18 {
+                    return (num, den);
+                }
+                let norm = inv_pix_area / w_sum;
+
+                let ix_min = (cx - rx_pix).max(0);
+                let ix_max = (cx + rx_pix).min((nx as i32) - 1);
+                let iy_min = (cy - ry_pix).max(0);
+                let iy_max = (cy + ry_pix).min((ny as i32) - 1);
+
+                for iy in iy_min..=iy_max {
+                    let dy_q = (iy as f64 - py_f) * inv_ry;
+                    let dy2 = dy_q * dy_q;
+                    let row_off = (iy as usize) * nx;
+                    for ix in ix_min..=ix_max {
+                        let dx_q = (ix as f64 - px_f) * inv_rx;
+                        let q = (dx_q * dx_q + dy2).sqrt();
+                        let kw = m4_kernel_2d(q);
+                        if kw <= 0.0 {
+                            continue;
+                        }
+                        let c = kw * norm;
+                        let p = row_off + (ix as usize);
+                        num[p] += val_num * c;
+                        if weighted {
+                            den[p] += val_den * c;
+                        }
+                    }
+                }
+
+                (num, den)
+            },
+        )
+        .reduce(
+            || {
+                (
+                    vec![0.0_f64; n_pix],
+                    if weighted {
+                        vec![0.0_f64; n_pix]
+                    } else {
+                        Vec::new()
+                    },
+                )
+            },
+            |(mut a_num, mut a_den), (b_num, b_den)| {
+                for p in 0..n_pix {
+                    a_num[p] += b_num[p];
+                }
+                if weighted {
+                    for p in 0..n_pix {
+                        a_den[p] += b_den[p];
+                    }
+                }
+                (a_num, a_den)
+            },
+        );
+
+    let mut out = Vec::with_capacity(n_pix);
+    if weighted {
+        for p in 0..n_pix {
+            let d = den_grid[p];
+            let v = if d > 1e-30 { num_grid[p] / d } else { 0.0 };
+            out.push(v as f32);
+        }
+    } else {
+        for &v in &num_grid {
+            out.push(v as f32);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fits_2d_block_alignment_and_header_cards() {
+        let nx = 32;
+        let ny = 24;
+        let data: Vec<f32> = (0..nx * ny).map(|i| (i as f32) * 0.25 - 10.0).collect();
+        let meta = FitsWcsMetadata::physical_kpc_2d(
+            "TNG50-Subhalo-488530",
+            "OVI",
+            "cm^-2",
+            "AREPO/IllustrisTNG",
+            nx,
+            ny,
+            200.0,
+            150.0,
+            [0.0, 0.0],
+            ["X-KPC", "Y-KPC"],
+            0.05,
+        );
+        let bytes = write_fits_2d(&data, nx, ny, &meta).expect("write_fits_2d should succeed");
+
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        // Header fits in 1 block (2880 B); 32*24*4 = 3072 B -> 2 data blocks (5760 B) -> total 8640 B
+        assert_eq!(bytes.len(), 3 * FITS_BLOCK_BYTES);
+
+        // Verify exact SIMPLE card formatting (T at column 30, 1-indexed -> byte index 29)
+        let first_card = std::str::from_utf8(&bytes[..FITS_CARD_BYTES]).unwrap();
+        assert!(first_card.starts_with("SIMPLE  =                    T"));
+        assert_eq!(bytes[29], b'T');
+
+        // Verify header space padding (0x20) and data null padding (0x00)
+        assert_eq!(bytes[FITS_BLOCK_BYTES - 1], b' ');
+        assert_eq!(bytes[bytes.len() - 1], 0u8);
+
+        let summary = inspect_fits_header(&bytes).expect("inspect_fits_header should succeed");
+        assert!(summary.simple);
+        assert!(summary.extend);
+        assert_eq!(summary.bitpix, -32);
+        assert_eq!(summary.naxis, 2);
+        assert_eq!(summary.axes, vec![nx, ny]);
+        assert_eq!(summary.header_blocks, 1);
+        assert_eq!(summary.data_blocks, 2);
+        assert_eq!(summary.total_blocks, 3);
+        assert_eq!(summary.object, "TNG50-Subhalo-488530");
+        assert_eq!(summary.origin, "Cosmic Gas Studio");
+        assert_eq!(summary.bunit, "cm^-2");
+        assert_eq!(summary.simcode, "AREPO/IllustrisTNG");
+        assert_eq!(summary.layer, "OVI");
+        assert_eq!(summary.ctype, vec!["X-KPC", "Y-KPC"]);
+        assert_eq!(summary.cunit, vec!["kpc", "kpc"]);
+        assert!((summary.redshift.unwrap() - 0.05).abs() < 1e-6);
+        assert!((summary.crpix[0] - 16.5).abs() < 1e-6);
+        assert!((summary.crpix[1] - 12.5).abs() < 1e-6);
+        assert!((summary.cdelt[0] - 12.5).abs() < 1e-6);
+        assert!((summary.cdelt[1] - 12.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_fits_2d_big_endian_ieee754_roundtrip() {
+        let nx = 5;
+        let ny = 3;
+        let data: Vec<f32> = vec![
+            -1.234567e-5,
+            0.0,
+            1.0,
+            std::f32::consts::PI,
+            1.5e14,
+            -42.75,
+            3.1415927e-12,
+            9.876543e20,
+            0.00012345,
+            -99999.5,
+            1e-30,
+            2.7182817,
+            -0.5,
+            4096.125,
+            13.845,
+        ];
+        let meta = FitsWcsMetadata::default();
+        let bytes = write_fits_2d(&data, nx, ny, &meta).unwrap();
+
+        // Directly verify big-endian IEEE-754 byte order at data offset
+        let data_off = FITS_BLOCK_BYTES;
+        assert_eq!(
+            &bytes[data_off + 12..data_off + 16],
+            &std::f32::consts::PI.to_be_bytes()
+        );
+
+        let (summary, decoded) = read_fits_f32_pixels(&bytes).unwrap();
+        assert_eq!(summary.axes, vec![nx, ny]);
+        assert_eq!(decoded.len(), data.len());
+        for (idx, (&orig, &got)) in data.iter().zip(decoded.iter()).enumerate() {
+            let tol = (orig.abs() * 1e-7).max(1e-7);
+            assert!(
+                (orig - got).abs() <= tol,
+                "pixel {idx} mismatch: orig={orig}, got={got}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fits_nan_safe_datamin_datamax() {
+        let data: Vec<f32> = vec![
+            f32::NAN,
+            -3.5,
+            f32::INFINITY,
+            12.25,
+            f32::NEG_INFINITY,
+            0.0,
+            f32::NAN,
+            4.75,
+        ];
+        let meta = FitsWcsMetadata::default();
+        let bytes = write_fits_2d(&data, 4, 2, &meta).unwrap();
+
+        let (summary, decoded) = read_fits_f32_pixels(&bytes).unwrap();
+        assert!((summary.datamin.unwrap() - (-3.5)).abs() < 1e-6);
+        assert!((summary.datamax.unwrap() - 12.25).abs() < 1e-6);
+        assert!(decoded[0].is_nan());
+        assert!((decoded[1] - (-3.5)).abs() < 1e-7);
+        assert!((decoded[3] - 12.25).abs() < 1e-7);
+    }
+
+    #[test]
+    fn test_fits_multiblock_header_wrapping() {
+        let mut meta = FitsWcsMetadata::default();
+        for i in 0..25 {
+            meta.comments
+                .push(format!("Provenance comment line {i}: CLOUDY c17.03 FG11 UVB table"));
+        }
+        meta.history.push(
+            "Generated by Cosmic Gas Studio Wave 65A pure-Rust FITS 4.0 WCS exporter with long provenance line exceeding seventy-two ASCII characters to test automatic multi-card wrapping"
+                .to_string(),
+        );
+        let data = vec![1.0_f32; 16];
+        let bytes = write_fits_2d(&data, 4, 4, &meta).unwrap();
+
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert!(
+            summary.header_cards > FITS_CARDS_PER_BLOCK,
+            "Expected >36 cards, got {}",
+            summary.header_cards
+        );
+        assert_eq!(summary.header_blocks, 2);
+        assert_eq!(summary.data_offset_bytes, 2 * FITS_BLOCK_BYTES);
+        assert_eq!(summary.comments.len(), 25);
+        assert!(summary.history.len() >= 2);
+    }
+
+    #[test]
+    fn test_fits_3d_cube_naxis3_shape_parity() {
+        let (nx, ny, nz) = (6, 5, 4);
+        let mut data = vec![0.0_f32; nx * ny * nz];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let idx = x + nx * (y + ny * z);
+                    data[idx] = (x as f32) + 10.0 * (y as f32) + 100.0 * (z as f32);
+                }
+            }
+        }
+        let meta = FitsWcsMetadata::physical_kpc_3d(
+            "CGM-Halo-Demo",
+            "nH",
+            "log10(cm^-3)",
+            "CGS-Synthetic",
+            nx,
+            ny,
+            nz,
+            250.0,
+            [1.0, -2.0, 3.0],
+            0.12,
+        );
+        let bytes = write_fits_3d(&data, nx, ny, nz, &meta).unwrap();
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+
+        let (summary, decoded) = read_fits_f32_pixels(&bytes).unwrap();
+        assert_eq!(summary.naxis, 3);
+        assert_eq!(summary.axes, vec![nx, ny, nz]);
+        assert_eq!(summary.ctype, vec!["X-KPC", "Y-KPC", "Z-KPC"]);
+        assert_eq!(summary.cunit, vec!["kpc", "kpc", "kpc"]);
+        assert!((summary.crval[0] - 1.0).abs() < 1e-6);
+        assert!((summary.crval[1] - (-2.0)).abs() < 1e-6);
+        assert!((summary.crval[2] - 3.0).abs() < 1e-6);
+        assert_eq!(decoded.len(), nx * ny * nz);
+        // Spot check voxel (x=4, y=3, z=2) -> 4 + 30 + 200 = 234.0
+        let check_idx = 4 + nx * (3 + ny * 2);
+        assert!((decoded[check_idx] - 234.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn test_fits_rejects_mismatched_and_zero_sizes() {
+        let meta = FitsWcsMetadata::default();
+        assert!(write_fits_2d(&[1.0; 10], 4, 4, &meta).is_err());
+        assert!(write_fits_2d(&[], 0, 4, &meta).is_err());
+        assert!(write_fits_2d(&[], 4, 0, &meta).is_err());
+        assert!(write_fits_3d(&[1.0; 20], 3, 3, 3, &meta).is_err());
+        assert!(write_fits_3d(&[], 2, 2, 0, &meta).is_err());
+    }
+
+    #[test]
+    fn test_fits_sky_tan_wcs_and_string_escaping() {
+        let mut meta = FitsWcsMetadata::sky_tan_2d(
+            "Barnard's Galaxy",
+            "HI",
+            "cm^-2",
+            16,
+            16,
+            180.25,
+            -12.5,
+            1.0 / 3600.0,
+            0.002,
+        );
+        meta.comments.push("Observer's gnomonic TAN projection".into());
+        let data = vec![1e19_f32; 16 * 16];
+        let bytes = write_fits_2d(&data, 16, 16, &meta).unwrap();
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert_eq!(summary.object, "Barnard's Galaxy");
+        assert_eq!(summary.ctype, vec!["RA---TAN", "DEC--TAN"]);
+        assert_eq!(summary.cunit, vec!["deg", "deg"]);
+        assert!(summary.cdelt[0] < 0.0);
+        assert!(summary.cdelt[1] > 0.0);
+    }
+
+    #[test]
+    fn test_fits_image_extension_appends_cleanly() {
+        let meta = FitsWcsMetadata::default();
+        let mut combined = write_fits_2d(&vec![1.0_f32; 8 * 8], 8, 8, &meta).unwrap();
+        let ext = write_fits_image_extension_2d(&vec![2.0_f32; 8 * 8], 8, 8, "VARIANCE", &meta)
+            .unwrap();
+        assert_eq!(ext.len() % FITS_BLOCK_BYTES, 0);
+        let ext_first = std::str::from_utf8(&ext[..FITS_CARD_BYTES]).unwrap();
+        assert!(ext_first.starts_with("XTENSION= 'IMAGE   '"));
+        combined.extend_from_slice(&ext);
+        assert_eq!(combined.len() % FITS_BLOCK_BYTES, 0);
+        let primary = inspect_fits_header(&combined).unwrap();
+        assert!(primary.extend);
+        assert_eq!(primary.axes, vec![8, 8]);
+    }
+
+    #[test]
+    fn test_inspect_fits_header_rejects_corrupt_inputs() {
+        assert!(inspect_fits_header(&[]).is_err());
+        assert!(inspect_fits_header(&[b' '; 100]).is_err());
+        // Valid length, missing SIMPLE
+        let mut bad = vec![b' '; FITS_BLOCK_BYTES];
+        bad[..3].copy_from_slice(b"END");
+        assert!(inspect_fits_header(&bad).is_err());
+    }
+}

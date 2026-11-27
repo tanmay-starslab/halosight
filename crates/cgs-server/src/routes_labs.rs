@@ -7,7 +7,8 @@
 use crate::{
     agn_smbh_api, bayesian_api, blazar_neutrino_api, blind_finder_api, catalog_api, chem_evo_api,
     cmb_api, compare_api,
-    cosmo_evo_api, cosmic_rays_api, dm_halos_api, dust_pol_api, exoplanet_api, frb_api,
+    cosmo_evo_api, cosmic_rays_api, dm_halos_api, dust_pol_api, exoplanet_api, fits_export_api,
+    frb_api,
     galactic_dynamics_api, galaxy_props_api, grb_afterglow_api,
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api,
@@ -819,5 +820,14 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/pdr/export",
             post(pdr_astrochem_api::pdr_export_handler),
+        )
+        // Wave 65A: Pure-Rust Standard FITS 4.0 WCS 2D/3D Exporter (DS9 / CARTA / Astropy)
+        .route(
+            "/api/export/fits-2d",
+            post(fits_export_api::export_fits_2d_handler),
+        )
+        .route(
+            "/api/export/fits-cube",
+            post(fits_export_api::export_fits_cube_handler),
         )
 }
