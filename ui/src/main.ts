@@ -911,6 +911,7 @@ function bootstrap(): void {
   let openGrbAfterglow = (): void => {};
   let openBlazarNeutrino = (): void => {};
   let openPdrAstrochem = (): void => {};
+  let openHabitabilityEbm = (): void => {};
   let openStellarEvo = (): void => {};
   let openStellarWind = (): void => {};
   let openCosmoEvolution = (): void => {};
@@ -1012,6 +1013,7 @@ function bootstrap(): void {
     onOpenGrbAfterglow: () => openGrbAfterglow(),
     onOpenBlazarNeutrino: () => openBlazarNeutrino(),
     onOpenPdrAstrochem: () => openPdrAstrochem(),
+    onOpenHabitabilityEbm: () => openHabitabilityEbm(),
     onOpenStellarEvo: () => openStellarEvo(),
     onOpenStellarWind: () => openStellarWind(),
     onOpenCosmoEvolution: () => openCosmoEvolution(),
@@ -1383,6 +1385,12 @@ function bootstrap(): void {
     'pdrAstrochem',
     () => import('./components/PdrAstrochemModal'),
     (m) => new m.PdrAstrochemModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const habitabilityEbmModal = createLazyModal(
+    'habitabilityEbm',
+    () => import('./components/HabitabilityEbmModal'),
+    (m) => new m.HabitabilityEbmModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const stellarEvoModal = createLazyModal(
@@ -3354,6 +3362,10 @@ function bootstrap(): void {
     void pdrAstrochemModal.open();
   };
 
+  openHabitabilityEbm = () => {
+    void habitabilityEbmModal.open();
+  };
+
   openStellarEvo = () => {
     void stellarEvoModal.open();
   };
@@ -4145,6 +4157,7 @@ function bootstrap(): void {
       onOpenGrbAfterglow: () => openGrbAfterglow(),
       onOpenBlazarNeutrino: () => openBlazarNeutrino(),
       onOpenPdrAstrochem: () => openPdrAstrochem(),
+      onOpenHabitabilityEbm: () => openHabitabilityEbm(),
       onOpenStellarEvo: () => openStellarEvo(),
       onOpenStellarWind: () => openStellarWind(),
       onOpenCosmoEvolution: () => openCosmoEvolution(),

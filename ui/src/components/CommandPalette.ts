@@ -124,6 +124,7 @@ export interface CommandPaletteActions {
   onOpenGrbAfterglow?: () => void;
   onOpenBlazarNeutrino?: () => void;
   onOpenPdrAstrochem?: () => void;
+  onOpenHabitabilityEbm?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -700,6 +701,15 @@ export class CommandPalette {
       'exoplanet atmosphere transmission emission spectroscopy jwst nirspec prism g395h miri lrs wasp39b wasp-39b k2-18b k218b trappist-1e trappist1e hd209458b wasp96b biosignature co2 4.3 so2 4.05 ch4 3.3 o3 9.6 h2o guillot tp profile secondary eclipse brightness temperature scale height cloud deck rayleigh haze',
       32,
       () => this.extraActions.onOpenExoplanetSpec?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Habitable Zones, 1D Climate EBM & Snowball Lab',
+      'Kopparapu+13/14 HZ limits, 48-band Budyko-Sellers-North 1D climate EBM PDE, Snowball Earth hysteresis, obliquity seasons, ESI & tidal locking (Earth, TRAPPIST-1e, Proxima b, Kepler-186f, TOI-700 d)',
+      'habitability habitable zone hz kopparapu 2013 2014 climate ebm energy balance model budyko sellers north snowball earth hysteresis bifurcation ice albedo feedback obliquity eccentricity seasons tidal locking esi earth similarity index trappist-1e trappist1e proxima b kepler-186f toi-700d astrobiology',
+      33,
+      () => this.extraActions.onOpenHabitabilityEbm?.(),
     );
     this.pushItem(
       items,

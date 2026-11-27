@@ -59,6 +59,7 @@ export interface TopHeaderActions {
   onOpenGrbAfterglow?: () => void;
   onOpenBlazarNeutrino?: () => void;
   onOpenPdrAstrochem?: () => void;
+  onOpenHabitabilityEbm?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -458,6 +459,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-exoplanet-spec">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>Exoplanet Spectroscopy &amp; JWST Biosignatures</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-habitability-ebm">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Habitable Zones, 1D Climate EBM &amp; Snowball Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-stellar-wind">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Parker Stellar Winds &amp; Exoplanet Space Weather Lab</span></span>
@@ -1464,6 +1468,9 @@ export class TopHeader {
         break;
       case 'open-exoplanet-spec':
         this.actions.onOpenExoplanetSpec?.();
+        break;
+      case 'open-habitability-ebm':
+        this.actions.onOpenHabitabilityEbm?.();
         break;
       case 'open-lss-bao':
         this.actions.onOpenLssBao?.();
