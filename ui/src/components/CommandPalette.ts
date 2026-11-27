@@ -131,6 +131,7 @@ export interface CommandPaletteActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenMockSps?: () => void;
   onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
@@ -367,6 +368,15 @@ export class CommandPalette {
       'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
       31,
       () => this.extraActions.onOpenXrismSz?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Spatially Resolved SPS, Lick Indices & Mock JWST / HST / Rubin / Roman Studio',
+      'Charlot-Fall dust screen, Dn(4000)-Hdelta_A Kauffmann+03 plane, MaNGA/CALIFA gradients & PSF-convolved Lupton RGB',
+      'sps stellar population synthesis lick indices dn4000 hdelta mgb mgfe mock image jwst nircam hst wfc3 rubin lsst roman wfi psf lupton asinh charlot fall manga califa sami sfh radial age metallicity',
+      31,
+      () => this.extraActions.onOpenMockSps?.(),
     );
     this.pushItem(
       items,

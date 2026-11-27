@@ -25,6 +25,7 @@ pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod mhd_api;
 pub mod ml_phase_space_api;
+pub mod mock_sps_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
@@ -786,6 +787,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/gw/analyze", post(gw_smbh_api::gw_analyze_handler))
         .route("/api/gw/benchmarks", get(gw_smbh_api::gw_benchmarks_handler))
         .route("/api/gw/export", post(gw_smbh_api::gw_export_handler))
+        .route("/api/sps/mock-image", post(mock_sps_api::sps_mock_image_handler))
+        .route("/api/sps/indices", post(mock_sps_api::sps_indices_handler))
+        .route("/api/sps/benchmarks", get(mock_sps_api::sps_benchmarks_handler))
+        .route("/api/sps/export", post(mock_sps_api::sps_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))

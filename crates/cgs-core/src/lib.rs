@@ -52,6 +52,7 @@ pub mod macro_recorder;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod ml_phase_space;
+pub mod mock_sps;
 pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
@@ -257,6 +258,18 @@ pub use igm_eor::{
     P1dBenchmarkPoint, P1dScorecard, Power21cmCylindrical, Power21cmSphericalBin,
     SampleSkewerPreview, Ska1LowSensitivityPoint, SpinTempRegime, TauEffBenchmarkPoint,
     TauEffEvolutionPoint, ThermalStateFit, DARK_GAP_FLUX_THRESHOLD,
+};
+pub use mock_sps::{
+    ab_sb_to_fnu_cgs_per_arcsec2, charlot_fall_tau, charlot_fall_transmission,
+    classify_kauffmann03, compute_lick_indices, compute_ssp_indices,
+    convolve_gaussian_2d_separable, default_optical_wave_grid, fnu_cgs_to_ab_mag,
+    format_sps_apj_latex, format_sps_bibtex, format_sps_csv, get_sps_benchmarks, lupton_asinh_rgb,
+    sps_bibtex_refs, sps_kpc_per_arcsec, sps_luminosity_distance_mpc, ssp_mass_to_light_v,
+    ssp_spectrum_flambda, synthesize_mock_sps, FilterBandSpec, KauffmannLocusPoint, LickIndices,
+    MockSpsRequest, MockSpsResult, SpsBenchmarksBundle, SpsBibtexRef, SpsGalaxyPreset,
+    SpsIndicesRequest, SpsIndicesResult, SpsPhotometrySummary, SpsPresetSpec, SpsRadialBin,
+    SpsSfhBin, SpsSpaxelSample, SpsSpectrumPoint, SurveyGradientBenchmark, TelescopeId,
+    TelescopeSpec, CF00_BIRTH_CLOUD_GYR, CF00_DEFAULT_POWER_N, SPS_WAVE_MAX_A, SPS_WAVE_MIN_A,
 };
 pub use morphology::{
     analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,
