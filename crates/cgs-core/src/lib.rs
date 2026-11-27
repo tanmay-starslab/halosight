@@ -83,6 +83,7 @@ pub mod shocks;
 pub mod snapshot;
 pub mod starforge_gmc;
 pub mod stellar_evo;
+pub mod stellar_wind;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
@@ -673,6 +674,16 @@ pub use stretch::{
     apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
     minmax_limits, percentile_limits, quantize_with_stretch, quantize_with_stretch_and_transfer,
     sqrt_stretch, zscale_limits, StretchMode,
+};
+pub use stellar_wind::{
+    analyze_stellar_wind, compute_benchmark_rows, erkaev07_k_tide, format_stellar_wind_apj_latex,
+    format_stellar_wind_bibtex, format_stellar_wind_csv, fulton_valley_radius_rearth,
+    get_stellar_wind_benchmarks, isothermal_sound_speed_cgs, parker_residual, parker_rhs,
+    parker_sonic_radius_cgs, planet_radius_rearth, solve_parker_mach, stellar_wind_bibtex_refs,
+    stellar_xuv_luminosity_cgs, xuv_saturation_time_gyr, FultonPopulationPoint, ParkerSpiralArm,
+    PhotoevapTrackPoint, ResolvedStellarWindParams, StellarWindBenchmarkRow,
+    StellarWindBenchmarksBundle, StellarWindBibtexRef, StellarWindPreset, StellarWindPresetSpec,
+    StellarWindRequest, StellarWindResult, StellarWindSummary, ValleyCurvePoint, WindRadialPoint,
 };
 pub use substructure::{
     analyze_substructure, classical_mw_dsphs, compute_plane_of_satellites, compute_radial_bins,
