@@ -41,6 +41,7 @@ pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
+pub mod stellar_evo_api;
 pub mod substructure_api;
 pub mod svo_api;
 pub mod tap_archive_api;
