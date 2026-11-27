@@ -11,7 +11,8 @@ use crate::{
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api,
     neutron_star_api, obs_api, outflows_api, project_api, proto_disk_api, radio_api, regions_api,
-    reionization_api, selection_api, shocks_api, starforge_api, stellar_evo_api, substructure_api,
+    reionization_api, selection_api, shocks_api, starforge_api, stellar_evo_api,
+    stellar_wind_api, substructure_api,
     svo_api, tap_archive_api, timeseries_api, tng_api,
     transients_api, universal_import_api, vo_api, voigt_api, xray_binary_api, xray_maps_api,
     xrism_sz_api, AppState,
@@ -765,5 +766,18 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/xray-binary/export",
             post(xray_binary_api::xray_binary_export_handler),
+        )
+        // Wave 63B: Parker Transonic Stellar Winds, Magnetospheres & Exoplanet XUV Photoevaporation
+        .route(
+            "/api/stellar-wind/analyze",
+            post(stellar_wind_api::stellar_wind_analyze_handler),
+        )
+        .route(
+            "/api/stellar-wind/benchmarks",
+            get(stellar_wind_api::stellar_wind_benchmarks_handler),
+        )
+        .route(
+            "/api/stellar-wind/export",
+            post(stellar_wind_api::stellar_wind_export_handler),
         )
 }

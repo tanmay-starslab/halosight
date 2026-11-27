@@ -909,6 +909,7 @@ function bootstrap(): void {
   let openNeutronStar = (): void => {};
   let openXrayBinary = (): void => {};
   let openStellarEvo = (): void => {};
+  let openStellarWind = (): void => {};
   let openCosmoEvolution = (): void => {};
   let openGalacticDynamics = (): void => {};
   let openOutflowsLab = (): void => {};
@@ -1006,6 +1007,7 @@ function bootstrap(): void {
     onOpenNeutronStar: () => openNeutronStar(),
     onOpenXrayBinary: () => openXrayBinary(),
     onOpenStellarEvo: () => openStellarEvo(),
+    onOpenStellarWind: () => openStellarWind(),
     onOpenCosmoEvolution: () => openCosmoEvolution(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenOutflowsLab: () => openOutflowsLab(),
@@ -1363,6 +1365,12 @@ function bootstrap(): void {
     'stellarEvo',
     () => import('./components/StellarEvoModal'),
     (m) => new m.StellarEvoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const stellarWindModal = createLazyModal(
+    'stellarWind',
+    () => import('./components/StellarWindModal'),
+    (m) => new m.StellarWindModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cosmoEvolutionModal = createLazyModal(
@@ -3250,6 +3258,10 @@ function bootstrap(): void {
     void stellarEvoModal.open();
   };
 
+  openStellarWind = () => {
+    void stellarWindModal.open();
+  };
+
   openCosmoEvolution = () => {
     void cosmoEvolutionModal.open();
   };
@@ -4031,6 +4043,7 @@ function bootstrap(): void {
       onOpenNeutronStar: () => openNeutronStar(),
       onOpenXrayBinary: () => openXrayBinary(),
       onOpenStellarEvo: () => openStellarEvo(),
+      onOpenStellarWind: () => openStellarWind(),
       onOpenCosmoEvolution: () => openCosmoEvolution(),
       onOpenGalacticDynamics: () => openGalacticDynamics(),
       onOpenOutflowsLab: () => openOutflowsLab(),

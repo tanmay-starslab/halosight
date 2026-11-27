@@ -30373,3 +30373,533 @@ input[type='range'].studio-range:focus-visible {
     height: 380px;
   }
 }
+
+
+/* ==========================================================================
+   Wave 63B: Parker Stellar Winds & Exoplanet Space Weather Lab Modal
+   ========================================================================== */
+
+.swind-card {
+  width: min(1390px, calc(100vw - 24px));
+  height: min(868px, calc(100vh - 24px));
+  max-height: calc(100vh - 24px);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+}
+
+.modal-backdrop.open .swind-card {
+  animation: modal-glass-in 200ms var(--ease-flow) both;
+}
+
+.swind-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  min-height: 46px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.swind-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.swind-header-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.swind-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.swind-status {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+}
+
+.swind-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.swind-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.swind-ctrl-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.swind-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.swind-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.swind-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-border);
+}
+
+.swind-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.swind-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.swind-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.swind-tab-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.swind-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.swind-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.swind-body {
+  display: grid;
+  grid-template-columns: 266px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.swind-sidebar {
+  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  padding: 7px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3.5px;
+  overflow-y: auto;
+}
+
+.swind-section-head {
+  font-size: 9.8px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.swind-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.swind-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 10.8px;
+  color: var(--text-secondary);
+}
+
+.swind-slider-head .mono {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 10.6px;
+}
+
+.swind-slider-row input[type='range'] {
+  width: 100%;
+  height: 14px;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.swind-physics-box {
+  margin-top: auto;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 2.5px;
+}
+
+.swind-physics-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent-text);
+}
+
+.swind-physics-line {
+  font-size: 10.4px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.swind-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.swind-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.swind-kpi {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.swind-kpi-accent {
+  border-color: var(--accent-border);
+}
+
+.swind-kpi-good {
+  border-color: rgba(74, 222, 128, 0.38);
+}
+
+.swind-kpi-cool {
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.swind-kpi-warm {
+  border-color: rgba(251, 146, 60, 0.42);
+}
+
+.swind-kpi-warn {
+  border-color: rgba(251, 113, 133, 0.48);
+}
+
+.swind-kpi-label {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.swind-kpi-val {
+  font-size: 12.6px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.swind-kpi-sub {
+  font-size: 9.8px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.swind-panel {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.swind-panel.active {
+  display: flex;
+}
+
+.swind-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.swind-canvas-card,
+.swind-table-card {
+  border-radius: 10px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.swind-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.swind-card-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.swind-badge {
+  font-size: 10.5px;
+  color: var(--accent-text);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  white-space: nowrap;
+}
+
+.swind-canvas-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.swind-tall-wrap {
+  height: 556px;
+}
+
+.swind-score-wrap {
+  height: 225px;
+}
+
+.swind-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.swind-table-scroll {
+  overflow-x: auto;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.swind-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.4px;
+}
+
+.swind-table th,
+.swind-table td {
+  padding: 5.5px 6px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.swind-table th {
+  font-size: 10.2px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.swind-table td strong {
+  color: var(--text-primary);
+}
+
+.swind-row-highlight td {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.swind-bench-click {
+  cursor: pointer;
+}
+
+.swind-bench-click:hover td {
+  background: var(--bg-hover);
+}
+
+.swind-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.swind-pill-good {
+  background: rgba(74, 222, 128, 0.16);
+  color: #4ade80;
+}
+
+.swind-pill-warn {
+  background: rgba(251, 113, 133, 0.18);
+  color: #fb7185;
+}
+
+[data-theme='light'] .swind-pill-good {
+  background: rgba(21, 128, 61, 0.14);
+  color: #15803d;
+}
+
+[data-theme='light'] .swind-pill-warn {
+  background: rgba(190, 18, 60, 0.14);
+  color: #be123c;
+}
+
+[data-theme='light'] .swind-card {
+  background: #fcfcf9;
+}
+
+[data-theme='light'] .swind-kpi,
+[data-theme='light'] .swind-canvas-card,
+[data-theme='light'] .swind-table-card,
+[data-theme='light'] .swind-physics-box,
+[data-theme='light'] .swind-select {
+  background: #ffffff;
+}
+
+[data-theme='light'] .swind-sidebar,
+[data-theme='light'] .swind-tabs,
+[data-theme='light'] .swind-card-head,
+[data-theme='light'] .swind-table th {
+  background: #f5f5f0;
+}
+
+@media (max-width: 1120px) {
+  .swind-header {
+    flex-wrap: wrap;
+  }
+  .swind-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .swind-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .swind-grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .swind-tall-wrap {
+    height: 380px;
+  }
+}
