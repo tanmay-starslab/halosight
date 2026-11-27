@@ -5,7 +5,7 @@
 //! 2. Mounting its `.route(...)` entries inside [`mount_science_lab_routes`] below.
 
 use crate::{
-    agn_smbh_api, bayesian_api, blind_finder_api, catalog_api, chem_evo_api, compare_api,
+    agn_smbh_api, bayesian_api, blind_finder_api, catalog_api, chem_evo_api, cmb_api, compare_api,
     cosmic_rays_api, dm_halos_api, dust_pol_api, exoplanet_api, frb_api, galaxy_props_api,
     gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api, obs_api,
@@ -704,4 +704,8 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/project/export-citation",
             post(project_api::project_export_citation_handler),
         )
+        // Wave 61A: CMB Temperature, Polarization (TT/TE/EE/BB) & Lensing Power Spectra Studio
+        .route("/api/cmb/analyze", post(cmb_api::cmb_analyze_handler))
+        .route("/api/cmb/benchmarks", get(cmb_api::cmb_benchmarks_handler))
+        .route("/api/cmb/export", post(cmb_api::cmb_export_handler))
 }

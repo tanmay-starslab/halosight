@@ -80,6 +80,7 @@ export interface TopHeaderActions {
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
+  onOpenCmbSpectra?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -516,6 +517,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lss-bao">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Large-Scale Structure, BAO &amp; RSD (DESI / Euclid)</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cmb-spectra">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>CMB Power Spectra &amp; Inflationary Polarization</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-substructure-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Substructure &amp; Satellites Lab (SHMF / TBTF)</span></span>
@@ -1407,6 +1411,9 @@ export class TopHeader {
         break;
       case 'open-lss-bao':
         this.actions.onOpenLssBao?.();
+        break;
+      case 'open-cmb-spectra':
+        this.actions.onOpenCmbSpectra?.();
         break;
       case 'open-cosmic-rays':
         this.actions.onOpenCosmicRays?.();
