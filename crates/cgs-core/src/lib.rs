@@ -32,6 +32,7 @@ pub mod chem_evo;
 pub mod clipmap;
 pub mod columnar_ipc;
 pub mod compare;
+pub mod cosmo_evolution;
 pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;
@@ -160,6 +161,20 @@ pub use compare::{
     compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
     foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
     CompareResult, CompareUnitFamily, SubpixelShift2D,
+};
+pub use cosmo_evolution::{
+    analyze_cosmo_evolution, behroozi19_shmr_efficiency, bryan_norman_delta_vir,
+    build_shmr_benchmark_curve, compute_preset_comparison, cosmo_e_z, cosmo_evo_bibtex_refs,
+    cosmic_time_gyr, dekel_birnboim_f_cold, fakhouri10_mdot_msun_yr, format_cosmo_evo_apj_latex,
+    format_cosmo_evo_bibtex, format_cosmo_evo_csv, get_cosmo_evo_benchmarks, hubble_gyr_inv,
+    moster18_shmr_efficiency, peeples14_reference_budget, popesso23_log10_sfr,
+    redshift_from_cosmic_time_gyr, rho_crit_msun_kpc3 as cosmo_rho_crit_msun_kpc3,
+    scan_snapshot_sequence, speagle14_log10_sfr,
+    virial_radius_kpc, virial_temp_k, virial_velocity_kms, CosmoEvoBenchmarksBundle,
+    CosmoEvoBibtexRef, CosmoEvoPreset, CosmoEvoPresetSpec, CosmoEvoRequest, CosmoEvoResult,
+    CosmoEvoStep, Peeples14ReferenceBudget, PresetComparisonRow as CosmoEvoComparisonRow,
+    ShmrBenchmarkCurvePoint, SnapshotScanResult, SnapshotSequenceEntry, COSMO_F_BARYON,
+    COSMO_METAL_YIELD_Y, COSMO_N_STEPS, COSMO_RECYCLING_R, DEFAULT_LOG10_M_SHOCK,
 };
 pub use cosmic_rays::{
     alfven_speed_kms, analytical_pure_diffusion_ecr, analyze_cosmic_rays, builtin_cr_benchmarks,
