@@ -8,12 +8,17 @@
 
 use crate::AppState;
 use axum::{
+    body::Bytes,
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use cgs_core::snapshot::SnapshotMeta;
+use cgs_core::columnar_ipc::{
+    columnar_from_gas_snapshot, encode_columnar_stream, inspect_columnar_bytes,
+    is_columnar_ipc_bytes,
+};
+use cgs_core::snapshot::{GasSnapshot, SnapshotMeta};
 use cgs_core::universal_import::{
     convert_to_gas_snapshot, import_formats_catalog, inspect_parsed_dataset,
     load_demo_raw_dataset, parse_dataset_bytes, parse_dataset_path, suggest_schema_mapping,
@@ -235,6 +240,197 @@ pub async fn import_load_handler(
     }
 }
 
+/// Optional JSON request payload for `POST /api/import/columnar/export`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ColumnarExportRequest {
+    #[serde(default)]
+    pub max_rows: Option<usize>,
+    #[serde(default)]
+    pub batch_rows: Option<usize>,
+    #[serde(default)]
+    pub include_stars: Option<bool>,
+    #[serde(default)]
+    pub dataset_name: Option<String>,
+}
+
+/// Optional JSON wrapper accepted by `POST /api/import/columnar/inspect` in addition to raw binary.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ColumnarInspectJsonRequest {
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub sample_rows: Option<usize>,
+}
+
+/// `POST /api/import/columnar/export`
+///
+/// Exports the active loaded snapshot (or a lightweight synthetic fallback if none is loaded)
+/// as a compact, 8-byte-aligned `CGSARROW` Arrow-IPC-framed binary columnar stream with
+/// `X-CGS-Columnar-Rows` and `X-CGS-Columnar-Cols` response headers.
+pub async fn columnar_export_handler(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Response {
+    let req: ColumnarExportRequest = if body.is_empty() {
+        ColumnarExportRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid columnar export JSON: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        let fallback_snap;
+        let snap: &GasSnapshot = if let Some(loaded) = &loaded_opt {
+            &loaded.snapshot
+        } else {
+            fallback_snap = GasSnapshot::load_preset("demo-cgm", Some(512))
+                .ok_or_else(|| "failed to synthesize fallback snapshot".to_string())?;
+            &fallback_snap
+        };
+
+        let max_rows = req.max_rows.map(|r| r.clamp(1, 500_000));
+        let batch_rows = req.batch_rows.map(|r| r.clamp(1, 250_000));
+        let include_stars = req.include_stars.unwrap_or(false);
+
+        let mut table = columnar_from_gas_snapshot(snap, max_rows, batch_rows, include_stars);
+        if let Some(name) = req.dataset_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            table.schema.metadata.insert("dataset_name".into(), name.to_string());
+        }
+        let row_count = table.total_rows();
+        let col_count = table.num_cols();
+        let batch_count = table.batches.len();
+        let safe_name: String = table
+            .schema
+            .metadata
+            .get("dataset_name")
+            .cloned()
+            .unwrap_or_else(|| "cgs_catalog".into())
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let encoded = encode_columnar_stream(&table).map_err(|e| e.to_string())?;
+        Ok::<_, String>((encoded, row_count, col_count, batch_count, safe_name))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((bytes, rows, cols, batches, safe_name))) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/vnd.apache.arrow.stream"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&rows.to_string()) {
+                headers.insert("x-cgs-columnar-rows", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&cols.to_string()) {
+                headers.insert("x-cgs-columnar-cols", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&batches.to_string()) {
+                headers.insert("x-cgs-columnar-batches", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}.arrow\"")) {
+                headers.insert(header::CONTENT_DISPOSITION, v);
+            }
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Columnar export task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/import/columnar/inspect`
+///
+/// Accepts either raw `CGSARROW` binary bytes (`application/vnd.apache.arrow.stream` /
+/// `application/octet-stream`) or JSON `{ "content_base64": "...", "sample_rows": 8 }`,
+/// returning schema metadata, row count, CSV compression ratio, and sample rows.
+pub async fn columnar_inspect_handler(headers: HeaderMap, body: Bytes) -> Response {
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Empty columnar payload" })),
+        )
+            .into_response();
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (raw_bytes, sample_limit) =
+        if !is_columnar_ipc_bytes(&body) && content_type.contains("application/json") {
+            let parsed: ColumnarInspectJsonRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("Invalid JSON body: {err}") })),
+                    )
+                        .into_response();
+                }
+            };
+            let b64 = match parsed.content_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => s,
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "Provide raw CGSARROW binary bytes or JSON content_base64" })),
+                    )
+                        .into_response();
+                }
+            };
+            let decoded = match decode_base64_payload(b64) {
+                Ok(v) => v,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+            (decoded, parsed.sample_rows.unwrap_or(8))
+        } else {
+            (body.to_vec(), 8)
+        };
+
+    let res = tokio::task::spawn_blocking(move || inspect_columnar_bytes(&raw_bytes, sample_limit))
+        .await;
+
+    match res {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Columnar inspect task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{build_router, AppState};
@@ -349,5 +545,78 @@ mod tests {
         let json_csv: serde_json::Value = serde_json::from_slice(&body_csv).unwrap();
         assert_json_all_finite(&json_csv, "load.custom_csv");
         assert_eq!(json_csv["diagnostics"]["num_gas_cells"].as_u64(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_columnar_export_and_inspect_roundtrip() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-w58c-columnar-ipc-test"),
+        );
+        let snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(512)).unwrap();
+        state.load_snapshot_blocking(snap, "demo-cgm".into());
+        let app = build_router(state);
+
+        // 1. Export active snapshot as binary CGSARROW stream
+        let req_exp = Request::builder()
+            .method("POST")
+            .uri("/api/import/columnar/export")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"max_rows":256,"batch_rows":128}"#))
+            .unwrap();
+        let resp_exp = app.clone().oneshot(req_exp).await.unwrap();
+        assert_eq!(resp_exp.status(), StatusCode::OK);
+        assert_eq!(
+            resp_exp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.apache.arrow.stream")
+        );
+        assert_eq!(
+            resp_exp
+                .headers()
+                .get("x-cgs-columnar-rows")
+                .and_then(|v| v.to_str().ok()),
+            Some("256")
+        );
+        let cols_hdr: usize = resp_exp
+            .headers()
+            .get("x-cgs-columnar-cols")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(cols_hdr >= 14);
+        let arrow_bytes = resp_exp.into_body().collect().await.unwrap().to_bytes();
+        assert!(arrow_bytes.starts_with(b"CGSARROW"));
+
+        // 2. Inspect binary payload directly via POST /api/import/columnar/inspect
+        let req_insp = Request::builder()
+            .method("POST")
+            .uri("/api/import/columnar/inspect")
+            .header("content-type", "application/vnd.apache.arrow.stream")
+            .body(Body::from(arrow_bytes.clone()))
+            .unwrap();
+        let resp_insp = app.clone().oneshot(req_insp).await.unwrap();
+        assert_eq!(resp_insp.status(), StatusCode::OK);
+        let body_insp = resp_insp.into_body().collect().await.unwrap().to_bytes();
+        let json_insp: serde_json::Value = serde_json::from_slice(&body_insp).unwrap();
+        assert_json_all_finite(&json_insp, "columnar.inspect");
+        assert_eq!(json_insp["row_count"].as_u64(), Some(256));
+        assert_eq!(json_insp["col_count"].as_u64(), Some(cols_hdr as u64));
+        assert_eq!(json_insp["batch_count"].as_u64(), Some(2));
+        assert!(json_insp["compression_ratio_vs_csv"].as_f64().unwrap() > 1.2);
+        assert_eq!(json_insp["sample_rows"].as_array().unwrap().len(), 8);
+
+        // 3. Reject malformed binary payload cleanly with 400
+        let req_bad = Request::builder()
+            .method("POST")
+            .uri("/api/import/columnar/inspect")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(&b"NOT_ARROW_STREAM"[..]))
+            .unwrap();
+        let resp_bad = app.oneshot(req_bad).await.unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

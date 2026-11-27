@@ -67,6 +67,7 @@ pub enum DatasetFormat {
     RamsesAmr,
     EnzoAmr,
     TipsyBinary,
+    ArrowColumnar,
     AstropyEcsv,
     TabularCsvTsv,
     Unknown,
@@ -80,6 +81,7 @@ impl DatasetFormat {
             Self::RamsesAmr => "ramses_amr",
             Self::EnzoAmr => "enzo_amr",
             Self::TipsyBinary => "tipsy_binary",
+            Self::ArrowColumnar => "arrow_columnar",
             Self::AstropyEcsv => "astropy_ecsv",
             Self::TabularCsvTsv => "tabular_csv_tsv",
             Self::Unknown => "unknown",
@@ -95,6 +97,9 @@ impl DatasetFormat {
             "tipsy" | "tipsy_binary" | "changa" | "gasoline" | "tipsy_changa" => {
                 Some(Self::TipsyBinary)
             }
+            "arrow" | "arrow_ipc" | "arrow_columnar" | "cgsarrow" | "columnar" | "ipc" => {
+                Some(Self::ArrowColumnar)
+            }
             "ecsv" | "astropy_ecsv" => Some(Self::AstropyEcsv),
             "csv" | "tsv" | "ipac" | "tabular" | "tabular_csv_tsv" => Some(Self::TabularCsvTsv),
             _ => None,
@@ -108,6 +113,7 @@ impl DatasetFormat {
             Self::RamsesAmr => "RAMSES AMR (info + hydro)",
             Self::EnzoAmr => "Enzo / yt AMR Hierarchy",
             Self::TipsyBinary => "ChaNGa / Gasoline / Tipsy Binary",
+            Self::ArrowColumnar => "CGS Arrow Columnar IPC Stream",
             Self::AstropyEcsv => "Astropy ECSV (YAML Units)",
             Self::TabularCsvTsv => "CSV / TSV / IPAC Table",
             Self::Unknown => "Unrecognized Dataset",
@@ -121,6 +127,7 @@ impl DatasetFormat {
             Self::RamsesAmr => SimFormat::Ramses,
             Self::EnzoAmr => SimFormat::AthenaPP,
             Self::TipsyBinary => SimFormat::GizmoFire,
+            Self::ArrowColumnar => SimFormat::CgsBinary,
             Self::AstropyEcsv | Self::TabularCsvTsv | Self::Unknown => SimFormat::Synthetic,
         }
     }
@@ -132,7 +139,10 @@ impl DatasetFormat {
             Self::RamsesAmr => UnitPreset::Ramses,
             Self::EnzoAmr => UnitPreset::Enzo,
             Self::TipsyBinary => UnitPreset::Tipsy,
-            Self::AstropyEcsv | Self::TabularCsvTsv | Self::Unknown => UnitPreset::AstroKpcMsunKms,
+            Self::ArrowColumnar
+            | Self::AstropyEcsv
+            | Self::TabularCsvTsv
+            | Self::Unknown => UnitPreset::AstroKpcMsunKms,
         }
     }
 }
@@ -889,6 +899,13 @@ pub fn import_formats_catalog() -> ImportFormatsCatalog {
             description: "ChaNGa / Gasoline / Tipsy 32-byte binary snapshots (big-endian & little-endian auto-detected) with gas, DM & stars.".into(),
         },
         SupportedFormatInfo {
+            id: DatasetFormat::ArrowColumnar.id().to_string(),
+            display_name: DatasetFormat::ArrowColumnar.display_name().to_string(),
+            extensions: vec![".arrow".into(), ".ipc".into(), ".cgsarrow".into()],
+            default_unit_preset: UnitPreset::AstroKpcMsunKms,
+            description: "Zero-dependency pure-Rust CGSARROW columnar binary / Arrow IPC framed streams (Float64, Float32, Int64, Utf8).".into(),
+        },
+        SupportedFormatInfo {
             id: DatasetFormat::AstropyEcsv.id().to_string(),
             display_name: DatasetFormat::AstropyEcsv.display_name().to_string(),
             extensions: vec![".ecsv".into()],
@@ -1113,6 +1130,20 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
             format: DatasetFormat::RamsesAmr,
             format_id: DatasetFormat::RamsesAmr.id().into(),
             display_name: DatasetFormat::RamsesAmr.display_name().into(),
+            confidence: 0.99,
+            evidence,
+            byte_order: Some("little_endian".into()),
+            delimiter: None,
+        };
+    }
+
+    // 2b. CGS Arrow Columnar IPC binary stream (`CGSARROW`)
+    if crate::columnar_ipc::is_columnar_ipc_bytes(head_bytes) {
+        evidence.push("CGSARROW Arrow IPC columnar stream magic detected".into());
+        return FormatDetectionResult {
+            format: DatasetFormat::ArrowColumnar,
+            format_id: DatasetFormat::ArrowColumnar.id().into(),
+            display_name: DatasetFormat::ArrowColumnar.display_name().into(),
             confidence: 0.99,
             evidence,
             byte_order: Some("little_endian".into()),
@@ -3556,6 +3587,66 @@ pub fn parse_dataset_bytes(
 
     match det.format {
         DatasetFormat::TipsyBinary => parse_tipsy_binary(bytes, label),
+        DatasetFormat::ArrowColumnar => {
+            let table = crate::columnar_ipc::decode_columnar_stream(bytes).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!("Arrow columnar IPC decode failed: {e}"))
+            })?;
+            let extracted = table.to_numeric_columns();
+            let columns = extracted.columns;
+            let column_units = extracted.units;
+            let column_dtypes = extracted.dtypes;
+            if columns.is_empty() || table.total_rows() == 0 {
+                return Err(UniversalImportError::EmptyDataset);
+            }
+            let redshift = table
+                .schema
+                .metadata
+                .get("redshift")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let box_size_kpc_hint = table
+                .schema
+                .metadata
+                .get("box_size_kpc")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let rvir_kpc_hint = table
+                .schema
+                .metadata
+                .get("rvir_kpc")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let dataset_name = table
+                .schema
+                .metadata
+                .get("dataset_name")
+                .cloned()
+                .unwrap_or_else(|| label.to_string());
+            let mut inferred_units = UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms);
+            apply_inferred_units_from_strings(&mut inferred_units, &column_units);
+            let notes = vec![format!(
+                "Decoded CGSARROW IPC stream: {} row(s), {} column(s), {} record batch(es)",
+                table.total_rows(),
+                table.num_cols(),
+                table.batches.len()
+            )];
+            Ok(ParsedRawDataset {
+                dataset_name,
+                detection: det,
+                columns,
+                column_units,
+                column_dtypes,
+                redshift,
+                box_size_kpc_hint,
+                rvir_kpc_hint,
+                num_dm_particles: 0,
+                num_star_particles: 0,
+                stars: None,
+                inferred_units,
+                notes,
+            })
+        }
         DatasetFormat::RamsesAmr => {
             let text = std::str::from_utf8(bytes).map_err(|_| {
                 UniversalImportError::InvalidFormat("RAMSES text payload is not valid UTF-8".into())

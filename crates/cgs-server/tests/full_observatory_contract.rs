@@ -164,6 +164,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/xrism/benchmarks",
         "/api/dust-pol/benchmarks",
         "/api/sps/benchmarks",
+        "/api/proto-disk/benchmarks",
+        "/api/transients/benchmarks",
         "/api/cr/benchmarks",
         "/api/chem/benchmarks",
         "/api/lya-mcrt/benchmarks",
@@ -272,6 +274,33 @@ async fn full_observatory_post_routes_contract() {
         ("/api/cr/transport", json!({})),
         ("/api/chem/evolve", json!({})),
         ("/api/mhd/analyze", json!({})),
+        (
+            "/api/proto-disk/synthesize",
+            json!({ "preset": "hd163296", "grid_size": 48, "n_radial": 64 }),
+        ),
+        (
+            "/api/proto-disk/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "hd163296", "grid_size": 48, "n_radial": 64 }
+            }),
+        ),
+        (
+            "/api/transients/lightcurve",
+            json!({ "kind": "kilonova", "n_points": 48 }),
+        ),
+        (
+            "/api/transients/snr-feedback",
+            json!({ "use_snapshot_ism": true, "n_points": 48 }),
+        ),
+        (
+            "/api/transients/export",
+            json!({
+                "format": "csv",
+                "lightcurve": { "kind": "sn_ia", "n_points": 32 },
+                "snr": { "use_snapshot_ism": true, "n_points": 32 }
+            }),
+        ),
     ];
 
     for (uri, payload) in post_routes {
@@ -292,6 +321,63 @@ async fn full_observatory_post_routes_contract() {
             "POST {uri} exceeded latency ceiling ({elapsed_ms:.1} ms >= {MAX_ROUTE_LATENCY_MS:.0} ms)"
         );
     }
+
+    // Wave 58C: Pure-Rust Arrow IPC Columnar export -> inspect binary round-trip contract
+    let t_exp = Instant::now();
+    let exp_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/import/columnar/export")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "max_rows": 512, "batch_rows": 256 }).to_string(),
+        ))
+        .unwrap();
+    let exp_resp = app.clone().oneshot(exp_req).await.unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+    let exp_ct = exp_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        exp_ct.contains("application/vnd.apache.arrow.stream"),
+        "expected Arrow IPC content-type, got {exp_ct:?}"
+    );
+    let rows_hdr: u64 = exp_resp
+        .headers()
+        .get("x-cgs-columnar-rows")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("missing X-CGS-Columnar-Rows header");
+    let cols_hdr: u64 = exp_resp
+        .headers()
+        .get("x-cgs-columnar-cols")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .expect("missing X-CGS-Columnar-Cols header");
+    assert_eq!(rows_hdr, 512);
+    assert!(cols_hdr >= 14);
+    let arrow_bytes = exp_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(arrow_bytes.starts_with(b"CGSARROW"));
+    assert!(t_exp.elapsed().as_secs_f64() * 1000.0 < MAX_ROUTE_LATENCY_MS);
+
+    let t_insp = Instant::now();
+    let insp_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/import/columnar/inspect")
+        .header(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")
+        .body(Body::from(arrow_bytes))
+        .unwrap();
+    let insp_resp = app.clone().oneshot(insp_req).await.unwrap();
+    assert_eq!(insp_resp.status(), StatusCode::OK);
+    let insp_bytes = insp_resp.into_body().collect().await.unwrap().to_bytes();
+    let insp_val: Value = serde_json::from_slice(&insp_bytes).unwrap();
+    assert_json_no_nan_or_inf("POST /api/import/columnar/inspect", &insp_val, "$");
+    assert_eq!(insp_val["row_count"].as_u64(), Some(512));
+    assert_eq!(insp_val["col_count"].as_u64(), Some(cols_hdr));
+    assert!(insp_val["compression_ratio_vs_csv"].as_f64().unwrap_or(0.0) > 1.2);
+    assert!(!insp_val["sample_rows"].as_array().unwrap().is_empty());
+    assert!(t_insp.elapsed().as_secs_f64() * 1000.0 < MAX_ROUTE_LATENCY_MS);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

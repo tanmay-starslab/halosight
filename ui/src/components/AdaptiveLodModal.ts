@@ -16,6 +16,7 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
 import type { AdaptiveLodBrick3D, AdaptiveLodViewportState } from './Viewport3D';
 
@@ -1210,6 +1211,20 @@ export class AdaptiveLodModal {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const parsed = (await res.json()) as SvoBricksResponse;
       if (seq !== this.requestSeq) return;
+      // Offload any quantized ghost-apron brick payloads to the WebWorker decoder
+      const firstPacked = parsed.bricks.find(
+        (b) => Array.isArray((b as { quantized_u8?: number[] }).quantized_u8),
+      ) as (StreamedBrickPayload & { quantized_u8?: number[] }) | undefined;
+      if (firstPacked?.quantized_u8 && firstPacked.quantized_u8.length > 0) {
+        const brickBuf = new Uint8Array(firstPacked.quantized_u8).buffer;
+        void volumeDecodeClient
+          .decodeSvoBrickBuffer(brickBuf, {
+            paddedDim: firstPacked.padded_dim,
+            minVal: firstPacked.min_val,
+            maxVal: firstPacked.max_val,
+          })
+          .catch(() => {});
+      }
       this.bricksPlan = parsed;
       this.renderStreamStrip();
     } catch (err) {

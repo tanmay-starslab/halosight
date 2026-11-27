@@ -7,6 +7,7 @@ import {
   openNativeSnapshot,
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
+import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import {
   AskChatDrawer,
   type AskNavigateAction,
@@ -59,6 +60,7 @@ import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
 import { AgnSmbhModal } from './components/AgnSmbhModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { ProtoDiskModal } from './components/ProtoDiskModal';
+import { ExoplanetSpecModal } from './components/ExoplanetSpecModal';
 import { LssBaoModal } from './components/LssBaoModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
@@ -959,6 +961,7 @@ function bootstrap(): void {
   let openAgnSmbh = (): void => {};
   let openStarforgeGmc = (): void => {};
   let openProtoDisk = (): void => {};
+  let openExoplanetSpec = (): void => {};
   let openLssBao = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
@@ -988,6 +991,7 @@ function bootstrap(): void {
     onOpenJwstAlma: () => openJwstAlma(),
   });
   const viewport = new Viewport3D();
+  volumeDecodeClient.warmup();
 
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
@@ -1045,6 +1049,7 @@ function bootstrap(): void {
     onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenProtoDisk: () => openProtoDisk(),
+    onOpenExoplanetSpec: () => openExoplanetSpec(),
     onOpenLssBao: () => openLssBao(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
@@ -1219,6 +1224,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const protoDiskModal = new ProtoDiskModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const exoplanetSpecModal = new ExoplanetSpecModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const lssBaoModal = new LssBaoModal({
@@ -2568,6 +2576,12 @@ function bootstrap(): void {
     close: (opts) => protoDiskModal.close(opts),
   });
   modalManager.register({
+    id: 'exoplanetSpec',
+    el: exoplanetSpecModal.el,
+    isOpen: () => exoplanetSpecModal.isOpen(),
+    close: (opts) => exoplanetSpecModal.close(opts),
+  });
+  modalManager.register({
     id: 'lssBao',
     el: lssBaoModal.el,
     isOpen: () => lssBaoModal.isOpen(),
@@ -2889,6 +2903,10 @@ function bootstrap(): void {
 
   openProtoDisk = () => {
     modalManager.open('protoDisk', () => protoDiskModal.open());
+  };
+
+  openExoplanetSpec = () => {
+    modalManager.open('exoplanetSpec', () => exoplanetSpecModal.open());
   };
 
   openLssBao = () => {
@@ -3661,6 +3679,7 @@ function bootstrap(): void {
       onOpenAgnSmbh: () => openAgnSmbh(),
       onOpenStarforgeGmc: () => openStarforgeGmc(),
       onOpenProtoDisk: () => openProtoDisk(),
+      onOpenExoplanetSpec: () => openExoplanetSpec(),
       onOpenLssBao: () => openLssBao(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
@@ -3993,6 +4012,7 @@ function bootstrap(): void {
     agnSmbhModal.el,
     starforgeGmcModal.el,
     protoDiskModal.el,
+    exoplanetSpecModal.el,
     lssBaoModal.el,
     cosmicRaysModal.el,
     chemEvoModal.el,
