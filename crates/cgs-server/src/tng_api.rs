@@ -16,7 +16,7 @@
 //!   printed in `Debug`, or echoed in HTTP responses or error strings.
 
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -39,9 +39,19 @@ pub const MAX_SUBHALO_ID: u64 = 100_000_000;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_CUTOUT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB safety cap
 const MAX_TREE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB safety cap
+const MAX_BATCH_FETCH_SUBHALOS: usize = 20;
 const TNG_API_KEY_HEADER: &str = "x-tng-api-key";
 
 static TNG_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Smart minimal CGM gas-field cutout query string (default in Wave 53B).
+/// Requests only the 8 core hydro/chemistry fields needed for CGM/ICM ionization,
+/// temperature, and sightline spectroscopy — cutting TNG50-1 cutout sizes 3-5x
+/// and eliminating upstream `504 Gateway Timeout` failures.
+pub const CUTOUT_QUERY_CGM_MINIMAL: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate";
+
+/// Extended MHD + multi-element chemistry gas cutout query string (`cgm_minimal` + `MagneticField,GFM_Metals`).
+pub const CUTOUT_QUERY_MHD_METALS: &str = "gas=Coordinates,Density,InternalEnergy,ElectronAbundance,Masses,Velocities,GFM_Metallicity,StarFormationRate,MagneticField,GFM_Metals";
 
 /// Standard IllustrisTNG physical cutout query string (Gas + Stars + BHs).
 pub const CUTOUT_QUERY_STANDARD: &str = "gas=Coordinates,Masses,Density,InternalEnergy,ElectronAbundance,GFM_Metallicity,Velocities,MagneticField,NeutralHydrogenAbundance,StarFormationRate&stars=Coordinates,Masses,Velocities,GFM_StellarPhotometrics,GFM_StellarFormationTime&bhs=Coordinates,Masses,BH_Mass,BH_Mdot";
@@ -1082,8 +1092,8 @@ impl Default for TngApiConfig {
         Self {
             api_base: DEFAULT_TNG_API_BASE.to_string(),
             server_api_key: None,
-            request_timeout: Duration::from_secs(30),
-            download_timeout: Duration::from_secs(600),
+            request_timeout: Duration::from_secs(45),
+            download_timeout: Duration::from_secs(900),
             retry_delays_ms: vec![1500, 3500],
         }
     }
@@ -1413,17 +1423,23 @@ pub fn validate_order_by(raw: Option<&str>) -> Result<String, String> {
     ))
 }
 
-/// Validate cutout `fields_preset` and map it to the safe TNG query string.
+/// Validate cutout `cutout_profile` / `fields_preset` and map it to the safe TNG query string.
+/// Defaults to `"cgm_minimal"` (8 core gas fields, 3-5x smaller cutouts to avoid upstream 504s).
 pub fn resolve_cutout_query(preset: Option<&str>) -> Result<(&'static str, &'static str), String> {
     let clean = preset
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("standard");
+        .unwrap_or("cgm_minimal");
     match clean {
+        "cgm_minimal" => Ok(("cgm_minimal", CUTOUT_QUERY_CGM_MINIMAL)),
+        "mhd_metals" => Ok(("mhd_metals", CUTOUT_QUERY_MHD_METALS)),
         "standard" => Ok(("standard", CUTOUT_QUERY_STANDARD)),
         "gas_only" => Ok(("gas_only", CUTOUT_QUERY_GAS_ONLY)),
         "full" => Ok(("full", CUTOUT_QUERY_FULL)),
-        _ => Err("Invalid fields_preset: expected 'standard', 'full', or 'gas_only'".to_string()),
+        _ => Err(
+            "Invalid cutout_profile / fields_preset: expected 'cgm_minimal', 'mhd_metals', 'standard', 'gas_only', or 'full'"
+                .to_string(),
+        ),
     }
 }
 
@@ -1499,6 +1515,8 @@ pub struct TngSubhaloMeta {
     pub has_bhs: Option<bool>,
     #[serde(default)]
     pub has_dm: Option<bool>,
+    #[serde(default)]
+    pub sha256_short: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1518,7 +1536,75 @@ pub struct CachedTngCutout {
     pub has_bhs: Option<bool>,
     #[serde(default)]
     pub has_dm: Option<bool>,
+    #[serde(default)]
+    pub sha256_short: Option<String>,
+    #[serde(default)]
+    pub modified_unix_s: Option<u64>,
     pub meta: Option<TngSubhaloMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngCacheListResponse {
+    pub total_count: usize,
+    pub total_bytes: u64,
+    pub cached_cutouts: Vec<CachedTngCutout>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngCacheDeleteResponse {
+    pub deleted: bool,
+    pub sim: String,
+    pub snap: u32,
+    pub subhalo_id: u64,
+    pub freed_bytes: u64,
+    pub remaining_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TngBatchFetchRequest {
+    pub sim: String,
+    pub snap: u32,
+    pub subhalo_ids: Vec<u64>,
+    #[serde(default)]
+    pub cutout_profile: Option<String>,
+    #[serde(default)]
+    pub fields_preset: Option<String>,
+    #[serde(default)]
+    pub force_refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngBatchItemResult {
+    pub subhalo_id: u64,
+    pub status: String,
+    pub cached: bool,
+    pub bytes: u64,
+    pub fields_preset: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutout_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256_short: Option<String>,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngBatchFetchResponse {
+    pub sim: String,
+    pub snap: u32,
+    pub cutout_profile: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub cached_hits: usize,
+    pub downloaded: usize,
+    pub failed: usize,
+    pub total_bytes: u64,
+    pub total_elapsed_ms: f64,
+    pub items: Vec<TngBatchItemResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1625,6 +1711,10 @@ pub struct TngFetchCutoutRequest {
     pub sim: String,
     pub snap: u32,
     pub subhalo_id: u64,
+    /// Preferred Wave 53B smart cutout profile (`cgm_minimal`, `mhd_metals`, `standard`, `gas_only`, `full`).
+    #[serde(default)]
+    pub cutout_profile: Option<String>,
+    /// Legacy alias for `cutout_profile`.
     #[serde(default)]
     pub fields_preset: Option<String>,
     #[serde(default)]
@@ -1690,6 +1780,7 @@ fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, String
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
         .timeout(timeout)
         .build()
         .map_err(|_| "Failed to initialize TNG HTTP client".to_string())
@@ -1759,12 +1850,55 @@ impl UpstreamFailure {
         }
     }
 
+    fn error_category(&self) -> &'static str {
+        match self {
+            UpstreamFailure::AuthError { hop, .. } => {
+                if *hop > 0 {
+                    "cutout_worker_forbidden"
+                } else {
+                    "auth"
+                }
+            }
+            UpstreamFailure::NotFound(_) => "not_found",
+            UpstreamFailure::Network(_) => "network",
+            UpstreamFailure::UpstreamStatus(code, _) => match code.as_u16() {
+                400 => "invalid_cutout_query",
+                429 | 502 | 503 | 504 => "upstream_timeout",
+                _ => "upstream_error",
+            },
+        }
+    }
+
+    fn diagnostic_hint(&self) -> &'static str {
+        match self {
+            UpstreamFailure::AuthError { hop, .. } if *hop > 0 => {
+                "The TNG redirect worker rejected the cutout request. Try 'CGM Minimal' to reduce cutout load or retry shortly."
+            }
+            UpstreamFailure::AuthError { .. } => {
+                "Verify your API key at tng-project.org/users/profile/ using the Test Key button."
+            }
+            UpstreamFailure::NotFound(_) => {
+                "Check that the Simulation, Snapshot (0-99), and Subhalo ID exist and that requested fields exist in this snapshot."
+            }
+            UpstreamFailure::Network(_) => {
+                "Network or TLS timeout reaching tng-project.org. Check connectivity and retry."
+            }
+            UpstreamFailure::UpstreamStatus(code, _) => match code.as_u16() {
+                400 => "Invalid or unavailable cutout field in query; switch to 'CGM Minimal' or 'Standard'.",
+                429 | 502 | 503 | 504 => {
+                    "Upstream EU mirror (data-eu.tng-project.org) timed out or is overloaded; switch to 'CGM Minimal' (~4x smaller cutout) and retry."
+                }
+                _ => "IllustrisTNG upstream service returned an unexpected status.",
+            },
+        }
+    }
+
     fn with_exhausted_retry_context(self, attempts: usize, is_cutout: bool) -> Self {
         if attempts <= 1 {
             return self;
         }
         let hint = if is_cutout {
-            "This is usually caused by IllustrisTNG cutout worker load or timeout on data-eu.tng-project.org — retry shortly or switch to 'Gas Only' for massive halos."
+            "This is usually caused by IllustrisTNG cutout worker load or timeout on data-eu.tng-project.org — retry shortly or switch to 'CGM Minimal' / 'Gas Only' for massive halos."
         } else {
             "IllustrisTNG Web API is temporarily overloaded or timed out — please retry shortly."
         };
@@ -1785,23 +1919,43 @@ impl UpstreamFailure {
     }
 
     fn into_response(self) -> Response {
+        let category = self.error_category();
+        let hint = self.diagnostic_hint();
         match self {
-            UpstreamFailure::AuthError { status, message, .. } => {
-                (status, Json(serde_json::json!({ "error": message }))).into_response()
-            }
+            UpstreamFailure::AuthError { status, message, .. } => (
+                status,
+                Json(serde_json::json!({
+                    "error": message,
+                    "error_category": category,
+                    "diagnostic_hint": hint
+                })),
+            )
+                .into_response(),
             UpstreamFailure::NotFound(msg) => (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": msg })),
+                Json(serde_json::json!({
+                    "error": msg,
+                    "error_category": category,
+                    "diagnostic_hint": hint
+                })),
             )
                 .into_response(),
             UpstreamFailure::Network(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": msg })),
+                Json(serde_json::json!({
+                    "error": msg,
+                    "error_category": category,
+                    "diagnostic_hint": hint
+                })),
             )
                 .into_response(),
             UpstreamFailure::UpstreamStatus(code, msg) => (
                 code,
-                Json(serde_json::json!({ "error": msg })),
+                Json(serde_json::json!({
+                    "error": msg,
+                    "error_category": category,
+                    "diagnostic_hint": hint
+                })),
             )
                 .into_response(),
         }
@@ -1953,14 +2107,15 @@ pub fn should_send_api_key_first(
 /// `MAX_REDIRECT_HOPS` redirects strictly within allowlisted TNG hosts
 /// (`*.tng-project.org`, `*.mpcdf.mpg.de`, or the configured mock origin).
 ///
-/// Auth redirect strategy (Wave 41E):
+/// Auth redirect strategy (Wave 53B):
 /// - `hop == 0`: always sends `api-key` if present.
 /// - `hop > 0` on `https://*.tng-project.org` (e.g. `data-eu.tng-project.org`) or
-///   `same_base_origin`: sends `api-key` on the FIRST attempt so single-use signed
-///   tokens are never burned by an unauthenticated probe. If a signed `?token=` URL
-///   on an allowed TNG host still rejects with `401`/`403` WITH `api-key`, retries
-///   once WITHOUT `api-key`.
-/// - `hop > 0` on `*.mpcdf.mpg.de` or any non-TNG host: NEVER sends `api-key`.
+///   `same_base_origin`: sends `api-key` on the FIRST attempt. If ANY `hop > 0`
+///   redirect rejects with `401`/`403` when `api-key` was sent (regardless of
+///   whether a `?token=` query parameter is present!), retries ONCE without `api-key`.
+/// - Conversely, if `hop > 0` on an allowed `*.tng-project.org` / `same_base_origin`
+///   host omitted `api-key` and returned `401`/`403`, retries ONCE with `api-key`.
+/// - `hop > 0` on `*.mpcdf.mpg.de` or any non-TNG external host: NEVER sends `api-key`.
 async fn tng_get_following_redirects(
     client: &reqwest::Client,
     initial_url: &str,
@@ -1980,6 +2135,9 @@ async fn tng_get_following_redirects(
         let has_signed_token = url_has_signed_token(&current);
         let send_key_first =
             should_send_api_key_first(hop, &current, &allowed_base, api_key.is_some());
+        let may_send_key_to_host = api_key.is_some()
+            && (is_same_origin(&current, &allowed_base)
+                || (current.scheme() == "https" && is_tng_project_host(&host)));
 
         let send_request = |with_key: bool| {
             let mut req = client.get(current.clone());
@@ -1998,23 +2156,55 @@ async fn tng_get_following_redirects(
 
         let mut status = resp.status();
         if hop > 0
-            && send_key_first
-            && has_signed_token
             && (status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN)
         {
-            tracing::debug!(
-                hop,
-                host = %host,
-                status = status.as_u16(),
-                "Signed TNG redirect rejected request with api-key; retrying once without api-key"
-            );
-            drop(resp);
-            resp = send_request(false).await.map_err(|e| {
-                let clean = redact_secret(&e.to_string(), api_key);
-                UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
-            })?;
-            status = resp.status();
+            let initial_status = status.as_u16();
+            if send_key_first {
+                tracing::info!(
+                    hop,
+                    host = %host,
+                    has_signed_token,
+                    initial_status,
+                    "TNG redirect hop rejected request with api-key; retrying once without api-key"
+                );
+                drop(resp);
+                resp = send_request(false).await.map_err(|e| {
+                    let clean = redact_secret(&e.to_string(), api_key);
+                    UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
+                })?;
+                status = resp.status();
+                let retry_succeeded = status.is_success() || status.is_redirection();
+                tracing::info!(
+                    hop,
+                    host = %host,
+                    retry_status = status.as_u16(),
+                    retry_succeeded,
+                    "TNG redirect retry without api-key finished"
+                );
+            } else if may_send_key_to_host {
+                tracing::info!(
+                    hop,
+                    host = %host,
+                    has_signed_token,
+                    initial_status,
+                    "TNG redirect hop rejected unauthenticated request; retrying once with api-key"
+                );
+                drop(resp);
+                resp = send_request(true).await.map_err(|e| {
+                    let clean = redact_secret(&e.to_string(), api_key);
+                    UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
+                })?;
+                status = resp.status();
+                let retry_succeeded = status.is_success() || status.is_redirection();
+                tracing::info!(
+                    hop,
+                    host = %host,
+                    retry_status = status.as_u16(),
+                    retry_succeeded,
+                    "TNG redirect retry with api-key finished"
+                );
+            }
         }
 
         if status.is_redirection() {
@@ -2424,9 +2614,13 @@ pub fn cache_satisfies_preset(
         .or_else(|| meta.and_then(|m| m.has_dm));
 
     match requested_preset {
-        "gas_only" => true,
+        "cgm_minimal" | "gas_only" => true,
+        "mhd_metals" => cached_preset != Some("cgm_minimal"),
         "standard" => {
-            if cached_preset == Some("gas_only") {
+            if matches!(
+                cached_preset,
+                Some("gas_only") | Some("cgm_minimal") | Some("mhd_metals")
+            ) {
                 return false;
             }
             if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
@@ -2435,7 +2629,10 @@ pub fn cache_satisfies_preset(
             true
         }
         "full" => {
-            if cached_preset == Some("gas_only") || cached_preset == Some("standard") {
+            if matches!(
+                cached_preset,
+                Some("gas_only") | Some("cgm_minimal") | Some("mhd_metals") | Some("standard")
+            ) {
                 return false;
             }
             if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
@@ -2508,6 +2705,7 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
             has_stars: None,
             has_bhs: None,
             has_dm: None,
+            sha256_short: None,
         };
     };
 
@@ -2558,7 +2756,38 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
         has_stars: None,
         has_bhs: None,
         has_dm: None,
+        sha256_short: None,
     }
+}
+
+/// Compute a fast deterministic 12-hex-char SHA-256 fingerprint for a cached cutout file.
+/// Files `<= 4 MiB` are hashed in full; larger files hash `(first 512 KiB || last 512 KiB || exact byte size)`
+/// so local cache inspection stays `< 5 ms` even for multi-GB TNG50 cutouts.
+pub fn compute_file_sha256_short(path: &Path) -> Option<String> {
+    const FULL_HASH_LIMIT: u64 = 4 * 1024 * 1024;
+    const WINDOW_BYTES: usize = 512 * 1024;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    if len <= FULL_HASH_LIMIT {
+        buf.resize(len as usize, 0);
+        file.read_exact(&mut buf).ok()?;
+    } else {
+        let mut head = vec![0u8; WINDOW_BYTES];
+        file.read_exact(&mut head).ok()?;
+        buf.extend_from_slice(&head);
+        file.seek(SeekFrom::Start(len - WINDOW_BYTES as u64)).ok()?;
+        let mut tail = vec![0u8; WINDOW_BYTES];
+        file.read_exact(&mut tail).ok()?;
+        buf.extend_from_slice(&tail);
+        buf.extend_from_slice(&len.to_le_bytes());
+    }
+    let full = cgs_core::derived_cache::sha256_hex(&buf);
+    Some(full.chars().take(12).collect())
 }
 
 /// Enumerate all locally cached TNG cutouts under `<cache_root>/tng/<sim>/snap_<n>/sub_<id>/`.
@@ -2624,6 +2853,14 @@ pub fn enumerate_cached_cutouts(cache_root: &Path) -> Vec<CachedTngCutout> {
                     infer_cached_preset(&sim_name, meta.as_ref(), hdf5_pt);
 
                 let modified = cutout_md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let modified_unix_s = modified
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs());
+                let sha256_short = meta
+                    .as_ref()
+                    .and_then(|m| m.sha256_short.clone())
+                    .or_else(|| compute_file_sha256_short(&cutout_path));
                 found.push((
                     modified,
                     CachedTngCutout {
@@ -2642,6 +2879,8 @@ pub fn enumerate_cached_cutouts(cache_root: &Path) -> Vec<CachedTngCutout> {
                         has_stars,
                         has_bhs,
                         has_dm,
+                        sha256_short,
+                        modified_unix_s,
                         meta,
                     },
                 ));
@@ -3383,6 +3622,8 @@ pub fn build_effective_cutout_query(
     }
 
     match preset_name {
+        "cgm_minimal" => CUTOUT_QUERY_CGM_MINIMAL.to_string(),
+        "mhd_metals" => CUTOUT_QUERY_MHD_METALS.to_string(),
         "gas_only" => CUTOUT_QUERY_GAS_ONLY.to_string(),
         "full" => {
             let mut parts: Vec<&str> = Vec::with_capacity(4);
@@ -3449,50 +3690,63 @@ fn format_cutout_worker_forbidden_error(host: &str, detail: &str) -> String {
         format!(": {detail}")
     };
     format!(
-        "Your TNG API key is valid (subhalo metadata succeeded), but the IllustrisTNG cutout worker ({host}) returned HTTP 403{detail_bit}. This indicates upstream cutout worker rate-limiting, token contention, or unavailable fields — retry shortly or select 'Gas Only' for massive halos."
+        "Your TNG API key is valid (subhalo metadata succeeded), but the IllustrisTNG cutout worker ({host}) returned HTTP 403{detail_bit}. This indicates upstream cutout worker rate-limiting, token contention, or unavailable fields — retry shortly or select 'CGM Minimal' / 'Gas Only' for massive halos."
     )
 }
 
-/// `POST /api/tng/fetch-cutout`
-/// Streams `cutout.hdf5` + preset-annotated `meta.json` through the atomic SSD cache.
-/// Repeat calls hit the local SSD cache in `< 5 ms` without touching upstream, unless
-/// the cached cutout lacks requested particle types (e.g., `gas_only` cached when
-/// `standard` or `full` with stars is requested).
-pub async fn tng_fetch_cutout_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<TngFetchCutoutRequest>,
-) -> Response {
-    let t0 = Instant::now();
-    let sim_info = match validate_sim(&req.sim) {
-        Ok(s) => s,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
-    };
-    let snap = match validate_snap(req.snap) {
-        Ok(n) => n,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
-    };
-    let subhalo_id = match validate_subhalo_id(req.subhalo_id) {
-        Ok(id) => id,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
-    };
-    let (preset_name, _base_query) = match resolve_cutout_query(req.fields_preset.as_deref()) {
-        Ok(p) => p,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
-                .into_response();
-        }
-    };
+struct CutoutFetchFailure {
+    status: StatusCode,
+    message: String,
+    category: &'static str,
+    hint: &'static str,
+}
 
+impl CutoutFetchFailure {
+    fn from_upstream(fail: UpstreamFailure) -> Self {
+        let status = match &fail {
+            UpstreamFailure::AuthError { status, .. } => *status,
+            UpstreamFailure::NotFound(_) => StatusCode::NOT_FOUND,
+            UpstreamFailure::Network(_) => StatusCode::SERVICE_UNAVAILABLE,
+            UpstreamFailure::UpstreamStatus(code, _) => *code,
+        };
+        let category = fail.error_category();
+        let hint = fail.diagnostic_hint();
+        Self {
+            status,
+            message: fail.message().to_string(),
+            category,
+            hint,
+        }
+    }
+
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({
+                "error": self.message,
+                "error_category": self.category,
+                "diagnostic_hint": self.hint,
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// Core single-subhalo cutout fetch helper shared by `POST /api/tng/fetch-cutout`
+/// and `POST /api/tng/batch-fetch`.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_single_cutout_inner(
+    state: &AppState,
+    api_key: Option<&str>,
+    sim_info: &'static TngSimulationInfo,
+    snap: u32,
+    subhalo_id: u64,
+    preset_name: &'static str,
+    force_refresh: bool,
+    auto_open: bool,
+    max_cells: Option<usize>,
+) -> Result<TngFetchCutoutResponse, CutoutFetchFailure> {
+    let t0 = Instant::now();
     let dir = subhalo_cache_dir(state.cache.root(), sim_info.name, snap, subhalo_id);
     let cutout_path = dir.join("cutout.hdf5");
     let meta_path = dir.join("meta.json");
@@ -3503,7 +3757,7 @@ pub async fn tng_fetch_cutout_handler(
             .unwrap_or(false);
 
     // 1. Instant preset-aware SSD cache hit (< 5 ms offline)
-    if !req.force_refresh {
+    if !force_refresh {
         if let Ok(md) = tokio::fs::metadata(&cutout_path).await {
             if md.is_file() && md.len() > 0 {
                 let cached_meta = tokio::fs::read(&meta_path)
@@ -3527,25 +3781,21 @@ pub async fn tng_fetch_cutout_handler(
                         .fields_preset
                         .clone()
                         .unwrap_or_else(|| preset_name.to_string());
-                    return (
-                        StatusCode::OK,
-                        Json(TngFetchCutoutResponse {
-                            status: "ok".to_string(),
-                            sim: sim_info.name.to_string(),
-                            snap,
-                            subhalo_id,
-                            fields_preset: effective_preset,
-                            cutout_path: cutout_path.to_string_lossy().into_owned(),
-                            meta,
-                            cached: true,
-                            bytes: md.len(),
-                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                            auto_open: req.auto_open,
-                            max_cells: req.max_cells,
-                            has_mpb,
-                        }),
-                    )
-                        .into_response();
+                    return Ok(TngFetchCutoutResponse {
+                        status: "ok".to_string(),
+                        sim: sim_info.name.to_string(),
+                        snap,
+                        subhalo_id,
+                        fields_preset: effective_preset,
+                        cutout_path: cutout_path.to_string_lossy().into_owned(),
+                        meta,
+                        cached: true,
+                        bytes: md.len(),
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        auto_open,
+                        max_cells,
+                        has_mpb,
+                    });
                 } else {
                     tracing::info!(
                         sim = sim_info.name,
@@ -3556,7 +3806,7 @@ pub async fn tng_fetch_cutout_handler(
                             .as_ref()
                             .and_then(|m| m.fields_preset.as_deref())
                             .unwrap_or("unknown"),
-                        "Cached cutout does not satisfy requested preset (e.g. gas_only lacking PartType4); re-fetching"
+                        "Cached cutout does not satisfy requested preset; re-fetching"
                     );
                 }
             }
@@ -3564,20 +3814,17 @@ pub async fn tng_fetch_cutout_handler(
     }
 
     // 2. Cache miss (or preset upgrade) -> fetch metadata + stream cutout.hdf5 atomically
-    let api_key = resolve_api_key(&headers, &state.tng_api);
     let base = &state.tng_api.api_base;
     let retry_delays = &state.tng_api.retry_delays_ms;
 
-    let meta_client = match build_no_redirect_client(state.tng_api.request_timeout) {
-        Ok(c) => c,
-        Err(msg) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
+    let meta_client = build_no_redirect_client(state.tng_api.request_timeout).map_err(|msg| {
+        CutoutFetchFailure {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: msg,
+            category: "internal",
+            hint: "Failed to build HTTP client.",
         }
-    };
+    })?;
 
     let meta_url = format!("{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/", sim_info.name);
     let mut meta_succeeded = false;
@@ -3585,7 +3832,7 @@ pub async fn tng_fetch_cutout_handler(
         &meta_client,
         &meta_url,
         base,
-        api_key.as_deref(),
+        api_key,
         retry_delays,
         false,
         false,
@@ -3605,21 +3852,19 @@ pub async fn tng_fetch_cutout_handler(
         }
         Err(fail @ UpstreamFailure::AuthError { .. })
         | Err(fail @ UpstreamFailure::NotFound(_)) => {
-            return fail.into_response();
+            return Err(CutoutFetchFailure::from_upstream(fail));
         }
         Err(_) => parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null),
     };
 
-    let dl_client = match build_no_redirect_client(state.tng_api.download_timeout) {
-        Ok(c) => c,
-        Err(msg) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
+    let dl_client = build_no_redirect_client(state.tng_api.download_timeout).map_err(|msg| {
+        CutoutFetchFailure {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: msg,
+            category: "internal",
+            hint: "Failed to build download HTTP client.",
         }
-    };
+    })?;
 
     let effective_query = build_effective_cutout_query(sim_info, preset_name, &meta);
     let cutout_url = format!(
@@ -3631,7 +3876,7 @@ pub async fn tng_fetch_cutout_handler(
         &dl_client,
         &cutout_url,
         base,
-        api_key.as_deref(),
+        api_key,
         retry_delays,
         meta_succeeded,
         true,
@@ -3641,7 +3886,7 @@ pub async fn tng_fetch_cutout_handler(
         Ok(r) => r,
         Err(ref fail)
             if !sim_info.is_dark
-                && preset_name == "standard"
+                && matches!(preset_name, "standard" | "mhd_metals")
                 && (fail.is_retryable_cutout_field_error()
                     || (meta_succeeded && fail.is_hop_gt_zero_forbidden())) =>
         {
@@ -3649,8 +3894,9 @@ pub async fn tng_fetch_cutout_handler(
                 sim = sim_info.name,
                 snap,
                 subhalo_id,
+                preset = preset_name,
                 status = fail.status_code(),
-                "Standard cutout query failed; retrying with minimal safe fallback fields"
+                "Cutout query failed; retrying with minimal safe fallback fields"
             );
             let fallback_query = build_fallback_cutout_query(&meta);
             let fallback_url = format!(
@@ -3661,7 +3907,7 @@ pub async fn tng_fetch_cutout_handler(
                 &dl_client,
                 &fallback_url,
                 base,
-                api_key.as_deref(),
+                api_key,
                 retry_delays,
                 meta_succeeded,
                 true,
@@ -3675,15 +3921,14 @@ pub async fn tng_fetch_cutout_handler(
                     detail,
                     ..
                 }) if meta_succeeded => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(serde_json::json!({
-                            "error": format_cutout_worker_forbidden_error(&host, &detail)
-                        })),
-                    )
-                        .into_response();
+                    return Err(CutoutFetchFailure {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: format_cutout_worker_forbidden_error(&host, &detail),
+                        category: "cutout_worker_forbidden",
+                        hint: "Switch cutout profile to 'CGM Minimal' (~4x smaller) or retry shortly.",
+                    });
                 }
-                Err(fallback_fail) => return fallback_fail.into_response(),
+                Err(fallback_fail) => return Err(CutoutFetchFailure::from_upstream(fallback_fail)),
             }
         }
         Err(UpstreamFailure::AuthError {
@@ -3692,35 +3937,36 @@ pub async fn tng_fetch_cutout_handler(
             detail,
             ..
         }) if meta_succeeded => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format_cutout_worker_forbidden_error(&host, &detail)
-                })),
-            )
-                .into_response();
+            return Err(CutoutFetchFailure {
+                status: StatusCode::BAD_GATEWAY,
+                message: format_cutout_worker_forbidden_error(&host, &detail),
+                category: "cutout_worker_forbidden",
+                hint: "Switch cutout profile to 'CGM Minimal' (~4x smaller) or retry shortly.",
+            });
         }
-        Err(fail) => return fail.into_response(),
+        Err(fail) => return Err(CutoutFetchFailure::from_upstream(fail)),
     };
 
-    let bytes = match stream_response_atomic(resp, &cutout_path, MAX_CUTOUT_BYTES, api_key.as_deref())
+    let bytes = stream_response_atomic(resp, &cutout_path, MAX_CUTOUT_BYTES, api_key)
         .await
-    {
-        Ok(n) => n,
-        Err(fail) => return fail.into_response(),
-    };
+        .map_err(CutoutFetchFailure::from_upstream)?;
 
-    // Inspect downloaded HDF5 for actual PartType presence and persist preset metadata
+    // Inspect downloaded HDF5 for actual PartType presence + SHA-256 fingerprint and persist preset metadata
     let cutout_for_probe = cutout_path.clone();
-    let hdf5_pt = tokio::task::spawn_blocking(move || inspect_hdf5_part_types(&cutout_for_probe))
-        .await
-        .ok()
-        .flatten();
+    let (hdf5_pt, sha256_short) = tokio::task::spawn_blocking(move || {
+        (
+            inspect_hdf5_part_types(&cutout_for_probe),
+            compute_file_sha256_short(&cutout_for_probe),
+        )
+    })
+    .await
+    .unwrap_or((None, None));
     meta.fields_preset = Some(if sim_info.is_dark && preset_name == "standard" {
         "dark".to_string()
     } else {
         preset_name.to_string()
     });
+    meta.sha256_short = sha256_short;
     if let Some(pt) = hdf5_pt {
         meta.has_stars = Some(pt.has_stars);
         meta.has_bhs = Some(pt.has_bhs);
@@ -3746,6 +3992,7 @@ pub async fn tng_fetch_cutout_handler(
     state.inc_disk_cache_miss();
     state.invalidate_stats_cache();
 
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     tracing::info!(
         sim = sim_info.name,
         snap,
@@ -3753,26 +4000,315 @@ pub async fn tng_fetch_cutout_handler(
         preset = preset_name,
         bytes,
         cached = false,
-        elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms,
         "TNG Web API cutout fetched and cached atomically"
     );
 
+    Ok(TngFetchCutoutResponse {
+        status: "ok".to_string(),
+        sim: sim_info.name.to_string(),
+        snap,
+        subhalo_id,
+        fields_preset: preset_name.to_string(),
+        cutout_path: cutout_path.to_string_lossy().into_owned(),
+        meta,
+        cached: false,
+        bytes,
+        elapsed_ms,
+        auto_open,
+        max_cells,
+        has_mpb,
+    })
+}
+
+/// `POST /api/tng/fetch-cutout`
+/// Streams `cutout.hdf5` + preset-annotated `meta.json` through the atomic SSD cache.
+/// Supports `cutout_profile` (`cgm_minimal` default, `mhd_metals`, `standard`, `gas_only`, `full`)
+/// as well as legacy `fields_preset`.
+pub async fn tng_fetch_cutout_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TngFetchCutoutRequest>,
+) -> Response {
+    let sim_info = match validate_sim(&req.sim) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    let snap = match validate_snap(req.snap) {
+        Ok(n) => n,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    let subhalo_id = match validate_subhalo_id(req.subhalo_id) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    let requested_profile = req
+        .cutout_profile
+        .as_deref()
+        .or(req.fields_preset.as_deref());
+    let (preset_name, _base_query) = match resolve_cutout_query(requested_profile) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": msg,
+                    "error_category": "invalid_cutout_query"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let api_key = resolve_api_key(&headers, &state.tng_api);
+    match fetch_single_cutout_inner(
+        &state,
+        api_key.as_deref(),
+        sim_info,
+        snap,
+        subhalo_id,
+        preset_name,
+        req.force_refresh,
+        req.auto_open,
+        req.max_cells,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `GET /api/tng/cache`
+/// Lists all locally cached IllustrisTNG cutouts with disk size, SHA-256 fingerprint,
+/// field profile metadata, and aggregate SSD cache footprint.
+pub async fn tng_cache_list_handler(State(state): State<AppState>) -> Json<TngCacheListResponse> {
+    let t0 = Instant::now();
+    let cache_root = state.cache.root().to_path_buf();
+    let cached_cutouts = tokio::task::spawn_blocking(move || enumerate_cached_cutouts(&cache_root))
+        .await
+        .unwrap_or_default();
+    let total_count = cached_cutouts.len();
+    let total_bytes = cached_cutouts.iter().map(|c| c.size_bytes).sum();
+    Json(TngCacheListResponse {
+        total_count,
+        total_bytes,
+        cached_cutouts,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// `DELETE /api/tng/cache/{sim}/{snap}/{subhalo_id}`
+/// Safely removes a single locally cached TNG subhalo directory after strict allowlist validation.
+pub async fn tng_cache_delete_handler(
+    State(state): State<AppState>,
+    AxumPath((sim, snap, subhalo_id)): AxumPath<(String, u32, u64)>,
+) -> Response {
+    let sim_info = match validate_sim(&sim) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    let snap = match validate_snap(snap) {
+        Ok(n) => n,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    let subhalo_id = match validate_subhalo_id(subhalo_id) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+
+    let cache_root = state.cache.root().to_path_buf();
+    let dir = subhalo_cache_dir(&cache_root, sim_info.name, snap, subhalo_id);
+    let (deleted, freed_bytes, remaining_count) = tokio::task::spawn_blocking(move || {
+        let mut freed = 0u64;
+        let existed = dir.exists();
+        if existed {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for ent in entries.flatten() {
+                    if let Ok(md) = ent.metadata() {
+                        if md.is_file() {
+                            freed = freed.saturating_add(md.len());
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let rem = enumerate_cached_cutouts(&cache_root).len();
+        (existed, freed, rem)
+    })
+    .await
+    .unwrap_or((false, 0, 0));
+
+    if deleted {
+        state.invalidate_stats_cache();
+    }
+
     (
         StatusCode::OK,
-        Json(TngFetchCutoutResponse {
-            status: "ok".to_string(),
+        Json(TngCacheDeleteResponse {
+            deleted,
             sim: sim_info.name.to_string(),
             snap,
             subhalo_id,
-            fields_preset: preset_name.to_string(),
-            cutout_path: cutout_path.to_string_lossy().into_owned(),
-            meta,
-            cached: false,
-            bytes,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            auto_open: req.auto_open,
-            max_cells: req.max_cells,
-            has_mpb,
+            freed_bytes,
+            remaining_count,
+        }),
+    )
+        .into_response()
+}
+
+/// `POST /api/tng/batch-fetch`
+/// Bounded sequential multi-subhalo cutout prefetch queue (up to 20 unique subhalos per call)
+/// returning per-subhalo cache/download status, byte size, SHA-256 fingerprint, and diagnostics.
+pub async fn tng_batch_fetch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TngBatchFetchRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    let sim_info = match validate_sim(&req.sim) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    let snap = match validate_snap(req.snap) {
+        Ok(n) => n,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+    if req.subhalo_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "subhalo_ids must contain at least one Subhalo ID" })),
+        )
+            .into_response();
+    }
+    let requested_profile = req
+        .cutout_profile
+        .as_deref()
+        .or(req.fields_preset.as_deref());
+    let (preset_name, _) = match resolve_cutout_query(requested_profile) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+    };
+
+    // Deduplicate while preserving input order and enforcing MAX_BATCH_FETCH_SUBHALOS
+    let mut unique_ids: Vec<u64> = Vec::new();
+    for &id in &req.subhalo_ids {
+        if let Err(msg) = validate_subhalo_id(id) {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+                .into_response();
+        }
+        if !unique_ids.contains(&id) {
+            unique_ids.push(id);
+            if unique_ids.len() >= MAX_BATCH_FETCH_SUBHALOS {
+                break;
+            }
+        }
+    }
+
+    let api_key = resolve_api_key(&headers, &state.tng_api);
+    let mut items = Vec::with_capacity(unique_ids.len());
+    let mut succeeded = 0usize;
+    let mut cached_hits = 0usize;
+    let mut downloaded = 0usize;
+    let mut failed = 0usize;
+    let mut total_bytes = 0u64;
+
+    for subhalo_id in unique_ids {
+        let item_t0 = Instant::now();
+        match fetch_single_cutout_inner(
+            &state,
+            api_key.as_deref(),
+            sim_info,
+            snap,
+            subhalo_id,
+            preset_name,
+            req.force_refresh,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(res) => {
+                succeeded += 1;
+                if res.cached {
+                    cached_hits += 1;
+                } else {
+                    downloaded += 1;
+                }
+                total_bytes = total_bytes.saturating_add(res.bytes);
+                items.push(TngBatchItemResult {
+                    subhalo_id,
+                    status: "ok".to_string(),
+                    cached: res.cached,
+                    bytes: res.bytes,
+                    fields_preset: res.fields_preset,
+                    cutout_path: Some(res.cutout_path),
+                    sha256_short: res.meta.sha256_short,
+                    elapsed_ms: res.elapsed_ms,
+                    error: None,
+                    error_category: None,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                items.push(TngBatchItemResult {
+                    subhalo_id,
+                    status: "error".to_string(),
+                    cached: false,
+                    bytes: 0,
+                    fields_preset: preset_name.to_string(),
+                    cutout_path: None,
+                    sha256_short: None,
+                    elapsed_ms: item_t0.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(err.message),
+                    error_category: Some(err.category.to_string()),
+                });
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(TngBatchFetchResponse {
+            sim: sim_info.name.to_string(),
+            snap,
+            cutout_profile: preset_name.to_string(),
+            total: items.len(),
+            succeeded,
+            cached_hits,
+            downloaded,
+            failed,
+            total_bytes,
+            total_elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            items,
         }),
     )
         .into_response()
@@ -5583,6 +6119,321 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         }
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn wave53b_cutout_profiles_generate_expected_field_subsets() {
+        let sim_info = validate_sim("TNG50-1").unwrap();
+        let meta = parse_subhalo_meta(
+            "TNG50-1",
+            99,
+            488530,
+            &serde_json::json!({
+                "id": 488530,
+                "len_gas": 25000,
+                "len_stars": 8000,
+                "len_bhs": 1,
+                "len_dm": 40000
+            }),
+        );
+
+        // Default (None) resolves to smart cgm_minimal
+        let (def_name, def_q) = resolve_cutout_query(None).unwrap();
+        assert_eq!(def_name, "cgm_minimal");
+        assert_eq!(def_q, CUTOUT_QUERY_CGM_MINIMAL);
+        assert!(def_q.contains("Coordinates"));
+        assert!(def_q.contains("ElectronAbundance"));
+        assert!(def_q.contains("GFM_Metallicity"));
+        assert!(def_q.contains("StarFormationRate"));
+        assert!(!def_q.contains("MagneticField"));
+        assert!(!def_q.contains("GFM_Metals"));
+
+        // mhd_metals adds MagneticField & GFM_Metals
+        let (mhd_name, mhd_q) = resolve_cutout_query(Some("mhd_metals")).unwrap();
+        assert_eq!(mhd_name, "mhd_metals");
+        assert!(mhd_q.contains("MagneticField"));
+        assert!(mhd_q.contains("GFM_Metals"));
+
+        let eff_min = build_effective_cutout_query(sim_info, "cgm_minimal", &meta);
+        let eff_mhd = build_effective_cutout_query(sim_info, "mhd_metals", &meta);
+        let eff_full = build_effective_cutout_query(sim_info, "full", &meta);
+        assert_eq!(eff_min, CUTOUT_QUERY_CGM_MINIMAL);
+        assert_eq!(eff_mhd, CUTOUT_QUERY_MHD_METALS);
+        assert!(eff_full.contains("gas=all"));
+        assert!(eff_full.contains("stars=all"));
+
+        // Invalid profile rejected
+        assert!(resolve_cutout_query(Some("evil&gas=all")).is_err());
+    }
+
+    #[tokio::test]
+    async fn wave53b_hop1_403_without_token_param_retries_without_api_key_and_succeeds() {
+        let valid_key = "wave53b_hop1_redirect_key";
+        let hop1_with_key_hits = Arc::new(AtomicUsize::new(0));
+        let hop1_without_key_hits = Arc::new(AtomicUsize::new(0));
+        let hk_clone = Arc::clone(&hop1_with_key_hits);
+        let hnk_clone = Arc::clone(&hop1_without_key_hits);
+
+        // Simulates live data-eu.tng-project.org behavior where hop=1 has NO `?token=` query param
+        // and rejects any request carrying `api-key` with HTTP 403, succeeding only without `api-key`!
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(move |headers: HeaderMap| async move {
+                    let key_ok = headers
+                        .get("api-key")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(valid_key);
+                    if !key_ok {
+                        return (StatusCode::FORBIDDEN, "missing key").into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "id": 472,
+                            "len_gas": 12000,
+                            "len_stars": 3000,
+                            "len_bhs": 1
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                    let key_ok = headers
+                        .get("api-key")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(valid_key);
+                    if !key_ok {
+                        return (StatusCode::FORBIDDEN, "hop0 requires key").into_response();
+                    }
+                    assert!(
+                        q.get("gas").is_some_and(|g| g.contains("ElectronAbundance") && !g.contains("MagneticField")),
+                        "Expected cgm_minimal gas fields in cutout query, got: {q:?}"
+                    );
+                    // Redirect WITHOUT any `?token=` query parameter!
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/eu-mirror/subhalo_472_cutout.hdf5")],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/eu-mirror/subhalo_472_cutout.hdf5",
+                get(move |headers: HeaderMap| {
+                    let hk = Arc::clone(&hk_clone);
+                    let hnk = Arc::clone(&hnk_clone);
+                    async move {
+                        if headers.contains_key("api-key") {
+                            hk.fetch_add(1, AtomicOrdering::SeqCst);
+                            return (
+                                StatusCode::FORBIDDEN,
+                                "<html><title>403 Forbidden</title></html>",
+                            )
+                                .into_response();
+                        }
+                        hnk.fetch_add(1, AtomicOrdering::SeqCst);
+                        let mut payload =
+                            b"\x89HDF\r\n\x1a\n\x02________________Header__PartType0__".to_vec();
+                        payload.resize(128, b'_');
+                        (StatusCode::OK, payload).into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("w53b-hop1-403-notoken");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_id": 472,
+                            "cutout_profile": "cgm_minimal"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: TngFetchCutoutResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body.fields_preset, "cgm_minimal");
+        assert!(!body.cached);
+        assert_eq!(body.bytes, 128);
+        assert!(body.meta.sha256_short.as_deref().is_some_and(|s| s.len() == 12));
+        assert_eq!(hop1_with_key_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hop1_without_key_hits.load(AtomicOrdering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn wave53b_504_transient_retry_and_cache_and_batch_endpoints() {
+        let valid_key = "wave53b_batch_and_504_key";
+        let sub100_attempts = Arc::new(AtomicUsize::new(0));
+        let sub100_clone = Arc::clone(&sub100_attempts);
+
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(|AxumPath((_sim, _snap, id)): AxumPath<(String, u32, u64)>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "id": id,
+                            "len_gas": 6000,
+                            "len_stars": 1200,
+                            "len_bhs": 1
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(
+                    move |AxumPath((_sim, _snap, id)): AxumPath<(String, u32, u64)>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let c100 = Arc::clone(&sub100_clone);
+                        async move {
+                            assert!(
+                                q.get("gas")
+                                    .is_some_and(|g| g.contains("MagneticField") && g.contains("GFM_Metals")),
+                                "Expected mhd_metals query fields, got {q:?}"
+                            );
+                            if id == 100 && c100.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                                return (
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "<html><title>504 Gateway Time-out</title></html>",
+                                )
+                                    .into_response();
+                            }
+                            let mut payload = b"\x89HDF\r\n\x1a\n\x02________".to_vec();
+                            payload.extend_from_slice(
+                                format!("sub_{id}__Header__PartType0__").as_bytes(),
+                            );
+                            payload.resize(112, b'_');
+                            (StatusCode::OK, payload).into_response()
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("w53b-batch-cache");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1, 1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        // 1. POST /api/tng/batch-fetch with 2 subhalos (subhalo 100 hits 504 on first try then succeeds!)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/batch-fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_ids": [100, 101, 100],
+                            "cutout_profile": "mhd_metals"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch: TngBatchFetchResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(batch.total, 2, "Duplicate subhalo ID 100 must be deduplicated");
+        assert_eq!(batch.succeeded, 2);
+        assert_eq!(batch.downloaded, 2);
+        assert_eq!(batch.failed, 0);
+        assert_eq!(batch.cutout_profile, "mhd_metals");
+        assert_eq!(sub100_attempts.load(AtomicOrdering::SeqCst), 2);
+
+        // 2. GET /api/tng/cache lists both cutouts with SHA-256 telemetry
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tng/cache")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cache_list: TngCacheListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(cache_list.total_count, 2);
+        assert_eq!(cache_list.total_bytes, 224);
+        assert!(cache_list
+            .cached_cutouts
+            .iter()
+            .all(|c| c.sha256_short.as_deref().is_some_and(|s| s.len() == 12)));
+
+        // 3. DELETE /api/tng/cache/TNG50-1/99/100 removes only subhalo 100
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/tng/cache/TNG50-1/99/100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del: TngCacheDeleteResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(del.deleted);
+        assert!(del.freed_bytes >= 112);
+        assert_eq!(del.remaining_count, 1);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

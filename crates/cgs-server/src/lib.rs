@@ -1,32 +1,50 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod agn_smbh_api;
 pub mod bayesian_api;
+pub mod blind_finder_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod chem_evo_api;
 pub mod compare_api;
+pub mod cosmic_rays_api;
+pub mod dm_halos_api;
+pub mod frb_api;
 pub mod galaxy_props_api;
+pub mod gw_smbh_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
+pub mod jupyter_bridge;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod lya_mcrt_api;
+pub mod macro_api;
+pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
 pub mod outflows_api;
+pub mod perf_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod starforge_api;
+pub mod substructure_api;
+pub mod svo_api;
+pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
+pub mod xrism_sz_api;
 
 use axum::{
     extract::{
@@ -242,10 +260,12 @@ pub struct AppState {
     pub snapshot_version: Arc<AtomicU64>,
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
+    pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
+    pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
     pub stats_cache: StatsCache,
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
@@ -264,6 +284,7 @@ pub struct AppState {
     pub chat: chat::ChatState,
     pub tng_api: tng_api::TngApiConfig,
     pub remote_ssh: remote_ssh::RemoteSshManager,
+    pub notebook: jupyter_bridge::NotebookBridgeState,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -284,6 +305,7 @@ impl AppState {
             snapshot_version: Arc::new(AtomicU64::new(1)),
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
+            svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
@@ -292,6 +314,7 @@ impl AppState {
                 OBJECT_CACHE_TTL,
             ))),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
+            latency_tracker: Arc::new(cgs_core::perf_accel::EndpointLatencyTracker::new()),
             stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
@@ -310,6 +333,7 @@ impl AppState {
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),
             remote_ssh,
+            notebook: jupyter_bridge::NotebookBridgeState::new(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -629,6 +653,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/chat/status", get(chat::chat_status_handler))
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
+        .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
+        .route("/api/perf/benchmark", post(perf_api::perf_benchmark_handler))
+        .route("/api/perf/hdf5-plan", post(perf_api::perf_hdf5_plan_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
         .route("/api/cloudy/models", get(cloudy_models_handler))
@@ -691,6 +718,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
+        .route(
+            "/api/import/formats",
+            get(universal_import_api::import_formats_handler),
+        )
+        .route(
+            "/api/import/inspect",
+            post(universal_import_api::import_inspect_handler),
+        )
+        .route(
+            "/api/import/load",
+            post(universal_import_api::import_load_handler),
+        )
         .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
         .route(
             "/api/tng/search-fields",
@@ -703,6 +742,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(tng_api::tng_fetch_cutout_handler),
         )
         .route("/api/tng/fetch-tree", post(tng_api::tng_fetch_tree_handler))
+        .route("/api/tng/cache", get(tng_api::tng_cache_list_handler))
+        .route(
+            "/api/tng/cache/{sim}/{snap}/{subhalo_id}",
+            delete(tng_api::tng_cache_delete_handler),
+        )
+        .route(
+            "/api/tng/batch-fetch",
+            post(tng_api::tng_batch_fetch_handler),
+        )
         .route(
             "/api/simulation/cast-survey",
             post(simulation_cast_survey_handler),
@@ -724,6 +772,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/xray/microcalorimeter",
             post(xray_maps_api::xray_microcalorimeter_handler),
         )
+        .route("/api/xrism/spectrum", post(xrism_sz_api::xrism_spectrum_handler))
+        .route(
+            "/api/xrism/sz-hydrostatic",
+            post(xrism_sz_api::xrism_sz_hydrostatic_handler),
+        )
+        .route(
+            "/api/xrism/benchmarks",
+            get(xrism_sz_api::xrism_benchmarks_handler),
+        )
+        .route("/api/xrism/export", post(xrism_sz_api::xrism_export_handler))
+        .route("/api/gw/analyze", post(gw_smbh_api::gw_analyze_handler))
+        .route("/api/gw/benchmarks", get(gw_smbh_api::gw_benchmarks_handler))
+        .route("/api/gw/export", post(gw_smbh_api::gw_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
@@ -733,6 +794,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/mhd/analyze", post(mhd_api::mhd_analyze_handler))
+        .route("/api/mhd/lic-slice", post(mhd_api::mhd_lic_slice_handler))
+        .route("/api/mhd/streamlines", post(mhd_api::mhd_streamlines_handler))
+        .route("/api/mhd/turbulence", post(mhd_api::mhd_turbulence_handler))
+        .route("/api/mhd/rm-synthesis", post(mhd_api::mhd_rm_synthesis_handler))
         .route("/api/regions/stats", post(regions_api::regions_stats_handler))
         .route("/api/regions/pv-slice", post(regions_api::regions_pv_slice_handler))
         .route("/api/regions/ds9-io", post(regions_api::regions_ds9_io_handler))
@@ -743,6 +809,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
         .route("/api/voigt/parse-spectrum", post(voigt_api::voigt_parse_spectrum_handler))
         .route("/api/voigt/line-catalog", get(voigt_api::voigt_line_catalog_handler))
+        .route("/api/spectra/blind-find", post(blind_finder_api::blind_find_handler))
+        .route("/api/spectra/auto-deblend", post(blind_finder_api::auto_deblend_handler))
+        .route("/api/spectra/finder-presets", get(blind_finder_api::finder_presets_handler))
+        .route("/api/spectra/finder-export", post(blind_finder_api::finder_export_handler))
         .route("/api/vo/votable", post(vo_api::vo_votable_handler))
         .route("/api/export/votable", post(vo_api::vo_votable_handler))
         .route("/api/vo/votable/parse", post(vo_api::vo_votable_parse_handler))
@@ -760,10 +830,39 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
         .route("/api/vo/citations", post(vo_api::vo_citations_handler))
         .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
+        .route(
+            "/api/macro/compile-python",
+            post(macro_api::macro_compile_python_handler),
+        )
+        .route(
+            "/api/macro/compile-ipynb",
+            post(macro_api::macro_compile_ipynb_handler),
+        )
+        .route("/api/macro/validate", post(macro_api::macro_validate_handler))
+        .route(
+            "/api/macro/batch-plan",
+            post(macro_api::macro_batch_plan_handler),
+        )
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
         .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
+        .route(
+            "/api/lya-mcrt/run-shell",
+            post(lya_mcrt_api::lya_mcrt_run_shell_handler),
+        )
+        .route(
+            "/api/lya-mcrt/run-snapshot",
+            post(lya_mcrt_api::lya_mcrt_run_snapshot_handler),
+        )
+        .route(
+            "/api/lya-mcrt/benchmarks",
+            get(lya_mcrt_api::lya_mcrt_benchmarks_handler),
+        )
+        .route(
+            "/api/lya-mcrt/export",
+            post(lya_mcrt_api::lya_mcrt_export_handler),
+        )
         .route(
             "/api/nebular-sed/analyze",
             post(nebular_sed_api::nebular_sed_analyze_handler),
@@ -774,6 +873,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route("/api/frb/macquart", post(frb_api::frb_macquart_handler))
+        .route("/api/frb/halo-profile", post(frb_api::frb_halo_profile_handler))
+        .route("/api/frb/catalog", get(frb_api::frb_catalog_handler))
+        .route("/api/frb/export", post(frb_api::frb_export_handler))
         .route("/api/igm/lya-p1d", post(igm_eor_api::igm_lya_p1d_handler))
         .route("/api/igm/eor-21cm", post(igm_eor_api::igm_eor_21cm_handler))
         .route("/api/igm/benchmarks", get(igm_eor_api::igm_benchmarks_handler))
@@ -834,6 +937,83 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/outflows/benchmarks",
             get(outflows_api::outflows_benchmarks_handler),
         )
+        .route("/api/agn/sed", post(agn_smbh_api::agn_sed_handler))
+        .route(
+            "/api/agn/reverberation",
+            post(agn_smbh_api::agn_reverberation_handler),
+        )
+        .route("/api/agn/scaling", post(agn_smbh_api::agn_scaling_handler))
+        .route(
+            "/api/agn/benchmarks",
+            get(agn_smbh_api::agn_benchmarks_handler),
+        )
+        .route("/api/agn/export", post(agn_smbh_api::agn_export_handler))
+        .route("/api/cr/transport", post(cosmic_rays_api::cr_transport_handler))
+        .route(
+            "/api/cr/gamma-calorimetry",
+            post(cosmic_rays_api::cr_gamma_calorimetry_handler),
+        )
+        .route(
+            "/api/cr/benchmarks",
+            get(cosmic_rays_api::cr_benchmarks_handler),
+        )
+        .route("/api/cr/export", post(cosmic_rays_api::cr_export_handler))
+        .route("/api/chem/evolve", post(chem_evo_api::chem_evolve_handler))
+        .route(
+            "/api/chem/metal-budget",
+            post(chem_evo_api::chem_metal_budget_handler),
+        )
+        .route(
+            "/api/chem/benchmarks",
+            get(chem_evo_api::chem_benchmarks_handler),
+        )
+        .route("/api/chem/export", post(chem_evo_api::chem_export_handler))
+        .route(
+            "/api/substructure/analyze",
+            post(substructure_api::substructure_analyze_handler),
+        )
+        .route(
+            "/api/substructure/shmf",
+            post(substructure_api::substructure_shmf_handler),
+        )
+        .route(
+            "/api/substructure/tbtf",
+            post(substructure_api::substructure_tbtf_handler),
+        )
+        .route(
+            "/api/substructure/planes",
+            post(substructure_api::substructure_planes_handler),
+        )
+        .route(
+            "/api/substructure/benchmarks",
+            get(substructure_api::substructure_benchmarks_handler),
+        )
+        .route(
+            "/api/dm-halos/analyze",
+            post(dm_halos_api::dm_halos_analyze_handler),
+        )
+        .route("/api/dm/decompose", post(dm_halos_api::dm_decompose_handler))
+        .route(
+            "/api/dm/fit-profiles",
+            post(dm_halos_api::dm_halos_analyze_handler),
+        )
+        .route("/api/dm/rar", post(dm_halos_api::dm_rar_handler))
+        .route(
+            "/api/dm/sparc-benchmarks",
+            get(dm_halos_api::dm_sparc_benchmarks_handler),
+        )
+        .route(
+            "/api/starforge/presets",
+            get(starforge_api::starforge_presets_handler),
+        )
+        .route(
+            "/api/starforge/analyze",
+            post(starforge_api::starforge_analyze_handler),
+        )
+        .route(
+            "/api/starforge/export",
+            post(starforge_api::starforge_export_handler),
+        )
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
@@ -853,11 +1033,36 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(remote_ssh::disconnect_handler),
         )
         .route("/api/remote/status", get(remote_ssh::status_handler))
+        .route("/api/archive/providers", get(tap_archive_api::archive_providers_handler))
+        .route(
+            "/api/archive/cone-search",
+            post(tap_archive_api::archive_cone_search_handler),
+        )
+        .route("/api/archive/adql", post(tap_archive_api::archive_adql_handler))
+        .route(
+            "/api/archive/crossmatch-pairs",
+            post(tap_archive_api::archive_crossmatch_pairs_handler),
+        )
+        .route("/api/archive/ingest", post(tap_archive_api::archive_ingest_handler))
+        .route(
+            "/api/notebook/status",
+            get(jupyter_bridge::notebook_status_handler),
+        )
+        .route(
+            "/api/notebook/execute",
+            post(jupyter_bridge::notebook_execute_handler),
+        )
+        .route(
+            "/api/notebook/snippets",
+            get(jupyter_bridge::notebook_snippets_handler),
+        )
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route("/api/volume/svo-manifest", post(svo_api::svo_manifest_handler))
+        .route("/api/volume/svo-bricks", post(svo_api::svo_bricks_handler))
         .route("/api/volume/compare", post(volume_compare_handler))
         .route("/api/compare/multisim", post(compare_api::multisim_compare_handler))
         .route("/api/compare/multi-sim", post(compare_api::multisim_compare_handler))
@@ -899,6 +1104,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            perf_api::latency_tracking_middleware,
+        ))
         .with_state(state);
 
     let router = if ui_dir.exists() {
@@ -8156,6 +8365,7 @@ fn guess_content_type(path: &str) -> &'static str {
 
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    state.notebook.set_bind_addr(bind_addr);
     prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;

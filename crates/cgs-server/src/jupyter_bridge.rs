@@ -1,0 +1,1477 @@
+//! Loopback-Only Live Python / Jupyter Kernel Bridge (`crates/cgs-server/src/jupyter_bridge.rs`).
+//!
+//! Wave 46B (GitHub Issue #185) — Enables Cosmic Gas Studio's interactive Python/Jupyter
+//! Console Drawer to execute local astrophysics analysis cells with `cgs = CgsClient(...)`
+//! pre-injected and automatic Matplotlib PNG capture.
+//!
+//! ## Strict C5 Security Guarantees
+//! 1. **Loopback-Only Execution Gate:** Local Python execution is permitted ONLY when
+//!    `CGS_ALLOW_LOCAL_PYTHON=1` OR the server is explicitly bound to a loopback interface
+//!    (`127.0.0.1`, `localhost`, `[::1]`). Non-loopback bindings (`0.0.0.0`, external IPs)
+//!    reject execution with `403 Forbidden` unless explicitly opted in.
+//! 2. **Strict Timeout & Stream Bounds:** Every cell is capped at `<= 15s` wall-clock timeout
+//!    (enforced with `tokio::time::timeout` + hard `child.kill()`), and both `stdout` and
+//!    `stderr` are bounded to `256 KiB` (`262_144` bytes).
+//! 3. **Isolated Working Directory:** Each execution runs inside a fresh ephemeral temp
+//!    directory that is removed immediately after the cell finishes.
+//! 4. **Secret Environment Scrubbing:** Sensitive API keys and tokens (`ANTHROPIC_API_KEY`,
+//!    `TNG_API_KEY`, `HF_TOKEN`, `GITHUB_TOKEN`, `OPENAI_API_KEY`, `CGS_LIVE_TOKEN`, AWS
+//!    credentials, and any `*_API_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD` variables) are
+//!    stripped before spawning Python.
+
+use crate::AppState;
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLock,
+};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+/// Default and maximum per-cell execution timeout in seconds.
+pub const DEFAULT_CELL_TIMEOUT_SECS: u64 = 15;
+pub const MAX_CELL_TIMEOUT_SECS: u64 = 15;
+/// Hard per-stream output cap (256 KiB).
+pub const MAX_STREAM_BYTES: usize = 256 * 1024;
+/// Maximum accepted Python source length per cell (64 KiB).
+pub const MAX_CODE_BYTES: usize = 64 * 1024;
+/// Maximum captured Matplotlib PNG plots per cell.
+pub const MAX_CAPTURE_IMAGES: usize = 4;
+/// Maximum size per captured PNG image (4 MiB).
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// `cgs_live_client.py` SDK version.
+pub const CGS_SDK_VERSION: &str = "2.0.0";
+
+/// Explicit high-value secret environment variable names always stripped from child Python.
+pub const REDACTED_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "TNG_API_KEY",
+    "HF_TOKEN",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+    "CGS_LIVE_TOKEN",
+    "JUPYTER_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+];
+
+static CELL_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Cached probe of the local Python / Jupyter / scientific stack environment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PythonEnvProbe {
+    pub python_available: bool,
+    pub python_binary: String,
+    pub python_version: Option<String>,
+    pub jupyter_available: bool,
+    pub jupyter_version: Option<String>,
+    pub numpy_available: bool,
+    pub astropy_available: bool,
+    pub matplotlib_available: bool,
+    pub sdk_available: bool,
+    pub sdk_version: String,
+    pub sdk_path: String,
+}
+
+/// Shared state stored in `AppState` for the Live Python / Jupyter Bridge.
+#[derive(Clone)]
+pub struct NotebookBridgeState {
+    bind_addr: Arc<RwLock<String>>,
+    scripts_dir: PathBuf,
+    allow_override: Option<bool>,
+    probe_cache: Arc<RwLock<Option<PythonEnvProbe>>>,
+}
+
+impl Default for NotebookBridgeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NotebookBridgeState {
+    pub fn new() -> Self {
+        Self {
+            bind_addr: Arc::new(RwLock::new("127.0.0.1:8790".to_string())),
+            scripts_dir: discover_scripts_dir(),
+            allow_override: None,
+            probe_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Update the active HTTP bind address (called by `cgs_server::serve`).
+    pub fn set_bind_addr(&self, addr: impl Into<String>) {
+        if let Ok(mut guard) = self.bind_addr.write() {
+            *guard = addr.into();
+        }
+    }
+
+    pub fn bind_addr(&self) -> String {
+        self.bind_addr
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "127.0.0.1:8790".to_string())
+    }
+
+    /// Override execution permission explicitly (primarily for deterministic security tests).
+    pub fn with_allow_override(mut self, allow: bool) -> Self {
+        self.allow_override = Some(allow);
+        self
+    }
+
+    /// Override the scripts directory where `cgs_live_client.py` lives.
+    pub fn with_scripts_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.scripts_dir = dir.into();
+        self
+    }
+
+    pub fn scripts_dir(&self) -> &Path {
+        &self.scripts_dir
+    }
+
+    /// Determine whether local Python cell execution is permitted under strict C5 policy.
+    pub fn execution_policy(&self) -> (bool, String) {
+        if let Some(forced) = self.allow_override {
+            if forced {
+                return (true, "explicit-allow-override".to_string());
+            }
+            return (
+                false,
+                "Local Python execution disabled by security policy (non-loopback bind without CGS_ALLOW_LOCAL_PYTHON=1)".to_string(),
+            );
+        }
+
+        if env_flag_enabled("CGS_ALLOW_LOCAL_PYTHON") {
+            return (true, "CGS_ALLOW_LOCAL_PYTHON=1".to_string());
+        }
+
+        let addr = self.bind_addr();
+        if is_loopback_bind_addr(&addr) {
+            return (true, format!("loopback-workstation ({addr})"));
+        }
+
+        (
+            false,
+            format!(
+                "Refused: server is bound to non-loopback address '{addr}'. Set CGS_ALLOW_LOCAL_PYTHON=1 or bind to 127.0.0.1 to enable local Python execution."
+            ),
+        )
+    }
+
+    pub fn is_execution_allowed(&self) -> bool {
+        self.execution_policy().0
+    }
+
+    /// Return cached or freshly probed local Python/Jupyter/NumPy/Astropy/Matplotlib availability.
+    pub async fn probe_environment(&self) -> PythonEnvProbe {
+        if let Ok(guard) = self.probe_cache.read() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
+        let scripts_dir = self.scripts_dir.clone();
+        let probed = tokio::task::spawn_blocking(move || probe_python_env_blocking(&scripts_dir))
+            .await
+            .unwrap_or_else(|_| fallback_probe(&self.scripts_dir));
+
+        if let Ok(mut guard) = self.probe_cache.write() {
+            *guard = Some(probed.clone());
+        }
+        probed
+    }
+}
+
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .map(|v| {
+            let clean = v.trim().to_ascii_lowercase();
+            matches!(clean.as_str(), "1" | "true" | "yes" | "on")
+        })
+        .unwrap_or(false)
+}
+
+/// Locate the repository `scripts/` directory containing `cgs_live_client.py`.
+fn discover_scripts_dir() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("scripts"));
+            if let Some(gp) = parent.parent() {
+                candidates.push(gp.join("scripts"));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(6) {
+            candidates.push(anc.join("scripts"));
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for anc in manifest_dir.ancestors().take(4) {
+        candidates.push(anc.join("scripts"));
+    }
+
+    for dir in &candidates {
+        if dir.join("cgs_live_client.py").is_file() {
+            return dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        }
+    }
+    PathBuf::from("scripts")
+}
+
+/// Returns `true` iff `bind_addr` targets a loopback interface (`127.0.0.1`, `localhost`, `[::1]`, `::1`).
+/// Rejects wildcard (`0.0.0.0`, `::`), LAN/VPC IPs (`10.*`, `192.168.*`), and arbitrary hostnames.
+pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let host_port = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+
+    if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port_ok = after.is_empty()
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+            return port_ok && host == "::1";
+        }
+        return false;
+    }
+
+    if host_port == "::1" {
+        return true;
+    }
+
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => host_port,
+    };
+
+    if host == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Strict C5 loopback URL allowlist for connecting to a local Jupyter Server.
+/// Accepts `http(s)://127.0.0.1[:port][/...]`, `http(s)://localhost[:port][/...]`,
+/// and `http(s)://[::1][:port][/...]`.
+/// Rejects `file://`, embedded credentials (`user:pass@`), metadata IPs (`169.254.169.254`),
+/// private RFC1918 IPs (`10.0.0.1`), and all external hosts.
+pub fn validate_loopback_jupyter_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("Jupyter Server URL cannot be empty".to_string());
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("Jupyter Server URL contains invalid whitespace or control characters".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("http://") {
+        ("http", &trimmed[7..])
+    } else if lower.starts_with("https://") {
+        ("https", &trimmed[8..])
+    } else {
+        return Err("Jupyter Server URL must use http:// or https:// on loopback".to_string());
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("Jupyter Server URL is missing host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Jupyter Server URL must not contain embedded credentials".to_string());
+    }
+    if !is_loopback_bind_addr(authority) {
+        return Err(format!(
+            "Refused non-loopback Jupyter URL host '{authority}' (strict C5 loopback allowlist)"
+        ));
+    }
+
+    let path_tail = &rest[authority_end..];
+    Ok(format!("{scheme}://{authority}{path_tail}"))
+}
+
+/// Returns `true` if an environment variable key is considered secret and must be stripped
+/// from spawned local Python processes.
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if REDACTED_ENV_VARS.iter().any(|&k| k == upper) {
+        return true;
+    }
+    const SENSITIVE_SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_SECRET",
+        "_SECRET_KEY",
+        "_TOKEN",
+        "_PASSWORD",
+        "_PASSWD",
+        "_PRIVATE_KEY",
+        "_CREDENTIALS",
+    ];
+    SENSITIVE_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
+}
+
+/// Build a sanitized environment vector for child Python processes, removing all API keys,
+/// tokens, and secrets while preserving non-sensitive runtime variables (`PATH`, `HOME`, etc.).
+pub fn build_sanitized_python_env(
+    base_env: &[(String, String)],
+    extra: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = base_env
+        .iter()
+        .filter(|(k, _)| !is_sensitive_env_key(k))
+        .cloned()
+        .collect();
+
+    for &(k, v) in extra {
+        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1 = v.to_string();
+        } else {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+/// Redact any occurrence of a secret token from diagnostic/error strings.
+pub fn redact_secret_token(input: &str, token: &str) -> String {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return input.to_string();
+    }
+    input.replace(tok, "[REDACTED]")
+}
+
+fn resolve_server_url(headers: &HeaderMap, bind_addr: &str) -> String {
+    if let Some(host_val) = headers.get(axum::http::header::HOST) {
+        if let Ok(host_str) = host_val.to_str() {
+            let trimmed = host_str.trim();
+            if is_loopback_bind_addr(trimmed) {
+                return format!("http://{trimmed}");
+            }
+        }
+    }
+    let clean = bind_addr.trim();
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        clean.to_string()
+    } else {
+        format!("http://{clean}")
+    }
+}
+
+fn fallback_probe(scripts_dir: &Path) -> PythonEnvProbe {
+    let sdk_file = scripts_dir.join("cgs_live_client.py");
+    PythonEnvProbe {
+        python_available: false,
+        python_binary: "python3".to_string(),
+        python_version: None,
+        jupyter_available: false,
+        jupyter_version: None,
+        numpy_available: false,
+        astropy_available: false,
+        matplotlib_available: false,
+        sdk_available: sdk_file.is_file(),
+        sdk_version: CGS_SDK_VERSION.to_string(),
+        sdk_path: sdk_file.display().to_string(),
+    }
+}
+
+fn probe_python_env_blocking(scripts_dir: &Path) -> PythonEnvProbe {
+    let sdk_file = scripts_dir.join("cgs_live_client.py");
+    let probe_script = r#"
+import json, sys, shutil, importlib.util
+def mod_ver(name):
+    if importlib.util.find_spec(name) is None:
+        return None
+    try:
+        m = __import__(name)
+        return str(getattr(m, "__version__", "installed"))
+    except Exception:
+        return "installed"
+jup_ver = mod_ver("jupyter_server") or mod_ver("jupyter_core") or mod_ver("notebook")
+jup_bin = shutil.which("jupyter") is not None
+print(json.dumps({
+    "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+    "jupyter_available": bool(jup_ver or jup_bin),
+    "jupyter_version": jup_ver or ("cli" if jup_bin else None),
+    "numpy_available": importlib.util.find_spec("numpy") is not None,
+    "astropy_available": importlib.util.find_spec("astropy") is not None,
+    "matplotlib_available": importlib.util.find_spec("matplotlib") is not None,
+}))
+"#;
+
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let clean_env = build_sanitized_python_env(
+        &base_env,
+        &[("PYTHONDONTWRITEBYTECODE", "1"), ("MPLBACKEND", "Agg")],
+    );
+
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(probe_script)
+        .env_clear()
+        .envs(clean_env)
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                return PythonEnvProbe {
+                    python_available: true,
+                    python_binary: "python3".to_string(),
+                    python_version: v["python_version"].as_str().map(String::from),
+                    jupyter_available: v["jupyter_available"].as_bool().unwrap_or(false),
+                    jupyter_version: v["jupyter_version"].as_str().map(String::from),
+                    numpy_available: v["numpy_available"].as_bool().unwrap_or(false),
+                    astropy_available: v["astropy_available"].as_bool().unwrap_or(false),
+                    matplotlib_available: v["matplotlib_available"].as_bool().unwrap_or(false),
+                    sdk_available: sdk_file.is_file(),
+                    sdk_version: CGS_SDK_VERSION.to_string(),
+                    sdk_path: sdk_file.display().to_string(),
+                };
+            }
+            fallback_probe(scripts_dir)
+        }
+        _ => fallback_probe(scripts_dir),
+    }
+}
+
+// ============================================================================
+// HTTP Response / Request Schemas
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookStatusResponse {
+    pub execution_enabled: bool,
+    pub execution_policy: String,
+    pub loopback_only: bool,
+    pub timeout_secs: u64,
+    pub max_output_bytes: usize,
+    pub redacted_env_vars: Vec<String>,
+    pub python_available: bool,
+    pub python_binary: String,
+    pub python_version: Option<String>,
+    pub jupyter_available: bool,
+    pub jupyter_version: Option<String>,
+    pub numpy_available: bool,
+    pub astropy_available: bool,
+    pub matplotlib_available: bool,
+    pub sdk_available: bool,
+    pub sdk_version: String,
+    pub sdk_path: String,
+    pub server_url: String,
+    pub connect_snippet: String,
+    pub security_badge: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActiveStudioContext {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub object_name: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub b_kpc: Option<f64>,
+    #[serde(default)]
+    pub sightline_id: Option<String>,
+    #[serde(default)]
+    pub active_field: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NotebookExecuteRequest {
+    pub code: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub context: Option<ActiveStudioContext>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedPlotImage {
+    pub mime: String,
+    pub data_base64: String,
+    pub filename: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookExecuteResponse {
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub images: Vec<CapturedPlotImage>,
+    pub elapsed_ms: f64,
+    pub python_version: Option<String>,
+    pub security_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookSnippet {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub description: String,
+    pub produces_plot: bool,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookSnippetsResponse {
+    pub sdk_version: String,
+    pub count: usize,
+    pub snippets: Vec<NotebookSnippet>,
+}
+
+// ============================================================================
+// Curated Astrophysics Analysis Snippets
+// ============================================================================
+
+pub fn curated_astrophysics_snippets() -> Vec<NotebookSnippet> {
+    vec![
+        NotebookSnippet {
+            id: "ovi_column_profile".to_string(),
+            title: "Extract O VI Column Profile".to_string(),
+            category: "CGM Radial Physics".to_string(),
+            description: "Query radial thermodynamic & O VI-relevant density/temperature shells via CgsClient and plot log nH(r) and log T(r).".to_string(),
+            produces_plot: true,
+            code: r##"# Extract Radial CGM Profiles & O VI Ionization Window
+import math
+prof = cgs.radial_profiles(n_bins=20)
+shells = prof.get("shells") or prof.get("bins") or []
+print(f"Loaded {len(shells)} radial shells from CGS Rust engine")
+
+if shells:
+    r = [float(s.get("r_mid_kpc", i + 1.0)) for i, s in enumerate(shells)]
+    log_n = [math.log10(max(float(s.get("nh_cm3", 1e-4)), 1e-10)) for s in shells]
+    log_T = [math.log10(max(float(s.get("t_mw_k", 3e5)), 1e2)) for s in shells]
+    print(f"Inner shell: r = {r[0]:.1f} kpc | log n_H = {log_n[0]:.2f} | log T = {log_T[0]:.2f}")
+    print(f"Outer shell: r = {r[-1]:.1f} kpc | log n_H = {log_n[-1]:.2f} | log T = {log_T[-1]:.2f}")
+
+    import matplotlib.pyplot as plt
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.6, 3.1), dpi=135)
+    ax1.plot(r, log_n, "-o", ms=3.5, color="#0284c7", lw=1.9)
+    ax1.set_xlabel("Radius r [kpc]")
+    ax1.set_ylabel("log10(n_H / cm^-3)")
+    ax1.set_title("CGM Radial Density Profile")
+    ax1.grid(alpha=0.25)
+
+    ax2.plot(r, log_T, "-s", ms=3.5, color="#d97706", lw=1.9)
+    ax2.axhspan(5.2, 5.7, color="#0284c7", alpha=0.14, label="O VI CIE Peak")
+    ax2.set_xlabel("Radius r [kpc]")
+    ax2.set_ylabel("log10(T / K)")
+    ax2.set_title("CGM Thermal Profile & O VI Window")
+    ax2.legend(frameon=False, fontsize=8)
+    ax2.grid(alpha=0.25)
+    fig.tight_layout()
+    plt.show()
+"##
+            .trim()
+            .to_string(),
+        },
+        NotebookSnippet {
+            id: "voigt_multiplet_plot".to_string(),
+            title: "Plot Multi-Ion Voigt Components".to_string(),
+            category: "Spectroscopy".to_string(),
+            description: "Load the HST/COS O VI doublet demo, run the damped Levenberg-Marquardt Voigt fitter, and plot normalized flux + residuals.".to_string(),
+            produces_plot: true,
+            code: r##"# Multi-Component Joint Voigt Fit (HST/COS O VI 1032 A)
+spec = cgs.voigt_parse_spectrum(preset="demo_cos_ovi")
+vel = spec["vel_kms"]
+flux = spec["flux_norm"]
+err = spec["flux_err"]
+
+fit = cgs.voigt_fit({
+    "transitions": [{
+        "label": spec.get("label", "O VI 1032"),
+        "lambda_rest_a": spec.get("lambda_rest_a", 1031.926),
+        "f_osc": spec.get("f_osc", 0.1325),
+        "gamma": spec.get("gamma", 4.17e8),
+        "vel_kms": vel,
+        "flux": flux,
+        "flux_err": err,
+    }],
+    "resolving_power": 18000.0,
+    "initial_components": [
+        {"v_center_kms": -35.0, "log10_n_cm2": 14.1, "b_kms": 28.0},
+        {"v_center_kms": 42.0, "log10_n_cm2": 13.8, "b_kms": 22.0},
+    ],
+})
+
+print(f"Voigt LM converged={fit.get('converged')} | chi2_red={fit.get('chi2_red', 0.0):.3f} | BIC={fit.get('bic', 0.0):.2f}")
+for comp in fit.get("components", []):
+    print(f"  Comp #{comp['index']}: v = {comp['v_center_kms']:+.1f} +/- {comp['v_err_kms']:.1f} km/s | "
+          f"log N = {comp['log10_n_cm2']:.2f} +/- {comp['log_n_err_dex']:.2f} | b = {comp['b_kms']:.1f} km/s")
+
+model_flux = fit["transitions"][0]["model_flux"]
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots(figsize=(6.8, 3.0), dpi=135)
+ax.step(vel, flux, where="mid", color="#94a3b8", lw=1.0, label="Observed COS Flux")
+ax.plot(vel, model_flux, color="#f59e0b", lw=2.0, label="2-Comp LM Voigt Fit")
+ax.axhline(1.0, ls="--", color="#64748b", lw=0.8)
+ax.set_xlabel("Velocity [km/s]")
+ax.set_ylabel("Normalized Flux")
+ax.set_title(f"O VI 1032 A Voigt Fit (chi2_red = {fit.get('chi2_red', 0.0):.2f})")
+ax.set_ylim(-0.05, 1.18)
+ax.legend(frameon=False, fontsize=8)
+ax.grid(alpha=0.22)
+fig.tight_layout()
+plt.show()
+"##
+            .trim()
+            .to_string(),
+        },
+        NotebookSnippet {
+            id: "multisim_entropy_compare".to_string(),
+            title: "Compare TNG50 vs FIRE-2 Radial Entropy".to_string(),
+            category: "Cross-Suite Comparison".to_string(),
+            description: "Run a synchronized TNG50-1 vs FIRE-2 multi-sim comparison on gas entropy K and plot radial profiles + KS discrepancy.".to_string(),
+            produces_plot: true,
+            code: r##"# Synchronized TNG50-1 vs FIRE-2 Multi-Simulation Entropy Comparison
+cmp_res = cgs.multisim_compare(field="K", grid_size=48, n_radial_bins=16)
+sim_a = cmp_res.get("sim_a", {})
+sim_b = cmp_res.get("sim_b", {})
+sc = cmp_res.get("scorecard", {})
+print(f"Sim A: {sim_a.get('label', 'TNG50-1')} vs Sim B: {sim_b.get('label', 'FIRE-2')}")
+print(f"KS D = {sc.get('ks_stat_field', 0.0):.3f} | Phase EMD W1 = {sc.get('emd_phase_w1', 0.0):.3f} dex | SSIM = {sc.get('ssim', 0.0):.3f}")
+
+bins = cmp_res.get("radial_profiles", [])
+r_norm = [b["r_over_r200"] for b in bins]
+prof_a = [b["log_k_a"] for b in bins]
+prof_b = [b["log_k_b"] for b in bins]
+
+if r_norm and prof_a and prof_b:
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(6.8, 3.1), dpi=135)
+    ax.plot(r_norm, prof_a, "-o", ms=3.5, color="#0284c7", lw=2.0, label=sim_a.get("label", "TNG50-1"))
+    ax.plot(r_norm, prof_b, "-s", ms=3.5, color="#ea580c", lw=2.0, label=sim_b.get("label", "FIRE-2"))
+    ax.set_xlabel("r / R_200c")
+    ax.set_ylabel("log10 Entropy K [keV cm^2]")
+    ax.set_title("TNG50-1 vs FIRE-2 CGM Radial Entropy Profile")
+    ax.legend(frameon=False, fontsize=8.5)
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    plt.show()
+"##
+            .trim()
+            .to_string(),
+        },
+        NotebookSnippet {
+            id: "tng50_mw_analogs".to_string(),
+            title: "Query TNG50 Milky Way Analogs".to_string(),
+            category: "Catalogs & Disk/ISM".to_string(),
+            description: "Inspect TNG Web API search fields, CGS atlas coverage, and Milky Way-like disk kinematics + HI/H2 fractions.".to_string(),
+            produces_plot: false,
+            code: r#"# Inspect TNG50 Search Schema, CGS Atlas & Disk/ISM Kinematics
+cat = cgs.catalogs()
+print("CGS Atlas Summary:")
+for atlas in cat.get("atlases", []):
+    print(f"  {atlas.get('scale', '?'):4s} | {atlas.get('count', 0):4d} objects | {atlas.get('title', '')}")
+
+fields = cgs.tng_search_fields()
+n_fields = len(fields.get("fields", []))
+print(f"\nIllustrisTNG Multi-Category Search Fields available: {n_fields}")
+
+kin = cgs.disk_ism(fallback_preset="demo-cgm")
+summary = kin.get("kinematics") or kin
+print(f"Disk Kinematics: f_disk(eps>0.7) = {summary.get('circ_above_07_frac', 0.0):.3f} | "
+      f"R_half = {summary.get('r_half_star_kpc', 0.0):.2f} kpc | "
+      f"M_star = {summary.get('stellar_mass_msun', 0.0):.2e} Msun")
+
+hih2 = cgs.hih2(model="BR06", fallback_preset="demo-cgm")
+hres = hih2.get("result") or hih2
+print(f"HI/H2 Partition (BR06): f_H2 = {hres.get('f_h2', 0.0):.3f} | "
+      f"M_HI = {hres.get('m_hi_msun', 0.0):.2e} Msun | M_H2 = {hres.get('m_h2_msun', 0.0):.2e} Msun")
+"#
+            .trim()
+            .to_string(),
+        },
+        NotebookSnippet {
+            id: "vo_votable_bibtex".to_string(),
+            title: "Export IVOA VOTable & BibTeX".to_string(),
+            category: "Virtual Observatory".to_string(),
+            description: "Generate an IVOA VOTable 1.4 component table and context-aware ADS BibTeX entries for the active observatory session.".to_string(),
+            produces_plot: false,
+            code: r#"# Export IVOA VOTable 1.4 & Context-Aware AAS BibTeX
+vot = cgs.vo_votable(kind="components", response_format="json", suite="TNG50-1", scale="CGM")
+xml_text = vot.get("xml", "")
+print(f"IVOA VOTable 1.4 generated: {len(xml_text)} bytes | rows={vot.get('row_count', 0)} | fields={vot.get('field_count', 0)}")
+print("XML header preview:")
+for line in xml_text.splitlines()[:6]:
+    print(" ", line)
+
+bib = cgs.vo_citations(suite="TNG50-1", scale="CGM", used_voigt_lab=True, used_cloudy=True)
+entries = bib.get("entries", [])
+print(f"\nAuto-BibTeX Citations generated: {len(entries)} entries")
+bibtex_str = bib.get("bibtex", "")
+print("\n".join(bibtex_str.splitlines()[:18]))
+"#
+            .trim()
+            .to_string(),
+        },
+    ]
+}
+
+// ============================================================================
+// Python Execution Bootstrap Harness
+// ============================================================================
+
+const PYTHON_CELL_HARNESS: &str = r#"
+import base64
+import json
+import os
+import sys
+import traceback
+
+scripts_dir = os.environ.get("CGS_SCRIPTS_DIR", "")
+if scripts_dir and scripts_dir not in sys.path:
+    sys.path.insert(0, scripts_dir)
+
+server_url = os.environ.get("CGS_SERVER_URL", "http://127.0.0.1:8790")
+plot_dir = os.environ.get("CGS_PLOT_DIR", ".")
+max_plots = int(os.environ.get("CGS_MAX_PLOTS", "4"))
+
+try:
+    ctx = json.loads(os.environ.get("CGS_ACTIVE_CONTEXT", "{}"))
+except Exception:
+    ctx = {}
+
+cgs = None
+CgsClient = None
+try:
+    from cgs_live_client import CgsClient as _CgsClient
+    CgsClient = _CgsClient
+    cgs = _CgsClient(server_url)
+except Exception as _imp_err:
+    sys.stderr.write(f"[cgs-bridge] Warning: could not import CgsClient: {_imp_err}\n")
+
+_saved_plots = []
+
+def _capture_matplotlib_figures(close_after=True):
+    try:
+        import matplotlib.pyplot as plt
+    except Exception:
+        return
+    fignums = list(plt.get_fignums())
+    for num in fignums:
+        if len(_saved_plots) >= max_plots:
+            break
+        fig = plt.figure(num)
+        idx = len(_saved_plots) + 1
+        out_path = os.path.join(plot_dir, f"plot_{idx:02d}.png")
+        try:
+            fig.savefig(out_path, format="png", dpi=135, bbox_inches="tight")
+            _saved_plots.append(out_path)
+        except Exception as _save_err:
+            sys.stderr.write(f"[cgs-bridge] Plot save warning: {_save_err}\n")
+        if close_after:
+            try:
+                plt.close(fig)
+            except Exception:
+                pass
+
+try:
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as _plt
+    _orig_show = _plt.show
+    def _cgs_hooked_show(*args, **kwargs):
+        _capture_matplotlib_figures(close_after=True)
+    _plt.show = _cgs_hooked_show
+except Exception:
+    pass
+
+cell_path = os.environ.get("CGS_CELL_FILE", "user_cell.py")
+with open(cell_path, "r", encoding="utf-8") as _fh:
+    _source = _fh.read()
+
+_ns = {
+    "__name__": "__main__",
+    "__file__": "cgs_notebook_cell.py",
+    "cgs": cgs,
+    "CgsClient": CgsClient,
+    "ctx": ctx,
+    "CGS_SERVER_URL": server_url,
+}
+
+_exit_code = 0
+try:
+    _compiled = compile(_source, "cgs_notebook_cell.py", "exec")
+    exec(_compiled, _ns, _ns)
+except SystemExit as _se:
+    _exit_code = _se.code if isinstance(_se.code, int) else (0 if _se.code is None else 1)
+except Exception:
+    traceback.print_exc()
+    _exit_code = 1
+finally:
+    _capture_matplotlib_figures(close_after=True)
+
+sys.stdout.flush()
+sys.stderr.flush()
+raise SystemExit(_exit_code)
+"#;
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let remaining = max_bytes - buf.len();
+                    let take = remaining.min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, truncated)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn collect_captured_plots(plot_dir: &Path) -> Vec<CapturedPlotImage> {
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(plot_dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|ent| ent.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    files.sort();
+    let mut images = Vec::new();
+    for path in files.into_iter().take(MAX_CAPTURE_IMAGES) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+                continue;
+            }
+            let filename = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("plot.png")
+                .to_string();
+            let byte_len = bytes.len();
+            images.push(CapturedPlotImage {
+                mime: "image/png".to_string(),
+                data_base64: encode_base64(&bytes),
+                filename,
+                bytes: byte_len,
+            });
+        }
+    }
+    images
+}
+
+// ============================================================================
+// Axum HTTP Handlers
+// ============================================================================
+
+/// `GET /api/notebook/status` — Probe local Python 3 / Jupyter / NumPy / Astropy / Matplotlib
+/// availability, report `cgs_live_client.py` SDK v2 metadata, security policy, and copy-paste
+/// Jupyter connection snippet.
+pub async fn notebook_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<NotebookStatusResponse> {
+    let (execution_enabled, execution_policy) = state.notebook.execution_policy();
+    let probe = state.notebook.probe_environment().await;
+    let bind_addr = state.notebook.bind_addr();
+    let server_url = resolve_server_url(&headers, &bind_addr);
+    let scripts_dir = state.notebook.scripts_dir().display().to_string();
+
+    let connect_snippet = format!(
+        "import sys\nsys.path.insert(0, r\"{scripts_dir}\")\nfrom cgs_live_client import CgsClient\n\ncgs = CgsClient(\"{server_url}\")\nprint(cgs.health())"
+    );
+
+    Json(NotebookStatusResponse {
+        execution_enabled,
+        execution_policy,
+        loopback_only: true,
+        timeout_secs: DEFAULT_CELL_TIMEOUT_SECS,
+        max_output_bytes: MAX_STREAM_BYTES,
+        redacted_env_vars: REDACTED_ENV_VARS.iter().map(|s| (*s).to_string()).collect(),
+        python_available: probe.python_available,
+        python_binary: probe.python_binary,
+        python_version: probe.python_version,
+        jupyter_available: probe.jupyter_available,
+        jupyter_version: probe.jupyter_version,
+        numpy_available: probe.numpy_available,
+        astropy_available: probe.astropy_available,
+        matplotlib_available: probe.matplotlib_available,
+        sdk_available: probe.sdk_available,
+        sdk_version: probe.sdk_version,
+        sdk_path: probe.sdk_path,
+        server_url,
+        connect_snippet,
+        security_badge: "Loopback Local Python | Env Secrets Redacted".to_string(),
+    })
+}
+
+/// `GET /api/notebook/snippets` — Return curated copy-and-run astrophysics analysis snippets.
+pub async fn notebook_snippets_handler() -> Json<NotebookSnippetsResponse> {
+    let snippets = curated_astrophysics_snippets();
+    let count = snippets.len();
+    Json(NotebookSnippetsResponse {
+        sdk_version: CGS_SDK_VERSION.to_string(),
+        count,
+        snippets,
+    })
+}
+
+/// `POST /api/notebook/execute` — Execute a Python cell in a strictly sandboxed loopback
+/// local subprocess with sanitized environment, isolated temp cwd, 15s timeout, 256 KB
+/// stream bounds, pre-injected `cgs = CgsClient(...)`, and Matplotlib PNG capture.
+pub async fn notebook_execute_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<NotebookExecuteRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+                "security_mode": "blocked-non-loopback"
+            })),
+        )
+            .into_response();
+    }
+
+    if req.code.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Code cell cannot be empty"
+            })),
+        )
+            .into_response();
+    }
+    if req.code.len() > MAX_CODE_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Code cell exceeds maximum allowed size ({MAX_CODE_BYTES} bytes)")
+            })),
+        )
+            .into_response();
+    }
+
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_CELL_TIMEOUT_SECS)
+        .clamp(1, MAX_CELL_TIMEOUT_SECS);
+    let bind_addr = state.notebook.bind_addr();
+    let server_url = resolve_server_url(&headers, &bind_addr);
+    let scripts_dir = state.notebook.scripts_dir().to_path_buf();
+    let probe = state.notebook.probe_environment().await;
+
+    let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let run_dir = std::env::temp_dir().join(format!("cgs-py-cell-{}-{seq}", std::process::id()));
+    let plot_dir = run_dir.join("plots");
+    if let Err(err) = std::fs::create_dir_all(&plot_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Failed to create isolated cell directory: {err}")
+            })),
+        )
+            .into_response();
+    }
+
+    let harness_path = run_dir.join("_cgs_harness.py");
+    let cell_path = run_dir.join("user_cell.py");
+    if let Err(err) = std::fs::write(&harness_path, PYTHON_CELL_HARNESS)
+        .and_then(|_| std::fs::write(&cell_path, &req.code))
+    {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("Failed to stage Python cell files: {err}")
+            })),
+        )
+            .into_response();
+    }
+
+    let ctx_json = serde_json::to_string(&req.context.unwrap_or_default())
+        .unwrap_or_else(|_| "{}".to_string());
+
+    let scripts_dir_str = scripts_dir.display().to_string();
+    let existing_pypath = std::env::var("PYTHONPATH").unwrap_or_default();
+    let combined_pypath = if existing_pypath.is_empty() {
+        scripts_dir_str.clone()
+    } else {
+        format!("{scripts_dir_str}:{existing_pypath}")
+    };
+    let plot_dir_str = plot_dir.display().to_string();
+    let cell_path_str = cell_path.display().to_string();
+    let max_plots_str = MAX_CAPTURE_IMAGES.to_string();
+    let run_dir_str = run_dir.display().to_string();
+
+    let base_env: Vec<(String, String)> = std::env::vars().collect();
+    let sanitized_env = build_sanitized_python_env(
+        &base_env,
+        &[
+            ("MPLBACKEND", "Agg"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+            ("PYTHONUNBUFFERED", "1"),
+            ("PYTHONIOENCODING", "utf-8"),
+            ("PYTHONPATH", &combined_pypath),
+            ("CGS_SCRIPTS_DIR", &scripts_dir_str),
+            ("CGS_SERVER_URL", &server_url),
+            ("CGS_ACTIVE_CONTEXT", &ctx_json),
+            ("CGS_PLOT_DIR", &plot_dir_str),
+            ("CGS_CELL_FILE", &cell_path_str),
+            ("CGS_MAX_PLOTS", &max_plots_str),
+            ("TMPDIR", &run_dir_str),
+        ],
+    );
+
+    let t0 = Instant::now();
+    let mut cmd = Command::new("python3");
+    cmd.arg(&harness_path)
+        .current_dir(&run_dir)
+        .env_clear()
+        .envs(sanitized_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Failed to launch python3 subprocess: {err}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(pipe) => read_bounded_stream(pipe, MAX_STREAM_BYTES).await,
+            None => (Vec::new(), false),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(pipe) => read_bounded_stream(pipe, MAX_STREAM_BYTES).await,
+            None => (Vec::new(), false),
+        }
+    });
+
+    let mut timed_out = false;
+    let exit_code = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await
+    {
+        Ok(Ok(status)) => status.code(),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            timed_out = true;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+    };
+
+    let (stdout_bytes, stdout_trunc) = stdout_task.await.unwrap_or_default();
+    let (stderr_bytes, stderr_trunc) = stderr_task.await.unwrap_or_default();
+    let truncated = stdout_trunc || stderr_trunc;
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if stdout_trunc {
+        stdout.push_str("\n[output truncated at 256 KB limit]\n");
+    }
+    if stderr_trunc {
+        stderr.push_str("\n[stderr truncated at 256 KB limit]\n");
+    }
+    if timed_out {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "TimeoutError: Cell execution exceeded {timeout_secs}s limit and was terminated."
+        ));
+    }
+
+    let images = if timed_out {
+        Vec::new()
+    } else {
+        collect_captured_plots(&plot_dir)
+    };
+
+    let _ = std::fs::remove_dir_all(&run_dir);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let ok = !timed_out && exit_code == Some(0);
+
+    Json(NotebookExecuteResponse {
+        ok,
+        exit_code,
+        timed_out,
+        stdout,
+        stderr,
+        truncated,
+        images,
+        elapsed_ms,
+        python_version: probe.python_version,
+        security_mode: "loopback-local-redacted".to_string(),
+    })
+    .into_response()
+}
+
+// ============================================================================
+// Unit & Axum HTTP Integration Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("cgs-nb-test-{seq}"));
+        AppState::new(&tmp, &tmp)
+    }
+
+    #[test]
+    fn test_sanitized_env_strips_secrets() {
+        let raw = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("HOME".to_string(), "/home/astro".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret-123".to_string()),
+            ("TNG_API_KEY".to_string(), "tng-secret-456".to_string()),
+            ("HF_TOKEN".to_string(), "hf_secret_789".to_string()),
+            ("GITHUB_TOKEN".to_string(), "ghp_secret_000".to_string()),
+            ("CUSTOM_DB_PASSWORD".to_string(), "hunter2".to_string()),
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "aws-secret".to_string()),
+            ("MY_SERVICE_SECRET".to_string(), "top-secret".to_string()),
+        ];
+
+        let sanitized = build_sanitized_python_env(&raw, &[("MPLBACKEND", "Agg")]);
+        let keys: Vec<&str> = sanitized.iter().map(|(k, _)| k.as_str()).collect();
+
+        assert!(keys.contains(&"PATH"));
+        assert!(keys.contains(&"HOME"));
+        assert!(keys.contains(&"MPLBACKEND"));
+        assert!(!keys.contains(&"ANTHROPIC_API_KEY"));
+        assert!(!keys.contains(&"TNG_API_KEY"));
+        assert!(!keys.contains(&"HF_TOKEN"));
+        assert!(!keys.contains(&"GITHUB_TOKEN"));
+        assert!(!keys.contains(&"CUSTOM_DB_PASSWORD"));
+        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
+        assert!(!keys.contains(&"MY_SERVICE_SECRET"));
+    }
+
+    #[test]
+    fn test_loopback_bind_and_url_allowlist() {
+        assert!(is_loopback_bind_addr("127.0.0.1:8790"));
+        assert!(is_loopback_bind_addr("127.0.0.1"));
+        assert!(is_loopback_bind_addr("localhost:19061"));
+        assert!(is_loopback_bind_addr("[::1]:8790"));
+        assert!(is_loopback_bind_addr("::1"));
+
+        assert!(!is_loopback_bind_addr("0.0.0.0:8790"));
+        assert!(!is_loopback_bind_addr("10.0.0.1:8790"));
+        assert!(!is_loopback_bind_addr("169.254.169.254:80"));
+        assert!(!is_loopback_bind_addr("example.com:8888"));
+        assert!(!is_loopback_bind_addr(""));
+
+        assert!(validate_loopback_jupyter_url("http://127.0.0.1:8888").is_ok());
+        assert!(validate_loopback_jupyter_url("http://localhost:8888/lab").is_ok());
+        assert!(validate_loopback_jupyter_url("http://[::1]:8888").is_ok());
+        assert!(validate_loopback_jupyter_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_loopback_jupyter_url("http://10.0.0.1:8888").is_err());
+        assert!(validate_loopback_jupyter_url("https://evil.example.org:8888").is_err());
+        assert!(validate_loopback_jupyter_url("file:///etc/passwd").is_err());
+        assert!(validate_loopback_jupyter_url("http://user:pass@127.0.0.1:8888").is_err());
+    }
+
+    #[test]
+    fn test_token_redaction() {
+        let msg = "Connection failed for token=super-secret-tok-999 on localhost";
+        let clean = redact_secret_token(msg, "super-secret-tok-999");
+        assert!(!clean.contains("super-secret-tok-999"));
+        assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_status_and_snippets() {
+        let app = build_router(test_state());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/notebook/status")
+                    .header("host", "127.0.0.1:19061")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let status: NotebookStatusResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(status.loopback_only);
+        assert!(status.execution_enabled);
+        assert_eq!(status.timeout_secs, 15);
+        assert_eq!(status.max_output_bytes, 256 * 1024);
+        assert_eq!(status.sdk_version, "2.0.0");
+        assert!(status.connect_snippet.contains("CgsClient"));
+        assert!(status.connect_snippet.contains("http://127.0.0.1:19061"));
+        assert!(!status.security_badge.contains('·'));
+        assert!(!status.security_badge.contains('•'));
+        assert!(status
+            .redacted_env_vars
+            .iter()
+            .any(|v| v == "ANTHROPIC_API_KEY"));
+        assert!(status.redacted_env_vars.iter().any(|v| v == "TNG_API_KEY"));
+        assert!(status.redacted_env_vars.iter().any(|v| v == "HF_TOKEN"));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/notebook/snippets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let snips: NotebookSnippetsResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(snips.count, 5);
+        assert_eq!(snips.snippets.len(), 5);
+        assert!(snips.snippets.iter().any(|s| s.id == "ovi_column_profile"));
+        assert!(snips
+            .snippets
+            .iter()
+            .any(|s| s.id == "voigt_multiplet_plot"));
+        assert!(snips
+            .snippets
+            .iter()
+            .any(|s| s.id == "multisim_entropy_compare"));
+        assert!(snips.snippets.iter().any(|s| s.id == "tng50_mw_analogs"));
+        assert!(snips.snippets.iter().any(|s| s.id == "vo_votable_bibtex"));
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_live_python_and_secret_scrubbing() {
+        let mut state = test_state();
+        state.notebook = state.notebook.with_allow_override(true);
+        let probe = state.notebook.probe_environment().await;
+        if !probe.python_available {
+            return;
+        }
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "code": "import os\nprint('SUM:', 6 * 7)\nprint('CTX:', ctx.get('object_id'))\nprint('ANTHROPIC:', os.environ.get('ANTHROPIC_API_KEY'))\nprint('TNG:', os.environ.get('TNG_API_KEY'))\nprint('HF:', os.environ.get('HF_TOKEN'))\nprint('CLIENT_TYPE:', type(cgs).__name__)\n",
+            "context": { "object_id": "cgm-488530", "scale": "CGM" }
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.ok, "stderr: {}", exec.stderr);
+        assert_eq!(exec.exit_code, Some(0));
+        assert!(!exec.timed_out);
+        assert!(exec.stdout.contains("SUM: 42"));
+        assert!(exec.stdout.contains("CTX: cgm-488530"));
+        assert!(exec.stdout.contains("ANTHROPIC: None"));
+        assert!(exec.stdout.contains("TNG: None"));
+        assert!(exec.stdout.contains("HF: None"));
+        assert!(exec.stdout.contains("CLIENT_TYPE: CgsClient"));
+        assert!(exec.elapsed_ms >= 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_timeout_enforcement() {
+        let mut state = test_state();
+        state.notebook = state.notebook.with_allow_override(true);
+        let probe = state.notebook.probe_environment().await;
+        if !probe.python_available {
+            return;
+        }
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "code": "import time\ntime.sleep(5)\nprint('should_not_reach')\n",
+            "timeout_secs": 1
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(!exec.ok);
+        assert!(exec.timed_out);
+        assert!(exec.stderr.contains("TimeoutError"));
+        assert!(!exec.stdout.contains("should_not_reach"));
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_blocked_when_disallowed() {
+        let mut state = test_state();
+        state.notebook = state.notebook.with_allow_override(false);
+        let app = build_router(state);
+
+        let payload = serde_json::json!({ "code": "print('hi')" });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_stream_cap() {
+        let mut state = test_state();
+        state.notebook = state.notebook.with_allow_override(true);
+        let probe = state.notebook.probe_environment().await;
+        if !probe.python_available {
+            return;
+        }
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "code": "print('A' * (300 * 1024))\n"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.truncated);
+        assert!(exec.stdout.len() <= MAX_STREAM_BYTES + 128);
+    }
+}

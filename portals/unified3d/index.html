@@ -2000,6 +2000,22 @@
   [data-math-mode="plain"] .cgs-v3d-tip-physics {
     font-family: ui-monospace, 'SF Mono', Menlo, monospace;
   }
+
+  /* ===== Wave 50A: Calm Full-Bleed Explorer Mode 3D Stage ===== */
+  [data-ui-mode="explorer"] #v3d-left-rail,
+  [data-ui-mode="explorer"] #v3d-controls-drawer,
+  [data-ui-mode="explorer"] .v3d-orb,
+  [data-ui-mode="explorer"] .v3d-fsb,
+  [data-ui-mode="explorer"] .v3d-tr,
+  [data-ui-mode="explorer"] .v3d-leg,
+  [data-ui-mode="explorer"] .v3d-lines,
+  [data-ui-mode="explorer"] .v3d-scale,
+  [data-ui-mode="explorer"] .v3d-id,
+  [data-ui-mode="explorer"] .v3d-pv,
+  [data-ui-mode="explorer"] .v3d-tt,
+  [data-ui-mode="explorer"] .v3d-msg {
+    display: none !important;
+  }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
 </head>
@@ -2181,6 +2197,8 @@ const themeParam = qs.get("theme");
 if (themeParam === "light" || themeParam === "dark") {
   document.documentElement.dataset.theme = themeParam;
 }
+const uiModeParam = qs.get("ui_mode");
+document.documentElement.dataset.uiMode = uiModeParam === "explorer" ? "explorer" : "research";
 
 /* ===== Wave 38C: Synced 3D Iframe Rich Tooltip Controller & Settings Bridge ===== */
 const v3dSettings = {
@@ -5257,6 +5275,130 @@ function applySubsetMask3D(msg) {
   rebuildSubset3DVisuals();
 }
 
+const adaptiveLodState = {
+  wireframeEnabled: false,
+  progressiveStreaming: true,
+  refinementMode: "simulation_driven",
+  vramBudgetMb: 256,
+  beerLambertStepRefKpc: 1.0,
+  domainHalfSizeKpc: 200,
+  bricks: [],
+  focusHotspot: null,
+};
+let svoWireframeGroup = null;
+
+function disposeSvoWireframe3D() {
+  if (!svoWireframeGroup) return;
+  while (svoWireframeGroup.children.length > 0) {
+    const ch = svoWireframeGroup.children[0];
+    svoWireframeGroup.remove(ch);
+    ch.geometry?.dispose?.();
+    ch.material?.dispose?.();
+  }
+  svoWireframeGroup.visible = false;
+}
+
+function rebuildSvoWireframe3D() {
+  if (!viewer || !viewer.scene || !viewer.THREE) return;
+  const T = viewer.THREE;
+  if (!svoWireframeGroup) {
+    svoWireframeGroup = new T.Group();
+    svoWireframeGroup.name = "cgs-svo-wireframe";
+    svoWireframeGroup.renderOrder = 7;
+    viewer.scene.add(svoWireframeGroup);
+  }
+  disposeSvoWireframe3D();
+
+  if (!adaptiveLodState.wireframeEnabled || !Array.isArray(adaptiveLodState.bricks) || adaptiveLodState.bricks.length === 0) {
+    viewer.render?.();
+    return;
+  }
+
+  const stageHalf = Number(viewer.halfExtent) || Number(app.halfKpc) || 200;
+  const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || stageHalf);
+  const scaleK = stageHalf / domHalf;
+  const depthHex = [0x64748b, 0x22d3ee, 0x38bdf8, 0xfbbf24, 0xf43f5e, 0xc084fc];
+  const byDepth = new Map();
+
+  for (const b of adaptiveLodState.bricks) {
+    if (!b || !Array.isArray(b.center_kpc) || b.center_kpc.length !== 3) continue;
+    const d = Math.max(0, Math.min(depthHex.length - 1, Number(b.depth) || 0));
+    let arr = byDepth.get(d);
+    if (!arr) {
+      arr = [];
+      byDepth.set(d, arr);
+    }
+    const cx = Number(b.center_kpc[0]) * scaleK;
+    const cy = Number(b.center_kpc[1]) * scaleK;
+    const cz = Number(b.center_kpc[2]) * scaleK;
+    const h = Math.max(0.5, Number(b.half_size_kpc) * scaleK);
+    const x0 = cx - h, x1 = cx + h;
+    const y0 = cy - h, y1 = cy + h;
+    const z0 = cz - h, z1 = cz + h;
+    // 12 edges of the octree brick AABB
+    arr.push(
+      x0, y0, z0, x1, y0, z0,  x1, y0, z0, x1, y1, z0,  x1, y1, z0, x0, y1, z0,  x0, y1, z0, x0, y0, z0,
+      x0, y0, z1, x1, y0, z1,  x1, y0, z1, x1, y1, z1,  x1, y1, z1, x0, y1, z1,  x0, y1, z1, x0, y0, z1,
+      x0, y0, z0, x0, y0, z1,  x1, y0, z0, x1, y0, z1,  x1, y1, z0, x1, y1, z1,  x0, y1, z0, x0, y1, z1,
+    );
+  }
+
+  for (const [d, coords] of byDepth.entries()) {
+    if (coords.length === 0) continue;
+    const geo = new T.BufferGeometry();
+    geo.setAttribute("position", new T.Float32BufferAttribute(coords, 3));
+    const mat = new T.LineBasicMaterial({
+      color: depthHex[d],
+      transparent: true,
+      opacity: d >= 3 ? 0.58 : 0.28,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const segs = new T.LineSegments(geo, mat);
+    segs.renderOrder = 7;
+    segs.frustumCulled = false;
+    svoWireframeGroup.add(segs);
+  }
+
+  const fh = adaptiveLodState.focusHotspot;
+  if (fh && Array.isArray(fh.center_kpc) && fh.center_kpc.length === 3) {
+    const hs = Math.max(1.5, Number(fh.half_size_kpc) * scaleK * 2.15);
+    const fGeo = new T.EdgesGeometry(new T.BoxGeometry(hs, hs, hs));
+    const fMat = new T.LineBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const fBox = new T.LineSegments(fGeo, fMat);
+    fBox.position.set(
+      Number(fh.center_kpc[0]) * scaleK,
+      Number(fh.center_kpc[1]) * scaleK,
+      Number(fh.center_kpc[2]) * scaleK,
+    );
+    fBox.renderOrder = 8;
+    fBox.frustumCulled = false;
+    svoWireframeGroup.add(fBox);
+  }
+
+  svoWireframeGroup.visible = true;
+  viewer.render?.();
+}
+
+function applyAdaptiveLod3D(msg) {
+  if (!msg || typeof msg !== "object") return;
+  adaptiveLodState.wireframeEnabled = Boolean(msg.wireframeEnabled);
+  adaptiveLodState.progressiveStreaming = msg.progressiveStreaming !== false;
+  adaptiveLodState.refinementMode = msg.refinementMode === "origin_pinned" ? "origin_pinned" : "simulation_driven";
+  adaptiveLodState.vramBudgetMb = Number(msg.vramBudgetMb) || 256;
+  adaptiveLodState.beerLambertStepRefKpc = Number(msg.beerLambertStepRefKpc) || 1.0;
+  adaptiveLodState.domainHalfSizeKpc = Number(msg.domainHalfSizeKpc) || Number(app.halfKpc) || 200;
+  adaptiveLodState.bricks = Array.isArray(msg.bricks) ? msg.bricks : [];
+  adaptiveLodState.focusHotspot = msg.focusHotspot || null;
+  rebuildSvoWireframe3D();
+}
+
 function attachPartTypeControls() {
   const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
   if (!layersCard) return;
@@ -6500,6 +6642,8 @@ function normalizeCameraPreset(raw) {
   if (p === "face-on" || p === "face" || p === "faceon") return "face-on";
   if (p === "edge-on" || p === "edge" || p === "edgeon") return "edge-on";
   if (p === "iso" || p === "isometric") return "iso";
+  if (p === "zoom-core" || p === "core" || p === "zoomcore") return "zoom-core";
+  if (p === "wide-halo" || p === "wide" || p === "widehalo" || p === "halo") return "wide-halo";
   if (p === "reset" || p === "home" || p === "default") return "reset";
   return null;
 }
@@ -6615,6 +6759,32 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
       .normalize();
     targetCtr = c0.clone();
     targetPos = c0.clone().addScaledVector(dir, curDist);
+    targetUp = upFor(dir);
+  } else if (preset === "zoom-core") {
+    // Intimate close-up framing of the central galaxy disk & core
+    const elev = (26 * Math.PI) / 180;
+    const az = (38 * Math.PI) / 180;
+    const cosE = Math.cos(elev);
+    const dir = Lv.clone()
+      .multiplyScalar(Math.sin(elev))
+      .addScaledVector(Xv, cosE * Math.cos(az))
+      .addScaledVector(Yv, cosE * Math.sin(az))
+      .normalize();
+    targetCtr = new T.Vector3(0, 0, 0);
+    targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 0.44);
+    targetUp = upFor(dir);
+  } else if (preset === "wide-halo") {
+    // Wide panoramic framing showing the full circumgalactic halo
+    const elev = (35.264 * Math.PI) / 180;
+    const az = (45 * Math.PI) / 180;
+    const cosE = Math.cos(elev);
+    const dir = Lv.clone()
+      .multiplyScalar(Math.sin(elev))
+      .addScaledVector(Xv, cosE * Math.cos(az))
+      .addScaledVector(Yv, cosE * Math.sin(az))
+      .normalize();
+    targetCtr = new T.Vector3(0, 0, 0);
+    targetPos = targetCtr.clone().addScaledVector(dir, baseDist * 1.46);
     targetUp = upFor(dir);
   } else {
     // 'reset': default home view + default zoom
@@ -7884,6 +8054,48 @@ window.addEventListener("message", (ev) => {
         render3dCompareOverlay();
       }
     });
+  } else if (msg.type === "cgs-set-ui-mode") {
+    const nextUiMode = msg.mode === "explorer" ? "explorer" : "research";
+    document.documentElement.dataset.uiMode = nextUiMode;
+    if (nextUiMode === "explorer" && drawerOpen) {
+      setDrawerOpen(false, { silent: true });
+    }
+    requestAnimationFrame(() => viewer?.resize?.());
+  } else if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
+    const sp = msg.species.trim();
+    if (sp && viewer?.setSpecies) {
+      void viewer.setSpecies(sp);
+    }
+  } else if (msg.type === "cgs:set-explorer-layer" && typeof msg.layer === "string") {
+    const layerId = msg.layer.trim().toLowerCase();
+    const applyFirstAvailable = async (candidates) => {
+      if (!viewer?.setSpecies) return;
+      for (const cand of candidates) {
+        try {
+          const ok = await viewer.setSpecies(cand);
+          if (ok) return;
+        } catch {}
+      }
+    };
+    if (layerId === "density") {
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.85, mix: 0.82 });
+      void applyFirstAvailable(["nH", "HI", "OVI"]);
+    } else if (layerId === "temperature") {
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.72 });
+      void applyFirstAvailable(["T", "OVI", "nH"]);
+    } else if (layerId === "starlight") {
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.14, mix: 0.98 });
+      void applyFirstAvailable(["nH", "HI"]);
+    } else if (layerId === "metals") {
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.75 });
+      void applyFirstAvailable(["Z", "OVI", "CIV", "nH"]);
+    } else if (layerId === "velocity") {
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.84, mix: 0.72 });
+      void applyFirstAvailable(["vmag", "vlos", "OVI", "nH"]);
+    } else if (layerId === "magnetic") {
+      viewer?.setStars?.({ on: true, dust: true, gasMix: 0.86, mix: 0.74 });
+      void applyFirstAvailable(["Bmag", "Pth", "OVI", "T", "nH"]);
+    }
   } else if (msg.type === "cgs-settings-sync") {
     applySyncedStudioSettings(msg);
   } else if (msg.type === "cgs:set-parttype-layer") {
@@ -7896,6 +8108,8 @@ window.addEventListener("message", (ev) => {
     setDopplerRayProfile(msg);
   } else if (msg.type === "cgs-set-subset-mask") {
     applySubsetMask3D(msg);
+  } else if (msg.type === "cgs:set-adaptive-lod") {
+    applyAdaptiveLod3D(msg);
   } else if (msg.type === "cgs:set-colorblind-safe") {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {

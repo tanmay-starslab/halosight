@@ -1,6 +1,7 @@
 import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
+import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { store } from '../state/store';
-import type { LayoutMode, ScaleId, StudioState } from '../types';
+import type { LayoutMode, ScaleId, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -14,6 +15,7 @@ const THEME_SUN_SVG = iconSvg('sun', 13);
 const THEME_MOON_SVG = iconSvg('moon', 13);
 const UPDATE_ICON_SVG = iconSvg('refresh', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
+const TERMINAL_ICON_SVG = iconSvg('terminal', 13);
 const SETTINGS_ICON_SVG = iconSvg('settings', 14);
 const HELP_ICON_SVG = iconSvg('help', 14);
 const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
@@ -49,20 +51,39 @@ export interface TopHeaderActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
+  onOpenGwSmbh?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
+  onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenMlPhaseSpace?: () => void;
+  onOpenAgnSmbh?: () => void;
+  onOpenStarforgeGmc?: () => void;
+  onOpenCosmicRays?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenUniversalImporter?: () => void;
+  onToggleNotebookConsole?: () => void;
+  onOpenPerfProfiler?: () => void;
+  onOpenArchiveCollector?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onOpenAdaptiveLod?: () => void;
   onOpenIonZoom?: () => void;
+  onOpenLyaMcrt?: () => void;
+  onSetUiMode?: (mode: UiMode) => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -91,6 +112,53 @@ function ensureTopHeaderStyles(): void {
       outline: 2px solid var(--accent-border, var(--gold));
       outline-offset: -2px;
     }
+    .header-macro-pill {
+      gap: 5px;
+      padding: 0 8px;
+    }
+    .header-macro-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+      transition: background-color 180ms ease, box-shadow 180ms ease;
+    }
+    .header-macro-pill.has-steps:not(.is-recording) .header-macro-dot {
+      background: var(--gold);
+    }
+    .header-macro-pill.is-recording {
+      border-color: rgba(239, 68, 68, 0.72);
+      background: rgba(220, 38, 38, 0.16);
+      color: var(--text-primary);
+    }
+    .header-macro-pill.is-recording .header-macro-dot {
+      background: #ef4444;
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28);
+      animation: cgsMacroHeaderPulse 1.3s ease-in-out infinite;
+    }
+    .header-macro-count {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+    }
+    @keyframes cgsMacroHeaderPulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.34); }
+      50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.08); }
+    }
+    @media (max-width: 1180px) {
+      .header-macro-pill {
+        padding: 0 6.5px;
+      }
+    }
+    @media (max-width: 1100px) {
+      .header-macro-label {
+        display: none;
+      }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -98,12 +166,17 @@ function ensureTopHeaderStyles(): void {
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
+  private uiModeBtns = new Map<UiMode, HTMLButtonElement>();
   private breadcrumbEl!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
   private askBtn!: HTMLButtonElement;
+  private notebookBtn!: HTMLButtonElement;
   private computePillBtn!: HTMLButtonElement;
   private computePillLabelEl!: HTMLElement;
+  private macroPillBtn!: HTMLButtonElement;
+  private macroPillLabelEl!: HTMLElement;
+  private macroPillCountEl!: HTMLElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -115,8 +188,10 @@ export class TopHeader {
     this.render();
     this.sync(store.get());
     this.syncSound(uisfx.isEnabled());
+    this.syncMacro(macroStore.get());
     store.subscribe((state) => this.sync(state));
     uisfx.subscribe((enabled) => this.syncSound(enabled));
+    macroStore.subscribe((mState) => this.syncMacro(mState));
   }
 
   private render(): void {
@@ -141,6 +216,7 @@ export class TopHeader {
         >
           <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
           <span class="brand-title">Cosmic Gas Studio</span>
+          <span class="explorer-mode-badge" aria-hidden="true">Explorer</span>
         </div>
 
         <nav class="menu-bar" aria-label="Application menu">
@@ -158,6 +234,9 @@ export class TopHeader {
                 <span>Open Simulation / Snapshot…</span>
                 <span class="menu-kbd">⌘O</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
+                <span>Universal Multi-Code Importer…</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster…</span>
               </button>
@@ -172,6 +251,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
                 <span>Virtual Observatory, SAMP &amp; Auto-BibTeX…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
+                <span>Python Macro &amp; Jupyter (.ipynb) Studio…</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
@@ -246,6 +328,10 @@ export class TopHeader {
                 <span data-label="theme-mode">Switch to Light Alabaster</span>
                 <span class="menu-kbd">T</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-ui-mode">
+                <span data-label="ui-mode-toggle">Switch to Explorer Mode</span>
+                <span class="menu-kbd">⇧E</span>
+              </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
                 <span>Studio Settings…</span>
@@ -303,6 +389,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blind-finder">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Blind Line Finder &amp; BIC Voigt Fitter</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization &amp; MCMC Lab</span></span>
                     </button>
@@ -316,10 +405,16 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
                     <div class="menu-cat-head">ISM, Disks &amp; Multi-Messenger</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-starforge-gmc">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>STARFORGE Sub-pc GMC &amp; Star Formation</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-disk-ism">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Disk / ISM &amp; HI–H<sub>2</sub> Lab</span></span>
                     </button>
@@ -329,11 +424,26 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmic-rays">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Cosmic Ray Transport &amp; Feedback</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography &amp; Missing Baryons</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-xrism-sz">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>XRISM Fe-K, SZ &amp; Hydrostatic Bias Lab</span></span>
                     </button>
                   </div>
 
@@ -357,8 +467,14 @@ export class TopHeader {
                 <div class="menu-labs-col">
                   <div class="menu-cat-group" role="group" aria-label="Dynamics, Clusters and Lensing">
                     <div class="menu-cat-head">Dynamics, Clusters &amp; Lensing</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-dm-halo-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Dark Matter Halo &amp; SPARC Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-substructure-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Substructure &amp; Satellites Lab (SHMF / TBTF)</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-shocks-cavities">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>3D Shocks, RPS &amp; X-Ray Cavities</span></span>
@@ -369,15 +485,40 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-agn-smbh">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>AGN Disk, Reverberation &amp; SMBH Scaling</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-gw-smbh">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GW SMBH Binary Merger &amp; Host Studio</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
                     <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Universal Multi-Code Simulation Importer</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-macro-recorder">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Python Macro &amp; Jupyter (.ipynb) Studio</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-adaptive-lod">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>Adaptive Spatial LOD Studio (SVO)</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="toggle-notebook-console">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('terminal', 13)}</span><span>Live Python &amp; Jupyter Console</span></span>
+                      <span class="menu-kbd">⇧⌘J</span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-perf-profiler">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Performance &amp; Memory Profiler Studio</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-vo-interop">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Virtual Observatory (VOTable / SAMP / BibTeX)</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-archive-collector">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>IVOA TAP Archive Collector &amp; Galaxy–QSO Studio</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-figure-composer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Publication Figure Composer</span></span>
@@ -481,6 +622,32 @@ export class TopHeader {
       ></button>
 
       <div class="header-right">
+        <div
+          class="segmented ui-mode-segmented"
+          role="group"
+          aria-label="Workspace mode"
+          data-ui-mode-toggle
+        >
+          <button
+            type="button"
+            class="segmented-btn ui-mode-btn"
+            data-ui-mode-btn="explorer"
+            aria-pressed="false"
+            data-tip-title="Explorer Mode (Guided 3D Discovery)"
+            data-tip="Calm full-bleed 3D universe discovery with plain-English stories, visual layers, camera presets, and interactive starlight beams."
+            data-tip-shortcut="Shift+E"
+          >Explorer</button>
+          <button
+            type="button"
+            class="segmented-btn ui-mode-btn"
+            data-ui-mode-btn="research"
+            aria-pressed="true"
+            data-tip-title="Research Mode (Full Observatory)"
+            data-tip="Complete astrophysics studio with 901 galaxies & clusters, 19 labs, Voigt/MCMC fitting, and multi-panel spectroscopy."
+            data-tip-shortcut="Shift+E"
+          >Research</button>
+        </div>
+
         <div class="segmented" role="group" aria-label="Workspace layout">
           <button
             class="segmented-btn"
@@ -519,6 +686,20 @@ export class TopHeader {
 
         <button
           type="button"
+          class="header-pill-btn header-macro-pill"
+          data-cmd="open-macro-recorder"
+          data-slot="macro-pill"
+          data-tip-title="Python Macro Recorder &amp; Jupyter (.ipynb)"
+          data-tip="Record studio actions into a reproducible PEP 8 Python script or nbformat 4.5 Jupyter Notebook."
+          aria-label="Python Macro Recorder and Jupyter Notebook Studio"
+        >
+          <span class="header-macro-dot" aria-hidden="true"></span>
+          <span class="header-macro-label" data-slot="macro-pill-label">Macro</span>
+          <span class="header-macro-count" data-slot="macro-pill-count" hidden>0</span>
+        </button>
+
+        <button
+          type="button"
           class="header-pill-btn"
           data-cmd="open-disk-ism"
           data-tip-title="Disk Kinematics &amp; HI/H₂ Lab"
@@ -551,6 +732,20 @@ export class TopHeader {
         >
           ${ASK_ICON_SVG}
           <span class="header-ask-label">Ask</span>
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          data-action="toggle-notebook"
+          data-tip-title="Live Python &amp; Jupyter Console"
+          data-tip="Run local Python / NumPy / Astropy / Matplotlib cells with pre-injected cgs_client v2 SDK."
+          data-tip-shortcut="⇧⌘J"
+          data-tip-physics="Loopback Local Python | Env Secrets Redacted"
+          aria-label="Live Python and Jupyter Console"
+          aria-expanded="false"
+        >
+          ${TERMINAL_ICON_SVG}
         </button>
 
         <button
@@ -624,13 +819,32 @@ export class TopHeader {
     this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
+    this.notebookBtn = this.el.querySelector('[data-action="toggle-notebook"]')!;
     this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
     this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
+    this.macroPillBtn = this.el.querySelector('[data-slot="macro-pill"]')!;
+    this.macroPillLabelEl = this.el.querySelector('[data-slot="macro-pill-label"]')!;
+    this.macroPillCountEl = this.el.querySelector('[data-slot="macro-pill-count"]')!;
 
     this.breadcrumbEl.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.closeAllModals();
       store.patch({ paletteOpen: true });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ui-mode-btn]').forEach((btn) => {
+      const mode = btn.dataset.uiModeBtn as UiMode;
+      this.uiModeBtns.set(mode, btn);
+      btn.addEventListener('click', () => {
+        if (store.get().uiMode !== mode) {
+          uisfx.play('select');
+          if (this.actions.onSetUiMode) {
+            this.actions.onSetUiMode(mode);
+          } else {
+            store.setUiMode(mode);
+          }
+        }
+      });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
@@ -673,6 +887,10 @@ export class TopHeader {
 
     this.askBtn?.addEventListener('click', () => {
       this.actions.onToggleAsk?.();
+    });
+
+    this.notebookBtn?.addEventListener('click', () => {
+      this.actions.onToggleNotebookConsole?.();
     });
 
     this.el.querySelector('.github-btn')?.addEventListener('click', () => {
@@ -941,6 +1159,16 @@ export class TopHeader {
         uisfx.play('click');
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
         break;
+      case 'toggle-ui-mode': {
+        uisfx.play('select');
+        const nextMode: UiMode = st.uiMode === 'explorer' ? 'research' : 'explorer';
+        if (this.actions.onSetUiMode) {
+          this.actions.onSetUiMode(nextMode);
+        } else {
+          store.setUiMode(nextMode);
+        }
+        break;
+      }
       case 'open-github':
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
@@ -1022,6 +1250,12 @@ export class TopHeader {
       case 'open-multimessenger':
         this.actions.onOpenMultiMessenger?.();
         break;
+      case 'open-xrism-sz':
+        this.actions.onOpenXrismSz?.();
+        break;
+      case 'open-gw-smbh':
+        this.actions.onOpenGwSmbh?.();
+        break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
         break;
@@ -1031,11 +1265,20 @@ export class TopHeader {
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
         break;
+      case 'open-mhd-topology':
+        this.actions.onOpenMhdTopology?.();
+        break;
+      case 'open-frb-tomography':
+        this.actions.onOpenFrbTomography?.();
+        break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-blind-finder':
+        this.actions.onOpenBlindFinder?.();
         break;
       case 'open-bayesian-lab':
         this.actions.onOpenBayesianLab?.();
@@ -1067,6 +1310,12 @@ export class TopHeader {
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
         break;
+      case 'open-substructure-lab':
+        this.actions.onOpenSubstructureLab?.();
+        break;
+      case 'open-dm-halo-lab':
+        this.actions.onOpenDmHaloLab?.();
+        break;
       case 'open-igm-eor':
         this.actions.onOpenIgmEor?.();
         break;
@@ -1076,8 +1325,41 @@ export class TopHeader {
       case 'open-ml-phase-space':
         this.actions.onOpenMlPhaseSpace?.();
         break;
+      case 'open-agn-smbh':
+        this.actions.onOpenAgnSmbh?.();
+        break;
+      case 'open-starforge-gmc':
+        this.actions.onOpenStarforgeGmc?.();
+        break;
+      case 'open-cosmic-rays':
+        this.actions.onOpenCosmicRays?.();
+        break;
+      case 'open-chem-evo':
+        this.actions.onOpenChemEvo?.();
+        break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'open-universal-importer':
+        this.actions.onOpenUniversalImporter?.();
+        break;
+      case 'toggle-notebook-console':
+        this.actions.onToggleNotebookConsole?.();
+        break;
+      case 'open-macro-recorder':
+        this.actions.onOpenMacroRecorder?.('ipynb');
+        break;
+      case 'open-adaptive-lod':
+        this.actions.onOpenAdaptiveLod?.();
+        break;
+      case 'open-lya-mcrt':
+        this.actions.onOpenLyaMcrt?.();
+        break;
+      case 'open-perf-profiler':
+        this.actions.onOpenPerfProfiler?.();
+        break;
+      case 'open-archive-collector':
+        this.actions.onOpenArchiveCollector?.();
         break;
       case 'help-docs':
       case 'help-about':
@@ -1098,6 +1380,18 @@ export class TopHeader {
   private sync(state: StudioState): void {
     for (const [mode, btn] of this.layoutBtns) {
       btn.classList.toggle('active', state.layoutMode === mode);
+    }
+
+    for (const [mode, btn] of this.uiModeBtns) {
+      const active = state.uiMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+
+    const uiModeMenuLabel = this.el.querySelector('[data-label="ui-mode-toggle"]');
+    if (uiModeMenuLabel) {
+      uiModeMenuLabel.textContent =
+        state.uiMode === 'explorer' ? 'Switch to Research Mode' : 'Switch to Explorer Mode';
     }
 
     const obj = state.activeObject;
@@ -1171,6 +1465,12 @@ export class TopHeader {
     this.askBtn.setAttribute('aria-expanded', String(open));
   }
 
+  setNotebookConsoleOpen(open: boolean): void {
+    if (!this.notebookBtn) return;
+    this.notebookBtn.classList.toggle('active', open);
+    this.notebookBtn.setAttribute('aria-expanded', String(open));
+  }
+
   setComputeTarget(opts: {
     mode: 'local' | 'remote';
     host?: string | null;
@@ -1199,5 +1499,19 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLElement>('[data-preset-check]').forEach((node) => {
       node.textContent = presetId && node.dataset.presetCheck === presetId ? '✓' : '';
     });
+  }
+
+  private syncMacro(mState: MacroStoreState): void {
+    if (!this.macroPillBtn || !this.macroPillLabelEl || !this.macroPillCountEl) return;
+    const enabledCount = mState.steps.filter((s) => s.enabled).length;
+    this.macroPillBtn.classList.toggle('is-recording', mState.isRecording);
+    this.macroPillBtn.classList.toggle('has-steps', enabledCount > 0);
+    this.macroPillLabelEl.textContent = mState.isRecording ? 'Rec' : 'Macro';
+    if (enabledCount > 0) {
+      this.macroPillCountEl.hidden = false;
+      this.macroPillCountEl.textContent = String(enabledCount);
+    } else {
+      this.macroPillCountEl.hidden = true;
+    }
   }
 }

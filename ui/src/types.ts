@@ -4,6 +4,8 @@ export type EngineMode = 'rust-local' | 'hf-cloud';
 
 export type LayoutMode = 'split' | '3d' | 'spectra';
 
+export type UiMode = 'research' | 'explorer';
+
 export type ThemeMode = 'dark' | 'light';
 
 export type RenderMode = 'absorption' | 'emission' | 'volume' | 'slice';
@@ -377,6 +379,7 @@ export interface SightlineAnomalyFlag {
 
 export interface StudioState {
   engineMode: EngineMode;
+  uiMode: UiMode;
   layoutMode: LayoutMode;
   theme: ThemeMode;
   colorblindSafe: boolean;

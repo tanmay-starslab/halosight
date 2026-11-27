@@ -14,6 +14,7 @@ use std::collections::HashMap;
 pub enum SimCodeKind {
     ArepoTng,
     GizmoFire,
+    GizmoStarforge,
     Simba,
     Gadget4,
     Eagle,
@@ -31,6 +32,7 @@ impl SimCodeKind {
         match self {
             Self::ArepoTng => "AREPO / IllustrisTNG",
             Self::GizmoFire => "GIZMO / FIRE-2",
+            Self::GizmoStarforge => "GIZMO / STARFORGE (Sub-pc GMC)",
             Self::Simba => "SIMBA (GIZMO-MFM)",
             Self::Gadget4 => "Gadget-4",
             Self::Eagle => "EAGLE",
@@ -97,6 +99,19 @@ impl SimCodeKind {
             || has_attr("Git_commit")
         {
             return Self::ArepoTng;
+        }
+
+        // GIZMO / STARFORGE (Sub-pc GMC): PartType5 protostar/sink schema or molecular cloud fields
+        if has_field("ProtoStellarStage")
+            || has_field("ProtoStellarRadius_inSolar")
+            || has_field("MolecularMassFraction")
+            || (has_group("PartType5")
+                && has_field("SmoothingLength")
+                && (has_field("BH_Mass")
+                    || has_field("StarFormationTime")
+                    || has_field("Dust_Temperature")))
+        {
+            return Self::GizmoStarforge;
         }
 
         // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
@@ -513,6 +528,28 @@ impl FieldAliasTable {
                     &["PartType0/SmoothingLength", "SmoothingLength"],
                 );
             }
+            SimCodeKind::GizmoStarforge => {
+                table.prioritize(
+                    CanonicalField::Metallicity,
+                    &["PartType0/Metallicity", "Metallicity"],
+                );
+                table.prioritize(
+                    CanonicalField::SmoothingLength,
+                    &["PartType0/SmoothingLength", "SmoothingLength"],
+                );
+                table.prioritize(
+                    CanonicalField::MagneticField,
+                    &["PartType0/MagneticField", "MagneticField"],
+                );
+                table.prioritize(
+                    CanonicalField::NeutralHydrogen,
+                    &[
+                        "PartType0/MolecularMassFraction",
+                        "MolecularMassFraction",
+                        "PartType0/NeutralHydrogenAbundance",
+                    ],
+                );
+            }
             SimCodeKind::Simba => {
                 table.prioritize(
                     CanonicalField::NeutralHydrogen,
@@ -698,6 +735,24 @@ mod tests {
                 &["BoxSize", "Flag_Sfr"],
             ),
             SimCodeKind::GizmoFire
+        );
+
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "PartType0/Coordinates",
+                    "PartType0/Density",
+                    "PartType0/InternalEnergy",
+                    "PartType0/SmoothingLength",
+                    "PartType0/MagneticField",
+                    "PartType0/MolecularMassFraction",
+                    "PartType5/ProtoStellarStage",
+                    "PartType5/BH_Mass"
+                ],
+                &["Header", "PartType0", "PartType5"],
+                &["UnitLength_in_cm", "UnitMass_in_g"],
+            ),
+            SimCodeKind::GizmoStarforge
         );
 
         assert_eq!(

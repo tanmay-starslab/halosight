@@ -39,13 +39,15 @@ export type IconName =
   | 'shockwave'
   | 'timeseries'
   | 'radio-dish'
+  | 'mhd-field'
   | 'jwst-prism'
   | 'server-cluster'
   | 'fullscreen'
   | 'exit-fullscreen'
   | 'settings'
   | 'eye'
-  | 'eye-off';
+  | 'eye-off'
+  | 'terminal';
 
 const SPRITE_ID = 'cgs-icon-sprite';
 
@@ -198,6 +200,14 @@ const SPRITE_MARKUP = `
       <path d="M9.6 2.6a3.8 3.8 0 0 1 3.8 3.8" opacity="0.82"/>
       <path d="M10.4 4.5a1.9 1.9 0 0 1 1.9 1.9" opacity="0.9"/>
     </symbol>
+    <symbol id="cgs-mhd-field" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2v12"/>
+      <path d="M8 3.2C4.2 3.2 2.2 5.4 2.2 8s2 4.8 5.8 4.8"/>
+      <path d="M8 3.2C11.8 3.2 13.8 5.4 13.8 8s-2 4.8-5.8 4.8"/>
+      <path d="M8 5.4c-2 0-3.2 1.1-3.2 2.6S6 10.6 8 10.6"/>
+      <path d="M8 5.4c2 0 3.2 1.1 3.2 2.6S10 10.6 8 10.6"/>
+      <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
+    </symbol>
     <symbol id="cgs-jwst-prism" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
       <polygon points="8,1.8 13.4,4.9 13.4,11.1 8,14.2 2.6,11.1 2.6,4.9"/>
       <polygon points="8,4.6 10.9,6.3 10.9,9.7 8,11.4 5.1,9.7 5.1,6.3" opacity="0.72"/>
@@ -230,6 +240,11 @@ const SPRITE_MARKUP = `
       <path d="M6.5 6.6a2 2 0 0 0 2.9 2.9"/>
       <path d="M4.2 4.3C2.6 5.4 1.6 8 1.6 8s2.4 4 6.4 4c1.3 0 2.4-.3 3.4-.9"/>
       <path d="M6.6 4.2A7 7 0 0 1 8 4c4 0 6.4 4 6.4 4s-.7 1.2-1.9 2.3"/>
+    </symbol>
+    <symbol id="cgs-terminal" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.8"/>
+      <path d="M4.4 6.2L6.8 8.2L4.4 10.2"/>
+      <path d="M8.2 10.2h3.4"/>
     </symbol>
   </defs>
 </svg>
