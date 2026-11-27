@@ -11,6 +11,7 @@ pub mod compare_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;
+pub mod exoplanet_api;
 pub mod frb_api;
 pub mod galaxy_props_api;
 pub mod gw_smbh_api;
@@ -803,6 +804,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/proto-disk/export",
             post(proto_disk_api::proto_disk_export_handler),
+        )
+        .route(
+            "/api/exoplanet/analyze",
+            post(exoplanet_api::exoplanet_analyze_handler),
+        )
+        .route(
+            "/api/exoplanet/benchmarks",
+            get(exoplanet_api::exoplanet_benchmarks_handler),
+        )
+        .route(
+            "/api/exoplanet/export",
+            post(exoplanet_api::exoplanet_export_handler),
         )
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))

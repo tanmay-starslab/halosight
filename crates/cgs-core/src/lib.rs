@@ -38,6 +38,7 @@ pub mod dm_halos;
 pub mod dust_pol;
 pub mod emissivity;
 pub mod environment;
+pub mod exoplanet_spec;
 pub mod frb_tomography;
 pub mod galaxy_props;
 pub mod gw_smbh;
@@ -463,6 +464,16 @@ pub use io::{
 pub use projections::{
     export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
     ProjectionCamera, ProjectionConfig, ProjectionMapKind,
+};
+pub use exoplanet_spec::{
+    analyze_exoplanet_spectrum, brightness_temperature_k, compute_mean_molecular_weight,
+    exoplanet_bibtex_refs, format_exoplanet_apj_latex, format_exoplanet_bibtex,
+    format_exoplanet_csv, get_exoplanet_benchmarks, guillot_temperature_k,
+    molecular_cross_section_cm2, planck_b_lambda_cgs, pressure_scale_height_km,
+    surface_gravity_cgs, BackgroundGas, ExoplanetBenchmarksBundle, ExoplanetBibtexRef,
+    ExoplanetObsBenchmark, ExoplanetPreset, ExoplanetPresetSpec, ExoplanetSpecRequest,
+    ExoplanetSpecResult, GasSpecies, JwstInstrument, MockJwstDataPoint, SpeciesBreakdownCurve,
+    SpectralPoint, TpLayerPoint, TransitSnPoint,
 };
 pub use proto_disk::{
     convolve_gaussian_2d, dust_radial_drift_ms, format_proto_disk_apj_latex,
