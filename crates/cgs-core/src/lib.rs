@@ -62,6 +62,7 @@ pub mod perf_accel;
 pub mod phase_space;
 pub mod profiles;
 pub mod projections;
+pub mod proto_disk;
 pub mod radio;
 pub mod raycast;
 pub mod regions;
@@ -462,6 +463,18 @@ pub use io::{
 pub use projections::{
     export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
     ProjectionCamera, ProjectionConfig, ProjectionMapKind,
+};
+pub use proto_disk::{
+    convolve_gaussian_2d, dust_radial_drift_ms, format_proto_disk_apj_latex,
+    format_proto_disk_bibtex, format_proto_disk_csv, get_proto_disk_benchmarks,
+    kanagawa15_gap_depth, kanagawa15_k_param, kanagawa16_gap_width_au, keplerian_omega_s_inv,
+    keplerian_velocity_kms, lbp_sigma_c_cgs, lbp_sigma_g0_cgs, midplane_temp_1au_k,
+    midplane_temp_k, oberg11_co_ratios, pinte18_kink_amplitude_kms, preset_spec,
+    proto_disk_bibtex_refs, scale_height_au, snowline_radius_au, sound_speed_cgs,
+    stokes_number_epstein, synthesize_proto_disk, toomre_q, AlmaBand, DiskObsBenchmark,
+    DiskRadialPoint, PlanetGapDiagnostic, PlanetSpec, ProtoDiskBenchmarksBundle,
+    ProtoDiskBibtexRef, ProtoDiskPreset, ProtoDiskPresetSpec, ProtoDiskRequest, ProtoDiskResult,
+    SnowlineInfo, VelocityKinkProfilePoint, T_SNOW_CO2_K, T_SNOW_CO_K, T_SNOW_H2O_K, T_SNOW_N2_K,
 };
 pub use radio::{
     compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,
