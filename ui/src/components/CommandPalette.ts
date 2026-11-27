@@ -145,6 +145,7 @@ export interface CommandPaletteActions {
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenStellarEvo?: () => void;
+  onOpenStellarWind?: () => void;
   onOpenCosmoEvolution?: () => void;
   onOpenGalacticDynamics?: () => void;
   onOpenProtoDisk?: () => void;
@@ -598,6 +599,15 @@ export class CommandPalette {
       'stellar evolution gaia dr3 cmd isochrone hr diagram hertzsprung russell mist hurley asteroseismology kepler tess delta nu numax delta pi1 bedding mosser kjeldsen m67 pleiades hyades 47 tuc ngc6791 red clump rgb white dwarf main sequence turnoff',
       32,
       () => this.extraActions.onOpenStellarEvo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Parker Stellar Winds & Exoplanet Space Weather Lab',
+      'Exact Parker (1958) transonic wind, Weber-Davis Alfven surface, dipole magnetopause standoff & Owen-Wu/Fulton (2017) XUV photoevaporation valley',
+      'parker stellar wind solar wind transonic alfven surface spiral weber davis magnetosphere magnetopause standoff ram pressure exoplanet space weather xuv photoevaporation erkaev roche tidal fulton radius valley owen wu super earth sub neptune trappist-1e proxima centauri b hd 209458b hot jupiter earth 1 au',
+      33,
+      () => this.extraActions.onOpenStellarWind?.(),
     );
     this.pushItem(
       items,
