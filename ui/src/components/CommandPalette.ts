@@ -157,6 +157,7 @@ export interface CommandPaletteActions {
   onOpenArchiveCollector?: () => void;
   onOpenWorkflowWorkbench?: () => void;
   onOpenScaleLadder?: () => void;
+  onOpenProjectBundler?: () => void;
   onLaunchWorkflow?: (workflowId: string) => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -725,6 +726,15 @@ export class CommandPalette {
       'scale ladder cosmic ruler orders of magnitude powers of ten exoplanet protodisk gmc ism smbh cgm icm cosmic web navigator',
       34,
       () => this.extraActions.onOpenScaleLadder?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Project Bundler (.cgsproj.json), Deep Links & Reproducibility',
+      'Save/restore verified .cgsproj.json sessions, copy shareable deep-link URLs, load 5 starter templates & export JOSS BibTeX',
+      'project bundler cgsproj json save load restore share deep link url template reproducibility joss apj bibtex sha256 fingerprint',
+      34,
+      () => this.extraActions.onOpenProjectBundler?.(),
     );
     this.pushItem(
       items,

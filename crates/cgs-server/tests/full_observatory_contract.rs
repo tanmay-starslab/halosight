@@ -176,6 +176,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/substructure/benchmarks",
         "/api/lss/benchmarks",
         "/api/exoplanet/benchmarks",
+        "/api/reionization/benchmarks",
+        "/api/project/templates",
         "/api/notebook/status",
         "/api/notebook/snippets",
         "/api/tng/cache",
@@ -773,6 +775,205 @@ async fn wave58b_exoplanet_jwst_spectroscopy_full_contract() {
                 .unwrap_or_default()
                 .is_empty(),
             "exoplanet export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave59b_reionization_cosmic_dawn_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave59b_reionization");
+
+    // 1. GET /api/reionization/benchmarks -> HTTP 200, 5 presets, JWST UVLF, x_HI & 21 cm benchmarks
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/reionization/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/reionization/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/reionization/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"].as_array().expect("missing presets").len(),
+        5
+    );
+    assert!(
+        bm_val["uvlf_points"]
+            .as_array()
+            .expect("missing uvlf_points")
+            .len()
+            >= 15
+    );
+    assert!(
+        bm_val["xhi_constraints"]
+            .as_array()
+            .expect("missing xhi_constraints")
+            .len()
+            >= 8
+    );
+
+    // 2. POST /api/reionization/analyze -> HTTP 200, finite history, UVLF slices, 21 cm global signal
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/reionization/analyze",
+        Some(json!({ "preset": "fiducial_jwst_planck" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/reionization/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/reionization/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let tau_e = an_val["tau_e"].as_f64().expect("missing tau_e");
+    assert!(
+        tau_e.is_finite() && tau_e > 0.01 && tau_e < 0.20,
+        "unexpected optical depth tau_e={tau_e}"
+    );
+    assert!(
+        !an_val["history"]
+            .as_array()
+            .expect("missing history")
+            .is_empty()
+    );
+    assert!(
+        !an_val["uvlf_slices"]
+            .as_array()
+            .expect("missing uvlf_slices")
+            .is_empty()
+    );
+    assert!(
+        !an_val["global_21cm"]
+            .as_array()
+            .expect("missing global_21cm")
+            .is_empty()
+    );
+
+    // 3. POST /api/reionization/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/reionization/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "fiducial_jwst_planck" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/reionization/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/reionization/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("reionization export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty reionization export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "reionization export ({fmt}) leaked non-finite token"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave60c_project_bundler_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave60c_project_bundler");
+
+    // 1. GET /api/project/templates -> HTTP 200, 5 curated reproducible starter projects
+    let (status_tpl, tpl_val, elapsed_tpl) =
+        send_json_request(&app, Method::GET, "/api/project/templates", None).await;
+    assert_eq!(
+        status_tpl,
+        StatusCode::OK,
+        "GET /api/project/templates failed: {tpl_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/project/templates", &tpl_val, "$");
+    assert!(elapsed_tpl < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(tpl_val["count"].as_u64(), Some(5));
+    let templates = tpl_val["templates"]
+        .as_array()
+        .expect("missing templates array");
+    assert_eq!(templates.len(), 5);
+
+    // 2. POST /api/project/validate -> validates every starter template & detects tampering
+    for tpl in templates {
+        let bundle = tpl["bundle"].clone();
+        let (status_val, val_json, elapsed_val) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/project/validate",
+            Some(bundle),
+        )
+        .await;
+        assert_eq!(status_val, StatusCode::OK);
+        assert_json_no_nan_or_inf("POST /api/project/validate", &val_json, "$");
+        assert!(elapsed_val < MAX_ROUTE_LATENCY_MS);
+        assert_eq!(val_json["valid"].as_bool(), Some(true));
+        assert_eq!(val_json["fingerprint_verified"].as_bool(), Some(true));
+        assert_eq!(val_json["tamper_detected"].as_bool(), Some(false));
+        assert!(val_json["deep_link_query"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("?mode="));
+    }
+
+    // Tamper check on first template
+    let mut tampered = templates[0]["bundle"].clone();
+    tampered["dataset"]["halo_id"] = json!("TamperedHalo999");
+    let (status_tamper, tamper_json, _) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/project/validate",
+        Some(tampered),
+    )
+    .await;
+    assert_eq!(status_tamper, StatusCode::OK);
+    assert_eq!(tamper_json["valid"].as_bool(), Some(false));
+    assert_eq!(tamper_json["tamper_detected"].as_bool(), Some(true));
+
+    // 3. POST /api/project/export-citation -> markdown, bibtex, methods
+    for (fmt, ext, needle) in [
+        ("markdown", ".md", "# Cosmic Gas Studio Reproducibility Card"),
+        ("bibtex", ".bib", "@software{CosmicGasStudio_v"),
+        ("methods", ".txt", "Cosmic Gas Studio"),
+    ] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/project/export-citation",
+            Some(json!({
+                "format": fmt,
+                "bundle": templates[0]["bundle"]
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/project/export-citation ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf("POST /api/project/export-citation", &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let filename = ex_val["filename"].as_str().unwrap_or_default();
+        assert!(filename.ends_with(ext), "unexpected filename {filename}");
+        let content = ex_val["content"].as_str().unwrap_or_default();
+        assert!(
+            content.contains(needle),
+            "export-citation ({fmt}) missing expected marker '{needle}'"
         );
     }
 

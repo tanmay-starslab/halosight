@@ -1,0 +1,1816 @@
+import { API_BASE } from '../api/client';
+import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
+import { store } from '../state/store';
+import type { ColormapId, FieldId, ThemeMode, UiMode } from '../types';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export interface ProjectDatasetSpec {
+  id: string;
+  simulation_code: string;
+  halo_id: string;
+  redshift: number;
+}
+
+export interface ProjectViewportSpec {
+  layer: string;
+  palette: string;
+  stretch: string;
+  azimuth_deg: number;
+  elevation_deg: number;
+  zoom_kpc: number;
+  adaptive_svo_enabled: boolean;
+}
+
+export interface ProjectSightlineSpec {
+  enabled: boolean;
+  impact_kpc: number;
+  angle_deg: number;
+  ions: string[];
+}
+
+export interface ProjectActiveLabSpec {
+  lab_id: string;
+  preset_id?: string | null;
+}
+
+export interface CgsProjectBundle {
+  schema_version: string;
+  app_version: string;
+  title: string;
+  author: string;
+  notes: string;
+  created_utc: string;
+  ui_mode: string;
+  theme: string;
+  dataset: ProjectDatasetSpec;
+  viewport: ProjectViewportSpec;
+  sightline: ProjectSightlineSpec;
+  active_lab?: ProjectActiveLabSpec | null;
+  tags: string[];
+  fingerprint: string;
+}
+
+export interface ProjectReproducibilityCard {
+  fingerprint: string;
+  short_fnv1a: string;
+  methods_text: string;
+  bibtex: string;
+  markdown: string;
+  suite_citation_key: string;
+}
+
+export interface ProjectValidationReport {
+  valid: boolean;
+  schema_compatible: boolean;
+  fingerprint_verified: boolean;
+  fingerprint_status: string;
+  tamper_detected: boolean;
+  computed_fingerprint: string;
+  short_fnv1a: string;
+  deep_link_query: string;
+  errors: string[];
+  warnings: string[];
+  normalized: CgsProjectBundle;
+  reproducibility: ProjectReproducibilityCard;
+}
+
+export interface ProjectTemplateEntry {
+  template_id: string;
+  name: string;
+  category: string;
+  scale_badge: string;
+  summary: string;
+  deep_link_query: string;
+  bundle: CgsProjectBundle;
+}
+
+interface RecentProjectRecord {
+  savedAtUtc: string;
+  shortFnv1a: string;
+  deepLinkQuery: string;
+  bundle: CgsProjectBundle;
+}
+
+export type ProjectBundleTabId = 'save-restore' | 'templates' | 'reproducibility';
+
+export interface ProjectBundleModalOptions {
+  captureCurrentBundle: () => CgsProjectBundle;
+  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
+  onCopyText: (text: string) => Promise<boolean>;
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+const RECENT_PROJECTS_STORAGE_KEY = 'cgs_recent_projects_v1';
+const STYLE_ID = 'cgs-project-bundle-modal-styles';
+
+const LAYER_LABELS: Record<string, string> = {
+  nH: 'Hydrogen Density (nH)',
+  T: 'Gas Temperature (T)',
+  Z: 'Metallicity (Z)',
+  Pth: 'Thermal Pressure (Pth)',
+  K: 'Gas Entropy (K)',
+  EM: 'Emission Measure (EM)',
+  tcool: 'Cooling Time (tcool)',
+  Mach: 'Shock Mach Number',
+  HI: 'Neutral Hydrogen (H I)',
+  MgII: 'Magnesium II (Mg II)',
+  CIV: 'Carbon IV (C IV)',
+  OVI: 'Oxygen VI (O VI)',
+  NeVIII: 'Neon VIII (Ne VIII)',
+  OVII: 'Oxygen VII (O VII)',
+  OVIII: 'Oxygen VIII (O VIII)',
+  density: 'Gas Density',
+  temperature: 'Temperature',
+  starlight: 'Starlight',
+  metals: 'Heavy Elements',
+  velocity: 'Gas Velocity',
+  magnetic: 'Magnetic Fields',
+};
+
+const PALETTE_LABELS: Record<string, string> = {
+  inferno: 'Inferno',
+  viridis: 'Viridis',
+  plasma: 'Plasma',
+  magma: 'Magma',
+  cividis: 'Cividis (Colorblind Safe)',
+  tng_dusk: 'TNG Dusk',
+  ice: 'Ice Blue',
+  coolwarm: 'Cool Warm',
+  grayscale: 'Grayscale',
+};
+
+const LAB_LABELS: Record<string, string> = {
+  'scale-ladder': 'Cosmic Scale Ladder',
+  'project-bundler': 'Project Bundler',
+  reionization: 'Cosmic Dawn & Reionization Lab',
+  'exoplanet-spec': 'Exoplanet JWST Spectroscopy Lab',
+  'lss-bao': 'DESI / Euclid LSS BAO Lab',
+  'starforge-gmc': 'STARFORGE GMC & Protostars Lab',
+  'outflows-lab': 'Galactic Outflows & Winds Lab',
+  'adaptive-lod': 'Adaptive Spatial LOD (SVO)',
+  'bayesian-lab': 'Bayesian Photoionization MCMC',
+  'voigt-lab': 'Voigt & AOD Fitting Lab',
+  'agn-smbh': 'AGN & SMBH Reverberation Lab',
+  'gw-smbh': 'GW SMBH Binary Merger Studio',
+  'proto-disk': 'Protoplanetary Disks & ALMA Lab',
+  transients: 'Transients & Kilonovae Studio',
+  'xrism-sz': 'XRISM Fe-K & SZ Lab',
+  'dust-polarization': 'Dust Polarization & Zeeman Lab',
+  'mhd-topology': '3D MHD Topology & RM Lab',
+  'frb-tomography': 'FRB Tomography Lab',
+  'workflow-workbench': 'Guided Science Workflows',
+};
+
+function formatHumanLabel(raw: string, lookup?: Record<string, string>): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'None';
+  if (lookup && lookup[trimmed]) return lookup[trimmed];
+  if (lookup && lookup[trimmed.toLowerCase()]) return lookup[trimmed.toLowerCase()];
+  return trimmed
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b([a-z])/g, (m) => m.toUpperCase());
+}
+
+function formatIonLabel(raw: string): string {
+  const clean = raw.trim();
+  const map: Record<string, string> = {
+    HI: 'H I',
+    MgII: 'Mg II',
+    CIV: 'C IV',
+    OVI: 'O VI',
+    SiII: 'Si II',
+    SiIII: 'Si III',
+    SiIV: 'Si IV',
+    CII: 'C II',
+    CIII: 'C III',
+    NV: 'N V',
+    NeVIII: 'Ne VIII',
+    OVII: 'O VII',
+    OVIII: 'O VIII',
+    FeXVII: 'Fe XVII',
+  };
+  return map[clean] ?? clean.replace(/[_-]+/g, ' ');
+}
+
+function buildAbsoluteDeepLink(query: string): string {
+  const cleanQuery = query.startsWith('?') ? query : `?${query}`;
+  if (typeof window === 'undefined') return cleanQuery;
+  const origin =
+    window.location.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : 'http://127.0.0.1:8795';
+  const pathname = window.location.pathname || '/';
+  return `${origin}${pathname}${cleanQuery}`;
+}
+
+function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
+  const sp = new URLSearchParams();
+  sp.set('mode', bundle.ui_mode || 'research');
+  sp.set('theme', bundle.theme || 'dark');
+  sp.set('layer', bundle.viewport.layer || 'OVI');
+  sp.set('palette', bundle.viewport.palette || 'inferno');
+  if (bundle.dataset.id) sp.set('dataset', bundle.dataset.id);
+  if (bundle.active_lab?.lab_id) {
+    sp.set('lab', bundle.active_lab.lab_id);
+    if (bundle.active_lab.preset_id) {
+      sp.set('preset', bundle.active_lab.preset_id);
+    }
+  }
+  return `?${sp.toString()}`;
+}
+
+function triggerFileDownload(filename: string, content: string, mime = 'application/json'): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function readRecentProjects(): RecentProjectRecord[] {
+  try {
+    const raw = localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is RecentProjectRecord =>
+        Boolean(item && typeof item === 'object' && item.bundle && typeof item.bundle.title === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentProjects(records: RecentProjectRecord[]): void {
+  try {
+    localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(records.slice(0, 16)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+    .pb-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 1200;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: rgba(6, 8, 14, 0.72);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+    .pb-backdrop.open {
+      display: flex;
+    }
+    [data-theme='light'] .pb-backdrop {
+      background: rgba(15, 23, 42, 0.36);
+    }
+    .pb-card {
+      width: min(1040px, 95vw);
+      max-height: min(860px, 92vh);
+      display: flex;
+      flex-direction: column;
+      border-radius: 16px;
+      overflow: hidden;
+      background: linear-gradient(180deg, rgba(18, 20, 28, 0.98) 0%, rgba(13, 15, 22, 0.98) 100%);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      color: var(--text-primary, #f4f5f7);
+    }
+    [data-theme='light'] .pb-card {
+      background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+      border: 1px solid rgba(15, 23, 42, 0.14);
+      box-shadow: 0 24px 64px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      color: #0f172a;
+    }
+
+    .pb-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
+      background: rgba(255, 255, 255, 0.02);
+      flex-shrink: 0;
+    }
+    [data-theme='light'] .pb-header {
+      background: #f1f5f9;
+      border-bottom-color: rgba(15, 23, 42, 0.1);
+    }
+    .pb-header-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .pb-header-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(234, 179, 8, 0.14);
+      border: 1px solid rgba(234, 179, 8, 0.36);
+      color: var(--gold, #eab308);
+      flex-shrink: 0;
+    }
+    [data-theme='light'] .pb-header-icon {
+      background: rgba(154, 101, 8, 0.1);
+      border-color: rgba(154, 101, 8, 0.3);
+      color: #9a6508;
+    }
+    .pb-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .pb-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 680;
+      letter-spacing: -0.012em;
+      line-height: 1.25;
+      color: var(--text-primary, #f8fafc);
+    }
+    [data-theme='light'] .pb-title {
+      color: #0f172a;
+    }
+    .pb-subtitle {
+      font-size: 11.5px;
+      color: var(--text-muted, #94a3b8);
+    }
+    [data-theme='light'] .pb-subtitle {
+      color: #475569;
+    }
+    .pb-header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .pb-schema-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      color: #7dd3fc;
+      white-space: nowrap;
+    }
+    [data-theme='light'] .pb-schema-pill {
+      background: rgba(2, 132, 199, 0.09);
+      border-color: rgba(2, 132, 199, 0.28);
+      color: #0369a1;
+    }
+    .pb-close-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.13));
+      background: transparent;
+      color: var(--text-secondary, #cbd5e1);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .pb-close-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+    }
+    [data-theme='light'] .pb-close-btn {
+      color: #334155;
+      border-color: rgba(15, 23, 42, 0.15);
+    }
+    [data-theme='light'] .pb-close-btn:hover {
+      background: rgba(15, 23, 42, 0.06);
+      color: #0f172a;
+    }
+
+    .pb-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 20px;
+      border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.08));
+      background: rgba(255, 255, 255, 0.015);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    [data-theme='light'] .pb-tabs {
+      background: #f8fafc;
+      border-bottom-color: rgba(15, 23, 42, 0.1);
+    }
+    .pb-tab-btn {
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary, #cbd5e1);
+      font-size: 12.5px;
+      font-weight: 580;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .pb-tab-btn:hover {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary, #f8fafc);
+    }
+    .pb-tab-btn.active {
+      background: rgba(234, 179, 8, 0.16);
+      border-color: rgba(234, 179, 8, 0.45);
+      color: var(--gold, #eab308);
+      font-weight: 660;
+    }
+    [data-theme='light'] .pb-tab-btn {
+      color: #475569;
+    }
+    [data-theme='light'] .pb-tab-btn:hover {
+      background: rgba(15, 23, 42, 0.05);
+      color: #0f172a;
+    }
+    [data-theme='light'] .pb-tab-btn.active {
+      background: rgba(154, 101, 8, 0.12);
+      border-color: rgba(154, 101, 8, 0.42);
+      color: #8a5804;
+    }
+
+    .pb-body {
+      padding: 18px 20px 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-height: 0;
+      flex: 1 1 auto;
+    }
+    .pb-pane[hidden] {
+      display: none !important;
+    }
+
+    .pb-grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 16px;
+    }
+    @media (max-width: 820px) {
+      .pb-grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .pb-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+    }
+    [data-theme='light'] .pb-panel {
+      background: #ffffff;
+      border-color: rgba(15, 23, 42, 0.11);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }
+
+    .pb-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pb-section-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 660;
+      letter-spacing: 0.01em;
+      color: var(--text-primary, #f8fafc);
+    }
+    [data-theme='light'] .pb-section-title {
+      color: #0f172a;
+    }
+    .pb-kicker {
+      font-size: 10.5px;
+      font-weight: 660;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--gold, #eab308);
+    }
+    [data-theme='light'] .pb-kicker {
+      color: #9a6508;
+    }
+
+    .pb-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .pb-metric-card {
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    [data-theme='light'] .pb-metric-card {
+      background: #f8fafc;
+      border-color: rgba(15, 23, 42, 0.09);
+    }
+    .pb-metric-label {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted, #94a3b8);
+    }
+    [data-theme='light'] .pb-metric-label {
+      color: #64748b;
+    }
+    .pb-metric-val {
+      font-size: 12px;
+      font-weight: 620;
+      color: var(--text-primary, #f1f5f9);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    [data-theme='light'] .pb-metric-val {
+      color: #0f172a;
+    }
+
+    .pb-form-row {
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 10px;
+    }
+    .pb-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .pb-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary, #cbd5e1);
+    }
+    [data-theme='light'] .pb-label {
+      color: #334155;
+    }
+    .pb-input,
+    .pb-textarea {
+      width: 100%;
+      box-sizing: border-box;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(9, 11, 18, 0.72);
+      color: var(--text-primary, #f8fafc);
+      font-size: 12.5px;
+      padding: 8px 10px;
+      font-family: inherit;
+    }
+    .pb-textarea {
+      resize: vertical;
+      min-height: 58px;
+    }
+    .pb-input:focus,
+    .pb-textarea:focus {
+      outline: none;
+      border-color: var(--gold, #eab308);
+    }
+    [data-theme='light'] .pb-input,
+    [data-theme='light'] .pb-textarea {
+      background: #f8fafc;
+      border-color: rgba(15, 23, 42, 0.16);
+      color: #0f172a;
+    }
+    [data-theme='light'] .pb-input:focus,
+    [data-theme='light'] .pb-textarea:focus {
+      border-color: #9a6508;
+      background: #ffffff;
+    }
+
+    .pb-btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .pb-btn {
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 620;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary, #f8fafc);
+      transition: transform 120ms ease, filter 120ms ease, border-color 120ms ease;
+    }
+    .pb-btn:hover {
+      transform: translateY(-1px);
+      border-color: var(--gold, #eab308);
+    }
+    [data-theme='light'] .pb-btn {
+      background: #ffffff;
+      border-color: rgba(15, 23, 42, 0.18);
+      color: #0f172a;
+    }
+    [data-theme='light'] .pb-btn:hover {
+      border-color: #9a6508;
+    }
+    .pb-btn-primary {
+      background: var(--gold, #eab308);
+      color: #090b10;
+      border-color: rgba(255, 255, 255, 0.25);
+    }
+    .pb-btn-primary:hover {
+      filter: brightness(1.06);
+      border-color: rgba(255, 255, 255, 0.35);
+    }
+    [data-theme='light'] .pb-btn-primary {
+      background: #9a6508;
+      color: #ffffff;
+      border-color: rgba(154, 101, 8, 0.5);
+    }
+    .pb-btn-sm {
+      height: 28px;
+      padding: 0 10px;
+      font-size: 11.5px;
+      border-radius: 7px;
+    }
+    .pb-btn-danger {
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.32);
+    }
+    [data-theme='light'] .pb-btn-danger {
+      color: #b91c1c;
+      border-color: rgba(185, 28, 28, 0.28);
+    }
+
+    .pb-url-box {
+      padding: 9px 11px;
+      border-radius: 9px;
+      background: rgba(9, 11, 18, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: #7dd3fc;
+      word-break: break-all;
+    }
+    [data-theme='light'] .pb-url-box {
+      background: #f1f5f9;
+      border-color: rgba(15, 23, 42, 0.12);
+      color: #0369a1;
+    }
+
+    .pb-dropzone {
+      border: 1.5px dashed rgba(234, 179, 8, 0.42);
+      border-radius: 11px;
+      padding: 18px 14px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      background: rgba(234, 179, 8, 0.04);
+      transition: background 140ms ease, border-color 140ms ease;
+      cursor: pointer;
+    }
+    .pb-dropzone.is-dragover {
+      background: rgba(234, 179, 8, 0.14);
+      border-color: var(--gold, #eab308);
+    }
+    [data-theme='light'] .pb-dropzone {
+      border-color: rgba(154, 101, 8, 0.38);
+      background: rgba(154, 101, 8, 0.04);
+    }
+    .pb-dropzone-title {
+      font-size: 12.5px;
+      font-weight: 640;
+      color: var(--text-primary, #f8fafc);
+    }
+    [data-theme='light'] .pb-dropzone-title {
+      color: #0f172a;
+    }
+    .pb-dropzone-sub {
+      font-size: 11.5px;
+      color: var(--text-muted, #94a3b8);
+      max-width: 340px;
+    }
+    [data-theme='light'] .pb-dropzone-sub {
+      color: #475569;
+    }
+
+    .pb-status-banner {
+      padding: 9px 12px;
+      border-radius: 9px;
+      font-size: 12px;
+      line-height: 1.45;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.1);
+      color: #bbf7d0;
+    }
+    .pb-status-banner.is-warn {
+      border-color: rgba(234, 179, 8, 0.45);
+      background: rgba(234, 179, 8, 0.11);
+      color: #fef08a;
+    }
+    .pb-status-banner.is-error {
+      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.12);
+      color: #fecaca;
+    }
+    [data-theme='light'] .pb-status-banner {
+      background: #ecfdf5;
+      border-color: #86efac;
+      color: #166534;
+    }
+    [data-theme='light'] .pb-status-banner.is-warn {
+      background: #fefce8;
+      border-color: #fde047;
+      color: #854d0e;
+    }
+    [data-theme='light'] .pb-status-banner.is-error {
+      background: #fef2f2;
+      border-color: #fca5a5;
+      color: #991b1b;
+    }
+
+    .pb-template-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 780px) {
+      .pb-template-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .pb-template-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 13px 14px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      transition: border-color 140ms ease, transform 140ms ease;
+    }
+    .pb-template-card:hover {
+      border-color: rgba(234, 179, 8, 0.5);
+      transform: translateY(-1px);
+    }
+    [data-theme='light'] .pb-template-card {
+      background: #ffffff;
+      border-color: rgba(15, 23, 42, 0.12);
+    }
+    [data-theme='light'] .pb-template-card:hover {
+      border-color: #9a6508;
+    }
+    .pb-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pb-badge {
+      font-size: 10.5px;
+      font-weight: 660;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(234, 179, 8, 0.4);
+      background: rgba(234, 179, 8, 0.12);
+      color: var(--gold, #eab308);
+      white-space: nowrap;
+    }
+    [data-theme='light'] .pb-badge {
+      background: rgba(154, 101, 8, 0.1);
+      border-color: rgba(154, 101, 8, 0.35);
+      color: #8a5804;
+    }
+    .pb-card-cat {
+      font-size: 11px;
+      color: var(--text-muted, #94a3b8);
+    }
+    [data-theme='light'] .pb-card-cat {
+      color: #64748b;
+    }
+    .pb-card-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 660;
+      line-height: 1.3;
+      color: var(--text-primary, #f8fafc);
+    }
+    [data-theme='light'] .pb-card-title {
+      color: #0f172a;
+    }
+    .pb-card-desc {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.46;
+      color: var(--text-secondary, #cbd5e1);
+    }
+    [data-theme='light'] .pb-card-desc {
+      color: #334155;
+    }
+    .pb-pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .pb-pill {
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: var(--text-secondary, #cbd5e1);
+    }
+    [data-theme='light'] .pb-pill {
+      background: #f1f5f9;
+      border-color: rgba(15, 23, 42, 0.1);
+      color: #334155;
+    }
+
+    .pb-recent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .pb-recent-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      flex-wrap: wrap;
+    }
+    [data-theme='light'] .pb-recent-row {
+      background: #f8fafc;
+      border-color: rgba(15, 23, 42, 0.1);
+    }
+    .pb-recent-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .pb-recent-title {
+      font-size: 12.5px;
+      font-weight: 640;
+      color: var(--text-primary, #f8fafc);
+    }
+    [data-theme='light'] .pb-recent-title {
+      color: #0f172a;
+    }
+    .pb-recent-sub {
+      font-size: 11px;
+      color: var(--text-muted, #94a3b8);
+    }
+    [data-theme='light'] .pb-recent-sub {
+      color: #475569;
+    }
+
+    .pb-fp-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(34, 197, 94, 0.08);
+      border: 1px solid rgba(34, 197, 94, 0.3);
+    }
+    [data-theme='light'] .pb-fp-bar {
+      background: #ecfdf5;
+      border-color: #86efac;
+    }
+    .pb-fp-hash {
+      font-size: 11.5px;
+      word-break: break-all;
+      color: #86efac;
+    }
+    [data-theme='light'] .pb-fp-hash {
+      color: #166534;
+    }
+    .pb-code-block {
+      margin: 0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(7, 9, 15, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #e2e8f0;
+      font-size: 11.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    [data-theme='light'] .pb-code-block {
+      background: #f8fafc;
+      border-color: rgba(15, 23, 42, 0.12);
+      color: #1e293b;
+    }
+    .pb-methods-box {
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      font-size: 12.5px;
+      line-height: 1.58;
+      color: var(--text-primary, #f1f5f9);
+    }
+    [data-theme='light'] .pb-methods-box {
+      background: #f8fafc;
+      border-color: rgba(15, 23, 42, 0.11);
+      color: #1e293b;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class ProjectBundleModal {
+  readonly el: HTMLElement;
+  private openFlag = false;
+  private activeTab: ProjectBundleTabId = 'save-restore';
+  private draftBundle: CgsProjectBundle;
+  private latestReport: ProjectValidationReport | null = null;
+  private templates: ProjectTemplateEntry[] = [];
+  private templatesLoaded = false;
+  private recentProjects: RecentProjectRecord[] = [];
+
+  private titleInput!: HTMLInputElement;
+  private authorInput!: HTMLInputElement;
+  private notesInput!: HTMLTextAreaElement;
+  private summaryGridEl!: HTMLElement;
+  private deepLinkPreviewEl!: HTMLElement;
+  private statusBannerEl!: HTMLElement;
+  private dropzoneEl!: HTMLElement;
+  private fileInputEl!: HTMLInputElement;
+  private templatesGridEl!: HTMLElement;
+  private recentListEl!: HTMLElement;
+  private fpHashEl!: HTMLElement;
+  private fpFnvEl!: HTMLElement;
+  private methodsBoxEl!: HTMLElement;
+  private bibtexBoxEl!: HTMLElement;
+
+  constructor(private opts: ProjectBundleModalOptions) {
+    ensureStyles();
+    this.draftBundle = this.opts.captureCurrentBundle();
+    this.recentProjects = readRecentProjects();
+
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop pb-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
+    this.renderShell();
+    this.bindEvents();
+  }
+
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
+  open(initialTab: ProjectBundleTabId = 'save-restore'): void {
+    this.openFlag = true;
+    this.activeTab = initialTab;
+    this.draftBundle = this.opts.captureCurrentBundle();
+    this.recentProjects = readRecentProjects();
+    this.statusBannerEl.hidden = true;
+
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    uisfx.play('popover-open');
+
+    this.syncTabUi();
+    this.syncDraftInputs();
+    this.renderLiveSummary();
+    this.renderRecentProjects();
+    void this.validateDraftWithServer();
+    if (!this.templatesLoaded) {
+      void this.loadTemplatesFromServer();
+    } else {
+      this.renderTemplates();
+    }
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openFlag) return;
+    this.openFlag = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="pb-card" role="dialog" aria-modal="true" aria-label="Project Bundler and Reproducibility Studio" tabindex="-1">
+        <header class="pb-header">
+          <div class="pb-header-left">
+            <span class="pb-header-icon" aria-hidden="true">${iconSvg('folder-layers', 16)}</span>
+            <div class="pb-title-wrap">
+              <h2 class="pb-title">Project Bundler &amp; Reproducibility Studio</h2>
+              <span class="pb-subtitle">Versioned .cgsproj.json snapshots, shareable deep-link URLs, starter projects &amp; JOSS / ApJ citations</span>
+            </div>
+          </div>
+          <div class="pb-header-right">
+            <span class="pb-schema-pill mono">Schema v1.0 | CGS v${escapeHtml(APP_VERSION)}</span>
+            <button type="button" class="pb-close-btn" data-action="close" aria-label="Close Project Bundler">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </header>
+
+        <nav class="pb-tabs" role="tablist" aria-label="Project Bundler sections">
+          <button type="button" class="pb-tab-btn active" role="tab" data-pb-tab="save-restore" aria-selected="true">
+            1. Save, Restore &amp; Deep Link
+          </button>
+          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="templates" aria-selected="false">
+            2. Starter Templates &amp; Recent Projects
+          </button>
+          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="reproducibility" aria-selected="false">
+            3. JOSS / ApJ Reproducibility Card
+          </button>
+        </nav>
+
+        <div class="pb-body">
+          <!-- Tab 1: Save, Restore & Deep Link -->
+          <section class="pb-pane" data-pb-pane="save-restore">
+            <div class="pb-grid-2">
+              <div class="pb-panel">
+                <div class="pb-section-head">
+                  <h3 class="pb-section-title">Active Studio Session Snapshot</h3>
+                  <span class="pb-kicker">Live State</span>
+                </div>
+                <div class="pb-summary-grid" data-slot="summary-grid"></div>
+
+                <div class="pb-form-row">
+                  <label class="pb-field">
+                    <span class="pb-label">Project Title</span>
+                    <input type="text" class="pb-input" data-slot="title-input" maxlength="160" placeholder="Enter project title" />
+                  </label>
+                  <label class="pb-field">
+                    <span class="pb-label">Author / Team</span>
+                    <input type="text" class="pb-input" data-slot="author-input" maxlength="120" placeholder="Researcher name" />
+                  </label>
+                </div>
+
+                <label class="pb-field">
+                  <span class="pb-label">Reproducibility Notes</span>
+                  <textarea class="pb-textarea" data-slot="notes-input" placeholder="Document sightline selection, CLOUDY assumptions, or figure parameters..."></textarea>
+                </label>
+
+                <div class="pb-btn-row">
+                  <button type="button" class="pb-btn pb-btn-primary" data-action="download-bundle">
+                    <span>Download .cgsproj.json</span>
+                  </button>
+                  <button type="button" class="pb-btn" data-action="save-local">
+                    <span>Save to Local Library</span>
+                  </button>
+                  <button type="button" class="pb-btn" data-action="revalidate">
+                    <span>Validate &amp; Stamp</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="pb-panel">
+                <div class="pb-section-head">
+                  <h3 class="pb-section-title">Shareable Deep-Link URL</h3>
+                  <span class="pb-kicker">1-Click Hydrate</span>
+                </div>
+                <div class="pb-url-box mono" data-slot="deeplink-preview">Loading canonical deep link...</div>
+                <div class="pb-btn-row">
+                  <button type="button" class="pb-btn pb-btn-primary" data-action="copy-deeplink">
+                    <span>Copy Shareable Deep-Link URL</span>
+                  </button>
+                </div>
+
+                <div class="pb-section-head" style="margin-top: 6px;">
+                  <h3 class="pb-section-title">Restore Project Bundle</h3>
+                  <span class="pb-kicker">Server Verified</span>
+                </div>
+                <div class="pb-dropzone" data-slot="dropzone" tabindex="0" role="button" aria-label="Import or drag and drop a .cgsproj.json file">
+                  <div class="pb-dropzone-title">Drop .cgsproj.json here or click to browse</div>
+                  <div class="pb-dropzone-sub">
+                    Validates schema v1.0, verifies canonical SHA-256 fingerprint, clamps parameters safely, and restores your workspace immediately.
+                  </div>
+                  <input type="file" accept=".json,.cgsproj.json,application/json" data-slot="file-input" hidden />
+                </div>
+
+                <div class="pb-status-banner" data-slot="status-banner" hidden></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 2: Starter Templates & Recent Projects -->
+          <section class="pb-pane" data-pb-pane="templates" hidden>
+            <div class="pb-panel">
+              <div class="pb-section-head">
+                <h3 class="pb-section-title">Curated Starter Project Templates (5 Cosmic Scales)</h3>
+                <span class="pb-kicker">Reproducible Benchmarks</span>
+              </div>
+              <div class="pb-template-grid" data-slot="templates-grid"></div>
+            </div>
+
+            <div class="pb-panel" style="margin-top: 14px;">
+              <div class="pb-section-head">
+                <h3 class="pb-section-title">Local Recent Projects Library</h3>
+                <span class="pb-kicker">Browser Storage</span>
+              </div>
+              <div class="pb-recent-list" data-slot="recent-list"></div>
+            </div>
+          </section>
+
+          <!-- Tab 3: JOSS / ApJ Reproducibility Card -->
+          <section class="pb-pane" data-pb-pane="reproducibility" hidden>
+            <div class="pb-panel">
+              <div class="pb-section-head">
+                <h3 class="pb-section-title">Deterministic Integrity Fingerprint</h3>
+                <span class="pb-kicker">SHA-256 + FNV-1a</span>
+              </div>
+              <div class="pb-fp-bar">
+                <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
+                  <span class="pb-metric-label">Canonical SHA-256 Digest</span>
+                  <code class="pb-fp-hash mono" data-slot="fp-hash">Computing...</code>
+                  <span class="pb-recent-sub mono" data-slot="fp-fnv">FNV-1a 64-bit: pending</span>
+                </div>
+                <button type="button" class="pb-btn pb-btn-sm" data-action="copy-fingerprint">
+                  <span>Copy Digest</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="pb-panel" style="margin-top: 14px;">
+              <div class="pb-section-head">
+                <h3 class="pb-section-title">JOSS / ApJ Methods Paragraph</h3>
+                <button type="button" class="pb-btn pb-btn-sm" data-action="copy-methods">
+                  <span>Copy Methods</span>
+                </button>
+              </div>
+              <div class="pb-methods-box" data-slot="methods-box">Generating reproducibility snippet...</div>
+            </div>
+
+            <div class="pb-panel" style="margin-top: 14px;">
+              <div class="pb-section-head">
+                <h3 class="pb-section-title">ADS / JOSS BibTeX References</h3>
+                <div class="pb-btn-row">
+                  <button type="button" class="pb-btn pb-btn-sm" data-action="copy-bibtex">
+                    <span>Copy BibTeX</span>
+                  </button>
+                  <button type="button" class="pb-btn pb-btn-sm pb-btn-primary" data-action="download-bibtex">
+                    <span>Download .bib</span>
+                  </button>
+                  <button type="button" class="pb-btn pb-btn-sm" data-action="download-markdown">
+                    <span>Download Card (.md)</span>
+                  </button>
+                </div>
+              </div>
+              <pre class="pb-code-block mono" data-slot="bibtex-box">Loading BibTeX references...</pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    this.titleInput = this.el.querySelector('[data-slot="title-input"]')!;
+    this.authorInput = this.el.querySelector('[data-slot="author-input"]')!;
+    this.notesInput = this.el.querySelector('[data-slot="notes-input"]')!;
+    this.summaryGridEl = this.el.querySelector('[data-slot="summary-grid"]')!;
+    this.deepLinkPreviewEl = this.el.querySelector('[data-slot="deeplink-preview"]')!;
+    this.statusBannerEl = this.el.querySelector('[data-slot="status-banner"]')!;
+    this.dropzoneEl = this.el.querySelector('[data-slot="dropzone"]')!;
+    this.fileInputEl = this.el.querySelector('[data-slot="file-input"]')!;
+    this.templatesGridEl = this.el.querySelector('[data-slot="templates-grid"]')!;
+    this.recentListEl = this.el.querySelector('[data-slot="recent-list"]')!;
+    this.fpHashEl = this.el.querySelector('[data-slot="fp-hash"]')!;
+    this.fpFnvEl = this.el.querySelector('[data-slot="fp-fnv"]')!;
+    this.methodsBoxEl = this.el.querySelector('[data-slot="methods-box"]')!;
+    this.bibtexBoxEl = this.el.querySelector('[data-slot="bibtex-box"]')!;
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) {
+        this.close();
+      }
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.pbTab as ProjectBundleTabId;
+        if (next === this.activeTab) return;
+        uisfx.play('click');
+        this.activeTab = next;
+        this.syncTabUi();
+        if (next === 'templates' && !this.templatesLoaded) {
+          void this.loadTemplatesFromServer();
+        }
+        if (next === 'reproducibility') {
+          void this.validateDraftWithServer();
+        }
+      });
+    });
+
+    const syncMeta = () => {
+      this.draftBundle.title = this.titleInput.value.trim() || 'Untitled Cosmic Gas Studio Project';
+      this.draftBundle.author = this.authorInput.value.trim();
+      this.draftBundle.notes = this.notesInput.value.trim();
+      this.draftBundle.fingerprint = '';
+    };
+    this.titleInput.addEventListener('input', syncMeta);
+    this.authorInput.addEventListener('input', syncMeta);
+    this.notesInput.addEventListener('input', syncMeta);
+
+    this.el.querySelector('[data-action="revalidate"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      syncMeta();
+      void this.validateDraftWithServer(true);
+    });
+
+    this.el.querySelector('[data-action="download-bundle"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      syncMeta();
+      void this.downloadCurrentBundle();
+    });
+
+    this.el.querySelector('[data-action="save-local"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      syncMeta();
+      void this.saveCurrentToLocalLibrary();
+    });
+
+    this.el.querySelector('[data-action="copy-deeplink"]')?.addEventListener('click', () => {
+      void this.copyCurrentDeepLink();
+    });
+
+    this.el.querySelector('[data-action="copy-fingerprint"]')?.addEventListener('click', () => {
+      const fp = this.latestReport?.computed_fingerprint ?? this.draftBundle.fingerprint;
+      if (!fp) return;
+      void this.opts.onCopyText(fp).then((ok) => {
+        uisfx.play(ok ? 'select' : 'click');
+        this.opts.onNotify?.(ok ? 'Copied SHA-256 digest' : 'Digest ready', fp.slice(0, 16));
+      });
+    });
+
+    this.el.querySelector('[data-action="copy-methods"]')?.addEventListener('click', () => {
+      const text = this.latestReport?.reproducibility.methods_text ?? '';
+      if (!text) return;
+      void this.opts.onCopyText(text).then((ok) => {
+        uisfx.play(ok ? 'select' : 'click');
+        this.opts.onNotify?.(ok ? 'Copied JOSS / ApJ Methods paragraph' : 'Methods text ready');
+      });
+    });
+
+    this.el.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
+      const bib = this.latestReport?.reproducibility.bibtex ?? '';
+      if (!bib) return;
+      void this.opts.onCopyText(bib).then((ok) => {
+        uisfx.play(ok ? 'select' : 'click');
+        this.opts.onNotify?.(ok ? 'Copied BibTeX citations' : 'BibTeX ready');
+      });
+    });
+
+    this.el.querySelector('[data-action="download-bibtex"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.exportCitationFile('bibtex');
+    });
+
+    this.el.querySelector('[data-action="download-markdown"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.exportCitationFile('markdown');
+    });
+
+    // Dropzone click & drag-drop
+    this.dropzoneEl.addEventListener('click', () => {
+      this.fileInputEl.click();
+    });
+    this.dropzoneEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.fileInputEl.click();
+      }
+    });
+    this.dropzoneEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.dropzoneEl.classList.add('is-dragover');
+    });
+    this.dropzoneEl.addEventListener('dragleave', () => {
+      this.dropzoneEl.classList.remove('is-dragover');
+    });
+    this.dropzoneEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.dropzoneEl.classList.remove('is-dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        void this.handleImportFile(file);
+      }
+    });
+    this.fileInputEl.addEventListener('change', () => {
+      const file = this.fileInputEl.files?.[0];
+      if (file) {
+        void this.handleImportFile(file);
+        this.fileInputEl.value = '';
+      }
+    });
+  }
+
+  private syncTabUi(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
+      const active = btn.dataset.pbTab === this.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    this.el.querySelectorAll<HTMLElement>('[data-pb-pane]').forEach((pane) => {
+      pane.hidden = pane.dataset.pbPane !== this.activeTab;
+    });
+  }
+
+  private syncDraftInputs(): void {
+    this.titleInput.value = this.draftBundle.title;
+    this.authorInput.value = this.draftBundle.author;
+    this.notesInput.value = this.draftBundle.notes;
+  }
+
+  private setStatus(kind: 'ok' | 'warn' | 'error', text: string): void {
+    this.statusBannerEl.hidden = false;
+    this.statusBannerEl.className = `pb-status-banner${kind === 'warn' ? ' is-warn' : kind === 'error' ? ' is-error' : ''}`;
+    this.statusBannerEl.textContent = text;
+  }
+
+  private renderLiveSummary(): void {
+    const b = this.draftBundle;
+    const ionsText =
+      b.sightline.enabled && b.sightline.ions.length > 0
+        ? `${b.sightline.impact_kpc.toFixed(1)} kpc (${b.sightline.ions.map(formatIonLabel).join(', ')})`
+        : 'Sightline Disabled';
+    const labText = b.active_lab?.lab_id
+      ? formatHumanLabel(b.active_lab.lab_id, LAB_LABELS)
+      : 'Main 3D Stage';
+    const modeLabel = b.ui_mode === 'explorer' ? 'Explorer' : 'Research';
+    const themeLabel = b.theme === 'light' ? 'Light Alabaster' : 'Dark Obsidian';
+
+    const items = [
+      { label: 'Active Dataset', val: `${b.dataset.halo_id} (${b.dataset.simulation_code})` },
+      { label: '3D Layer', val: formatHumanLabel(b.viewport.layer, LAYER_LABELS) },
+      { label: 'Color Palette', val: formatHumanLabel(b.viewport.palette, PALETTE_LABELS) },
+      { label: 'Mode & Theme', val: `${modeLabel} | ${themeLabel}` },
+      { label: 'Sightline & Ions', val: ionsText },
+      { label: 'Active Science Lab', val: labText },
+    ];
+
+    this.summaryGridEl.innerHTML = items
+      .map(
+        (it) => `
+          <div class="pb-metric-card">
+            <span class="pb-metric-label">${escapeHtml(it.label)}</span>
+            <span class="pb-metric-val" title="${escapeHtml(it.val)}">${escapeHtml(it.val)}</span>
+          </div>
+        `,
+      )
+      .join('');
+  }
+
+  private renderValidationState(): void {
+    const rep = this.latestReport;
+    const query = rep?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
+    this.deepLinkPreviewEl.textContent = buildAbsoluteDeepLink(query);
+
+    if (rep) {
+      this.fpHashEl.textContent = rep.computed_fingerprint;
+      this.fpFnvEl.textContent = `FNV-1a 64-bit: ${rep.short_fnv1a} | Status: ${formatHumanLabel(rep.fingerprint_status)}`;
+      this.methodsBoxEl.textContent = rep.reproducibility.methods_text;
+      this.bibtexBoxEl.textContent = rep.reproducibility.bibtex;
+    } else {
+      this.fpHashEl.textContent = 'Connect to local Rust server for SHA-256 verification';
+      this.fpFnvEl.textContent = 'FNV-1a 64-bit: pending server check';
+    }
+  }
+
+  private async validateDraftWithServer(announce = false): Promise<ProjectValidationReport | null> {
+    this.renderValidationState();
+    try {
+      const resp = await fetch(`${API_BASE}/api/project/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.draftBundle),
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const report = (await resp.json()) as ProjectValidationReport;
+      this.latestReport = report;
+      this.draftBundle = report.normalized;
+      this.renderLiveSummary();
+      this.renderValidationState();
+
+      if (announce) {
+        if (report.valid) {
+          this.setStatus(
+            'ok',
+            `Verified schema v${report.normalized.schema_version} bundle (SHA-256 ${report.computed_fingerprint.slice(0, 12)}, FNV-1a ${report.short_fnv1a}).`,
+          );
+        } else {
+          this.setStatus('error', `Validation issues: ${report.errors.join(' | ')}`);
+        }
+      }
+      return report;
+    } catch (err) {
+      if (announce) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setStatus('warn', `Server validation offline (${msg}); local deep-link preview remains active.`);
+      }
+      return null;
+    }
+  }
+
+  private async downloadCurrentBundle(): Promise<void> {
+    const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
+    const bundle = report?.normalized ?? this.draftBundle;
+    const slug = bundle.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 42) || 'cosmic-gas-project';
+    triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(bundle, null, 2)}\n`, 'application/json');
+    this.setStatus(
+      'ok',
+      `Downloaded ${slug}.cgsproj.json with fingerprint ${bundle.fingerprint.slice(0, 12) || 'local'}.`,
+    );
+    this.opts.onNotify?.('Exported .cgsproj.json bundle', `${slug}.cgsproj.json`);
+  }
+
+  private async saveCurrentToLocalLibrary(): Promise<void> {
+    const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
+    const bundle = report?.normalized ?? this.draftBundle;
+    const shortFnv1a = report?.short_fnv1a ?? 'local';
+    const deepLinkQuery = report?.deep_link_query ?? buildLocalFallbackQuery(bundle);
+    const record: RecentProjectRecord = {
+      savedAtUtc: new Date().toISOString(),
+      shortFnv1a,
+      deepLinkQuery,
+      bundle,
+    };
+    const filtered = this.recentProjects.filter(
+      (r) => r.bundle.fingerprint !== bundle.fingerprint || r.bundle.title !== bundle.title,
+    );
+    this.recentProjects = [record, ...filtered].slice(0, 16);
+    writeRecentProjects(this.recentProjects);
+    this.renderRecentProjects();
+    this.setStatus('ok', `Saved "${bundle.title}" to Local Recent Projects library.`);
+    this.opts.onNotify?.('Saved project to Local Library', bundle.title);
+  }
+
+  private async copyCurrentDeepLink(): Promise<void> {
+    const query = this.latestReport?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
+    const fullUrl = buildAbsoluteDeepLink(query);
+    const ok = await this.opts.onCopyText(fullUrl);
+    uisfx.play(ok ? 'select' : 'click');
+    this.setStatus('ok', ok ? `Copied shareable deep-link URL: ${query}` : `Shareable deep-link URL ready: ${query}`);
+    this.opts.onNotify?.(ok ? 'Copied shareable deep-link URL' : 'Deep-link URL ready', query);
+  }
+
+  private async handleImportFile(file: File): Promise<void> {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as CgsProjectBundle;
+      const resp = await fetch(`${API_BASE}/api/project/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      if (!resp.ok) {
+        throw new Error(`Server returned HTTP ${resp.status}`);
+      }
+      const report = (await resp.json()) as ProjectValidationReport;
+      this.latestReport = report;
+      this.draftBundle = report.normalized;
+      this.syncDraftInputs();
+      this.renderLiveSummary();
+      this.renderValidationState();
+
+      if (report.tamper_detected) {
+        this.setStatus(
+          'warn',
+          `Loaded "${report.normalized.title}" with integrity warning: fingerprint did not match file contents and was re-stamped (${report.computed_fingerprint.slice(0, 12)}).`,
+        );
+      } else if (report.warnings.length > 0) {
+        this.setStatus(
+          'warn',
+          `Restored "${report.normalized.title}" with ${report.warnings.length} clamped field(s): ${report.warnings[0]}`,
+        );
+      } else {
+        this.setStatus(
+          'ok',
+          `Verified & restored "${report.normalized.title}" (SHA-256 ${report.computed_fingerprint.slice(0, 12)}).`,
+        );
+      }
+
+      this.opts.applyProjectBundle(report.normalized, { openLab: false });
+      uisfx.play('select');
+      this.opts.onNotify?.('Restored project bundle', report.normalized.title);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus('error', `Could not import "${file.name}": ${msg}`);
+      uisfx.play('click');
+    }
+  }
+
+  private async loadTemplatesFromServer(): Promise<void> {
+    this.templatesGridEl.innerHTML = '<div class="pb-recent-sub">Loading curated starter projects...</div>';
+    try {
+      const resp = await fetch(`${API_BASE}/api/project/templates`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const payload = (await resp.json()) as { templates?: ProjectTemplateEntry[] };
+      this.templates = Array.isArray(payload.templates) ? payload.templates : [];
+      this.templatesLoaded = true;
+      this.renderTemplates();
+    } catch {
+      this.templatesGridEl.innerHTML =
+        '<div class="pb-recent-sub">Starter project templates require a running Cosmic Gas Studio server.</div>';
+    }
+  }
+
+  private renderTemplates(): void {
+    if (this.templates.length === 0) {
+      this.templatesGridEl.innerHTML = '<div class="pb-recent-sub">No starter project templates available.</div>';
+      return;
+    }
+
+    this.templatesGridEl.innerHTML = this.templates
+      .map((tpl) => {
+        const b = tpl.bundle;
+        const pills: string[] = [
+          b.dataset.simulation_code,
+          formatHumanLabel(b.viewport.layer, LAYER_LABELS),
+          formatHumanLabel(b.viewport.palette, PALETTE_LABELS),
+        ];
+        if (b.viewport.adaptive_svo_enabled) pills.push('Adaptive SVO');
+        if (b.active_lab?.lab_id) pills.push(formatHumanLabel(b.active_lab.lab_id, LAB_LABELS));
+
+        return `
+          <article class="pb-template-card" data-template-card="${escapeHtml(tpl.template_id)}">
+            <div class="pb-card-top">
+              <span class="pb-badge">${escapeHtml(tpl.scale_badge)}</span>
+              <span class="pb-card-cat">${escapeHtml(tpl.category)}</span>
+            </div>
+            <h4 class="pb-card-title">${escapeHtml(tpl.name)}</h4>
+            <p class="pb-card-desc">${escapeHtml(tpl.summary)}</p>
+            <div class="pb-pill-row">
+              ${pills.map((p) => `<span class="pb-pill">${escapeHtml(p)}</span>`).join('')}
+            </div>
+            <div class="pb-btn-row" style="margin-top:auto;padding-top:4px;">
+              <button type="button" class="pb-btn pb-btn-sm pb-btn-primary" data-load-template="${escapeHtml(tpl.template_id)}">
+                <span>Load Project</span>
+              </button>
+              <button type="button" class="pb-btn pb-btn-sm" data-copy-template-link="${escapeHtml(tpl.template_id)}">
+                <span>Copy Deep Link</span>
+              </button>
+            </div>
+          </article>
+        `;
+      })
+      .join('');
+
+    this.templatesGridEl.querySelectorAll<HTMLButtonElement>('[data-load-template]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tid = btn.dataset.loadTemplate!;
+        const tpl = this.templates.find((t) => t.template_id === tid);
+        if (!tpl) return;
+        uisfx.play('select');
+        this.draftBundle = structuredClone(tpl.bundle);
+        this.syncDraftInputs();
+        this.renderLiveSummary();
+        void this.validateDraftWithServer(false);
+        const shouldOpenLab = Boolean(tpl.bundle.active_lab?.lab_id);
+        this.opts.applyProjectBundle(tpl.bundle, { openLab: shouldOpenLab });
+        this.opts.onNotify?.('Loaded starter project', tpl.name);
+        if (shouldOpenLab) {
+          this.close({ silent: true });
+        } else {
+          this.activeTab = 'save-restore';
+          this.syncTabUi();
+          this.setStatus('ok', `Loaded starter template "${tpl.name}" (SHA-256 ${tpl.bundle.fingerprint.slice(0, 12)}).`);
+        }
+      });
+    });
+
+    this.templatesGridEl.querySelectorAll<HTMLButtonElement>('[data-copy-template-link]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tid = btn.dataset.copyTemplateLink!;
+        const tpl = this.templates.find((t) => t.template_id === tid);
+        if (!tpl) return;
+        const fullUrl = buildAbsoluteDeepLink(tpl.deep_link_query);
+        void this.opts.onCopyText(fullUrl).then((ok) => {
+          uisfx.play(ok ? 'select' : 'click');
+          this.opts.onNotify?.(ok ? 'Copied template deep link' : 'Deep link ready', tpl.name);
+        });
+      });
+    });
+  }
+
+  private renderRecentProjects(): void {
+    if (this.recentProjects.length === 0) {
+      this.recentListEl.innerHTML =
+        '<div class="pb-recent-sub">No local saved projects yet. Click "Save to Local Library" in Tab 1 to bookmark your current Studio session.</div>';
+      return;
+    }
+
+    this.recentListEl.innerHTML = this.recentProjects
+      .map((rec, idx) => {
+        const savedDate = rec.savedAtUtc.slice(0, 19).replace('T', ' ') + ' UTC';
+        const shortFp = rec.bundle.fingerprint ? rec.bundle.fingerprint.slice(0, 10) : rec.shortFnv1a;
+        return `
+          <div class="pb-recent-row" data-recent-idx="${idx}">
+            <div class="pb-recent-meta">
+              <span class="pb-recent-title">${escapeHtml(rec.bundle.title)}</span>
+              <span class="pb-recent-sub mono">${escapeHtml(rec.bundle.dataset.halo_id)} | ${escapeHtml(formatHumanLabel(rec.bundle.viewport.layer, LAYER_LABELS))} | #${escapeHtml(shortFp)} | ${escapeHtml(savedDate)}</span>
+            </div>
+            <div class="pb-btn-row">
+              <button type="button" class="pb-btn pb-btn-sm pb-btn-primary" data-recent-restore="${idx}">Restore</button>
+              <button type="button" class="pb-btn pb-btn-sm" data-recent-export="${idx}">Export</button>
+              <button type="button" class="pb-btn pb-btn-sm pb-btn-danger" data-recent-delete="${idx}">Delete</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.recentListEl.querySelectorAll<HTMLButtonElement>('[data-recent-restore]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.recentRestore);
+        const rec = this.recentProjects[idx];
+        if (!rec) return;
+        uisfx.play('select');
+        this.draftBundle = structuredClone(rec.bundle);
+        this.syncDraftInputs();
+        this.renderLiveSummary();
+        void this.validateDraftWithServer(false);
+        this.opts.applyProjectBundle(rec.bundle, { openLab: false });
+        this.activeTab = 'save-restore';
+        this.syncTabUi();
+        this.setStatus('ok', `Restored local project "${rec.bundle.title}".`);
+        this.opts.onNotify?.('Restored local project', rec.bundle.title);
+      });
+    });
+
+    this.recentListEl.querySelectorAll<HTMLButtonElement>('[data-recent-export]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.recentExport);
+        const rec = this.recentProjects[idx];
+        if (!rec) return;
+        uisfx.play('click');
+        const slug =
+          rec.bundle.title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 42) || 'saved-project';
+        triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(rec.bundle, null, 2)}\n`);
+        this.opts.onNotify?.('Exported saved project', `${slug}.cgsproj.json`);
+      });
+    });
+
+    this.recentListEl.querySelectorAll<HTMLButtonElement>('[data-recent-delete]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.recentDelete);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= this.recentProjects.length) return;
+        uisfx.play('click');
+        this.recentProjects.splice(idx, 1);
+        writeRecentProjects(this.recentProjects);
+        this.renderRecentProjects();
+      });
+    });
+  }
+
+  private async exportCitationFile(format: 'bibtex' | 'markdown'): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/project/export-citation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format,
+          bundle: this.latestReport?.normalized ?? this.draftBundle,
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as { filename: string; content: string };
+      triggerFileDownload(
+        data.filename,
+        data.content,
+        format === 'bibtex' ? 'application/x-bibtex' : 'text/markdown',
+      );
+      this.opts.onNotify?.(
+        format === 'bibtex' ? 'Downloaded BibTeX citations' : 'Downloaded Reproducibility Card',
+        data.filename,
+      );
+    } catch {
+      const fallback =
+        format === 'bibtex'
+          ? this.latestReport?.reproducibility.bibtex ?? ''
+          : this.latestReport?.reproducibility.markdown ?? '';
+      if (fallback) {
+        triggerFileDownload(
+          format === 'bibtex' ? 'cgs_reproducibility.bib' : 'cgs_reproducibility.md',
+          fallback,
+          'text/plain',
+        );
+      }
+    }
+  }
+}
+
+export function resolveCatalogObjectById(id: string | null | undefined) {
+  if (!id) return null;
+  const clean = id.trim();
+  if (!clean) return null;
+  const st = store.get();
+  const all = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+  return (
+    all.find((o) => o.id === clean) ??
+    all.find((o) => o.id.toLowerCase() === clean.toLowerCase()) ??
+    all.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
+    null
+  );
+}
+
+export function isValidColormapId(v: string): v is ColormapId {
+  return (
+    v === 'inferno' ||
+    v === 'viridis' ||
+    v === 'plasma' ||
+    v === 'magma' ||
+    v === 'cividis' ||
+    v === 'tng_dusk' ||
+    v === 'ice' ||
+    v === 'coolwarm' ||
+    v === 'grayscale'
+  );
+}
+
+export function isValidFieldId(v: string): v is FieldId {
+  return (
+    v === 'nH' ||
+    v === 'T' ||
+    v === 'Z' ||
+    v === 'Pth' ||
+    v === 'K' ||
+    v === 'EM' ||
+    v === 'tcool' ||
+    v === 'Mach' ||
+    v === 'HI' ||
+    v === 'MgII' ||
+    v === 'CIV' ||
+    v === 'OVI' ||
+    v === 'NeVIII' ||
+    v === 'OVII' ||
+    v === 'OVIII'
+  );
+}
+
+export function isValidThemeMode(v: string): v is ThemeMode {
+  return v === 'dark' || v === 'light';
+}
+
+export function isValidUiMode(v: string): v is UiMode {
+  return v === 'explorer' || v === 'research';
+}

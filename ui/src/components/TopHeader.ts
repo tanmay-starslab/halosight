@@ -92,6 +92,7 @@ export interface TopHeaderActions {
   onOpenLyaMcrt?: () => void;
   onOpenWorkflowWorkbench?: () => void;
   onOpenScaleLadder?: () => void;
+  onOpenProjectBundler?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
 }
 
@@ -263,6 +264,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
                 <span>Python Macro &amp; Jupyter (.ipynb) Studio…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-project-bundler">
+                <span>Project Bundler (.cgsproj) &amp; Deep Links…</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
@@ -536,6 +540,9 @@ export class TopHeader {
                     <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-workflow-workbench">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Guided Science Workflows &amp; Workbench</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-project-bundler">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Project Bundler (.cgsproj) &amp; Deep Links</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Universal Multi-Code Simulation Importer</span></span>
@@ -1429,6 +1436,9 @@ export class TopHeader {
         break;
       case 'open-scale-ladder':
         this.actions.onOpenScaleLadder?.();
+        break;
+      case 'open-project-bundler':
+        this.actions.onOpenProjectBundler?.();
         break;
       case 'help-docs':
       case 'help-about':
