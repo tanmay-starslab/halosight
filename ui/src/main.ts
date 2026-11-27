@@ -7,6 +7,7 @@ import {
   openNativeSnapshot,
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
+import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import {
   AskChatDrawer,
   type AskNavigateAction,
@@ -988,6 +989,7 @@ function bootstrap(): void {
     onOpenJwstAlma: () => openJwstAlma(),
   });
   const viewport = new Viewport3D();
+  volumeDecodeClient.warmup();
 
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {

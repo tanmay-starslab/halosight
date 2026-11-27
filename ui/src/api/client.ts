@@ -1,4 +1,5 @@
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
+import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import {
   cleanTngApiKey,
   getTngSessionApiKey,
@@ -540,26 +541,25 @@ export async function fetchVolumeCube(params: {
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('application/octet-stream')) {
         const buf = await res.arrayBuffer();
-        const raw = new Float32Array(buf);
-        const cubeDim = Math.round(Math.cbrt(raw.length));
-        if (cubeDim >= 16 && cubeDim * cubeDim * cubeDim === raw.length) {
+        const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
+          levelCount: 1,
+          isEmission,
+          encoding: 'f32',
+        });
+        const level0 = decoded.levels[0];
+        const cubeDim = decoded.dim;
+        if (level0 && cubeDim >= 16) {
           const latencyMs = Number(
             res.headers.get('x-cgs-elapsed-ms') ??
               res.headers.get('x-cgs-latency-ms') ??
               (performance.now() - t0),
           );
           if (isEmission) {
-            // Scale epsilon [erg s^-1 cm^-3] by 1e25 for safe GPU R32F linear filtering
-            const scaled = new Float32Array(raw.length);
-            for (let i = 0; i < raw.length; i++) {
-              const v = raw[i];
-              scaled[i] = Number.isFinite(v) && v > 0 ? v * 1e25 : 0;
-            }
             const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
             const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
             return {
               dim: cubeDim,
-              data: scaled,
+              data: level0.data,
               field: rustField,
               center,
               halfExtent,
@@ -577,7 +577,7 @@ export async function fetchVolumeCube(params: {
           const meta = FIELD_MAP[field];
           return {
             dim: cubeDim,
-            data: normalizeCube(raw),
+            data: level0.data,
             field,
             center,
             halfExtent,
@@ -673,29 +673,22 @@ export async function fetchMultiLevelVolume(params: {
       });
       if (res.ok && (res.headers.get('content-type') || '').includes('application/octet-stream')) {
         const buf = await res.arrayBuffer();
-        const rawAll = new Float32Array(buf);
-        const perLevel = rawAll.length / 3;
-        const cubeDim = Math.round(Math.cbrt(perLevel));
-        if (cubeDim >= 16 && cubeDim * cubeDim * cubeDim * 3 === rawAll.length) {
+        const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
+          levelCount: 3,
+          isEmission,
+          encoding: 'f32',
+        });
+        const cubeDim = decoded.dim;
+        if (cubeDim >= 16 && decoded.levels.length === 3) {
           const latencyMs = Number(res.headers.get('x-cgs-elapsed-ms') ?? performance.now() - t0);
           const meta = FIELD_MAP[field];
           const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
           const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
           const buildCube = (levelIdx: number, scale: number): VolumeCube => {
-            const slice = rawAll.slice(levelIdx * perLevel, (levelIdx + 1) * perLevel);
-            let data: Float32Array<ArrayBuffer>;
-            if (isEmission) {
-              data = new Float32Array(slice.length);
-              for (let i = 0; i < slice.length; i++) {
-                const v = slice[i];
-                data[i] = Number.isFinite(v) && v > 0 ? v * 1e25 : 0;
-              }
-            } else {
-              data = normalizeCube(slice);
-            }
+            const lv = decoded.levels[levelIdx];
             return {
               dim: cubeDim,
-              data,
+              data: lv.data,
               field: isEmission ? rustField : field,
               center,
               halfExtent: halfExtent * scale,
@@ -766,24 +759,6 @@ export async function fetchMultiLevelVolume(params: {
     l2,
     totalLatencyMs: Math.max(l0.latencyMs, performance.now() - t0),
   };
-}
-
-function normalizeCube(raw: Float32Array): Float32Array<ArrayBuffer> {
-  let min = Infinity;
-  let max = -Infinity;
-  for (let i = 0; i < raw.length; i++) {
-    const v = raw[i];
-    if (Number.isFinite(v)) {
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-  }
-  const span = max - min || 1;
-  const out = new Float32Array(raw.length);
-  for (let i = 0; i < raw.length; i++) {
-    out[i] = Math.max(0, Math.min(1, (raw[i] - min) / span));
-  }
-  return out;
 }
 
 function synthesizePhysicalVolume(

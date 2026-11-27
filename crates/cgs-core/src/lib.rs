@@ -30,6 +30,7 @@ pub mod blind_finder;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
+pub mod columnar_ipc;
 pub mod compare;
 pub mod cosmic_rays;
 pub mod derived_cache;
@@ -145,6 +146,12 @@ pub use chem_evo::{
     Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
+pub use columnar_ipc::{
+    columnar_from_gas_snapshot, decode_columnar_stream, encode_columnar_stream,
+    inspect_columnar_bytes, is_columnar_ipc_bytes, ColumnarArray, ColumnarBatch, ColumnarDtype,
+    ColumnarField, ColumnarInspectReport, ColumnarIpcError, ColumnarSchema, ColumnarTable,
+    NumericColumnarData, ARROW_IPC_CONTINUATION, CGS_ARROW_MAGIC, CGS_ARROW_VERSION,
+};
 pub use compare::{
     compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
     foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
