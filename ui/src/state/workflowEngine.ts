@@ -4,31 +4,47 @@ export const WORKFLOW_STORAGE_KEY = 'cgs.activeWorkflow';
 
 export type WorkflowCategoryId =
   | 'all'
-  | 'cgm-spectra'
-  | 'simulations-lod'
-  | 'galaxies-dm'
-  | 'cosmology-mm';
+  | 'cgm-galaxies'
+  | 'stars-planets'
+  | 'compact-high-energy'
+  | 'cosmology-scale';
 
-export type WorkflowActionId =
-  | 'spectra'
-  | 'blindFinder'
-  | 'bayesianLab'
-  | 'voInterop'
-  | 'universalImporter'
-  | 'adaptiveLod'
-  | 'perfProfiler'
-  | 'dmHaloLab'
-  | 'substructureLab'
-  | 'chemEvo'
-  | 'igmEor'
-  | 'lyaMcrt'
-  | 'frbTomography'
-  | 'xrismSz'
-  | 'agnSmbh'
-  | 'gwSmbh'
-  | 'starforgeGmc'
-  | 'mhdTopology'
-  | 'outflowsLab';
+export const SUPPORTED_WORKFLOW_ACTION_IDS = [
+  'spectra',
+  'blindFinder',
+  'bayesianLab',
+  'voInterop',
+  'universalImporter',
+  'adaptiveLod',
+  'perfProfiler',
+  'dmHaloLab',
+  'substructureLab',
+  'chemEvo',
+  'igmEor',
+  'lyaMcrt',
+  'frbTomography',
+  'xrismSz',
+  'agnSmbh',
+  'gwSmbh',
+  'starforgeGmc',
+  'mhdTopology',
+  'outflowsLab',
+  'protoDisk',
+  'exoplanetSpec',
+  'projectBundle',
+  'neutronStar',
+  'transients',
+  'xrayBinary',
+  'cmbSpectra',
+  'reionization',
+  'lssBao',
+  'cosmoEvo',
+  'galacticDynamics',
+  'stellarEvo',
+  'scaleLadder',
+] as const;
+
+export type WorkflowActionId = (typeof SUPPORTED_WORKFLOW_ACTION_IDS)[number];
 
 export interface WorkflowCategoryDef {
   id: WorkflowCategoryId;
@@ -55,6 +71,7 @@ export interface ScienceWorkflowDef {
   estimatedMinutes: number;
   targetScale: ScaleId;
   sharedContextSummary: string;
+  citations: readonly string[];
   keywords: string;
   steps: readonly WorkflowStepDef[];
 }
@@ -79,23 +96,24 @@ export interface ActiveWorkflowState {
 
 export const WORKFLOW_CATEGORIES: readonly WorkflowCategoryDef[] = [
   { id: 'all', label: 'All' },
-  { id: 'cgm-spectra', label: 'CGM & Spectra' },
-  { id: 'simulations-lod', label: 'Simulations & LOD' },
-  { id: 'galaxies-dm', label: 'Galaxies & DM' },
-  { id: 'cosmology-mm', label: 'Cosmology & Multi-Messenger' },
+  { id: 'cgm-galaxies', label: 'CGM & Galaxies' },
+  { id: 'stars-planets', label: 'Stars & Planets' },
+  { id: 'compact-high-energy', label: 'Compact & High-Energy' },
+  { id: 'cosmology-scale', label: 'Cosmology & Scale' },
 ];
 
 export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
   {
     id: 'cgm-absorber-paper',
     title: 'CGM Quasar Sightline to Paper',
-    category: 'cgm-spectra',
-    categoryLabel: 'CGM & Spectra',
+    category: 'cgm-galaxies',
+    categoryLabel: 'CGM & Galaxies',
     scientificGoal:
       'Cast a 3D quasar sightline through a galaxy halo, blindly identify absorption multiplets, infer CLOUDY photoionization posteriors, and export IVOA VOTable + Auto-BibTeX.',
     estimatedMinutes: 8,
     targetScale: 'CGM',
     sharedContextSummary: 'Active galaxy, redshift z, sightline impact parameter b [kpc], and 16-ion Voigt spectrum',
+    citations: ['Tumlinson et al. 2017 (ARAA)', 'Werk et al. 2014 (COS-Halos)', 'Ferland et al. 2017 (CLOUDY)'],
     keywords: 'cgm quasar sightline spectrum blind finder voigt bic bayesian cloudy mcmc votable samp bibtex paper',
     steps: [
       {
@@ -118,7 +136,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Run sigma-clipped continuum fitting, matched-filter line search, doublet redshift ranking, and BIC Voigt deblending.',
         expectedOutput: 'Detected absorber list (z_abs, log N, b_D, BIC delta)',
-        pythonSnippet: `blind = client.post("/api/absorbers/blind-find", {"object_id": OBJECT_ID, "impact_kpc": IMPACT_KPC, "snr": 25})\nprint("Step 2 [Blind Finder]:", len(blind.get("components", [])), "Voigt components recovered")`,
+        pythonSnippet: `blind = client.post("/api/spectra/blind-find", {"preset": "cos_ovi_civ", "auto_deblend_top": True})\nprint("Step 2 [Blind Finder]:", len(blind.get("components", [])), "Voigt components recovered")`,
       },
       {
         id: 'bayesian-cloudy',
@@ -147,13 +165,14 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
   {
     id: 'sim-onboarding-lod',
     title: 'Multi-Code Simulation Onboarding & LOD',
-    category: 'simulations-lod',
-    categoryLabel: 'Simulations & LOD',
+    category: 'cgm-galaxies',
+    categoryLabel: 'CGM & Galaxies',
     scientificGoal:
       'Auto-detect cosmological simulation schemas and unit systems, construct a simulation-driven Sparse Voxel Octree (SVO), and profile BVH ray-casting and memory overhead.',
     estimatedMinutes: 6,
     targetScale: 'CGM',
     sharedContextSummary: 'Imported snapshot schema, comoving/physical unit mapping, SVO brick atlas, and Rayon telemetry',
+    citations: ['Schaller et al. 2024 (SWIFT)', 'Springel et al. 2021 (Gadget-4)', 'Nelson et al. 2019 (TNG50)'],
     keywords: 'simulation importer swift gadget4 arepo ramses enzo tipsy adaptive lod svo octree brick profiler memory bvh',
     steps: [
       {
@@ -165,7 +184,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Inspect SWIFT, Gadget-4, AREPO, RAMSES, Enzo, ChaNGa, or Astropy ECSV snapshots with automatic unit validation.',
         expectedOutput: 'Validated particle/cell schema and physical unit conversion table',
-        pythonSnippet: `schema = client.post("/api/importer/inspect", {"demo_id": "swift_eagle_cgm"})\nprint("Step 1 [Universal Importer]: code =", schema.get("detected_code"))`,
+        pythonSnippet: `schema = client.get("/api/import/formats")\nprint("Step 1 [Universal Importer]: supported formats =", len(schema.get("formats", [])))`,
       },
       {
         id: 'adaptive-lod',
@@ -176,7 +195,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Build a simulation-driven Sparse Voxel Octree with 18^3 ghost-apron bricks, empty-space skipping, and off-center hotspot refinement.',
         expectedOutput: 'SVO level histogram, VRAM savings factor, and refined off-center bricks',
-        pythonSnippet: `svo = client.post("/api/volume/svo-manifest", {"object_id": OBJECT_ID, "refinement_mode": "simulation_driven", "max_depth": 5})\nprint("Step 2 [Adaptive SVO]: VRAM savings =", svo.get("memory_savings_factor"), "x")`,
+        pythonSnippet: `svo = client.post("/api/volume/svo-manifest", {"max_depth": 4, "brick_size": 16, "slice_res": 64})\nprint("Step 2 [Adaptive SVO]: active bricks =", svo.get("active_bricks"))`,
       },
       {
         id: 'perf-profiler',
@@ -187,20 +206,21 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Benchmark Morton BVH ray-cast p50/p95 latency, RSS footprint, cache hit rates, and streaming HDF5 chunk stride.',
         expectedOutput: 'Latency waterfall, RSS budget check, and optimal HDF5 streaming plan',
-        pythonSnippet: `perf = client.get("/api/perf/profile")\nprint("Step 3 [Perf Profiler]: RSS =", perf.get("rss_mb"), "MB, cores =", perf.get("cpu_cores"))`,
+        pythonSnippet: `perf = client.get("/api/perf/telemetry")\nprint("Step 3 [Perf Profiler]: tracked requests =", perf.get("total_tracked_requests"))`,
       },
     ],
   },
   {
     id: 'dm-dynamics-chemevo',
     title: 'Galaxy Dynamics, Dark Matter & Metal Budget',
-    category: 'galaxies-dm',
-    categoryLabel: 'Galaxies & DM',
+    category: 'cgm-galaxies',
+    categoryLabel: 'CGM & Galaxies',
     scientificGoal:
       'Decompose galaxy rotation curves and the SPARC Radial Acceleration Relation, test satellite-plane anisotropy & Too-Big-to-Fail, and close the CGM missing-metals budget.',
     estimatedMinutes: 10,
     targetScale: 'CGM',
     sharedContextSummary: 'Halo virial mass M_200c, stellar mass M_*, circular velocity profile, and baryon/metal inventory',
+    citations: ['Lelli et al. 2016 (SPARC)', 'Boylan-Kolchin et al. 2011 (TBTF)', 'Peeples et al. 2014 (CGM Metals)'],
     keywords: 'dark matter halo nfw einasto burkert sparc rar rotation curve substructure satellites shmf tbtf plane chemical evolution metal budget peeples',
     steps: [
       {
@@ -212,7 +232,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Fit NFW, Einasto, Read+16 Core-NFW, and Burkert profiles against rotation curves and check the Radial Acceleration Relation.',
         expectedOutput: 'Best-fit halo concentration c_200, inner slope alpha_in, and RAR residual',
-        pythonSnippet: `dm = client.post("/api/dm/halo-fit", {"object_id": OBJECT_ID, "profile": "core_nfw"})\nprint("Step 1 [DM Halo & SPARC RAR]: best BIC =", dm.get("bic"))`,
+        pythonSnippet: `dm = client.post("/api/dm-halos/analyze", {"profile": "core_nfw"})\nprint("Step 1 [DM Halo & SPARC RAR]: best BIC =", dm.get("bic"))`,
       },
       {
         id: 'substructure-planes',
@@ -223,7 +243,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Measure the subhalo mass function (SHMF), Too-Big-to-Fail V_max kinematics, and Monte Carlo 3D satellite-plane flattening p-value.',
         expectedOutput: 'SHMF slope, TBTF satellite count, and inertia-tensor c/a p-value',
-        pythonSnippet: `sub = client.post("/api/substructure/analyze", {"object_id": OBJECT_ID, "n_mc": 500})\nprint("Step 2 [Substructure Lab]: plane c/a =", sub.get("plane_c_over_a"))`,
+        pythonSnippet: `sub = client.post("/api/substructure/analyze", {"n_mc": 500})\nprint("Step 2 [Substructure Lab]: plane c/a =", sub.get("plane_c_over_a"))`,
       },
       {
         id: 'chem-evo-budget',
@@ -234,43 +254,44 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evolve CCSN, SN Ia, and AGB yields along [alpha/Fe] vs [Fe/H] and account for disk, ISM, and CGM missing metals.',
         expectedOutput: 'Yield tracks, [alpha/Fe] knee location, and Peeples+14 CGM metal fraction',
-        pythonSnippet: `chem = client.post("/api/chemevo/evolve", {"object_id": OBJECT_ID, "sfe_gyr": 0.4})\nprint("Step 3 [Chemical Evolution]: CGM metal fraction =", chem.get("cgm_metal_fraction"))`,
+        pythonSnippet: `chem = client.post("/api/chem/evolve", {"sfe_gyr": 0.4})\nprint("Step 3 [Chemical Evolution]: CGM metal fraction =", chem.get("cgm_metal_fraction"))`,
       },
     ],
   },
   {
     id: 'highz-igm-eor-frb',
     title: 'High-z IGM, Reionization & Missing Baryons',
-    category: 'cosmology-mm',
-    categoryLabel: 'Cosmology & Multi-Messenger',
+    category: 'cosmology-scale',
+    categoryLabel: 'Cosmology & Scale',
     scientificGoal:
-      'Link high-z Ly$\\alpha$ forest $P_{1\\mathrm{D}}(k)$ and 21 cm EoR bubbles with resonant Ly$\\alpha$ MCRT radiative transfer and FRB Macquart dispersion tomography.',
+      'Link high-z Lyα forest P₁D(k) and 21 cm EoR bubbles with resonant Lyα MCRT radiative transfer and FRB Macquart dispersion tomography.',
     estimatedMinutes: 9,
     targetScale: 'IGM',
-    sharedContextSummary: 'Cosmological redshift $z$, neutral hydrogen fraction $x_{\\mathrm{HI}}$, UVB thermal state, and cosmic baryon budget',
+    sharedContextSummary: 'Cosmological redshift z, neutral hydrogen fraction x_HI, UVB thermal state, and cosmic baryon budget',
+    citations: ['Ravoux et al. 2023 (DESI Lyα P1D)', 'Michel-Dansac et al. 2020 (RASCAS)', 'Macquart et al. 2020 (Nature)'],
     keywords: 'highz high-z igm lyman alpha lya p1d 21cm eor reionization mcrt rascas lyc escape frb macquart dm missing baryons flimflam',
     steps: [
       {
         id: 'igm-eor',
-        title: 'High-z IGM Ly$\\alpha$ $P_{1\\mathrm{D}}$ & 21 cm EoR',
-        shortLabel: 'IGM $P_{1\\mathrm{D}}$ & 21 cm',
+        title: 'High-z IGM Lyα P₁D & 21 cm EoR',
+        shortLabel: 'IGM P₁D & 21 cm',
         actionId: 'igmEor',
         labBadge: 'DESI / HERA',
         description:
-          'Compare Ly$\\alpha$ forest 1D power spectrum $P_{1\\mathrm{D}}(k)$ to DESI/eBOSS and inspect 21 cm EoR foreground wedge & ionized bubbles.',
+          'Compare Lyα forest 1D power spectrum P₁D(k) to DESI/eBOSS and inspect 21 cm EoR foreground wedge & ionized bubbles.',
         expectedOutput: 'IGM thermal state (T_0, gamma), tau_eff(z), and 21 cm power spectrum',
-        pythonSnippet: `igm = client.post("/api/igm/eor-analyze", {"redshift": max(2.4, REDSHIFT)})\nprint("Step 1 [IGM & 21 cm EoR]: tau_eff =", igm.get("tau_eff"))`,
+        pythonSnippet: `igm = client.post("/api/igm/lya-p1d", {"redshift": max(2.4, REDSHIFT)})\nprint("Step 1 [IGM & 21 cm EoR]: tau_eff =", igm.get("tau_eff"))`,
       },
       {
         id: 'lya-mcrt',
-        title: 'Ly$\\alpha$ Resonant-Line MCRT',
-        shortLabel: 'Ly$\\alpha$ MCRT',
+        title: 'Lyα Resonant-Line MCRT',
+        shortLabel: 'Lyα MCRT',
         actionId: 'lyaMcrt',
         labBadge: 'RASCAS / MUSE',
         description:
-          'Run Monte Carlo Ly$\\alpha$ resonant scattering for double-peak separation, blue/red peak ratio, and LyC escape fraction.',
-        expectedOutput: 'Emergent Ly$\\alpha$ spectrum, Delta v_peak, and predicted f_esc(LyC)',
-        pythonSnippet: `lya = client.post("/api/lya/mcrt", {"object_id": OBJECT_ID, "log_nhi": 19.2, "v_exp_kms": 120.0})\nprint("Step 2 [Lya MCRT]: delta_v_peak =", lya.get("delta_v_peak_kms"), "km/s")`,
+          'Run Monte Carlo Lyα resonant scattering for double-peak separation, blue/red peak ratio, and LyC escape fraction.',
+        expectedOutput: 'Emergent Lyα spectrum, Delta v_peak, and predicted f_esc(LyC)',
+        pythonSnippet: `lya = client.post("/api/lya-mcrt/run", {"log_nhi": 19.2, "v_exp_kms": 120.0})\nprint("Step 2 [Lya MCRT]: delta_v_peak =", lya.get("delta_v_peak_kms"), "km/s")`,
       },
       {
         id: 'frb-tomography',
@@ -279,22 +300,23 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         actionId: 'frbTomography',
         labBadge: 'FLIMFLAM / DM',
         description:
-          'Decompose $DM_{\\mathrm{cosmic}}(z)$ and CGM $DM_{\\mathrm{halo}}(\\rho/R_{200})$ to constrain $f_{\\mathrm{IGM}}$ and $f_{\\mathrm{CGM}}$ missing-baryon posteriors.',
+          'Decompose DM_cosmic(z) and CGM DM_halo(ρ/R₂₀₀) to constrain f_IGM and f_CGM missing-baryon posteriors.',
         expectedOutput: 'Macquart DM-z relation, halo DM excess, and (f_IGM, f_CGM) posterior',
-        pythonSnippet: `frb = client.post("/api/frb/tomography", {"redshift": max(0.3, REDSHIFT), "impact_kpc": IMPACT_KPC})\nprint("Step 3 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
+        pythonSnippet: `frb = client.post("/api/frb/macquart", {"redshift": max(0.3, REDSHIFT), "impact_kpc": IMPACT_KPC})\nprint("Step 3 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
       },
     ],
   },
   {
     id: 'cluster-agn-gw',
     title: 'Cluster ICM, AGN Feedback & GW Mergers',
-    category: 'cosmology-mm',
-    categoryLabel: 'Cosmology & Multi-Messenger',
+    category: 'compact-high-energy',
+    categoryLabel: 'Compact & High-Energy',
     scientificGoal:
       'Connect XRISM Resolve Fe-K cluster turbulence and SZ hydrostatic bias to central AGN accretion/reverberation physics and LISA/PTA gravitational-wave SMBH mergers.',
     estimatedMinutes: 10,
     targetScale: 'ICM',
     sharedContextSummary: 'Cluster M_500c/T_X, non-thermal pressure support, central SMBH mass M_BH, and merger redshift',
+    citations: ['Hitomi Collaboration 2016 (Nature)', 'Shakura & Sunyaev 1973', 'Agazie et al. 2023 (NANOGrav 15-yr)'],
     keywords: 'cluster icm xrism fe-k sz compton hydrostatic bias agn accretion disk reverberation smbh gw gravitational wave lisa nanograv pta binary merger',
     steps: [
       {
@@ -306,7 +328,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Synthesize 5 eV XRISM Resolve Fe XXV/XXVI triplets, tSZ/kSZ Compton-y maps, and radial hydrostatic mass bias 1 - b(r).',
         expectedOutput: 'Turbulent velocity sigma_v, Compton-y profile, and 1 - b(r) curve',
-        pythonSnippet: `icm = client.post("/api/icm/xrism-sz", {"object_id": OBJECT_ID})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("sigma_v_kms"), "km/s")`,
+        pythonSnippet: `icm = client.post("/api/xrism/spectrum", {})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("sigma_v_kms"), "km/s")`,
       },
       {
         id: 'agn-smbh',
@@ -317,7 +339,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Model Shakura-Sunyaev + clumpy torus SEDs, DRW/ICCF broad-line reverberation lags, and Bondi jet quenching.',
         expectedOutput: 'AGN bolometric SED, BLR lag tau_cent, and M_BH scaling position',
-        pythonSnippet: `agn = client.post("/api/agn/smbh-model", {"object_id": OBJECT_ID, "log_mbh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("blr_lag_days"), "days")`,
+        pythonSnippet: `agn = client.post("/api/agn/sed", {"log_mbh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("blr_lag_days"), "days")`,
       },
       {
         id: 'gw-smbh',
@@ -328,20 +350,21 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Compute PhenomA characteristic strain h_c(f) against LISA & NANOGrav 15-yr PTA, Final-Parsec hardening, and recoil kick.',
         expectedOutput: 'GW strain SNR, coalescence timescale, and host CGM recoil offset',
-        pythonSnippet: `gw = client.post("/api/gw/smbh-merger", {"log_mtot": 9.2, "mass_ratio": 0.35, "redshift": max(0.15, REDSHIFT)})\nprint("Step 3 [GW SMBH Merger]: SNR =", gw.get("snr"))`,
+        pythonSnippet: `gw = client.post("/api/gw/analyze", {"log_mtot": 9.2, "mass_ratio": 0.35, "redshift": max(0.15, REDSHIFT)})\nprint("Step 3 [GW SMBH Merger]: SNR =", gw.get("snr"))`,
       },
     ],
   },
   {
     id: 'gmc-mhd-outflows',
     title: 'Sub-pc Star Formation, ISM Magnetism & Winds',
-    category: 'galaxies-dm',
-    categoryLabel: 'Galaxies & DM',
+    category: 'stars-planets',
+    categoryLabel: 'Stars & Planets',
     scientificGoal:
       'Bridge sub-pc STARFORGE protostellar feedback inside giant molecular clouds to 3D MHD magnetic drapery & Faraday RM synthesis and galactic-scale multiphase outflows.',
     estimatedMinutes: 8,
     targetScale: 'ISM',
     sharedContextSummary: 'ISM density/turbulence state, magnetic field topology B, star formation efficiency, and outflow loading',
+    citations: ['Grudić et al. 2021 (STARFORGE)', 'Cabral & Leedom 1993 (LIC)', 'Kim et al. 2020 (SMAUG Outflows)'],
     keywords: 'starforge gmc sub-pc star formation protostar imf mhd fast-lic lic magnetic drapery faraday rm outflows winds loading p-cygni',
     steps: [
       {
@@ -353,7 +376,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Inspect PartType5 protostars, bipolar jets, Chabrier/Kroupa IMF, column density N-PDF, and virial parameter alpha_vir.',
         expectedOutput: 'Protostellar IMF slope, SFE(t), and magnetized cloud virial state',
-        pythonSnippet: `gmc = client.post("/api/ism/starforge-gmc", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
+        pythonSnippet: `gmc = client.post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
       },
       {
         id: 'mhd-topology',
@@ -364,7 +387,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Visualize Cabral-Leedom LIC magnetic drapery, Helmholtz solenoidal/compressive turbulence E_K(k)/E_B(k), and RM-CLEAN.',
         expectedOutput: 'Plasma beta, Alfven Mach number, and Faraday depth dispersion spectrum',
-        pythonSnippet: `mhd = client.post("/api/mhd/topology", {"object_id": OBJECT_ID})\nprint("Step 2 [MHD LIC & RM]: mean plasma beta =", mhd.get("plasma_beta"))`,
+        pythonSnippet: `mhd = client.post("/api/mhd/analyze", {})\nprint("Step 2 [MHD LIC & RM]: mean plasma beta =", mhd.get("plasma_beta"))`,
       },
       {
         id: 'multiphase-outflows',
@@ -375,7 +398,243 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Measure mass, energy, and metal loading factors (eta_M, eta_E, eta_Z), Bernoulli escape vs fountain, and P-Cygni profiles.',
         expectedOutput: 'Phase-resolved loading factors and synthetic down-the-barrel absorption',
-        pythonSnippet: `wind = client.post("/api/outflows/analyze", {"object_id": OBJECT_ID})\nprint("Step 3 [Galactic Outflows]: eta_M =", wind.get("eta_m"))`,
+        pythonSnippet: `wind = client.post("/api/outflows/analyze", {})\nprint("Step 3 [Galactic Outflows]: eta_M =", wind.get("eta_m"))`,
+      },
+    ],
+  },
+  {
+    id: 'star-to-planet-cradle',
+    title: 'Star-to-Planet Cradle',
+    category: 'stars-planets',
+    categoryLabel: 'Stars & Planets',
+    scientificGoal:
+      'Trace baryons from sub-parsec STARFORGE molecular clouds and protostellar jets through ALMA DSHARP protoplanetary disk rings to JWST exoplanet transmission spectra and a reproducible .cgsproj.json bundle.',
+    estimatedMinutes: 10,
+    targetScale: 'ISM',
+    sharedContextSummary: 'GMC core mass, dust-to-gas ratio, planet-carved disk gaps, atmospheric C/O & metallicity, and SHA-256 project state',
+    citations: ['Grudić et al. 2021 (STARFORGE)', 'Andrews et al. 2018 (ALMA DSHARP)', 'JWST Transiting Exoplanet ERS Team 2023 (Nature)'],
+    keywords: 'starforge gmc protostellar jets protoplanetary disk alma dsharp gaps rings exoplanet jwst nirspec miri transmission spectroscopy cgsproj reproducibility',
+    steps: [
+      {
+        id: 'cradle-starforge',
+        title: 'STARFORGE GMC & Protostellar Jets',
+        shortLabel: 'STARFORGE GMC',
+        actionId: 'starforgeGmc',
+        labBadge: 'Sub-pc / Jets',
+        description:
+          'Explore turbulent magnetized molecular cloud collapse, protostellar outflow momentum feedback, and IMF emergence.',
+        expectedOutput: 'Protostellar mass distribution, cloud virial state, and jet energetics',
+        pythonSnippet: `gmc = client.post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
+      },
+      {
+        id: 'cradle-protodisk',
+        title: 'Protoplanetary Disks & ALMA DSHARP',
+        shortLabel: 'ALMA DSHARP',
+        actionId: 'protoDisk',
+        labBadge: 'Dust / Snowline',
+        description:
+          'Synthesize 1.25 mm ALMA continuum rings, Toomre Q stability, CO/H₂O snowlines, and planet-carved Kanagawa gap depths.',
+        expectedOutput: 'Synthetic ALMA continuum map, radial optical depth profile, and gap masses',
+        pythonSnippet: `disk = client.post("/api/proto-disk/synthesize", {"preset": "hd163296", "grid_size": 64, "n_radial": 96})\nprint("Step 2 [ALMA DSHARP]: disk mass =", disk.get("disk_mass_msun"), "Msun")`,
+      },
+      {
+        id: 'cradle-exoplanet',
+        title: 'Exoplanet JWST Atmospheric Spectroscopy',
+        shortLabel: 'JWST Exoplanet',
+        actionId: 'exoplanetSpec',
+        labBadge: 'NIRSpec / MIRI',
+        description:
+          'Simulate JWST NIRSpec/MIRI transmission & secondary eclipse spectra with H₂O, CO₂, CH₄, SO₂, and cloud-deck degeneracies.',
+        expectedOutput: 'Transit depth spectrum (ppm), atmospheric scale height H, and species sigma',
+        pythonSnippet: `exo = client.post("/api/exoplanet/analyze", {"preset": "wasp39b", "instrument": "nirspec_prism"})\nprint("Step 3 [JWST Exoplanet]: scale height =", exo.get("scale_height_km"), "km")`,
+      },
+      {
+        id: 'cradle-project-bundle',
+        title: 'Save Reproducible .cgsproj.json',
+        shortLabel: '.cgsproj.json',
+        actionId: 'projectBundle',
+        labBadge: 'SHA-256 / JOSS',
+        description:
+          'Package the active viewport, dataset, lab presets, and SHA-256 integrity fingerprint into a shareable .cgsproj.json project bundle.',
+        expectedOutput: 'Verified .cgsproj.json bundle, deep-link URL, and publication Methods card',
+        pythonSnippet: `tpls = client.get("/api/project/templates")\nprint("Step 4 [Project Bundle]: starter templates available =", tpls.get("count"))`,
+      },
+    ],
+  },
+  {
+    id: 'compact-multimessenger',
+    title: 'Compact-Object Multi-Messenger',
+    category: 'compact-high-energy',
+    categoryLabel: 'Compact & High-Energy',
+    scientificGoal:
+      'Unify dense-matter neutron star TOV equations of state and GW170817 kilonova light curves with relativistic black hole X-ray binary Fe Kα spin spectroscopy and supermassive black hole gravitational-wave mergers.',
+    estimatedMinutes: 11,
+    targetScale: 'ISM',
+    sharedContextSummary: 'Compact-object mass M, dimensionless spin a*, nuclear EoS stiffness, r-process ejecta, and GW strain sensitivity',
+    citations: ['Riley et al. 2021 (NICER)', 'Abbott et al. 2017 (GW170817)', 'Reynolds 2021 (ARAA BH Spin)', 'LISA Consortium 2024'],
+    keywords: 'compact object multi-messenger neutron star tov eos nicer tidal deformability gw170817 kilonova transients bhxrb xray binary fe k-alpha spin kerr isco gw smbh lisa pta',
+    steps: [
+      {
+        id: 'mm-neutron-star',
+        title: 'Neutron Star TOV EoS & NICER M–R',
+        shortLabel: 'NS TOV & NICER',
+        actionId: 'neutronStar',
+        labBadge: 'TOV / Λ₁.₄',
+        description:
+          'Integrate Tolman-Oppenheimer-Volkoff M–R sequences across SLy4/APR4/DD2 EoS models and compare against NICER & GW170817 tidal limits.',
+        expectedOutput: 'Maximum mass M_TOV, canonical radius R_1.4, and tidal deformability Λ_1.4',
+        pythonSnippet: `ns = client.post("/api/neutron-star/analyze", {"eos_preset": "sly4", "target_mass_msun": 1.4})\nprint("Step 1 [Neutron Star TOV]: M_TOV =", ns.get("m_tov_msun"), "Msun, R_1.4 =", ns.get("r_14_km"), "km")`,
+      },
+      {
+        id: 'mm-kilonova-transients',
+        title: 'GW170817 Kilonova & Transients',
+        shortLabel: 'Kilonova',
+        actionId: 'transients',
+        labBadge: 'AT2017gfo / r-Proc',
+        description:
+          'Model blue + red lanthanide kilonova bolometric light curves, multi-band AB magnitudes, and supernova remnant ISM feedback.',
+        expectedOutput: 'Multi-band kilonova light curve, peak luminosity, and ejecta velocity',
+        pythonSnippet: `kn = client.post("/api/transients/lightcurve", {"kind": "kilonova", "n_points": 64})\nprint("Step 2 [GW170817 Kilonova]: lightcurve points =", len(kn.get("points", [])))`,
+      },
+      {
+        id: 'mm-xray-binary',
+        title: 'Black Hole X-Ray Binary Fe Kα Spin',
+        shortLabel: 'BHXRB Fe Kα',
+        actionId: 'xrayBinary',
+        labBadge: 'Kerr ISCO / HID',
+        description:
+          'Ray-trace relativistic Kerr Fe Kα diskline red wings, broadband diskbb + nthComp X-ray SEDs, and hardness-intensity hysteresis.',
+        expectedOutput: 'Kerr r_ISCO/r_g, radiative efficiency η, Fe Kα EW, and spectral state',
+        pythonSnippet: `xrb = client.post("/api/xray-binary/analyze", {"preset": "cygnus_x1"})\nprint("Step 3 [BHXRB Fe K-alpha]: r_ISCO =", xrb.get("r_isco_rg"), "r_g, EW =", xrb.get("fe_ew_ev"), "eV")`,
+      },
+      {
+        id: 'mm-gw-smbh',
+        title: 'Gravitational-Wave SMBH Mergers',
+        shortLabel: 'GW SMBH',
+        actionId: 'gwSmbh',
+        labBadge: 'LISA / PTA',
+        description:
+          'Evaluate PhenomA inspiral-merger-ringdown strain h_c(f) across LISA and PTA bands together with gravitational recoil kicks.',
+        expectedOutput: 'Characteristic strain curve, LISA/PTA SNR, and final-spin recoil velocity',
+        pythonSnippet: `gw = client.post("/api/gw/analyze", {"log_mtot": 7.0, "mass_ratio": 0.5, "redshift": 1.0})\nprint("Step 4 [GW SMBH Mergers]: SNR =", gw.get("snr"))`,
+      },
+    ],
+  },
+  {
+    id: 'precision-cosmology-triad',
+    title: 'Precision Cosmology Triad',
+    category: 'cosmology-scale',
+    categoryLabel: 'Cosmology & Scale',
+    scientificGoal:
+      'Cross-check ΛCDM and dynamical dark energy across 13.8 Gyr from Planck/ACT/BICEP CMB angular power spectra through JWST Epoch of Reionization and DESI BAO/RSD clustering to FRB missing-baryon tomography.',
+    estimatedMinutes: 12,
+    targetScale: 'IGM',
+    sharedContextSummary: 'Cosmological parameters (H_0, Ω_m, Ω_b, σ_8, τ_e, r_d), reionization history x_HI(z), and baryon census',
+    citations: ['Planck Collaboration 2020 (A&A)', 'DESI Collaboration 2024 (DR1 BAO)', 'Harikane et al. 2024 (JWST UVLF)', 'Macquart et al. 2020 (Nature)'],
+    keywords: 'precision cosmology cmb tt te ee bb lensing planck act bicep reionization cosmic dawn jwst uvlf lss power spectrum p(k) bao desi rsd frb missing baryons macquart',
+    steps: [
+      {
+        id: 'cosmo-cmb',
+        title: 'CMB TT/TE/EE/BB & Lensing Spectra',
+        shortLabel: 'CMB Spectra',
+        actionId: 'cmbSpectra',
+        labBadge: 'Planck / BK18',
+        description:
+          'Compute acoustic peak geometry (100θ_*, ℓ_A, ℓ_D), primordial tensor B-modes, and lensing φφ power against Planck, ACT, SPT & BK18.',
+        expectedOutput: 'D_ℓ TT/TE/EE/BB spectra, sound horizon r_s*, and acoustic multipole scale',
+        pythonSnippet: `cmb = client.post("/api/cmb/analyze", {"preset": "planck18_lcdm"})\nprint("Step 1 [CMB Spectra]: 100*theta_* =", cmb.get("geometry", {}).get("hundred_theta_star"))`,
+      },
+      {
+        id: 'cosmo-reionization',
+        title: 'Cosmic Dawn, JWST UVLF & Reionization',
+        shortLabel: 'Reionization',
+        actionId: 'reionization',
+        labBadge: 'JWST / 21 cm',
+        description:
+          'Evolve neutral fraction x_HI(z), Thomson optical depth τ_e, z = 8–14 JWST UV luminosity functions, and the global 21 cm spin-temperature trough.',
+        expectedOutput: 'Reionization history x_HI(z), τ_e constraint, and z = 8–14 UVLF fits',
+        pythonSnippet: `eor = client.post("/api/reionization/analyze", {"preset": "fiducial_jwst_planck"})\nprint("Step 2 [Reionization]: tau_e =", eor.get("tau_e"))`,
+      },
+      {
+        id: 'cosmo-lss-bao',
+        title: 'Large-Scale Structure P(k), BAO & DESI RSD',
+        shortLabel: 'LSS & DESI BAO',
+        actionId: 'lssBao',
+        labBadge: 'DESI DR1 / HMF',
+        description:
+          'Evaluate linear and baryonic-feedback matter power spectra P(k), 150 Mpc BAO correlation peaks, Kaiser/FoG RSD, and Tinker+10 halo mass functions.',
+        expectedOutput: 'Sound horizon r_d, P(k) suppression ratio, ξ(r) BAO peak, and fσ_8(z)',
+        pythonSnippet: `lss = client.post("/api/lss/analyze", {"preset": "planck18_tng300", "n_k": 96, "rsd_grid_size": 48})\nprint("Step 3 [LSS & DESI BAO]: r_d =", lss.get("r_d_mpc"), "Mpc")`,
+      },
+      {
+        id: 'cosmo-frb-baryons',
+        title: 'FRB Missing-Baryons Tomography',
+        shortLabel: 'FRB Macquart',
+        actionId: 'frbTomography',
+        labBadge: 'Macquart / Ω_b',
+        description:
+          'Close the low-z cosmic baryon census using localized FRB dispersion measures DM_cosmic(z) and foreground halo intersections.',
+        expectedOutput: 'Macquart DM(z) curve, IGM/CGM baryon partition, and Ω_b consistency',
+        pythonSnippet: `frb = client.post("/api/frb/macquart", {"redshift": 0.5, "impact_kpc": IMPACT_KPC})\nprint("Step 4 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
+      },
+    ],
+  },
+  {
+    id: 'milky-way-gaia-assembly',
+    title: 'Milky Way Assembly & Gaia DR3',
+    category: 'cgm-galaxies',
+    categoryLabel: 'CGM & Galaxies',
+    scientificGoal:
+      'Connect the cosmological baryon-cycle assembly of a Milky Way-mass halo to 3D symplectic tidal-stream orbits, Gaia DR3 color-magnitude diagrams & asteroseismology, and the 18-order-of-magnitude Cosmic Scale Ladder.',
+    estimatedMinutes: 10,
+    targetScale: 'CGM',
+    sharedContextSummary: 'Milky Way virial assembly M_vir(z), 3-component Galactic potential, Gaia DR3 phase space, and multi-scale context',
+    citations: ['Wetzel et al. 2023 (FIRE-2)', 'Bovy 2015 (galpy)', 'Gaia Collaboration 2023 (DR3)', 'Choi et al. 2016 (MIST Isochrones)'],
+    keywords: 'milky way assembly gaia dr3 halo evolution baryon cycle fire2 galactic dynamics orbits tidal streams gd1 palomar5 stellar evolution cmd isochrone asteroseismology scale ladder',
+    steps: [
+      {
+        id: 'mw-cosmo-assembly',
+        title: 'Cosmological Halo Assembly & Baryon-Cycle',
+        shortLabel: 'Halo Assembly',
+        actionId: 'cosmoEvo',
+        labBadge: 'FIRE-2 / SHMR',
+        description:
+          'Track dark-matter halo accretion, star formation history, CGM cooling vs outflows, and <1% baryon closure across 90 cosmological epochs.',
+        expectedOutput: 'M_vir(z), M_*(z), SFR(z), SHMR trajectory, and baryon closure diagnostics',
+        pythonSnippet: `evo = client.post("/api/cosmo-evo/analyze", {"preset": "fire2_m12i_mw"})\nprint("Step 1 [Halo Assembly]: max baryon closure err =", evo.get("max_baryon_conservation_err"))`,
+      },
+      {
+        id: 'mw-galactic-dynamics',
+        title: 'Galactic Dynamics 3D Orbits & Stellar Streams',
+        shortLabel: 'MW Orbits',
+        actionId: 'galacticDynamics',
+        labBadge: 'Yoshida-4 / GD-1',
+        description:
+          'Integrate 4th-order symplectic 3D orbits and Fardal+15 particle-spray tidal streams (GD-1, Palomar 5, Sgr, GSE) with action-angle (E, L_z) diagnostics.',
+        expectedOutput: 'r_peri, r_apo, eccentricity e, symplectic energy drift, and tidal stream map',
+        pythonSnippet: `orb = client.post("/api/galactic-dynamics/integrate", {"preset": "gd1_stream"})\nprint("Step 2 [MW Orbits]: e =", orb.get("diagnostics", {}).get("eccentricity"))`,
+      },
+      {
+        id: 'mw-stellar-evo',
+        title: 'Stellar Evolution, Gaia DR3 CMD & Asteroseismology',
+        shortLabel: 'Gaia DR3 CMD',
+        actionId: 'stellarEvo',
+        labBadge: 'MIST / Kepler',
+        description:
+          'Fit Gaia DR3 cluster color-magnitude diagrams with MIST-calibrated isochrones and probe Kepler red-giant Δν, ν_max, and ΔΠ₁ period spacings.',
+        expectedOutput: 'Cluster turnoff mass, evolutionary tracks, and asteroseismic PSD',
+        pythonSnippet: `stel = client.post("/api/stellar-evo/analyze", {"preset": "m67"})\nprint("Step 3 [Gaia DR3 CMD]: turnoff mass =", stel.get("turnoff_mass_msun"), "Msun")`,
+      },
+      {
+        id: 'mw-scale-ladder',
+        title: 'Cosmic Scale Ladder Overview',
+        shortLabel: 'Scale Ladder',
+        actionId: 'scaleLadder',
+        labBadge: '10⁻⁹–10⁹ pc',
+        description:
+          'Zoom seamlessly across 18 orders of magnitude from exoplanet atmospheres to the 1 Gpc cosmic web and inspect how Milky Way scales anchor the ladder.',
+        expectedOutput: 'Interactive logarithmic scale comparator (km, AU, pc, kpc, Mpc, Gpc)',
+        pythonSnippet: `health = client.get("/api/health")\nprint("Step 4 [Scale Ladder]: Cosmic Gas Studio status =", health.get("status", "ok"))`,
       },
     ],
   },
@@ -471,12 +730,11 @@ export function exportWorkflowPython(
 
   const stepBlocks = wf.steps
     .map((step, idx) => {
-      const cleanTitle = step.title.replace(/\$[^$]*\$/g, (m) => m.replace(/\$|\\mathrm|\\alpha/g, (t) => (t === '\\alpha' ? 'alpha' : '')));
       return [
         `    # -------------------------------------------------------------------------`,
-        `    # Step ${idx + 1}/${wf.steps.length}: ${cleanTitle} (${step.labBadge})`,
-        `    # Goal: ${step.description.replace(/\$/g, '').replace(/\\mathrm\{([^}]*)\}/g, '$1').replace(/\\alpha/g, 'alpha')}`,
-        `    # Expected output: ${step.expectedOutput.replace(/\$/g, '')}`,
+        `    # Step ${idx + 1}/${wf.steps.length}: ${step.title} (${step.labBadge})`,
+        `    # Goal: ${step.description}`,
+        `    # Expected output: ${step.expectedOutput}`,
         `    # -------------------------------------------------------------------------`,
         ...step.pythonSnippet.split('\n').map((line) => `    ${line}`),
       ].join('\n');
@@ -487,9 +745,11 @@ export function exportWorkflowPython(
     `#!/usr/bin/env python3`,
     `"""`,
     `Cosmic Gas Studio -- Guided Science Workflow Pipeline`,
-    `Workflow : ${wf.title} (${wf.id})`,
-    `Scale    : ${scale} | Target: ${objectName} (${suite})`,
-    `Share URL: ${buildWorkflowShareUrl(wf.id, 0)}`,
+    `Workflow  : ${wf.title} (${wf.id})`,
+    `Category  : ${wf.categoryLabel}`,
+    `Scale     : ${scale} | Target: ${objectName} (${suite})`,
+    `References: ${wf.citations.join('; ')}`,
+    `Share URL : ${buildWorkflowShareUrl(wf.id, 0)}`,
     `"""`,
     ``,
     `from cgs_client import StudioClient`,
@@ -516,6 +776,8 @@ export function exportWorkflowPython(
     ``,
   ].join('\n');
 }
+
+export const exportWorkflowToPython = exportWorkflowPython;
 
 function readPersistedWorkflowState(): ActiveWorkflowState {
   const empty: ActiveWorkflowState = {

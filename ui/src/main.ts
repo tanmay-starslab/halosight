@@ -1873,6 +1873,50 @@ function bootstrap(): void {
       case 'outflowsLab':
         openOutflowsLab();
         break;
+      case 'protoDisk':
+        openProtoDisk();
+        break;
+      case 'exoplanetSpec':
+        openExoplanetSpec();
+        break;
+      case 'projectBundle':
+        openProjectBundler();
+        break;
+      case 'neutronStar':
+        openNeutronStar();
+        break;
+      case 'transients':
+        openTransients();
+        break;
+      case 'xrayBinary':
+        openXrayBinary();
+        break;
+      case 'cmbSpectra':
+        openCmbSpectra();
+        break;
+      case 'reionization':
+        openReionization();
+        break;
+      case 'lssBao':
+        openLssBao();
+        break;
+      case 'cosmoEvo':
+        openCosmoEvolution();
+        break;
+      case 'galacticDynamics':
+        openGalacticDynamics();
+        break;
+      case 'stellarEvo':
+        openStellarEvo();
+        break;
+      case 'scaleLadder':
+        openScaleLadder();
+        break;
+      default: {
+        const _exhaustive: never = actionId;
+        void _exhaustive;
+        break;
+      }
     }
   };
 
@@ -2169,6 +2213,26 @@ function bootstrap(): void {
         return true;
       case 'multisim-compare':
         openMultiSimCompare();
+        return true;
+      case 'neutron-star':
+      case 'tov':
+        openNeutronStar();
+        return true;
+      case 'xray-binary':
+      case 'bhxrb':
+        openXrayBinary();
+        return true;
+      case 'stellar-evo':
+      case 'gaia-cmd':
+        openStellarEvo();
+        return true;
+      case 'cosmo-evo':
+      case 'cosmo-evolution':
+        openCosmoEvolution();
+        return true;
+      case 'galactic-dynamics':
+      case 'mw-orbits':
+        openGalacticDynamics();
         return true;
       default:
         return false;
