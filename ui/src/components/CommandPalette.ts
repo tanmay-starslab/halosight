@@ -118,6 +118,7 @@ export interface CommandPaletteActions {
   onOpenMultiMessenger?: () => void;
   onOpenXrismSz?: () => void;
   onOpenGwSmbh?: () => void;
+  onOpenTransients?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -387,6 +388,15 @@ export class CommandPalette {
       'gw gravitational wave smbh binary merger lisa nanograv pta epta ppta sgwb ligo virgo kagra lvk o4 gw150914 oj287 chirp mass strain phenoma peters final parsec recoil superkick cgm counterpart',
       31,
       () => this.extraActions.onOpenGwSmbh?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain Studio',
+      'Arnett/Popov ugrizy light curves vs Rubin LSST 5-sigma, AT2017gfo r-process kilonova, Hills mass TDE & SNR momentum',
+      'supernova sn ia iip ibc arnett popov kilonova gw170817 at2017gfo metzger r-process lanthanide tde tidal disruption hills mass sedov taylor snowplow snr momentum feedback kim ostriker rubin lsst ztf ugrizy transient time domain multi messenger',
+      31,
+      () => this.extraActions.onOpenTransients?.(),
     );
     this.pushItem(
       items,

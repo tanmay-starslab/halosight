@@ -43,6 +43,7 @@ pub mod svo_api;
 pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod transients_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -788,6 +789,22 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/gw/analyze", post(gw_smbh_api::gw_analyze_handler))
         .route("/api/gw/benchmarks", get(gw_smbh_api::gw_benchmarks_handler))
         .route("/api/gw/export", post(gw_smbh_api::gw_export_handler))
+        .route(
+            "/api/transients/lightcurve",
+            post(transients_api::transients_lightcurve_handler),
+        )
+        .route(
+            "/api/transients/snr-feedback",
+            post(transients_api::transients_snr_feedback_handler),
+        )
+        .route(
+            "/api/transients/benchmarks",
+            get(transients_api::transients_benchmarks_handler),
+        )
+        .route(
+            "/api/transients/export",
+            post(transients_api::transients_export_handler),
+        )
         .route("/api/sps/mock-image", post(mock_sps_api::sps_mock_image_handler))
         .route("/api/sps/indices", post(mock_sps_api::sps_indices_handler))
         .route("/api/sps/benchmarks", get(mock_sps_api::sps_benchmarks_handler))
