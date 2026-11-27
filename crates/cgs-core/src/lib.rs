@@ -45,6 +45,7 @@ pub mod exoplanet_spec;
 pub mod frb_tomography;
 pub mod galactic_dynamics;
 pub mod galaxy_props;
+pub mod grb_afterglow;
 pub mod gw_smbh;
 pub mod hih2;
 pub mod igm_eor;
@@ -282,6 +283,19 @@ pub use galaxy_props::{
     synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
     GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
     G_KPC_KMS2_PER_MSUN,
+};
+pub use grb_afterglow::{
+    analyze_grb_afterglow, beaming_factor_fb, blandford_mckee_gamma, blastwave_gamma_at_time,
+    build_closure_table, build_closure_tracks, builtin_amati_catalog, builtin_gw170817_obs_points,
+    builtin_observatories, compute_synchrotron_state, deceleration_time_days, ebl_optical_depth,
+    format_grb_apj_latex, format_grb_bibtex, format_grb_csv, get_grb_benchmarks, grb_bibtex_refs,
+    grb_luminosity_distance_mpc, integrate_structured_jet_fluxes, jet_angular_energy_and_gamma0,
+    jet_break_time_days, non_relativistic_time_days, ssc_fnu_mjy, synchrotron_fnu_mjy,
+    AmatiGrbPoint, ClosureRelationEntry, ClosureTrackPoint, GrbAfterglowRequest,
+    GrbAfterglowResult, GrbBenchmarkRow, GrbBenchmarksBundle, GrbBibtexRef, GrbLightCurvePoint,
+    GrbPreset, GrbPresetSpec, GrbSedPoint, Gw170817ObsPoint, JetAngularPoint, JetStructureKind,
+    MediumKind, ObservatorySensitivity, SynchrotronState, NU_GEV_1GEV, NU_OPTICAL_R, NU_RADIO_3GHZ,
+    NU_SUBMM_100GHZ, NU_VHE_1TEV, NU_XRAY_1KEV,
 };
 pub use gw_smbh::{
     analyze_gw_smbh_binary, chirp_mass_msun, circular_gw_freq_hz, compute_hardening_evolution,

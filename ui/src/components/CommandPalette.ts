@@ -121,6 +121,7 @@ export interface CommandPaletteActions {
   onOpenTransients?: () => void;
   onOpenNeutronStar?: () => void;
   onOpenXrayBinary?: () => void;
+  onOpenGrbAfterglow?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -579,6 +580,15 @@ export class CommandPalette {
       'black hole x-ray binary bhxrb xrb kerr spin isco bpt72 novikov thorne fe ka kalpha iron line relativistic reflection comptonization nthcomp diskbb compton hump nustar nicer xrism hid hardness intensity q diagram turtle head jet line fundamental plane merloni cygnus x-1 gx 339-4 grs 1915 maxi j1820 lmc x-1',
       33,
       () => this.extraActions.onOpenXrayBinary?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'GRB Relativistic Jets & Afterglow Observatory',
+      'Blandford-McKee ISM/Wind blastwaves, GW170817 off-axis structured jet, BOAT 221009A & MAGIC 190114C TeV SSC, Closure Relations & Amati plane',
+      'grb gamma ray burst afterglow relativistic jet structured off-axis gw170817 grb170817a boat grb221009a magic grb190114c grb130427a grb090510 blandford mckee sari piran narayan granot synchrotron ssc tev lhaaso cta vla chandra swift closure relations amati relation jet break',
+      33,
+      () => this.extraActions.onOpenGrbAfterglow?.(),
     );
     this.pushItem(
       items,
