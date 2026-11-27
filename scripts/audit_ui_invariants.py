@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Wave 57C Automated UI & README Invariant Audit Script (Closes #242).
+
+Pure-stdlib Python 3 static quality guard verifying five repository invariants:
+  1. Zero middle dots / bullets ('\\u00b7' / '\\u2022') across ui/src/, ui/index.html,
+     portals/unified3d/index.html, README.md, and paper/paper.md.
+  2. Zero raw LaTeX `$...$` strings inside canvas `fillText(` calls across
+     ui/src/components/*.ts (properly ignoring JavaScript `${...}` template literals).
+  3. Every `*Modal.ts` component imported in ui/src/main.ts is instantiated and
+     registered with `modalManager.register(`.
+  4. Every local relative image/GIF/doc link in README.md resolves to an existing
+     file on disk.
+  5. `git ls-files ui/node_modules` is strictly empty.
+
+Exits 0 when all checks pass, 1 on any violation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Tuple
+
+FORBIDDEN_DOTS = ("\u00b7", "\u2022")
+UI_SOURCE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".css", ".html")
+RAW_LATEX_RE = re.compile(r"\$[^$\n]+\$")
+JS_TEMPLATE_EXPR_RE = re.compile(r"\$\{[^}]*\}")
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+HTML_LINK_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
+
+
+def check_no_middle_dots(root: Path) -> Tuple[int, List[str]]:
+    targets: List[Path] = []
+    for rel in (
+        "ui/index.html",
+        "portals/unified3d/index.html",
+        "README.md",
+        "paper/paper.md",
+    ):
+        p = root / rel
+        if p.is_file():
+            targets.append(p)
+
+    ui_src = root / "ui" / "src"
+    if ui_src.is_dir():
+        for dirpath, _, filenames in os.walk(ui_src):
+            for fname in sorted(filenames):
+                if fname.endswith(UI_SOURCE_EXTS):
+                    targets.append(Path(dirpath) / fname)
+
+    violations: List[str] = []
+    for path in sorted(set(targets)):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for ch in FORBIDDEN_DOTS:
+                if ch in line:
+                    codepoint = f"U+{ord(ch):04X}"
+                    snippet = line.strip()[:100]
+                    violations.append(f"{rel}:{lineno}: forbidden {codepoint} in: {snippet}")
+                    break
+    return len(targets), violations
+
+
+def check_no_raw_latex_in_filltext(root: Path) -> Tuple[int, List[str]]:
+    pattern = str(root / "ui" / "src" / "components" / "*.ts")
+    files = sorted(glob.glob(pattern))
+    violations: List[str] = []
+
+    for fpath in files:
+        path = Path(fpath)
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if "fillText(" not in line:
+                continue
+            # Strip JavaScript template-literal expressions `${...}` so valid strings
+            # such as `${val}\u00b0` or `${sign}${mag}` are never misclassified as LaTeX.
+            sanitized = JS_TEMPLATE_EXPR_RE.sub("", line)
+            match = RAW_LATEX_RE.search(sanitized)
+            if match:
+                snippet = line.strip()[:110]
+                violations.append(
+                    f"{rel}:{lineno}: raw LaTeX '{match.group(0)}' inside fillText(): {snippet}"
+                )
+    return len(files), violations
+
+
+def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
+    main_ts_path = root / "ui" / "src" / "main.ts"
+    if not main_ts_path.is_file():
+        return 0, ["ui/src/main.ts not found"]
+
+    content = main_ts_path.read_text(encoding="utf-8", errors="replace")
+
+    import_re = re.compile(
+        r"""import\s+\{([^}]+)\}\s+from\s+["']([^"']*Modal(?:\.ts)?)["']""",
+        re.MULTILINE,
+    )
+    imported_modals: List[Tuple[str, str]] = []
+    for match in import_re.finditer(content):
+        names_blob, module_path = match.group(1), match.group(2)
+        for raw_name in names_blob.split(","):
+            name = raw_name.strip()
+            if not name or name.startswith("type "):
+                continue
+            # Handle optional `as Alias`
+            if " as " in name:
+                name = name.split(" as ", 1)[1].strip()
+            if name.endswith("Modal"):
+                imported_modals.append((name, module_path))
+
+    # Map class name -> variable name(s) instantiated via `const foo = new FooModal(`
+    inst_re = re.compile(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*new\s+(\w+Modal)\b""")
+    class_to_vars: dict[str, List[str]] = {}
+    for match in inst_re.finditer(content):
+        var_name, cls_name = match.group(1), match.group(2)
+        class_to_vars.setdefault(cls_name, []).append(var_name)
+
+    violations: List[str] = []
+    for cls_name, module_path in imported_modals:
+        var_names = class_to_vars.get(cls_name, [])
+        if not var_names:
+            violations.append(
+                f"ui/src/main.ts: imported {cls_name} ({module_path}) is never instantiated"
+            )
+            continue
+        registered = False
+        for var_name in var_names:
+            reg_re = re.compile(
+                rf"modalManager\.register\([^;]*\b{re.escape(var_name)}\b",
+                re.DOTALL,
+            )
+            if reg_re.search(content):
+                registered = True
+                break
+        if not registered:
+            violations.append(
+                f"ui/src/main.ts: {cls_name} (var {', '.join(var_names)}) is not registered via modalManager.register("
+            )
+
+    return len(imported_modals), violations
+
+
+def check_readme_relative_links(root: Path) -> Tuple[int, List[str]]:
+    readme_path = root / "README.md"
+    if not readme_path.is_file():
+        return 0, ["README.md not found"]
+
+    text = readme_path.read_text(encoding="utf-8", errors="replace")
+    raw_links = MD_LINK_RE.findall(text) + HTML_LINK_RE.findall(text)
+
+    checked = 0
+    violations: List[str] = []
+    for link in raw_links:
+        if link.startswith(("http://", "https://", "mailto:", "data:", "#")):
+            continue
+        clean = link.split("#", 1)[0].split("?", 1)[0].strip()
+        if not clean:
+            continue
+        checked += 1
+        target = (root / clean).resolve()
+        if not target.exists():
+            violations.append(f"README.md: broken relative link '{link}'")
+
+    return checked, violations
+
+
+def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "ui/node_modules"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return 0, [f"git ls-files ui/node_modules failed: {exc}"]
+
+    tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if tracked:
+        preview = ", ".join(tracked[:5])
+        return len(tracked), [
+            f"git tracks {len(tracked)} file(s) under ui/node_modules (e.g. {preview})"
+        ]
+    return 0, []
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Audit Cosmic Gas Studio UI & README invariants.")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root directory (defaults to parent of scripts/)",
+    )
+    args = parser.parse_args()
+    root = args.root.resolve()
+
+    checks = [
+        ("No middle dots / bullets (U+00B7, U+2022)", check_no_middle_dots),
+        ("No raw LaTeX $...$ in canvas fillText()", check_no_raw_latex_in_filltext),
+        ("ModalManager registration parity in ui/src/main.ts", check_modal_registration_parity),
+        ("Valid local relative links in README.md", check_readme_relative_links),
+        ("No tracked files under ui/node_modules", check_git_node_modules_untracked),
+    ]
+
+    all_violations: List[str] = []
+    print(f"=== Cosmic Gas Studio UI & README Invariant Audit ({root}) ===")
+    for label, fn in checks:
+        count, violations = fn(root)
+        status = "PASS" if not violations else "FAIL"
+        print(f"[{status}] {label} (checked={count}, violations={len(violations)})")
+        for item in violations:
+            print(f"       - {item}")
+        all_violations.extend(violations)
+
+    if all_violations:
+        print(f"\nAUDIT FAILED with {len(all_violations)} violation(s).")
+        return 1
+
+    print("\nALL 5 UI & README INVARIANTS PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
