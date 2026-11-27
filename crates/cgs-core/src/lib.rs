@@ -30,6 +30,7 @@ pub mod blind_finder;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
+pub mod cmb_spectra;
 pub mod columnar_ipc;
 pub mod compare;
 pub mod cosmo_evolution;
@@ -153,6 +154,19 @@ pub use chem_evo::{
     Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
+pub use cmb_spectra::{
+    analyze_cmb_spectra, builtin_act_dr6_lensing_bandpowers, builtin_act_dr6_tt_bandpowers,
+    builtin_bb_forecasts, builtin_bicep_keck_bk18_bandpowers, builtin_planck18_ee_bandpowers,
+    builtin_planck18_lensing_bandpowers, builtin_planck18_te_bandpowers,
+    builtin_planck18_tt_bandpowers, builtin_spt3g_tt_bandpowers, cmb_bibtex_refs,
+    compute_acoustic_geometry, compute_preset_scorecard, format_cmb_apj_latex, format_cmb_bibtex,
+    format_cmb_csv, get_cmb_benchmarks, hu_sugiyama_z_star, CmbAcousticGeometry,
+    CmbBandpowerPoint, CmbBenchmarksBundle, CmbBibtexRef, CmbCosmoParams, CmbForecastPoint,
+    CmbPeakMarker, CmbPreset, CmbPresetScorecardRow, CmbPresetSpec, CmbSpectraRequest,
+    CmbSpectraResult, CmbSpectrumPoint, BK18_R_UPPER_95, CMB_L_MAX,
+    MNU_EV_PER_OMEGA_NU_H2, NEFF_RAD_FACTOR, OMEGA_GAMMA_H2, PLANCK18_AS, PLANCK18_LN10_AS,
+    PLANCK18_TAU_REIO, T_CMB_K,
+};
 pub use columnar_ipc::{
     columnar_from_gas_snapshot, decode_columnar_stream, encode_columnar_stream,
     inspect_columnar_bytes, is_columnar_ipc_bytes, ColumnarArray, ColumnarBatch, ColumnarDtype,
