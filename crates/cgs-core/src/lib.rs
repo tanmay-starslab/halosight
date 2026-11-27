@@ -35,6 +35,7 @@ pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;
 pub mod dm_halos;
+pub mod dust_pol;
 pub mod emissivity;
 pub mod environment;
 pub mod frb_tomography;
@@ -180,6 +181,18 @@ pub use dm_halos::{
     SparcBenchmarksBundle, SparcGalaxyTemplate, SparcRarBin, DEFAULT_UPSILON_BULGE,
     DEFAULT_UPSILON_DISK, KMS2_PER_KPC_TO_MS2, RAR_G_DAGGER_MS2, RAR_INTRINSIC_SCATTER_DEX,
     READ16_ETA, READ16_KAPPA,
+};
+pub use dust_pol::{
+    circular_angle_dispersion_rad, compute_hro_and_dcf, compute_hro_xi, crutcher12_b_max_ug,
+    dcf_field_ug, dust_opacity_cgs, dust_pol_bibtex_refs, format_dust_pol_apj_latex,
+    format_dust_pol_bibtex, format_dust_pol_csv, get_dust_pol_benchmarks, hro_relative_angle_deg,
+    integrate_stokes_los, planck_b_nu_cgs, rat_alignment_efficiency, st21_field_ug,
+    synthesize_dust_polarization, wrap_axial_rad, BandSpecInfo, CrutcherCurvePoint,
+    DcfDensityShell, DustPolBenchmarksBundle, DustPolBibtexRef, DustPolPreset, DustPolPresetSpec,
+    DustPolRequest, DustPolSynthResult, HroAngleHistBin, HroColumnBin, HroDcfAnalysisResult,
+    LosDustSample, LosStokesOutput, PolarimetricBand, PolarimetricObsBenchmark, ZeemanObsPoint,
+    ZeemanSightlinePoint, CRUTCHER12_ALPHA, CRUTCHER12_B0_UG, CRUTCHER12_N0_CM3, DCF_Q_FACTOR,
+    HRO_TRANSITION_LOG10_NH,
 };
 pub use emissivity::{
     emissivity_cgs, evaluate_all_emissivities, line_index_by_id, log10_emissivity,

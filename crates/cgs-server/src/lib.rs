@@ -10,6 +10,7 @@ pub mod chem_evo_api;
 pub mod compare_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
+pub mod dust_pol_api;
 pub mod frb_api;
 pub mod galaxy_props_api;
 pub mod gw_smbh_api;
@@ -799,6 +800,22 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/mhd/streamlines", post(mhd_api::mhd_streamlines_handler))
         .route("/api/mhd/turbulence", post(mhd_api::mhd_turbulence_handler))
         .route("/api/mhd/rm-synthesis", post(mhd_api::mhd_rm_synthesis_handler))
+        .route(
+            "/api/dust-pol/synthesize",
+            post(dust_pol_api::dust_pol_synthesize_handler),
+        )
+        .route(
+            "/api/dust-pol/hro-dcf",
+            post(dust_pol_api::dust_pol_hro_dcf_handler),
+        )
+        .route(
+            "/api/dust-pol/benchmarks",
+            get(dust_pol_api::dust_pol_benchmarks_handler),
+        )
+        .route(
+            "/api/dust-pol/export",
+            post(dust_pol_api::dust_pol_export_handler),
+        )
         .route("/api/regions/stats", post(regions_api::regions_stats_handler))
         .route("/api/regions/pv-slice", post(regions_api::regions_pv_slice_handler))
         .route("/api/regions/ds9-io", post(regions_api::regions_ds9_io_handler))

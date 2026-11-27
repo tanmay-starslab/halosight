@@ -1,0 +1,2368 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { uisfx } from '../utils/uisfx';
+import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { iconSvg } from './IconSprite';
+
+export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
+export type DustPolPresetId =
+  | 'orion_a_alma'
+  | 'planck_353_cloud'
+  | 'fire2_spiral_hawc'
+  | 'starforge_core_pol2'
+  | 'active_snapshot';
+export type DustPolBandId =
+  | 'planck_353'
+  | 'alma_band7'
+  | 'alma_band6'
+  | 'sofia_hawc'
+  | 'jcmt_pol2';
+export type DustPolAxisId = 'z' | 'y' | 'x';
+export type DustPolMapLayer = 'stokes_i' | 'nh_col' | 'pol_frac' | 'stokes_q' | 'stokes_u' | 'b_los';
+
+interface DustPolPresetSpec {
+  id: DustPolPresetId;
+  label: string;
+  default_band: DustPolBandId;
+  box_size_pc: number;
+  peak_nh_cm3: number;
+  b0_ug: number;
+  t_dust_k: number;
+  sigma_v_kms: number;
+  alfven_mach: number;
+  p0_intrinsic: number;
+  alpha_rat: number;
+  n_rat_log10_cm2: number;
+  inclination_deg: number;
+  citation: string;
+}
+
+interface DustPolSynthResult {
+  preset_id: string;
+  preset_label: string;
+  band_id: string;
+  band_label: string;
+  freq_ghz: number;
+  wavelength_um: number;
+  beam_arcsec: number;
+  axis: string;
+  axis_label: string;
+  source_note: string;
+  used_true_bfield: boolean;
+  map_size: number;
+  box_size_pc: number;
+  pixel_pc: number;
+  p0_intrinsic: number;
+  alpha_rat: number;
+  t_dust_k: number;
+  sigma_v_kms: number;
+  alfven_mach: number;
+  inclination_deg: number;
+  stokes_i_mjy_sr: number[];
+  stokes_q_mjy_sr: number[];
+  stokes_u_mjy_sr: number[];
+  pol_frac: number[];
+  chi_deg: number[];
+  theta_b_deg: number[];
+  log10_nh_cm2: number[];
+  b_los_ug: number[];
+  b_true_3d_ug: number[];
+  b_true_pos_ug: number[];
+  mean_nh_cm3: number[];
+  lic_drapery: number[];
+  i_max_mjy_sr: number;
+  i_min_pos_mjy_sr: number;
+  q_abs_max_mjy_sr: number;
+  u_abs_max_mjy_sr: number;
+  pol_frac_median_pct: number;
+  pol_frac_max_pct: number;
+  log10_nh_min: number;
+  log10_nh_max: number;
+  b_los_abs_max_ug: number;
+  b_true_median_ug: number;
+  elapsed_ms: number;
+}
+
+interface HroColumnBin {
+  log10_nh_center: number;
+  log10_nh_lo: number;
+  log10_nh_hi: number;
+  xi: number;
+  xi_err: number;
+  frac_parallel: number;
+  frac_perpendicular: number;
+  pixel_count: number;
+  pol_frac_median_pct: number;
+  pol_frac_p16_pct: number;
+  pol_frac_p84_pct: number;
+  rat_model_pct: number;
+}
+
+interface HroAngleHistBin {
+  phi_center_deg: number;
+  low_nh_pdf: number;
+  high_nh_pdf: number;
+}
+
+interface DcfDensityShell {
+  label: string;
+  log10_nh_cm3: number;
+  log10_nh_col_cm2: number;
+  pixel_count: number;
+  delta_phi_deg: number;
+  sigma_v_kms: number;
+  b_dcf_ug: number;
+  b_st21_ug: number;
+  b_true_pos_ug: number;
+  b_true_3d_ug: number;
+  dcf_to_true_ratio: number;
+  st21_to_true_ratio: number;
+  alfven_mach_est: number;
+  mass_to_flux_crit: number;
+}
+
+interface ZeemanSightlinePoint {
+  log10_nh_cm3: number;
+  b_los_abs_ug: number;
+  b_los_signed_ug: number;
+  b_true_3d_ug: number;
+  crutcher_bmax_ug: number;
+  regime: string;
+}
+
+interface HroDcfAnalysisResult {
+  preset_id: string;
+  preset_label: string;
+  band_id: string;
+  band_label: string;
+  hro_bins: HroColumnBin[];
+  angle_hist: HroAngleHistBin[];
+  xi_global: number;
+  xi_low_nh: number;
+  xi_high_nh: number;
+  transition_log10_nh: number;
+  fitted_alpha_rat: number;
+  global_delta_phi_deg: number;
+  global_log10_nh_cm3: number;
+  global_b_dcf_ug: number;
+  global_b_st21_ug: number;
+  global_b_true_pos_ug: number;
+  global_b_true_3d_ug: number;
+  global_dcf_ratio: number;
+  global_st21_ratio: number;
+  global_alfven_mach: number;
+  global_mass_to_flux_crit: number;
+  dcf_shells: DcfDensityShell[];
+  zeeman_points: ZeemanSightlinePoint[];
+  elapsed_ms: number;
+}
+
+interface CrutcherCurvePoint {
+  log10_nh_cm3: number;
+  b_max_ug: number;
+  b_median_ug: number;
+  b_crit_flux_ug: number;
+}
+
+interface ZeemanObsPoint {
+  name: string;
+  tracer: string;
+  log10_nh_cm3: number;
+  b_los_ug: number;
+  b_los_err_ug: number;
+  upper_limit: boolean;
+  citation: string;
+}
+
+interface PolarimetricObsBenchmark {
+  object: string;
+  observatory: string;
+  band: string;
+  log10_nh_cm2: number;
+  pol_frac_pct: number;
+  b_pos_ug: number;
+  xi_hro: number;
+  citation: string;
+}
+
+interface DustPolBenchmarksBundle {
+  presets: DustPolPresetSpec[];
+  crutcher_envelope: CrutcherCurvePoint[];
+  zeeman_observations: ZeemanObsPoint[];
+  polarimetric_benchmarks: PolarimetricObsBenchmark[];
+}
+
+export interface DustPolarizationModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+
+type RgbStop = readonly [number, number, number];
+
+const CMAP_INFERNO: readonly RgbStop[] = [
+  [10, 8, 28],
+  [54, 16, 102],
+  [120, 28, 114],
+  [184, 54, 86],
+  [230, 96, 48],
+  [250, 162, 24],
+  [252, 218, 74],
+  [254, 252, 198],
+];
+
+const CMAP_CIVIDIS: readonly RgbStop[] = [
+  [0, 34, 78],
+  [52, 76, 110],
+  [118, 120, 120],
+  [186, 170, 102],
+  [252, 232, 58],
+];
+
+const CMAP_DIVERGING_DARK: readonly RgbStop[] = [
+  [37, 99, 235],
+  [56, 189, 248],
+  [18, 22, 34],
+  [245, 158, 11],
+  [239, 68, 68],
+];
+
+const CMAP_DIVERGING_LIGHT: readonly RgbStop[] = [
+  [29, 78, 216],
+  [56, 152, 220],
+  [244, 244, 240],
+  [217, 119, 6],
+  [185, 28, 28],
+];
+
+const PRESET_DEFAULTS: Record<
+  DustPolPresetId,
+  {
+    band: DustPolBandId;
+    p0: number;
+    alphaRat: number;
+    tDust: number;
+    sigmaV: number;
+    alfvenMach: number;
+    inclination: number;
+  }
+> = {
+  orion_a_alma: {
+    band: 'alma_band7',
+    p0: 0.15,
+    alphaRat: 0.52,
+    tDust: 22.0,
+    sigmaV: 1.15,
+    alfvenMach: 0.82,
+    inclination: 72,
+  },
+  planck_353_cloud: {
+    band: 'planck_353',
+    p0: 0.16,
+    alphaRat: 0.48,
+    tDust: 16.5,
+    sigmaV: 0.72,
+    alfvenMach: 0.68,
+    inclination: 76,
+  },
+  fire2_spiral_hawc: {
+    band: 'sofia_hawc',
+    p0: 0.13,
+    alphaRat: 0.42,
+    tDust: 25.0,
+    sigmaV: 7.2,
+    alfvenMach: 1.12,
+    inclination: 78,
+  },
+  starforge_core_pol2: {
+    band: 'jcmt_pol2',
+    p0: 0.14,
+    alphaRat: 0.62,
+    tDust: 14.0,
+    sigmaV: 0.62,
+    alfvenMach: 0.58,
+    inclination: 68,
+  },
+  active_snapshot: {
+    band: 'planck_353',
+    p0: 0.15,
+    alphaRat: 0.50,
+    tDust: 18.0,
+    sigmaV: 1.50,
+    alfvenMach: 0.85,
+    inclination: 74,
+  },
+};
+
+function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
+  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
+  const scaled = t * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const a = stops[idx];
+  const b = stops[idx + 1];
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * frac),
+    Math.round(a[1] + (b[1] - a[1]) * frac),
+    Math.round(a[2] + (b[2] - a[2]) * frac),
+  ];
+}
+
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+interface PlotTheme {
+  isLight: boolean;
+  bg: string;
+  panelBg: string;
+  border: string;
+  grid: string;
+  text: string;
+  textSec: string;
+  textMuted: string;
+  gold: string;
+  goldSoft: string;
+  cyan: string;
+  cyanSoft: string;
+  emerald: string;
+  emeraldSoft: string;
+  rose: string;
+  roseSoft: string;
+  violet: string;
+  orange: string;
+  slate: string;
+}
+
+function getPlotTheme(): PlotTheme {
+  const isLight =
+    store.get().theme === 'light' ||
+    document.documentElement.getAttribute('data-theme') === 'light';
+  if (isLight) {
+    return {
+      isLight: true,
+      bg: '#f7f7f3',
+      panelBg: '#ffffff',
+      border: 'rgba(17, 19, 24, 0.24)',
+      grid: 'rgba(17, 19, 24, 0.10)',
+      text: '#0f141e',
+      textSec: '#262d3a',
+      textMuted: '#475061',
+      gold: '#9a5b04',
+      goldSoft: 'rgba(154, 91, 4, 0.14)',
+      cyan: '#0369a1',
+      cyanSoft: 'rgba(3, 105, 161, 0.14)',
+      emerald: '#047857',
+      emeraldSoft: 'rgba(4, 120, 87, 0.13)',
+      rose: '#be123c',
+      roseSoft: 'rgba(190, 18, 60, 0.13)',
+      violet: '#6d28d9',
+      orange: '#c2410c',
+      slate: '#475569',
+    };
+  }
+  return {
+    isLight: false,
+    bg: '#090b10',
+    panelBg: '#0d111a',
+    border: 'rgba(255, 255, 255, 0.18)',
+    grid: 'rgba(255, 255, 255, 0.08)',
+    text: '#f4f6fa',
+    textSec: '#cbd5e1',
+    textMuted: '#94a3b8',
+    gold: '#f5b942',
+    goldSoft: 'rgba(245, 185, 66, 0.17)',
+    cyan: '#38bdf8',
+    cyanSoft: 'rgba(56, 189, 248, 0.16)',
+    emerald: '#34d399',
+    emeraldSoft: 'rgba(52, 211, 153, 0.14)',
+    rose: '#fb7185',
+    roseSoft: 'rgba(251, 113, 133, 0.14)',
+    violet: '#a78bfa',
+    orange: '#fb923c',
+    slate: '#94a3b8',
+  };
+}
+
+function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+} | null {
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(220, Math.floor(rect.width || canvas.clientWidth || 540));
+  const h = Math.max(150, Math.floor(rect.height || canvas.clientHeight || 300));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
+function fmtCompact(val: number, digits = 2): string {
+  if (!Number.isFinite(val)) return '--';
+  const a = Math.abs(val);
+  if (a >= 10000 || (a > 0 && a < 0.01)) {
+    return val.toExponential(Math.max(1, digits));
+  }
+  return val.toFixed(Math.max(0, digits));
+}
+
+export class DustPolarizationModal {
+  readonly el: HTMLElement;
+  private openFlag = false;
+  private activeTab: DustPolTabId = 'stokes';
+  private preset: DustPolPresetId = 'orion_a_alma';
+  private band: DustPolBandId = 'alma_band7';
+  private axis: DustPolAxisId = 'z';
+  private mapLayer: DustPolMapLayer = 'stokes_i';
+
+  private p0Intrinsic = 0.15;
+  private alphaRat = 0.52;
+  private tDustK = 22.0;
+  private sigmaVKms = 1.15;
+  private alfvenMach = 0.82;
+  private inclinationDeg = 72;
+
+  private showDrapery = true;
+  private showVectors = true;
+  private showContours = true;
+  private showBenchmarks = true;
+
+  private synthData: DustPolSynthResult | null = null;
+  private hroDcfData: HroDcfAnalysisResult | null = null;
+  private benchmarks: DustPolBenchmarksBundle | null = null;
+  private reqSeq = 0;
+  private fetchTimer: number | null = null;
+  private hoverPixel: { ix: number; iy: number } | null = null;
+
+  private statusEl!: HTMLElement;
+  private presetSelect!: HTMLSelectElement;
+  private bandSelect!: HTMLSelectElement;
+  private axisSelect!: HTMLSelectElement;
+  private layerSelect!: HTMLSelectElement;
+  private kpiStripEl!: HTMLElement;
+  private hoverReadoutEl!: HTMLElement;
+  private dcfTableBodyEl!: HTMLElement;
+  private benchTableBodyEl!: HTMLElement;
+
+  private mainMapCanvas!: HTMLCanvasElement;
+  private stokesQCanvas!: HTMLCanvasElement;
+  private stokesUCanvas!: HTMLCanvasElement;
+  private hroXiCanvas!: HTMLCanvasElement;
+  private ratDepolCanvas!: HTMLCanvasElement;
+  private hroHistCanvas!: HTMLCanvasElement;
+  private dcfCompCanvas!: HTMLCanvasElement;
+  private dcfRatioCanvas!: HTMLCanvasElement;
+  private zeemanPlaneCanvas!: HTMLCanvasElement;
+
+  private resizeObserver: ResizeObserver | null = null;
+
+  constructor(private opts: DustPolarizationModalOptions = {}) {
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop dustpol-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
+    this.renderShell();
+    this.bindEvents();
+
+    store.subscribe((_state, changed) => {
+      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.redrawActiveTab();
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
+  open(tab?: DustPolTabId): void {
+    if (tab) this.activeTab = tab;
+    this.openFlag = true;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    uisfx.play('popover-open');
+    this.syncTabButtons();
+    if (!this.synthData || !this.hroDcfData || !this.benchmarks) {
+      void this.refreshAll(true);
+    } else {
+      requestAnimationFrame(() => this.redrawActiveTab());
+    }
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openFlag) return;
+    this.openFlag = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="dustpol-card" role="dialog" aria-modal="true" aria-label="Multi-Band Dust Polarization, Zeeman and Polarimetric Studio" tabindex="-1">
+        <header class="dustpol-header">
+          <div class="dustpol-header-left">
+            <span class="dustpol-header-icon" aria-hidden="true">${iconSvg('mhd-field', 14)}</span>
+            <h2 class="dustpol-title">${formatMathHtml('Dust Polarization, Zeeman $B_{\\rm LOS}$ & ALMA / Planck / SOFIA Studio')}</h2>
+            <span class="dustpol-status mono" data-slot="status">Ready</span>
+          </div>
+          <div class="dustpol-header-controls">
+            <label class="dustpol-ctrl-wrap">
+              <span class="dustpol-ctrl-label">Model</span>
+              <select class="dustpol-select" data-slot="preset-select" aria-label="Dust polarization preset">
+                <option value="orion_a_alma">Orion A Filament / ALMA Band 7</option>
+                <option value="planck_353_cloud">Planck 353 GHz Molecular Cloud</option>
+                <option value="fire2_spiral_hawc">FIRE-2 Spiral Arm / HAWC+</option>
+                <option value="starforge_core_pol2">STARFORGE Dense Core / POL-2</option>
+                <option value="active_snapshot">Active Loaded GasSnapshot</option>
+              </select>
+            </label>
+            <button type="button" class="dustpol-btn" data-action="export-csv" title="Export Stokes, HRO, DCF/ST21 and Zeeman tables as RFC-4180 CSV">
+              ${iconSvg('download', 12)}<span>CSV</span>
+            </button>
+            <button type="button" class="dustpol-btn" data-action="export-latex" title="Export ApJ deluxetable* LaTeX table">
+              ${iconSvg('file', 12)}<span>ApJ LaTeX</span>
+            </button>
+            <button type="button" class="dustpol-btn" data-action="export-bibtex" title="Export ADS BibTeX references">
+              ${iconSvg('file', 12)}<span>BibTeX</span>
+            </button>
+            <button type="button" class="dustpol-close-btn" data-action="close" aria-label="Close Dust Polarization Studio">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </header>
+
+        <nav class="dustpol-tabs" role="tablist" aria-label="Dust polarization analysis views">
+          <button type="button" class="dustpol-tab-btn active" role="tab" aria-selected="true" data-tab="stokes">
+            <span>1. ${formatMathHtml('Stokes $I/Q/U$ & $B_{\\rm POS}$ Drapery Map')}</span>
+          </button>
+          <button type="button" class="dustpol-tab-btn" role="tab" aria-selected="false" data-tab="hro_rat">
+            <span>2. ${formatMathHtml('HRO $\\xi(N_H)$ & RAT Depolarization $p(N_H)$')}</span>
+          </button>
+          <button type="button" class="dustpol-tab-btn" role="tab" aria-selected="false" data-tab="dcf_st21">
+            <span>3. ${formatMathHtml('DCF vs. ST21 vs. True $B$-Field Diagnostics')}</span>
+          </button>
+          <button type="button" class="dustpol-tab-btn" role="tab" aria-selected="false" data-tab="zeeman">
+            <span>4. ${formatMathHtml('Zeeman $B_{\\rm LOS}$–$n_H$ Crutcher+12 Plane')}</span>
+          </button>
+        </nav>
+
+        <div class="dustpol-body">
+          <aside class="dustpol-sidebar" aria-label="Observatory band and dust polarimetry controls">
+            <div class="dustpol-section-head">Observatory &amp; Geometry</div>
+
+            <label class="dustpol-field-row">
+              <span>Observatory Band</span>
+              <select class="dustpol-select dustpol-select-full" data-slot="band-select" aria-label="Observatory polarimetric band">
+                <option value="alma_band7">ALMA Band 7 (870 um / 345 GHz)</option>
+                <option value="planck_353">Planck HFI 353 GHz (850 um)</option>
+                <option value="alma_band6">ALMA Band 6 (1.3 mm / 230 GHz)</option>
+                <option value="sofia_hawc">SOFIA HAWC+ (214 um)</option>
+                <option value="jcmt_pol2">JCMT POL-2 (850 um)</option>
+              </select>
+            </label>
+
+            <div class="dustpol-inline-grid">
+              <label class="dustpol-field-row">
+                <span>LOS Axis</span>
+                <select class="dustpol-select dustpol-select-full" data-slot="axis-select" aria-label="Line of sight axis">
+                  <option value="z">XY (LOS Z)</option>
+                  <option value="y">XZ (LOS Y)</option>
+                  <option value="x">YZ (LOS X)</option>
+                </select>
+              </label>
+              <label class="dustpol-field-row">
+                <span>Map Layer</span>
+                <select class="dustpol-select dustpol-select-full" data-slot="layer-select" aria-label="Displayed polarimetric layer">
+                  <option value="stokes_i">Stokes I</option>
+                  <option value="nh_col">Column N_H</option>
+                  <option value="pol_frac">Pol. p (%)</option>
+                  <option value="stokes_q">Stokes Q</option>
+                  <option value="stokes_u">Stokes U</option>
+                  <option value="b_los">Zeeman B_LOS</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="dustpol-section-head">Grain Alignment &amp; MHD Turbulence</div>
+
+            <div class="dustpol-slider-row">
+              <div class="dustpol-slider-head">
+                <label for="dustpol-p0">${formatMathHtml('Intrinsic Pol. $p_0$')}</label>
+                <span class="mono" data-val="p0">15.0%</span>
+              </div>
+              <input id="dustpol-p0" type="range" min="0.04" max="0.25" step="0.005" value="0.15" data-param="p0" />
+            </div>
+
+            <div class="dustpol-slider-row">
+              <div class="dustpol-slider-head">
+                <label for="dustpol-alpha">${formatMathHtml('RAT Slope $\\alpha_p$')}</label>
+                <span class="mono" data-val="alpha">0.52</span>
+              </div>
+              <input id="dustpol-alpha" type="range" min="0.00" max="1.00" step="0.02" value="0.52" data-param="alpha" />
+            </div>
+
+            <div class="dustpol-slider-row">
+              <div class="dustpol-slider-head">
+                <label for="dustpol-td">${formatMathHtml('Dust Temp. $T_d$')}</label>
+                <span class="mono" data-val="td">22.0 K</span>
+              </div>
+              <input id="dustpol-td" type="range" min="10" max="50" step="0.5" value="22.0" data-param="td" />
+            </div>
+
+            <div class="dustpol-slider-row">
+              <div class="dustpol-slider-head">
+                <label for="dustpol-sigmav">${formatMathHtml('Turbulence $\\sigma_v$')}</label>
+                <span class="mono" data-val="sigmav">1.15 km s<sup>&minus;1</sup></span>
+              </div>
+              <input id="dustpol-sigmav" type="range" min="0.25" max="12.0" step="0.05" value="1.15" data-param="sigmav" />
+            </div>
+
+            <div class="dustpol-slider-row">
+              <div class="dustpol-slider-head">
+                <label for="dustpol-ma">${formatMathHtml('Alfvén Mach $M_A$')}</label>
+                <span class="mono" data-val="ma">0.82</span>
+              </div>
+              <input id="dustpol-ma" type="range" min="0.20" max="2.40" step="0.02" value="0.82" data-param="ma" />
+            </div>
+
+            <div class="dustpol-slider-row">
+              <div class="dustpol-slider-head">
+                <label for="dustpol-inc">${formatMathHtml('Inclination $\\gamma_{\\rm tilt}$')}</label>
+                <span class="mono" data-val="inc">72&deg;</span>
+              </div>
+              <input id="dustpol-inc" type="range" min="15" max="90" step="1" value="72" data-param="inc" />
+            </div>
+
+            <div class="dustpol-section-head">Overlays</div>
+            <div class="dustpol-toggles">
+              <label class="dustpol-check">
+                <input type="checkbox" data-toggle="drapery" checked />
+                <span>Planck LIC Drapery Texture</span>
+              </label>
+              <label class="dustpol-check">
+                <input type="checkbox" data-toggle="vectors" checked />
+                <span>${formatMathHtml('$B_{\\rm POS}$ Half-Vector Whiskers ($\\chi + \\pi/2$)')}</span>
+              </label>
+              <label class="dustpol-check">
+                <input type="checkbox" data-toggle="contours" checked />
+                <span>${formatMathHtml('Column-Density $N_H$ Contours')}</span>
+              </label>
+              <label class="dustpol-check">
+                <input type="checkbox" data-toggle="benchmarks" checked />
+                <span>Planck / ALMA / HAWC+ / Crutcher+12 Overlays</span>
+              </label>
+            </div>
+
+            <div class="dustpol-physics-note" data-slot="source-note">
+              ${formatMathHtml('$Q = \\int p_{\\rm eff} j_\\nu \\cos(2\\psi)\\sin^2\\gamma\\,dl$, $B_{\\rm ST21} = \\sqrt{2\\pi\\rho}\\,\\sigma_v / \\sqrt{\\delta\\phi}$')}
+            </div>
+          </aside>
+
+          <main class="dustpol-main">
+            <div class="dustpol-kpi-strip" data-slot="kpi-strip"></div>
+
+            <!-- Tab 1: Stokes I/Q/U & B_POS Drapery Map -->
+            <section class="dustpol-tab-pane active" data-pane="stokes">
+              <div class="dustpol-stokes-grid">
+                <div class="dustpol-panel-card dustpol-main-map-card">
+                  <div class="dustpol-panel-head">
+                    <span class="dustpol-card-title">${formatMathHtml('Thermal Dust Stokes Map & $B_{\\rm POS}$ Drapery')}</span>
+                    <span class="dustpol-readout mono" data-slot="hover-readout">${formatMathHtml('Hover map to inspect $(I, Q, U, p, \\theta_B, N_H, B_{\\rm LOS})$')}</span>
+                  </div>
+                  <div class="dustpol-canvas-wrap dustpol-map-main-wrap">
+                    <canvas class="dustpol-canvas" data-canvas="main-map"></canvas>
+                  </div>
+                </div>
+                <div class="dustpol-qu-col">
+                  <div class="dustpol-panel-card">
+                    <div class="dustpol-panel-head">
+                      <span class="dustpol-card-title">${formatMathHtml('Stokes $Q$ (MJy sr$^{-1}$)')}</span>
+                      <span class="dustpol-sub-badge mono" data-slot="q-badge"></span>
+                    </div>
+                    <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
+                      <canvas class="dustpol-canvas" data-canvas="stokes-q"></canvas>
+                    </div>
+                  </div>
+                  <div class="dustpol-panel-card">
+                    <div class="dustpol-panel-head">
+                      <span class="dustpol-card-title">${formatMathHtml('Stokes $U$ (MJy sr$^{-1}$)')}</span>
+                      <span class="dustpol-sub-badge mono" data-slot="u-badge"></span>
+                    </div>
+                    <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
+                      <canvas class="dustpol-canvas" data-canvas="stokes-u"></canvas>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Tab 2: HRO xi(N_H) & RAT Depolarization p(N_H) -->
+            <section class="dustpol-tab-pane" data-pane="hro_rat">
+              <div class="dustpol-grid-2">
+                <div class="dustpol-panel-card">
+                  <div class="dustpol-panel-head">
+                    <span class="dustpol-card-title">${formatMathHtml('Histogram of Relative Orientations $\\xi(N_H)$ (Soler+13 / Planck XXXV)')}</span>
+                  </div>
+                  <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
+                    <canvas class="dustpol-canvas" data-canvas="hro-xi"></canvas>
+                  </div>
+                </div>
+                <div class="dustpol-panel-card">
+                  <div class="dustpol-panel-head">
+                    <span class="dustpol-card-title">${formatMathHtml('RAT Depolarization $p(N_H) \\propto N_H^{-\\alpha_p}$ & Field Tangling')}</span>
+                  </div>
+                  <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
+                    <canvas class="dustpol-canvas" data-canvas="rat-depol"></canvas>
+                  </div>
+                </div>
+              </div>
+              <div class="dustpol-panel-card">
+                <div class="dustpol-panel-head">
+                  <span class="dustpol-card-title">${formatMathHtml('Relative Orientation PDF $P(\\phi)$: Diffuse Striations vs. Dense Filament')}</span>
+                </div>
+                <div class="dustpol-canvas-wrap dustpol-plot-short-wrap">
+                  <canvas class="dustpol-canvas" data-canvas="hro-hist"></canvas>
+                </div>
+              </div>
+            </section>
+
+            <!-- Tab 3: DCF vs ST21 vs True B-Field Diagnostics -->
+            <section class="dustpol-tab-pane" data-pane="dcf_st21">
+              <div class="dustpol-grid-2">
+                <div class="dustpol-panel-card">
+                  <div class="dustpol-panel-head">
+                    <span class="dustpol-card-title">${formatMathHtml('Magnetic Field Strength: $B_{\\rm DCF}$ vs. $B_{\\rm ST21}$ vs. True $|B_{\\rm 3D}|$')}</span>
+                  </div>
+                  <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
+                    <canvas class="dustpol-canvas" data-canvas="dcf-comp"></canvas>
+                  </div>
+                </div>
+                <div class="dustpol-panel-card">
+                  <div class="dustpol-panel-head">
+                    <span class="dustpol-card-title">${formatMathHtml('Estimator Accuracy Ratio $B_{\\rm est} / |B_{\\rm true}|$ vs. Density Shell')}</span>
+                  </div>
+                  <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
+                    <canvas class="dustpol-canvas" data-canvas="dcf-ratio"></canvas>
+                  </div>
+                </div>
+              </div>
+              <div class="dustpol-table-wrap">
+                <table class="dustpol-table" aria-label="DCF and ST21 density shell comparison">
+                  <thead>
+                    <tr>
+                      <th>Density Shell</th>
+                      <th>${formatMathHtml('$\\log_{10} n_H$')}</th>
+                      <th>${formatMathHtml('$\\delta\\phi$ (deg)')}</th>
+                      <th>${formatMathHtml('$B_{\\rm DCF}$ ($\\mu$G)')}</th>
+                      <th>${formatMathHtml('$B_{\\rm ST21}$ ($\\mu$G)')}</th>
+                      <th>${formatMathHtml('$|B_{\\rm true}|$ ($\\mu$G)')}</th>
+                      <th>${formatMathHtml('$B_{\\rm DCF}/B_{\\rm true}$')}</th>
+                      <th>${formatMathHtml('$B_{\\rm ST21}/B_{\\rm true}$')}</th>
+                      <th>${formatMathHtml('$\\mu_\\Phi / \\mu_{\\rm crit}$')}</th>
+                    </tr>
+                  </thead>
+                  <tbody data-slot="dcf-table-body"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <!-- Tab 4: Zeeman B_LOS - n_H Crutcher+12 Plane -->
+            <section class="dustpol-tab-pane" data-pane="zeeman">
+              <div class="dustpol-panel-card">
+                <div class="dustpol-panel-head">
+                  <span class="dustpol-card-title">${formatMathHtml('Zeeman $|B_{\\rm LOS}|$ vs. $n_H$ Crutcher (2012) Scaling ($B_{\\max} \\propto n_H^{0.65}$ above $n_0 = 300\\,\\mathrm{cm}^{-3}$)')}</span>
+                </div>
+                <div class="dustpol-canvas-wrap dustpol-plot-zeeman-wrap">
+                  <canvas class="dustpol-canvas" data-canvas="zeeman-plane"></canvas>
+                </div>
+              </div>
+              <div class="dustpol-table-wrap">
+                <table class="dustpol-table" aria-label="Observatory polarimetric benchmarks">
+                  <thead>
+                    <tr>
+                      <th>Object</th>
+                      <th>Observatory</th>
+                      <th>Band</th>
+                      <th>${formatMathHtml('$\\log_{10} N_H$')}</th>
+                      <th>${formatMathHtml('$p$ (%)')}</th>
+                      <th>${formatMathHtml('$B_{\\rm POS}$ ($\\mu$G)')}</th>
+                      <th>${formatMathHtml('$\\xi_{\\rm HRO}$')}</th>
+                      <th>Reference</th>
+                    </tr>
+                  </thead>
+                  <tbody data-slot="bench-table-body"></tbody>
+                </table>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+    `;
+
+    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
+    this.bandSelect = this.el.querySelector('[data-slot="band-select"]')!;
+    this.axisSelect = this.el.querySelector('[data-slot="axis-select"]')!;
+    this.layerSelect = this.el.querySelector('[data-slot="layer-select"]')!;
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
+    this.hoverReadoutEl = this.el.querySelector('[data-slot="hover-readout"]')!;
+    this.dcfTableBodyEl = this.el.querySelector('[data-slot="dcf-table-body"]')!;
+    this.benchTableBodyEl = this.el.querySelector('[data-slot="bench-table-body"]')!;
+
+    this.mainMapCanvas = this.el.querySelector('[data-canvas="main-map"]')!;
+    this.stokesQCanvas = this.el.querySelector('[data-canvas="stokes-q"]')!;
+    this.stokesUCanvas = this.el.querySelector('[data-canvas="stokes-u"]')!;
+    this.hroXiCanvas = this.el.querySelector('[data-canvas="hro-xi"]')!;
+    this.ratDepolCanvas = this.el.querySelector('[data-canvas="rat-depol"]')!;
+    this.hroHistCanvas = this.el.querySelector('[data-canvas="hro-hist"]')!;
+    this.dcfCompCanvas = this.el.querySelector('[data-canvas="dcf-comp"]')!;
+    this.dcfRatioCanvas = this.el.querySelector('[data-canvas="dcf-ratio"]')!;
+    this.zeemanPlaneCanvas = this.el.querySelector('[data-canvas="zeeman-plane"]')!;
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) {
+        this.close();
+        return;
+      }
+      const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-action], [data-tab]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const tab = btn.dataset.tab as DustPolTabId | undefined;
+      if (action === 'close') {
+        this.close();
+      } else if (action === 'export-csv') {
+        void this.handleExport('csv');
+      } else if (action === 'export-latex') {
+        void this.handleExport('latex');
+      } else if (action === 'export-bibtex') {
+        void this.handleExport('bibtex');
+      } else if (tab) {
+        uisfx.play('select');
+        this.activeTab = tab;
+        this.syncTabButtons();
+        requestAnimationFrame(() => this.redrawActiveTab());
+      }
+    });
+
+    this.presetSelect.addEventListener('change', () => {
+      const next = this.presetSelect.value as DustPolPresetId;
+      this.preset = next;
+      const def = PRESET_DEFAULTS[next];
+      if (def) {
+        this.band = def.band;
+        this.p0Intrinsic = def.p0;
+        this.alphaRat = def.alphaRat;
+        this.tDustK = def.tDust;
+        this.sigmaVKms = def.sigmaV;
+        this.alfvenMach = def.alfvenMach;
+        this.inclinationDeg = def.inclination;
+        this.syncControlsFromState();
+      }
+      uisfx.play('select');
+      this.scheduleFetch();
+    });
+
+    this.bandSelect.addEventListener('change', () => {
+      this.band = this.bandSelect.value as DustPolBandId;
+      uisfx.play('select');
+      this.scheduleFetch();
+    });
+
+    this.axisSelect.addEventListener('change', () => {
+      this.axis = this.axisSelect.value as DustPolAxisId;
+      uisfx.play('select');
+      this.scheduleFetch();
+    });
+
+    this.layerSelect.addEventListener('change', () => {
+      this.mapLayer = this.layerSelect.value as DustPolMapLayer;
+      uisfx.play('select');
+      this.redrawActiveTab();
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('input[data-param]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.param;
+        const val = parseFloat(inp.value);
+        if (!Number.isFinite(val)) return;
+        if (key === 'p0') this.p0Intrinsic = val;
+        else if (key === 'alpha') this.alphaRat = val;
+        else if (key === 'td') this.tDustK = val;
+        else if (key === 'sigmav') this.sigmaVKms = val;
+        else if (key === 'ma') this.alfvenMach = val;
+        else if (key === 'inc') this.inclinationDeg = val;
+        this.syncSliderLabels();
+        this.scheduleFetch();
+      });
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('input[data-toggle]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const key = chk.dataset.toggle;
+        if (key === 'drapery') this.showDrapery = chk.checked;
+        else if (key === 'vectors') this.showVectors = chk.checked;
+        else if (key === 'contours') this.showContours = chk.checked;
+        else if (key === 'benchmarks') this.showBenchmarks = chk.checked;
+        this.redrawActiveTab();
+      });
+    });
+
+    // Interactive pixel hover inspection on main Stokes/drapery map
+    this.mainMapCanvas.addEventListener('mousemove', (e) => {
+      if (!this.synthData) return;
+      const rect = this.mainMapCanvas.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const padL = 52;
+      const padR = 72;
+      const padT = 18;
+      const padB = 34;
+      const plotW = rect.width - padL - padR;
+      const plotH = rect.height - padT - padB;
+      const side = Math.min(plotW, plotH);
+      const ox = padL + (plotW - side) * 0.5;
+      const oy = padT + (plotH - side) * 0.5;
+      const u = (px - ox) / side;
+      const v = 1 - (py - oy) / side;
+      if (u >= 0 && u <= 1 && v >= 0 && v <= 1) {
+        const n = this.synthData.map_size;
+        const ix = Math.min(n - 1, Math.max(0, Math.floor(u * n)));
+        const iy = Math.min(n - 1, Math.max(0, Math.floor(v * n)));
+        this.hoverPixel = { ix, iy };
+        this.updateHoverReadout();
+      } else if (this.hoverPixel) {
+        this.hoverPixel = null;
+        this.updateHoverReadout();
+      }
+    });
+
+    this.mainMapCanvas.addEventListener('mouseleave', () => {
+      if (this.hoverPixel) {
+        this.hoverPixel = null;
+        this.updateHoverReadout();
+      }
+    });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.openFlag) this.redrawActiveTab();
+      });
+      this.resizeObserver.observe(this.el);
+    }
+  }
+
+  private syncControlsFromState(): void {
+    this.bandSelect.value = this.band;
+    const setInp = (param: string, val: number) => {
+      const el = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
+      if (el) el.value = String(val);
+    };
+    setInp('p0', this.p0Intrinsic);
+    setInp('alpha', this.alphaRat);
+    setInp('td', this.tDustK);
+    setInp('sigmav', this.sigmaVKms);
+    setInp('ma', this.alfvenMach);
+    setInp('inc', this.inclinationDeg);
+    this.syncSliderLabels();
+  }
+
+  private syncSliderLabels(): void {
+    const setHtml = (slot: string, html: string) => {
+      const el = this.el.querySelector(`[data-val="${slot}"]`);
+      if (el) el.innerHTML = html;
+    };
+    setHtml('p0', `${(this.p0Intrinsic * 100).toFixed(1)}%`);
+    setHtml('alpha', this.alphaRat.toFixed(2));
+    setHtml('td', `${this.tDustK.toFixed(1)} K`);
+    setHtml('sigmav', `${this.sigmaVKms.toFixed(2)} km s<sup>&minus;1</sup>`);
+    setHtml('ma', this.alfvenMach.toFixed(2));
+    setHtml('inc', `${Math.round(this.inclinationDeg)}&deg;`);
+  }
+
+  private syncTabButtons(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      const active = btn.dataset.tab === this.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
+      pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
+    });
+  }
+
+  private buildRequestPayload() {
+    return {
+      preset: this.preset,
+      band: this.band,
+      axis: this.axis,
+      map_size: 80,
+      los_steps: 24,
+      p0_intrinsic: this.p0Intrinsic,
+      alpha_rat: this.alphaRat,
+      t_dust_k: this.tDustK,
+      sigma_v_kms: this.sigmaVKms,
+      alfven_mach: this.alfvenMach,
+      inclination_deg: this.inclinationDeg,
+    };
+  }
+
+  private scheduleFetch(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+    }
+    this.fetchTimer = window.setTimeout(() => {
+      this.fetchTimer = null;
+      void this.refreshAll(false);
+    }, 110);
+  }
+
+  private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    const seq = ++this.reqSeq;
+    this.statusEl.textContent = 'Synthesizing Stokes & HRO...';
+    const payload = JSON.stringify(this.buildRequestPayload());
+
+    try {
+      const jobs: Promise<Response>[] = [
+        fetch(`${API_BASE}/api/dust-pol/synthesize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }),
+        fetch(`${API_BASE}/api/dust-pol/hro-dcf`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }),
+      ];
+      if (loadBenchmarks || !this.benchmarks) {
+        jobs.push(fetch(`${API_BASE}/api/dust-pol/benchmarks`));
+      }
+
+      const responses = await Promise.all(jobs);
+      if (seq !== this.reqSeq) return;
+
+      if (!responses[0].ok || !responses[1].ok) {
+        throw new Error(`HTTP ${responses[0].status} / ${responses[1].status}`);
+      }
+
+      const synth: DustPolSynthResult = await responses[0].json();
+      const hroDcf: HroDcfAnalysisResult = await responses[1].json();
+      if (responses[2]?.ok) {
+        this.benchmarks = await responses[2].json();
+      }
+      if (seq !== this.reqSeq) return;
+
+      this.synthData = synth;
+      this.hroDcfData = hroDcf;
+
+      const totalMs = synth.elapsed_ms + hroDcf.elapsed_ms;
+      this.statusEl.textContent = `${synth.band_label.split('(')[0].trim()} | ${synth.map_size}x${synth.map_size} | ${totalMs.toFixed(0)} ms`;
+
+      const noteEl = this.el.querySelector('[data-slot="source-note"]');
+      if (noteEl) {
+        noteEl.textContent = synth.source_note;
+      }
+
+      this.renderKpis();
+      this.renderTables();
+      this.updateHoverReadout();
+      this.redrawActiveTab();
+    } catch (err) {
+      if (seq !== this.reqSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Error: ${msg}`;
+      this.opts.onNotify?.('Dust Polarization API error', msg);
+    }
+  }
+
+  private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/dust-pol/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          format,
+          params: this.buildRequestPayload(),
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data: { filename: string; content: string } = await resp.json();
+      const mime =
+        format === 'csv'
+          ? 'text/csv;charset=utf-8'
+          : 'text/plain;charset=utf-8';
+      downloadTextFile(data.filename, data.content, mime);
+      uisfx.play('select');
+      this.opts.onNotify?.(`Exported ${data.filename}`, `Format: ${format.toUpperCase()}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('Export failed', msg);
+    }
+  }
+
+  private renderKpis(): void {
+    const s = this.synthData;
+    const h = this.hroDcfData;
+    if (!s || !h) return;
+
+    const kpis: Array<{ label: string; value: string; sub: string; tone?: string }> = [
+      {
+        label: formatMathHtml('Median Pol. $p$'),
+        value: `${s.pol_frac_median_pct.toFixed(2)}%`,
+        sub: formatMathHtml(`Max ${s.pol_frac_max_pct.toFixed(1)}% | $\\alpha_{\\rm fit} = ${h.fitted_alpha_rat.toFixed(2)}$`),
+        tone: 'gold',
+      },
+      {
+        label: formatMathHtml('HRO $\\xi$ Transition'),
+        value: formatMathHtml(`$10^{${h.transition_log10_nh.toFixed(2)}}$ cm$^{-2}$`),
+        sub: formatMathHtml(`Low $N_H$: ${h.xi_low_nh >= 0 ? '+' : ''}${h.xi_low_nh.toFixed(2)} | High $N_H$: ${h.xi_high_nh >= 0 ? '+' : ''}${h.xi_high_nh.toFixed(2)}`),
+        tone: h.xi_low_nh > h.xi_high_nh ? 'emerald' : 'cyan',
+      },
+      {
+        label: formatMathHtml('$B_{\\rm DCF}$ (Classical)'),
+        value: `${fmtCompact(h.global_b_dcf_ug, 1)} \u03bcG`,
+        sub: formatMathHtml(`$B_{\\rm DCF}/B_{\\rm true} = ${h.global_dcf_ratio.toFixed(2)}$ ($\\delta\\phi = ${h.global_delta_phi_deg.toFixed(1)}\u00b0$)`),
+        tone: 'cyan',
+      },
+      {
+        label: formatMathHtml('$B_{\\rm ST21}$ (Skalidis+21)'),
+        value: `${fmtCompact(h.global_b_st21_ug, 1)} \u03bcG`,
+        sub: formatMathHtml(`$B_{\\rm ST21}/B_{\\rm true} = ${h.global_st21_ratio.toFixed(2)}$ | True ${fmtCompact(h.global_b_true_3d_ug, 1)} $\\mu$G`),
+        tone: 'emerald',
+      },
+      {
+        label: formatMathHtml('Zeeman $|B_{\\rm LOS}|_{\\max}$'),
+        value: `${fmtCompact(s.b_los_abs_max_ug, 1)} \u03bcG`,
+        sub: formatMathHtml(`$M_A = ${h.global_alfven_mach.toFixed(2)}$ | $\\mu_\\Phi/\\mu_{\\rm crit} = ${h.global_mass_to_flux_crit.toFixed(2)}$`),
+        tone: 'violet',
+      },
+    ];
+
+    this.kpiStripEl.innerHTML = kpis
+      .map(
+        (k) => `
+        <div class="dustpol-kpi-card dustpol-kpi-${k.tone ?? 'gold'}">
+          <div class="dustpol-kpi-label">${k.label}</div>
+          <div class="dustpol-kpi-value mono">${k.value}</div>
+          <div class="dustpol-kpi-sub">${k.sub}</div>
+        </div>
+      `,
+      )
+      .join('');
+
+    const qBadge = this.el.querySelector('[data-slot="q-badge"]');
+    const uBadge = this.el.querySelector('[data-slot="u-badge"]');
+    if (qBadge) qBadge.textContent = `\u00b1${fmtCompact(s.q_abs_max_mjy_sr, 2)} MJy/sr`;
+    if (uBadge) uBadge.textContent = `\u00b1${fmtCompact(s.u_abs_max_mjy_sr, 2)} MJy/sr`;
+  }
+
+  private renderTables(): void {
+    if (this.hroDcfData) {
+      const rows = this.hroDcfData.dcf_shells
+        .map(
+          (sh) => `
+          <tr>
+            <td><strong>${escapeHtml(sh.label)}</strong></td>
+            <td class="mono">${sh.log10_nh_cm3.toFixed(2)}</td>
+            <td class="mono">${sh.delta_phi_deg.toFixed(1)}</td>
+            <td class="mono">${fmtCompact(sh.b_dcf_ug, 1)}</td>
+            <td class="mono">${fmtCompact(sh.b_st21_ug, 1)}</td>
+            <td class="mono"><strong>${fmtCompact(sh.b_true_3d_ug, 1)}</strong></td>
+            <td class="mono">${sh.dcf_to_true_ratio.toFixed(2)}x</td>
+            <td class="mono">${sh.st21_to_true_ratio.toFixed(2)}x</td>
+            <td class="mono">${sh.mass_to_flux_crit.toFixed(2)}</td>
+          </tr>
+        `,
+        )
+        .join('');
+      this.dcfTableBodyEl.innerHTML = rows;
+    }
+
+    if (this.benchmarks) {
+      const brows = this.benchmarks.polarimetric_benchmarks
+        .map(
+          (b) => `
+          <tr>
+            <td><strong>${escapeHtml(b.object)}</strong></td>
+            <td>${escapeHtml(b.observatory)}</td>
+            <td class="mono">${escapeHtml(b.band)}</td>
+            <td class="mono">${b.log10_nh_cm2.toFixed(2)}</td>
+            <td class="mono">${b.pol_frac_pct.toFixed(1)}%</td>
+            <td class="mono">${fmtCompact(b.b_pos_ug, 0)}</td>
+            <td class="mono">${b.xi_hro >= 0 ? '+' : ''}${b.xi_hro.toFixed(2)}</td>
+            <td>${escapeHtml(b.citation)}</td>
+          </tr>
+        `,
+        )
+        .join('');
+      this.benchTableBodyEl.innerHTML = brows;
+    }
+  }
+
+  private updateHoverReadout(): void {
+    const s = this.synthData;
+    if (!s) return;
+    if (!this.hoverPixel) {
+      this.hoverReadoutEl.innerHTML = formatMathHtml(
+        `${s.band_label} | Box ${s.box_size_pc.toFixed(2)} pc | Hover map to inspect pixel`,
+      );
+      return;
+    }
+    const { ix, iy } = this.hoverPixel;
+    const idx = iy * s.map_size + ix;
+    const iVal = s.stokes_i_mjy_sr[idx];
+    const pPct = s.pol_frac[idx] * 100;
+    const tb = s.theta_b_deg[idx];
+    const lnh = s.log10_nh_cm2[idx];
+    const blos = s.b_los_ug[idx];
+    this.hoverReadoutEl.innerHTML = formatMathHtml(
+      `$I=${fmtCompact(iVal, 1)}$ | $p=${pPct.toFixed(1)}\\%$ | $\\theta_B=${tb.toFixed(0)}^\\circ$ | $\\log N_H=${lnh.toFixed(2)}$ | $B_{\\rm LOS}=${blos >= 0 ? '+' : ''}${fmtCompact(blos, 1)}\\,\\mu$G`,
+    );
+  }
+
+  private redrawActiveTab(): void {
+    if (!this.openFlag) return;
+    if (this.activeTab === 'stokes') {
+      this.drawMainStokesMap();
+      this.drawMiniStokesCanvas(this.stokesQCanvas, 'Q');
+      this.drawMiniStokesCanvas(this.stokesUCanvas, 'U');
+    } else if (this.activeTab === 'hro_rat') {
+      this.drawHroXiPlot();
+      this.drawRatDepolPlot();
+      this.drawHroAngleHist();
+    } else if (this.activeTab === 'dcf_st21') {
+      this.drawDcfComparisonPlot();
+      this.drawDcfRatioPlot();
+    } else if (this.activeTab === 'zeeman') {
+      this.drawZeemanCrutcherPlane();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 1: Stokes I / Q / U & Planck LIC Drapery Map
+  // -------------------------------------------------------------------------
+
+  private drawMainStokesMap(): void {
+    const setup = setupHiDpiCanvas(this.mainMapCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const s = this.synthData;
+
+    ctx.fillStyle = th.bg;
+    ctx.fillRect(0, 0, w, h);
+    if (!s) return;
+
+    const n = s.map_size;
+    const padL = 52;
+    const padR = 72;
+    const padT = 18;
+    const padB = 34;
+    const plotW = Math.max(80, w - padL - padR);
+    const plotH = Math.max(80, h - padT - padB);
+    const side = Math.min(plotW, plotH);
+    const ox = padL + (plotW - side) * 0.5;
+    const oy = padT + (plotH - side) * 0.5;
+
+    const cvd = store.get().colorblindSafe;
+    const divCmap = th.isLight ? CMAP_DIVERGING_LIGHT : CMAP_DIVERGING_DARK;
+    const seqCmap = cvd ? CMAP_CIVIDIS : CMAP_INFERNO;
+
+    let minVal = 0;
+    let maxVal = 1;
+    let isDiverging = false;
+    let cbLabel = 'log10 I_nu [MJy/sr]';
+    const layerVals = new Float64Array(n * n);
+
+    if (this.mapLayer === 'stokes_i') {
+      const lo = Math.log10(Math.max(s.i_min_pos_mjy_sr, s.i_max_mjy_sr * 1e-4, 1e-6));
+      const hi = Math.log10(Math.max(s.i_max_mjy_sr, 1e-5));
+      minVal = lo;
+      maxVal = hi;
+      cbLabel = 'log_10 I_ν [MJy sr^-1]';
+      for (let i = 0; i < n * n; i++) {
+        layerVals[i] = Math.log10(Math.max(s.stokes_i_mjy_sr[i], Math.pow(10, lo)));
+      }
+    } else if (this.mapLayer === 'nh_col') {
+      minVal = s.log10_nh_min;
+      maxVal = s.log10_nh_max;
+      cbLabel = 'log_10 N_H [cm^-2]';
+      for (let i = 0; i < n * n; i++) layerVals[i] = s.log10_nh_cm2[i];
+    } else if (this.mapLayer === 'pol_frac') {
+      minVal = 0;
+      maxVal = Math.max(5, s.pol_frac_max_pct);
+      cbLabel = 'p [%]';
+      for (let i = 0; i < n * n; i++) layerVals[i] = s.pol_frac[i] * 100;
+    } else if (this.mapLayer === 'stokes_q') {
+      isDiverging = true;
+      const m = Math.max(s.q_abs_max_mjy_sr, 1e-4);
+      minVal = -m;
+      maxVal = m;
+      cbLabel = 'Stokes Q [MJy sr^-1]';
+      for (let i = 0; i < n * n; i++) layerVals[i] = s.stokes_q_mjy_sr[i];
+    } else if (this.mapLayer === 'stokes_u') {
+      isDiverging = true;
+      const m = Math.max(s.u_abs_max_mjy_sr, 1e-4);
+      minVal = -m;
+      maxVal = m;
+      cbLabel = 'Stokes U [MJy sr^-1]';
+      for (let i = 0; i < n * n; i++) layerVals[i] = s.stokes_u_mjy_sr[i];
+    } else {
+      isDiverging = true;
+      const m = Math.max(s.b_los_abs_max_ug, 1);
+      minVal = -m;
+      maxVal = m;
+      cbLabel = 'B_LOS [μG]';
+      for (let i = 0; i < n * n; i++) layerVals[i] = s.b_los_ug[i];
+    }
+
+    const span = Math.max(maxVal - minVal, 1e-9);
+    const off = document.createElement('canvas');
+    off.width = n;
+    off.height = n;
+    const octx = off.getContext('2d');
+    if (octx) {
+      const img = octx.createImageData(n, n);
+      const data = img.data;
+      const cmap = isDiverging ? divCmap : seqCmap;
+      for (let iy = 0; iy < n; iy++) {
+        const flipY = n - 1 - iy;
+        for (let ix = 0; ix < n; ix++) {
+          const srcIdx = iy * n + ix;
+          const t = (layerVals[srcIdx] - minVal) / span;
+          let [r, g, b] = sampleRgb(cmap, t);
+          if (this.showDrapery) {
+            const lic = s.lic_drapery[srcIdx] ?? 0.5;
+            const mod = 0.72 + 0.54 * lic;
+            r = Math.min(255, Math.round(r * mod));
+            g = Math.min(255, Math.round(g * mod));
+            b = Math.min(255, Math.round(b * mod));
+          }
+          const dst = (flipY * n + ix) * 4;
+          data[dst] = r;
+          data[dst + 1] = g;
+          data[dst + 2] = b;
+          data[dst + 3] = 255;
+        }
+      }
+      octx.putImageData(img, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(off, ox, oy, side, side);
+    }
+
+    // Column-density contours
+    if (this.showContours) {
+      const nhSpan = Math.max(s.log10_nh_max - s.log10_nh_min, 0.2);
+      const levels = [0.35, 0.58, 0.78].map((f) => s.log10_nh_min + f * nhSpan);
+      ctx.save();
+      ctx.strokeStyle = th.isLight ? 'rgba(15, 20, 30, 0.36)' : 'rgba(255, 255, 255, 0.32)';
+      ctx.lineWidth = 0.9;
+      const cellPx = side / n;
+      for (const lvl of levels) {
+        ctx.beginPath();
+        for (let iy = 0; iy < n - 1; iy++) {
+          for (let ix = 0; ix < n - 1; ix++) {
+            const v00 = s.log10_nh_cm2[iy * n + ix];
+            const v10 = s.log10_nh_cm2[iy * n + ix + 1];
+            const v01 = s.log10_nh_cm2[(iy + 1) * n + ix];
+            const crossX = (v00 < lvl) !== (v10 < lvl);
+            const crossY = (v00 < lvl) !== (v01 < lvl);
+            if (crossX && crossY) {
+              const px = ox + (ix + 0.5) * cellPx;
+              const py = oy + side - (iy + 0.5) * cellPx;
+              ctx.moveTo(px - cellPx * 0.35, py);
+              ctx.lineTo(px + cellPx * 0.35, py);
+            }
+          }
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // B_POS polarization half-vector whiskers (chi + pi/2)
+    if (this.showVectors) {
+      const stride = Math.max(4, Math.floor(n / 18));
+      const cellPx = side / n;
+      const halfLen = cellPx * stride * 0.36;
+      ctx.save();
+      ctx.lineCap = 'round';
+      for (let iy = Math.floor(stride / 2); iy < n; iy += stride) {
+        for (let ix = Math.floor(stride / 2); ix < n; ix += stride) {
+          const idx = iy * n + ix;
+          const tb = (s.theta_b_deg[idx] * Math.PI) / 180;
+          const pNorm = Math.min(1, s.pol_frac[idx] / Math.max(s.p0_intrinsic, 0.05));
+          const len = halfLen * (0.45 + 0.55 * pNorm);
+          const cx = ox + (ix + 0.5) * cellPx;
+          const cy = oy + side - (iy + 0.5) * cellPx;
+          const dx = Math.cos(tb) * len;
+          const dy = -Math.sin(tb) * len;
+
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(cx - dx, cy - dy);
+          ctx.lineTo(cx + dx, cy + dy);
+          ctx.stroke();
+
+          ctx.strokeStyle = th.isLight ? '#fffdf5' : '#f8fafc';
+          ctx.lineWidth = 1.15;
+          ctx.beginPath();
+          ctx.moveTo(cx - dx, cy - dy);
+          ctx.lineTo(cx + dx, cy + dy);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Frame border & physical parsec axes
+    ctx.strokeStyle = th.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(ox, oy, side, side);
+
+    const halfPc = 0.5 * s.box_size_pc;
+    ctx.fillStyle = th.textSec;
+    ctx.font = `10px ${UI_MONO}`;
+    const ticks = [-1, -0.5, 0, 0.5, 1];
+    for (const frac of ticks) {
+      const tx = ox + (0.5 + 0.5 * frac) * side;
+      const ty = oy + (0.5 - 0.5 * frac) * side;
+      const val = frac * halfPc;
+      const lbl = Math.abs(halfPc) >= 50 ? val.toFixed(0) : val.toFixed(2);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(lbl, tx, oy + side + 5);
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lbl, ox - 6, ty);
+    }
+
+    ctx.fillStyle = th.text;
+    ctx.font = `11px ${UI_SANS}`;
+    drawMathText(ctx, 'Δx [pc]', ox + side * 0.5, oy + side + 20, {
+      align: 'center',
+      baseline: 'top',
+    });
+    ctx.save();
+    ctx.translate(14, oy + side * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'Δy [pc]', 0, 0, { align: 'center', baseline: 'top' });
+    ctx.restore();
+
+    // Vertical colorbar
+    const cbX = ox + side + 12;
+    const cbW = 12;
+    const cmap = isDiverging ? divCmap : seqCmap;
+    for (let row = 0; row < Math.floor(side); row++) {
+      const t = 1 - row / Math.max(1, side - 1);
+      const [r, g, b] = sampleRgb(cmap, t);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(cbX, oy + row, cbW, 1.5);
+    }
+    ctx.strokeStyle = th.border;
+    ctx.strokeRect(cbX, oy, cbW, side);
+
+    ctx.fillStyle = th.textSec;
+    ctx.font = `9.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(fmtCompact(maxVal, 1), cbX + cbW + 4, oy);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(fmtCompact(0.5 * (minVal + maxVal), 1), cbX + cbW + 4, oy + side * 0.5);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(fmtCompact(minVal, 1), cbX + cbW + 4, oy + side);
+
+    ctx.save();
+    ctx.translate(w - 10, oy + side * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = th.text;
+    ctx.font = `10px ${UI_SANS}`;
+    drawMathText(ctx, cbLabel, 0, 0, { align: 'center', baseline: 'bottom' });
+    ctx.restore();
+  }
+
+  private drawMiniStokesCanvas(canvas: HTMLCanvasElement, kind: 'Q' | 'U'): void {
+    const setup = setupHiDpiCanvas(canvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const s = this.synthData;
+
+    ctx.fillStyle = th.bg;
+    ctx.fillRect(0, 0, w, h);
+    if (!s) return;
+
+    const n = s.map_size;
+    const pad = 10;
+    const side = Math.min(w - 2 * pad, h - 2 * pad);
+    const ox = (w - side) * 0.5;
+    const oy = (h - side) * 0.5;
+    const vals = kind === 'Q' ? s.stokes_q_mjy_sr : s.stokes_u_mjy_sr;
+    const maxAbs = Math.max(kind === 'Q' ? s.q_abs_max_mjy_sr : s.u_abs_max_mjy_sr, 1e-4);
+    const cmap = th.isLight ? CMAP_DIVERGING_LIGHT : CMAP_DIVERGING_DARK;
+
+    const off = document.createElement('canvas');
+    off.width = n;
+    off.height = n;
+    const octx = off.getContext('2d');
+    if (octx) {
+      const img = octx.createImageData(n, n);
+      const data = img.data;
+      for (let iy = 0; iy < n; iy++) {
+        const fy = n - 1 - iy;
+        for (let ix = 0; ix < n; ix++) {
+          const t = 0.5 + 0.5 * (vals[iy * n + ix] / maxAbs);
+          const [r, g, b] = sampleRgb(cmap, t);
+          const dst = (fy * n + ix) * 4;
+          data[dst] = r;
+          data[dst + 1] = g;
+          data[dst + 2] = b;
+          data[dst + 3] = 255;
+        }
+      }
+      octx.putImageData(img, 0, 0);
+      ctx.drawImage(off, ox, oy, side, side);
+    }
+
+    ctx.strokeStyle = th.border;
+    ctx.strokeRect(ox, oy, side, side);
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 2: HRO xi(N_H), RAT Depolarization p(N_H) & Angular Histogram
+  // -------------------------------------------------------------------------
+
+  private drawHroXiPlot(): void {
+    const setup = setupHiDpiCanvas(this.hroXiCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const d = this.hroDcfData;
+
+    ctx.fillStyle = th.panelBg;
+    ctx.fillRect(0, 0, w, h);
+    if (!d || d.hro_bins.length === 0) return;
+
+    const padL = 52;
+    const padR = 16;
+    const padT = 18;
+    const padB = 38;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const xMin = Math.min(20.6, d.hro_bins[0].log10_nh_center - 0.15);
+    const xMax = Math.max(23.5, d.hro_bins[d.hro_bins.length - 1].log10_nh_center + 0.15);
+    const yMin = -1.0;
+    const yMax = 1.0;
+    const toX = (x: number) => padL + ((x - xMin) / Math.max(xMax - xMin, 0.2)) * pw;
+    const toY = (y: number) => padT + ((yMax - y) / (yMax - yMin)) * ph;
+
+    // Parallel (xi > 0) vs Perpendicular (xi < 0) shaded bands
+    const yZero = toY(0);
+    ctx.fillStyle = th.emeraldSoft;
+    ctx.fillRect(padL, padT, pw, yZero - padT);
+    ctx.fillStyle = th.roseSoft;
+    ctx.fillRect(padL, yZero, pw, padT + ph - yZero);
+
+    // Gridlines
+    ctx.strokeStyle = th.grid;
+    ctx.lineWidth = 1;
+    for (const yv of [-0.75, -0.5, -0.25, 0.25, 0.5, 0.75]) {
+      const py = toY(yv);
+      ctx.beginPath();
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + pw, py);
+      ctx.stroke();
+    }
+
+    // Zero line
+    ctx.strokeStyle = th.border;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, yZero);
+    ctx.lineTo(padL + pw, yZero);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Planck XXXV canonical transition vertical marker at log10(N_H) = 21.7
+    if (21.7 >= xMin && 21.7 <= xMax) {
+      const tx = toX(21.7);
+      ctx.strokeStyle = th.gold;
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(tx, padT);
+      ctx.lineTo(tx, padT + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = th.gold;
+      ctx.font = `10px ${UI_SANS}`;
+      drawMathText(ctx, 'Planck XXXV: N_H = 10^21.7', tx + 5, padT + 26, { align: 'left', baseline: 'top' });
+    }
+
+    // Regime labels
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.fillStyle = th.emerald;
+    drawMathText(ctx, 'Parallel (B_POS ∥ iso-N_H, ξ > 0)', padL + 8, padT + 8, {
+      align: 'left',
+      baseline: 'top',
+    });
+    ctx.fillStyle = th.rose;
+    drawMathText(ctx, 'Perpendicular (B_POS ⊥ iso-N_H, ξ < 0)', padL + 8, padT + ph - 8, {
+      align: 'left',
+      baseline: 'bottom',
+    });
+
+    // Benchmarks overlay
+    if (this.showBenchmarks && this.benchmarks) {
+      for (const b of this.benchmarks.polarimetric_benchmarks) {
+        if (b.log10_nh_cm2 < xMin || b.log10_nh_cm2 > xMax) continue;
+        const bx = toX(b.log10_nh_cm2);
+        const by = toY(b.xi_hro);
+        ctx.fillStyle = th.violet;
+        ctx.beginPath();
+        ctx.arc(bx, by, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = th.panelBg;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+
+    // Model xi(N_H) curve + error bars
+    ctx.strokeStyle = th.cyan;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    d.hro_bins.forEach((b, i) => {
+      const px = toX(b.log10_nh_center);
+      const py = toY(b.xi);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    for (const b of d.hro_bins) {
+      const px = toX(b.log10_nh_center);
+      const py = toY(b.xi);
+      const yLo = toY(Math.max(-1, b.xi - b.xi_err));
+      const yHi = toY(Math.min(1, b.xi + b.xi_err));
+      ctx.strokeStyle = th.cyan;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(px, yLo);
+      ctx.lineTo(px, yHi);
+      ctx.stroke();
+
+      ctx.fillStyle = th.cyan;
+      ctx.beginPath();
+      ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Axes & ticks
+    ctx.strokeStyle = th.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = th.textSec;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let x = Math.ceil(xMin * 2) / 2; x <= xMax; x += 0.5) {
+      const px = toX(x);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(x.toFixed(1), px, padT + ph + 5);
+    }
+    for (const yv of [-1, -0.5, 0, 0.5, 1]) {
+      const py = toY(yv);
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(yv.toFixed(1), padL - 6, py);
+    }
+
+    ctx.fillStyle = th.text;
+    ctx.font = `11px ${UI_SANS}`;
+    drawMathText(ctx, 'log_10(N_H / cm^-2)', padL + pw * 0.5, h - 6, {
+      align: 'center',
+      baseline: 'bottom',
+    });
+    ctx.save();
+    ctx.translate(14, padT + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'HRO ξ(N_H)', 0, 0, { align: 'center', baseline: 'top' });
+    ctx.restore();
+  }
+
+  private drawRatDepolPlot(): void {
+    const setup = setupHiDpiCanvas(this.ratDepolCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const d = this.hroDcfData;
+
+    ctx.fillStyle = th.panelBg;
+    ctx.fillRect(0, 0, w, h);
+    if (!d || d.hro_bins.length === 0) return;
+
+    const padL = 52;
+    const padR = 16;
+    const padT = 18;
+    const padB = 38;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const xMin = Math.min(20.6, d.hro_bins[0].log10_nh_center - 0.15);
+    const xMax = Math.max(23.5, d.hro_bins[d.hro_bins.length - 1].log10_nh_center + 0.15);
+    const yMin = -0.3; // log10(0.5%)
+    const yMax = 1.45; // log10(28%)
+    const toX = (x: number) => padL + ((x - xMin) / Math.max(xMax - xMin, 0.2)) * pw;
+    const toY = (pct: number) => {
+      const ly = Math.log10(Math.max(0.4, pct));
+      return padT + ((yMax - ly) / (yMax - yMin)) * ph;
+    };
+
+    // Grid
+    ctx.strokeStyle = th.grid;
+    ctx.lineWidth = 1;
+    for (const pv of [1, 2, 5, 10, 20]) {
+      const py = toY(pv);
+      ctx.beginPath();
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + pw, py);
+      ctx.stroke();
+    }
+
+    // 16-84% IQR shaded envelope
+    ctx.fillStyle = th.goldSoft;
+    ctx.beginPath();
+    d.hro_bins.forEach((b, i) => {
+      const px = toX(b.log10_nh_center);
+      const py = toY(b.pol_frac_p84_pct);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    for (let i = d.hro_bins.length - 1; i >= 0; i--) {
+      const b = d.hro_bins[i];
+      ctx.lineTo(toX(b.log10_nh_center), toY(b.pol_frac_p16_pct));
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // Pure RAT theoretical curve (dashed)
+    ctx.strokeStyle = th.cyan;
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    d.hro_bins.forEach((b, i) => {
+      const px = toX(b.log10_nh_center);
+      const py = toY(b.rat_model_pct);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Measured median p(N_H)
+    ctx.strokeStyle = th.gold;
+    ctx.lineWidth = 2.3;
+    ctx.beginPath();
+    d.hro_bins.forEach((b, i) => {
+      const px = toX(b.log10_nh_center);
+      const py = toY(b.pol_frac_median_pct);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    for (const b of d.hro_bins) {
+      ctx.fillStyle = th.gold;
+      ctx.beginPath();
+      ctx.arc(toX(b.log10_nh_center), toY(b.pol_frac_median_pct), 3.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Observational points
+    if (this.showBenchmarks && this.benchmarks) {
+      for (const b of this.benchmarks.polarimetric_benchmarks) {
+        if (b.log10_nh_cm2 < xMin || b.log10_nh_cm2 > xMax) continue;
+        const bx = toX(b.log10_nh_cm2);
+        const by = toY(b.pol_frac_pct);
+        ctx.fillStyle = th.violet;
+        ctx.fillRect(bx - 3.5, by - 3.5, 7, 7);
+      }
+    }
+
+    // Legend
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.fillStyle = th.gold;
+    drawMathText(ctx, 'Synthetic p(N_H) (16–84%)', padL + 8, padT + 10, {
+      align: 'left',
+      baseline: 'top',
+    });
+    ctx.fillStyle = th.cyan;
+    drawMathText(
+      ctx,
+      `Pure RAT N_H^-α_p (α_fit = ${d.fitted_alpha_rat.toFixed(2)})`,
+      padL + 8,
+      padT + 25,
+      { align: 'left', baseline: 'top' },
+    );
+
+    ctx.strokeStyle = th.border;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = th.textSec;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let x = Math.ceil(xMin * 2) / 2; x <= xMax; x += 0.5) {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(x.toFixed(1), toX(x), padT + ph + 5);
+    }
+    for (const pv of [1, 2, 5, 10, 20]) {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${pv}%`, padL - 6, toY(pv));
+    }
+
+    ctx.fillStyle = th.text;
+    ctx.font = `11px ${UI_SANS}`;
+    drawMathText(ctx, 'log_10(N_H / cm^-2)', padL + pw * 0.5, h - 6, {
+      align: 'center',
+      baseline: 'bottom',
+    });
+    ctx.save();
+    ctx.translate(14, padT + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'p [%]', 0, 0, { align: 'center', baseline: 'top' });
+    ctx.restore();
+  }
+
+  private drawHroAngleHist(): void {
+    const setup = setupHiDpiCanvas(this.hroHistCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const d = this.hroDcfData;
+
+    ctx.fillStyle = th.panelBg;
+    ctx.fillRect(0, 0, w, h);
+    if (!d || d.angle_hist.length === 0) return;
+
+    const padL = 52;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const maxPdf = Math.max(
+      0.22,
+      ...d.angle_hist.map((b) => Math.max(b.low_nh_pdf, b.high_nh_pdf)),
+    ) * 1.15;
+    const n = d.angle_hist.length;
+    const groupW = pw / n;
+
+    // Uniform isotropic reference line 1/n
+    const yIso = padT + ph * (1 - 1 / (n * maxPdf));
+    ctx.strokeStyle = th.border;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, yIso);
+    ctx.lineTo(padL + pw, yIso);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    d.angle_hist.forEach((b, i) => {
+      const gx = padL + i * groupW;
+      const bw = groupW * 0.36;
+      const hLow = (b.low_nh_pdf / maxPdf) * ph;
+      const hHigh = (b.high_nh_pdf / maxPdf) * ph;
+
+      ctx.fillStyle = th.emerald;
+      ctx.fillRect(gx + groupW * 0.12, padT + ph - hLow, bw, hLow);
+
+      ctx.fillStyle = th.rose;
+      ctx.fillRect(gx + groupW * 0.52, padT + ph - hHigh, bw, hHigh);
+
+      ctx.fillStyle = th.textSec;
+      ctx.font = `9.5px ${UI_MONO}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`${Math.round(b.phi_center_deg)}\u00b0`, gx + groupW * 0.5, padT + ph + 4);
+    });
+
+    ctx.strokeStyle = th.border;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.fillStyle = th.emerald;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Low N_H (Diffuse Striations)', padL + 8, padT + 6);
+    ctx.fillStyle = th.rose;
+    ctx.fillText('High N_H (Dense Filament)', padL + 178, padT + 6);
+
+    ctx.fillStyle = th.text;
+    ctx.font = `10.5px ${UI_SANS}`;
+    drawMathText(
+      ctx,
+      'Relative Angle φ between B_POS and iso-N_H [deg]',
+      padL + pw * 0.5,
+      h - 5,
+      { align: 'center', baseline: 'bottom' },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 3: DCF vs ST21 vs True 3D |B| Diagnostics
+  // -------------------------------------------------------------------------
+
+  private drawDcfComparisonPlot(): void {
+    const setup = setupHiDpiCanvas(this.dcfCompCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const d = this.hroDcfData;
+
+    ctx.fillStyle = th.panelBg;
+    ctx.fillRect(0, 0, w, h);
+    if (!d || d.dcf_shells.length === 0) return;
+
+    const padL = 56;
+    const padR = 16;
+    const padT = 22;
+    const padB = 38;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const xs = d.dcf_shells.map((s) => s.log10_nh_cm3);
+    const xMin = Math.min(...xs) - 0.2;
+    const xMax = Math.max(...xs) + 0.2;
+    const allB = d.dcf_shells.flatMap((s) => [s.b_dcf_ug, s.b_st21_ug, s.b_true_3d_ug, s.b_true_pos_ug]);
+    const yMin = Math.floor(Math.log10(Math.max(1, Math.min(...allB) * 0.6)) * 2) / 2;
+    const yMax = Math.ceil(Math.log10(Math.max(10, Math.max(...allB) * 1.5)) * 2) / 2;
+
+    const toX = (x: number) => padL + ((x - xMin) / Math.max(xMax - xMin, 0.3)) * pw;
+    const toY = (b: number) => {
+      const ly = Math.log10(Math.max(0.5, b));
+      return padT + ((yMax - ly) / Math.max(yMax - yMin, 0.5)) * ph;
+    };
+
+    ctx.strokeStyle = th.grid;
+    for (let ly = Math.ceil(yMin); ly <= Math.floor(yMax); ly += 1) {
+      const py = toY(Math.pow(10, ly));
+      ctx.beginPath();
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + pw, py);
+      ctx.stroke();
+    }
+
+    const drawSeries = (
+      vals: number[],
+      color: string,
+      dash: number[],
+      radius: number,
+    ) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      d.dcf_shells.forEach((s, i) => {
+        const px = toX(s.log10_nh_cm3);
+        const py = toY(vals[i]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+      d.dcf_shells.forEach((s, i) => {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(toX(s.log10_nh_cm3), toY(vals[i]), radius, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    };
+
+    drawSeries(d.dcf_shells.map((s) => s.b_true_3d_ug), th.gold, [], 4.2);
+    drawSeries(d.dcf_shells.map((s) => s.b_st21_ug), th.emerald, [], 3.6);
+    drawSeries(d.dcf_shells.map((s) => s.b_dcf_ug), th.cyan, [6, 3], 3.4);
+    drawSeries(d.dcf_shells.map((s) => s.b_true_pos_ug), th.slate, [3, 3], 2.6);
+
+    ctx.strokeStyle = th.border;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = th.textSec;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let x = Math.ceil(xMin * 2) / 2; x <= xMax; x += 0.5) {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(x.toFixed(1), toX(x), padT + ph + 5);
+    }
+    for (let ly = Math.ceil(yMin); ly <= Math.floor(yMax); ly += 1) {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`10^${ly}`, padL - 6, toY(Math.pow(10, ly)));
+    }
+
+    // Legend
+    ctx.font = `10px ${UI_SANS}`;
+    const legItems: Array<[string, string]> = [
+      ['True |B_{3D}|', th.gold],
+      ['B_{ST21} (Skalidis+21)', th.emerald],
+      ['B_{DCF} (Classical)', th.cyan],
+    ];
+    legItems.forEach(([txt, col], i) => {
+      ctx.fillStyle = col;
+      drawMathText(ctx, txt, padL + 10, padT + 10 + i * 14, { align: 'left', baseline: 'top' });
+    });
+
+    ctx.fillStyle = th.text;
+    ctx.font = `11px ${UI_SANS}`;
+    drawMathText(ctx, 'log_10(n_H / cm^-3)', padL + pw * 0.5, h - 6, {
+      align: 'center',
+      baseline: 'bottom',
+    });
+    ctx.save();
+    ctx.translate(14, padT + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'B [μG]', 0, 0, { align: 'center', baseline: 'top' });
+    ctx.restore();
+  }
+
+  private drawDcfRatioPlot(): void {
+    const setup = setupHiDpiCanvas(this.dcfRatioCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const d = this.hroDcfData;
+
+    ctx.fillStyle = th.panelBg;
+    ctx.fillRect(0, 0, w, h);
+    if (!d || d.dcf_shells.length === 0) return;
+
+    const padL = 52;
+    const padR = 16;
+    const padT = 22;
+    const padB = 38;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const n = d.dcf_shells.length;
+    const maxRatio = Math.min(
+      6.0,
+      Math.max(
+        2.5,
+        ...d.dcf_shells.map((s) => Math.max(s.dcf_to_true_ratio, s.st21_to_true_ratio) * 1.15),
+      ),
+    );
+    const toY = (r: number) => padT + ph * (1 - Math.min(maxRatio, Math.max(0, r)) / maxRatio);
+
+    // Exact 1.0x target band (0.75x - 1.25x)
+    const yHi = toY(1.25);
+    const yLo = toY(0.75);
+    ctx.fillStyle = th.emeraldSoft;
+    ctx.fillRect(padL, yHi, pw, yLo - yHi);
+
+    const yOne = toY(1.0);
+    ctx.strokeStyle = th.gold;
+    ctx.setLineDash([5, 3]);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(padL, yOne);
+    ctx.lineTo(padL + pw, yOne);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const groupW = pw / n;
+    d.dcf_shells.forEach((sh, i) => {
+      const gx = padL + i * groupW;
+      const bw = groupW * 0.32;
+      const yDcf = toY(sh.dcf_to_true_ratio);
+      const ySt21 = toY(sh.st21_to_true_ratio);
+
+      ctx.fillStyle = th.cyan;
+      ctx.fillRect(gx + groupW * 0.14, yDcf, bw, padT + ph - yDcf);
+
+      ctx.fillStyle = th.emerald;
+      ctx.fillRect(gx + groupW * 0.54, ySt21, bw, padT + ph - ySt21);
+
+      ctx.fillStyle = th.textSec;
+      ctx.font = `9px ${UI_MONO}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`S${i + 1}`, gx + groupW * 0.5, padT + ph + 5);
+    });
+
+    ctx.strokeStyle = th.border;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = th.textSec;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let r = 0; r <= Math.floor(maxRatio); r += 1) {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${r.toFixed(1)}x`, padL - 6, toY(r));
+    }
+
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.fillStyle = th.cyan;
+    drawMathText(ctx, 'B_DCF/B_true', padL + 10, padT + 10, { align: 'left', baseline: 'top' });
+    ctx.fillStyle = th.emerald;
+    drawMathText(ctx, 'B_ST21/B_true', padL + 105, padT + 10, { align: 'left', baseline: 'top' });
+    ctx.fillStyle = th.gold;
+    drawMathText(ctx, '±25% Ideal Band', padL + 205, padT + 10, {
+      align: 'left',
+      baseline: 'top',
+    });
+
+    ctx.fillStyle = th.text;
+    ctx.font = `11px ${UI_SANS}`;
+    drawMathText(ctx, 'Density Shell (S1 Diffuse → S6 Core)', padL + pw * 0.5, h - 6, {
+      align: 'center',
+      baseline: 'bottom',
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 4: Zeeman B_LOS - n_H Crutcher (2012) Scaling Plane
+  // -------------------------------------------------------------------------
+
+  private drawZeemanCrutcherPlane(): void {
+    const setup = setupHiDpiCanvas(this.zeemanPlaneCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const th = getPlotTheme();
+    const d = this.hroDcfData;
+    const bm = this.benchmarks;
+
+    ctx.fillStyle = th.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 58;
+    const padR = 20;
+    const padT = 22;
+    const padB = 40;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const xMin = 0.0;
+    const xMax = 6.8;
+    const yMin = 0.0; // 1 uG
+    const yMax = 3.8; // ~6300 uG
+    const toX = (logN: number) => padL + ((logN - xMin) / (xMax - xMin)) * pw;
+    const toY = (bUg: number) => {
+      const ly = Math.log10(Math.max(1.0, bUg));
+      return padT + ((yMax - ly) / (yMax - yMin)) * ph;
+    };
+
+    // Grid
+    ctx.strokeStyle = th.grid;
+    ctx.lineWidth = 1;
+    for (let x = 1; x <= 6; x++) {
+      const px = toX(x);
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + ph);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= 3; y++) {
+      const py = toY(Math.pow(10, y));
+      ctx.beginPath();
+      ctx.moveTo(padL, py);
+      ctx.lineTo(padL + pw, py);
+      ctx.stroke();
+    }
+
+    // Crutcher (2012) n_0 = 300 cm^-3 vertical transition marker
+    const xN0 = toX(Math.log10(300));
+    ctx.strokeStyle = th.border;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(xN0, padT);
+    ctx.lineTo(xN0, padT + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = th.textMuted;
+    ctx.font = `10px ${UI_SANS}`;
+    drawMathText(ctx, 'n_0 = 300 cm^-3', xN0 + 5, padT + ph - 10, {
+      align: 'left',
+      baseline: 'bottom',
+    });
+
+    // Crutcher (2012) Bayesian upper envelope B_max(n_H)
+    if (bm && bm.crutcher_envelope.length > 1) {
+      // Shaded allowed region below B_max
+      ctx.fillStyle = th.goldSoft;
+      ctx.beginPath();
+      let started = false;
+      for (const pt of bm.crutcher_envelope) {
+        if (pt.log10_nh_cm3 < xMin || pt.log10_nh_cm3 > xMax) continue;
+        const px = toX(pt.log10_nh_cm3);
+        const py = toY(pt.b_max_ug);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.lineTo(toX(xMax), padT + ph);
+      ctx.lineTo(toX(xMin), padT + ph);
+      ctx.closePath();
+      ctx.fill();
+
+      // Upper envelope solid curve
+      ctx.strokeStyle = th.gold;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      started = false;
+      for (const pt of bm.crutcher_envelope) {
+        if (pt.log10_nh_cm3 < xMin || pt.log10_nh_cm3 > xMax) continue;
+        const px = toX(pt.log10_nh_cm3);
+        const py = toY(pt.b_max_ug);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+
+      // Median B_LOS = 0.5 B_max dashed line
+      ctx.strokeStyle = th.gold;
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      started = false;
+      for (const pt of bm.crutcher_envelope) {
+        if (pt.log10_nh_cm3 < xMin || pt.log10_nh_cm3 > xMax) continue;
+        const px = toX(pt.log10_nh_cm3);
+        const py = toY(pt.b_median_ug);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Synthetic snapshot / preset Zeeman sightlines
+    if (d) {
+      for (const pt of d.zeeman_points) {
+        if (pt.log10_nh_cm3 < xMin || pt.log10_nh_cm3 > xMax) continue;
+        const px = toX(pt.log10_nh_cm3);
+        const py = toY(pt.b_los_abs_ug);
+        ctx.fillStyle = th.cyan;
+        ctx.globalAlpha = 0.78;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Curated Crutcher+10/12 HI / OH / CN Zeeman observational detections
+    if (this.showBenchmarks && bm) {
+      for (const obs of bm.zeeman_observations) {
+        if (obs.log10_nh_cm3 < xMin || obs.log10_nh_cm3 > xMax) continue;
+        const px = toX(obs.log10_nh_cm3);
+        const py = toY(obs.b_los_ug);
+        const col = obs.tracer.startsWith('HI')
+          ? th.emerald
+          : obs.tracer.startsWith('OH')
+            ? th.orange
+            : th.rose;
+
+        const yHi = toY(obs.b_los_ug + obs.b_los_err_ug);
+        const yLo = toY(Math.max(1.0, obs.b_los_ug - obs.b_los_err_ug));
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(px, yLo);
+        ctx.lineTo(px, yHi);
+        ctx.stroke();
+
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(px, py, 4.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = th.panelBg;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+
+    // Frame & labels
+    ctx.strokeStyle = th.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = th.textSec;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let x = 0; x <= 6; x++) {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`10^${x}`, toX(x), padT + ph + 5);
+    }
+    for (let y = 0; y <= 3; y++) {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`10^${y}`, padL - 7, toY(Math.pow(10, y)));
+    }
+
+    // Legend
+    ctx.font = `10px ${UI_SANS}`;
+    const legend: Array<[string, string]> = [
+      ['Crutcher (2012) B_max ∝ n_H^0.65', th.gold],
+      ['Synthetic Sightlines |B_LOS|', th.cyan],
+      ['HI 21 cm Zeeman (Heiles & Troland)', th.emerald],
+      ['OH 18 cm Zeeman (Troland & Crutcher)', th.orange],
+      ['CN 3 mm Zeeman (Falgarone+08 / Crutcher+10)', th.rose],
+    ];
+    legend.forEach(([txt, col], idx) => {
+      ctx.fillStyle = col;
+      drawMathText(ctx, txt, padL + 10, padT + 10 + idx * 14, { align: 'left', baseline: 'top' });
+    });
+
+    ctx.fillStyle = th.text;
+    ctx.font = `11px ${UI_SANS}`;
+    drawMathText(ctx, 'n_H [cm^-3]', padL + pw * 0.5, h - 6, {
+      align: 'center',
+      baseline: 'bottom',
+    });
+    ctx.save();
+    ctx.translate(15, padT + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, '|B_LOS| [μG]', 0, 0, {
+      align: 'center',
+      baseline: 'top',
+    });
+    ctx.restore();
+  }
+}

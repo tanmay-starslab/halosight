@@ -42,6 +42,7 @@ import { PerfHud } from './components/PerfHud';
 import { PerfProfilerModal } from './components/PerfProfilerModal';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
+import { DustPolarizationModal } from './components/DustPolarizationModal';
 import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BlindFinderModal } from './components/BlindFinderModal';
@@ -936,6 +937,7 @@ function bootstrap(): void {
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
+  let openDustPolarization = (): void => {};
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
@@ -1016,6 +1018,7 @@ function bootstrap(): void {
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMhdTopology: () => openMhdTopology(),
+    onOpenDustPolarization: () => openDustPolarization(),
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
@@ -1135,6 +1138,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const mhdTopologyModal = new MhdTopologyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const dustPolarizationModal = new DustPolarizationModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const frbTomographyModal = new FrbTomographyModal({
@@ -2544,6 +2550,12 @@ function bootstrap(): void {
     close: (opts) => mhdTopologyModal.close(opts),
   });
   modalManager.register({
+    id: 'dustPolarization',
+    el: dustPolarizationModal.el,
+    isOpen: () => dustPolarizationModal.isOpen(),
+    close: (opts) => dustPolarizationModal.close(opts),
+  });
+  modalManager.register({
     id: 'frbTomography',
     el: frbTomographyModal.el,
     isOpen: () => frbTomographyModal.isOpen(),
@@ -2757,6 +2769,10 @@ function bootstrap(): void {
 
   openMhdTopology = () => {
     modalManager.open('mhdTopology', () => mhdTopologyModal.open());
+  };
+
+  openDustPolarization = () => {
+    modalManager.open('dustPolarization', () => dustPolarizationModal.open());
   };
 
   openFrbTomography = () => {
@@ -3563,6 +3579,7 @@ function bootstrap(): void {
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
+      onOpenDustPolarization: () => openDustPolarization(),
       onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
@@ -3887,6 +3904,7 @@ function bootstrap(): void {
     timeSeriesModal.el,
     radioObservatoryModal.el,
     mhdTopologyModal.el,
+    dustPolarizationModal.el,
     frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
