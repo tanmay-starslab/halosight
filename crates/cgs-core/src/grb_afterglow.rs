@@ -1,0 +1,2253 @@
+//! Gamma-Ray Bursts (GRBs), Relativistic Structured-Jet Afterglows (GW170817 / BOAT 221009A)
+//! & Synchrotron Closure Observatory (`grb_afterglow`).
+//!
+//! Pure-Rust, zero-NaN, deterministic relativistic fireball & structured-jet afterglow engine:
+//! - Blandford & McKee (1976) self-similar relativistic blastwave dynamics in uniform ISM ($k = 0$)
+//!   and Wolf-Rayet stellar wind ($k = 2$, Chevalier & Li 2000) circumburst media.
+//! - Sari, Piran & Narayan (1998) and Granot & Sari (2002) broadband smooth broken power-law
+//!   synchrotron spectra ($\nu_a, \nu_m, \nu_c, F_{\nu,\max}$) plus Sari & Esin (2001) inverse-Compton
+//!   (SSC) VHE GeV-TeV component with Klein-Nishina cutoff and EBL pair-production attenuation.
+//! - Concentric-ring $(\theta, \phi)$ relativistic structured-jet integrator ($E(\theta) = E_0
+//!   \exp[-\theta^2/(2\theta_c^2)]$ or power-law / top-hat) solving the Equal Arrival Time Surface
+//!   (EATS) and relativistic Doppler beaming $\delta = [\Gamma(1 - \beta\cos\alpha_{\rm los})]^{-1}$
+//!   to reproduce both monotonic on-axis decay with jet break ($t_j$) and the GW170817 / GRB 170817A
+//!   off-axis rising light curve peaking at $t_{\rm peak} \approx 140\text{--}170\text{ d}$ followed by
+//!   steep $t^{-p}$ decay.
+//! - Exact synchrotron closure relations $(\alpha, \beta)$ across slow/fast cooling, ISM/Wind, and
+//!   pre/post jet-break regimes, plus the 14-object Amati ($E_{p,i}$ vs. $E_{\rm iso}$) Long/Short plane.
+//! - Publication exporters: RFC-4180 CSV, ApJ `deluxetable*` LaTeX, and ADS BibTeX.
+
+use crate::gw_smbh::planck18_luminosity_distance_mpc;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Physical Constants (CGS)
+// ---------------------------------------------------------------------------
+
+pub const C_CGS: f64 = 2.997_924_58e10; // cm s^-1
+pub const M_PROTON_G: f64 = 1.672_621_92e-24; // g
+pub const M_ELECTRON_G: f64 = 9.109_383_70e-28; // g
+pub const Q_ELECTRON_ESU: f64 = 4.803_204_71e-10; // statC
+pub const SIGMA_THOMSON_CM2: f64 = 6.652_458_73e-25; // cm^2
+pub const H_PLANCK_CGS: f64 = 6.626_070_15e-27; // erg s
+pub const EV_TO_ERG: f64 = 1.602_176_634e-12; // erg eV^-1
+pub const KEV_TO_HZ: f64 = (1.0e3 * EV_TO_ERG) / H_PLANCK_CGS; // 2.41799e17 Hz keV^-1
+pub const TEV_TO_HZ: f64 = (1.0e12 * EV_TO_ERG) / H_PLANCK_CGS; // 2.41799e26 Hz TeV^-1
+pub const MJY_TO_CGS: f64 = 1.0e-26; // erg s^-1 cm^-2 Hz^-1 per mJy
+pub const MPC_TO_CM: f64 = 3.085_677_58e24; // cm Mpc^-1
+pub const SEC_PER_DAY: f64 = 86_400.0; // s day^-1
+pub const WIND_A_STAR_CGS: f64 = 5.0e11; // g cm^-1 for Mdot=1e-5 Msun/yr, vw=1000 km/s
+
+/// Standard multi-band observing frequencies (Hz).
+pub const NU_RADIO_3GHZ: f64 = 3.0e9;
+pub const NU_SUBMM_100GHZ: f64 = 1.0e11;
+pub const NU_OPTICAL_R: f64 = 4.8e14; // r-band (~625 nm)
+pub const NU_XRAY_1KEV: f64 = KEV_TO_HZ; // 2.418e17 Hz
+pub const NU_GEV_1GEV: f64 = 1.0e6 * KEV_TO_HZ; // 2.418e23 Hz
+pub const NU_VHE_1TEV: f64 = TEV_TO_HZ; // 2.418e26 Hz
+
+// ---------------------------------------------------------------------------
+// Enums & Input Request Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GrbPreset {
+    #[default]
+    Grb170817aGw,
+    Grb221009aBoat,
+    Grb190114cTev,
+    Grb130427a,
+    Grb090510Short,
+}
+
+impl GrbPreset {
+    pub const ALL: [GrbPreset; 5] = [
+        GrbPreset::Grb170817aGw,
+        GrbPreset::Grb221009aBoat,
+        GrbPreset::Grb190114cTev,
+        GrbPreset::Grb130427a,
+        GrbPreset::Grb090510Short,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Grb170817aGw => "grb170817a_gw",
+            Self::Grb221009aBoat => "grb221009a_boat",
+            Self::Grb190114cTev => "grb190114c_tev",
+            Self::Grb130427a => "grb130427a",
+            Self::Grb090510Short => "grb090510_short",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match key.as_str() {
+            "grb170817a_gw" | "grb170817a" | "gw170817" | "170817a" => Some(Self::Grb170817aGw),
+            "grb221009a_boat" | "grb221009a" | "boat" | "221009a" => Some(Self::Grb221009aBoat),
+            "grb190114c_tev" | "grb190114c" | "190114c" | "magic" => Some(Self::Grb190114cTev),
+            "grb130427a" | "130427a" | "wind" => Some(Self::Grb130427a),
+            "grb090510_short" | "grb090510" | "090510" | "short" => Some(Self::Grb090510Short),
+            _ => None,
+        }
+    }
+
+    pub fn spec(self) -> GrbPresetSpec {
+        match self {
+            Self::Grb170817aGw => GrbPresetSpec {
+                id: self.id().to_string(),
+                name: "GRB 170817A / GW170817 (Off-Axis Structured Jet)".to_string(),
+                short_label: "GRB 170817A".to_string(),
+                grb_class: "Short BNS".to_string(),
+                medium_kind: MediumKind::Ism,
+                density_k: 0,
+                jet_structure: JetStructureKind::Gaussian,
+                log10_ek_iso_erg: 52.48, // 3.0e52 erg core isotropic-equivalent kinetic energy
+                log10_n0_or_astar: -3.0, // n0 = 1e-3 cm^-3
+                electron_p: 2.17,
+                log10_eps_e: -1.0,  // 0.10
+                log10_eps_b: -3.0,  // 1e-3
+                theta_j_deg: 4.5,   // Gaussian core width
+                theta_v_deg: 22.0,  // Off-axis viewing angle
+                gamma_0: 250.0,
+                redshift: 0.0099,
+                sed_epoch_days: 155.0,
+                prompt_log10_eiso_erg: 46.72,
+                prompt_epi_kev: 185.0,
+                reference: "Abbott+17; Mooley+18; Troja+19".to_string(),
+                notes: "Binary neutron star merger in NGC 4993 (d_L ~ 40 Mpc). Off-axis structured Gaussian jet produces iconic t^+0.8 rise peaking at ~155 d followed by steep t^-p decay.".to_string(),
+            },
+            Self::Grb221009aBoat => GrbPresetSpec {
+                id: self.id().to_string(),
+                name: "GRB 221009A (BOAT: Brightest of All Time)".to_string(),
+                short_label: "GRB 221009A".to_string(),
+                grb_class: "Long Collapsar".to_string(),
+                medium_kind: MediumKind::Ism,
+                density_k: 0,
+                jet_structure: JetStructureKind::Gaussian,
+                log10_ek_iso_erg: 55.0,  // 1.0e55 erg
+                log10_n0_or_astar: -0.7, // 0.20 cm^-3
+                electron_p: 2.25,
+                log10_eps_e: -1.1, // 0.08
+                log10_eps_b: -3.5, // 3.16e-4 -> strong SSC TeV!
+                theta_j_deg: 1.6,
+                theta_v_deg: 0.0,
+                gamma_0: 560.0,
+                redshift: 0.151,
+                sed_epoch_days: 0.05,
+                prompt_log10_eiso_erg: 55.0,
+                prompt_epi_kev: 3040.0,
+                reference: "Burns+23; LHAASO+23; O'Connor+23".to_string(),
+                notes: "Record-setting E_iso ~ 10^55 erg long GRB at z = 0.151 with ultra-narrow core (1.6 deg) and >10 TeV LHAASO SSC detection.".to_string(),
+            },
+            Self::Grb190114cTev => GrbPresetSpec {
+                id: self.id().to_string(),
+                name: "GRB 190114C (MAGIC VHE TeV SSC)".to_string(),
+                short_label: "GRB 190114C".to_string(),
+                grb_class: "Long Collapsar".to_string(),
+                medium_kind: MediumKind::Ism,
+                density_k: 0,
+                jet_structure: JetStructureKind::Gaussian,
+                log10_ek_iso_erg: 53.9,  // 8.0e53 erg
+                log10_n0_or_astar: -0.3, // 0.50 cm^-3
+                electron_p: 2.40,
+                log10_eps_e: -1.15, // 0.07
+                log10_eps_b: -4.1,  // 8e-5 -> bright TeV SSC hump
+                theta_j_deg: 4.0,
+                theta_v_deg: 0.0,
+                gamma_0: 350.0,
+                redshift: 0.4245,
+                sed_epoch_days: 0.01,
+                prompt_log10_eiso_erg: 53.48,
+                prompt_epi_kev: 1420.0,
+                reference: "MAGIC Collaboration (2019, Nature)".to_string(),
+                notes: "First unambiguous sub-TeV (0.2-1 TeV) GRB afterglow detection by MAGIC, establishing inverse-Compton SSC emission alongside Swift XRT/UVOT.".to_string(),
+            },
+            Self::Grb130427a => GrbPresetSpec {
+                id: self.id().to_string(),
+                name: "GRB 130427A (Wolf-Rayet Wind Medium)".to_string(),
+                short_label: "GRB 130427A".to_string(),
+                grb_class: "Long Collapsar".to_string(),
+                medium_kind: MediumKind::Wind,
+                density_k: 2,
+                jet_structure: JetStructureKind::Gaussian,
+                log10_ek_iso_erg: 54.15, // 1.4e54 erg
+                log10_n0_or_astar: -1.5, // A* = 0.032 weak Wolf-Rayet wind
+                electron_p: 2.22,
+                log10_eps_e: -0.92, // 0.12
+                log10_eps_b: -2.7,  // 2.0e-3
+                theta_j_deg: 3.4,
+                theta_v_deg: 0.0,
+                gamma_0: 400.0,
+                redshift: 0.340,
+                sed_epoch_days: 0.5,
+                prompt_log10_eiso_erg: 53.91,
+                prompt_epi_kev: 1410.0,
+                reference: "Perley+14; Maselli+14; Ackermann+14".to_string(),
+                notes: "Nearby ultra-luminous collapsar (SN 2013cq) expanding into a k = 2 stellar wind medium (n ~ r^-2) with 95 GeV Fermi-LAT photons.".to_string(),
+            },
+            Self::Grb090510Short => GrbPresetSpec {
+                id: self.id().to_string(),
+                name: "GRB 090510 (On-Axis Short GeV GRB)".to_string(),
+                short_label: "GRB 090510".to_string(),
+                grb_class: "Short BNS".to_string(),
+                medium_kind: MediumKind::Ism,
+                density_k: 0,
+                jet_structure: JetStructureKind::Gaussian,
+                log10_ek_iso_erg: 53.18, // 1.5e53 erg
+                log10_n0_or_astar: -3.0, // low halo density 1e-3 cm^-3
+                electron_p: 2.40,
+                log10_eps_e: -0.7, // 0.20
+                log10_eps_b: -3.0, // 1e-3
+                theta_j_deg: 2.0,
+                theta_v_deg: 0.0,
+                gamma_0: 900.0,
+                redshift: 0.903,
+                sed_epoch_days: 0.02,
+                prompt_log10_eiso_erg: 52.58,
+                prompt_epi_kev: 8370.0,
+                reference: "De Pasquale+10; Ackermann+10".to_string(),
+                notes: "Ultra-relativistic on-axis short GRB in a tenuous halo medium (n_0 = 10^-3 cm^-3) with 31 GeV Fermi-LAT emission constraining Lorentz invariance.".to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MediumKind {
+    #[default]
+    Ism,
+    Wind,
+}
+
+impl MediumKind {
+    pub fn density_k(self) -> u8 {
+        match self {
+            Self::Ism => 0,
+            Self::Wind => 2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ism => "Uniform ISM (k = 0)",
+            Self::Wind => "Stellar Wind (k = 2)",
+        }
+    }
+
+    pub fn from_k_or_name(k: Option<u8>, name: Option<&str>) -> Option<Self> {
+        if let Some(kv) = k {
+            return match kv {
+                0 => Some(Self::Ism),
+                2 => Some(Self::Wind),
+                _ => None,
+            };
+        }
+        name.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ism" | "constant" | "uniform" | "k0" | "0" => Some(Self::Ism),
+            "wind" | "stellar_wind" | "wr" | "k2" | "2" => Some(Self::Wind),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JetStructureKind {
+    #[default]
+    Gaussian,
+    PowerLaw,
+    TopHat,
+}
+
+impl JetStructureKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gaussian => "Gaussian Structured Jet",
+            Self::PowerLaw => "Power-Law Structured Jet",
+            Self::TopHat => "Uniform Top-Hat Jet",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "gaussian" | "gauss" => Some(Self::Gaussian),
+            "power_law" | "powerlaw" | "pl" => Some(Self::PowerLaw),
+            "top_hat" | "tophat" | "uniform" => Some(Self::TopHat),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbPresetSpec {
+    pub id: String,
+    pub name: String,
+    pub short_label: String,
+    pub grb_class: String,
+    pub medium_kind: MediumKind,
+    pub density_k: u8,
+    pub jet_structure: JetStructureKind,
+    pub log10_ek_iso_erg: f64,
+    pub log10_n0_or_astar: f64,
+    pub electron_p: f64,
+    pub log10_eps_e: f64,
+    pub log10_eps_b: f64,
+    pub theta_j_deg: f64,
+    pub theta_v_deg: f64,
+    pub gamma_0: f64,
+    pub redshift: f64,
+    pub sed_epoch_days: f64,
+    pub prompt_log10_eiso_erg: f64,
+    pub prompt_epi_kev: f64,
+    pub reference: String,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbAfterglowRequest {
+    pub preset: GrbPreset,
+    pub medium_kind: MediumKind,
+    pub jet_structure: JetStructureKind,
+    /// $\log_{10}(E_{K,\rm iso} / \mathrm{erg})$ in $[49.0, 55.5]$.
+    pub log10_ek_iso_erg: f64,
+    /// $\log_{10}(n_0 / \mathrm{cm}^{-3})$ for ISM or $\log_{10}(A_*)$ for Wind, in $[-5.0, 2.0]$.
+    pub log10_n0_or_astar: f64,
+    /// Electron power-law index $p \in [2.05, 2.90]$.
+    pub electron_p: f64,
+    /// $\log_{10}(\epsilon_e) \in [-3.0, -0.3]$.
+    pub log10_eps_e: f64,
+    /// $\log_{10}(\epsilon_B) \in [-5.5, -0.5]$.
+    pub log10_eps_b: f64,
+    /// Jet half-opening / Gaussian core angle $\theta_j$ in degrees $[0.8, 25.0]$.
+    pub theta_j_deg: f64,
+    /// Observer viewing angle $\theta_v$ in degrees $[0.0, 60.0]$.
+    pub theta_v_deg: f64,
+    /// Initial bulk Lorentz factor $\Gamma_0 \in [20, 1200]$.
+    pub gamma_0: f64,
+    /// Cosmological redshift $z \in [0.002, 8.0]$.
+    pub redshift: f64,
+    /// Observer-frame epoch (days) for the broadband synchrotron + SSC SED snapshot.
+    pub sed_epoch_days: f64,
+}
+
+impl GrbAfterglowRequest {
+    pub fn from_preset(preset: GrbPreset) -> Self {
+        let s = preset.spec();
+        Self {
+            preset,
+            medium_kind: s.medium_kind,
+            jet_structure: s.jet_structure,
+            log10_ek_iso_erg: s.log10_ek_iso_erg,
+            log10_n0_or_astar: s.log10_n0_or_astar,
+            electron_p: s.electron_p,
+            log10_eps_e: s.log10_eps_e,
+            log10_eps_b: s.log10_eps_b,
+            theta_j_deg: s.theta_j_deg,
+            theta_v_deg: s.theta_v_deg,
+            gamma_0: s.gamma_0,
+            redshift: s.redshift,
+            sed_epoch_days: s.sed_epoch_days,
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let mut r = self.clone();
+        r.log10_ek_iso_erg = sanitize_finite(r.log10_ek_iso_erg, 52.48).clamp(49.0, 55.5);
+        r.log10_n0_or_astar = sanitize_finite(r.log10_n0_or_astar, -3.0).clamp(-5.0, 2.0);
+        r.electron_p = sanitize_finite(r.electron_p, 2.2).clamp(2.05, 2.90);
+        r.log10_eps_e = sanitize_finite(r.log10_eps_e, -1.0).clamp(-3.0, -0.3);
+        r.log10_eps_b = sanitize_finite(r.log10_eps_b, -3.0).clamp(-5.5, -0.5);
+        r.theta_j_deg = sanitize_finite(r.theta_j_deg, 4.5).clamp(0.8, 25.0);
+        r.theta_v_deg = sanitize_finite(r.theta_v_deg, 0.0).clamp(0.0, 60.0);
+        r.gamma_0 = sanitize_finite(r.gamma_0, 300.0).clamp(20.0, 1200.0);
+        r.redshift = sanitize_finite(r.redshift, 0.15).clamp(0.002, 8.0);
+        r.sed_epoch_days = sanitize_finite(r.sed_epoch_days, 1.0).clamp(1.0e-3, 1.0e3);
+        r
+    }
+}
+
+impl Default for GrbAfterglowRequest {
+    fn default() -> Self {
+        Self::from_preset(GrbPreset::Grb170817aGw)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output Result & Benchmark Data Structures
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbLightCurvePoint {
+    pub t_days: f64,
+    /// Structured-jet observer flux densities in mJy.
+    pub f_radio_3ghz_mjy: f64,
+    pub f_submm_100ghz_mjy: f64,
+    pub f_optical_r_mjy: f64,
+    pub f_xray_1kev_mjy: f64,
+    pub f_gev_1gev_mjy: f64,
+    pub f_tev_1tev_mjy: f64,
+    /// On-axis ($\theta_v = 0$) reference 3 GHz radio flux in mJy for comparison.
+    pub f_radio_on_axis_mjy: f64,
+    /// Bulk Lorentz factor $\Gamma(t)$ along the jet core axis.
+    pub gamma_core: f64,
+    /// Characteristic frequencies along the jet core (Hz).
+    pub nu_a_hz: f64,
+    pub nu_m_hz: f64,
+    pub nu_c_hz: f64,
+    pub compton_y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JetAngularPoint {
+    pub theta_deg: f64,
+    pub e_iso_erg: f64,
+    pub e_norm: f64,
+    pub gamma_0_theta: f64,
+    pub doppler_at_sed_epoch: f64,
+    pub doppler_at_peak: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbSedPoint {
+    pub freq_hz: f64,
+    pub f_nu_syn_mjy: f64,
+    pub f_nu_ssc_mjy: f64,
+    pub f_nu_total_mjy: f64,
+    /// $\nu F_\nu$ in $\mathrm{erg\,s^{-1}\,cm^{-2}}$.
+    pub nu_fnu_syn_cgs: f64,
+    pub nu_fnu_ssc_intrinsic_cgs: f64,
+    pub nu_fnu_ssc_obs_cgs: f64,
+    pub nu_fnu_total_obs_cgs: f64,
+    pub ebl_tau: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservatorySensitivity {
+    pub name: String,
+    pub freq_min_hz: f64,
+    pub freq_max_hz: f64,
+    pub nu_fnu_limit_cgs: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosureRelationEntry {
+    pub regime_id: String,
+    pub regime_label: String,
+    pub medium: String,
+    pub cooling_regime: String,
+    pub spectral_segment: String,
+    pub beta_formula: String,
+    pub alpha_formula: String,
+    pub beta_val: f64,
+    pub alpha_val: f64,
+    pub delta_alpha_jet_break: f64,
+    pub alpha_post_jet_break: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosureTrackPoint {
+    pub p: f64,
+    pub beta_slow_opt: f64,
+    pub alpha_ism_slow_opt: f64,
+    pub alpha_wind_slow_opt: f64,
+    pub beta_above_nuc: f64,
+    pub alpha_above_nuc: f64,
+    pub alpha_post_jb_edge_ism: f64,
+    pub alpha_post_jb_spread: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmatiGrbPoint {
+    pub id: String,
+    pub name: String,
+    pub grb_class: String,
+    pub redshift: f64,
+    pub log10_eiso_erg: f64,
+    pub epi_kev: f64,
+    pub has_vhe_tev: bool,
+    pub is_off_axis: bool,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gw170817ObsPoint {
+    pub t_days: f64,
+    pub band: String,
+    pub freq_hz: f64,
+    pub flux_mjy: f64,
+    pub flux_err_mjy: f64,
+    pub instrument: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbBenchmarkRow {
+    pub preset_id: String,
+    pub name: String,
+    pub grb_class: String,
+    pub medium: String,
+    pub redshift: f64,
+    pub d_l_mpc: f64,
+    pub log10_ek_iso_erg: f64,
+    pub log10_e_true_erg: f64,
+    pub theta_j_deg: f64,
+    pub theta_v_deg: f64,
+    pub t_jet_days: f64,
+    pub t_peak_radio_days: f64,
+    pub peak_radio_mjy: f64,
+    pub peak_xray_cgs: f64,
+    pub compton_y_1d: f64,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbBibtexRef {
+    pub key: String,
+    pub citation: String,
+    pub bibtex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbBenchmarksBundle {
+    pub presets: Vec<GrbPresetSpec>,
+    pub amati_catalog: Vec<AmatiGrbPoint>,
+    pub gw170817_obs_points: Vec<Gw170817ObsPoint>,
+    pub observatories: Vec<ObservatorySensitivity>,
+    pub bibtex_refs: Vec<GrbBibtexRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrbAfterglowResult {
+    pub preset_id: String,
+    pub preset_name: String,
+    pub grb_class: String,
+    pub medium_kind: MediumKind,
+    pub medium_label: String,
+    pub density_k: u8,
+    pub jet_structure: JetStructureKind,
+    pub jet_structure_label: String,
+    pub log10_ek_iso_erg: f64,
+    pub log10_n0_or_astar: f64,
+    pub electron_p: f64,
+    pub eps_e: f64,
+    pub eps_b: f64,
+    pub theta_j_deg: f64,
+    pub theta_v_deg: f64,
+    pub gamma_0: f64,
+    pub redshift: f64,
+    pub d_l_mpc: f64,
+    pub sed_epoch_days: f64,
+    // Derived relativistic diagnostics
+    pub beaming_factor_fb: f64,
+    pub log10_e_true_erg: f64,
+    pub t_dec_days: f64,
+    pub t_jet_days: f64,
+    pub t_nr_days: f64,
+    pub t_peak_radio_days: f64,
+    pub peak_radio_3ghz_mjy: f64,
+    pub peak_xray_1kev_mjy: f64,
+    pub gamma_at_sed_epoch: f64,
+    pub nu_a_at_sed_hz: f64,
+    pub nu_m_at_sed_hz: f64,
+    pub nu_c_at_sed_hz: f64,
+    pub cooling_regime_at_sed: String,
+    pub compton_y_at_sed: f64,
+    pub delta_alpha_jet_break: f64,
+    pub alpha_xray_sed: f64,
+    pub beta_xray_sed: f64,
+    pub alpha_opt_sed: f64,
+    pub beta_opt_sed: f64,
+    pub alpha_late_radio: f64,
+    pub active_prompt_log10_eiso: f64,
+    pub active_prompt_epi_kev: f64,
+    // Curves & tables
+    pub light_curves: Vec<GrbLightCurvePoint>,
+    pub jet_profile: Vec<JetAngularPoint>,
+    pub sed: Vec<GrbSedPoint>,
+    pub observatories: Vec<ObservatorySensitivity>,
+    pub closure_table: Vec<ClosureRelationEntry>,
+    pub closure_tracks: Vec<ClosureTrackPoint>,
+    pub amati_catalog: Vec<AmatiGrbPoint>,
+    pub gw170817_obs_points: Vec<Gw170817ObsPoint>,
+    pub benchmark_scorecard: Vec<GrbBenchmarkRow>,
+    pub elapsed_ms: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Core Relativistic Blastwave & Synchrotron Physics
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sanitize_finite(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+/// Exact Planck18 luminosity distance $d_L(z)$ in Mpc, clamping $z \ge 10^{-4}$ safely.
+pub fn grb_luminosity_distance_mpc(z: f64) -> f64 {
+    let zc = sanitize_finite(z, 0.1).max(1.0e-4);
+    planck18_luminosity_distance_mpc(zc).max(0.4)
+}
+
+/// Beaming correction factor $f_b = 1 - \cos\theta_j$ for a double-sided jet (or Gaussian effective solid angle).
+pub fn beaming_factor_fb(theta_j_deg: f64, structure: JetStructureKind) -> f64 {
+    let th = theta_j_deg.to_radians().clamp(1.0e-3, std::f64::consts::FRAC_PI_2);
+    let base = 1.0 - th.cos();
+    match structure {
+        // Gaussian jet E(theta) = E0 exp(-theta^2 / 2 theta_c^2) integrates to 2 * (1 - cos theta_c) = 2 * th^2 / 2 = th^2
+        JetStructureKind::Gaussian => (2.0 * base).clamp(1.0e-6, 1.0),
+        JetStructureKind::PowerLaw => (2.4 * base).clamp(1.0e-6, 1.0),
+        JetStructureKind::TopHat => base.clamp(1.0e-6, 1.0),
+    }
+}
+
+/// Blandford-McKee self-similar bulk Lorentz factor $\Gamma_{\rm BM}(t)$ (pure asymptotic power law).
+pub fn blandford_mckee_gamma(
+    ek_iso_erg: f64,
+    n0_or_astar: f64,
+    medium: MediumKind,
+    z: f64,
+    t_obs_days: f64,
+) -> f64 {
+    let t_src_s = (t_obs_days.max(1.0e-7) * SEC_PER_DAY) / (1.0 + z.max(0.0));
+    match medium {
+        MediumKind::Ism => {
+            let denom = 1024.0 * std::f64::consts::PI * n0_or_astar.max(1.0e-8) * M_PROTON_G * C_CGS.powi(5) * t_src_s.powi(3);
+            ((17.0 * ek_iso_erg.max(1.0e40)) / denom).powf(0.125)
+        }
+        MediumKind::Wind => {
+            let a_cgs = WIND_A_STAR_CGS * n0_or_astar.max(1.0e-8);
+            let denom = 128.0 * std::f64::consts::PI * a_cgs * C_CGS.powi(3) * t_src_s;
+            ((9.0 * ek_iso_erg.max(1.0e40)) / denom).powf(0.25)
+        }
+    }
+}
+
+/// Smooth coasting $\to$ Blandford-McKee $\to$ trans-relativistic Lorentz factor $\Gamma(t) \ge 1.0001$.
+pub fn blastwave_gamma_at_time(
+    ek_iso_erg: f64,
+    n0_or_astar: f64,
+    medium: MediumKind,
+    gamma_0: f64,
+    z: f64,
+    t_obs_days: f64,
+) -> f64 {
+    let g0 = gamma_0.clamp(1.5, 2000.0);
+    let g_bm = blandford_mckee_gamma(ek_iso_erg, n0_or_astar, medium, z, t_obs_days);
+    let excess = (g0 - 1.0) / (1.0 + ((g0 - 1.0) / g_bm.max(1.0e-6)).powi(2)).sqrt();
+    (1.0 + excess).max(1.0001)
+}
+
+/// Observer-frame deceleration time $t_{\rm dec}$ in days (when $\Gamma_{\rm BM}(t_{\rm dec}) = \Gamma_0$).
+pub fn deceleration_time_days(
+    ek_iso_erg: f64,
+    n0_or_astar: f64,
+    medium: MediumKind,
+    gamma_0: f64,
+    z: f64,
+) -> f64 {
+    let g0 = gamma_0.clamp(2.0, 2000.0);
+    let z1 = 1.0 + z.max(0.0);
+    let t_src_s = match medium {
+        MediumKind::Ism => {
+            let num = 17.0 * ek_iso_erg.max(1.0e40);
+            let den = 1024.0 * std::f64::consts::PI * n0_or_astar.max(1.0e-8) * M_PROTON_G * C_CGS.powi(5) * g0.powi(8);
+            (num / den).cbrt()
+        }
+        MediumKind::Wind => {
+            let a_cgs = WIND_A_STAR_CGS * n0_or_astar.max(1.0e-8);
+            let num = 9.0 * ek_iso_erg.max(1.0e40);
+            let den = 128.0 * std::f64::consts::PI * a_cgs * C_CGS.powi(3) * g0.powi(4);
+            num / den
+        }
+    };
+    (z1 * t_src_s / SEC_PER_DAY).clamp(1.0e-7, 1.0e6)
+}
+
+/// Exact jet-break time $t_j$ in days when $\Gamma_{\rm BM}(t_j) = 1 / \theta_j$ (Sari, Piran & Halpern 1999).
+pub fn jet_break_time_days(
+    ek_iso_erg: f64,
+    n0_or_astar: f64,
+    medium: MediumKind,
+    theta_j_deg: f64,
+    z: f64,
+) -> f64 {
+    let th = theta_j_deg.to_radians().clamp(1.0e-3, 1.2);
+    let g_jb = (1.0 / th).max(1.1);
+    let z1 = 1.0 + z.max(0.0);
+    let t_src_s = match medium {
+        MediumKind::Ism => {
+            let num = 17.0 * ek_iso_erg.max(1.0e40);
+            let den = 1024.0 * std::f64::consts::PI * n0_or_astar.max(1.0e-8) * M_PROTON_G * C_CGS.powi(5) * g_jb.powi(8);
+            (num / den).cbrt()
+        }
+        MediumKind::Wind => {
+            let a_cgs = WIND_A_STAR_CGS * n0_or_astar.max(1.0e-8);
+            let num = 9.0 * ek_iso_erg.max(1.0e40);
+            let den = 128.0 * std::f64::consts::PI * a_cgs * C_CGS.powi(3) * g_jb.powi(4);
+            num / den
+        }
+    };
+    (z1 * t_src_s / SEC_PER_DAY).clamp(1.0e-5, 1.0e6)
+}
+
+/// Non-relativistic Sedov-Taylor transition time $t_{\rm NR}$ in days when $\Gamma_{\rm BM}(t_{\rm NR}) = \sqrt{2}$.
+pub fn non_relativistic_time_days(
+    ek_iso_erg: f64,
+    n0_or_astar: f64,
+    medium: MediumKind,
+    z: f64,
+) -> f64 {
+    let z1 = 1.0 + z.max(0.0);
+    let g_nr = std::f64::consts::SQRT_2;
+    let t_src_s = match medium {
+        MediumKind::Ism => {
+            let num = 17.0 * ek_iso_erg.max(1.0e40);
+            let den = 1024.0 * std::f64::consts::PI * n0_or_astar.max(1.0e-8) * M_PROTON_G * C_CGS.powi(5) * g_nr.powi(8);
+            (num / den).cbrt()
+        }
+        MediumKind::Wind => {
+            let a_cgs = WIND_A_STAR_CGS * n0_or_astar.max(1.0e-8);
+            let num = 9.0 * ek_iso_erg.max(1.0e40);
+            let den = 128.0 * std::f64::consts::PI * a_cgs * C_CGS.powi(3) * g_nr.powi(4);
+            num / den
+        }
+    };
+    (z1 * t_src_s / SEC_PER_DAY).clamp(1.0e-2, 1.0e8)
+}
+
+/// Characteristic synchrotron & SSC parameters for a spherical-equivalent blastwave patch at time `t_days`.
+#[derive(Debug, Clone, Copy)]
+pub struct SynchrotronState {
+    pub gamma: f64,
+    pub nu_a_hz: f64,
+    pub nu_m_hz: f64,
+    pub nu_c_hz: f64,
+    pub f_nu_max_mjy: f64,
+    pub compton_y: f64,
+    pub gamma_m: f64,
+    pub gamma_c: f64,
+    pub nu_syn_max_hz: f64,
+    pub fast_cooling: bool,
+}
+
+/// Compute Granot & Sari (2002) / Sari, Piran & Narayan (1998) synchrotron breaks and Sari & Esin (2001)
+/// inverse-Compton $Y$ parameter self-consistently for a given spherical-equivalent patch.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_synchrotron_state(
+    ek_iso_erg: f64,
+    n0_or_astar: f64,
+    medium: MediumKind,
+    p: f64,
+    eps_e: f64,
+    eps_b: f64,
+    gamma_0: f64,
+    z: f64,
+    d_l_mpc: f64,
+    t_days: f64,
+) -> SynchrotronState {
+    let e52 = (ek_iso_erg / 1.0e52).max(1.0e-12);
+    let n_val = n0_or_astar.max(1.0e-8);
+    let z1 = 1.0 + z.max(0.0);
+    let d28 = (d_l_mpc * MPC_TO_CM) / 1.0e28;
+    let td = t_days.max(1.0e-6);
+
+    // Smooth coasting factor: before t_dec, blastwave coasts so effective E_swept scales smoothly
+    let t_dec = deceleration_time_days(ek_iso_erg, n_val, medium, gamma_0, z);
+    let coast_ratio = td / (td + t_dec);
+    let td_eff = (td.powi(2) + t_dec.powi(2)).sqrt();
+
+    let gamma = blastwave_gamma_at_time(ek_iso_erg, n_val, medium, gamma_0, z, td);
+    let eps_bar = eps_e * (p - 2.0) / (p - 1.0);
+    let p_abs_factor = ((p - 1.0) / (3.0 * p + 2.0)).powf(0.6);
+
+    let (mut f_nu_max, nu_m, nu_c_no_ic, nu_a_slow) = match medium {
+        MediumKind::Ism => {
+            let fmax = 9.93 * (p + 0.14) * z1 * eps_b.sqrt() * n_val.sqrt() * e52 / (d28 * d28);
+            // Coasting phase rise: F_nu_max ~ t^3 for ISM before deceleration
+            let fmax_coast = fmax * coast_ratio.powi(3);
+            let num = 3.73e15 * (p - 0.67) * eps_bar * eps_bar * eps_b.sqrt() * e52.sqrt() * z1.sqrt() * td_eff.powf(-1.5);
+            let nuc0 = 6.37e13 * (p - 0.46) * (-1.16 * p).exp() * eps_b.powf(-1.5) * n_val.powf(-1.0) * e52.powf(-0.5) * z1.powf(-0.5) * td_eff.powf(-0.5);
+            let nua = 1.24e9 * p_abs_factor * z1.powf(-1.0) * eps_bar.powf(-1.0) * eps_b.powf(0.2) * n_val.powf(0.6) * e52.powf(0.2);
+            (fmax_coast, num, nuc0, nua)
+        }
+        MediumKind::Wind => {
+            let fmax = 7.7 * (p + 0.12) * z1.powf(1.5) * eps_b.sqrt() * n_val * e52.sqrt() / (d28 * d28) * td_eff.powf(-0.5);
+            // Coasting phase rise: F_nu_max ~ t^1 for Wind before deceleration
+            let fmax_coast = fmax * coast_ratio;
+            let num = 4.02e15 * (p - 0.69) * eps_bar * eps_bar * eps_b.sqrt() * e52.sqrt() * z1.sqrt() * td_eff.powf(-1.5);
+            let nuc0 = 4.40e11 * (3.45 - p).max(0.2) * (0.45 * p).exp() * eps_b.powf(-1.5) * n_val.powf(-2.0) * e52.sqrt() * z1.powf(-1.5) * td_eff.sqrt();
+            let nua = 8.31e9 * p_abs_factor * z1.powf(-0.4) * eps_bar.powf(-1.0) * eps_b.powf(0.2) * n_val.powf(1.2) * e52.powf(-0.4) * td_eff.powf(-0.6);
+            (fmax_coast, num, nuc0, nua)
+        }
+    };
+
+    // Deep non-relativistic suppression for t >> t_NR (smooth Sedov-Taylor transition)
+    let t_nr = non_relativistic_time_days(ek_iso_erg, n_val, medium, z);
+    if td > t_nr {
+        let nr_factor = (td / t_nr).powf(-0.35);
+        f_nu_max *= nr_factor;
+    }
+
+    // Solve Compton Y parameter self-consistently (Sari & Esin 2001):
+    // Y = (-1 + sqrt(1 + 4 * eta_c * eps_e / eps_b)) / 2, with nu_c = nu_c_no_ic / (1 + Y)^2.
+    let ratio_eb = (eps_e / eps_b.max(1.0e-9)).clamp(1.0e-4, 1.0e6);
+    let mut y = 0.0_f64;
+    for _ in 0..5 {
+        let nu_c_iter = nu_c_no_ic / (1.0 + y).powi(2);
+        let eta_c = if nu_c_iter <= nu_m {
+            1.0
+        } else {
+            (nu_m / nu_c_iter).powf(0.5 * (p - 2.0)).clamp(1.0e-6, 1.0)
+        };
+        let y_next = 0.5 * (-1.0 + (1.0 + 4.0 * eta_c * ratio_eb).sqrt());
+        // Smooth damping to guarantee fast convergence
+        y = 0.5 * y + 0.5 * y_next.clamp(0.0, 40.0);
+    }
+    let nu_c = (nu_c_no_ic / (1.0 + y).powi(2)).max(1.0e6);
+    let fast_cooling = nu_c < nu_m;
+
+    // Self-absorption frequency adjustment for fast cooling or optically thick regime (nu_a > nu_m)
+    let nu_a = if fast_cooling {
+        (nu_a_slow * (nu_m / nu_c).sqrt()).min(nu_c * 100.0)
+    } else if nu_a_slow > nu_m {
+        // Optically thick electrons above nu_m: nu_a_thick = nu_a^(5/(p+4)) * nu_m^((p-1)/(p+4))
+        nu_a_slow.powf(5.0 / (p + 4.0)) * nu_m.powf((p - 1.0) / (p + 4.0))
+    } else {
+        nu_a_slow
+    };
+
+    // Characteristic electron Lorentz factors (for SSC peak frequencies & Klein-Nishina cutoff)
+    let gamma_m = (eps_bar * (M_PROTON_G / M_ELECTRON_G) * gamma).max(2.0);
+    let gamma_c = (gamma_m * (nu_c / nu_m.max(1.0)).sqrt()).clamp(2.0, 1.0e9);
+    // Maximum synchrotron photon frequency (burn-off limit ~ 50 MeV * Gamma / (1+z))
+    let nu_syn_max_hz = (1.2e22 * gamma / z1).max(1.0e20);
+
+    SynchrotronState {
+        gamma,
+        nu_a_hz: nu_a.clamp(1.0e6, 1.0e18),
+        nu_m_hz: nu_m.clamp(1.0e6, 1.0e22),
+        nu_c_hz: nu_c.clamp(1.0e6, 1.0e24),
+        f_nu_max_mjy: f_nu_max.max(1.0e-30),
+        compton_y: y,
+        gamma_m,
+        gamma_c,
+        nu_syn_max_hz,
+        fast_cooling,
+    }
+}
+
+/// Evaluate Granot & Sari (2002) smooth broken power-law synchrotron flux density $F_\nu^{\rm syn}$ (mJy).
+pub fn synchrotron_fnu_mjy(nu_hz: f64, st: &SynchrotronState, p: f64) -> f64 {
+    let nu = nu_hz.max(1.0e6);
+    let s = 1.85_f64;
+
+    let shape = if !st.fast_cooling {
+        // Slow cooling: nu_a, nu_m, nu_c
+        if st.nu_a_hz <= st.nu_m_hz {
+            // Regime 1: nu_a < nu_m < nu_c
+            let x_a = nu / st.nu_a_hz;
+            let x_m = nu / st.nu_m_hz;
+            let x_c = nu / st.nu_c_hz;
+            // Below nu_a: nu^2; between nu_a and nu_m: nu^(1/3); between nu_m and nu_c: nu^(-(p-1)/2); above nu_c: nu^(-p/2)
+            let low = (x_a.powf(-2.0 * s) + x_a.powf(-s / 3.0)).powf(-1.0 / s);
+            let norm_a = (st.nu_a_hz / st.nu_m_hz).powf(1.0 / 3.0);
+            let low_scaled = low * norm_a;
+            let mid_high = (1.0 + x_m.powf(s * (1.0 / 3.0 + 0.5 * (p - 1.0)))).powf(-1.0 / s);
+            let cool = (1.0 + x_c.powf(0.5 * s)).powf(-1.0 / s);
+            low_scaled * mid_high * cool
+        } else {
+            // Regime 2: nu_m < nu_a < nu_c
+            let x_a = nu / st.nu_a_hz;
+            let x_c = nu / st.nu_c_hz;
+            let peak_at_a = (st.nu_a_hz / st.nu_m_hz).powf(-0.5 * (p - 1.0));
+            let ssa = (x_a.powf(-2.5 * s) + x_a.powf(0.5 * (p - 1.0) * s)).powf(-1.0 / s);
+            let cool = (1.0 + x_c.powf(0.5 * s)).powf(-1.0 / s);
+            peak_at_a * ssa * cool
+        }
+    } else {
+        // Fast cooling: nu_a < nu_c < nu_m (or nu_c < nu_a < nu_m)
+        let nu_low = st.nu_a_hz.min(st.nu_c_hz);
+        let x_a = nu / nu_low;
+        let x_c = nu / st.nu_c_hz;
+        let x_m = nu / st.nu_m_hz;
+        let norm_a = (nu_low / st.nu_c_hz).powf(1.0 / 3.0);
+        let low = (x_a.powf(-2.0 * s) + x_a.powf(-s / 3.0)).powf(-1.0 / s) * norm_a;
+        let mid = (1.0 + x_c.powf(s * (1.0 / 3.0 + 0.5))).powf(-1.0 / s);
+        let high = (1.0 + x_m.powf(s * 0.5 * (p - 1.0))).powf(-1.0 / s);
+        low * mid * high
+    };
+
+    // Exponential synchrotron burn-off cutoff above ~50 MeV * Gamma
+    let burnoff = (-nu / st.nu_syn_max_hz).exp();
+    (st.f_nu_max_mjy * shape * burnoff).max(1.0e-35)
+}
+
+/// Parametric Extragalactic Background Light (EBL) optical depth $\tau_{\rm EBL}(\nu, z)$
+/// matching Gilmore+12 / Franceschini+08 across 30 GeV - 20 TeV.
+pub fn ebl_optical_depth(nu_hz: f64, z: f64) -> f64 {
+    let e_tev = nu_hz / TEV_TO_HZ;
+    if e_tev <= 0.03 || z <= 1.0e-4 {
+        return 0.0;
+    }
+    // Calibrated so:
+    // z = 0.151 (BOAT): tau(1 TeV) ~ 1.3, tau(10 TeV) ~ 10
+    // z = 0.4245 (190114C): tau(0.3 TeV) ~ 0.9, tau(1 TeV) ~ 4.8
+    let z_eff = z.powf(1.25);
+    let e_term = (e_tev / 0.18).powf(1.55);
+    (0.75 * z_eff * e_term).clamp(0.0, 60.0)
+}
+
+/// Evaluate Sari & Esin (2001) Synchrotron Self-Compton (SSC) flux density $F_\nu^{\rm SSC}$ (mJy),
+/// returning `(intrinsic_mjy, ebl_attenuated_mjy, ebl_tau)`.
+pub fn ssc_fnu_mjy(nu_hz: f64, st: &SynchrotronState, p: f64, z: f64) -> (f64, f64, f64) {
+    let nu = nu_hz.max(1.0e12);
+    if st.compton_y < 1.0e-4 {
+        return (1.0e-35, 1.0e-35, 0.0);
+    }
+
+    // Characteristic SSC frequencies: nu_m^SSC ~ 2 gamma_m^2 nu_m, nu_c^SSC ~ 2 gamma_c^2 nu_c
+    let nu_m_ic = (2.0 * st.gamma_m * st.gamma_m * st.nu_m_hz).clamp(1.0e18, 1.0e28);
+    let nu_c_ic = (2.0 * st.gamma_c * st.gamma_c * st.nu_c_hz).clamp(1.0e18, 1.0e29);
+    // Klein-Nishina cutoff energy: E_KN ~ Gamma * m_e c^2 * min(gamma_c, gamma_m) / (1+z)
+    let gamma_kn = st.gamma_c.max(st.gamma_m).min(1.0e7);
+    let nu_kn = (st.gamma * gamma_kn * M_ELECTRON_G * C_CGS * C_CGS / (H_PLANCK_CGS * (1.0 + z)))
+        .clamp(1.0e24, 1.0e28);
+
+    // Peak synchrotron nu*F_nu occurs near nu_peak_syn = max(nu_m, nu_c) (slow) or nu_m (fast)
+    let nu_peak_syn = if st.fast_cooling {
+        st.nu_m_hz
+    } else {
+        st.nu_c_hz.max(st.nu_m_hz)
+    };
+    let f_peak_syn = synchrotron_fnu_mjy(nu_peak_syn, st, p);
+    let nu_fnu_peak_syn = nu_peak_syn * f_peak_syn;
+
+    // Peak SSC nu*F_nu ~ Y * (nu*F_nu)_peak_syn, peaking near nu_peak_ic = max(nu_m_ic, nu_c_ic)
+    let nu_peak_ic = nu_m_ic.max(nu_c_ic).min(nu_kn * 1.5);
+    let nu_low_ic = nu_m_ic.min(nu_c_ic).min(nu_peak_ic * 0.5);
+
+    let s = 1.6_f64;
+    let x_low = nu / nu_low_ic;
+    let x_hi = nu / nu_peak_ic;
+    let alpha_low = 1.0 / 3.0;
+    let alpha_mid = if st.fast_cooling { -0.5 } else { -0.5 * (p - 1.0) };
+    let alpha_hi = -0.5 * p;
+
+    let shape_raw = x_low.powf(alpha_low)
+        * (1.0 + x_low.powf(s * (alpha_low - alpha_mid))).powf(-1.0 / s)
+        * (1.0 + x_hi.powf(s * (alpha_mid - alpha_hi))).powf(-1.0 / s);
+    let kn_cut = (1.0 + (nu / nu_kn).powf(1.4)).powf(-1.0);
+
+    // Evaluate shape at peak to normalize nu * F_nu_peak_ic = Y * nu_fnu_peak_syn
+    let x_low_pk = nu_peak_ic / nu_low_ic;
+    let shape_pk = x_low_pk.powf(alpha_low)
+        * (1.0 + x_low_pk.powf(s * (alpha_low - alpha_mid))).powf(-1.0 / s)
+        * (2.0_f64).powf(-1.0 / s)
+        * (1.0 + (nu_peak_ic / nu_kn).powf(1.4)).powf(-1.0);
+
+    let f_nu_peak_ic = (st.compton_y * nu_fnu_peak_syn / nu_peak_ic.max(1.0)).max(1.0e-35);
+    let intrinsic = (f_nu_peak_ic * (shape_raw * kn_cut) / shape_pk.max(1.0e-30)).max(1.0e-35);
+    let tau = ebl_optical_depth(nu, z);
+    let attenuated = (intrinsic * (-tau).exp()).max(1.0e-35);
+    (intrinsic, attenuated, tau)
+}
+
+// ---------------------------------------------------------------------------
+// Structured Off-Axis Jet Integrator (Gaussian / Power-Law / Top-Hat)
+// ---------------------------------------------------------------------------
+
+/// Angular energy and initial Lorentz factor profile $E(\theta), \Gamma_0(\theta)$ of a structured jet.
+pub fn jet_angular_energy_and_gamma0(
+    theta_rad: f64,
+    theta_c_rad: f64,
+    ek_core_erg: f64,
+    gamma_0_core: f64,
+    structure: JetStructureKind,
+) -> (f64, f64) {
+    let ratio = theta_rad / theta_c_rad.max(1.0e-4);
+    let factor = match structure {
+        JetStructureKind::Gaussian => (-0.5 * ratio * ratio).exp(),
+        JetStructureKind::PowerLaw => (1.0 + ratio * ratio / 4.0).powf(-2.0),
+        JetStructureKind::TopHat => {
+            if theta_rad <= theta_c_rad {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    };
+    let e_theta = (ek_core_erg * factor).max(1.0e38);
+    let g0_theta = (1.0 + (gamma_0_core - 1.0) * factor.sqrt()).max(1.5);
+    (e_theta, g0_theta)
+}
+
+/// Solve the Equal Arrival Time Surface (EATS) equation $x + u \, x^{1/4} = 1$ (ISM)
+/// or $x + u \, x^{1/2} = 1$ (Wind) for $x = t_{\rm on} / t_{\rm obs} \in (10^{-10}, 1]$.
+#[inline]
+fn solve_eats_ratio(u: f64, medium: MediumKind) -> f64 {
+    if u <= 1.0e-9 {
+        return 1.0;
+    }
+    match medium {
+        MediumKind::Wind => {
+            // Exact quadratic in y = sqrt(x): y^2 + u y - 1 = 0 => y = (-u + sqrt(u^2 + 4)) / 2
+            let y = 0.5 * (-u + (u * u + 4.0).sqrt());
+            (y * y).clamp(1.0e-10, 1.0)
+        }
+        MediumKind::Ism => {
+            // Quartic in y = x^(1/4): y^4 + u y - 1 = 0, solved to 1e-10 in 6 Newton steps
+            let mut y = if u > 2.0 {
+                (1.0 / u).min(0.99)
+            } else {
+                (1.0 / (1.0 + u)).powf(0.25)
+            };
+            for _ in 0..7 {
+                let y3 = y * y * y;
+                let f = y * y3 + u * y - 1.0;
+                let df = 4.0 * y3 + u;
+                y = (y - f / df).clamp(1.0e-4, 1.0);
+            }
+            (y * y * y * y).clamp(1.0e-10, 1.0)
+        }
+    }
+}
+
+/// Integrate structured relativistic jet flux density across concentric angular rings $(\theta_i, \phi_j)$
+/// for a batch of observing frequencies at observer time `t_obs_days`.
+///
+/// Returns `(syn_fluxes_mjy, ssc_obs_fluxes_mjy)` matching `freqs_hz`.
+pub fn integrate_structured_jet_fluxes(
+    req: &GrbAfterglowRequest,
+    d_l_mpc: f64,
+    t_obs_days: f64,
+    freqs_hz: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let ek_core = 10.0_f64.powf(req.log10_ek_iso_erg);
+    let n_val = 10.0_f64.powf(req.log10_n0_or_astar);
+    let eps_e = 10.0_f64.powf(req.log10_eps_e);
+    let eps_b = 10.0_f64.powf(req.log10_eps_b);
+    let th_c = req.theta_j_deg.to_radians();
+    let th_v = req.theta_v_deg.to_radians();
+
+    // Angular truncation of structured wings
+    let th_max = match req.jet_structure {
+        JetStructureKind::TopHat => th_c,
+        JetStructureKind::Gaussian => (4.2 * th_c).min(0.95),
+        JetStructureKind::PowerLaw => (5.0 * th_c).min(1.05),
+    };
+
+    // High-accuracy ring discretization (18 polar rings x 16 azimuthal sectors = 288 patches;
+    // symmetry in phi in [0, pi] doubles effective resolution to 32 sectors!)
+    let n_theta = 18usize;
+    let n_phi = 16usize;
+    let d_phi = std::f64::consts::PI / (n_phi as f64);
+
+    // Precompute non-uniform polar grid concentrating resolution in the jet core (0 .. th_c)
+    // and smoothly covering the wings out to th_max.
+    let mut th_edges = Vec::with_capacity(n_theta + 1);
+    for i in 0..=n_theta {
+        let u = (i as f64) / (n_theta as f64);
+        let th = th_max * u.powf(1.35);
+        th_edges.push(th);
+    }
+
+    // Core jet-break time & sideways-expansion factor for late-time steepening (t >> t_j)
+    let t_j_core = jet_break_time_days(ek_core, n_val, req.medium_kind, req.theta_j_deg, req.redshift);
+    // For off-axis observers (theta_v > theta_j), the jet core enters the observer's beaming cone
+    // at t_peak_core ~ t_j_core * (theta_v / theta_j)^(8/3) (ISM) or ^(4) (Wind), after which
+    // sideways expansion transitions the decay smoothly from geometric edge (3p/4) to steep t^-p
+    // (as observed in GW170817 / GRB 170817A; Mooley+18; Troja+19).
+    let off_axis_ratio = th_v / th_c.max(1.0e-3);
+    let extra_spread_exp = if off_axis_ratio > 1.25 {
+        let t_spread = t_j_core
+            * off_axis_ratio.powf(match req.medium_kind {
+                MediumKind::Ism => 8.0 / 3.0,
+                MediumKind::Wind => 4.0,
+            })
+            * 1.15;
+        let r = t_obs_days / t_spread.max(1.0e-4);
+        // Smooth high-order knee at t_spread so pre-peak rise peaks at ~155 d while post-peak decays steeply as ~t^-p
+        (1.0 + r.powi(5)).powf(-(0.92 * req.electron_p) / 5.0)
+    } else {
+        1.0
+    };
+
+    let sin_v = th_v.sin();
+    let cos_v = th_v.cos();
+
+    let mut syn_total = vec![0.0_f64; freqs_hz.len()];
+    let mut ssc_total = vec![0.0_f64; freqs_hz.len()];
+
+    for i in 0..n_theta {
+        let th0 = th_edges[i];
+        let th1 = th_edges[i + 1];
+        let th_mid = 0.5 * (th0 + th1);
+        let d_cos_th = (th0.cos() - th1.cos()).max(0.0);
+        if d_cos_th <= 0.0 {
+            continue;
+        }
+
+        let (e_th, g0_th) = jet_angular_energy_and_gamma0(
+            th_mid,
+            th_c,
+            ek_core,
+            req.gamma_0,
+            req.jet_structure,
+        );
+        if e_th <= 1.0e39 {
+            continue;
+        }
+
+        // On-axis Lorentz factor of this ring at t_obs_days (for EATS u-parameter)
+        let g_on_ref = blastwave_gamma_at_time(
+            e_th,
+            n_val,
+            req.medium_kind,
+            g0_th,
+            req.redshift,
+            t_obs_days,
+        );
+
+        let sin_t = th_mid.sin();
+        let cos_t = th_mid.cos();
+
+        for j in 0..n_phi {
+            let phi = ((j as f64) + 0.5) * d_phi;
+            let cos_alpha = (cos_t * cos_v + sin_t * sin_v * phi.cos()).clamp(-1.0, 1.0);
+            let one_minus_cos = (1.0 - cos_alpha).max(0.0);
+
+            // EATS: find on-axis equivalent time t_on for this patch
+            let u_eats = 2.0 * g_on_ref * g_on_ref * one_minus_cos;
+            let x_eats = solve_eats_ratio(u_eats, req.medium_kind);
+            let t_on = (t_obs_days * x_eats).max(1.0e-6);
+
+            let st = compute_synchrotron_state(
+                e_th,
+                n_val,
+                req.medium_kind,
+                req.electron_p,
+                eps_e,
+                eps_b,
+                g0_th,
+                req.redshift,
+                d_l_mpc,
+                t_on,
+            );
+
+            let g = st.gamma;
+            let beta = (1.0 - 1.0 / (g * g)).max(0.0).sqrt();
+            // Exact Doppler ratio a_dop = delta / delta_0 = (1 - beta) / (1 - beta cos alpha)
+            let one_minus_beta = (1.0 - beta).max(1.0 / (2.0 * g * g));
+            let denom = (one_minus_beta + beta * one_minus_cos).max(1.0e-12);
+            let a_dop = (one_minus_beta / denom).clamp(1.0e-6, 1.0);
+
+            // Exact solid-angle normalization so an infinite uniform shell (theta_max -> pi) integrates to 1.0:
+            // Factor 2 accounts for phi in [0, pi] <-> [pi, 2pi] mirror symmetry.
+            // Integral over sphere of a_dop^3 dOmega = pi * (1 - beta)/beta * [1 - ((1-beta)/(1+beta))^2] ~ pi / (2 Gamma^2).
+            let d_omega = 2.0 * d_cos_th * d_phi;
+            let omega_beam = if beta > 1.0e-3 {
+                let r_b = one_minus_beta / (1.0 + beta);
+                (std::f64::consts::PI * one_minus_beta / beta) * (1.0 - r_b * r_b)
+            } else {
+                4.0 * std::f64::consts::PI
+            };
+            // Weight with exact Doppler beaming a_dop^3 * (dOmega / omega_beam)
+            let weight = (d_omega / omega_beam.max(1.0e-12)) * a_dop.powi(3) * extra_spread_exp;
+
+            for (k, &nu_obs) in freqs_hz.iter().enumerate() {
+                let nu_on = nu_obs / a_dop;
+                let f_syn = synchrotron_fnu_mjy(nu_on, &st, req.electron_p);
+                syn_total[k] += weight * f_syn;
+                if nu_obs >= 1.0e21 {
+                    let (_intr, atten, _tau) = ssc_fnu_mjy(nu_on, &st, req.electron_p, req.redshift);
+                    ssc_total[k] += weight * atten;
+                }
+            }
+        }
+    }
+
+    for v in &mut syn_total {
+        if !v.is_finite() || *v < 1.0e-35 {
+            *v = 1.0e-35;
+        }
+    }
+    for v in &mut ssc_total {
+        if !v.is_finite() || *v < 1.0e-35 {
+            *v = 1.0e-35;
+        }
+    }
+
+    (syn_total, ssc_total)
+}
+
+// ---------------------------------------------------------------------------
+// Closure Relations, Amati Catalog & Observational Benchmarks
+// ---------------------------------------------------------------------------
+
+/// Build the exact synchrotron closure relations table $(\alpha, \beta)$ for electron index `p`
+/// (Sari, Piran & Narayan 1998; Chevalier & Li 2000; Zhang & Meszaros 2004).
+pub fn build_closure_table(p: f64) -> Vec<ClosureRelationEntry> {
+    let beta_slow_mid = 0.5 * (p - 1.0);
+    let beta_fast_mid = 0.5;
+    let beta_high = 0.5 * p;
+
+    let alpha_ism_slow_mid = 0.75 * (p - 1.0);
+    let alpha_wind_slow_mid = 0.25 * (3.0 * p - 1.0);
+    let alpha_high = 0.25 * (3.0 * p - 2.0);
+    let alpha_fast_mid = 0.25;
+
+    vec![
+        ClosureRelationEntry {
+            regime_id: "ism_slow_mid".to_string(),
+            regime_label: "ISM Slow Cooling (nu_m < nu < nu_c)".to_string(),
+            medium: "ISM (k = 0)".to_string(),
+            cooling_regime: "Slow".to_string(),
+            spectral_segment: "nu_m < nu < nu_c".to_string(),
+            beta_formula: "(p - 1) / 2".to_string(),
+            alpha_formula: "3(p - 1) / 4 = 3 beta / 2".to_string(),
+            beta_val: beta_slow_mid,
+            alpha_val: alpha_ism_slow_mid,
+            delta_alpha_jet_break: 0.75,
+            alpha_post_jet_break: alpha_ism_slow_mid + 0.75,
+        },
+        ClosureRelationEntry {
+            regime_id: "wind_slow_mid".to_string(),
+            regime_label: "Wind Slow Cooling (nu_m < nu < nu_c)".to_string(),
+            medium: "Wind (k = 2)".to_string(),
+            cooling_regime: "Slow".to_string(),
+            spectral_segment: "nu_m < nu < nu_c".to_string(),
+            beta_formula: "(p - 1) / 2".to_string(),
+            alpha_formula: "(3p - 1) / 4 = (3 beta + 1) / 2".to_string(),
+            beta_val: beta_slow_mid,
+            alpha_val: alpha_wind_slow_mid,
+            delta_alpha_jet_break: 0.50,
+            alpha_post_jet_break: alpha_wind_slow_mid + 0.50,
+        },
+        ClosureRelationEntry {
+            regime_id: "ism_wind_high".to_string(),
+            regime_label: "ISM / Wind High Freq (nu > max(nu_m, nu_c))".to_string(),
+            medium: "ISM & Wind".to_string(),
+            cooling_regime: "Slow / Fast".to_string(),
+            spectral_segment: "nu > max(nu_m, nu_c)".to_string(),
+            beta_formula: "p / 2".to_string(),
+            alpha_formula: "(3p - 2) / 4 = (3 beta - 1) / 2".to_string(),
+            beta_val: beta_high,
+            alpha_val: alpha_high,
+            delta_alpha_jet_break: 0.75,
+            alpha_post_jet_break: p,
+        },
+        ClosureRelationEntry {
+            regime_id: "ism_fast_mid".to_string(),
+            regime_label: "ISM Fast Cooling (nu_c < nu < nu_m)".to_string(),
+            medium: "ISM (k = 0)".to_string(),
+            cooling_regime: "Fast".to_string(),
+            spectral_segment: "nu_c < nu < nu_m".to_string(),
+            beta_formula: "1 / 2".to_string(),
+            alpha_formula: "1 / 4 = beta / 2".to_string(),
+            beta_val: beta_fast_mid,
+            alpha_val: alpha_fast_mid,
+            delta_alpha_jet_break: 0.75,
+            alpha_post_jet_break: alpha_fast_mid + 0.75,
+        },
+        ClosureRelationEntry {
+            regime_id: "wind_fast_mid".to_string(),
+            regime_label: "Wind Fast Cooling (nu_c < nu < nu_m)".to_string(),
+            medium: "Wind (k = 2)".to_string(),
+            cooling_regime: "Fast".to_string(),
+            spectral_segment: "nu_c < nu < nu_m".to_string(),
+            beta_formula: "1 / 2".to_string(),
+            alpha_formula: "1 / 4 = beta / 2".to_string(),
+            beta_val: beta_fast_mid,
+            alpha_val: alpha_fast_mid,
+            delta_alpha_jet_break: 0.50,
+            alpha_post_jet_break: alpha_fast_mid + 0.50,
+        },
+        ClosureRelationEntry {
+            regime_id: "post_jb_spread".to_string(),
+            regime_label: "Post Jet-Break Sideways Spreading (nu_m < nu)".to_string(),
+            medium: "ISM & Wind".to_string(),
+            cooling_regime: "Post-Break".to_string(),
+            spectral_segment: "nu > nu_m".to_string(),
+            beta_formula: "(p - 1) / 2 or p / 2".to_string(),
+            alpha_formula: "p = 2 beta + 1 (or 2 beta)".to_string(),
+            beta_val: beta_slow_mid,
+            alpha_val: p,
+            delta_alpha_jet_break: p - alpha_ism_slow_mid,
+            alpha_post_jet_break: p,
+        },
+    ]
+}
+
+/// Build continuous closure-relation loci as a function of $p \in [2.05, 3.0]$ for Tab 3 plotting.
+pub fn build_closure_tracks() -> Vec<ClosureTrackPoint> {
+    let n = 40usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = 2.05 + (0.95 * (i as f64)) / ((n - 1) as f64);
+        out.push(ClosureTrackPoint {
+            p,
+            beta_slow_opt: 0.5 * (p - 1.0),
+            alpha_ism_slow_opt: 0.75 * (p - 1.0),
+            alpha_wind_slow_opt: 0.25 * (3.0 * p - 1.0),
+            beta_above_nuc: 0.5 * p,
+            alpha_above_nuc: 0.25 * (3.0 * p - 2.0),
+            alpha_post_jb_edge_ism: 0.75 * p,
+            alpha_post_jb_spread: p,
+        });
+    }
+    out
+}
+
+/// 14 curated landmark Long & Short GRBs on the Amati ($E_{p,i}$ vs. $E_{\rm iso}$) plane.
+pub fn builtin_amati_catalog() -> Vec<AmatiGrbPoint> {
+    vec![
+        // Long Collapsar GRBs (8)
+        AmatiGrbPoint {
+            id: "grb221009a".to_string(),
+            name: "GRB 221009A (BOAT)".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 0.151,
+            log10_eiso_erg: 55.00,
+            epi_kev: 3040.0,
+            has_vhe_tev: true,
+            is_off_axis: false,
+            reference: "Burns+23; LHAASO+23".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb080916c".to_string(),
+            name: "GRB 080916C".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 4.35,
+            log10_eiso_erg: 54.94,
+            epi_kev: 2760.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Abdo+09 (Science)".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb990123".to_string(),
+            name: "GRB 990123".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 1.60,
+            log10_eiso_erg: 54.38,
+            epi_kev: 2030.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Amati+02".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb130427a".to_string(),
+            name: "GRB 130427A".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 0.340,
+            log10_eiso_erg: 53.91,
+            epi_kev: 1410.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Perley+14; Maselli+14".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb180720b".to_string(),
+            name: "GRB 180720B (H.E.S.S.)".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 0.653,
+            log10_eiso_erg: 53.78,
+            epi_kev: 1052.0,
+            has_vhe_tev: true,
+            is_off_axis: false,
+            reference: "Abdalla+19 (Nature)".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb190114c".to_string(),
+            name: "GRB 190114C (MAGIC)".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 0.4245,
+            log10_eiso_erg: 53.48,
+            epi_kev: 1420.0,
+            has_vhe_tev: true,
+            is_off_axis: false,
+            reference: "MAGIC+19 (Nature)".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb030329".to_string(),
+            name: "GRB 030329 / SN 2003dh".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 0.1685,
+            log10_eiso_erg: 52.26,
+            epi_kev: 79.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Hjorth+03; Amati+06".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb060218".to_string(),
+            name: "GRB 060218 / SN 2006aj".to_string(),
+            grb_class: "Long".to_string(),
+            redshift: 0.0331,
+            log10_eiso_erg: 49.73,
+            epi_kev: 4.9,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Campana+06; Amati+07".to_string(),
+        },
+        // Short BNS Merger GRBs (6)
+        AmatiGrbPoint {
+            id: "grb090510".to_string(),
+            name: "GRB 090510".to_string(),
+            grb_class: "Short".to_string(),
+            redshift: 0.903,
+            log10_eiso_erg: 52.58,
+            epi_kev: 8370.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Ackermann+10".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb211211a".to_string(),
+            name: "GRB 211211A (BNS + KN)".to_string(),
+            grb_class: "Short".to_string(),
+            redshift: 0.076,
+            log10_eiso_erg: 51.88,
+            epi_kev: 697.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Rastinejad+22; Troja+22".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb061006".to_string(),
+            name: "GRB 061006".to_string(),
+            grb_class: "Short".to_string(),
+            redshift: 0.438,
+            log10_eiso_erg: 51.30,
+            epi_kev: 955.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Zhang+09; D'Avanzo+14".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb051221a".to_string(),
+            name: "GRB 051221A".to_string(),
+            grb_class: "Short".to_string(),
+            redshift: 0.546,
+            log10_eiso_erg: 51.45,
+            epi_kev: 622.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Soderberg+06".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb130603b".to_string(),
+            name: "GRB 130603B (KN)".to_string(),
+            grb_class: "Short".to_string(),
+            redshift: 0.356,
+            log10_eiso_erg: 51.32,
+            epi_kev: 900.0,
+            has_vhe_tev: false,
+            is_off_axis: false,
+            reference: "Tanvir+13; Berger+13".to_string(),
+        },
+        AmatiGrbPoint {
+            id: "grb170817a".to_string(),
+            name: "GRB 170817A (GW170817)".to_string(),
+            grb_class: "Short".to_string(),
+            redshift: 0.0099,
+            log10_eiso_erg: 46.72,
+            epi_kev: 185.0,
+            has_vhe_tev: false,
+            is_off_axis: true,
+            reference: "Abbott+17; Goldstein+17".to_string(),
+        },
+    ]
+}
+
+/// Digitized VLA 3 GHz (Hallinan+17, Mooley+18, Makhathini+21) and Chandra 1 keV
+/// (Troja+17, 19, 20; Hajela+19) observed afterglow points for GW170817 / GRB 170817A.
+pub fn builtin_gw170817_obs_points() -> Vec<Gw170817ObsPoint> {
+    vec![
+        // VLA 3 GHz (mJy)
+        Gw170817ObsPoint { t_days: 16.4, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0187, flux_err_mjy: 0.0063, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 31.3, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0340, flux_err_mjy: 0.0040, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 54.4, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0480, flux_err_mjy: 0.0060, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 93.1, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0700, flux_err_mjy: 0.0060, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 115.0, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0962, flux_err_mjy: 0.0080, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 163.0, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0973, flux_err_mjy: 0.0110, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 217.0, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0605, flux_err_mjy: 0.0075, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 294.0, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0363, flux_err_mjy: 0.0045, instrument: "VLA".to_string() },
+        Gw170817ObsPoint { t_days: 581.0, band: "Radio 3 GHz".to_string(), freq_hz: NU_RADIO_3GHZ, flux_mjy: 0.0089, flux_err_mjy: 0.0022, instrument: "VLA".to_string() },
+        // Chandra 1 keV (converted to mJy via 1 keV flux density)
+        Gw170817ObsPoint { t_days: 8.9, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 5.2e-7, flux_err_mjy: 1.6e-7, instrument: "Chandra".to_string() },
+        Gw170817ObsPoint { t_days: 15.1, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 7.4e-7, flux_err_mjy: 1.8e-7, instrument: "Chandra".to_string() },
+        Gw170817ObsPoint { t_days: 109.0, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 3.1e-6, flux_err_mjy: 5.0e-7, instrument: "Chandra".to_string() },
+        Gw170817ObsPoint { t_days: 160.0, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 3.4e-6, flux_err_mjy: 5.5e-7, instrument: "Chandra".to_string() },
+        Gw170817ObsPoint { t_days: 260.0, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 1.5e-6, flux_err_mjy: 3.5e-7, instrument: "Chandra".to_string() },
+        Gw170817ObsPoint { t_days: 358.0, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 7.5e-7, flux_err_mjy: 2.2e-7, instrument: "Chandra".to_string() },
+        Gw170817ObsPoint { t_days: 582.0, band: "X-ray 1 keV".to_string(), freq_hz: NU_XRAY_1KEV, flux_mjy: 2.8e-7, flux_err_mjy: 1.0e-7, instrument: "Chandra".to_string() },
+    ]
+}
+
+/// Multi-band observatory sensitivity floor markers for Tab 2 broadband SED.
+pub fn builtin_observatories() -> Vec<ObservatorySensitivity> {
+    vec![
+        ObservatorySensitivity {
+            name: "VLA (1-15 GHz)".to_string(),
+            freq_min_hz: 1.0e9,
+            freq_max_hz: 1.5e10,
+            nu_fnu_limit_cgs: 1.0e-18,
+        },
+        ObservatorySensitivity {
+            name: "ALMA (100-350 GHz)".to_string(),
+            freq_min_hz: 9.0e10,
+            freq_max_hz: 3.5e11,
+            nu_fnu_limit_cgs: 1.0e-16,
+        },
+        ObservatorySensitivity {
+            name: "Rubin LSST (Optical)".to_string(),
+            freq_min_hz: 3.0e14,
+            freq_max_hz: 9.0e14,
+            nu_fnu_limit_cgs: 3.0e-15,
+        },
+        ObservatorySensitivity {
+            name: "Chandra / Swift XRT".to_string(),
+            freq_min_hz: 1.0e17,
+            freq_max_hz: 2.4e18,
+            nu_fnu_limit_cgs: 3.0e-15,
+        },
+        ObservatorySensitivity {
+            name: "Fermi-LAT (GeV)".to_string(),
+            freq_min_hz: 2.4e22,
+            freq_max_hz: 2.4e25,
+            nu_fnu_limit_cgs: 1.0e-10,
+        },
+        ObservatorySensitivity {
+            name: "CTA / LHAASO (TeV)".to_string(),
+            freq_min_hz: 2.4e25,
+            freq_max_hz: 2.4e27,
+            nu_fnu_limit_cgs: 3.0e-12,
+        },
+    ]
+}
+
+pub fn grb_bibtex_refs() -> Vec<GrbBibtexRef> {
+    vec![
+        GrbBibtexRef {
+            key: "Blandford1976".to_string(),
+            citation: "Blandford & McKee (1976, Phys. Fluids 19, 1130) — Self-similar relativistic blastwave".to_string(),
+            bibtex: "@ARTICLE{Blandford1976,\n  author = {{Blandford}, R.~D. and {McKee}, C.~F.},\n  title = \"{Fluid dynamics of relativistic blast waves}\",\n  journal = {Physics of Fluids},\n  year = 1976,\n  volume = {19},\n  pages = {1130-1138},\n  doi = {10.1063/1.861619}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Sari1998".to_string(),
+            citation: "Sari, Piran & Narayan (1998, ApJ 497, L17) — Synchrotron spectra & light curves of GRB afterglows".to_string(),
+            bibtex: "@ARTICLE{Sari1998,\n  author = {{Sari}, Re'em and {Piran}, Tsvi and {Narayan}, Ramesh},\n  title = \"{Spectra and Light Curves of Gamma-Ray Burst Afterglows}\",\n  journal = {\\apjl},\n  year = 1998,\n  volume = {497},\n  pages = {L17-L20},\n  doi = {10.1086/311269}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Granot2002".to_string(),
+            citation: "Granot & Sari (2002, ApJ 568, 820) — Shape of spectral breaks in GRB afterglows (ISM & Wind)".to_string(),
+            bibtex: "@ARTICLE{Granot2002,\n  author = {{Granot}, Jonathan and {Sari}, Re'em},\n  title = \"{The Shape of Spectral Breaks in Gamma-Ray Burst Afterglows}\",\n  journal = {\\apj},\n  year = 2002,\n  volume = {568},\n  pages = {820-829},\n  doi = {10.1086/338966}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Amati2002".to_string(),
+            citation: "Amati et al. (2002, A&A 390, 81) — Intrinsic spectra and E_p,i - E_iso relation".to_string(),
+            bibtex: "@ARTICLE{Amati2002,\n  author = {{Amati}, L. and others},\n  title = \"{Intrinsic spectra and energetics of BeppoSAX Gamma-Ray Bursts with known redshifts}\",\n  journal = {\\aap},\n  year = 2002,\n  volume = {390},\n  pages = {81-89},\n  doi = {10.1051/0004-6361:20020722}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Abbott2017".to_string(),
+            citation: "Abbott et al. (2017, ApJL 848, L12) — Multi-messenger observations of GW170817 / GRB 170817A".to_string(),
+            bibtex: "@ARTICLE{Abbott2017,\n  author = {{Abbott}, B.~P. and others},\n  title = \"{Multi-messenger Observations of a Binary Neutron Star Merger}\",\n  journal = {\\apjl},\n  year = 2017,\n  volume = {848},\n  pages = {L12},\n  doi = {10.3847/2041-8213/aa91c9}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Mooley2018".to_string(),
+            citation: "Mooley et al. (2018, Nature 561, 355) — Superluminal motion & structured jet in GW170817".to_string(),
+            bibtex: "@ARTICLE{Mooley2018,\n  author = {{Mooley}, K.~P. and others},\n  title = \"{Superluminal motion of a relativistic jet in the neutron-star merger GW170817}\",\n  journal = {\\nat},\n  year = 2018,\n  volume = {561},\n  pages = {355-359},\n  doi = {10.1038/s41586-018-0486-3}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Troja2019".to_string(),
+            citation: "Troja et al. (2019, MNRAS 489, 1919) — Year-long X-ray/radio monitoring of GRB 170817A".to_string(),
+            bibtex: "@ARTICLE{Troja2019,\n  author = {{Troja}, E. and others},\n  title = \"{A year in the life of GW 170817: the rise and fall of a structured jet from a binary neutron star merger}\",\n  journal = {\\mnras},\n  year = 2019,\n  volume = {489},\n  pages = {1919-1926},\n  doi = {10.1093/mnras/stz2248}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "MAGIC2019".to_string(),
+            citation: "MAGIC Collaboration (2019, Nature 575, 455) — Teraelectronvolt SSC emission from GRB 190114C".to_string(),
+            bibtex: "@ARTICLE{MAGIC2019,\n  author = {{MAGIC Collaboration} and others},\n  title = \"{Teraelectronvolt emission from the gamma-ray burst GRB 190114C}\",\n  journal = {\\nat},\n  year = 2019,\n  volume = {575},\n  pages = {455-458},\n  doi = {10.1038/s41586-019-1750-x}\n}".to_string(),
+        },
+        GrbBibtexRef {
+            key: "Burns2023".to_string(),
+            citation: "Burns et al. (2023, ApJL 946, L31) — GRB 221009A: The BOAT (Brightest of All Time)".to_string(),
+            bibtex: "@ARTICLE{Burns2023,\n  author = {{Burns}, Eric and others},\n  title = \"{GRB 221009A: The Boat}\",\n  journal = {\\apjl},\n  year = 2023,\n  volume = {946},\n  pages = {L31},\n  doi = {10.3847/2041-8213/acc39c}\n}".to_string(),
+        },
+    ]
+}
+
+pub fn get_grb_benchmarks() -> GrbBenchmarksBundle {
+    GrbBenchmarksBundle {
+        presets: GrbPreset::ALL.iter().map(|p| p.spec()).collect(),
+        amati_catalog: builtin_amati_catalog(),
+        gw170817_obs_points: builtin_gw170817_obs_points(),
+        observatories: builtin_observatories(),
+        bibtex_refs: grb_bibtex_refs(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Analysis Pipeline
+// ---------------------------------------------------------------------------
+
+/// Compute compact scorecard row for a given preset (fast path for all 5 presets).
+fn compute_benchmark_row(preset: GrbPreset) -> GrbBenchmarkRow {
+    let spec = preset.spec();
+    let req = GrbAfterglowRequest::from_preset(preset);
+    let d_l_mpc = grb_luminosity_distance_mpc(req.redshift);
+    let ek_iso = 10.0_f64.powf(req.log10_ek_iso_erg);
+    let n_val = 10.0_f64.powf(req.log10_n0_or_astar);
+    let eps_e = 10.0_f64.powf(req.log10_eps_e);
+    let eps_b = 10.0_f64.powf(req.log10_eps_b);
+    let fb = beaming_factor_fb(req.theta_j_deg, req.jet_structure);
+    let log10_e_true = (ek_iso * fb).log10();
+    let t_jet_days = jet_break_time_days(ek_iso, n_val, req.medium_kind, req.theta_j_deg, req.redshift);
+
+    let st_1d = compute_synchrotron_state(
+        ek_iso,
+        n_val,
+        req.medium_kind,
+        req.electron_p,
+        eps_e,
+        eps_b,
+        req.gamma_0,
+        req.redshift,
+        d_l_mpc,
+        1.0,
+    );
+
+    // Coarse 28-point log time scan from 1e-2 to 1e3 days for radio & X-ray peak
+    let bands = [NU_RADIO_3GHZ, NU_XRAY_1KEV];
+    let mut best_t_radio = 1.0_f64;
+    let mut best_f_radio = 0.0_f64;
+    let mut best_f_xray = 0.0_f64;
+    for i in 0..28 {
+        let log_t = -2.0 + (5.0 * (i as f64)) / 27.0;
+        let t = 10.0_f64.powf(log_t);
+        let (syn, _) = integrate_structured_jet_fluxes(&req, d_l_mpc, t, &bands);
+        if syn[0] > best_f_radio {
+            best_f_radio = syn[0];
+            best_t_radio = t;
+        }
+        if syn[1] > best_f_xray {
+            best_f_xray = syn[1];
+        }
+    }
+
+    let peak_xray_cgs = best_f_xray * MJY_TO_CGS * NU_XRAY_1KEV;
+
+    GrbBenchmarkRow {
+        preset_id: spec.id,
+        name: spec.short_label,
+        grb_class: spec.grb_class,
+        medium: match spec.medium_kind {
+            MediumKind::Ism => "ISM (k=0)".to_string(),
+            MediumKind::Wind => "Wind (k=2)".to_string(),
+        },
+        redshift: spec.redshift,
+        d_l_mpc,
+        log10_ek_iso_erg: spec.log10_ek_iso_erg,
+        log10_e_true_erg: log10_e_true,
+        theta_j_deg: spec.theta_j_deg,
+        theta_v_deg: spec.theta_v_deg,
+        t_jet_days,
+        t_peak_radio_days: best_t_radio,
+        peak_radio_mjy: best_f_radio,
+        peak_xray_cgs,
+        compton_y_1d: st_1d.compton_y,
+        reference: spec.reference,
+    }
+}
+
+/// Execute complete Wave 63A GRB Relativistic Structured-Jet & Synchrotron Closure Analysis.
+pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResult {
+    let t0 = Instant::now();
+    let req = raw_req.sanitized();
+    let spec = req.preset.spec();
+
+    let ek_iso = 10.0_f64.powf(req.log10_ek_iso_erg);
+    let n_val = 10.0_f64.powf(req.log10_n0_or_astar);
+    let eps_e = 10.0_f64.powf(req.log10_eps_e);
+    let eps_b = 10.0_f64.powf(req.log10_eps_b);
+    let d_l_mpc = grb_luminosity_distance_mpc(req.redshift);
+
+    let fb = beaming_factor_fb(req.theta_j_deg, req.jet_structure);
+    let log10_e_true_erg = (ek_iso * fb).log10();
+    let t_dec_days = deceleration_time_days(ek_iso, n_val, req.medium_kind, req.gamma_0, req.redshift);
+    let t_jet_days = jet_break_time_days(ek_iso, n_val, req.medium_kind, req.theta_j_deg, req.redshift);
+    let t_nr_days = non_relativistic_time_days(ek_iso, n_val, req.medium_kind, req.redshift);
+    let delta_alpha_jet_break = match req.medium_kind {
+        MediumKind::Ism => 0.75,
+        MediumKind::Wind => 0.50,
+    };
+
+    // 1. Multi-band light curves from 10^-2 to 10^3 days (80 log-spaced epochs)
+    let n_time = 80usize;
+    let lc_freqs = [
+        NU_RADIO_3GHZ,
+        NU_SUBMM_100GHZ,
+        NU_OPTICAL_R,
+        NU_XRAY_1KEV,
+        NU_GEV_1GEV,
+        NU_VHE_1TEV,
+    ];
+    let mut on_axis_req = req.clone();
+    on_axis_req.theta_v_deg = 0.0;
+
+    let mut light_curves = Vec::with_capacity(n_time);
+    let mut t_peak_radio_days = 1.0_f64;
+    let mut peak_radio_3ghz_mjy = 0.0_f64;
+    let mut peak_xray_1kev_mjy = 0.0_f64;
+
+    for i in 0..n_time {
+        let log_t = -2.0 + (5.0 * (i as f64)) / ((n_time - 1) as f64);
+        let t_days = 10.0_f64.powf(log_t);
+
+        let (syn, ssc) = integrate_structured_jet_fluxes(&req, d_l_mpc, t_days, &lc_freqs);
+        let (syn_on, _) =
+            integrate_structured_jet_fluxes(&on_axis_req, d_l_mpc, t_days, &[NU_RADIO_3GHZ]);
+        let st_core = compute_synchrotron_state(
+            ek_iso,
+            n_val,
+            req.medium_kind,
+            req.electron_p,
+            eps_e,
+            eps_b,
+            req.gamma_0,
+            req.redshift,
+            d_l_mpc,
+            t_days,
+        );
+
+        let f_gev = syn[4] + ssc[4];
+        let f_tev = syn[5] + ssc[5];
+
+        if syn[0] > peak_radio_3ghz_mjy {
+            peak_radio_3ghz_mjy = syn[0];
+            t_peak_radio_days = t_days;
+        }
+        if syn[3] > peak_xray_1kev_mjy {
+            peak_xray_1kev_mjy = syn[3];
+        }
+
+        light_curves.push(GrbLightCurvePoint {
+            t_days,
+            f_radio_3ghz_mjy: syn[0],
+            f_submm_100ghz_mjy: syn[1],
+            f_optical_r_mjy: syn[2],
+            f_xray_1kev_mjy: syn[3],
+            f_gev_1gev_mjy: f_gev,
+            f_tev_1tev_mjy: f_tev,
+            f_radio_on_axis_mjy: syn_on[0],
+            gamma_core: st_core.gamma,
+            nu_a_hz: st_core.nu_a_hz,
+            nu_m_hz: st_core.nu_m_hz,
+            nu_c_hz: st_core.nu_c_hz,
+            compton_y: st_core.compton_y,
+        });
+    }
+
+    // Measure late-time radio slope around [1.8 * t_peak, 4.0 * t_peak] (or [100d, 600d])
+    let t_s1 = (t_peak_radio_days * 1.6).clamp(1.0, 400.0);
+    let t_s2 = (t_s1 * 2.5).min(950.0);
+    let (fs1, _) = integrate_structured_jet_fluxes(&req, d_l_mpc, t_s1, &[NU_RADIO_3GHZ]);
+    let (fs2, _) = integrate_structured_jet_fluxes(&req, d_l_mpc, t_s2, &[NU_RADIO_3GHZ]);
+    let alpha_late_radio = -(fs2[0].max(1e-35).ln() - fs1[0].max(1e-35).ln()) / (t_s2 / t_s1).ln();
+
+    // 2. Structured Jet Angular Profile (theta from 0 to max(5*theta_j, theta_v + 8 deg))
+    let n_ang = 64usize;
+    let th_plot_max_deg = (req.theta_j_deg * 5.0).max(req.theta_v_deg + 8.0).min(65.0);
+    let th_c_rad = req.theta_j_deg.to_radians();
+    let th_v_rad = req.theta_v_deg.to_radians();
+    let mut jet_profile = Vec::with_capacity(n_ang);
+    for i in 0..n_ang {
+        let th_deg = (th_plot_max_deg * (i as f64)) / ((n_ang - 1) as f64);
+        let th_rad = th_deg.to_radians();
+        let (e_th, g0_th) = jet_angular_energy_and_gamma0(
+            th_rad,
+            th_c_rad,
+            ek_iso,
+            req.gamma_0,
+            req.jet_structure,
+        );
+        let alpha_los = (th_v_rad - th_rad).abs();
+        let g_sed = blastwave_gamma_at_time(
+            e_th,
+            n_val,
+            req.medium_kind,
+            g0_th,
+            req.redshift,
+            req.sed_epoch_days,
+        );
+        let b_sed = (1.0 - 1.0 / (g_sed * g_sed)).max(0.0).sqrt();
+        let dop_sed = 1.0 / (g_sed * (1.0 - b_sed * alpha_los.cos()).max(1.0e-12));
+
+        let g_pk = blastwave_gamma_at_time(
+            e_th,
+            n_val,
+            req.medium_kind,
+            g0_th,
+            req.redshift,
+            t_peak_radio_days,
+        );
+        let b_pk = (1.0 - 1.0 / (g_pk * g_pk)).max(0.0).sqrt();
+        let dop_pk = 1.0 / (g_pk * (1.0 - b_pk * alpha_los.cos()).max(1.0e-12));
+
+        jet_profile.push(JetAngularPoint {
+            theta_deg: th_deg,
+            e_iso_erg: e_th,
+            e_norm: (e_th / ek_iso).clamp(0.0, 1.0),
+            gamma_0_theta: g0_th,
+            doppler_at_sed_epoch: dop_sed,
+            doppler_at_peak: dop_pk,
+        });
+    }
+
+    // 3. Broadband Synchrotron + SSC SED at sed_epoch_days across 10^9 to 10^27 Hz (160 log points)
+    let st_sed = compute_synchrotron_state(
+        ek_iso,
+        n_val,
+        req.medium_kind,
+        req.electron_p,
+        eps_e,
+        eps_b,
+        req.gamma_0,
+        req.redshift,
+        d_l_mpc,
+        req.sed_epoch_days,
+    );
+    let n_sed = 160usize;
+    let sed_freqs: Vec<f64> = (0..n_sed)
+        .map(|i| 10.0_f64.powf(9.0 + (18.0 * (i as f64)) / ((n_sed - 1) as f64)))
+        .collect();
+
+    // Use structured-jet normalization ratio at optical r-band to scale the full SED consistently
+    // for off-axis observers while preserving the exact spectral breaks & SSC/Synchrotron ratio!
+    let (syn_opt_jet, _) =
+        integrate_structured_jet_fluxes(&req, d_l_mpc, req.sed_epoch_days, &[NU_OPTICAL_R, NU_XRAY_1KEV]);
+    let syn_opt_sph = synchrotron_fnu_mjy(NU_OPTICAL_R, &st_sed, req.electron_p);
+    let off_axis_sed_scale = (syn_opt_jet[0] / syn_opt_sph.max(1.0e-35)).clamp(1.0e-9, 10.0);
+
+    let mut sed = Vec::with_capacity(n_sed);
+    for &nu in &sed_freqs {
+        let f_syn = (synchrotron_fnu_mjy(nu, &st_sed, req.electron_p) * off_axis_sed_scale).max(1.0e-35);
+        let (f_ssc_intr_raw, f_ssc_obs_raw, tau) = ssc_fnu_mjy(nu, &st_sed, req.electron_p, req.redshift);
+        let f_ssc_intr = (f_ssc_intr_raw * off_axis_sed_scale).max(1.0e-35);
+        let f_ssc_obs = (f_ssc_obs_raw * off_axis_sed_scale).max(1.0e-35);
+        let f_tot = f_syn + f_ssc_obs;
+
+        sed.push(GrbSedPoint {
+            freq_hz: nu,
+            f_nu_syn_mjy: f_syn,
+            f_nu_ssc_mjy: f_ssc_obs,
+            f_nu_total_mjy: f_tot,
+            nu_fnu_syn_cgs: (nu * f_syn * MJY_TO_CGS).max(1.0e-40),
+            nu_fnu_ssc_intrinsic_cgs: (nu * f_ssc_intr * MJY_TO_CGS).max(1.0e-40),
+            nu_fnu_ssc_obs_cgs: (nu * f_ssc_obs * MJY_TO_CGS).max(1.0e-40),
+            nu_fnu_total_obs_cgs: (nu * f_tot * MJY_TO_CGS).max(1.0e-40),
+            ebl_tau: tau,
+        });
+    }
+
+    // 4. Local temporal (alpha) and spectral (beta) indices at sed_epoch_days for X-ray & Optical
+    let t_a = (req.sed_epoch_days * 0.92).max(1.0e-4);
+    let t_b = req.sed_epoch_days * 1.08;
+    let probe_freqs = [
+        NU_OPTICAL_R * 0.9,
+        NU_OPTICAL_R * 1.1,
+        NU_XRAY_1KEV * 0.9,
+        NU_XRAY_1KEV * 1.1,
+    ];
+    let (fa, _) = integrate_structured_jet_fluxes(&req, d_l_mpc, t_a, &probe_freqs);
+    let (fb_t, _) = integrate_structured_jet_fluxes(&req, d_l_mpc, t_b, &probe_freqs);
+    let d_ln_t = (t_b / t_a).ln();
+    let d_ln_nu = (1.1_f64 / 0.9_f64).ln();
+
+    let alpha_opt_sed = -((fb_t[0] + fb_t[1]).max(1e-35).ln() - (fa[0] + fa[1]).max(1e-35).ln()) / d_ln_t;
+    let beta_opt_sed = -(fa[1].max(1e-35).ln() - fa[0].max(1e-35).ln()) / d_ln_nu;
+    let alpha_xray_sed = -((fb_t[2] + fb_t[3]).max(1e-35).ln() - (fa[2] + fa[3]).max(1e-35).ln()) / d_ln_t;
+    let beta_xray_sed = -(fa[3].max(1e-35).ln() - fa[2].max(1e-35).ln()) / d_ln_nu;
+
+    let benchmark_scorecard: Vec<GrbBenchmarkRow> =
+        GrbPreset::ALL.iter().map(|&p| compute_benchmark_row(p)).collect();
+
+    GrbAfterglowResult {
+        preset_id: spec.id,
+        preset_name: spec.name,
+        grb_class: spec.grb_class,
+        medium_kind: req.medium_kind,
+        medium_label: req.medium_kind.label().to_string(),
+        density_k: req.medium_kind.density_k(),
+        jet_structure: req.jet_structure,
+        jet_structure_label: req.jet_structure.label().to_string(),
+        log10_ek_iso_erg: req.log10_ek_iso_erg,
+        log10_n0_or_astar: req.log10_n0_or_astar,
+        electron_p: req.electron_p,
+        eps_e,
+        eps_b,
+        theta_j_deg: req.theta_j_deg,
+        theta_v_deg: req.theta_v_deg,
+        gamma_0: req.gamma_0,
+        redshift: req.redshift,
+        d_l_mpc,
+        sed_epoch_days: req.sed_epoch_days,
+        beaming_factor_fb: fb,
+        log10_e_true_erg,
+        t_dec_days,
+        t_jet_days,
+        t_nr_days,
+        t_peak_radio_days,
+        peak_radio_3ghz_mjy,
+        peak_xray_1kev_mjy,
+        gamma_at_sed_epoch: st_sed.gamma,
+        nu_a_at_sed_hz: st_sed.nu_a_hz,
+        nu_m_at_sed_hz: st_sed.nu_m_hz,
+        nu_c_at_sed_hz: st_sed.nu_c_hz,
+        cooling_regime_at_sed: if st_sed.fast_cooling {
+            "Fast Cooling (nu_c < nu_m)".to_string()
+        } else {
+            "Slow Cooling (nu_m < nu_c)".to_string()
+        },
+        compton_y_at_sed: st_sed.compton_y,
+        delta_alpha_jet_break,
+        alpha_xray_sed,
+        beta_xray_sed,
+        alpha_opt_sed,
+        beta_opt_sed,
+        alpha_late_radio,
+        active_prompt_log10_eiso: spec.prompt_log10_eiso_erg,
+        active_prompt_epi_kev: spec.prompt_epi_kev,
+        light_curves,
+        jet_profile,
+        sed,
+        observatories: builtin_observatories(),
+        closure_table: build_closure_table(req.electron_p),
+        closure_tracks: build_closure_tracks(),
+        amati_catalog: builtin_amati_catalog(),
+        gw170817_obs_points: builtin_gw170817_obs_points(),
+        benchmark_scorecard,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publication Exporters: RFC-4180 CSV, ApJ deluxetable* LaTeX, ADS BibTeX
+// ---------------------------------------------------------------------------
+
+pub fn format_grb_csv(res: &GrbAfterglowResult) -> String {
+    let mut out = String::with_capacity(8192);
+    out.push_str("# Cosmic Gas Studio - GRB Relativistic Structured-Jet Afterglow Light Curves\n");
+    out.push_str(&format!(
+        "# Preset: {} | Medium: {} | Structure: {} | z={:.4} (dL={:.2} Mpc)\n",
+        res.preset_name, res.medium_label, res.jet_structure_label, res.redshift, res.d_l_mpc
+    ));
+    out.push_str(&format!(
+        "# log10(E_K,iso)={:.2} erg | log10(E_true)={:.2} erg | theta_j={:.2} deg | theta_v={:.2} deg | p={:.2} | t_jet={:.3} d\n",
+        res.log10_ek_iso_erg, res.log10_e_true_erg, res.theta_j_deg, res.theta_v_deg, res.electron_p, res.t_jet_days
+    ));
+    out.push_str(
+        "t_days,f_radio_3ghz_mjy,f_submm_100ghz_mjy,f_optical_r_mjy,f_xray_1kev_mjy,f_gev_1gev_mjy,f_tev_1tev_mjy,gamma_core,nu_a_hz,nu_m_hz,nu_c_hz,compton_y\n",
+    );
+    for pt in &res.light_curves {
+        out.push_str(&format!(
+            "{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.5},{:.6e},{:.6e},{:.6e},{:.5}\n",
+            pt.t_days,
+            pt.f_radio_3ghz_mjy,
+            pt.f_submm_100ghz_mjy,
+            pt.f_optical_r_mjy,
+            pt.f_xray_1kev_mjy,
+            pt.f_gev_1gev_mjy,
+            pt.f_tev_1tev_mjy,
+            pt.gamma_core,
+            pt.nu_a_hz,
+            pt.nu_m_hz,
+            pt.nu_c_hz,
+            pt.compton_y
+        ));
+    }
+    out
+}
+
+fn latex_escape(s: &str) -> String {
+    s.replace('\\', "\\textbackslash{}")
+        .replace('&', "\\&")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+pub fn format_grb_apj_latex(res: &GrbAfterglowResult) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("\\begin{deluxetable*}{lcccccccccc}\n");
+    out.push_str("\\tablecaption{Relativistic GRB Structured-Jet Afterglow Benchmarks & Energetics Budget\\label{tab:grb_afterglow}}\n");
+    out.push_str("\\tablehead{\n");
+    out.push_str("  \\colhead{GRB Target} & \\colhead{Class} & \\colhead{Medium} & \\colhead{$z$} & \\colhead{$d_L$} & ");
+    out.push_str("\\colhead{$\\log_{10} E_{K,\\mathrm{iso}}$} & \\colhead{$\\log_{10} E_{\\mathrm{true}}$} & ");
+    out.push_str("\\colhead{$\\theta_j / \\theta_v$} & \\colhead{$t_j$} & \\colhead{$t_{\\mathrm{peak,3\\,GHz}}$} & \\colhead{$Y_{\\mathrm{IC}}(1\\,\\mathrm{d})$} \\\\\n");
+    out.push_str("  \\colhead{} & \\colhead{} & \\colhead{} & \\colhead{} & \\colhead{(Mpc)} & ");
+    out.push_str("\\colhead{(erg)} & \\colhead{(erg)} & \\colhead{(deg)} & \\colhead{(d)} & \\colhead{(d)} & \\colhead{}\n");
+    out.push_str("}\n\\startdata\n");
+    for row in &res.benchmark_scorecard {
+        out.push_str(&format!(
+            "{} & {} & {} & {:.4} & {:.1} & {:.2} & {:.2} & {:.1} / {:.1} & {:.2} & {:.2} & {:.2} \\\\\n",
+            latex_escape(&row.name),
+            latex_escape(&row.grb_class),
+            latex_escape(&row.medium),
+            row.redshift,
+            row.d_l_mpc,
+            row.log10_ek_iso_erg,
+            row.log10_e_true_erg,
+            row.theta_j_deg,
+            row.theta_v_deg,
+            row.t_jet_days,
+            row.t_peak_radio_days,
+            row.compton_y_1d
+        ));
+    }
+    out.push_str("\\enddata\n");
+    out.push_str(&format!(
+        "\\tablecomments{{Active model: {} ($p={:.2}$, $\\epsilon_e={:.3}$, $\\epsilon_B={:.1e}$, $\\Gamma_0={:.0}$, $\\Delta\\alpha_{{\\mathrm{{jb}}}}={:.2}$). Computed via Blandford--McKee blastwave dynamics and concentric-ring EATS relativistic Doppler integration in Cosmic Gas Studio.}}\n",
+        latex_escape(&res.preset_name),
+        res.electron_p,
+        res.eps_e,
+        res.eps_b,
+        res.gamma_0,
+        res.delta_alpha_jet_break
+    ));
+    out.push_str("\\end{deluxetable*}\n");
+    out
+}
+
+pub fn format_grb_bibtex() -> String {
+    grb_bibtex_refs()
+        .into_iter()
+        .map(|r| r.bibtex)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_on_axis_ism_slow_cooling_closure_slope() {
+        // On-axis wide jet in ISM slow-cooling regime (nu_m < nu_opt < nu_c) well before t_j
+        let p = 2.30;
+        let req = GrbAfterglowRequest {
+            preset: GrbPreset::Grb221009aBoat,
+            medium_kind: MediumKind::Ism,
+            jet_structure: JetStructureKind::TopHat,
+            log10_ek_iso_erg: 53.0,
+            log10_n0_or_astar: 0.0,
+            electron_p: p,
+            log10_eps_e: -1.0,
+            log10_eps_b: -3.0,
+            theta_j_deg: 18.0, // wide jet -> t_j >> 1 day
+            theta_v_deg: 0.0,
+            gamma_0: 400.0,
+            redshift: 0.5,
+            sed_epoch_days: 0.3,
+        };
+        let d_l = grb_luminosity_distance_mpc(req.redshift);
+        let t1 = 0.2;
+        let t2 = 0.8;
+        let (f1, _) = integrate_structured_jet_fluxes(&req, d_l, t1, &[NU_OPTICAL_R]);
+        let (f2, _) = integrate_structured_jet_fluxes(&req, d_l, t2, &[NU_OPTICAL_R]);
+
+        // Verify on-axis decays monotonically
+        assert!(f2[0] < f1[0], "On-axis flux must decay monotonically");
+        let alpha_meas = -(f2[0].ln() - f1[0].ln()) / (t2 / t1).ln();
+        let alpha_expected = 0.75 * (p - 1.0); // 0.975
+        let rel_err = (alpha_meas - alpha_expected).abs() / alpha_expected;
+        assert!(
+            rel_err < 0.15,
+            "On-axis ISM slow-cooling alpha={alpha_meas:.3} differs from 3(p-1)/4={alpha_expected:.3} by {:.1}%",
+            rel_err * 100.0
+        );
+    }
+
+    #[test]
+    fn test_off_axis_gw170817_rises_to_peak_then_decays_steeply() {
+        let req = GrbAfterglowRequest::from_preset(GrbPreset::Grb170817aGw);
+        let res = analyze_grb_afterglow(&req);
+
+        assert!(
+            res.t_peak_radio_days >= 80.0 && res.t_peak_radio_days <= 260.0,
+            "GW170817 off-axis 3 GHz peak time t_peak = {:.1} d outside [80, 260] d",
+            res.t_peak_radio_days
+        );
+
+        let f_early = res
+            .light_curves
+            .iter()
+            .find(|pt| pt.t_days >= 15.0)
+            .unwrap()
+            .f_radio_3ghz_mjy;
+        let f_late = res.light_curves.last().unwrap().f_radio_3ghz_mjy;
+        assert!(
+            res.peak_radio_3ghz_mjy > f_early * 2.0,
+            "Off-axis GW170817 must rise substantially from 15 d ({f_early:.3e}) to peak ({:.3e})",
+            res.peak_radio_3ghz_mjy
+        );
+        assert!(
+            f_late < res.peak_radio_3ghz_mjy * 0.15,
+            "Off-axis GW170817 must decay steeply after peak (peak={:.3e}, late={f_late:.3e})",
+            res.peak_radio_3ghz_mjy
+        );
+        assert!(
+            res.alpha_late_radio > 1.4,
+            "Post-peak GW170817 decay slope alpha={:.2} should be steep (> 1.4)",
+            res.alpha_late_radio
+        );
+    }
+
+    #[test]
+    fn test_ek_iso_scales_peak_flux_monotonically() {
+        let mut prev_peak = 0.0_f64;
+        for log_e in [50.0, 51.5, 53.0, 54.5] {
+            let mut req = GrbAfterglowRequest::from_preset(GrbPreset::Grb221009aBoat);
+            req.log10_ek_iso_erg = log_e;
+            let res = analyze_grb_afterglow(&req);
+            assert!(
+                res.peak_radio_3ghz_mjy > prev_peak,
+                "Peak radio flux must increase monotonically with E_K,iso (logE={log_e}: {} <= {prev_peak})",
+                res.peak_radio_3ghz_mjy
+            );
+            prev_peak = res.peak_radio_3ghz_mjy;
+        }
+    }
+
+    #[test]
+    fn test_jet_break_steepens_late_time_slope() {
+        let mut req = GrbAfterglowRequest::from_preset(GrbPreset::Grb221009aBoat);
+        req.jet_structure = JetStructureKind::TopHat;
+        req.theta_j_deg = 2.0;
+        req.theta_v_deg = 0.0;
+        let d_l = grb_luminosity_distance_mpc(req.redshift);
+        let ek = 10.0_f64.powf(req.log10_ek_iso_erg);
+        let n0 = 10.0_f64.powf(req.log10_n0_or_astar);
+        let t_j = jet_break_time_days(ek, n0, req.medium_kind, req.theta_j_deg, req.redshift);
+
+        let (f_pre1, _) = integrate_structured_jet_fluxes(&req, d_l, t_j * 0.10, &[NU_OPTICAL_R]);
+        let (f_pre2, _) = integrate_structured_jet_fluxes(&req, d_l, t_j * 0.30, &[NU_OPTICAL_R]);
+        let (f_post1, _) = integrate_structured_jet_fluxes(&req, d_l, t_j * 3.0, &[NU_OPTICAL_R]);
+        let (f_post2, _) = integrate_structured_jet_fluxes(&req, d_l, t_j * 9.0, &[NU_OPTICAL_R]);
+
+        let alpha_pre = -(f_pre2[0].ln() - f_pre1[0].ln()) / (3.0_f64).ln();
+        let alpha_post = -(f_post2[0].ln() - f_post1[0].ln()) / (3.0_f64).ln();
+        assert!(
+            alpha_post > alpha_pre + 0.45,
+            "Post-break slope ({alpha_post:.3}) must be significantly steeper than pre-break ({alpha_pre:.3}) around t_j={t_j:.3} d"
+        );
+    }
+
+    #[test]
+    fn test_wind_decays_steeper_than_ism_slow_cooling() {
+        let ism_req = GrbAfterglowRequest {
+            preset: GrbPreset::Grb130427a,
+            medium_kind: MediumKind::Ism,
+            jet_structure: JetStructureKind::TopHat,
+            log10_ek_iso_erg: 53.5,
+            log10_n0_or_astar: -1.0,
+            electron_p: 2.25,
+            log10_eps_e: -1.0,
+            log10_eps_b: -3.0,
+            theta_j_deg: 20.0,
+            theta_v_deg: 0.0,
+            gamma_0: 400.0,
+            redshift: 0.34,
+            sed_epoch_days: 0.5,
+        };
+        let mut wind_req = ism_req.clone();
+        wind_req.medium_kind = MediumKind::Wind;
+        wind_req.log10_n0_or_astar = -1.5;
+
+        let d_l = grb_luminosity_distance_mpc(ism_req.redshift);
+        let t1 = 0.25;
+        let t2 = 1.0;
+
+        let (i1, _) = integrate_structured_jet_fluxes(&ism_req, d_l, t1, &[NU_OPTICAL_R]);
+        let (i2, _) = integrate_structured_jet_fluxes(&ism_req, d_l, t2, &[NU_OPTICAL_R]);
+        let (w1, _) = integrate_structured_jet_fluxes(&wind_req, d_l, t1, &[NU_OPTICAL_R]);
+        let (w2, _) = integrate_structured_jet_fluxes(&wind_req, d_l, t2, &[NU_OPTICAL_R]);
+
+        let alpha_ism = -(i2[0].ln() - i1[0].ln()) / (t2 / t1).ln();
+        let alpha_wind = -(w2[0].ln() - w1[0].ln()) / (t2 / t1).ln();
+        assert!(
+            alpha_wind > alpha_ism + 0.35,
+            "Wind slow-cooling alpha ({alpha_wind:.3}) must be steeper than ISM ({alpha_ism:.3})"
+        );
+    }
+
+    #[test]
+    fn test_all_presets_and_exporters_finite_nan_free() {
+        for preset in GrbPreset::ALL {
+            let req = GrbAfterglowRequest::from_preset(preset);
+            let res = analyze_grb_afterglow(&req);
+
+            assert_eq!(res.light_curves.len(), 80);
+            assert_eq!(res.jet_profile.len(), 64);
+            assert_eq!(res.sed.len(), 160);
+            assert_eq!(res.amati_catalog.len(), 14);
+            assert_eq!(res.benchmark_scorecard.len(), 5);
+            assert!(res.d_l_mpc.is_finite() && res.d_l_mpc > 0.0);
+            assert!(res.t_jet_days.is_finite() && res.t_jet_days > 0.0);
+            assert!(res.log10_e_true_erg < res.log10_ek_iso_erg);
+
+            for pt in &res.light_curves {
+                assert!(pt.f_radio_3ghz_mjy.is_finite() && pt.f_radio_3ghz_mjy > 0.0);
+                assert!(pt.f_optical_r_mjy.is_finite() && pt.f_optical_r_mjy > 0.0);
+                assert!(pt.f_xray_1kev_mjy.is_finite() && pt.f_xray_1kev_mjy > 0.0);
+                assert!(pt.f_tev_1tev_mjy.is_finite() && pt.f_tev_1tev_mjy > 0.0);
+                assert!(pt.gamma_core.is_finite() && pt.gamma_core >= 1.0);
+            }
+            for sp in &res.sed {
+                assert!(sp.nu_fnu_total_obs_cgs.is_finite() && sp.nu_fnu_total_obs_cgs > 0.0);
+            }
+
+            let csv = format_grb_csv(&res);
+            let latex = format_grb_apj_latex(&res);
+            let bib = format_grb_bibtex();
+            assert!(!csv.contains("NaN") && !csv.contains("inf"));
+            assert!(!latex.contains("NaN") && latex.contains("\\begin{deluxetable*}"));
+            assert!(bib.contains("@ARTICLE{Sari1998") && bib.contains("@ARTICLE{Mooley2018"));
+        }
+    }
+
+    #[test]
+    fn test_ssc_tev_component_active_for_boat_and_magic() {
+        for preset in [GrbPreset::Grb221009aBoat, GrbPreset::Grb190114cTev] {
+            let req = GrbAfterglowRequest::from_preset(preset);
+            let res = analyze_grb_afterglow(&req);
+            assert!(
+                res.compton_y_at_sed > 0.5,
+                "VHE TeV preset {:?} should have significant Compton Y (got {:.3})",
+                preset,
+                res.compton_y_at_sed
+            );
+            let max_ssc = res
+                .sed
+                .iter()
+                .filter(|p| p.freq_hz >= 1.0e24)
+                .map(|p| p.nu_fnu_ssc_obs_cgs)
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_ssc > 1.0e-18,
+                "VHE TeV preset {:?} should produce detectable GeV-TeV SSC hump (got {:.3e})",
+                preset,
+                max_ssc
+            );
+        }
+    }
+}
