@@ -800,7 +800,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Guided Science Workflows & Linked Research Workbench',
-      '6 curated multi-lab astrophysics pipelines with floating stepper, ?workflow= links & Python export',
+      `${SCIENCE_WORKFLOWS.length} curated multi-lab astrophysics pipelines across 16 orders of magnitude with floating stepper, ?workflow= links & Python export`,
       'guided science workflows linked research workbench pipeline multi-lab stepper deep link python cgs_client',
       33,
       () => this.extraActions.onOpenWorkflowWorkbench?.(),

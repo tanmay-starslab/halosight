@@ -182,6 +182,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/project/templates",
         "/api/cmb/benchmarks",
         "/api/cosmo-evo/benchmarks",
+        "/api/galactic-dynamics/benchmarks",
+        "/api/xray-binary/benchmarks",
         "/api/notebook/status",
         "/api/notebook/snippets",
         "/api/tng/cache",
@@ -387,6 +389,28 @@ async fn full_observatory_post_routes_contract() {
             json!({
                 "format": "csv",
                 "params": { "preset": "fire2_m12i_mw" }
+            }),
+        ),
+        (
+            "/api/galactic-dynamics/integrate",
+            json!({ "preset": "gd1_stream" }),
+        ),
+        (
+            "/api/galactic-dynamics/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "gd1_stream" }
+            }),
+        ),
+        (
+            "/api/xray-binary/analyze",
+            json!({ "preset": "cygnus_x1" }),
+        ),
+        (
+            "/api/xray-binary/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "cygnus_x1" }
             }),
         ),
         (
@@ -1733,6 +1757,279 @@ async fn wave62c_svo_benchmark_contract() {
         "invalid dense_traversal_us={dense_us}"
     );
     assert_eq!(val["ray_count"].as_u64(), Some(16));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave62a_galactic_dynamics_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave62a_galactic_dynamics");
+
+    // 1. GET /api/galactic-dynamics/benchmarks -> HTTP 200, 5 presets, 12 Gaia DR3 benchmarks, Eilers+19 & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/galactic-dynamics/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/galactic-dynamics/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/galactic-dynamics/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("galactic-dynamics benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert_eq!(
+        bm_val["gaia_benchmarks"]
+            .as_array()
+            .expect("galactic-dynamics benchmarks missing gaia_benchmarks")
+            .len(),
+        12
+    );
+    assert!(
+        !bm_val["eilers19_obs"]
+            .as_array()
+            .expect("galactic-dynamics benchmarks missing eilers19_obs")
+            .is_empty()
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("galactic-dynamics benchmarks missing bibtex_refs")
+            .len()
+            >= 9
+    );
+
+    // 2. POST /api/galactic-dynamics/integrate -> finite symplectic energy drift < 1e-5, r_peri, r_apo,
+    //    eccentricity, non-empty orbit & tidal stream, zero NaN/Inf
+    let (status_int, int_val, elapsed_int) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/galactic-dynamics/integrate",
+        Some(json!({ "preset": "gd1_stream" })),
+    )
+    .await;
+    assert_eq!(
+        status_int,
+        StatusCode::OK,
+        "POST /api/galactic-dynamics/integrate failed: {int_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/galactic-dynamics/integrate", &int_val, "$");
+    assert!(elapsed_int < MAX_ROUTE_LATENCY_MS);
+
+    let diag = &int_val["diagnostics"];
+    let energy_drift_rel = diag["max_rel_energy_err"]
+        .as_f64()
+        .expect("missing diagnostics.max_rel_energy_err");
+    let r_peri_kpc = diag["r_peri_kpc"]
+        .as_f64()
+        .expect("missing diagnostics.r_peri_kpc");
+    let r_apo_kpc = diag["r_apo_kpc"]
+        .as_f64()
+        .expect("missing diagnostics.r_apo_kpc");
+    let eccentricity = diag["eccentricity"]
+        .as_f64()
+        .expect("missing diagnostics.eccentricity");
+
+    assert!(
+        energy_drift_rel.is_finite() && (0.0..1e-5).contains(&energy_drift_rel),
+        "symplectic Yoshida-4 energy drift exceeded 1e-5: {energy_drift_rel}"
+    );
+    assert!(
+        r_peri_kpc.is_finite() && r_peri_kpc > 0.0,
+        "invalid r_peri_kpc={r_peri_kpc}"
+    );
+    assert!(
+        r_apo_kpc.is_finite() && r_apo_kpc >= r_peri_kpc,
+        "invalid r_apo_kpc={r_apo_kpc} < r_peri_kpc={r_peri_kpc}"
+    );
+    assert!(
+        eccentricity.is_finite() && (0.0..1.0).contains(&eccentricity),
+        "invalid bound orbital eccentricity={eccentricity}"
+    );
+
+    let orbit = int_val["orbit_points"]
+        .as_array()
+        .expect("missing orbit_points array");
+    let stream = int_val["stream_particles"]
+        .as_array()
+        .expect("missing stream_particles array");
+    assert!(orbit.len() >= 100, "expected >= 100 orbit points, got {}", orbit.len());
+    assert!(
+        stream.len() >= 120,
+        "expected >= 120 stream particles, got {}",
+        stream.len()
+    );
+
+    // 3. POST /api/galactic-dynamics/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/galactic-dynamics/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "gd1_stream" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/galactic-dynamics/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(
+            &format!("POST /api/galactic-dynamics/export ({fmt})"),
+            &ex_val,
+            "$",
+        );
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("galactic-dynamics export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty galactic-dynamics export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "galactic-dynamics export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "galactic-dynamics export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave62b_xray_binary_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave62b_xray_binary");
+
+    // 1. GET /api/xray-binary/benchmarks -> HTTP 200, 5 BHXRB presets, Fundamental Plane & BibTeX
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/xray-binary/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/xray-binary/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/xray-binary/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+    assert_eq!(
+        bm_val["presets"]
+            .as_array()
+            .expect("xray-binary benchmarks missing presets")
+            .len(),
+        5
+    );
+    assert!(
+        bm_val["fundamental_plane_anchors"]
+            .as_array()
+            .expect("xray-binary benchmarks missing fundamental_plane_anchors")
+            .len()
+            >= 10
+    );
+    assert!(
+        bm_val["bibtex_refs"]
+            .as_array()
+            .expect("xray-binary benchmarks missing bibtex_refs")
+            .len()
+            >= 9
+    );
+
+    // 2. POST /api/xray-binary/analyze -> finite r_isco_rg, efficiency, fe_ew_ev, non-empty fe_line & sed
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/xray-binary/analyze",
+        Some(json!({ "preset": "cygnus_x1" })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/xray-binary/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/xray-binary/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let r_isco_rg = an_val["r_isco_rg"].as_f64().expect("missing r_isco_rg");
+    let efficiency = an_val["eta_efficiency"]
+        .as_f64()
+        .expect("missing eta_efficiency");
+    let fe_ew_ev = an_val["fe_ew_ev"].as_f64().expect("missing fe_ew_ev");
+
+    assert!(
+        r_isco_rg.is_finite() && (1.0..=9.0).contains(&r_isco_rg),
+        "unexpected Kerr r_isco_rg={r_isco_rg}"
+    );
+    assert!(
+        efficiency.is_finite() && (0.03..0.45).contains(&efficiency),
+        "unexpected radiative efficiency={efficiency}"
+    );
+    assert!(
+        fe_ew_ev.is_finite() && fe_ew_ev > 0.0,
+        "unexpected Fe K-alpha equivalent width fe_ew_ev={fe_ew_ev}"
+    );
+
+    let fe_line = an_val["fe_line_profile"]
+        .as_array()
+        .expect("missing fe_line_profile array");
+    let sed = an_val["sed"].as_array().expect("missing sed array");
+    assert!(
+        !fe_line.is_empty(),
+        "POST /api/xray-binary/analyze returned empty fe_line_profile"
+    );
+    assert!(
+        !sed.is_empty(),
+        "POST /api/xray-binary/analyze returned empty sed"
+    );
+
+    // 3. POST /api/xray-binary/export (csv, latex, bibtex) -> HTTP 200, non-empty finite content
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/xray-binary/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "cygnus_x1" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/xray-binary/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(
+            &format!("POST /api/xray-binary/export ({fmt})"),
+            &ex_val,
+            "$",
+        );
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("xray-binary export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty xray-binary export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "xray-binary export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"].as_str().unwrap_or_default().is_empty(),
+            "xray-binary export missing filename for {fmt}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
