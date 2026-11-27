@@ -94,6 +94,7 @@ pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod xray;
+pub mod xray_binary;
 pub mod xrism_sz;
 
 pub use adaptive_svo::{
@@ -612,6 +613,17 @@ pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
     XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
     XraySynthesisConfig,
+};
+pub use xray_binary::{
+    analyze_xray_binary, bhxrb_eddington_lum_erg_s, bhxrb_kerr_efficiency, bhxrb_kerr_horizon_rg,
+    bhxrb_kerr_isco_rg, bhxrb_preset_spec, bhxrb_rg_cm, bhxrb_rg_km,
+    builtin_fundamental_plane_anchors, disk_inner_temp_kev, format_xray_binary_apj_latex,
+    format_xray_binary_bibtex, format_xray_binary_csv, fundamental_plane_log10_lr,
+    get_xray_binary_benchmarks, ism_photoelectric_sigma_cm2, kerr_disk_redshift_factor,
+    xray_binary_bibtex_refs, BhxrbPreset, BhxrbPresetSpec, BhxrbScorecardRow, BroadbandSedPoint,
+    BhxrbRadialPoint, FeLineBin, FundamentalPlaneAnchor, HidTrackPoint, KerrSpinPoint,
+    XrayBinaryBenchmarksBundle, XrayBinaryBibtexRef, XrayBinaryRequest, XrayBinaryResult,
+    BHXRB_L_EDD_PER_MSUN, DISK_COLOR_FACTOR_FCOL, FE_KA_REST_KEV, HID_JET_LINE_HR,
 };
 pub use xrism_sz::{
     analytical_beta_model_compton_y, cie_fe_k_emissivities, compute_hse_mass_profile,
