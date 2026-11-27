@@ -30,6 +30,7 @@ pub mod ml_phase_space_api;
 pub mod mock_sps_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
+pub mod neutron_star_api;
 pub mod obs_api;
 pub mod outflows_api;
 pub mod perf_api;

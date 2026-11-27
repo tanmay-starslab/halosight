@@ -54,6 +54,7 @@ export interface TopHeaderActions {
   onOpenXrismSz?: () => void;
   onOpenGwSmbh?: () => void;
   onOpenTransients?: () => void;
+  onOpenNeutronStar?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -537,6 +538,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-transients">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Supernova, Kilonova &amp; TDE Transients Studio</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-neutron-star">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Neutron Star EoS, NICER M-R &amp; Pulsar Observatory</span></span>
                     </button>
                   </div>
 
@@ -1383,6 +1387,9 @@ export class TopHeader {
         break;
       case 'open-reionization':
         this.actions.onOpenReionization?.();
+        break;
+      case 'open-neutron-star':
+        this.actions.onOpenNeutronStar?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
