@@ -50,6 +50,7 @@ pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod merger_tree;
 pub mod mhd_topology;
+pub mod ml_phase_space;
 pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
@@ -332,6 +333,20 @@ pub use mhd_topology::{
     MhdAnalysisResult, MhdCube3D, RadialMhdBin, RmChannelInput, RmCleanComponent, RmRadioBand,
     RmSynthesisResult, SliceAxis, StreamlineVertex, StreamlinesResult, TurbulenceResult,
     TurbulenceSpectrumBin, RM_PREFACTOR,
+};
+pub use ml_phase_space::{
+    adjusted_rand_index, approx_cooling_lambda_cgs, classify_anomaly_reason,
+    compute_bayesian_outlier_probabilities, compute_calinski_harabasz,
+    compute_isolation_forest_scores, compute_landmark_diffusion_embedding, compute_log10_tcool_tff,
+    compute_pca, compute_silhouette_score, convex_hull_2d, estimate_dbscan_eps,
+    extract_samples_from_snapshot, fit_dbscan, fit_gmm, fit_kmeans, format_ml_apj_latex,
+    format_ml_csv, generate_synthetic_ml_dataset, infer_astrophysical_phase_label,
+    isolation_c_factor, jacobi_symmetric_eigen, resolve_features, run_ml_anomaly_detection,
+    run_ml_cluster_analysis, standardize_features, ClusterAlgorithm, ClusterAstrophysicsSummary,
+    DbscanFit, GasFeatureSample, GmmCovariance, GmmFit, KMeansFit, KSweepPoint, MlAnomalyRequest,
+    MlAnomalyResult, MlClusterRequest, MlClusterResult, MlDatasetPreset, MlEmbeddedPoint,
+    MlFeatureId, PcaFeatureLoading, PcaResult, RankedAnomalyRecord, ScalingMode,
+    StandardizedMatrix,
 };
 pub use obs_benchmarks::{
     builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,

@@ -133,6 +133,7 @@ export interface CommandPaletteActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenCosmicRays?: () => void;
@@ -515,6 +516,15 @@ export class CommandPalette {
       'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
       31,
       () => this.extraActions.onOpenOutflowsLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'ML Phase-Space Clustering & Bayesian Anomaly Studio',
+      'Pure-Rust k-Means++, GMM (BIC), DBSCAN, Jacobi PCA biplot, Diffusion Manifold & Hogg+10 Bayesian outlier detector',
+      'ml machine learning phase space clustering kmeans k-means gmm gaussian mixture bic aic dbscan pca biplot manifold spectral diffusion anomaly outlier bayesian isolation forest hogg bovy lang 3d highlight',
+      32,
+      () => this.extraActions.onOpenMlPhaseSpace?.(),
     );
     this.pushItem(
       items,

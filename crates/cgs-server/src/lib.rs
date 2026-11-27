@@ -23,6 +23,7 @@ pub mod local_viz;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod mhd_api;
+pub mod ml_phase_space_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
@@ -910,6 +911,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/bayes/export",
             post(bayesian_api::bayesian_export_handler),
         )
+        .route("/api/ml/cluster", post(ml_phase_space_api::ml_cluster_handler))
+        .route(
+            "/api/ml/anomalies",
+            post(ml_phase_space_api::ml_anomalies_handler),
+        )
+        .route("/api/ml/export", post(ml_phase_space_api::ml_export_handler))
         .route(
             "/api/outflows/analyze",
             post(outflows_api::outflows_analyze_handler),

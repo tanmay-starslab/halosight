@@ -52,6 +52,7 @@ import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
 import { AgnSmbhModal } from './components/AgnSmbhModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
@@ -938,6 +939,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
   let openStarforgeGmc = (): void => {};
   let openCosmicRays = (): void => {};
@@ -1015,6 +1017,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenCosmicRays: () => openCosmicRays(),
@@ -1163,6 +1166,10 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const mlPhaseSpaceModal = new MlPhaseSpaceModal({
+    getActiveObject: () => store.get().activeObject,
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const agnSmbhModal = new AgnSmbhModal({
@@ -1869,6 +1876,9 @@ function bootstrap(): void {
         case 'starforge_gmc':
           openStarforgeGmc();
           return { ok: true, lab, opened: 'STARFORGE Sub-pc GMC & Star Formation Lab' };
+        case 'ml_phase_space':
+          openMlPhaseSpace();
+          return { ok: true, lab, opened: 'ML Phase-Space & Bayesian Anomaly Studio' };
         default:
           return { ok: false, error: `Unknown studio lab '${lab}'` };
       }
@@ -2457,6 +2467,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'mlPhaseSpace',
+    el: mlPhaseSpaceModal.el,
+    isOpen: () => mlPhaseSpaceModal.isOpen(),
+    close: (opts) => mlPhaseSpaceModal.close(opts),
+  });
+  modalManager.register({
     id: 'agnSmbh',
     el: agnSmbhModal.el,
     isOpen: () => agnSmbhModal.isOpen(),
@@ -2620,6 +2636,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openMlPhaseSpace = () => {
+    modalManager.open('mlPhaseSpace', () => mlPhaseSpaceModal.open());
   };
 
   openAgnSmbh = () => {
@@ -3388,6 +3408,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
       onOpenStarforgeGmc: () => openStarforgeGmc(),
       onOpenCosmicRays: () => openCosmicRays(),
@@ -3712,6 +3733,7 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    mlPhaseSpaceModal.el,
     agnSmbhModal.el,
     starforgeGmcModal.el,
     cosmicRaysModal.el,
