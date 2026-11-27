@@ -119,6 +119,7 @@ export interface CommandPaletteActions {
   onOpenXrismSz?: () => void;
   onOpenGwSmbh?: () => void;
   onOpenTransients?: () => void;
+  onOpenNeutronStar?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -553,6 +554,15 @@ export class CommandPalette {
       'cosmic dawn reionization jwst uvlf luminosity function schechter dpl bursty fire2 sigma_uv jades ceers glass bouwens harikane robertson madau x_hi neutral fraction planck18 tau_e optical depth f_esc xi_ion clumping 21cm global signal saras3 reach prizm ska low wouthuysen field spin temperature thesan',
       32,
       () => this.extraActions.onOpenReionization?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Neutron Star EoS, NICER M-R & Pulsar Observatory',
+      'Relativistic TOV M(R), Hinderer tidal deformability Lambda(M), NICER/GW170817 contours, P-Pdot magnetars & dispersed radio pulses',
+      'neutron star eos equation of state tov tolman oppenheimer volkoff tidal deformability lambda love number k2 hinderer sly4 ap4 mpa1 h4 dd2 nicer j0030 j0740 j0437 gw170817 buchdahl causal pulsar p pdot magnetar crab vela sgr 1935 atnf mcgill dispersion measure dm scattering radio waterfall',
+      32,
+      () => this.extraActions.onOpenNeutronStar?.(),
     );
     this.pushItem(
       items,

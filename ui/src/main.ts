@@ -56,6 +56,7 @@ import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { ReionizationModal } from './components/ReionizationModal';
+import { NeutronStarModal } from './components/NeutronStarModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
 import { AgnSmbhModal } from './components/AgnSmbhModal';
@@ -958,6 +959,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openReionization = (): void => {};
+  let openNeutronStar = (): void => {};
   let openOutflowsLab = (): void => {};
   let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
@@ -1047,6 +1049,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenReionization: () => openReionization(),
+    onOpenNeutronStar: () => openNeutronStar(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
@@ -1236,6 +1239,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const reionizationModal = new ReionizationModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const neutronStarModal = new NeutronStarModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const cosmicRaysModal = new CosmicRaysModal({
@@ -2600,6 +2606,12 @@ function bootstrap(): void {
     close: (opts) => reionizationModal.close(opts),
   });
   modalManager.register({
+    id: 'neutronStar',
+    el: neutronStarModal.el,
+    isOpen: () => neutronStarModal.isOpen(),
+    close: (opts) => neutronStarModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2927,6 +2939,10 @@ function bootstrap(): void {
 
   openReionization = () => {
     modalManager.open('reionization', () => reionizationModal.open());
+  };
+
+  openNeutronStar = () => {
+    modalManager.open('neutronStar', () => neutronStarModal.open());
   };
 
   openVoigtLab = () => {
@@ -3691,6 +3707,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
     onOpenReionization: () => openReionization(),
+    onOpenNeutronStar: () => openNeutronStar(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
@@ -4025,6 +4042,7 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     reionizationModal.el,
+    neutronStarModal.el,
     outflowsLabModal.el,
     mlPhaseSpaceModal.el,
     agnSmbhModal.el,
