@@ -1,0 +1,667 @@
+//! Centralized Astrophysical Science Lab router mounting for `cgs-server`.
+//!
+//! Adding a new Science Lab in a future wave only requires:
+//! 1. Adding `pub mod <lab>_api;` to `crates/cgs-server/src/lib.rs`
+//! 2. Mounting its `.route(...)` entries inside [`mount_science_lab_routes`] below.
+
+use crate::{
+    agn_smbh_api, bayesian_api, blind_finder_api, catalog_api, chem_evo_api, compare_api,
+    cosmic_rays_api, dm_halos_api, dust_pol_api, exoplanet_api, frb_api, galaxy_props_api,
+    gw_smbh_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
+    macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api, obs_api,
+    outflows_api, proto_disk_api, radio_api, regions_api, selection_api, shocks_api,
+    starforge_api, substructure_api, svo_api, tap_archive_api, timeseries_api, tng_api,
+    transients_api, universal_import_api, vo_api, voigt_api, xray_maps_api, xrism_sz_api,
+    AppState,
+};
+use axum::{
+    routing::{delete, get, post},
+    Router,
+};
+
+/// Mount all astrophysical Science Lab, catalog, archive, and multi-messenger API routes.
+pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        // Galaxy Properties, Morphology & Environment
+        .route(
+            "/api/analysis/galaxy-kinematics",
+            post(galaxy_props_api::galaxy_kinematics_handler),
+        )
+        .route("/api/analysis/hih2", post(galaxy_props_api::hih2_handler))
+        .route(
+            "/api/analysis/morphology",
+            post(morph_env_api::morphology_analysis_handler),
+        )
+        .route(
+            "/api/analysis/environment",
+            post(morph_env_api::environment_analysis_handler),
+        )
+        // Catalogs, Merger Trees, Observational Benchmarks & Interop
+        .route(
+            "/api/catalog/inspect",
+            post(catalog_api::catalog_inspect_handler),
+        )
+        .route("/api/catalog/load", post(catalog_api::catalog_load_handler))
+        .route(
+            "/api/catalog/columns",
+            get(catalog_api::catalog_columns_handler),
+        )
+        .route(
+            "/api/catalog/query",
+            post(catalog_api::catalog_query_handler),
+        )
+        .route(
+            "/api/catalog/subhalo/{id}",
+            get(catalog_api::catalog_subhalo_dossier_handler),
+        )
+        .route(
+            "/api/catalog/clear",
+            post(catalog_api::catalog_clear_handler),
+        )
+        .route(
+            "/api/history/load",
+            post(history_api::history_load_handler),
+        )
+        .route(
+            "/api/history/active",
+            get(history_api::history_active_handler),
+        )
+        .route("/api/obs/surveys", get(obs_api::obs_surveys_handler))
+        .route("/api/obs/upload", post(obs_api::obs_upload_handler))
+        .route(
+            "/api/obs/crossmatch",
+            post(obs_api::obs_crossmatch_handler),
+        )
+        .route(
+            "/api/trident/load-lightray",
+            post(interop_api::trident_load_lightray_handler),
+        )
+        .route("/api/ifu/load", post(interop_api::ifu_load_handler))
+        .route("/api/ifu/moments", post(interop_api::ifu_moments_handler))
+        .route("/api/ifu/spaxel", post(interop_api::ifu_spaxel_handler))
+        .route(
+            "/api/volume/push-raw",
+            post(interop_api::volume_push_raw_handler),
+        )
+        // Universal Importer, Columnar Arrow IPC & TNG / TAP Archives
+        .route(
+            "/api/import/formats",
+            get(universal_import_api::import_formats_handler),
+        )
+        .route(
+            "/api/import/inspect",
+            post(universal_import_api::import_inspect_handler),
+        )
+        .route(
+            "/api/import/load",
+            post(universal_import_api::import_load_handler),
+        )
+        .route(
+            "/api/import/columnar/export",
+            post(universal_import_api::columnar_export_handler),
+        )
+        .route(
+            "/api/import/columnar/inspect",
+            post(universal_import_api::columnar_inspect_handler),
+        )
+        .route(
+            "/api/tng/simulations",
+            get(tng_api::tng_simulations_handler),
+        )
+        .route(
+            "/api/tng/search-fields",
+            get(tng_api::tng_search_fields_handler),
+        )
+        .route(
+            "/api/tng/verify-key",
+            post(tng_api::tng_verify_key_handler),
+        )
+        .route("/api/tng/search", post(tng_api::tng_search_handler))
+        .route(
+            "/api/tng/fetch-cutout",
+            post(tng_api::tng_fetch_cutout_handler),
+        )
+        .route(
+            "/api/tng/fetch-tree",
+            post(tng_api::tng_fetch_tree_handler),
+        )
+        .route("/api/tng/cache", get(tng_api::tng_cache_list_handler))
+        .route(
+            "/api/tng/cache/{sim}/{snap}/{subhalo_id}",
+            delete(tng_api::tng_cache_delete_handler),
+        )
+        .route(
+            "/api/tng/batch-fetch",
+            post(tng_api::tng_batch_fetch_handler),
+        )
+        .route(
+            "/api/archive/providers",
+            get(tap_archive_api::archive_providers_handler),
+        )
+        .route(
+            "/api/archive/cone-search",
+            post(tap_archive_api::archive_cone_search_handler),
+        )
+        .route(
+            "/api/archive/adql",
+            post(tap_archive_api::archive_adql_handler),
+        )
+        .route(
+            "/api/archive/crossmatch-pairs",
+            post(tap_archive_api::archive_crossmatch_pairs_handler),
+        )
+        .route(
+            "/api/archive/ingest",
+            post(tap_archive_api::archive_ingest_handler),
+        )
+        // X-Ray Maps, XRISM / SZ Hydrostatic, Shocks & Cavities
+        .route(
+            "/api/projections/map",
+            post(xray_maps_api::projections_map_handler),
+        )
+        .route(
+            "/api/projections/fits",
+            post(xray_maps_api::projections_fits_handler),
+        )
+        .route(
+            "/api/xray/microcalorimeter",
+            post(xray_maps_api::xray_microcalorimeter_handler),
+        )
+        .route(
+            "/api/xrism/spectrum",
+            post(xrism_sz_api::xrism_spectrum_handler),
+        )
+        .route(
+            "/api/xrism/sz-hydrostatic",
+            post(xrism_sz_api::xrism_sz_hydrostatic_handler),
+        )
+        .route(
+            "/api/xrism/benchmarks",
+            get(xrism_sz_api::xrism_benchmarks_handler),
+        )
+        .route(
+            "/api/xrism/export",
+            post(xrism_sz_api::xrism_export_handler),
+        )
+        .route(
+            "/api/shocks/analyze",
+            post(shocks_api::shocks_analyze_handler),
+        )
+        .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
+        .route(
+            "/api/xray/cavities",
+            post(shocks_api::xray_cavities_handler),
+        )
+        // Gravitational Waves, Transients, Mock SPS & Protoplanetary Disks
+        .route("/api/gw/analyze", post(gw_smbh_api::gw_analyze_handler))
+        .route(
+            "/api/gw/benchmarks",
+            get(gw_smbh_api::gw_benchmarks_handler),
+        )
+        .route("/api/gw/export", post(gw_smbh_api::gw_export_handler))
+        .route(
+            "/api/transients/lightcurve",
+            post(transients_api::transients_lightcurve_handler),
+        )
+        .route(
+            "/api/transients/snr-feedback",
+            post(transients_api::transients_snr_feedback_handler),
+        )
+        .route(
+            "/api/transients/benchmarks",
+            get(transients_api::transients_benchmarks_handler),
+        )
+        .route(
+            "/api/transients/export",
+            post(transients_api::transients_export_handler),
+        )
+        .route(
+            "/api/sps/mock-image",
+            post(mock_sps_api::sps_mock_image_handler),
+        )
+        .route(
+            "/api/sps/indices",
+            post(mock_sps_api::sps_indices_handler),
+        )
+        .route(
+            "/api/sps/benchmarks",
+            get(mock_sps_api::sps_benchmarks_handler),
+        )
+        .route("/api/sps/export", post(mock_sps_api::sps_export_handler))
+        .route(
+            "/api/proto-disk/synthesize",
+            post(proto_disk_api::proto_disk_synthesize_handler),
+        )
+        .route(
+            "/api/proto-disk/benchmarks",
+            get(proto_disk_api::proto_disk_benchmarks_handler),
+        )
+        .route(
+            "/api/proto-disk/export",
+            post(proto_disk_api::proto_disk_export_handler),
+        )
+        // Exoplanet JWST Spectroscopy & Large-Scale Structure (BAO / RSD / HMF)
+        .route(
+            "/api/exoplanet/analyze",
+            post(exoplanet_api::exoplanet_analyze_handler),
+        )
+        .route(
+            "/api/exoplanet/benchmarks",
+            get(exoplanet_api::exoplanet_benchmarks_handler),
+        )
+        .route(
+            "/api/exoplanet/export",
+            post(exoplanet_api::exoplanet_export_handler),
+        )
+        .route("/api/lss/analyze", post(lss_bao_api::lss_analyze_handler))
+        .route(
+            "/api/lss/benchmarks",
+            get(lss_bao_api::lss_benchmarks_handler),
+        )
+        .route("/api/lss/export", post(lss_bao_api::lss_export_handler))
+        // Time Series, Radio, MHD & Dust Polarization
+        .route(
+            "/api/timeseries/open",
+            post(timeseries_api::timeseries_open_handler),
+        )
+        .route(
+            "/api/timeseries/manifest",
+            get(timeseries_api::timeseries_manifest_handler),
+        )
+        .route(
+            "/api/timeseries/frame",
+            post(timeseries_api::timeseries_frame_handler),
+        )
+        .route(
+            "/api/radio/synchrotron",
+            post(radio_api::radio_synchrotron_handler),
+        )
+        .route("/api/radio/fits", post(radio_api::radio_fits_handler))
+        .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/mhd/analyze", post(mhd_api::mhd_analyze_handler))
+        .route("/api/mhd/lic-slice", post(mhd_api::mhd_lic_slice_handler))
+        .route(
+            "/api/mhd/streamlines",
+            post(mhd_api::mhd_streamlines_handler),
+        )
+        .route(
+            "/api/mhd/turbulence",
+            post(mhd_api::mhd_turbulence_handler),
+        )
+        .route(
+            "/api/mhd/rm-synthesis",
+            post(mhd_api::mhd_rm_synthesis_handler),
+        )
+        .route(
+            "/api/dust-pol/synthesize",
+            post(dust_pol_api::dust_pol_synthesize_handler),
+        )
+        .route(
+            "/api/dust-pol/hro-dcf",
+            post(dust_pol_api::dust_pol_hro_dcf_handler),
+        )
+        .route(
+            "/api/dust-pol/benchmarks",
+            get(dust_pol_api::dust_pol_benchmarks_handler),
+        )
+        .route(
+            "/api/dust-pol/export",
+            post(dust_pol_api::dust_pol_export_handler),
+        )
+        // Regions, Selection Masks, Voigt Fitting, Blind Finder & VO / Macros
+        .route(
+            "/api/regions/stats",
+            post(regions_api::regions_stats_handler),
+        )
+        .route(
+            "/api/regions/pv-slice",
+            post(regions_api::regions_pv_slice_handler),
+        )
+        .route(
+            "/api/regions/ds9-io",
+            post(regions_api::regions_ds9_io_handler),
+        )
+        .route(
+            "/api/selection/evaluate",
+            post(selection_api::selection_evaluate_handler),
+        )
+        .route(
+            "/api/selection/mask-volume",
+            post(selection_api::selection_mask_volume_handler),
+        )
+        .route(
+            "/api/selection/export",
+            post(selection_api::selection_export_handler),
+        )
+        .route("/api/voigt/fit", post(voigt_api::voigt_fit_handler))
+        .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
+        .route(
+            "/api/voigt/parse-spectrum",
+            post(voigt_api::voigt_parse_spectrum_handler),
+        )
+        .route(
+            "/api/voigt/line-catalog",
+            get(voigt_api::voigt_line_catalog_handler),
+        )
+        .route(
+            "/api/spectra/blind-find",
+            post(blind_finder_api::blind_find_handler),
+        )
+        .route(
+            "/api/spectra/auto-deblend",
+            post(blind_finder_api::auto_deblend_handler),
+        )
+        .route(
+            "/api/spectra/finder-presets",
+            get(blind_finder_api::finder_presets_handler),
+        )
+        .route(
+            "/api/spectra/finder-export",
+            post(blind_finder_api::finder_export_handler),
+        )
+        .route("/api/vo/votable", post(vo_api::vo_votable_handler))
+        .route("/api/export/votable", post(vo_api::vo_votable_handler))
+        .route(
+            "/api/vo/votable/parse",
+            post(vo_api::vo_votable_parse_handler),
+        )
+        .route("/api/vo/samp/status", get(vo_api::vo_samp_status_handler))
+        .route("/api/samp/status", get(vo_api::vo_samp_status_handler))
+        .route(
+            "/api/vo/samp/broadcast",
+            post(vo_api::vo_samp_broadcast_handler),
+        )
+        .route(
+            "/api/vo/samp/send",
+            post(vo_api::vo_samp_broadcast_handler),
+        )
+        .route(
+            "/api/samp/broadcast",
+            post(vo_api::vo_samp_broadcast_handler),
+        )
+        .route(
+            "/api/vo/samp/staged/{id}",
+            get(vo_api::vo_samp_staged_handler),
+        )
+        .route("/api/vo/temp/{id}", get(vo_api::vo_samp_staged_handler))
+        .route(
+            "/api/vo/session/export",
+            post(vo_api::vo_session_export_handler),
+        )
+        .route(
+            "/api/session/export",
+            post(vo_api::vo_session_export_handler),
+        )
+        .route(
+            "/api/session/bundle",
+            post(vo_api::vo_session_export_handler),
+        )
+        .route(
+            "/api/vo/session/validate",
+            post(vo_api::vo_session_validate_handler),
+        )
+        .route(
+            "/api/session/validate",
+            post(vo_api::vo_session_validate_handler),
+        )
+        .route("/api/vo/citations", post(vo_api::vo_citations_handler))
+        .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
+        .route(
+            "/api/macro/compile-python",
+            post(macro_api::macro_compile_python_handler),
+        )
+        .route(
+            "/api/macro/compile-ipynb",
+            post(macro_api::macro_compile_ipynb_handler),
+        )
+        .route(
+            "/api/macro/validate",
+            post(macro_api::macro_validate_handler),
+        )
+        .route(
+            "/api/macro/batch-plan",
+            post(macro_api::macro_batch_plan_handler),
+        )
+        // Lensing, Ly-alpha MCRT, Nebular SED, FRB & IGM / EoR
+        .route(
+            "/api/lensing/analyze",
+            post(lensing_api::lensing_analyze_handler),
+        )
+        .route(
+            "/api/lensing/raytrace",
+            post(lensing_api::lensing_raytrace_handler),
+        )
+        .route(
+            "/api/lensing/fits",
+            post(lensing_api::lensing_fits_handler),
+        )
+        .route(
+            "/api/phase-space/analyze",
+            post(lensing_api::phase_space_analyze_handler),
+        )
+        .route(
+            "/api/lya-mcrt/run-shell",
+            post(lya_mcrt_api::lya_mcrt_run_shell_handler),
+        )
+        .route(
+            "/api/lya-mcrt/run-snapshot",
+            post(lya_mcrt_api::lya_mcrt_run_snapshot_handler),
+        )
+        .route(
+            "/api/lya-mcrt/benchmarks",
+            get(lya_mcrt_api::lya_mcrt_benchmarks_handler),
+        )
+        .route(
+            "/api/lya-mcrt/export",
+            post(lya_mcrt_api::lya_mcrt_export_handler),
+        )
+        .route(
+            "/api/nebular-sed/analyze",
+            post(nebular_sed_api::nebular_sed_analyze_handler),
+        )
+        .route(
+            "/api/nebular/bpt",
+            post(nebular_sed_api::nebular_bpt_handler),
+        )
+        .route(
+            "/api/nebular/sed",
+            post(nebular_sed_api::nebular_sed_only_handler),
+        )
+        .route(
+            "/api/nebular/fits",
+            post(nebular_sed_api::nebular_fits_handler),
+        )
+        .route("/api/frb/macquart", post(frb_api::frb_macquart_handler))
+        .route(
+            "/api/frb/halo-profile",
+            post(frb_api::frb_halo_profile_handler),
+        )
+        .route("/api/frb/catalog", get(frb_api::frb_catalog_handler))
+        .route("/api/frb/export", post(frb_api::frb_export_handler))
+        .route("/api/igm/lya-p1d", post(igm_eor_api::igm_lya_p1d_handler))
+        .route(
+            "/api/igm/eor-21cm",
+            post(igm_eor_api::igm_eor_21cm_handler),
+        )
+        .route(
+            "/api/igm/benchmarks",
+            get(igm_eor_api::igm_benchmarks_handler),
+        )
+        .route("/api/igm/export", post(igm_eor_api::igm_export_handler))
+        .route(
+            "/api/igm-eor/analyze",
+            post(igm_eor_api::igm_eor_analyze_handler),
+        )
+        // Bayesian Inference, ML Phase-Space, Outflows, AGN, Cosmic Rays & Chem Evo
+        .route(
+            "/api/bayesian/infer",
+            post(bayesian_api::bayesian_infer_handler),
+        )
+        .route(
+            "/api/bayes/infer-absorber",
+            post(bayesian_api::bayesian_infer_handler),
+        )
+        .route(
+            "/api/bayesian/model-compare",
+            post(bayesian_api::bayesian_model_compare_handler),
+        )
+        .route(
+            "/api/bayes/model-compare",
+            post(bayesian_api::bayesian_model_compare_handler),
+        )
+        .route(
+            "/api/bayesian/presets",
+            get(bayesian_api::bayesian_presets_handler),
+        )
+        .route(
+            "/api/bayes/presets",
+            get(bayesian_api::bayesian_presets_handler),
+        )
+        .route(
+            "/api/bayesian/export",
+            post(bayesian_api::bayesian_export_handler),
+        )
+        .route(
+            "/api/bayes/export",
+            post(bayesian_api::bayesian_export_handler),
+        )
+        .route(
+            "/api/ml/cluster",
+            post(ml_phase_space_api::ml_cluster_handler),
+        )
+        .route(
+            "/api/ml/anomalies",
+            post(ml_phase_space_api::ml_anomalies_handler),
+        )
+        .route(
+            "/api/ml/export",
+            post(ml_phase_space_api::ml_export_handler),
+        )
+        .route(
+            "/api/outflows/analyze",
+            post(outflows_api::outflows_analyze_handler),
+        )
+        .route(
+            "/api/outflows/loading",
+            post(outflows_api::outflows_loading_handler),
+        )
+        .route(
+            "/api/outflows/bernoulli",
+            post(outflows_api::outflows_bernoulli_handler),
+        )
+        .route(
+            "/api/outflows/down-the-barrel",
+            post(outflows_api::outflows_dtb_handler),
+        )
+        .route(
+            "/api/outflows/benchmarks",
+            get(outflows_api::outflows_benchmarks_handler),
+        )
+        .route("/api/agn/sed", post(agn_smbh_api::agn_sed_handler))
+        .route(
+            "/api/agn/reverberation",
+            post(agn_smbh_api::agn_reverberation_handler),
+        )
+        .route("/api/agn/scaling", post(agn_smbh_api::agn_scaling_handler))
+        .route(
+            "/api/agn/benchmarks",
+            get(agn_smbh_api::agn_benchmarks_handler),
+        )
+        .route("/api/agn/export", post(agn_smbh_api::agn_export_handler))
+        .route(
+            "/api/cr/transport",
+            post(cosmic_rays_api::cr_transport_handler),
+        )
+        .route(
+            "/api/cr/gamma-calorimetry",
+            post(cosmic_rays_api::cr_gamma_calorimetry_handler),
+        )
+        .route(
+            "/api/cr/benchmarks",
+            get(cosmic_rays_api::cr_benchmarks_handler),
+        )
+        .route("/api/cr/export", post(cosmic_rays_api::cr_export_handler))
+        .route("/api/chem/evolve", post(chem_evo_api::chem_evolve_handler))
+        .route(
+            "/api/chem/metal-budget",
+            post(chem_evo_api::chem_metal_budget_handler),
+        )
+        .route(
+            "/api/chem/benchmarks",
+            get(chem_evo_api::chem_benchmarks_handler),
+        )
+        .route(
+            "/api/chem/export",
+            post(chem_evo_api::chem_export_handler),
+        )
+        // Dark Matter Halos, Substructure, STARFORGE, SVO & Multi-Sim Compare
+        .route(
+            "/api/substructure/analyze",
+            post(substructure_api::substructure_analyze_handler),
+        )
+        .route(
+            "/api/substructure/shmf",
+            post(substructure_api::substructure_shmf_handler),
+        )
+        .route(
+            "/api/substructure/tbtf",
+            post(substructure_api::substructure_tbtf_handler),
+        )
+        .route(
+            "/api/substructure/planes",
+            post(substructure_api::substructure_planes_handler),
+        )
+        .route(
+            "/api/substructure/benchmarks",
+            get(substructure_api::substructure_benchmarks_handler),
+        )
+        .route(
+            "/api/dm-halos/analyze",
+            post(dm_halos_api::dm_halos_analyze_handler),
+        )
+        .route(
+            "/api/dm/decompose",
+            post(dm_halos_api::dm_decompose_handler),
+        )
+        .route(
+            "/api/dm/fit-profiles",
+            post(dm_halos_api::dm_halos_analyze_handler),
+        )
+        .route("/api/dm/rar", post(dm_halos_api::dm_rar_handler))
+        .route(
+            "/api/dm/sparc-benchmarks",
+            get(dm_halos_api::dm_sparc_benchmarks_handler),
+        )
+        .route(
+            "/api/starforge/presets",
+            get(starforge_api::starforge_presets_handler),
+        )
+        .route(
+            "/api/starforge/analyze",
+            post(starforge_api::starforge_analyze_handler),
+        )
+        .route(
+            "/api/starforge/export",
+            post(starforge_api::starforge_export_handler),
+        )
+        .route(
+            "/api/volume/svo-manifest",
+            post(svo_api::svo_manifest_handler),
+        )
+        .route(
+            "/api/volume/svo-bricks",
+            post(svo_api::svo_bricks_handler),
+        )
+        .route(
+            "/api/compare/multisim",
+            post(compare_api::multisim_compare_handler),
+        )
+        .route(
+            "/api/compare/multi-sim",
+            post(compare_api::multisim_compare_handler),
+        )
+        .route(
+            "/api/compare/dual-volume",
+            post(compare_api::dual_volume_compare_handler),
+        )
+}

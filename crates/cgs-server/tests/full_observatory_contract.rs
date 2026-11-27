@@ -1,8 +1,8 @@
-//! Wave 57C — Full-Observatory Axum API Contract Regression Suite (`Closes #242`).
+//! Wave 57C + Wave 59A — Full-Observatory Axum API Contract Regression Suite (`Closes #242`, `#252`).
 //!
 //! Boots the real `build_router(AppState)` in-process (backed by a lightweight synthetic
-//! CGM snapshot) and systematically exercises 55+ major GET and POST observatory routes across
-//! Waves 1–56 via `tower::ServiceExt::oneshot`, verifying:
+//! CGM snapshot) and systematically exercises 60+ major GET and POST observatory routes across
+//! Waves 1–58 via `tower::ServiceExt::oneshot`, verifying:
 //! 1. `HTTP 200 OK` status code on every valid observatory endpoint.
 //! 2. Valid UTF-8 JSON payloads with strictly zero `NaN` / `Infinity` numeric leaks.
 //! 3. Generous CI-safe latency bounds (`< 5.0 s` per route even in debug builds).
@@ -174,6 +174,8 @@ async fn full_observatory_get_routes_contract() {
         "/api/outflows/benchmarks",
         "/api/dm/sparc-benchmarks",
         "/api/substructure/benchmarks",
+        "/api/lss/benchmarks",
+        "/api/exoplanet/benchmarks",
         "/api/notebook/status",
         "/api/notebook/snippets",
         "/api/tng/cache",
@@ -299,6 +301,28 @@ async fn full_observatory_post_routes_contract() {
                 "format": "csv",
                 "lightcurve": { "kind": "sn_ia", "n_points": 32 },
                 "snr": { "use_snapshot_ism": true, "n_points": 32 }
+            }),
+        ),
+        (
+            "/api/lss/analyze",
+            json!({ "preset": "planck18_tng300", "n_k": 96, "rsd_grid_size": 48 }),
+        ),
+        (
+            "/api/lss/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "planck18_tng300", "n_k": 96, "rsd_grid_size": 48 }
+            }),
+        ),
+        (
+            "/api/exoplanet/analyze",
+            json!({ "preset": "wasp39b", "instrument": "nirspec_prism" }),
+        ),
+        (
+            "/api/exoplanet/export",
+            json!({
+                "format": "csv",
+                "params": { "preset": "wasp39b", "instrument": "nirspec_prism" }
             }),
         ),
     ];
@@ -447,6 +471,308 @@ async fn observatory_security_and_error_contract_rejects_traversal_without_500()
                 StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
             ),
             "security probe {method} {uri} expected 400/403/404, got {status}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave58a_lss_bao_rsd_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave58a_lss");
+
+    // 1. GET /api/lss/benchmarks -> HTTP 200, non-empty presets & DESI/BOSS benchmarks
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/lss/benchmarks", None).await;
+    assert_eq!(status_bm, StatusCode::OK, "GET /api/lss/benchmarks failed: {bm_val}");
+    assert_json_no_nan_or_inf("GET /api/lss/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+
+    let presets = bm_val["presets"]
+        .as_array()
+        .expect("lss benchmarks missing presets array");
+    assert!(
+        !presets.is_empty(),
+        "GET /api/lss/benchmarks returned empty presets"
+    );
+    let baryon_models = bm_val["baryon_models"]
+        .as_array()
+        .expect("lss benchmarks missing baryon_models array");
+    assert!(!baryon_models.is_empty());
+    let desi_bao = bm_val["desi_bao_points"]
+        .as_array()
+        .expect("lss benchmarks missing desi_bao_points array");
+    assert!(
+        !desi_bao.is_empty(),
+        "GET /api/lss/benchmarks returned empty DESI BAO benchmarks"
+    );
+    let fsigma8_pts = bm_val["fsigma8_points"]
+        .as_array()
+        .expect("lss benchmarks missing fsigma8_points array");
+    assert!(
+        !fsigma8_pts.is_empty(),
+        "GET /api/lss/benchmarks returned empty BOSS/DESI f*sigma8 benchmarks"
+    );
+
+    // 2. POST /api/lss/analyze -> HTTP 200, finite r_d, pk_lin, pk_hydro, xi_bao, hmf, zero NaN/Inf
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/lss/analyze",
+        Some(json!({
+            "preset": "desi_y1_w0wa",
+            "n_k": 96,
+            "rsd_grid_size": 48
+        })),
+    )
+    .await;
+    assert_eq!(status_an, StatusCode::OK, "POST /api/lss/analyze failed: {an_val}");
+    assert_json_no_nan_or_inf("POST /api/lss/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let r_d_mpc = an_val["r_d_mpc"]
+        .as_f64()
+        .expect("missing finite sound horizon r_d_mpc");
+    assert!(
+        r_d_mpc.is_finite() && r_d_mpc > 100.0 && r_d_mpc < 200.0,
+        "unexpected BAO sound horizon r_d_mpc={r_d_mpc}"
+    );
+    let r_d_hmpc = an_val["r_d_hmpc"]
+        .as_f64()
+        .expect("missing finite sound horizon r_d_hmpc");
+    assert!(r_d_hmpc.is_finite() && r_d_hmpc > 50.0);
+
+    let pk_spectrum = an_val["pk_spectrum"]
+        .as_array()
+        .expect("missing pk_spectrum array");
+    assert_eq!(pk_spectrum.len(), 96);
+    for (idx, pt) in pk_spectrum.iter().enumerate() {
+        let p_lin = pt["p_lin"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("pk_spectrum[{idx}].p_lin missing"));
+        let p_hydro = pt["p_hydro"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("pk_spectrum[{idx}].p_hydro missing"));
+        assert!(p_lin.is_finite() && p_lin > 0.0, "invalid p_lin at [{idx}]: {p_lin}");
+        assert!(
+            p_hydro.is_finite() && p_hydro > 0.0,
+            "invalid p_hydro at [{idx}]: {p_hydro}"
+        );
+    }
+
+    let xi_profile = an_val["xi_profile"]
+        .as_array()
+        .expect("missing xi_profile array");
+    assert!(!xi_profile.is_empty());
+    for (idx, pt) in xi_profile.iter().enumerate() {
+        let xi_bao = pt["xi_bao"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("xi_profile[{idx}].xi_bao missing"));
+        assert!(xi_bao.is_finite(), "non-finite xi_bao at [{idx}]: {xi_bao}");
+    }
+
+    let hmf_curve = an_val["hmf_curve"]
+        .as_array()
+        .expect("missing hmf_curve array");
+    assert!(!hmf_curve.is_empty());
+    for (idx, pt) in hmf_curve.iter().enumerate() {
+        let dn = pt["dn_dlog10m_z"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("hmf_curve[{idx}].dn_dlog10m_z missing"));
+        let bias = pt["bias_tinker10_z"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("hmf_curve[{idx}].bias_tinker10_z missing"));
+        assert!(dn.is_finite() && dn >= 0.0, "invalid HMF dn at [{idx}]: {dn}");
+        assert!(
+            bias.is_finite() && bias > 0.0,
+            "invalid Tinker+10 bias at [{idx}]: {bias}"
+        );
+    }
+
+    // 3. POST /api/lss/export (CSV / LaTeX / BibTeX) -> HTTP 200, non-empty payload
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/lss/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "desi_y1_w0wa", "n_k": 96, "rsd_grid_size": 48 }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/lss/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/lss/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("lss export missing content string");
+        assert!(!content.trim().is_empty(), "empty lss export content for {fmt}");
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "lss export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "lss export missing filename for {fmt}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn wave58b_exoplanet_jwst_spectroscopy_full_contract() {
+    let (app, cache_dir) = build_demo_app("wave58b_exoplanet");
+
+    // 1. GET /api/exoplanet/benchmarks -> HTTP 200, 5 curated JWST targets
+    let (status_bm, bm_val, elapsed_bm) =
+        send_json_request(&app, Method::GET, "/api/exoplanet/benchmarks", None).await;
+    assert_eq!(
+        status_bm,
+        StatusCode::OK,
+        "GET /api/exoplanet/benchmarks failed: {bm_val}"
+    );
+    assert_json_no_nan_or_inf("GET /api/exoplanet/benchmarks", &bm_val, "$");
+    assert!(elapsed_bm < MAX_ROUTE_LATENCY_MS);
+
+    let presets = bm_val["presets"]
+        .as_array()
+        .expect("exoplanet benchmarks missing presets array");
+    assert_eq!(
+        presets.len(),
+        5,
+        "expected 5 curated JWST target presets, got {}",
+        presets.len()
+    );
+    let benchmarks = bm_val["benchmarks"]
+        .as_array()
+        .expect("exoplanet benchmarks missing benchmarks array");
+    assert_eq!(
+        benchmarks.len(),
+        5,
+        "expected 5 curated JWST target benchmarks, got {}",
+        benchmarks.len()
+    );
+
+    // 2. POST /api/exoplanet/analyze -> HTTP 200, finite transmission spectrum ppm,
+    //    scale height, secondary eclipse, detection significances, zero NaN/Inf
+    let (status_an, an_val, elapsed_an) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/exoplanet/analyze",
+        Some(json!({
+            "preset": "wasp39b",
+            "instrument": "nirspec_prism"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status_an,
+        StatusCode::OK,
+        "POST /api/exoplanet/analyze failed: {an_val}"
+    );
+    assert_json_no_nan_or_inf("POST /api/exoplanet/analyze", &an_val, "$");
+    assert!(elapsed_an < MAX_ROUTE_LATENCY_MS);
+
+    let scale_height_km = an_val["scale_height_km"]
+        .as_f64()
+        .expect("missing scale_height_km");
+    assert!(
+        scale_height_km.is_finite() && scale_height_km > 0.0,
+        "invalid scale_height_km={scale_height_km}"
+    );
+    let scale_height_signal_ppm = an_val["scale_height_signal_ppm"]
+        .as_f64()
+        .expect("missing scale_height_signal_ppm");
+    assert!(scale_height_signal_ppm.is_finite() && scale_height_signal_ppm > 0.0);
+    let mean_eclipse_ppm = an_val["mean_eclipse_ppm"]
+        .as_f64()
+        .expect("missing mean_eclipse_ppm");
+    assert!(mean_eclipse_ppm.is_finite() && mean_eclipse_ppm >= 0.0);
+    let peak_eclipse_ppm = an_val["peak_eclipse_ppm"]
+        .as_f64()
+        .expect("missing peak_eclipse_ppm");
+    assert!(peak_eclipse_ppm.is_finite() && peak_eclipse_ppm >= mean_eclipse_ppm);
+
+    let spectrum = an_val["spectrum"]
+        .as_array()
+        .expect("missing transmission/eclipse spectrum array");
+    assert!(!spectrum.is_empty());
+    for (idx, pt) in spectrum.iter().enumerate() {
+        let depth = pt["transit_depth_ppm"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("spectrum[{idx}].transit_depth_ppm missing"));
+        let eclipse = pt["eclipse_depth_ppm"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("spectrum[{idx}].eclipse_depth_ppm missing"));
+        assert!(
+            depth.is_finite() && depth > 0.0,
+            "invalid transit_depth_ppm at [{idx}]: {depth}"
+        );
+        assert!(
+            eclipse.is_finite() && eclipse >= 0.0,
+            "invalid eclipse_depth_ppm at [{idx}]: {eclipse}"
+        );
+    }
+
+    let species = an_val["species_breakdown"]
+        .as_array()
+        .expect("missing species_breakdown array");
+    assert!(!species.is_empty());
+    for (idx, sp) in species.iter().enumerate() {
+        let sigma = sp["detection_sigma"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("species_breakdown[{idx}].detection_sigma missing"));
+        assert!(
+            sigma.is_finite() && sigma >= 0.0,
+            "invalid detection_sigma at [{idx}]: {sigma}"
+        );
+    }
+
+    // 3. POST /api/exoplanet/export (CSV / LaTeX / BibTeX) -> HTTP 200, non-empty payload
+    for fmt in ["csv", "latex", "bibtex"] {
+        let (status_ex, ex_val, elapsed_ex) = send_json_request(
+            &app,
+            Method::POST,
+            "/api/exoplanet/export",
+            Some(json!({
+                "format": fmt,
+                "params": { "preset": "wasp39b", "instrument": "nirspec_prism" }
+            })),
+        )
+        .await;
+        assert_eq!(
+            status_ex,
+            StatusCode::OK,
+            "POST /api/exoplanet/export ({fmt}) failed: {ex_val}"
+        );
+        assert_json_no_nan_or_inf(&format!("POST /api/exoplanet/export ({fmt})"), &ex_val, "$");
+        assert!(elapsed_ex < MAX_ROUTE_LATENCY_MS);
+        let content = ex_val["content"]
+            .as_str()
+            .expect("exoplanet export missing content string");
+        assert!(
+            !content.trim().is_empty(),
+            "empty exoplanet export content for {fmt}"
+        );
+        assert!(
+            !content.contains("NaN") && !content.contains("Infinity"),
+            "exoplanet export ({fmt}) leaked non-finite token"
+        );
+        assert!(
+            !ex_val["filename"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "exoplanet export missing filename for {fmt}"
         );
     }
 

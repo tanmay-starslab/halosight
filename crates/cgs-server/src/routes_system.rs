@@ -1,0 +1,1240 @@
+//! System health, release update check, telemetry, cache statistics,
+//! metadata catalog endpoints, and local filesystem snapshot browser handlers.
+
+use crate::{
+    cache, chat, AppState, CachedTelemetryStats, SysinfoTelemetryCache, TelemetrySnapshot,
+    GITHUB_RELEASES_API_URL, GITHUB_RELEASES_PAGE_URL, STATS_CACHE_TTL, SYSINFO_CACHE_TTL,
+    TELEMETRY_CACHE_TTL,
+};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    atlas::AtlasEntry,
+    emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
+    ionization::ION_SPECS,
+    snapshot::SnapshotMeta,
+    ENGINE_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{atomic::Ordering, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use sysinfo::System;
+
+#[derive(Serialize)]
+pub(crate) struct HealthResponse {
+    status: &'static str,
+    engine: &'static str,
+    version: &'static str,
+    chat: chat::ChatHealthFragment,
+}
+
+pub(crate) async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        engine: "cgs-core-rust",
+        version: ENGINE_VERSION,
+        chat: state.chat.health_fragment(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseAssetInfo {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckUpdateResponse {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub assets: Vec<ReleaseAssetInfo>,
+    pub platform: &'static str,
+    pub arch: &'static str,
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleasePayload {
+    tag_name: Option<String>,
+    html_url: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAssetPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAssetPayload {
+    name: String,
+    browser_download_url: String,
+}
+
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_newer_semver(latest: &str, current: &str) -> bool {
+    match (parse_semver_tuple(latest), parse_semver_tuple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn fallback_update_response() -> CheckUpdateResponse {
+    CheckUpdateResponse {
+        current_version: ENGINE_VERSION.to_string(),
+        latest_version: ENGINE_VERSION.to_string(),
+        update_available: false,
+        release_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+        notes: String::new(),
+        assets: Vec::new(),
+        platform: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        status: "releases_page".to_string(),
+    }
+}
+
+#[inline]
+pub(crate) fn is_upstream_circuit_failure(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+pub(crate) async fn check_update_handler(State(state): State<AppState>) -> Json<CheckUpdateResponse> {
+    let host = cache::extract_url_host(GITHUB_RELEASES_API_URL);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        return Json(fallback_update_response());
+    }
+
+    let mut req = state
+        .http_client
+        .get(GITHUB_RELEASES_API_URL)
+        .timeout(Duration::from_secs(5))
+        .header(header::USER_AGENT, "Cosmic-Gas-Studio")
+        .header(header::ACCEPT, "application/vnd.github+json");
+
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            req = req.bearer_auth(trimmed);
+        }
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            return Json(fallback_update_response());
+        }
+    };
+
+    if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        // 401/403/404 (e.g. private repo without token) or rate limit -> graceful fallback
+        return Json(fallback_update_response());
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            return Json(fallback_update_response());
+        }
+    };
+    state.circuit_breaker.record_success(&host);
+
+    let Ok(release) = serde_json::from_slice::<GitHubReleasePayload>(&bytes) else {
+        return Json(fallback_update_response());
+    };
+
+    let latest_version = release
+        .tag_name
+        .as_deref()
+        .map(|t| t.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ENGINE_VERSION.to_string());
+
+    let update_available = is_newer_semver(&latest_version, ENGINE_VERSION);
+    let release_url = release
+        .html_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string());
+    let notes = release.body.unwrap_or_default();
+    let assets = release
+        .assets
+        .into_iter()
+        .map(|a| ReleaseAssetInfo {
+            name: a.name,
+            url: a.browser_download_url,
+        })
+        .collect();
+    let status = if update_available {
+        "update_available".to_string()
+    } else {
+        "up_to_date".to_string()
+    };
+
+    Json(CheckUpdateResponse {
+        current_version: ENGINE_VERSION.to_string(),
+        latest_version,
+        update_available,
+        release_url,
+        notes,
+        assets,
+        platform: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        status,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryResponse {
+    pub rss_mb: f64,
+    pub cache_files: u64,
+    pub cache_mb: f64,
+    pub uptime_sec: u64,
+    pub core_version: String,
+    pub engine_mode: String,
+    pub version: String,
+    pub cpu_cores: usize,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub active_snapshot: Option<SnapshotMeta>,
+    pub kdtree_build_ms: Option<f64>,
+    pub last_raycast_ms: Option<f64>,
+    pub last_voigt_ms: Option<f64>,
+    pub last_voxelize_ms: Option<f64>,
+    pub total_raycasts: u64,
+    pub total_voxelizations: u64,
+    #[serde(default)]
+    pub object_cache_hits: u64,
+    #[serde(default)]
+    pub object_cache_misses: u64,
+    #[serde(default)]
+    pub object_cache_evictions: u64,
+    #[serde(default)]
+    pub local_viz_hits: u64,
+    #[serde(default)]
+    pub local_viz_misses: u64,
+    #[serde(default)]
+    pub local_viz_evictions: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
+    #[serde(default)]
+    pub disk_cache_misses: u64,
+    #[serde(default)]
+    pub stale_serves: u64,
+    #[serde(default)]
+    pub circuit_open_skips: u64,
+    #[serde(default)]
+    pub object_cache_entries: usize,
+    #[serde(default)]
+    pub object_cache_bytes: usize,
+    #[serde(default)]
+    pub local_viz_entries: usize,
+    #[serde(default)]
+    pub local_viz_bytes: usize,
+}
+
+fn cached_cpu_cores() -> usize {
+    static CPU_CORES: OnceLock<usize> = OnceLock::new();
+    *CPU_CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_page_size() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        const AT_PAGESZ: usize = 6;
+        let word = std::mem::size_of::<usize>();
+        if let Ok(bytes) = std::fs::read("/proc/self/auxv") {
+            for chunk in bytes.chunks_exact(word * 2) {
+                let Ok(key_bytes) = chunk[..word].try_into() else {
+                    break;
+                };
+                let Ok(val_bytes) = chunk[word..].try_into() else {
+                    break;
+                };
+                let key = usize::from_ne_bytes(key_bytes);
+                let val = usize::from_ne_bytes(val_bytes);
+                if key == 0 {
+                    break;
+                }
+                if key == AT_PAGESZ && val > 0 {
+                    return val as u64;
+                }
+            }
+        }
+        4096
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_process_rss_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages = content.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(rss_pages.saturating_mul(linux_page_size()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_total_memory_bytes() -> Option<u64> {
+    static TOTAL_MEMORY_BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL_MEMORY_BYTES.get_or_init(|| {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        if kb > 0 {
+                            return Some(kb.saturating_mul(1024));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+fn shared_sysinfo_telemetry_cache() -> SysinfoTelemetryCache {
+    static CACHE: OnceLock<SysinfoTelemetryCache> = OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(Mutex::new(None))))
+}
+
+fn sample_sysinfo_telemetry() -> TelemetrySnapshot {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let process_rss_bytes = sysinfo::get_current_pid().ok().and_then(|pid| {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        sys.process(pid).map(|p| p.memory())
+    });
+    let ram_used_mb = process_rss_bytes
+        .map(|bytes| bytes / (1024 * 1024))
+        .unwrap_or_else(|| sys.used_memory() / (1024 * 1024));
+    let ram_total_mb = sys.total_memory() / (1024 * 1024);
+    TelemetrySnapshot {
+        process_rss_bytes,
+        ram_used_mb,
+        ram_total_mb,
+    }
+}
+
+fn read_cached_sysinfo_telemetry(
+    cache: &Mutex<Option<(Instant, TelemetrySnapshot)>>,
+) -> TelemetrySnapshot {
+    if let Ok(guard) = cache.lock() {
+        if let Some((refreshed_at, snapshot)) = *guard {
+            if refreshed_at.elapsed() < SYSINFO_CACHE_TTL {
+                return snapshot;
+            }
+        }
+    }
+    let fresh = sample_sysinfo_telemetry();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats {
+    let (rss_mb, ram_used_mb, ram_total_mb) = {
+        #[cfg(target_os = "linux")]
+        let fast = match (linux_process_rss_bytes(), linux_total_memory_bytes()) {
+            (Some(rss_bytes), Some(total_bytes)) => {
+                let rss_mb = (((rss_bytes as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+                Some((rss_mb, rss_bytes / (1024 * 1024), total_bytes / (1024 * 1024)))
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fast: Option<(f64, u64, u64)> = None;
+
+        match fast {
+            Some(vals) => vals,
+            None => {
+                let cache = shared_sysinfo_telemetry_cache();
+                let snap = read_cached_sysinfo_telemetry(&cache);
+                let rss_mb = snap
+                    .process_rss_bytes
+                    .map(|b| (((b as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
+                    .unwrap_or(snap.ram_used_mb as f64);
+                (rss_mb, snap.ram_used_mb, snap.ram_total_mb)
+            }
+        }
+    };
+    let cpu_cores = cached_cpu_cores();
+
+    let (cache_files, cache_bytes) = if cache_root.is_dir() {
+        walk_dir_stats(cache_root)
+    } else {
+        (0, 0)
+    };
+    let cache_mb = (((cache_bytes as f64) / (1024.0 * 1024.0)) * 1000.0).round() / 1000.0;
+
+    CachedTelemetryStats {
+        sampled_at: Instant::now(),
+        rss_mb,
+        ram_used_mb,
+        ram_total_mb,
+        cpu_cores,
+        cache_files,
+        cache_mb,
+    }
+}
+
+fn read_cached_telemetry_stats(state: &AppState) -> Option<CachedTelemetryStats> {
+    state.telemetry_cache.read().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|entry| entry.sampled_at.elapsed() < TELEMETRY_CACHE_TTL)
+            .copied()
+    })
+}
+
+fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> TelemetryResponse {
+    let (active_snapshot, kdtree_build_ms, engine_mode) = match state.loaded.read() {
+        Ok(guard) => match guard.as_ref() {
+            Some(loaded) => (
+                Some(loaded.snapshot.meta.clone()),
+                Some(loaded.index.build_ms),
+                "native-kdtree-rayon".to_string(),
+            ),
+            None => (None, None, "atlas-proxy-standby".to_string()),
+        },
+        Err(_) => (None, None, "error".to_string()),
+    };
+
+    let counters = state
+        .counters
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let (object_cache_entries, object_cache_bytes) = state
+        .object_cache
+        .read()
+        .map(|g| (g.len(), g.total_bytes()))
+        .unwrap_or((0, 0));
+    let (local_viz_entries, local_viz_bytes) = state
+        .local_viz_cache
+        .read()
+        .map(|g| (g.len(), g.total_bytes()))
+        .unwrap_or((0, 0));
+
+    TelemetryResponse {
+        rss_mb: cached.rss_mb,
+        cache_files: cached.cache_files,
+        cache_mb: cached.cache_mb,
+        uptime_sec: state.started_at.elapsed().as_secs(),
+        core_version: ENGINE_VERSION.to_string(),
+        engine_mode,
+        version: ENGINE_VERSION.to_string(),
+        cpu_cores: cached.cpu_cores,
+        ram_used_mb: cached.ram_used_mb,
+        ram_total_mb: cached.ram_total_mb,
+        active_snapshot,
+        kdtree_build_ms,
+        last_raycast_ms: counters.last_raycast_ms,
+        last_voigt_ms: counters.last_voigt_ms,
+        last_voxelize_ms: counters.last_voxelize_ms,
+        total_raycasts: counters.total_raycasts,
+        total_voxelizations: counters.total_voxelizations,
+        object_cache_hits: counters.object_cache_hits.load(Ordering::Relaxed),
+        object_cache_misses: counters.object_cache_misses.load(Ordering::Relaxed),
+        object_cache_evictions: counters.object_cache_evictions.load(Ordering::Relaxed),
+        local_viz_hits: counters.local_viz_hits.load(Ordering::Relaxed),
+        local_viz_misses: counters.local_viz_misses.load(Ordering::Relaxed),
+        local_viz_evictions: counters.local_viz_evictions.load(Ordering::Relaxed),
+        disk_cache_hits: counters.disk_cache_hits.load(Ordering::Relaxed),
+        disk_cache_misses: counters.disk_cache_misses.load(Ordering::Relaxed),
+        stale_serves: counters.stale_serves.load(Ordering::Relaxed),
+        circuit_open_skips: counters.circuit_open_skips.load(Ordering::Relaxed),
+        object_cache_entries,
+        object_cache_bytes,
+        local_viz_entries,
+        local_viz_bytes,
+    }
+}
+
+fn collect_telemetry(state: &AppState) -> TelemetryResponse {
+    let cached = match read_cached_telemetry_stats(state) {
+        Some(hit) => hit,
+        None => {
+            let fresh = sample_telemetry_stats(state.cache.root());
+            if let Ok(mut guard) = state.telemetry_cache.write() {
+                *guard = Some(fresh);
+            }
+            fresh
+        }
+    };
+    build_telemetry_response(state, cached)
+}
+
+pub(crate) async fn telemetry_handler(State(state): State<AppState>) -> Json<TelemetryResponse> {
+    if let Some(hit) = read_cached_telemetry_stats(&state) {
+        return Json(build_telemetry_response(&state, hit));
+    }
+    let cache_root = state.cache.root().to_path_buf();
+    let fresh = tokio::task::spawn_blocking(move || sample_telemetry_stats(&cache_root))
+        .await
+        .unwrap_or_else(|_| CachedTelemetryStats {
+            sampled_at: Instant::now(),
+            rss_mb: 0.0,
+            ram_used_mb: 0,
+            ram_total_mb: 0,
+            cpu_cores: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            cache_files: 0,
+            cache_mb: 0.0,
+        });
+    if let Ok(mut guard) = state.telemetry_cache.write() {
+        *guard = Some(fresh);
+    }
+    Json(build_telemetry_response(&state, fresh))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsResponse {
+    pub cache_dir: String,
+    pub cache_files: u64,
+    pub cache_mb: f64,
+    pub scales: BTreeMap<String, u64>,
+    pub core_version: String,
+    pub process_rss_mb: Option<f64>,
+}
+
+fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                files += 1;
+                if let Ok(meta) = entry.metadata() {
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+
+    (files, bytes)
+}
+
+fn current_process_rss_mb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    if let Some(mem_bytes) = linux_process_rss_bytes() {
+        return Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0);
+    }
+    let cache = shared_sysinfo_telemetry_cache();
+    let mem_bytes = read_cached_sysinfo_telemetry(&cache).process_rss_bytes?;
+    Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0)
+}
+
+pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
+    let mut total_files = 0_u64;
+    let mut total_bytes = 0_u64;
+    let mut scales = BTreeMap::new();
+
+    if cache_root.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(cache_root) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    let key = entry.file_name().to_string_lossy().into_owned();
+                    let (dir_files, dir_bytes) = walk_dir_stats(&entry.path());
+                    total_files += dir_files;
+                    total_bytes += dir_bytes;
+                    scales.insert(key, dir_files);
+                } else if ft.is_file() {
+                    total_files += 1;
+                    if let Ok(meta) = entry.metadata() {
+                        total_bytes += meta.len();
+                    }
+                }
+            }
+        }
+    }
+
+    let cache_mb = (total_bytes as f64) / (1024.0 * 1024.0);
+
+    StatsResponse {
+        cache_dir: cache_root.to_string_lossy().into_owned(),
+        cache_files: total_files,
+        cache_mb,
+        scales,
+        core_version: env!("CARGO_PKG_VERSION").to_string(),
+        process_rss_mb: current_process_rss_mb(),
+    }
+}
+
+pub(crate) async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
+    if let Ok(guard) = state.stats_cache.lock() {
+        if let Some((cached_at, cached_stats)) = guard.as_ref() {
+            if cached_at.elapsed() < STATS_CACHE_TTL {
+                return Json(cached_stats.clone());
+            }
+        }
+    }
+
+    let cache_root = state.cache.root().to_path_buf();
+    let stats = tokio::task::spawn_blocking(move || collect_cache_stats(&cache_root))
+        .await
+        .unwrap_or_else(|_| StatsResponse {
+            cache_dir: state.cache.root().to_string_lossy().into_owned(),
+            cache_files: 0,
+            cache_mb: 0.0,
+            scales: BTreeMap::new(),
+            core_version: env!("CARGO_PKG_VERSION").to_string(),
+            process_rss_mb: None,
+        });
+
+    if let Ok(mut guard) = state.stats_cache.lock() {
+        *guard = Some((Instant::now(), stats.clone()));
+    }
+
+    Json(stats)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheClearResponse {
+    pub cleared_files: u64,
+    pub freed_mb: f64,
+}
+
+/// Safely remove only regular cached files (and empty subdirectories strictly inside `cache_root`),
+/// never traversing symlinks or escaping `cache_root`, and keeping `cache_root` itself intact.
+pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearResponse {
+    if !cache_root.is_dir() {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    }
+
+    // Refuse symlinks at root or dangerously shallow paths (e.g., `/`).
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    };
+    if root_meta.file_type().is_symlink() {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    };
+    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    }
+
+    let mut cleared_files = 0_u64;
+    let mut freed_bytes = 0_u64;
+    let mut dirs_to_visit = vec![canonical_root.clone()];
+    let mut subdirs_postorder = Vec::new();
+
+    while let Some(cur) = dirs_to_visit.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Never follow or delete symlinks or symlink targets.
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if !path.starts_with(&canonical_root) {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs_postorder.push(path.clone());
+                dirs_to_visit.push(path);
+            } else if ft.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    cleared_files += 1;
+                    freed_bytes += len;
+                }
+            }
+        }
+    }
+
+    // Remove now-empty subdirectories strictly beneath `canonical_root` (deepest first).
+    for dir in subdirs_postorder.into_iter().rev() {
+        if dir != canonical_root && dir.starts_with(&canonical_root) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+    CacheClearResponse {
+        cleared_files,
+        freed_mb,
+    }
+}
+
+pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
+    let cache_root = state.cache.root().to_path_buf();
+    let res = tokio::task::spawn_blocking(move || clear_cache_dir_safely(&cache_root))
+        .await
+        .unwrap_or(CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        });
+    state.invalidate_stats_cache();
+    if let Ok(mut guard) = state.telemetry_cache.write() {
+        *guard = None;
+    }
+    Json(res)
+}
+
+pub(crate) async fn ws_telemetry_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_telemetry(socket, state))
+}
+
+async fn handle_ws_telemetry(mut socket: WebSocket, state: AppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        let snap = collect_telemetry(&state);
+        if let Ok(text) = serde_json::to_string(&snap) {
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DemoPresetInfo {
+    id: &'static str,
+    title: &'static str,
+    scale: &'static str,
+    default_cells: usize,
+    description: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CatalogsResponse {
+    atlases: Vec<AtlasEntry>,
+    active_snapshot: Option<SnapshotMeta>,
+    demo_presets: Vec<DemoPresetInfo>,
+}
+
+pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Json<CatalogsResponse> {
+    let active_snapshot = state
+        .loaded
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|l| l.snapshot.meta.clone()));
+
+    Json(CatalogsResponse {
+        atlases: state.registry.atlases.clone(),
+        active_snapshot,
+        demo_presets: vec![
+            DemoPresetInfo {
+                id: "demo-cgm",
+                title: "TNG50-like Milky Way CGM Halo",
+                scale: "CGM",
+                default_cells: 100_000,
+                description: "Multiphase virial halo + eEOS rotating ISM disk + biconical outflow + cool filaments",
+            },
+            DemoPresetInfo {
+                id: "demo-icm",
+                title: "TNG-Cluster Cool-Core Galaxy Cluster",
+                scale: "ICM",
+                default_cells: 100_000,
+                description: "R200 = 1.5 Mpc cool-core ICM with X-ray entropy & cooling-time gradients",
+            },
+            DemoPresetInfo {
+                id: "demo-ism",
+                title: "1 kpc Multiphase Turbulent ISM Slab",
+                scale: "ISM",
+                default_cells: 100_000,
+                description: "CNM/WNM/HIM multiphase turbulent ISM with molecular cores",
+            },
+            DemoPresetInfo {
+                id: "demo-igm",
+                title: "25 Mpc Cosmic Web (WHIM + Lya Forest)",
+                scale: "IGM",
+                default_cells: 100_000,
+                description: "Large-scale cosmic web filaments, WHIM, and diffuse Ly-alpha forest",
+            },
+        ],
+    })
+}
+
+pub(crate) async fn ions_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ions": ION_SPECS }))
+}
+
+pub(crate) async fn emission_lines_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "source": CLOUDY_PROVENANCE,
+        "units": "erg s^-1 cm^-2 arcsec^-2",
+        "lines": EMISSION_LINES,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct FsListQuery {
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub is_hdf5: bool,
+    #[serde(default)]
+    pub is_simulation: bool,
+    #[serde(default)]
+    pub is_snapshot_dir: bool,
+    #[serde(default)]
+    pub shard_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsShortcut {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsListResponse {
+    pub current_dir: String,
+    pub parent_dir: Option<String>,
+    pub entries: Vec<FsEntry>,
+    pub home_dir: Option<String>,
+    pub shortcuts: Vec<FsShortcut>,
+}
+
+fn is_hdf5_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5"))
+        .unwrap_or(false)
+}
+
+fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("hdf5" | "h5") => Some("hdf5"),
+        Some("fits" | "fit" | "fts") => Some("fits"),
+        Some("npz") => Some("npz"),
+        Some("npy") => Some("npy"),
+        Some("cgs-snap") => Some("cgs1"),
+        _ => None,
+    }
+}
+
+/// Parse `<prefix>.<digits>.(hdf5|h5)` for fast multi-file shard collapsing in `/api/fs/list`.
+fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, String)> {
+    let dot_ext = file_name.rfind('.')?;
+    let ext = file_name[dot_ext + 1..].to_ascii_lowercase();
+    if ext != "hdf5" && ext != "h5" {
+        return None;
+    }
+    let stem = &file_name[..dot_ext];
+    let dot_idx = stem.rfind('.')?;
+    let prefix = &stem[..dot_idx];
+    let digits = &stem[dot_idx + 1..];
+    if prefix.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<u32>().ok()?;
+    Some((prefix.to_string(), idx, ext))
+}
+
+/// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
+/// without opening any HDF5 files or stalling on massive non-simulation directories.
+fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
+    if matches!(
+        dir_name,
+        "node_modules" | "target" | ".git" | "proc" | "sys" | "dev" | "__pycache__"
+    ) {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir_path).ok()?;
+    let mut groups: HashMap<(String, String), Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut scanned = 0usize;
+
+    for item in rd {
+        scanned += 1;
+        if scanned > 4096 {
+            break;
+        }
+        let Ok(ent) = item else { continue };
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
+            groups
+                .entry((prefix, ext))
+                .or_default()
+                .push((idx, ent.path()));
+        }
+    }
+
+    let best = groups.into_values().max_by_key(|v| v.len())?;
+    let count = best.len();
+    let looks_like_snapdir = dir_name.to_ascii_lowercase().starts_with("snapdir");
+    if count >= 2 || (looks_like_snapdir && count >= 1) {
+        let total_bytes = if count <= 32 {
+            best.iter()
+                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum()
+        } else {
+            let first_len = best
+                .iter()
+                .min_by_key(|(idx, _)| *idx)
+                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            first_len.saturating_mul(count as u64)
+        };
+        Some((count, total_bytes))
+    } else {
+        None
+    }
+}
+
+fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
+    let mut shortcuts = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(home) = home_dir {
+        if home.is_dir() && std::fs::read_dir(home).is_ok() {
+            let p = home.to_string_lossy().into_owned();
+            if seen.insert(p.clone()) {
+                shortcuts.push(FsShortcut {
+                    label: "Home".to_string(),
+                    path: p,
+                });
+            }
+        }
+    }
+
+    let scratch_root = std::path::Path::new("/scratch");
+    if scratch_root.is_dir() {
+        let user_scratch = std::env::var("USER")
+            .ok()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .map(|u| scratch_root.join(u))
+            .filter(|p| p.is_dir() && std::fs::read_dir(p).is_ok());
+
+        let target = if let Some(us) = user_scratch {
+            std::fs::canonicalize(&us).ok()
+        } else if std::fs::read_dir(scratch_root).is_ok() {
+            std::fs::canonicalize(scratch_root).ok()
+        } else {
+            None
+        };
+
+        if let Some(canon) = target {
+            let p = canon.to_string_lossy().into_owned();
+            if seen.insert(p.clone()) {
+                shortcuts.push(FsShortcut {
+                    label: "/scratch".to_string(),
+                    path: p,
+                });
+            }
+        }
+    }
+
+    shortcuts
+}
+
+fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, String> {
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir());
+
+    let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let expanded = if raw == "~" {
+                home_dir
+                    .clone()
+                    .ok_or_else(|| "HOME directory is not set".to_string())?
+            } else if let Some(rest) = raw.strip_prefix("~/") {
+                home_dir
+                    .as_ref()
+                    .ok_or_else(|| "HOME directory is not set".to_string())?
+                    .join(rest)
+            } else {
+                PathBuf::from(raw)
+            };
+            std::fs::canonicalize(&expanded)
+                .map_err(|e| format!("Cannot resolve directory '{}': {e}", expanded.display()))?
+        }
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir())
+            .or_else(|| home_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+
+    if !canonical.is_dir() {
+        return Err(format!("Path is not a directory: {}", canonical.display()));
+    }
+
+    let read_dir = std::fs::read_dir(&canonical)
+        .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?;
+
+    let mut entries = Vec::new();
+    // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
+    // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
+    type ShardGroupKey = (String, String);
+    type ShardItem = (u32, String, String, u64);
+    let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
+
+    for item in read_dir {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+
+        let entry_path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+
+        let (is_dir, is_file, size_bytes, is_symlink) = if file_type.is_symlink() {
+            match std::fs::metadata(&entry_path) {
+                Ok(meta) => (
+                    meta.is_dir(),
+                    meta.is_file(),
+                    if meta.is_dir() { 0 } else { meta.len() },
+                    true,
+                ),
+                Err(_) => continue,
+            }
+        } else if file_type.is_dir() {
+            (true, false, 0, false)
+        } else if file_type.is_file() {
+            if simulation_format_badge(&entry_path).is_none() {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) => (false, true, meta.len(), false),
+                Err(_) => continue,
+            }
+        } else {
+            continue;
+        };
+
+        let fmt_badge = if !is_dir && is_file {
+            simulation_format_badge(&entry_path)
+        } else {
+            None
+        };
+        if !is_dir && fmt_badge.is_none() {
+            continue;
+        }
+
+        let resolved_path = if is_symlink {
+            match std::fs::canonicalize(&entry_path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            canonical.join(&name)
+        };
+
+        if is_dir {
+            if let Some((shard_count, snap_bytes)) = peek_snapshot_dir(&resolved_path, &name) {
+                entries.push(FsEntry {
+                    name,
+                    path: resolved_path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    size_bytes: snap_bytes,
+                    is_hdf5: true,
+                    is_simulation: true,
+                    is_snapshot_dir: true,
+                    shard_count,
+                    format: Some("hdf5-multifile".to_string()),
+                });
+            } else {
+                entries.push(FsEntry {
+                    name,
+                    path: resolved_path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    size_bytes: 0,
+                    is_hdf5: false,
+                    is_simulation: false,
+                    is_snapshot_dir: false,
+                    shard_count: 0,
+                    format: None,
+                });
+            }
+            continue;
+        }
+
+        // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
+        if is_hdf5_path(&entry_path) {
+            if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
+                shard_groups.entry((prefix, ext)).or_default().push((
+                    idx,
+                    name,
+                    resolved_path.to_string_lossy().into_owned(),
+                    size_bytes,
+                ));
+                continue;
+            }
+        }
+
+        let is_hdf5 = is_hdf5_path(&entry_path);
+        entries.push(FsEntry {
+            name,
+            path: resolved_path.to_string_lossy().into_owned(),
+            is_dir: false,
+            size_bytes,
+            is_hdf5,
+            is_simulation: true,
+            is_snapshot_dir: false,
+            shard_count: 1,
+            format: fmt_badge.map(String::from),
+        });
+    }
+
+    for (_group_key, mut shards) in shard_groups {
+        shards.sort_by_key(|(idx, _, _, _)| *idx);
+        let count = shards.len();
+        let total_bytes: u64 = shards.iter().map(|(_, _, _, sz)| *sz).sum();
+        let (_, first_name, first_path, _) = shards.remove(0);
+        if count >= 2 {
+            entries.push(FsEntry {
+                name: first_name,
+                path: first_path,
+                is_dir: false,
+                size_bytes: total_bytes,
+                is_hdf5: true,
+                is_simulation: true,
+                is_snapshot_dir: true,
+                shard_count: count,
+                format: Some("hdf5-multifile".to_string()),
+            });
+        } else {
+            entries.push(FsEntry {
+                name: first_name,
+                path: first_path,
+                is_dir: false,
+                size_bytes: total_bytes,
+                is_hdf5: true,
+                is_simulation: true,
+                is_snapshot_dir: false,
+                shard_count: 1,
+                format: Some("hdf5".to_string()),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let parent_dir = canonical
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned());
+    let shortcuts = collect_fs_shortcuts(home_dir.as_deref());
+
+    Ok(FsListResponse {
+        current_dir: canonical.to_string_lossy().into_owned(),
+        parent_dir,
+        entries,
+        home_dir: home_dir.map(|p| p.to_string_lossy().into_owned()),
+        shortcuts,
+    })
+}
+
+pub(crate) async fn fs_list_handler(Query(query): Query<FsListQuery>) -> Response {
+    let dir = query.dir;
+    let res = tokio::task::spawn_blocking(move || list_local_fs_dir(dir)).await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Filesystem list worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
