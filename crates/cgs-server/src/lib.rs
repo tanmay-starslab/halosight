@@ -38,6 +38,7 @@ pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
 pub mod outflows_api;
+pub mod pdr_astrochem_api;
 pub mod perf_api;
 pub mod project_api;
 pub mod proto_disk_api;

@@ -67,6 +67,7 @@ pub mod nebular_sed;
 pub mod neutron_star;
 pub mod obs_benchmarks;
 pub mod outflows;
+pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
 pub mod profiles;
@@ -484,6 +485,17 @@ pub use outflows::{
     ObsOutflowGalaxyPoint, OutflowAnalysisRequest, OutflowBenchmarksBundle, OutflowDemoPreset,
     OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
     ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
+};
+pub use pdr_astrochem::{
+    analyze_pdr_astrochem, bakes_tielens_pe_efficiency, builtin_co_sled_templates,
+    builtin_pdr_obs_benchmarks, co_einstein_a_s_inv, co_level_energy_k, co_transition_freq_ghz,
+    compute_pdr_benchmark_scorecard, draine_bertoldi_h2_shielding, dust_temperature_k,
+    format_pdr_apj_latex, format_pdr_bibtex, format_pdr_csv, get_pdr_benchmarks,
+    lvg_escape_probability, pdr_bibtex_refs, solve_lvg_co_sled, visser09_co_shielding,
+    CoSledTemplate, CoSledTransition, PdrAstrochemRequest, PdrAstrochemResult, PdrBenchmarkRow,
+    PdrBenchmarksBundle, PdrBibtexRef, PdrDepthSlab, PdrObsBenchmarkPoint, PdrPreset,
+    PdrPresetSpec, ALPHA_CO_MW_FIDUCIAL, CO_B0_GHZ, CO_D0_GHZ, CO_DIPOLE_DEBYE, CO_N_LEVELS,
+    CO_N_TRANSITIONS, PDR_AV_MAX, PDR_AV_MIN, PDR_N_SLABS, T_CMB_Z0_K,
 };
 pub use perf_accel::{
     brute_force_column_projection, brute_force_ray_query, clamp_benchmark_cells,
