@@ -734,6 +734,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/import/load",
             post(universal_import_api::import_load_handler),
         )
+        .route(
+            "/api/import/columnar/export",
+            post(universal_import_api::columnar_export_handler),
+        )
+        .route(
+            "/api/import/columnar/inspect",
+            post(universal_import_api::columnar_inspect_handler),
+        )
         .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
         .route(
             "/api/tng/search-fields",

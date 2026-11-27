@@ -1,0 +1,335 @@
+/**
+ * Pure TypeScript core routines for binary 3D volume cube and SVO brick decoding.
+ *
+ * Shared between `volumeDecodeWorker.ts` (off-main-thread WebWorker) and
+ * `volumeDecodeClient.ts` (synchronous fallback when `Worker` is unavailable).
+ */
+
+export interface DecodeVolumeOptions {
+  /** Number of concentric levels packed back-to-back (1 for single cube, 3 for L0|L1|L2). */
+  levelCount?: number;
+  /** Physical emission cube mode (scales emissivity epsilon by 1e25 for safe GPU R32F linear filtering). */
+  isEmission?: boolean;
+  /** Raw payload encoding when no CGS3 header is present. */
+  encoding?: 'f32' | 'u8';
+  /** Also pack a normalized Uint8Array LUT buffer alongside the Float32Array output. */
+  packUint8?: boolean;
+  /** Number of histogram bins (default 32). */
+  histogramBins?: number;
+}
+
+export interface DecodedLevelPayload {
+  dim: number;
+  data: Float32Array<ArrayBuffer>;
+  packedU8: Uint8Array<ArrayBuffer> | null;
+  histogram: Uint32Array<ArrayBuffer>;
+  minVal: number;
+  maxVal: number;
+  finiteCount: number;
+}
+
+export interface DecodedVolumeBufferResult {
+  hasCgs3Header: boolean;
+  levelCount: number;
+  dim: number;
+  levels: DecodedLevelPayload[];
+  totalBytes: number;
+  decodeMs: number;
+}
+
+export interface DecodeSvoBrickOptions {
+  paddedDim: number;
+  minVal: number;
+  maxVal: number;
+  histogramBins?: number;
+}
+
+export interface DecodedSvoBrickResult {
+  paddedDim: number;
+  normalizedF32: Float32Array<ArrayBuffer>;
+  quantizedU8: Uint8Array<ArrayBuffer>;
+  histogram: Uint32Array<ArrayBuffer>;
+  minVal: number;
+  maxVal: number;
+  nonEmptyVoxels: number;
+  totalBytes: number;
+  decodeMs: number;
+}
+
+const CGS3_MAGIC_0 = 0x43; // 'C'
+const CGS3_MAGIC_1 = 0x47; // 'G'
+const CGS3_MAGIC_2 = 0x53; // 'S'
+const CGS3_MAGIC_3 = 0x33; // '3'
+const CGS3_HEADER_BYTES = 32;
+
+interface Cgs3Header {
+  version: number;
+  dimX: number;
+  dimY: number;
+  dimZ: number;
+  dtype: 'f32' | 'u8';
+  minVal: number;
+  maxVal: number;
+}
+
+function tryParseCgs3Header(buffer: ArrayBuffer): Cgs3Header | null {
+  if (buffer.byteLength < CGS3_HEADER_BYTES) return null;
+  const bytes = new Uint8Array(buffer, 0, 4);
+  if (
+    bytes[0] !== CGS3_MAGIC_0 ||
+    bytes[1] !== CGS3_MAGIC_1 ||
+    bytes[2] !== CGS3_MAGIC_2 ||
+    bytes[3] !== CGS3_MAGIC_3
+  ) {
+    return null;
+  }
+  const dv = new DataView(buffer, 0, CGS3_HEADER_BYTES);
+  const version = dv.getUint32(4, true);
+  const dimX = dv.getUint32(8, true);
+  const dimY = dv.getUint32(12, true);
+  const dimZ = dv.getUint32(16, true);
+  const dtypeCode = dv.getUint32(20, true);
+  const minVal = dv.getFloat32(24, true);
+  const maxVal = dv.getFloat32(28, true);
+  return {
+    version,
+    dimX,
+    dimY,
+    dimZ,
+    dtype: dtypeCode === 1 ? 'u8' : 'f32',
+    minVal,
+    maxVal,
+  };
+}
+
+function decodeSingleLevelF32(
+  src: Float32Array,
+  dim: number,
+  isEmission: boolean,
+  packUint8: boolean,
+  histBins: number,
+): DecodedLevelPayload {
+  const n = src.length;
+  const out = new Float32Array(new ArrayBuffer(n * 4));
+  const histogram = new Uint32Array(new ArrayBuffer(histBins * 4));
+  const packedU8 = packUint8 ? new Uint8Array(new ArrayBuffer(n)) : null;
+
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let finiteCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    const v = src[i];
+    if (Number.isFinite(v)) {
+      finiteCount++;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  if (finiteCount === 0) {
+    minVal = 0;
+    maxVal = 1;
+  }
+
+  const span = maxVal - minVal || 1;
+  const invSpan = 1 / span;
+  const lastBin = histBins - 1;
+
+  if (isEmission) {
+    for (let i = 0; i < n; i++) {
+      const v = src[i];
+      if (Number.isFinite(v) && v > 0) {
+        out[i] = v * 1e25;
+        const norm = Math.max(0, Math.min(1, (v - minVal) * invSpan));
+        const bin = Math.min(lastBin, Math.floor(norm * histBins));
+        histogram[bin]++;
+        if (packedU8) packedU8[i] = Math.round(norm * 255);
+      } else {
+        out[i] = 0;
+        histogram[0]++;
+        if (packedU8) packedU8[i] = 0;
+      }
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const v = src[i];
+      const norm = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : 0;
+      out[i] = norm;
+      const bin = Math.min(lastBin, Math.floor(norm * histBins));
+      histogram[bin]++;
+      if (packedU8) packedU8[i] = Math.round(norm * 255);
+    }
+  }
+
+  return {
+    dim,
+    data: out,
+    packedU8,
+    histogram,
+    minVal,
+    maxVal,
+    finiteCount,
+  };
+}
+
+function decodeSingleLevelU8(
+  src: Uint8Array,
+  dim: number,
+  packUint8: boolean,
+  histBins: number,
+  headerMin?: number,
+  headerMax?: number,
+): DecodedLevelPayload {
+  const n = src.length;
+  const out = new Float32Array(new ArrayBuffer(n * 4));
+  const histogram = new Uint32Array(new ArrayBuffer(histBins * 4));
+  const packedU8 = packUint8 ? new Uint8Array(new ArrayBuffer(n)) : null;
+
+  let minByte = 255;
+  let maxByte = 0;
+  const lastBin = histBins - 1;
+
+  for (let i = 0; i < n; i++) {
+    const b = src[i];
+    if (b < minByte) minByte = b;
+    if (b > maxByte) maxByte = b;
+    const norm = b / 255;
+    out[i] = norm;
+    const bin = Math.min(lastBin, Math.floor(norm * histBins));
+    histogram[bin]++;
+    if (packedU8) packedU8[i] = b;
+  }
+
+  const minVal =
+    headerMin !== undefined && Number.isFinite(headerMin) ? headerMin : minByte / 255;
+  const maxVal =
+    headerMax !== undefined && Number.isFinite(headerMax) ? headerMax : maxByte / 255;
+
+  return {
+    dim,
+    data: out,
+    packedU8,
+    histogram,
+    minVal,
+    maxVal,
+    finiteCount: n,
+  };
+}
+
+/**
+ * Decode a raw or CGS3-headered 3D binary volume buffer (single-level or 3-level multilevel).
+ */
+export function decodeVolumeBufferCore(
+  buffer: ArrayBuffer,
+  options: DecodeVolumeOptions = {},
+): DecodedVolumeBufferResult {
+  const t0 = performance.now();
+  const levelCount = Math.max(1, options.levelCount ?? 1);
+  const isEmission = Boolean(options.isEmission);
+  const packUint8 = Boolean(options.packUint8);
+  const histBins = Math.max(4, Math.min(256, options.histogramBins ?? 32));
+
+  const cgs3 = tryParseCgs3Header(buffer);
+  const byteOffset = cgs3 ? CGS3_HEADER_BYTES : 0;
+  const encoding: 'f32' | 'u8' = cgs3 ? cgs3.dtype : (options.encoding ?? 'f32');
+  const payloadBytes = buffer.byteLength - byteOffset;
+
+  const levels: DecodedLevelPayload[] = [];
+  let cubeDim = 0;
+
+  if (encoding === 'u8') {
+    const perLevel = Math.floor(payloadBytes / levelCount);
+    cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
+    const expectedPerLevel = cubeDim * cubeDim * cubeDim;
+    if (cubeDim < 2 || expectedPerLevel * levelCount > payloadBytes) {
+      throw new Error(
+        `Invalid u8 volume buffer length (${payloadBytes} bytes for ${levelCount} level(s))`,
+      );
+    }
+    for (let lv = 0; lv < levelCount; lv++) {
+      const start = byteOffset + lv * expectedPerLevel;
+      const view = new Uint8Array(buffer, start, expectedPerLevel);
+      levels.push(
+        decodeSingleLevelU8(
+          view,
+          cubeDim,
+          packUint8,
+          histBins,
+          cgs3?.minVal,
+          cgs3?.maxVal,
+        ),
+      );
+    }
+  } else {
+    if (payloadBytes % 4 !== 0) {
+      throw new Error(`Float32 volume buffer byte length (${payloadBytes}) is not 4-byte aligned`);
+    }
+    const totalFloats = payloadBytes / 4;
+    const perLevel = Math.floor(totalFloats / levelCount);
+    cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
+    const expectedPerLevel = cubeDim * cubeDim * cubeDim;
+    if (cubeDim < 2 || expectedPerLevel * levelCount !== totalFloats) {
+      throw new Error(
+        `Invalid f32 volume buffer length (${totalFloats} floats for ${levelCount} level(s))`,
+      );
+    }
+    for (let lv = 0; lv < levelCount; lv++) {
+      const start = byteOffset + lv * expectedPerLevel * 4;
+      const view = new Float32Array(buffer, start, expectedPerLevel);
+      levels.push(decodeSingleLevelF32(view, cubeDim, isEmission, packUint8, histBins));
+    }
+  }
+
+  return {
+    hasCgs3Header: cgs3 !== null,
+    levelCount,
+    dim: cubeDim,
+    levels,
+    totalBytes: buffer.byteLength,
+    decodeMs: Math.max(0.01, performance.now() - t0),
+  };
+}
+
+/**
+ * Unpack an SVO ghost-apron quantized brick buffer into normalized Float32 voxels,
+ * a contiguous Uint8 copy, occupancy count, and density histogram.
+ */
+export function decodeSvoBrickBufferCore(
+  buffer: ArrayBuffer,
+  options: DecodeSvoBrickOptions,
+): DecodedSvoBrickResult {
+  const t0 = performance.now();
+  const paddedDim = Math.max(2, options.paddedDim);
+  const expected = paddedDim * paddedDim * paddedDim;
+  const histBins = Math.max(4, Math.min(64, options.histogramBins ?? 16));
+
+  const src = new Uint8Array(buffer);
+  const count = Math.min(src.length, expected);
+  const normalizedF32 = new Float32Array(new ArrayBuffer(expected * 4));
+  const quantizedU8 = new Uint8Array(new ArrayBuffer(expected));
+  const histogram = new Uint32Array(new ArrayBuffer(histBins * 4));
+
+  const lastBin = histBins - 1;
+  let nonEmptyVoxels = 0;
+  for (let i = 0; i < count; i++) {
+    const b = src[i];
+    quantizedU8[i] = b;
+    const norm = b / 255;
+    normalizedF32[i] = norm;
+    if (b > 0) nonEmptyVoxels++;
+    const bin = Math.min(lastBin, Math.floor(norm * histBins));
+    histogram[bin]++;
+  }
+
+  return {
+    paddedDim,
+    normalizedF32,
+    quantizedU8,
+    histogram,
+    minVal: Number.isFinite(options.minVal) ? options.minVal : 0,
+    maxVal: Number.isFinite(options.maxVal) ? options.maxVal : 1,
+    nonEmptyVoxels,
+    totalBytes: buffer.byteLength,
+    decodeMs: Math.max(0.01, performance.now() - t0),
+  };
+}

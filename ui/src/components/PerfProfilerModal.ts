@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
 
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
@@ -1342,6 +1343,12 @@ export class PerfProfilerModal {
     const row = this.el.querySelector<HTMLElement>('[data-slot="caps-row"]');
     if (!row) return;
     const c = this.clientCaps;
+    const workerStats = volumeDecodeClient.getTelemetry();
+    const workerVal = workerStats.workerEnabled
+      ? workerStats.jobsCompleted > 0
+        ? `Off-Thread (${workerStats.jobsCompleted} jobs, ${workerStats.avgDecodeMs.toFixed(1)} ms avg)`
+        : 'Off-Thread Ready'
+      : 'Sync Fallback';
     const rayonLabel = this.telemetry
       ? `${this.telemetry.rayon_threads} Rayon Workers`
       : `${c.hwConcurrency} Logical Threads`;
@@ -1357,6 +1364,12 @@ export class PerfProfilerModal {
         label: 'WebGL2',
         val: c.webgl2 ? 'Active' : 'Unavailable',
         tip: 'Hardware WebGL2 3D texture raymarching context.',
+      },
+      {
+        ok: workerStats.workerEnabled,
+        label: 'Volume Worker',
+        val: workerVal,
+        tip: `Off-main-thread ESM WebWorker binary volume & SVO brick decoder (${(workerStats.totalBytesDecoded / (1024 * 1024)).toFixed(2)} MB decoded).`,
       },
       {
         ok: true,

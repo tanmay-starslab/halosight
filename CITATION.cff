@@ -31,23 +31,31 @@ keywords:
   - mhd-turbulence
   - cosmic-rays
   - chemical-evolution
+  - dust-polarization
+  - protoplanetary-disks
+  - kilonovae
   - virtual-observatory
+  - arrow-ipc
   - webgl2
   - rust
 abstract: >-
-  Cosmic Gas Studio is a pure-Rust astrophysical compute engine (cgs-core),
-  Tokio/Axum HTTP and WebSocket workstation server (cgs-server), headless CLI
-  (cgs-cli), and zero-framework TypeScript/WebGL2/WebGPU plus Tauri 2.0 desktop
-  observatory for interactive multi-scale 3D volumetric exploration and synthetic
-  multi-messenger spectroscopy across interstellar (ISM), circumgalactic (CGM),
-  intracluster (ICM), and intergalactic (IGM) regimes. Without compile-time
-  Python or C-extension dependencies, cgs-core unifies exact SALSA Voronoi
-  sightline ray-stepping, embedded CLOUDY c17.03/FG11 and c23.01/FG20 4D
-  ionization tables, FP64 Weideman Voigt synthesis and Levenberg-Marquardt
-  fitting, Bayesian MCMC and Skilling nested-sampling absorber inference, IGM
+  Cosmic Gas Studio is a pure-Rust astrophysical compute engine (cgs-core,
+  64 public modules), Tokio/Axum HTTP and WebSocket workstation server
+  (cgs-server), headless CLI (cgs-cli), and zero-framework TypeScript/WebGL2/WebGPU
+  plus Tauri 2.0 desktop observatory for interactive multi-scale 3D volumetric
+  exploration and synthetic multi-messenger spectroscopy from 0.1 AU
+  protoplanetary disks and sub-pc STARFORGE molecular clouds through ISM, CGM,
+  ICM, and 303 Mpc IGM regimes. Without compile-time Python or C-extension
+  dependencies, cgs-core unifies simulation-driven adaptive SVO LOD streaming,
+  off-main-thread WebWorker binary decoding, exact SALSA Voronoi sightline
+  ray-stepping, embedded CLOUDY c17.03/FG11 and c23.01/FG20 4D ionization
+  tables, FP64 Weideman Voigt synthesis and Levenberg-Marquardt fitting,
+  Bayesian MCMC and Skilling nested-sampling absorber inference, IGM
   Lyman-alpha forest and 21 cm EoR power spectra, FRB Macquart tomography,
-  Lyman-alpha resonant Monte Carlo radiative transfer, 3D MHD Fast-LIC and
-  Faraday RM synthesis, multiphase outflow and dark-matter halo laboratories,
-  galactic chemical evolution, cosmic-ray transport, and IVOA VOTable/SAMP
+  Lyman-alpha resonant Monte Carlo radiative transfer, 3D MHD Fast-LIC,
+  multi-band dust polarization and Zeeman diagnostics, spatially resolved SPS
+  and mock JWST/HST/Rubin/Roman imaging, ALMA DSHARP/MAPS protoplanetary disk
+  kinematics, supernova/kilonova/TDE time-domain multi-messenger modeling,
+  pure-Rust Arrow IPC columnar catalog interop, and IVOA VOTable/SAMP
   interoperability across 11 hosted simulation suites (901 objects) and local
   cosmological snapshots.
