@@ -16,6 +16,7 @@ import type { FigureComposerContext } from './components/FigureComposerModal';
 import { mountIconSprite } from './components/IconSprite';
 import type { MacroPreviewTabId } from './components/MacroRecorderModal';
 import { PerfHud } from './components/PerfHud';
+import type { CgsProjectBundle, ProjectBundleTabId } from './components/ProjectBundleModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import type { ScaleLadderLabAction } from './components/ScaleLadderModal';
 import { ScaleRail } from './components/ScaleRail';
@@ -30,13 +31,14 @@ import {
   Viewport3D,
   type CameraPreset,
   type DopplerRayProfile,
+  type ExplorerLayerId,
   type ProjectionMode,
   type RayPickResult,
   type RoiSelectionResult,
 } from './components/Viewport3D';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
-import { CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
+import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
 import { createLazyModal } from './lib/lazyModal';
 import {
   formatObservatoryWindow,
@@ -77,6 +79,7 @@ import {
   setActiveWorkspacePresetId,
 } from './state/workspacePresets';
 import type {
+  ColormapId,
   CosmicObject,
   EmissionLineId,
   FieldId,
@@ -928,6 +931,7 @@ function bootstrap(): void {
   let toggleMacroRecording = (): void => {};
   let openWorkflowWorkbench = (): void => {};
   let openScaleLadder = (_initialRungId?: string): void => {};
+  let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
 
   const rail = new ScaleRail({
@@ -1016,6 +1020,7 @@ function bootstrap(): void {
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
     onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
     onOpenScaleLadder: () => openScaleLadder(),
+    onOpenProjectBundler: () => openProjectBundler(),
     onSetUiMode: (mode) => setUiMode(mode),
   });
 
@@ -1086,6 +1091,9 @@ function bootstrap(): void {
     },
     onOpenScaleLadder: () => {
       openScaleLadder();
+    },
+    onOpenProjectBundler: () => {
+      openProjectBundler();
     },
     getActiveSpectra: () => spectra.getActiveSpectra(),
   });
@@ -1942,6 +1950,294 @@ function bootstrap(): void {
       new m.ScaleLadderModal({
         onLaunchLab: handleScaleLadderLaunch,
         onJumpScale: (scale) => jumpToScale(scale),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+
+  const VALID_FIELD_IDS: ReadonlySet<string> = new Set([
+    'nH',
+    'T',
+    'Z',
+    'Pth',
+    'K',
+    'EM',
+    'tcool',
+    'Mach',
+    'HI',
+    'MgII',
+    'CIV',
+    'OVI',
+    'NeVIII',
+    'OVII',
+    'OVIII',
+  ]);
+  const VALID_EXPLORER_LAYERS: ReadonlySet<string> = new Set([
+    'density',
+    'temperature',
+    'starlight',
+    'metals',
+    'velocity',
+    'magnetic',
+  ]);
+  const VALID_COLORMAPS: ReadonlySet<string> = new Set([
+    'inferno',
+    'viridis',
+    'plasma',
+    'magma',
+    'cividis',
+    'tng_dusk',
+    'ice',
+    'coolwarm',
+    'grayscale',
+  ]);
+
+  const applyLayerFromParam = (rawLayer: string) => {
+    const clean = rawLayer.trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (VALID_EXPLORER_LAYERS.has(lower)) {
+      const expLayer = lower as ExplorerLayerId;
+      explorerHud.selectLayer(expLayer);
+      return;
+    }
+    const matchedField = Array.from(VALID_FIELD_IDS).find((f) => f.toLowerCase() === lower);
+    if (matchedField) {
+      store.patch({ activeField: matchedField as FieldId, renderMode: 'volume' });
+    }
+  };
+
+  const applyPaletteFromParam = (rawPalette: string) => {
+    const lower = rawPalette.trim().toLowerCase();
+    if (VALID_COLORMAPS.has(lower)) {
+      store.updateTransfer({ colormap: lower as ColormapId });
+    }
+  };
+
+  const openLabByDeepLinkId = (rawLabId: string, presetId?: string | null): boolean => {
+    const key = rawLabId.trim().toLowerCase();
+    if (!key) return false;
+    switch (key) {
+      case 'scale-ladder':
+      case 'scaleladder':
+        openScaleLadder(presetId ?? undefined);
+        return true;
+      case 'project-bundler':
+      case 'project-bundle':
+      case 'projectbundle':
+      case 'projects':
+        openProjectBundler();
+        return true;
+      case 'reionization':
+      case 'cosmic-dawn':
+        openReionization();
+        return true;
+      case 'exoplanet-spec':
+      case 'exoplanet':
+        openExoplanetSpec();
+        return true;
+      case 'lss-bao':
+      case 'lss':
+        openLssBao();
+        return true;
+      case 'starforge-gmc':
+      case 'starforge':
+        openStarforgeGmc();
+        return true;
+      case 'outflows-lab':
+      case 'outflows':
+        openOutflowsLab();
+        return true;
+      case 'adaptive-lod':
+      case 'svo':
+        openAdaptiveLod();
+        return true;
+      case 'bayesian-lab':
+      case 'bayesian':
+        openBayesianLab(presetId ?? undefined);
+        return true;
+      case 'voigt-lab':
+      case 'voigt':
+        openVoigtLab();
+        return true;
+      case 'agn-smbh':
+      case 'agn':
+        openAgnSmbh();
+        return true;
+      case 'gw-smbh':
+      case 'gw':
+        openGwSmbh();
+        return true;
+      case 'proto-disk':
+      case 'protodisk':
+        openProtoDisk();
+        return true;
+      case 'transients':
+        openTransients();
+        return true;
+      case 'xrism-sz':
+      case 'xrism':
+        openXrismSz();
+        return true;
+      case 'dust-polarization':
+      case 'dust-pol':
+        openDustPolarization();
+        return true;
+      case 'mhd-topology':
+      case 'mhd':
+        openMhdTopology();
+        return true;
+      case 'frb-tomography':
+      case 'frb':
+        openFrbTomography();
+        return true;
+      case 'workflow-workbench':
+      case 'workflows':
+        openWorkflowWorkbench();
+        return true;
+      case 'disk-ism':
+        openDiskIsmLab();
+        return true;
+      case 'mock-sps':
+        openMockSps();
+        return true;
+      case 'lensing':
+      case 'lensing-phase-space':
+        openLensingPhaseSpace();
+        return true;
+      case 'igm-eor':
+        openIgmEor();
+        return true;
+      case 'dm-halos':
+      case 'dm-halo-lab':
+        openDmHaloLab();
+        return true;
+      case 'substructure':
+      case 'substructure-lab':
+        openSubstructureLab();
+        return true;
+      case 'cosmic-rays':
+        openCosmicRays();
+        return true;
+      case 'chem-evo':
+        openChemEvo();
+        return true;
+      case 'ml-phase-space':
+        openMlPhaseSpace();
+        return true;
+      case 'blind-finder':
+        openBlindFinder();
+        return true;
+      case 'lya-mcrt':
+        openLyaMcrt();
+        return true;
+      case 'multisim-compare':
+        openMultiSimCompare();
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  const captureCurrentProjectBundle = (): CgsProjectBundle => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const impactKpc = Math.max(0, Number((st.ray.impactB * halfBoxPhys * toKpc).toFixed(3)));
+    const zoomKpc = Math.max(1e-6, Number((st.zoomHalfExtent * toKpc).toFixed(4)));
+    const activeIons = spectra
+      .getActiveSpectra()
+      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
+      .slice(0, 6)
+      .map((s) => s.ionId.split('_')[0]);
+    const ions = activeIons.length > 0 ? Array.from(new Set(activeIons)) : ['HI', 'MgII', 'OVI'];
+
+    return {
+      schema_version: '1.0',
+      app_version: APP_VERSION,
+      title: `${obj.name} (${obj.scale}) Session`,
+      author: '',
+      notes: `Captured from Cosmic Gas Studio v${APP_VERSION} in ${st.uiMode} mode.`,
+      created_utc: new Date().toISOString(),
+      ui_mode: st.uiMode,
+      theme: st.theme,
+      dataset: {
+        id: obj.id,
+        simulation_code: obj.suite,
+        halo_id: obj.name,
+        redshift: obj.redshift,
+      },
+      viewport: {
+        layer: st.activeField,
+        palette: st.transfer.colormap,
+        stretch: 'log',
+        azimuth_deg: Number(st.ray.azimuthDeg.toFixed(2)),
+        elevation_deg: Number((90 - st.ray.inclinationDeg).toFixed(2)),
+        zoom_kpc: zoomKpc,
+        adaptive_svo_enabled: adaptiveLodModal.isOpen(),
+      },
+      sightline: {
+        enabled: st.layers.sightline,
+        impact_kpc: impactKpc,
+        angle_deg: Number(st.ray.azimuthDeg.toFixed(2)),
+        ions,
+      },
+      active_lab: null,
+      tags: [obj.scale.toLowerCase(), obj.suite.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')].filter(Boolean),
+      fingerprint: '',
+    };
+  };
+
+  const applyProjectBundle = (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => {
+    const modeRaw = bundle.ui_mode.trim().toLowerCase();
+    if (modeRaw === 'explorer' || modeRaw === 'research') {
+      setUiMode(modeRaw, { silentToast: true });
+    }
+    const themeRaw = bundle.theme.trim().toLowerCase();
+    if (themeRaw === 'dark' || themeRaw === 'light') {
+      store.patch({ theme: themeRaw as ThemeMode });
+    }
+
+    const dsId = bundle.dataset.id.trim();
+    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+    const targetObj =
+      allObjs.find((o) => o.id === dsId) ??
+      allObjs.find((o) => o.id.toLowerCase() === dsId.toLowerCase()) ??
+      allObjs.find((o) => o.rawId?.toLowerCase() === dsId.toLowerCase()) ??
+      null;
+    if (targetObj && targetObj.id !== store.get().activeObject.id) {
+      store.selectObject(targetObj);
+    }
+
+    applyLayerFromParam(bundle.viewport.layer);
+    applyPaletteFromParam(bundle.viewport.palette);
+
+    const objNow = store.get().activeObject;
+    const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * unitToKpcFactor(objNow.unit));
+    const impactB = Math.max(0.02, Math.min(0.92, bundle.sightline.impact_kpc / halfBoxKpc));
+    store.updateLayers({ sightline: bundle.sightline.enabled });
+    store.updateRay({
+      impactB,
+      azimuthDeg: bundle.sightline.angle_deg,
+      inclinationDeg: Math.max(10, Math.min(170, 90 - bundle.viewport.elevation_deg)),
+    });
+
+    if (opts?.openLab && bundle.active_lab?.lab_id) {
+      requestAnimationFrame(() => {
+        openLabByDeepLinkId(bundle.active_lab!.lab_id, bundle.active_lab?.preset_id);
+      });
+    }
+  };
+
+  const projectBundleModal = createLazyModal(
+    'projectBundle',
+    () => import('./components/ProjectBundleModal'),
+    (m) =>
+      new m.ProjectBundleModal({
+        captureCurrentBundle: captureCurrentProjectBundle,
+        applyProjectBundle,
+        onCopyText: copyTextReliable,
         onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
@@ -2966,6 +3262,10 @@ function bootstrap(): void {
     void scaleLadderModal.open(initialRungId);
   };
 
+  openProjectBundler = (tab?: ProjectBundleTabId) => {
+    void projectBundleModal.open(tab);
+  };
+
   launchWorkflowById = (workflowId: string, stepIndex?: number) => {
     const wf = getWorkflowById(workflowId);
     if (!wf) {
@@ -3698,6 +3998,7 @@ function bootstrap(): void {
       onToggleMacroRecording: () => toggleMacroRecording(),
       onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
       onOpenScaleLadder: () => openScaleLadder(),
+      onOpenProjectBundler: () => openProjectBundler(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
       onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
@@ -4624,6 +4925,50 @@ function bootstrap(): void {
     requestAnimationFrame(() => {
       launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
     });
+  }
+
+  // Wave 60C Deep-Link Hydration (?mode=&theme=&dataset=&layer=&palette=&lab=&preset=)
+  try {
+    const deepParams = new URLSearchParams(window.location.search);
+    const dlMode = (deepParams.get('mode') ?? '').trim().toLowerCase();
+    if (dlMode === 'explorer' || dlMode === 'research') {
+      if (store.get().uiMode !== dlMode) {
+        setUiMode(dlMode, { silentToast: true });
+      }
+    }
+    const dlTheme = (deepParams.get('theme') ?? '').trim().toLowerCase();
+    if (dlTheme === 'dark' || dlTheme === 'light') {
+      if (store.get().theme !== dlTheme) {
+        store.patch({ theme: dlTheme as ThemeMode });
+      }
+    }
+    const dlDataset = (deepParams.get('dataset') ?? deepParams.get('obj') ?? '').trim();
+    if (dlDataset) {
+      const matched =
+        CATALOG_OBJECTS.find((o) => o.id === dlDataset) ??
+        CATALOG_OBJECTS.find((o) => o.id.toLowerCase() === dlDataset.toLowerCase()) ??
+        CATALOG_OBJECTS.find((o) => o.rawId?.toLowerCase() === dlDataset.toLowerCase());
+      if (matched && matched.id !== store.get().activeObject.id) {
+        store.selectObject(matched);
+      }
+    }
+    const dlLayer = (deepParams.get('layer') ?? deepParams.get('field') ?? '').trim();
+    if (dlLayer) {
+      applyLayerFromParam(dlLayer);
+    }
+    const dlPalette = (deepParams.get('palette') ?? deepParams.get('colormap') ?? '').trim();
+    if (dlPalette) {
+      applyPaletteFromParam(dlPalette);
+    }
+    const dlLab = (deepParams.get('lab') ?? '').trim();
+    const dlPreset = deepParams.get('preset')?.trim() ?? null;
+    if (dlLab && !deepLinkedWorkflow) {
+      requestAnimationFrame(() => {
+        openLabByDeepLinkId(dlLab, dlPreset);
+      });
+    }
+  } catch {
+    // ignore malformed URL query parameters
   }
 
   requestAnimationFrame(handleResize);

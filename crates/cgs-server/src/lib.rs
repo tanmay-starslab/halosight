@@ -34,6 +34,7 @@ pub mod neutron_star_api;
 pub mod obs_api;
 pub mod outflows_api;
 pub mod perf_api;
+pub mod project_api;
 pub mod proto_disk_api;
 pub mod radio_api;
 pub mod regions_api;
