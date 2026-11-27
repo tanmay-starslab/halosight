@@ -92,6 +92,7 @@ export interface TopHeaderActions {
   onOpenIonZoom?: () => void;
   onOpenLyaMcrt?: () => void;
   onOpenWorkflowWorkbench?: () => void;
+  onOpenScaleLadder?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
 }
 
@@ -374,6 +375,15 @@ export class TopHeader {
                   </button>
                   <button class="menu-chip" role="menuitem" data-cmd="scale-igm">
                     <span>IGM</span><span class="menu-chip-count">6</span><span class="menu-check menu-chip-check" data-scale-check="IGM"></span>
+                  </button>
+                  <button
+                    class="menu-chip"
+                    role="menuitem"
+                    data-cmd="open-scale-ladder"
+                    title="Open Interactive 16-Order-of-Magnitude Cosmic Scale Ladder Navigator"
+                    style="border-color: var(--accent-border, var(--gold)); color: var(--accent-text, var(--gold));"
+                  >
+                    <span>Scale Ladder</span>
                   </button>
                 </div>
                 <div class="menu-strip-sep" aria-hidden="true"></div>
@@ -1423,6 +1433,9 @@ export class TopHeader {
         break;
       case 'open-workflow-workbench':
         this.actions.onOpenWorkflowWorkbench?.();
+        break;
+      case 'open-scale-ladder':
+        this.actions.onOpenScaleLadder?.();
         break;
       case 'help-docs':
       case 'help-about':

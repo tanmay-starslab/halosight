@@ -387,6 +387,20 @@ export class HelpModal {
         }
       }
     });
+
+    const initial = store.get();
+    if (initial.helpModalOpen) {
+      this.el.classList.add('open');
+      this.el.setAttribute('aria-hidden', 'false');
+      this.renderActiveTab(initial.helpTab);
+      this.resetClearConfirm();
+      void this.refreshCacheStats();
+    }
+    if (initial.updateModalOpen) {
+      this.updateEl.classList.add('open');
+      this.updateEl.setAttribute('aria-hidden', 'false');
+      void this.runUpdateCheck();
+    }
   }
 
   open(tab?: HelpTabId): void {

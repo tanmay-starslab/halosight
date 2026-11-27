@@ -112,7 +112,8 @@ def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
             # Handle optional `as Alias`
             if " as " in name:
                 name = name.split(" as ", 1)[1].strip()
-            if name.endswith("Modal"):
+            # Only audit PascalCase modal classes (skip helper functions like `createLazyModal`)
+            if name.endswith("Modal") and name[0].isupper():
                 imported_modals.append((name, module_path))
 
     # Map class name -> variable name(s) instantiated via `const foo = new FooModal(`
@@ -144,7 +145,39 @@ def check_modal_registration_parity(root: Path) -> Tuple[int, List[str]]:
                 f"ui/src/main.ts: {cls_name} (var {', '.join(var_names)}) is not registered via modalManager.register("
             )
 
-    return len(imported_modals), violations
+    # Dynamic code-split modals: every `import('./components/FooModal')` in ui/src/main.ts
+    # must be registered synchronously through `createLazyModal(...)` (which invokes modalManager.register).
+    dyn_import_re = re.compile(r"""import\(\s*["']([^"']*Modal(?:\.ts)?)["']\s*\)""")
+    dynamic_modal_paths = dyn_import_re.findall(content)
+    if dynamic_modal_paths:
+        lazy_helper_path = root / "ui" / "src" / "lib" / "lazyModal.ts"
+        if not lazy_helper_path.is_file():
+            violations.append(
+                "ui/src/main.ts uses dynamic modal imports but ui/src/lib/lazyModal.ts is missing"
+            )
+        else:
+            helper_text = lazy_helper_path.read_text(encoding="utf-8", errors="replace")
+            if "modalManager.register(" not in helper_text:
+                violations.append(
+                    "ui/src/lib/lazyModal.ts does not call modalManager.register("
+                )
+
+        # Verify every dynamic modal import sits inside a `createLazyModal(` call
+        lazy_call_paths = set(
+            re.findall(
+                r"""createLazyModal\s*(?:<[^>]*>)?\s*\([^;]*?import\(\s*["']([^"']*Modal(?:\.ts)?)["']\s*\)""",
+                content,
+                re.DOTALL,
+            )
+        )
+        for mod_path in dynamic_modal_paths:
+            if mod_path not in lazy_call_paths:
+                violations.append(
+                    f"ui/src/main.ts: dynamic import('{mod_path}') is not registered via createLazyModal("
+                )
+
+    total_checked = len(imported_modals) + len(dynamic_modal_paths)
+    return total_checked, violations
 
 
 def check_readme_relative_links(root: Path) -> Tuple[int, List[str]]:
