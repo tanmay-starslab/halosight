@@ -47,6 +47,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
+pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod merger_tree;
@@ -326,6 +327,15 @@ pub use lensing::{
     LensedArcResult, LensingAnalysisRequest, LensingCosmology, LensingFitsLayer,
     LensingMapsResult, MockSourceParams, ARCSEC_PER_RAD, C_LIGHT_KMS, G_KPC_KMS2_MSUN,
     PLANCK18_H0_KMS_MPC, PLANCK18_OMEGA_L, PLANCK18_OMEGA_M,
+};
+pub use lss_bao::{
+    analyze_lss_bao, baryonic_suppression_factor, desi_y1_bao_benchmarks, format_lss_bao_apj_latex,
+    format_lss_bao_bibtex, format_lss_bao_csv, fsigma8_benchmarks, get_lss_benchmarks,
+    lss_bao_bibtex_refs, lss_preset_spec, spherical_bessel_j0, tinker08_f_sigma,
+    tinker10_halo_bias, top_hat_window, BaryonModel, BaryonModelSpec, CosmologyParams,
+    DesiBaoPoint, Eh98Params, Fsigma8BenchmarkPoint, GrowthCurvePoint, HmfPoint, LssBaoRequest,
+    LssBaoResult, LssBenchmarksBundle, LssBibtexRef, LssPreset, LssPresetSpec, PkPoint, XiPoint,
+    PLANCK18_RD_ERR_MPC, PLANCK18_RD_MPC,
 };
 pub use lya_mcrt::{
     builtin_lya_benchmarks, classify_lyc_regime, compute_core_skip_xcrit,

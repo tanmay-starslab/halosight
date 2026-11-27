@@ -59,6 +59,7 @@ import { MlPhaseSpaceModal } from './components/MlPhaseSpaceModal';
 import { AgnSmbhModal } from './components/AgnSmbhModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { ProtoDiskModal } from './components/ProtoDiskModal';
+import { LssBaoModal } from './components/LssBaoModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { AdaptiveLodModal } from './components/AdaptiveLodModal';
@@ -958,6 +959,7 @@ function bootstrap(): void {
   let openAgnSmbh = (): void => {};
   let openStarforgeGmc = (): void => {};
   let openProtoDisk = (): void => {};
+  let openLssBao = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
@@ -1043,6 +1045,7 @@ function bootstrap(): void {
     onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenProtoDisk: () => openProtoDisk(),
+    onOpenLssBao: () => openLssBao(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
@@ -1216,6 +1219,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const protoDiskModal = new ProtoDiskModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const lssBaoModal = new LssBaoModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const cosmicRaysModal = new CosmicRaysModal({
@@ -2562,6 +2568,12 @@ function bootstrap(): void {
     close: (opts) => protoDiskModal.close(opts),
   });
   modalManager.register({
+    id: 'lssBao',
+    el: lssBaoModal.el,
+    isOpen: () => lssBaoModal.isOpen(),
+    close: (opts) => lssBaoModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2877,6 +2889,10 @@ function bootstrap(): void {
 
   openProtoDisk = () => {
     modalManager.open('protoDisk', () => protoDiskModal.open());
+  };
+
+  openLssBao = () => {
+    modalManager.open('lssBao', () => lssBaoModal.open());
   };
 
   openVoigtLab = () => {
@@ -3644,7 +3660,8 @@ function bootstrap(): void {
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
       onOpenStarforgeGmc: () => openStarforgeGmc(),
-    onOpenProtoDisk: () => openProtoDisk(),
+      onOpenProtoDisk: () => openProtoDisk(),
+      onOpenLssBao: () => openLssBao(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
@@ -3976,6 +3993,7 @@ function bootstrap(): void {
     agnSmbhModal.el,
     starforgeGmcModal.el,
     protoDiskModal.el,
+    lssBaoModal.el,
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,

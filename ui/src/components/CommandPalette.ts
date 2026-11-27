@@ -141,6 +141,7 @@ export interface CommandPaletteActions {
   onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenProtoDisk?: () => void;
+  onOpenLssBao?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -586,6 +587,15 @@ export class CommandPalette {
       'protoplanetary disk proto disk alma dsharp maps hl tau as 209 hd 163296 tw hya elias 24 snowline h2o co2 co n2 oberg c/o ratio toomre q kanagawa gap depth stokes pebble trap radial drift pinte velocity kink channel map band 6 band 7',
       32,
       () => this.extraActions.onOpenProtoDisk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Large-Scale Structure, BAO & RSD Observatory (DESI Y1 / Euclid / Planck18)',
+      'Matter P(k), EH98 BAO sound horizon, baryonic feedback (TNG300 / SIMBA / FLAMINGO), 2D Kaiser+FoG RSD, ξ(r), fσ₈ & Tinker+08/10 HMF',
+      'lss bao rsd large scale structure matter power spectrum pk sound horizon rd desi y1 euclid planck18 w0wa dark energy halofit baryonic feedback tng300 simba flamingo kaiser finger of god multipoles quadrupole correlation function xi fsigma8 growth rate halo mass function tinker bias',
+      32,
+      () => this.extraActions.onOpenLssBao?.(),
     );
     this.pushItem(
       items,
