@@ -21,6 +21,7 @@ export type ScaleLadderLabAction =
   | 'xrismSz'
   | 'lensingPhaseSpace'
   | 'lssBao'
+  | 'reionization'
   | 'frbTomography';
 
 export interface ScaleLadderModalOptions {
@@ -440,6 +441,10 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
         label: 'Large-Scale Structure, BAO & RSD Observatory',
         primary: true,
         badge: 'DESI / Euclid',
+      },
+      {
+        action: 'reionization',
+        label: 'Cosmic Dawn & Reionization',
       },
       {
         action: 'frbTomography',

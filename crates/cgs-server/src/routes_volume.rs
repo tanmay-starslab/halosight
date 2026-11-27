@@ -1,0 +1,1553 @@
+//! 3D volume voxelization, dual-volume comparison, multilevel mipmap streaming,
+//! and interactive Voronoi super-resolution / adaptive clipmap handlers.
+
+use crate::{
+    routes_hosted::try_fetch_remote_hf_bytes,
+    routes_spectra::{resolve_snapshot_for_request, resolve_snapshot_or_default},
+    AppState, CachedVoronoiIndex, LoadedSnapshot,
+};
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    clipmap::AdaptiveClipmapBrick,
+    compare::{
+        compare_cubes_with_units, estimate_subpixel_shift_2d, CompareMode, CompareUnitFamily,
+        SubpixelShift2D,
+    },
+    raycast::SpatialIndex,
+    snapshot::GasSnapshot,
+    stretch::{compute_stretch_limits, StretchMode},
+    volume::{
+        voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
+        MultilevelVolumeRequest, VolumeField, VolumeRequest,
+    },
+    voronoi_render::{render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::{atomic::Ordering, Arc, OnceLock};
+use std::time::Instant;
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeApiRequest {
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default = "default_resolution")]
+    pub resolution: usize,
+    /// Field name: `nH`, `T`, `Z`, `vx`, `vy`, `vz`, `Pth`, `K`, `EM`, `tcool`, `Mach`, `SB_Ha_6563`, etc.
+    #[serde(default = "default_field")]
+    pub field: String,
+    pub redshift: Option<f64>,
+    /// Output encoding: `"f32"` (default raw binary LE f32), `"u8"` (quantized 8-bit binary), or `"json"` (metadata only).
+    #[serde(default = "default_format")]
+    pub encoding: String,
+    /// Optional catalog object parameters for deterministic per-object 3D volumes.
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default)]
+    pub remote_hf: Option<bool>,
+    /// Auto-stretch mode: `manifest` | `minmax` | `zscale` | `asinh` | `percentile`.
+    #[serde(default)]
+    pub stretch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeQueryRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default = "default_query_resolution")]
+    pub resolution: usize,
+    #[serde(default)]
+    pub cx: f64,
+    #[serde(default)]
+    pub cy: f64,
+    #[serde(default)]
+    pub cz: f64,
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default = "default_format")]
+    pub encoding: String,
+    #[serde(default)]
+    pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub stretch: Option<String>,
+}
+
+fn default_resolution() -> usize {
+    128
+}
+
+fn default_query_resolution() -> usize {
+    64
+}
+
+fn default_field() -> String {
+    "nH".into()
+}
+
+fn default_format() -> String {
+    "f32".into()
+}
+
+async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Response {
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown volume field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, SB_<line_id> (e.g. SB_Ha_6563, SB_OVII_21.6, SB_FeXXV_1.85)", req.field)
+            })),
+        )
+            .into_response();
+    };
+
+    // Optional remote HF volume fetch when explicitly requested
+    if req.remote_hf.unwrap_or(false) {
+        if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let rel = format!("volumes/{oid}_{}.bin", req.field);
+            if let Some(bytes) =
+                try_fetch_remote_hf_bytes(&state, req.scale.as_deref(), &rel).await
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
+    }
+
+    let object_id_tag = req.object_id.clone();
+    let scale_tag = req.scale.clone();
+
+    let (loaded, source) = match resolve_snapshot_for_request(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
+    let half_width_kpc = req
+        .half_width_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or_else(|| (box_size_kpc * 0.5).max(1e-3));
+
+    let vreq = VolumeRequest {
+        center_kpc: req.center_kpc,
+        half_width_kpc,
+        resolution: req.resolution.clamp(8, 256),
+        field,
+        redshift: req.redshift,
+    };
+    let encoding = req.encoding.to_ascii_lowercase();
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let cube = voxelize_cube(&loaded.snapshot, &loaded.index, &vreq);
+        if let Ok(mut c) = counters.write() {
+            c.last_voxelize_ms = Some(cube.elapsed_ms);
+            c.total_voxelizations += 1;
+        }
+        cube
+    })
+    .await;
+
+    let cube = match res {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Voxelizer worker failed: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let (z1, z2) = compute_stretch_limits(
+        &cube.data,
+        stretch_mode,
+        Some((cube.min_val, cube.max_val)),
+    );
+
+    if encoding == "json" {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cgs-stretch",
+            HeaderValue::from_static(stretch_mode.as_str()),
+        );
+        let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+        let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
+        return (StatusCode::OK, headers, Json(cube)).into_response();
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
+    let _ = HeaderValue::from_str(&cube.resolution.to_string())
+        .map(|v| headers.insert("x-cgs-resolution", v));
+    let _ = HeaderValue::from_str(&cube.min_val.to_string())
+        .map(|v| headers.insert("x-cgs-min", v));
+    let _ = HeaderValue::from_str(&cube.max_val.to_string())
+        .map(|v| headers.insert("x-cgs-max", v));
+    let _ = HeaderValue::from_str(&cube.units).map(|v| headers.insert("x-cgs-units", v));
+    let _ = HeaderValue::from_str(&format!("{:.3}", cube.elapsed_ms))
+        .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+    let _ = HeaderValue::from_str(&cube.active_cells_used.to_string())
+        .map(|v| headers.insert("x-cgs-active-cells", v));
+    let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
+    let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
+        .map(|v| headers.insert("x-cgs-box-size-kpc", v));
+    if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = HeaderValue::from_str(oid).map(|v| headers.insert("x-cgs-object-id", v));
+    }
+    if let Some(sc) = scale_tag.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = HeaderValue::from_str(sc).map(|v| headers.insert("x-cgs-scale", v));
+    }
+    if let Some(spec) = cube.field.emission_line_spec() {
+        let _ = HeaderValue::from_str(spec.id).map(|v| headers.insert("x-cgs-line-id", v));
+        let _ = HeaderValue::from_str(&spec.sb_min.to_string())
+            .map(|v| headers.insert("x-cgs-sb-min", v));
+        let _ = HeaderValue::from_str(&spec.sb_max.to_string())
+            .map(|v| headers.insert("x-cgs-sb-max", v));
+    }
+
+    let body = if encoding == "u8" {
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
+        if stretch_mode == StretchMode::Manifest {
+            cube.to_u8_quantized()
+        } else {
+            let (qbytes, _, _) = cube.to_u8_stretched(stretch_mode, Some((z1, z2)));
+            qbytes
+        }
+    } else {
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
+        cube.to_f32_le_bytes()
+    };
+
+    (StatusCode::OK, headers, body).into_response()
+}
+
+pub(crate) async fn volume_voxelize_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VolumeApiRequest>,
+) -> Response {
+    execute_volume_request(state, req).await
+}
+
+pub(crate) async fn volume_post_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VolumeApiRequest>,
+) -> Response {
+    execute_volume_request(state, req).await
+}
+
+pub(crate) async fn volume_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<VolumeQueryRequest>,
+) -> Response {
+    let oid = q
+        .object_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| Some("cgm-488530".to_string()));
+    let req = VolumeApiRequest {
+        center_kpc: [q.cx, q.cy, q.cz],
+        half_width_kpc: q.half_width_kpc,
+        resolution: q.resolution,
+        field: q.field,
+        redshift: q.redshift,
+        encoding: q.encoding,
+        object_id: oid,
+        scale: q.scale,
+        suite: q.suite,
+        box_size: q.box_size,
+        remote_hf: q.remote_hf,
+        stretch: q.stretch,
+    };
+    execute_volume_request(state, req).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeCompareRequest {
+    #[serde(default = "default_field")]
+    pub field_a: String,
+    #[serde(default)]
+    pub field_b: Option<String>,
+    #[serde(default)]
+    pub object_id_a: Option<String>,
+    #[serde(default)]
+    pub scale_a: Option<String>,
+    #[serde(default)]
+    pub suite_a: Option<String>,
+    #[serde(default)]
+    pub box_size_a: Option<f64>,
+    #[serde(default)]
+    pub object_id_b: Option<String>,
+    #[serde(default)]
+    pub scale_b: Option<String>,
+    #[serde(default)]
+    pub suite_b: Option<String>,
+    #[serde(default)]
+    pub box_size_b: Option<f64>,
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default = "default_compare_resolution")]
+    pub resolution: usize,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub stretch: Option<String>,
+    #[serde(default = "default_compare_encoding")]
+    pub encoding: String,
+    #[serde(default)]
+    pub include_quantized: bool,
+    #[serde(default)]
+    pub compute_shift_2d: bool,
+}
+
+fn default_compare_resolution() -> usize {
+    32
+}
+
+fn default_compare_encoding() -> String {
+    "json".into()
+}
+
+#[derive(Debug, Serialize)]
+pub struct VolumeCompareResponse {
+    pub mode: String,
+    pub stretch: String,
+    pub field_a: String,
+    pub field_b: String,
+    pub units_a: String,
+    pub units_b: String,
+    pub same_units: bool,
+    pub resolution: usize,
+    pub lo_shared: f32,
+    pub hi_shared: f32,
+    pub lo_a: f32,
+    pub hi_a: f32,
+    pub lo_b: f32,
+    pub hi_b: f32,
+    pub delta_min: f32,
+    pub delta_max: f32,
+    pub delta_abs_max: f32,
+    pub delta_median: f32,
+    pub delta_mad: f32,
+    pub sigma_mad: f32,
+    pub overlap_voxels: usize,
+    pub non_overlap_voxels: usize,
+    pub empty_both_voxels: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift_2d: Option<SubpixelShift2D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_a_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_b_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_delta_b64: Option<String>,
+}
+
+fn project_z_mean_2d(cube: &[f32], n: usize) -> Vec<f32> {
+    let mut out = vec![f32::NAN; n * n];
+    for iy in 0..n {
+        for ix in 0..n {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for iz in 0..n {
+                let v = cube[ix + n * (iy + n * iz)];
+                if v.is_finite() {
+                    sum += v as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                out[iy * n + ix] = (sum / (cnt as f64)) as f32;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn volume_compare_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VolumeCompareRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    let Some(field_a) = VolumeField::from_name(&req.field_a) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Unknown field_a '{}'", req.field_a) })),
+        )
+            .into_response();
+    };
+    let field_b_raw = req.field_b.as_deref().unwrap_or(&req.field_a);
+    let Some(field_b) = VolumeField::from_name(field_b_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Unknown field_b '{field_b_raw}'") })),
+        )
+            .into_response();
+    };
+    let mode = req
+        .mode
+        .as_deref()
+        .and_then(CompareMode::from_name)
+        .unwrap_or(CompareMode::Diff);
+    let stretch = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::ZScale);
+
+    let (loaded_a, _) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id_a,
+        req.scale_a,
+        req.suite_a,
+        req.box_size_a,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let loaded_b = if req
+        .object_id_b
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id_b,
+            req.scale_b,
+            req.suite_b,
+            req.box_size_b,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else {
+        Arc::clone(&loaded_a)
+    };
+
+    let resolution = req.resolution.clamp(8, 128);
+    let half_width_kpc = req
+        .half_width_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or_else(|| (loaded_a.snapshot.meta.box_size_kpc * 0.5).max(1e-3));
+    let center_kpc = req.center_kpc;
+    let redshift = req.redshift;
+    let encoding = req.encoding.to_ascii_lowercase();
+    let include_quantized = req.include_quantized;
+    let compute_shift_2d = req.compute_shift_2d;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let req_a = VolumeRequest {
+            center_kpc,
+            half_width_kpc,
+            resolution,
+            field: field_a,
+            redshift,
+        };
+        let req_b = VolumeRequest {
+            center_kpc,
+            half_width_kpc,
+            resolution,
+            field: field_b,
+            redshift,
+        };
+        let cube_a = voxelize_cube_raw(&loaded_a.snapshot, &loaded_a.index, &req_a);
+        let cube_b = voxelize_cube_raw(&loaded_b.snapshot, &loaded_b.index, &req_b);
+        let unit_a = CompareUnitFamily::from_volume_field(field_a);
+        let unit_b = CompareUnitFamily::from_volume_field(field_b);
+        let cmp = compare_cubes_with_units(
+            &cube_a.data,
+            &cube_b.data,
+            resolution,
+            mode,
+            stretch,
+            unit_a,
+            unit_b,
+        )?;
+        let shift_2d = if compute_shift_2d {
+            let proj_a = project_z_mean_2d(&cube_a.data, resolution);
+            let proj_b = project_z_mean_2d(&cube_b.data, resolution);
+            estimate_subpixel_shift_2d(&proj_a, &proj_b, resolution, resolution).ok()
+        } else {
+            None
+        };
+        Ok::<_, String>((cmp, shift_2d))
+    })
+    .await;
+
+    let (cmp, shift_2d) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Compare worker failed: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-cgs-compare-mode",
+        HeaderValue::from_static(cmp.mode.as_str()),
+    );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(cmp.stretch.as_str()),
+    );
+    headers.insert(
+        "x-cgs-same-units",
+        HeaderValue::from_static(if cmp.same_units { "true" } else { "false" }),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.lo_shared))
+        .map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.hi_shared))
+        .map(|v| headers.insert("x-cgs-z2", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_min))
+        .map(|v| headers.insert("x-cgs-delta-min", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_max))
+        .map(|v| headers.insert("x-cgs-delta-max", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.sigma_mad))
+        .map(|v| headers.insert("x-cgs-sigma-mad", v));
+
+    if encoding == "u8" {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
+        return (StatusCode::OK, headers, cmp.quantized_delta).into_response();
+    }
+    if encoding == "f32" {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
+        return (StatusCode::OK, headers, cmp.to_f32_le_bytes()).into_response();
+    }
+
+    let payload = VolumeCompareResponse {
+        mode: cmp.mode.as_str().to_string(),
+        stretch: cmp.stretch.as_str().to_string(),
+        field_a: field_a.canonical_name(),
+        field_b: field_b.canonical_name(),
+        units_a: field_a.units().to_string(),
+        units_b: field_b.units().to_string(),
+        same_units: cmp.same_units,
+        resolution: cmp.resolution,
+        lo_shared: cmp.lo_shared,
+        hi_shared: cmp.hi_shared,
+        lo_a: cmp.lo_a,
+        hi_a: cmp.hi_a,
+        lo_b: cmp.lo_b,
+        hi_b: cmp.hi_b,
+        delta_min: cmp.delta_min,
+        delta_max: cmp.delta_max,
+        delta_abs_max: cmp.delta_abs_max,
+        delta_median: cmp.delta_median,
+        delta_mad: cmp.delta_mad,
+        sigma_mad: cmp.sigma_mad,
+        overlap_voxels: cmp.overlap_voxels,
+        non_overlap_voxels: cmp.non_overlap_voxels,
+        empty_both_voxels: cmp.empty_both_voxels,
+        elapsed_ms,
+        shift_2d,
+        quantized_a_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_a))
+        } else {
+            None
+        },
+        quantized_b_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_b))
+        } else {
+            None
+        },
+        quantized_delta_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_delta))
+        } else {
+            None
+        },
+    };
+    (StatusCode::OK, headers, Json(payload)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultilevelVolumeApiRequest {
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default = "default_resolution")]
+    pub resolution: usize,
+    /// Field name: `nH`, `T`, `Z`, `Pth`, `K`, `EM`, `tcool`, `Mach`, `HI`..`OVIII`, `SB_<line_id>`, or `stars_gri`.
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    /// Output encoding: `"u8"` / `"raymarch"` (default binary `[L0|L1|L2]`) or `"json"` (metadata only).
+    #[serde(default = "default_multilevel_encoding")]
+    pub encoding: String,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultilevelVolumeQueryRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default = "default_resolution")]
+    pub resolution: usize,
+    #[serde(default)]
+    pub cx: f64,
+    #[serde(default)]
+    pub cy: f64,
+    #[serde(default)]
+    pub cz: f64,
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default = "default_multilevel_encoding")]
+    pub encoding: String,
+    #[serde(default)]
+    pub stretch: Option<String>,
+}
+
+fn default_multilevel_encoding() -> String {
+    "u8".into()
+}
+
+async fn execute_multilevel_volume_request(
+    state: AppState,
+    req: MultilevelVolumeApiRequest,
+) -> Response {
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown multilevel volume field '{}'. Supported: nH, T, Z, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>, stars_gri", req.field)
+            })),
+        )
+            .into_response();
+    };
+
+    let object_id_tag = req.object_id.clone();
+    let scale_tag = req.scale.clone();
+
+    let (loaded, source) = match resolve_snapshot_for_request(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
+    let half_width_kpc = req
+        .half_width_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or_else(|| (box_size_kpc * 0.5).max(1e-3));
+
+    let ml_req = MultilevelVolumeRequest {
+        center_kpc: req.center_kpc,
+        half_width_kpc,
+        resolution: req.resolution.clamp(16, 256),
+        field,
+        redshift: req.redshift,
+    };
+    let encoding = req.encoding.to_ascii_lowercase();
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mv = voxelize_multilevel_with_stretch(
+            &loaded.snapshot,
+            &loaded.index,
+            &ml_req,
+            None,
+            None,
+            stretch_mode,
+        );
+        if let Ok(mut c) = counters.write() {
+            c.last_voxelize_ms = Some(mv.elapsed_ms);
+            c.total_voxelizations += 1;
+        }
+        mv
+    })
+    .await;
+
+    let mv = match res {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Multilevel voxelizer worker failed: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    if encoding == "json" {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cgs-stretch",
+            HeaderValue::from_static(stretch_mode.as_str()),
+        );
+        let _ =
+            HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
+        let _ =
+            HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
+        return (StatusCode::OK, headers, Json(mv)).into_response();
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
+    let (format_tag, dtype_tag) = if mv.channels == 4 {
+        ("raymarch-multilevel-rgba8", "rgba8")
+    } else {
+        ("raymarch-multilevel-u8", "u8")
+    };
+    headers.insert("x-cgs-format", HeaderValue::from_static(format_tag));
+    headers.insert("x-cgs-dtype", HeaderValue::from_static(dtype_tag));
+    headers.insert(
+        "x-cgs-quantization",
+        HeaderValue::from_static("0=empty,1..255=log10[lo,hi]"),
+    );
+    let _ = HeaderValue::from_str(&mv.channels.to_string())
+        .map(|v| headers.insert("x-cgs-channels", v));
+    let _ = HeaderValue::from_str(&mv.levels.len().to_string())
+        .map(|v| headers.insert("x-cgs-levels", v));
+    let _ = HeaderValue::from_str(&mv.resolution.to_string())
+        .map(|v| headers.insert("x-cgs-resolution", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.lo))
+        .map(|v| headers.insert("x-cgs-lo", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.hi))
+        .map(|v| headers.insert("x-cgs-hi", v));
+    let _ = HeaderValue::from_str(&mv.field_name).map(|v| headers.insert("x-cgs-field", v));
+    let _ = HeaderValue::from_str(&mv.units).map(|v| headers.insert("x-cgs-units", v));
+    let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
+        .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+    let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
+    let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
+        .map(|v| headers.insert("x-cgs-box-size-kpc", v));
+
+    let half_widths_str = mv
+        .levels
+        .iter()
+        .map(|l| format!("{:.6}", l.half_width_kpc))
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = HeaderValue::from_str(&half_widths_str)
+        .map(|v| headers.insert("x-cgs-half-widths-kpc", v));
+
+    let level_ranges_str = mv
+        .levels
+        .iter()
+        .map(|l| format!("{:.6},{:.6}", l.lo, l.hi))
+        .collect::<Vec<_>>()
+        .join(";");
+    let _ = HeaderValue::from_str(&level_ranges_str)
+        .map(|v| headers.insert("x-cgs-level-ranges", v));
+
+    let active_cells_str = mv
+        .levels
+        .iter()
+        .map(|l| l.active_cells_used.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = HeaderValue::from_str(&active_cells_str)
+        .map(|v| headers.insert("x-cgs-active-cells", v));
+
+    if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = HeaderValue::from_str(oid).map(|v| headers.insert("x-cgs-object-id", v));
+    }
+    if let Some(sc) = scale_tag.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = HeaderValue::from_str(sc).map(|v| headers.insert("x-cgs-scale", v));
+    }
+    if let Some(spec) = mv.field.emission_line_spec() {
+        let _ = HeaderValue::from_str(spec.id).map(|v| headers.insert("x-cgs-line-id", v));
+        let _ = HeaderValue::from_str(&spec.sb_min.to_string())
+            .map(|v| headers.insert("x-cgs-sb-min", v));
+        let _ = HeaderValue::from_str(&spec.sb_max.to_string())
+            .map(|v| headers.insert("x-cgs-sb-max", v));
+    }
+
+    let body = mv.to_concatenated_bytes();
+    (StatusCode::OK, headers, body).into_response()
+}
+
+pub(crate) async fn volume_multilevel_post_handler(
+    State(state): State<AppState>,
+    Json(req): Json<MultilevelVolumeApiRequest>,
+) -> Response {
+    execute_multilevel_volume_request(state, req).await
+}
+
+pub(crate) async fn volume_multilevel_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<MultilevelVolumeQueryRequest>,
+) -> Response {
+    let has_loaded = state.loaded.read().ok().and_then(|g| g.as_ref().map(|_| ())).is_some();
+    let oid = q
+        .object_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if has_loaded {
+                None
+            } else {
+                Some("cgm-488530".to_string())
+            }
+        });
+    let req = MultilevelVolumeApiRequest {
+        center_kpc: [q.cx, q.cy, q.cz],
+        half_width_kpc: q.half_width_kpc,
+        resolution: q.resolution,
+        field: q.field,
+        redshift: q.redshift,
+        encoding: q.encoding,
+        object_id: oid,
+        scale: q.scale,
+        suite: q.suite,
+        box_size: q.box_size,
+        stretch: q.stretch,
+    };
+    execute_multilevel_volume_request(state, req).await
+}
+
+const BASE64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Zero-dependency RFC 4648 standard Base64 encoder for lossless `f32`/`u8` plane payloads.
+fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Cached synthetic CGM Voronoi benchmark snapshot for instant `demo_voronoi: true` rendering
+/// even before any local simulation file is loaded.
+pub(crate) fn demo_voronoi_benchmark_snapshot() -> Arc<LoadedSnapshot> {
+    static DEMO_SNAP: OnceLock<Arc<LoadedSnapshot>> = OnceLock::new();
+    Arc::clone(DEMO_SNAP.get_or_init(|| {
+        let snapshot = GasSnapshot::generate_synthetic_cgm(2048, 180_072);
+        let index = SpatialIndex::build(&snapshot);
+        Arc::new(LoadedSnapshot {
+            snapshot,
+            index,
+            source: "demo-voronoi-cgm".to_string(),
+        })
+    }))
+}
+
+fn demo_voronoi_origin_index() -> Arc<LocalVoronoiIndex> {
+    static DEMO_IDX: OnceLock<Arc<LocalVoronoiIndex>> = OnceLock::new();
+    Arc::clone(DEMO_IDX.get_or_init(|| {
+        let snap = demo_voronoi_benchmark_snapshot();
+        Arc::new(LocalVoronoiIndex::build(&snap.snapshot, [0.0, 0.0, 0.0], None))
+    }))
+}
+
+fn default_superres_eye() -> [f64; 3] {
+    [0.0, 0.0, 350.0]
+}
+
+fn default_superres_up() -> [f64; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_superres_fov_deg() -> f64 {
+    45.0
+}
+
+fn default_superres_ortho_half_height() -> f64 {
+    220.0
+}
+
+fn default_superres_width() -> usize {
+    256
+}
+
+fn default_superres_height() -> usize {
+    256
+}
+
+fn default_superres_stride() -> usize {
+    1
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_clipmap_half_size_kpc() -> f64 {
+    60.0
+}
+
+fn default_clipmap_dim() -> usize {
+    64
+}
+
+fn vec3_is_finite(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+/// Request payload for `POST /api/local-viz/superres`.
+#[derive(Debug, Deserialize)]
+pub struct LocalVizSuperresRequest {
+    #[serde(default = "default_superres_eye", alias = "camera_pos")]
+    pub eye_kpc: [f64; 3],
+    #[serde(default, alias = "camera_target")]
+    pub target_kpc: [f64; 3],
+    #[serde(default = "default_superres_up", alias = "camera_up")]
+    pub up: [f64; 3],
+    #[serde(default = "default_superres_fov_deg")]
+    pub fov_deg: f64,
+    #[serde(default)]
+    pub ortho: bool,
+    #[serde(default = "default_superres_ortho_half_height")]
+    pub ortho_half_height_kpc: f64,
+    #[serde(default = "default_superres_width")]
+    pub width: usize,
+    #[serde(default = "default_superres_height")]
+    pub height: usize,
+    #[serde(default = "default_superres_stride")]
+    pub stride: usize,
+    #[serde(default)]
+    pub depth_start_frac: f64,
+    #[serde(default = "default_one_f64")]
+    pub depth_end_frac: f64,
+    #[serde(default = "default_field")]
+    pub field: String,
+    /// Optional render mode hint (`"projection"` or `"slice"`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// If `true`, renders a synthetic Voronoi benchmark halo even when no local snapshot is loaded.
+    #[serde(default)]
+    pub demo_voronoi: bool,
+    /// Optional half-extent [kpc] around `target_kpc` for local Voronoi frustum culling.
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+/// Compact JSON response for `POST /api/local-viz/superres` with base64 little-endian `f32` plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVizSuperresResponse {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub vmin: f32,
+    pub vmax: f32,
+    pub sigma_clip_vmin: f32,
+    pub sigma_clip_vmax: f32,
+    pub cells_visited: u64,
+    pub elapsed_ms: f64,
+    pub seq: u64,
+    pub field: String,
+    pub values_b64: String,
+}
+
+/// `POST /api/local-viz/superres`: Native Rust Voronoi super-resolution frame renderer.
+///
+/// Atomically increments `AppState::superres_seq` so any superseded in-flight render
+/// aborts within `< 5 ms` via `render_voronoi_frame`'s atomic cancellation token, and
+/// executes all KD-tree / raytracing work on `tokio::task::spawn_blocking`.
+pub(crate) async fn local_viz_superres_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LocalVizSuperresRequest>,
+) -> Response {
+    let t_req = Instant::now();
+
+    let Some(mut voronoi_field) = VoronoiField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz, H2, SFR",
+                    req.field
+                )
+            })),
+        )
+            .into_response();
+    };
+    if req
+        .mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("slice"))
+    {
+        voronoi_field = match voronoi_field {
+            VoronoiField::ColumnDensityNh => VoronoiField::SliceDensity,
+            VoronoiField::MassWeightedTemp => VoronoiField::SliceTemp,
+            other => other,
+        };
+    }
+
+    if !vec3_is_finite(req.eye_kpc)
+        || !vec3_is_finite(req.target_kpc)
+        || !vec3_is_finite(req.up)
+        || !req.fov_deg.is_finite()
+        || !req.ortho_half_height_kpc.is_finite()
+        || !req.depth_start_frac.is_finite()
+        || !req.depth_end_frac.is_finite()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Camera parameters must all be finite numbers"
+            })),
+        )
+            .into_response();
+    }
+
+    let seq = state.next_superres_seq();
+    let cancel_token = Arc::clone(&state.superres_seq);
+
+    let has_object_id = req
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    let loaded = if req.demo_voronoi {
+        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Demo Voronoi snapshot worker failed: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else if has_object_id {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id,
+            req.scale,
+            req.suite,
+            req.box_size,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        existing
+    } else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({
+                "error": "No snapshot loaded. Call POST /api/snapshot/open first, pass object_id, or set demo_voronoi: true."
+            })),
+        )
+            .into_response();
+    };
+
+    let width = req.width.clamp(1, 2048);
+    let height = req.height.clamp(1, 2048);
+    let stride = req.stride.clamp(1, 16);
+    let depth_start = req.depth_start_frac.clamp(0.0, 1.0);
+    let depth_end = req.depth_end_frac.clamp(depth_start, 1.0);
+    let half_extent = req.half_extent_kpc.filter(|h| h.is_finite() && *h > 0.0);
+
+    let cam = VoronoiCamera {
+        eye_kpc: req.eye_kpc,
+        target_kpc: req.target_kpc,
+        up: req.up,
+        fov_deg: req.fov_deg.clamp(1.0, 175.0),
+        ortho: req.ortho,
+        ortho_half_height_kpc: req.ortho_half_height_kpc.max(1e-6),
+        width,
+        height,
+        depth_start_frac: depth_start,
+        depth_end_frac: depth_end,
+        field: voronoi_field,
+    };
+
+    let is_demo_origin = req.demo_voronoi
+        && half_extent.is_none()
+        && cam.target_kpc[0].abs() < 1e-6
+        && cam.target_kpc[1].abs() < 1e-6
+        && cam.target_kpc[2].abs() < 1e-6;
+    let is_active_local = !req.demo_voronoi && !has_object_id;
+    let snap_ver = if is_active_local {
+        Some(state.current_snapshot_version())
+    } else {
+        None
+    };
+    let index_cache = Arc::clone(&state.voronoi_index_cache);
+    let cancel_for_worker = Arc::clone(&cancel_token);
+    let render_res = tokio::task::spawn_blocking(move || -> Option<LocalVizSuperresResponse> {
+        if cancel_for_worker.load(Ordering::Relaxed) > seq {
+            return None;
+        }
+        let cached_idx: Option<Arc<LocalVoronoiIndex>> = if is_demo_origin {
+            Some(demo_voronoi_origin_index())
+        } else if let Some(ver) = snap_ver {
+            index_cache.read().ok().and_then(|guard| {
+                guard.as_ref().and_then(|entry| {
+                    let same_target = (entry.target_kpc[0] - cam.target_kpc[0]).abs() < 1e-6
+                        && (entry.target_kpc[1] - cam.target_kpc[1]).abs() < 1e-6
+                        && (entry.target_kpc[2] - cam.target_kpc[2]).abs() < 1e-6;
+                    let same_ext = match (entry.half_extent_kpc, half_extent) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => (a - b).abs() < 1e-6,
+                        _ => false,
+                    };
+                    if entry.snapshot_version == ver && same_target && same_ext {
+                        Some(Arc::clone(&entry.index))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let built_idx: Option<Arc<LocalVoronoiIndex>> = if cached_idx.is_none() {
+            let idx = Arc::new(LocalVoronoiIndex::build(
+                &loaded.snapshot,
+                cam.target_kpc,
+                half_extent,
+            ));
+            if let Some(ver) = snap_ver {
+                if let Ok(mut guard) = index_cache.write() {
+                    *guard = Some(CachedVoronoiIndex {
+                        snapshot_version: ver,
+                        target_kpc: cam.target_kpc,
+                        half_extent_kpc: half_extent,
+                        index: Arc::clone(&idx),
+                    });
+                }
+            }
+            Some(idx)
+        } else {
+            None
+        };
+        let local_index: &LocalVoronoiIndex = cached_idx
+            .as_deref()
+            .or(built_idx.as_deref())
+            .expect("LocalVoronoiIndex initialized");
+        if cancel_for_worker.load(Ordering::Relaxed) > seq {
+            return None;
+        }
+        let frame = render_voronoi_frame(
+            local_index,
+            &loaded.snapshot,
+            &cam,
+            stride,
+            Some(&cancel_for_worker),
+            seq,
+        )?;
+
+        let raw_bytes = frame.to_f32_le_bytes();
+        let values_b64 = encode_base64(&raw_bytes);
+        let vmin = if frame.vmin.is_finite() {
+            frame.vmin
+        } else {
+            0.0
+        };
+        let vmax = if frame.vmax.is_finite() {
+            frame.vmax
+        } else {
+            vmin + 1.0
+        };
+        let sigma_clip_vmin = if frame.sigma_clip_vmin.is_finite() {
+            frame.sigma_clip_vmin
+        } else {
+            vmin
+        };
+        let sigma_clip_vmax = if frame.sigma_clip_vmax.is_finite() {
+            frame.sigma_clip_vmax
+        } else {
+            vmax
+        };
+
+        Some(LocalVizSuperresResponse {
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+            vmin,
+            vmax,
+            sigma_clip_vmin,
+            sigma_clip_vmax,
+            cells_visited: frame.cells_visited,
+            elapsed_ms: frame.elapsed_ms,
+            seq,
+            field: frame.field.canonical_name().to_string(),
+            values_b64,
+        })
+    })
+    .await;
+
+    match render_res {
+        Ok(Some(payload)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let _ = HeaderValue::from_str(&payload.width.to_string())
+                .map(|v| headers.insert("x-cgs-width", v));
+            let _ = HeaderValue::from_str(&payload.height.to_string())
+                .map(|v| headers.insert("x-cgs-height", v));
+            let _ = HeaderValue::from_str(&payload.stride.to_string())
+                .map(|v| headers.insert("x-cgs-stride", v));
+            let _ = HeaderValue::from_str(&format!("{:.3}", payload.elapsed_ms))
+                .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+            let _ = HeaderValue::from_str(&payload.vmin.to_string())
+                .map(|v| headers.insert("x-cgs-min", v));
+            let _ = HeaderValue::from_str(&payload.vmax.to_string())
+                .map(|v| headers.insert("x-cgs-max", v));
+            let _ = HeaderValue::from_str(&payload.seq.to_string())
+                .map(|v| headers.insert("x-cgs-seq", v));
+            (StatusCode::OK, headers, Json(payload)).into_response()
+        }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "cancelled": true,
+                "seq": seq,
+                "latest_seq": cancel_token.load(Ordering::Relaxed),
+                "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                "error": "Superseded by newer camera frame"
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Voronoi super-res worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// Request payload for `POST /api/local-viz/clipmap`.
+#[derive(Debug, Deserialize)]
+pub struct LocalVizClipmapRequest {
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default = "default_clipmap_half_size_kpc")]
+    pub half_size_kpc: f64,
+    #[serde(default = "default_clipmap_dim", alias = "resolution")]
+    pub dim: usize,
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub demo_voronoi: bool,
+    /// When `true`, also returns the base64-encoded x-fastest `u8` quantized voxel brick.
+    #[serde(default)]
+    pub include_data: bool,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+/// Resolution metadata response for `POST /api/local-viz/clipmap`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVizClipmapResponse {
+    pub center_kpc: [f64; 3],
+    pub half_size_kpc: f64,
+    pub dim: usize,
+    pub field: String,
+    pub voxel_size_kpc: f64,
+    pub voxel_size_pc: f64,
+    pub cells_in_frustum: usize,
+    pub non_empty_voxels: usize,
+    pub min_val: f32,
+    pub max_val: f32,
+    pub vram_bytes: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_u8_b64: Option<String>,
+}
+
+/// `POST /api/local-viz/clipmap`: Re-voxelize a camera-locked adaptive brick around
+/// `(center_kpc, half_size_kpc)` at resolution `dim` and return resolution metadata.
+pub(crate) async fn local_viz_clipmap_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LocalVizClipmapRequest>,
+) -> Response {
+    if !vec3_is_finite(req.center_kpc)
+        || !req.half_size_kpc.is_finite()
+        || req.half_size_kpc <= 0.0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "center_kpc must be finite and half_size_kpc must be a positive finite number"
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown clipmap field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>",
+                    req.field
+                )
+            })),
+        )
+            .into_response();
+    };
+
+    let loaded = if req.demo_voronoi {
+        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Demo clipmap snapshot worker failed: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else if req
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id,
+            req.scale,
+            req.suite,
+            req.box_size,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        existing
+    } else {
+        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Fallback clipmap snapshot worker failed: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let center_kpc = req.center_kpc;
+    let half_size_kpc = req.half_size_kpc;
+    let dim = req.dim.clamp(16, 256);
+    let redshift = req.redshift;
+    let include_data = req.include_data;
+    let field_label = field.canonical_name();
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let brick = AdaptiveClipmapBrick::build(
+            &loaded.snapshot,
+            Some(&loaded.index),
+            center_kpc,
+            half_size_kpc,
+            dim,
+            field,
+            redshift,
+        );
+        if let Ok(mut c) = counters.write() {
+            c.last_voxelize_ms = Some(brick.elapsed_ms);
+            c.total_voxelizations += 1;
+        }
+        let quantized_u8_b64 = if include_data {
+            Some(encode_base64(&brick.quantized_u8))
+        } else {
+            None
+        };
+        LocalVizClipmapResponse {
+            center_kpc: brick.center_kpc,
+            half_size_kpc: brick.half_size_kpc,
+            dim: brick.resolution,
+            field: field_label,
+            voxel_size_kpc: brick.voxel_size_kpc,
+            voxel_size_pc: brick.voxel_size_kpc * 1000.0,
+            cells_in_frustum: brick.active_cells_used,
+            non_empty_voxels: brick.non_empty_voxels,
+            min_val: brick.min_val,
+            max_val: brick.max_val,
+            vram_bytes: brick.vram_bytes(),
+            elapsed_ms: brick.elapsed_ms,
+            quantized_u8_b64,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let _ = HeaderValue::from_str(&format!("{:.3}", payload.voxel_size_pc))
+                .map(|v| headers.insert("x-cgs-voxel-size-pc", v));
+            let _ = HeaderValue::from_str(&payload.cells_in_frustum.to_string())
+                .map(|v| headers.insert("x-cgs-cells-in-frustum", v));
+            let _ = HeaderValue::from_str(&format!("{:.3}", payload.elapsed_ms))
+                .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+            (StatusCode::OK, headers, Json(payload)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Adaptive clipmap worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
+}

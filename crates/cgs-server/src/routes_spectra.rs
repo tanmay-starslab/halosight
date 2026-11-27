@@ -1,0 +1,1716 @@
+//! Cloudy ionization queries, absorption-line kinematics, radial profiles,
+//! raycasting, ROI histograms, ray bundles, and Voigt spectrum synthesis handlers.
+
+use crate::{routes_hosted::try_fetch_remote_hf_bytes, AppState, LoadedSnapshot};
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
+    emissivity::{evaluate_all_emissivities, CloudyEmissivitiesResponse},
+    io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
+    ionization::{
+        all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
+        evaluate_all_ion_fractions, ion_fraction_slice_with_model, ionization_model_catalog,
+        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, IonizationModel,
+        IonizationModelInfo, ALL_IONS,
+    },
+    kinematics::{
+        compute_azimuthal_profile, compute_cog_curves, compute_kinematics, compute_velocity_xcorr,
+        decompose_thermal_turbulent, ion_atomic_mass_amu, AzimuthalProfileResult, CogResponse,
+        SpectrumKinematics, ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
+    },
+    profiles::{
+        compute_radial_profiles, compute_virial_reference_profile, CoolCoreScorecard,
+        HaloReferenceMeta, RadialProfileRequest, RadialProfileSector, RadialShellBin,
+        DEFAULT_PROFILE_BINS,
+    },
+    raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
+    roi::{
+        cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
+        RoiBox, RoiHistogramResult,
+    },
+    snapshot::GasSnapshot,
+    voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudyModelsResponse {
+    pub default_model: String,
+    pub models: Vec<IonizationModelInfo>,
+}
+
+pub(crate) async fn cloudy_models_handler() -> Json<CloudyModelsResponse> {
+    Json(CloudyModelsResponse {
+        default_model: IonizationModel::default().id().to_string(),
+        models: ionization_model_catalog(),
+    })
+}
+
+pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationModel, Box<Response>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(IonizationModel::default()),
+        Some(s) => IonizationModel::from_name(s).ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Unknown ionization model '{s}'. Supported models: c17-fg11, c23-fg20"
+                        ),
+                    })),
+                )
+                    .into_response(),
+            )
+        }),
+    }
+}
+
+/// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
+/// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
+fn apply_ionization_model_to_raycast(
+    rc: &mut RayCastResult,
+    redshift: f64,
+    model: IonizationModel,
+) {
+    if model == IonizationModel::Cloudy17Fg11 {
+        return;
+    }
+    const KPC_TO_CM: f64 = 3.085677581491367e21;
+    let mut column_densities_cm2 = [0.0_f64; 16];
+    for sample in &mut rc.samples {
+        sample.ion_densities = all_16_ion_densities_with_model(
+            sample.nh_cm3,
+            sample.temp_k,
+            sample.z_zsun,
+            redshift,
+            model,
+        );
+        let dl_cm = sample.dl_kpc * KPC_TO_CM;
+        for (i, col) in column_densities_cm2.iter_mut().enumerate() {
+            *col += sample.ion_densities[i] * dl_cm;
+        }
+    }
+    rc.column_densities_cm2 = column_densities_cm2;
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CloudyIonLocusQuery {
+    ion: String,
+    #[serde(default)]
+    z: Option<f64>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+pub(crate) async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let z = q.z.unwrap_or(0.0);
+    match ion_fraction_slice_with_model(&q.ion, z, model) {
+        Some(slice) => (StatusCode::OK, Json::<CloudyIonSlice>(slice)).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'", q.ion),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CloudyIonRatioQuery {
+    ion_num: String,
+    ion_den: String,
+    #[serde(default)]
+    z: Option<f64>,
+    #[serde(default, alias = "log_z_sun")]
+    log_z: Option<f64>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+pub(crate) async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let z = q.z.unwrap_or(0.0);
+    let log_z = q.log_z.unwrap_or(-0.5);
+    match compute_cloudy_ion_ratio_with_model(&q.ion_num, &q.ion_den, z, log_z, model) {
+        Some(ratio) => (StatusCode::OK, Json::<CloudyIonRatio>(ratio)).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion in ratio '{}/{}'", q.ion_num, q.ion_den),
+            })),
+        )
+            .into_response(),
+    }
+}
+#[derive(Debug, Deserialize)]
+pub(crate) struct CloudyIonFractionsQuery {
+    #[serde(default)]
+    log_nh: Option<String>,
+    #[serde(default)]
+    log_t: Option<String>,
+    #[serde(default)]
+    z: Option<String>,
+}
+
+fn parse_finite_query_f64(
+    name: &str,
+    raw: Option<&str>,
+    default: Option<f64>,
+) -> Result<f64, Box<Response>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        if let Some(d) = default {
+            return Ok(d);
+        }
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Missing required numeric query parameter '{name}'"),
+                })),
+            )
+                .into_response(),
+        ));
+    };
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Query parameter '{name}' must be a finite number, got '{s}'"),
+                })),
+            )
+                .into_response(),
+        )),
+    }
+}
+
+pub(crate) async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFractionsQuery>) -> Response {
+    let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), None) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_t = match parse_finite_query_f64("log_t", q.log_t.as_deref(), None) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let z = match parse_finite_query_f64("z", q.z.as_deref(), Some(0.0)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let res = evaluate_all_ion_fractions(log_nh, log_t, z);
+    (StatusCode::OK, Json::<CloudyIonFractionsResponse>(res)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CloudyEmissivitiesQuery {
+    #[serde(default)]
+    log_nh: Option<String>,
+    #[serde(default)]
+    log_t: Option<String>,
+    #[serde(default, alias = "log_z_sun")]
+    log_z: Option<String>,
+    #[serde(default)]
+    path_kpc: Option<String>,
+}
+
+pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -> Response {
+    let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), Some(-2.5)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_t = match parse_finite_query_f64("log_t", q.log_t.as_deref(), Some(4.5)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_z = match parse_finite_query_f64("log_z", q.log_z.as_deref(), Some(-0.5)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let path_kpc = match parse_finite_query_f64("path_kpc", q.path_kpc.as_deref(), Some(15.0)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    if path_kpc <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'path_kpc' must be a positive finite number (> 0), got {path_kpc}"),
+            })),
+        )
+            .into_response();
+    }
+
+    let res = evaluate_all_emissivities(log_nh, log_t, log_z, path_kpc);
+    (StatusCode::OK, Json::<CloudyEmissivitiesResponse>(res)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct KinematicsCogQuery {
+    ion: String,
+    #[serde(default)]
+    b: Option<String>,
+}
+
+pub(crate) async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) -> Response {
+    let b_values: Vec<f64> = match q.b.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => vec![10.0, 25.0, 50.0],
+        Some(raw) => {
+            let mut parsed = Vec::new();
+            for token in raw.split(',') {
+                let tok = token.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                match tok.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 && v <= 1000.0 => {
+                        if parsed.len() < 12 {
+                            parsed.push(v);
+                        }
+                    }
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("Invalid Doppler parameter b token '{tok}'"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "Parameter 'b' must contain at least one positive finite value (km/s)",
+                    })),
+                )
+                    .into_response();
+            }
+            parsed
+        }
+    };
+
+    match compute_cog_curves(&q.ion, &b_values) {
+        Some(cog) => (StatusCode::OK, Json::<CogResponse>(cog)).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'", q.ion),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+const MAX_SPECTRUM_API_PIXELS: usize = 65_536;
+
+fn default_xcorr_max_lag_kms() -> f64 {
+    250.0
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct KinematicsXcorrRequest {
+    vel_kms: Vec<f64>,
+    flux_a: Vec<f64>,
+    flux_b: Vec<f64>,
+    #[serde(default = "default_xcorr_max_lag_kms")]
+    max_lag_kms: f64,
+}
+
+pub(crate) async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequest>) -> Response {
+    if req.vel_kms.len() < 3
+        || req.vel_kms.len() != req.flux_a.len()
+        || req.vel_kms.len() != req.flux_b.len()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms, flux_a, and flux_b must have equal length >= 3",
+            })),
+        )
+            .into_response();
+    }
+    if req.vel_kms.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Spectrum length exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels"),
+            })),
+        )
+            .into_response();
+    }
+    if !req.max_lag_kms.is_finite() || req.max_lag_kms <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "max_lag_kms must be a positive finite number",
+            })),
+        )
+            .into_response();
+    }
+
+    let res = compute_velocity_xcorr(&req.vel_kms, &req.flux_a, &req.flux_b, req.max_lag_kms);
+    (StatusCode::OK, Json::<VelocityXcorrResult>(res)).into_response()
+}
+
+fn default_azimuthal_n_bins() -> usize {
+    DEFAULT_AZIMUTHAL_BINS
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct KinematicsAzimuthalRequest {
+    az_deg: Vec<f64>,
+    log_n: Vec<f64>,
+    threshold: f64,
+    #[serde(default = "default_azimuthal_n_bins")]
+    n_bins: usize,
+}
+
+pub(crate) async fn kinematics_azimuthal_handler(Json(req): Json<KinematicsAzimuthalRequest>) -> Response {
+    if req.az_deg.len() != req.log_n.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "az_deg and log_n must have equal length",
+            })),
+        )
+            .into_response();
+    }
+    if req.az_deg.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Sample count exceeds maximum {MAX_SPECTRUM_API_PIXELS} sightlines"),
+            })),
+        )
+            .into_response();
+    }
+    if !req.threshold.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "threshold must be a finite number",
+            })),
+        )
+            .into_response();
+    }
+    if req.n_bins == 0 || req.n_bins > 90 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "n_bins must be between 1 and 90",
+            })),
+        )
+            .into_response();
+    }
+
+    let res = compute_azimuthal_profile(&req.az_deg, &req.log_n, req.threshold, req.n_bins);
+    (StatusCode::OK, Json::<AzimuthalProfileResult>(res)).into_response()
+}
+
+const MAX_THERMAL_DECOMP_PAIRS: usize = 512;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ThermalPairInput {
+    #[serde(default)]
+    ion_light: Option<String>,
+    #[serde(default)]
+    ion_heavy: Option<String>,
+    #[serde(default)]
+    mass_light_amu: Option<f64>,
+    #[serde(default)]
+    mass_heavy_amu: Option<f64>,
+    b_light_kms: f64,
+    #[serde(default, alias = "err_b_light")]
+    err_b_light_kms: f64,
+    b_heavy_kms: f64,
+    #[serde(default, alias = "err_b_heavy")]
+    err_b_heavy_kms: f64,
+    #[serde(default)]
+    v_cen_kms: Option<f64>,
+    #[serde(default)]
+    dv_kms: Option<f64>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ThermalDecompRequest {
+    Batch { pairs: Vec<ThermalPairInput> },
+    Single(ThermalPairInput),
+}
+
+#[derive(Debug, Serialize)]
+struct ThermalPairResponse {
+    #[serde(flatten)]
+    decomp: ThermalDecompResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ion_light: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ion_heavy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v_cen_kms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dv_kms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ThermalDecompBatchResponse {
+    results: Vec<ThermalPairResponse>,
+}
+
+fn evaluate_thermal_pair(pair: &ThermalPairInput) -> Result<ThermalPairResponse, String> {
+    let m_light = match (pair.mass_light_amu, pair.ion_light.as_deref()) {
+        (Some(m), _) if m.is_finite() && m > 0.0 => m,
+        (Some(m), _) => return Err(format!("mass_light_amu must be positive finite, got {m}")),
+        (None, Some(name)) => ion_atomic_mass_amu(name)
+            .ok_or_else(|| format!("Unknown light ion '{name}'"))?,
+        (None, None) => {
+            return Err("Provide either 'ion_light' or positive 'mass_light_amu'".to_string())
+        }
+    };
+    let m_heavy = match (pair.mass_heavy_amu, pair.ion_heavy.as_deref()) {
+        (Some(m), _) if m.is_finite() && m > 0.0 => m,
+        (Some(m), _) => return Err(format!("mass_heavy_amu must be positive finite, got {m}")),
+        (None, Some(name)) => ion_atomic_mass_amu(name)
+            .ok_or_else(|| format!("Unknown heavy ion '{name}'"))?,
+        (None, None) => {
+            return Err("Provide either 'ion_heavy' or positive 'mass_heavy_amu'".to_string())
+        }
+    };
+    if (m_light - m_heavy).abs() <= 1e-6 {
+        return Err(
+            "Light and heavy species must have distinct atomic masses for thermal/non-thermal decomposition"
+                .to_string(),
+        );
+    }
+    if !pair.b_light_kms.is_finite() || pair.b_light_kms <= 0.0 {
+        return Err(format!(
+            "b_light_kms must be positive finite, got {}",
+            pair.b_light_kms
+        ));
+    }
+    if !pair.b_heavy_kms.is_finite() || pair.b_heavy_kms <= 0.0 {
+        return Err(format!(
+            "b_heavy_kms must be positive finite, got {}",
+            pair.b_heavy_kms
+        ));
+    }
+    if !pair.err_b_light_kms.is_finite() || pair.err_b_light_kms < 0.0 {
+        return Err(format!(
+            "err_b_light_kms must be non-negative finite, got {}",
+            pair.err_b_light_kms
+        ));
+    }
+    if !pair.err_b_heavy_kms.is_finite() || pair.err_b_heavy_kms < 0.0 {
+        return Err(format!(
+            "err_b_heavy_kms must be non-negative finite, got {}",
+            pair.err_b_heavy_kms
+        ));
+    }
+
+    let decomp = decompose_thermal_turbulent(
+        pair.b_light_kms,
+        pair.err_b_light_kms,
+        m_light,
+        pair.b_heavy_kms,
+        pair.err_b_heavy_kms,
+        m_heavy,
+    );
+    Ok(ThermalPairResponse {
+        decomp,
+        ion_light: pair.ion_light.clone(),
+        ion_heavy: pair.ion_heavy.clone(),
+        v_cen_kms: pair.v_cen_kms,
+        dv_kms: pair.dv_kms,
+        label: pair.label.clone(),
+    })
+}
+
+pub(crate) async fn kinematics_thermal_decomp_handler(Json(req): Json<ThermalDecompRequest>) -> Response {
+    match req {
+        ThermalDecompRequest::Single(pair) => match evaluate_thermal_pair(&pair) {
+            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Err(msg) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response(),
+        },
+        ThermalDecompRequest::Batch { pairs } => {
+            if pairs.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "pairs must contain at least one component pair" })),
+                )
+                    .into_response();
+            }
+            if pairs.len() > MAX_THERMAL_DECOMP_PAIRS {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("pairs exceeds maximum batch size of {MAX_THERMAL_DECOMP_PAIRS}")
+                    })),
+                )
+                    .into_response();
+            }
+            let mut results = Vec::with_capacity(pairs.len());
+            for (idx, pair) in pairs.iter().enumerate() {
+                match evaluate_thermal_pair(pair) {
+                    Ok(r) => results.push(r),
+                    Err(msg) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("pairs[{idx}]: {msg}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            (StatusCode::OK, Json(ThermalDecompBatchResponse { results })).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnalysisRadialProfilesRequest {
+    #[serde(default)]
+    n_bins: Option<usize>,
+    #[serde(default)]
+    r_min_kpc: Option<f64>,
+    #[serde(default)]
+    r_max_kpc: Option<f64>,
+    #[serde(default)]
+    sector: Option<RadialProfileSector>,
+    #[serde(default)]
+    r200c_kpc: Option<f64>,
+    #[serde(default)]
+    r500c_kpc: Option<f64>,
+    #[serde(default)]
+    m200c_msun: Option<f64>,
+    #[serde(default)]
+    mstar_msun: Option<f64>,
+    #[serde(default)]
+    demo_scale: Option<String>,
+    #[serde(default)]
+    engine_mode: Option<String>,
+    #[serde(default)]
+    halo_meta: Option<HaloReferenceMeta>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AnalysisRadialProfilesResponse {
+    bins: Vec<RadialShellBin>,
+    sector: RadialProfileSector,
+    scorecard: CoolCoreScorecard,
+    csv: String,
+    latex: String,
+    source_kind: String,
+    snapshot_name: String,
+    num_cells: usize,
+    elapsed_ms: f64,
+    r200c_kpc: f64,
+    r500c_kpc: f64,
+    m200c_msun: f64,
+    redshift: f64,
+}
+
+pub(crate) async fn analysis_radial_profiles_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AnalysisRadialProfilesRequest>,
+) -> Response {
+    if let (Some(rmin), Some(rmax)) = (req.r_min_kpc, req.r_max_kpc) {
+        if !rmin.is_finite() || !rmax.is_finite() || rmin <= 0.0 || rmax <= rmin {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "r_min_kpc and r_max_kpc must be positive finite numbers with r_max_kpc > r_min_kpc"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let profile_req = RadialProfileRequest {
+        n_bins: req.n_bins.unwrap_or(DEFAULT_PROFILE_BINS),
+        r_min_kpc: req.r_min_kpc,
+        r_max_kpc: req.r_max_kpc,
+        sector: req.sector.unwrap_or_default(),
+        r200c_kpc: req.r200c_kpc,
+        r500c_kpc: req.r500c_kpc,
+        m200c_msun: req.m200c_msun,
+        mstar_msun: req.mstar_msun,
+    };
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let demo_scale = req.demo_scale.clone();
+    let engine_mode = req.engine_mode.clone();
+    let halo_meta = req.halo_meta.clone();
+    let derived_cache = Arc::clone(&state.derived_cache);
+
+    let prefer_hosted_ref = engine_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"))
+        && halo_meta.is_some();
+
+    let cache_query = format!(
+        "radial_profiles|bins={}|rmin={:?}|rmax={:?}|sector={:?}|r200={:?}|r500={:?}|m200={:?}|mstar={:?}",
+        profile_req.n_bins,
+        profile_req.r_min_kpc,
+        profile_req.r_max_kpc,
+        profile_req.sector,
+        profile_req.r200c_kpc,
+        profile_req.r500c_kpc,
+        profile_req.m200c_msun,
+        profile_req.mstar_msun,
+    );
+    let derived_key = if demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && !prefer_hosted_ref
+    {
+        loaded_opt
+            .as_ref()
+            .map(|l| AppState::derived_cache_key_for_snapshot(l, &cache_query))
+    } else {
+        None
+    };
+
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<(AnalysisRadialProfilesResponse, &'static str), String> {
+            if let Some(ref key) = derived_key {
+                if let Some(cached) = derived_cache.get_json::<AnalysisRadialProfilesResponse>(key) {
+                    return Ok((cached, "HIT"));
+                }
+            }
+
+            let result = if let Some(scale_str) =
+                demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let snap = GasSnapshot::load_preset(scale_str, Some(48_000)).ok_or_else(|| {
+                    format!("Unsupported demo_scale '{scale_str}' (expected cgm, icm, ism, or igm)")
+                })?;
+                compute_radial_profiles(&snap, &profile_req)
+            } else if !prefer_hosted_ref {
+                if let Some(loaded) = loaded_opt {
+                    compute_radial_profiles(&loaded.snapshot, &profile_req)
+                } else if let Some(meta) = halo_meta {
+                    compute_virial_reference_profile(&meta, &profile_req)
+                } else {
+                    let meta = HaloReferenceMeta {
+                        name: Some("Milky Way CGM Reference".to_string()),
+                        scale: Some("CGM".to_string()),
+                        m200c: profile_req.m200c_msun,
+                        r200c: profile_req.r200c_kpc,
+                        mstar: profile_req.mstar_msun,
+                        redshift: Some(0.0),
+                    };
+                    compute_virial_reference_profile(&meta, &profile_req)
+                }
+            } else {
+                let meta = halo_meta.unwrap();
+                compute_virial_reference_profile(&meta, &profile_req)
+            };
+
+            let csv = result.to_csv();
+            let latex = result.to_apj_latex();
+            let payload = AnalysisRadialProfilesResponse {
+                bins: result.bins,
+                sector: result.sector,
+                scorecard: result.scorecard,
+                csv,
+                latex,
+                source_kind: result.source_kind,
+                snapshot_name: result.snapshot_name,
+                num_cells: result.num_cells,
+                elapsed_ms: result.elapsed_ms,
+                r200c_kpc: result.r200c_kpc,
+                r500c_kpc: result.r500c_kpc,
+                m200c_msun: result.m200c_msun,
+                redshift: result.redshift,
+            };
+
+            if let Some(ref key) = derived_key {
+                let _ = derived_cache.put_json(key, &payload);
+            }
+            Ok((payload, "MISS"))
+        },
+    )
+    .await;
+
+    match res {
+        Ok(Ok((payload, cache_status))) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-cgs-derived-cache",
+                HeaderValue::from_static(cache_status),
+            );
+            (StatusCode::OK, headers, Json(payload)).into_response()
+        }
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Radial profile task failed: {err}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn default_export_format() -> String {
+    "fits".to_string()
+}
+
+fn default_export_lambda_rest() -> f64 {
+    1215.6701
+}
+
+fn default_export_resolving_power() -> f64 {
+    18_000.0
+}
+
+fn default_export_snr() -> f64 {
+    25.0
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SpectrumExportRequest {
+    #[serde(default = "default_export_format")]
+    format: String,
+    #[serde(default)]
+    object: String,
+    #[serde(default)]
+    ion: String,
+    #[serde(default = "default_export_lambda_rest")]
+    lambda_rest_a: f64,
+    #[serde(default)]
+    redshift: f64,
+    #[serde(default = "default_export_resolving_power")]
+    resolving_power: f64,
+    #[serde(default = "default_export_snr")]
+    snr: f64,
+    vel_kms: Vec<f64>,
+    flux: Vec<f64>,
+    #[serde(default)]
+    error: Vec<f64>,
+    #[serde(default)]
+    tau: Vec<f64>,
+}
+
+fn sanitize_filename_token(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    for ch in raw.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            out.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(['_', '.', '-']);
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportRequest>) -> Response {
+    if req.vel_kms.len() < 2 || req.vel_kms.len() != req.flux.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms and flux must have equal length >= 2",
+            })),
+        )
+            .into_response();
+    }
+    if req.vel_kms.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Spectrum length exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels"),
+            })),
+        )
+            .into_response();
+    }
+
+    let fmt = req.format.trim().to_ascii_lowercase();
+    let meta = SpectrumExportMeta {
+        object: if req.object.trim().is_empty() {
+            "CGS-Sightline".to_string()
+        } else {
+            req.object.trim().to_string()
+        },
+        ion: if req.ion.trim().is_empty() {
+            "HI_1216".to_string()
+        } else {
+            req.ion.trim().to_string()
+        },
+        lambda_rest_a: req.lambda_rest_a,
+        redshift: req.redshift,
+        resolving_power: req.resolving_power,
+        snr: req.snr,
+    };
+    let obj_tok = sanitize_filename_token(&meta.object, "sightline");
+    let ion_tok = sanitize_filename_token(&meta.ion, "ion");
+
+    match fmt.as_str() {
+        "fits" => match write_spectrum_fits_1d(&req.vel_kms, &req.flux, &req.error, &req.tau, &meta)
+        {
+            Ok(bytes) => {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/fits"),
+                );
+                let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.fits\"");
+                if let Ok(val) = HeaderValue::from_str(&disp) {
+                    headers.insert(header::CONTENT_DISPOSITION, val);
+                }
+                (StatusCode::OK, headers, bytes).into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        "ascii" => {
+            let text =
+                format_spectrum_ascii(&req.vel_kms, &req.flux, &req.error, &req.tau, &meta);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.dat\"");
+            if let Ok(val) = HeaderValue::from_str(&disp) {
+                headers.insert(header::CONTENT_DISPOSITION, val);
+            }
+            (StatusCode::OK, headers, text).into_response()
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported export format '{other}' (expected 'fits' or 'ascii')"),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct RayCastQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RayCastApiRequest {
+    pub ray: RaySpec,
+    #[serde(default)]
+    pub synthesis: SynthesisConfig,
+    /// If true, include per-cell sightline profiles in JSON response (default true).
+    #[serde(default = "default_true")]
+    pub include_samples: bool,
+    /// Optional catalog object identifier for deterministic per-object synthesis.
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Per-ion synthesized spectrum enriched with exact observational kinematics
+/// (`W_r`, `sigma(W_r)`, `dv90`, `v05`, `v95`, `v_centroid`, `log_n_aod`, `saturated`).
+#[derive(Debug, Clone, Serialize)]
+pub struct IonSpectrumWithKinematics {
+    #[serde(flatten)]
+    pub spectrum: IonSpectrum,
+    pub kinematics: SpectrumKinematics,
+}
+
+pub(crate) fn attach_kinematics(
+    spectra: Vec<IonSpectrum>,
+    snr: f64,
+) -> Vec<IonSpectrumWithKinematics> {
+    spectra
+        .into_iter()
+        .map(|spectrum| {
+            let spec = spectrum.ion.spec();
+            let kinematics = compute_kinematics(
+                &spectrum.velocity_kms,
+                &spectrum.flux_lsf,
+                spec.lambda_a,
+                spec.f_osc,
+                snr,
+            );
+            IonSpectrumWithKinematics {
+                spectrum,
+                kinematics,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+pub struct RayCastApiResponse {
+    pub model: &'static str,
+    pub model_label: &'static str,
+    pub raycast_ms: f64,
+    pub voigt_ms: f64,
+    pub total_ms: f64,
+    pub total_nh_cm2: f64,
+    pub column_densities_cm2: [f64; 16],
+    pub num_cells_intersected: usize,
+    pub samples: Vec<cgs_core::RayCellSample>,
+    pub los_profile: Vec<LosSample>,
+    pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
+}
+
+pub(crate) async fn resolve_snapshot_for_request(
+    state: &AppState,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
+    if let Some(oid) = object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let oid_owned = oid.to_string();
+        let state_clone = state.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            state_clone.get_or_build_object_snapshot(
+                &oid_owned,
+                scale.as_deref(),
+                suite.as_deref(),
+                box_size,
+            )
+        })
+        .await
+        .map_err(|e| {
+            Box::new(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("Object snapshot worker failed: {e}") })),
+                )
+                    .into_response(),
+            )
+        })?;
+        return Ok((loaded, "rust-object-local".to_string()));
+    }
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    match loaded_opt {
+        Some(loaded) => Ok((loaded, "rust-loaded".to_string())),
+        None => Err(Box::new(
+            (
+                StatusCode::PRECONDITION_FAILED,
+                Json(serde_json::json!({
+                    "error": "No snapshot loaded. Call POST /api/snapshot/open first or pass object_id."
+                })),
+            )
+                .into_response(),
+        )),
+    }
+}
+
+pub(crate) async fn ray_cast_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RayCastQuery>,
+    Json(req): Json<RayCastApiRequest>,
+) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let (loaded, _source) = match resolve_snapshot_for_request(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let counters = state.counters.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let t_total = std::time::Instant::now();
+        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        let t_voigt = std::time::Instant::now();
+        let snr = req.synthesis.snr.unwrap_or(30.0);
+        let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
+        let spectra = attach_kinematics(raw_spectra, snr);
+        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
+        let kin_refs: Vec<SpectrumKinematics> =
+            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let diag = flag_sightline_anomalies(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            req.ray.redshift,
+        );
+        let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+        if let Ok(mut c) = counters.write() {
+            c.last_raycast_ms = Some(rc.elapsed_ms);
+            c.last_voigt_ms = Some(voigt_ms);
+            c.total_raycasts += 1;
+        }
+
+        RayCastApiResponse {
+            model: model.id(),
+            model_label: model.label(),
+            raycast_ms: rc.elapsed_ms,
+            voigt_ms,
+            total_ms,
+            total_nh_cm2: rc.total_nh_cm2,
+            column_densities_cm2: rc.column_densities_cm2,
+            num_cells_intersected: rc.samples.len(),
+            samples: if req.include_samples {
+                rc.samples
+            } else {
+                Vec::new()
+            },
+            los_profile: rc.los_profile,
+            spectra,
+            provenance: Some(diag.provenance),
+            anomalies: diag.anomalies,
+            multi_messenger: Some(rc.multi_messenger),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Raycast worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn default_roi_bins() -> usize {
+    28
+}
+
+fn default_bundle_grid_n() -> usize {
+    3
+}
+
+fn default_bundle_ion() -> String {
+    "OVI".to_string()
+}
+
+fn default_bundle_log_n_thresh() -> f64 {
+    13.5
+}
+
+fn parse_ion_id(raw: &str) -> Option<IonId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let compact: String = first_tok
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let full_compact: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    for &ion in &ALL_IONS {
+        let spec = ion.spec();
+        let name_low = spec.name.to_ascii_lowercase();
+        let label_compact: String = spec
+            .label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact == name_low || full_compact == name_low || full_compact == label_compact {
+            return Some(ion);
+        }
+    }
+    None
+}
+
+pub(crate) async fn resolve_snapshot_or_default(
+    state: &AppState,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
+    if object_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await;
+    }
+    if let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        return Ok((loaded, "rust-loaded".to_string()));
+    }
+    resolve_snapshot_for_request(
+        state,
+        Some("cgm-488530".to_string()),
+        scale.or_else(|| Some("CGM".to_string())),
+        suite,
+        box_size,
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoiHistogramApiRequest {
+    #[serde(default)]
+    pub roi: Option<RoiBox>,
+    #[serde(default = "default_roi_bins")]
+    pub n_bins: usize,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+pub(crate) async fn roi_histogram_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RoiHistogramApiRequest>,
+) -> Response {
+    let (loaded, _source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let n_bins = req.n_bins.clamp(4, 128);
+    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let roi = req
+        .roi
+        .unwrap_or(RoiBox {
+            x0_kpc: -half_default,
+            y0_kpc: -half_default,
+            x1_kpc: half_default,
+            y1_kpc: half_default,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        })
+        .normalized();
+
+    let res = tokio::task::spawn_blocking(move || -> RoiHistogramResult {
+        extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins)
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("ROI histogram worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RayBundleApiRequest {
+    #[serde(default)]
+    pub roi: Option<RoiBox>,
+    #[serde(default = "default_bundle_grid_n", alias = "nlin")]
+    pub grid_n: usize,
+    #[serde(default = "default_bundle_ion")]
+    pub ion: String,
+    #[serde(default = "default_bundle_log_n_thresh")]
+    pub log_n_thresh: f64,
+    #[serde(default)]
+    pub synthesis: Option<SynthesisConfig>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+pub(crate) async fn ray_bundle_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RayBundleApiRequest>,
+) -> Response {
+    let Some(ion_id) = parse_ion_id(&req.ion) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'. Supported: HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII", req.ion),
+            })),
+        )
+            .into_response();
+    };
+
+    let (loaded, _source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let grid_n = req.grid_n.clamp(1, 12);
+    let log_n_thresh = if req.log_n_thresh.is_finite() {
+        req.log_n_thresh
+    } else {
+        default_bundle_log_n_thresh()
+    };
+    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let roi = req
+        .roi
+        .unwrap_or(RoiBox {
+            x0_kpc: -half_default,
+            y0_kpc: -half_default,
+            x1_kpc: half_default,
+            y1_kpc: half_default,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        })
+        .normalized();
+    let cfg = req.synthesis.unwrap_or_default();
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
+        let bundle = cast_ion_bundle_from_snapshot(
+            &loaded.snapshot,
+            &loaded.index,
+            &roi,
+            grid_n,
+            ion_id,
+            log_n_thresh,
+            &cfg,
+        );
+        if let Ok(mut c) = counters.write() {
+            c.total_raycasts += (grid_n * grid_n) as u64;
+        }
+        bundle
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Ray bundle worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpectrumQueryRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default = "default_impact_b")]
+    pub impact_b: f64,
+    #[serde(default = "default_azimuth")]
+    pub azimuth_deg: f64,
+    #[serde(default = "default_inclination")]
+    pub inclination_deg: f64,
+    #[serde(default = "default_ray_samples")]
+    pub num_samples: usize,
+    #[serde(default)]
+    pub v_min_kms: Option<f64>,
+    #[serde(default)]
+    pub v_max_kms: Option<f64>,
+    #[serde(default)]
+    pub num_pixels: Option<usize>,
+    #[serde(default)]
+    pub b_turb_kms: Option<f64>,
+    #[serde(default)]
+    pub resolving_power: Option<f64>,
+    #[serde(default)]
+    pub snr: Option<f64>,
+    #[serde(default)]
+    pub run_voigt_fit: Option<bool>,
+    #[serde(default = "default_true")]
+    pub include_samples: bool,
+    #[serde(default)]
+    pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SpectrumPostRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default)]
+    pub ray: Option<RaySpec>,
+    #[serde(default = "default_impact_b")]
+    pub impact_b: f64,
+    #[serde(default = "default_azimuth")]
+    pub azimuth_deg: f64,
+    #[serde(default = "default_inclination")]
+    pub inclination_deg: f64,
+    #[serde(default = "default_ray_samples")]
+    pub num_samples: usize,
+    #[serde(default)]
+    pub synthesis: Option<SynthesisConfig>,
+    #[serde(default = "default_true")]
+    pub include_samples: bool,
+    #[serde(default)]
+    pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpectrumApiResponse {
+    pub object_id: String,
+    pub scale: String,
+    pub suite: String,
+    pub box_size_kpc: f64,
+    pub source: String,
+    pub model: &'static str,
+    pub model_label: &'static str,
+    pub raycast_ms: f64,
+    pub voigt_ms: f64,
+    pub total_ms: f64,
+    pub total_nh_cm2: f64,
+    pub column_densities_cm2: [f64; 16],
+    pub num_cells_intersected: usize,
+    pub samples: Vec<cgs_core::RayCellSample>,
+    pub los_profile: Vec<LosSample>,
+    pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
+}
+
+fn default_impact_b() -> f64 {
+    0.25
+}
+
+fn default_azimuth() -> f64 {
+    25.0
+}
+
+fn default_inclination() -> f64 {
+    60.0
+}
+
+fn default_ray_samples() -> usize {
+    256
+}
+
+fn build_ray_from_angles(
+    box_size_kpc: f64,
+    impact_b_frac: f64,
+    azimuth_deg: f64,
+    inclination_deg: f64,
+    num_samples: usize,
+) -> RaySpec {
+    let phi = azimuth_deg.to_radians();
+    let theta = inclination_deg.to_radians();
+    let dx = theta.sin() * phi.cos();
+    let dy = theta.cos();
+    let dz = theta.sin() * phi.sin();
+
+    let (rx, ry, rz) = if dy.abs() > 0.9 {
+        (1.0, 0.0, 0.0)
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+    let mut px = dy * rz - dz * ry;
+    let mut py = dz * rx - dx * rz;
+    let mut pz = dx * ry - dy * rx;
+    let plen = (px * px + py * py + pz * pz).sqrt().max(1e-9);
+    px /= plen;
+    py /= plen;
+    pz /= plen;
+
+    let half_box = (box_size_kpc * 0.5).max(1e-3);
+    let b_kpc = impact_b_frac.clamp(0.0, 1.5) * half_box * 0.85;
+    let half_len = half_box * 1.1;
+
+    RaySpec {
+        origin_kpc: [
+            px * b_kpc - dx * half_len,
+            py * b_kpc - dy * half_len,
+            pz * b_kpc - dz * half_len,
+        ],
+        direction: [dx, dy, dz],
+        length_kpc: half_len * 2.0,
+        num_samples: Some(num_samples.clamp(32, 2048)),
+        step_kpc: None,
+        redshift: None,
+    }
+}
+
+async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let oid = req
+        .object_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "cgm-488530".to_string());
+    let scale_label = req
+        .scale
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "CGM".to_string());
+    let suite_label = req
+        .suite
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Atlas".to_string());
+
+    // Optional remote HF spectrum fetch if explicitly requested
+    if req.remote_hf.unwrap_or(false) {
+        let rel = format!("spectra/{oid}.json");
+        if let Some(bytes) = try_fetch_remote_hf_bytes(&state, Some(&scale_label), &rel).await {
+            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                return (StatusCode::OK, Json(json_val)).into_response();
+            }
+        }
+    }
+
+    let (loaded, source) = match resolve_snapshot_for_request(
+        &state,
+        Some(oid.clone()),
+        Some(scale_label.clone()),
+        Some(suite_label.clone()),
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
+    let ray = req.ray.unwrap_or_else(|| {
+        build_ray_from_angles(
+            box_size_kpc,
+            req.impact_b,
+            req.azimuth_deg,
+            req.inclination_deg,
+            req.num_samples,
+        )
+    });
+    let mut synthesis = req.synthesis.unwrap_or_default();
+    // Deterministic noise seed per object so repeated calls are bit-reproducible
+    synthesis.noise_seed = GasSnapshot::hash_object_seed(&oid, &scale_label, &suite_label);
+
+    let include_samples = req.include_samples;
+    let counters = state.counters.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let t_total = std::time::Instant::now();
+        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        let t_voigt = std::time::Instant::now();
+        let snr = synthesis.snr.unwrap_or(30.0);
+        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
+        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
+        let kin_refs: Vec<SpectrumKinematics> =
+            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let diag = flag_sightline_anomalies(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            ray.redshift,
+        );
+        let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+        if let Ok(mut c) = counters.write() {
+            c.last_raycast_ms = Some(rc.elapsed_ms);
+            c.last_voigt_ms = Some(voigt_ms);
+            c.total_raycasts += 1;
+        }
+
+        SpectrumApiResponse {
+            object_id: oid,
+            scale: scale_label,
+            suite: suite_label,
+            box_size_kpc,
+            source,
+            model: model.id(),
+            model_label: model.label(),
+            raycast_ms: rc.elapsed_ms,
+            voigt_ms,
+            total_ms,
+            total_nh_cm2: rc.total_nh_cm2,
+            column_densities_cm2: rc.column_densities_cm2,
+            num_cells_intersected: rc.samples.len(),
+            samples: if include_samples {
+                rc.samples
+            } else {
+                Vec::new()
+            },
+            los_profile: rc.los_profile,
+            spectra,
+            provenance: Some(diag.provenance),
+            anomalies: diag.anomalies,
+            multi_messenger: Some(rc.multi_messenger),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Spectrum worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn spectrum_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SpectrumQueryRequest>,
+) -> Response {
+    let mut synth = SynthesisConfig::default();
+    if let Some(v) = q.v_min_kms {
+        synth.v_min_kms = v;
+    }
+    if let Some(v) = q.v_max_kms {
+        synth.v_max_kms = v;
+    }
+    if let Some(n) = q.num_pixels {
+        synth.num_pixels = n.clamp(64, 4096);
+    }
+    if let Some(b) = q.b_turb_kms {
+        synth.b_turb_kms = b;
+    }
+    if let Some(r) = q.resolving_power {
+        synth.resolving_power = Some(r);
+    }
+    if let Some(snr) = q.snr {
+        synth.snr = Some(snr);
+    }
+    if let Some(fit) = q.run_voigt_fit {
+        synth.run_voigt_fit = fit;
+    }
+
+    let req = SpectrumPostRequest {
+        object_id: q.object_id,
+        scale: q.scale,
+        suite: q.suite,
+        box_size: q.box_size,
+        ray: None,
+        impact_b: q.impact_b,
+        azimuth_deg: q.azimuth_deg,
+        inclination_deg: q.inclination_deg,
+        num_samples: q.num_samples,
+        synthesis: Some(synth),
+        include_samples: q.include_samples,
+        remote_hf: q.remote_hf,
+        model: q.model,
+    };
+    execute_spectrum_request(state, req).await
+}
+
+pub(crate) async fn spectrum_post_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RayCastQuery>,
+    Json(mut req): Json<SpectrumPostRequest>,
+) -> Response {
+    if q.model.is_some() {
+        req.model = q.model;
+    }
+    execute_spectrum_request(state, req).await
+}

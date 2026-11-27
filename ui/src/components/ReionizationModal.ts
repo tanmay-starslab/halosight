@@ -1,0 +1,2359 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type ReionizationTabId = 'history' | 'uvlf' | 'signal21' | 'benchmarks';
+export type ReionizationPresetId =
+  | 'fiducial_jwst_planck'
+  | 'bursty_fire_z12'
+  | 'late_reionization_thesan'
+  | 'early_high_fesc'
+  | 'cold_igm_low_fx';
+export type UvlfModelId = 'schechter' | 'double_power_law';
+
+interface ReionizationHistoryPoint {
+  z: number;
+  age_gyr: number;
+  q_hii: number;
+  x_hi: number;
+  log10_rho_uv: number;
+  sfrd_msun_yr_mpc3: number;
+  log10_n_dot_ion: number;
+  log10_n_dot_rec: number;
+  t_rec_gyr: number;
+  c_hii: number;
+  f_esc_z: number;
+  tau_e_cumulative: number;
+}
+
+interface UvlfCurvePoint {
+  m_uv: number;
+  log10_phi_intrinsic: number;
+  log10_phi_observed: number;
+  log10_phi_no_burst: number;
+  a_uv_mag: number;
+}
+
+interface UvlfRedshiftSlice {
+  z: number;
+  m_star: number;
+  log10_phi_star: number;
+  alpha_faint: number;
+  sigma_uv_eff: number;
+  log10_rho_uv: number;
+  sfrd_msun_yr_mpc3: number;
+  points: UvlfCurvePoint[];
+}
+
+interface Global21cmPoint {
+  nu_mhz: number;
+  z: number;
+  x_hi: number;
+  t_gamma_k: number;
+  t_k_k: number;
+  t_s_k: number;
+  x_c: number;
+  x_alpha: number;
+  delta_tb_mk: number;
+}
+
+interface PresetComparisonRow {
+  preset_id: string;
+  preset_name: string;
+  uvlf_model_id: string;
+  f_esc: number;
+  log10_xi_ion: number;
+  sigma_uv: number;
+  f_x: number;
+  z_50: number;
+  delta_z: number;
+  tau_e: number;
+  tau_planck_sigma: number;
+  t21_min_mk: number;
+  nu_min_mhz: number;
+  chi2_xhi: number;
+  chi2_uvlf_z12: number;
+  chi2_total: number;
+}
+
+interface ReionizationResult {
+  preset_id: string;
+  preset_name: string;
+  uvlf_model_id: string;
+  uvlf_model_label: string;
+  f_esc: number;
+  f_esc_slope: number;
+  log10_xi_ion: number;
+  m_uv_lim: number;
+  c_hii_z6: number;
+  sigma_uv: number;
+  dust_scale: number;
+  f_x: number;
+  f_alpha: number;
+  z_25: number;
+  z_50: number;
+  z_75: number;
+  z_end_99: number;
+  delta_z_25_75: number;
+  tau_e: number;
+  planck18_tau_e: number;
+  planck18_tau_e_err: number;
+  tau_e_planck_sigma: number;
+  x_hi_at_z6: number;
+  x_hi_at_z8: number;
+  x_hi_at_z10: number;
+  log10_rho_uv_z6: number;
+  log10_rho_uv_z12: number;
+  bright_z12_boost_dex: number;
+  t21_min_mk: number;
+  nu_min_mhz: number;
+  z_min_21cm: number;
+  t21_peak_emission_mk: number;
+  nu_peak_emission_mhz: number;
+  z_heating_transition: number;
+  z_lya_coupling: number;
+  chi2_xhi: number;
+  n_xhi_constraints: number;
+  chi2_uvlf_z12: number;
+  n_uvlf_z12_points: number;
+  chi2_tau_planck: number;
+  chi2_total: number;
+  history: ReionizationHistoryPoint[];
+  uvlf_slices: UvlfRedshiftSlice[];
+  global_21cm: Global21cmPoint[];
+  preset_comparison: PresetComparisonRow[];
+  elapsed_ms: number;
+}
+
+interface UvlfObsPoint {
+  z: number;
+  m_uv: number;
+  log10_phi: number;
+  err_lo: number;
+  err_hi: number;
+  survey: string;
+  reference: string;
+}
+
+interface XhiObsConstraint {
+  z: number;
+  x_hi: number;
+  err_lo: number;
+  err_hi: number;
+  is_upper_limit: boolean;
+  is_lower_limit: boolean;
+  probe: string;
+  reference: string;
+}
+
+interface Radio21cmExperiment {
+  id: string;
+  name: string;
+  nu_min_mhz: number;
+  nu_max_mhz: number;
+  noise_rms_mk: number;
+  status: string;
+  reference: string;
+}
+
+interface ReionizationBenchmarksBundle {
+  presets: Array<{ id: string; name: string; tagline: string }>;
+  planck18_tau_e: number;
+  planck18_tau_e_err: number;
+  uvlf_points: UvlfObsPoint[];
+  xhi_constraints: XhiObsConstraint[];
+  radio_experiments: Radio21cmExperiment[];
+}
+
+export interface ReionizationModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+
+interface PlotTheme {
+  isLight: boolean;
+  bg: string;
+  panelBg: string;
+  border: string;
+  grid: string;
+  text: string;
+  textSec: string;
+  textMuted: string;
+  accent: string;
+  cyan: string;
+  emerald: string;
+  rose: string;
+  violet: string;
+  orange: string;
+  amber: string;
+  teal: string;
+  slate: string;
+}
+
+function getPlotTheme(): PlotTheme {
+  const isLight = store.get().theme === 'light';
+  if (isLight) {
+    return {
+      isLight: true,
+      bg: '#f8f8f5',
+      panelBg: '#ffffff',
+      border: 'rgba(17, 19, 24, 0.22)',
+      grid: 'rgba(17, 19, 24, 0.10)',
+      text: '#111318',
+      textSec: '#2c313c',
+      textMuted: '#4b515e',
+      accent: '#9a6508',
+      cyan: '#0369a1',
+      emerald: '#15803d',
+      rose: '#be123c',
+      violet: '#6d28d9',
+      orange: '#c2410c',
+      amber: '#b45309',
+      teal: '#0f766e',
+      slate: '#475569',
+    };
+  }
+  return {
+    isLight: false,
+    bg: '#090b10',
+    panelBg: '#0d1017',
+    border: 'rgba(255, 255, 255, 0.16)',
+    grid: 'rgba(255, 255, 255, 0.08)',
+    text: '#f4f5f7',
+    textSec: '#c4cbd8',
+    textMuted: '#8d96a8',
+    accent: '#eab308',
+    cyan: '#38bdf8',
+    emerald: '#4ade80',
+    rose: '#fb7185',
+    violet: '#a78bfa',
+    orange: '#fb923c',
+    amber: '#f59e0b',
+    teal: '#2dd4bf',
+    slate: '#94a3b8',
+  };
+}
+
+function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+} | null {
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(240, Math.floor(rect.width || canvas.clientWidth || 500));
+  const h = Math.max(180, Math.floor(rect.height || canvas.clientHeight || 320));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+interface PresetDefaults {
+  uvlfModel: UvlfModelId;
+  fEsc: number;
+  logXiIon: number;
+  mLim: number;
+  cHii: number;
+  sigmaUv: number;
+  dustScale: number;
+  logFx: number;
+  fAlpha: number;
+}
+
+const PRESET_DEFAULTS: Record<ReionizationPresetId, PresetDefaults> = {
+  fiducial_jwst_planck: {
+    uvlfModel: 'schechter',
+    fEsc: 0.165,
+    logXiIon: 25.40,
+    mLim: -13.0,
+    cHii: 3.0,
+    sigmaUv: 0.45,
+    dustScale: 1.0,
+    logFx: 0.0,
+    fAlpha: 1.0,
+  },
+  bursty_fire_z12: {
+    uvlfModel: 'schechter',
+    fEsc: 0.155,
+    logXiIon: 25.40,
+    mLim: -13.0,
+    cHii: 3.0,
+    sigmaUv: 1.40,
+    dustScale: 0.85,
+    logFx: 0.08,
+    fAlpha: 1.15,
+  },
+  late_reionization_thesan: {
+    uvlfModel: 'double_power_law',
+    fEsc: 0.155,
+    logXiIon: 25.35,
+    mLim: -13.5,
+    cHii: 3.4,
+    sigmaUv: 0.55,
+    dustScale: 1.0,
+    logFx: -0.07,
+    fAlpha: 0.90,
+  },
+  early_high_fesc: {
+    uvlfModel: 'schechter',
+    fEsc: 0.29,
+    logXiIon: 25.50,
+    mLim: -12.5,
+    cHii: 2.6,
+    sigmaUv: 0.65,
+    dustScale: 0.80,
+    logFx: 0.16,
+    fAlpha: 1.30,
+  },
+  cold_igm_low_fx: {
+    uvlfModel: 'schechter',
+    fEsc: 0.165,
+    logXiIon: 25.40,
+    mLim: -13.0,
+    cHii: 3.0,
+    sigmaUv: 0.45,
+    dustScale: 1.0,
+    logFx: -1.30,
+    fAlpha: 1.0,
+  },
+};
+
+function formatPresetNameHtml(raw: string): string {
+  return escapeHtml(raw)
+    .replace(/f_esc/g, '<i>f</i><sub>esc</sub>')
+    .replace(/tau_e/g, '<i>τ</i><sub>e</sub>')
+    .replace(/sigma_UV/g, '<i>σ</i><sub>UV</sub>');
+}
+
+function formatProbeHtml(raw: string): string {
+  return escapeHtml(raw)
+    .replace(/Ly-alpha/g, 'Lyα')
+    .replace(/x_HI/g, '<i>x</i><sub>HI</sub>');
+}
+
+export class ReionizationModal {
+  readonly el: HTMLElement;
+  private openFlag = false;
+  private activeTab: ReionizationTabId = 'history';
+
+  private preset: ReionizationPresetId = 'fiducial_jwst_planck';
+  private uvlfModel: UvlfModelId = 'schechter';
+  private fEsc = 0.165;
+  private logXiIon = 25.40;
+  private mLim = -13.0;
+  private cHii = 3.0;
+  private sigmaUv = 0.45;
+  private dustScale = 1.0;
+  private logFx = 0.0;
+  private fAlpha = 1.0;
+
+  private showObsData = true;
+  private showSmoothBaseline = true;
+  private showRadioFloors = true;
+
+  private data: ReionizationResult | null = null;
+  private benchmarks: ReionizationBenchmarksBundle | null = null;
+  private fetchTimer: number | null = null;
+  private reqSeq = 0;
+
+  private statusEl!: HTMLElement;
+  private presetSelect!: HTMLSelectElement;
+  private uvlfModelSelect!: HTMLSelectElement;
+  private kpiStripEl!: HTMLElement;
+  private presetTableBodyEl!: HTMLElement;
+  private xhiTableBodyEl!: HTMLElement;
+  private radioTableBodyEl!: HTMLElement;
+
+  private xhiCanvas!: HTMLCanvasElement;
+  private budgetCanvas!: HTMLCanvasElement;
+  private tauCanvas!: HTMLCanvasElement;
+  private uvlfCanvas!: HTMLCanvasElement;
+  private rhoUvCanvas!: HTMLCanvasElement;
+  private signal21Canvas!: HTMLCanvasElement;
+  private thermalCanvas!: HTMLCanvasElement;
+
+  private resizeObserver: ResizeObserver | null = null;
+
+  constructor(private opts: ReionizationModalOptions = {}) {
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop reion-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
+    this.renderShell();
+    this.bindEvents();
+
+    store.subscribe((_state, changed) => {
+      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.redrawActiveTab();
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
+  open(tab?: ReionizationTabId): void {
+    if (tab) this.activeTab = tab;
+    this.openFlag = true;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    uisfx.play('popover-open');
+    this.syncTabButtons();
+    if (!this.data || !this.benchmarks) {
+      void this.refreshAll(true);
+    } else {
+      requestAnimationFrame(() => this.redrawActiveTab());
+    }
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openFlag) return;
+    this.openFlag = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="reion-card" role="dialog" aria-modal="true" aria-label="Cosmic Dawn, JWST UVLF and Reionization Lab" tabindex="-1">
+        <header class="reion-header">
+          <div class="reion-header-left">
+            <span class="reion-header-icon" aria-hidden="true">${iconSvg('morph-web', 14)}</span>
+            <h2 class="reion-title">Cosmic Dawn, JWST UVLF &amp; Reionization Lab</h2>
+            <span class="reion-status mono" data-slot="status">Ready</span>
+          </div>
+          <div class="reion-header-controls">
+            <label class="reion-select-wrap" data-tip-title="Reionization &amp; Cosmic Dawn Preset" data-tip="Switch between 5 physically calibrated reionization &amp; 21 cm scenarios spanning Planck18 fiducial, FIRE-2 bursty UV stochasticity, THESAN late EoR, early high escape fraction, and cold low-X-ray IGM.">
+              <span class="reion-ctrl-label">Preset</span>
+              <select class="reion-select" data-slot="preset-select" aria-label="Reionization Preset">
+                <option value="fiducial_jwst_planck">JWST + Planck18 Fiducial</option>
+                <option value="bursty_fire_z12">FIRE-2 Bursty UV (z &gt; 10)</option>
+                <option value="late_reionization_thesan">THESAN Late &amp; Rapid EoR</option>
+                <option value="early_high_fesc">Early High Escape Fraction</option>
+                <option value="cold_igm_low_fx">Cold IGM / Weak X-Ray (21 cm)</option>
+              </select>
+            </label>
+            <label class="reion-select-wrap" data-tip-title="High-z UVLF Functional Form" data-tip="Compare Schechter exponential bright-end cutoff against Double-Power-Law (DPL) galaxy luminosity functions.">
+              <span class="reion-ctrl-label">UVLF</span>
+              <select class="reion-select" data-slot="uvlf-select" aria-label="UVLF Functional Model">
+                <option value="schechter">Schechter</option>
+                <option value="double_power_law">Double Power Law</option>
+              </select>
+            </label>
+            <button type="button" class="reion-btn" data-action="export-csv" data-tip-title="Export History CSV" data-tip="Download RFC-4180 CSV of z=4-20 reionization history, UV luminosity density, SFRD, ionizing emissivity, and cumulative CMB optical depth.">CSV</button>
+            <button type="button" class="reion-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summarizing active model and all 5 presets against Planck18 and 21 cm milestones.">ApJ TeX</button>
+            <button type="button" class="reion-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download 10 verified ADS BibTeX citations (Madau+99, Robertson+15/24, Planck 2020, Bouwens+21, Harikane+23, Furlanetto+06, Pritchard &amp; Loeb 2012, Kannan+22, Sun+23).">BibTeX</button>
+            <button type="button" class="reion-close-btn" data-action="close" aria-label="Close Cosmic Dawn and Reionization Lab">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </header>
+
+        <nav class="reion-tabs" role="tablist" aria-label="Cosmic Dawn and Reionization Views">
+          <button type="button" class="reion-tab-btn active" role="tab" aria-selected="true" data-tab="history">
+            1. Reionization&nbsp;<i>x</i><sub>HI</sub>(<i>z</i>)&nbsp;&amp; Planck&nbsp;<i>τ</i><sub>e</sub>
+          </button>
+          <button type="button" class="reion-tab-btn" role="tab" aria-selected="false" data-tab="uvlf">
+            2. JWST High-<i>z</i>&nbsp;UV Luminosity Function
+          </button>
+          <button type="button" class="reion-tab-btn" role="tab" aria-selected="false" data-tab="signal21">
+            3. 21 cm Global Signal&nbsp;<i>δT</i><sub>b</sub>(<i>ν</i>)
+          </button>
+          <button type="button" class="reion-tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+            4. Survey Benchmarks &amp; Model Budget
+          </button>
+        </nav>
+
+        <div class="reion-body">
+          <aside class="reion-sidebar" aria-label="Reionization and Cosmic Dawn Physics Controls">
+            <div class="reion-section-head">Ionizing Photon Budget</div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>Escape Fraction <i>f</i><sub>esc</sub></span>
+                <span class="mono" data-val="fesc">0.165</span>
+              </div>
+              <input type="range" data-slider="fesc" min="0.03" max="0.50" step="0.005" value="0.165" aria-label="Ionizing escape fraction f_esc" />
+            </div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>Ionizing Efficiency log<sub>10</sub> <i>ξ</i><sub>ion</sub></span>
+                <span class="mono" data-val="xi">25.40</span>
+              </div>
+              <input type="range" data-slider="xi" min="24.80" max="26.00" step="0.02" value="25.40" aria-label="Log10 ionizing photon production efficiency xi_ion" />
+            </div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>Faint Limit <i>M</i><sub>UV,lim</sub></span>
+                <span class="mono" data-val="mlim">−13.0</span>
+              </div>
+              <input type="range" data-slider="mlim" min="-18.0" max="-11.0" step="0.5" value="-13.0" aria-label="Limiting faint UV magnitude" />
+            </div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>IGM Clumping <i>C</i><sub>HII</sub>(<i>z</i>=6)</span>
+                <span class="mono" data-val="chii">3.0</span>
+              </div>
+              <input type="range" data-slider="chii" min="1.0" max="8.0" step="0.2" value="3.0" aria-label="IGM clumping factor C_HII at z=6" />
+            </div>
+
+            <div class="reion-section-head">JWST UVLF &amp; Burstiness</div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>UV Stochasticity <i>σ</i><sub>UV</sub></span>
+                <span class="mono" data-val="sigmauv">0.45 mag</span>
+              </div>
+              <input type="range" data-slider="sigmauv" min="0.00" max="1.80" step="0.05" value="0.45" aria-label="Bursty star formation UV magnitude scatter sigma_UV" />
+            </div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>UV Dust <i>A</i><sub>UV</sub> Scale</span>
+                <span class="mono" data-val="dust">1.00×</span>
+              </div>
+              <input type="range" data-slider="dust" min="0.00" max="1.80" step="0.05" value="1.00" aria-label="Meurer IRX-beta dust attenuation scale" />
+            </div>
+
+            <div class="reion-section-head">Cosmic Dawn 21 cm Heating</div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>X-Ray Heating <i>f</i><sub>X</sub></span>
+                <span class="mono" data-val="fx">1.00</span>
+              </div>
+              <input type="range" data-slider="fx" min="-1.50" max="1.00" step="0.05" value="0.00" aria-label="Log10 X-ray heating efficiency f_X" />
+            </div>
+
+            <div class="reion-slider-row">
+              <div class="reion-slider-head">
+                <span>Lyα Coupling <i>f</i><sub>α</sub></span>
+                <span class="mono" data-val="falpha">1.00</span>
+              </div>
+              <input type="range" data-slider="falpha" min="0.20" max="3.00" step="0.05" value="1.00" aria-label="Wouthuysen-Field Ly-alpha coupling efficiency f_alpha" />
+            </div>
+
+            <div class="reion-section-head">Plot Overlays</div>
+            <div class="reion-toggles">
+              <label class="reion-check">
+                <input type="checkbox" data-toggle="obs" checked />
+                <span>JWST / HST / QSO Data</span>
+              </label>
+              <label class="reion-check">
+                <input type="checkbox" data-toggle="smooth" checked />
+                <span>Smooth Baseline (<i>σ</i><sub>UV</sub> = 0)</span>
+              </label>
+              <label class="reion-check">
+                <input type="checkbox" data-toggle="radio" checked />
+                <span>21 cm Sensitivity Floors</span>
+              </label>
+            </div>
+
+            <div class="reion-physics-box">
+              <div class="reion-physics-title">Core Physics</div>
+              <div class="reion-physics-line">d<i>Q</i><sub>HII</sub>/d<i>t</i> = <i>ṅ</i><sub>ion</sub>/⟨<i>n</i><sub>H</sub>⟩ − <i>Q</i><sub>HII</sub>/<i>t</i><sub>rec</sub></div>
+              <div class="reion-physics-line"><i>ṅ</i><sub>ion</sub> = <i>f</i><sub>esc</sub> <i>ξ</i><sub>ion</sub> <i>ρ</i><sub>UV</sub>(<i>z</i>)</div>
+              <div class="reion-physics-line">Planck18: <i>τ</i><sub>e</sub> = 0.054 ± 0.007</div>
+            </div>
+          </aside>
+
+          <main class="reion-main">
+            <section class="reion-kpi-strip" data-slot="kpi-strip" aria-label="Reionization and Cosmic Dawn Metrics"></section>
+
+            <!-- Tab 1: Reionization History & Planck tau_e -->
+            <section class="reion-panel active" data-panel="history">
+              <div class="reion-grid-2">
+                <div class="reion-canvas-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">Neutral Fraction <i>x</i><sub>HI</sub>(<i>z</i>) vs. QSO / JWST / Lyα Constraints</span>
+                    <span class="reion-badge mono" data-slot="badge-xhi">z = 4.5–16</span>
+                  </div>
+                  <div class="reion-canvas-wrap reion-tall-wrap">
+                    <canvas class="reion-canvas" data-canvas="xhi"></canvas>
+                  </div>
+                </div>
+
+                <div class="reion-stack-col">
+                  <div class="reion-canvas-card">
+                    <div class="reion-card-head">
+                      <span class="reion-card-title">Ionizing Emissivity <i>ṅ</i><sub>ion</sub>(<i>z</i>) vs. Recombination Rate</span>
+                      <span class="reion-badge mono" data-slot="badge-budget">Madau+99 ODE</span>
+                    </div>
+                    <div class="reion-canvas-wrap reion-half-wrap">
+                      <canvas class="reion-canvas" data-canvas="budget"></canvas>
+                    </div>
+                  </div>
+
+                  <div class="reion-canvas-card">
+                    <div class="reion-card-head">
+                      <span class="reion-card-title">Cumulative CMB Optical Depth <i>τ</i><sub>e</sub>(&lt;<i>z</i>) vs. Planck 2018</span>
+                      <span class="reion-badge mono" data-slot="badge-tau">τ = 0.054 ± 0.007</span>
+                    </div>
+                    <div class="reion-canvas-wrap reion-half-wrap">
+                      <canvas class="reion-canvas" data-canvas="tau"></canvas>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Tab 2: JWST High-z UVLF & Cosmic SFRD -->
+            <section class="reion-panel" data-panel="uvlf">
+              <div class="reion-grid-2">
+                <div class="reion-canvas-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">High-<i>z</i> UV Luminosity Function log<sub>10</sub> <i>Φ</i>(<i>M</i><sub>UV</sub>, <i>z</i>) vs. JWST / HST</span>
+                    <span class="reion-badge mono" data-slot="badge-uvlf">z = 6, 8, 10, 12</span>
+                  </div>
+                  <div class="reion-canvas-wrap reion-tall-wrap">
+                    <canvas class="reion-canvas" data-canvas="uvlf"></canvas>
+                  </div>
+                </div>
+
+                <div class="reion-canvas-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">Cosmic UV Density log<sub>10</sub> <i>ρ</i><sub>UV</sub>(<i>z</i>) &amp; SFRD(<i>z</i>)</span>
+                    <span class="reion-badge mono" data-slot="badge-rhouv">Madau &amp; Dickinson 14</span>
+                  </div>
+                  <div class="reion-canvas-wrap reion-tall-wrap">
+                    <canvas class="reion-canvas" data-canvas="rhouv"></canvas>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Tab 3: 21 cm Global Signal & Thermal History -->
+            <section class="reion-panel" data-panel="signal21">
+              <div class="reion-grid-2">
+                <div class="reion-canvas-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">21 cm Global Signal <i>δT</i><sub>b</sub>(<i>ν</i>) &amp; Radio Sensitivity Floors</span>
+                    <span class="reion-badge mono" data-slot="badge-21cm">40–220 MHz</span>
+                  </div>
+                  <div class="reion-canvas-wrap reion-tall-wrap">
+                    <canvas class="reion-canvas" data-canvas="signal21"></canvas>
+                  </div>
+                </div>
+
+                <div class="reion-canvas-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">Cosmic Dawn Thermal State <i>T</i><sub>γ</sub>(<i>z</i>), <i>T</i><sub>K</sub>(<i>z</i>) &amp; <i>T</i><sub>S</sub>(<i>z</i>)</span>
+                    <span class="reion-badge mono" data-slot="badge-thermal">Wouthuysen–Field + X-Ray</span>
+                  </div>
+                  <div class="reion-canvas-wrap reion-tall-wrap">
+                    <canvas class="reion-canvas" data-canvas="thermal"></canvas>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Tab 4: Survey Benchmarks & Model Budget -->
+            <section class="reion-panel" data-panel="benchmarks">
+              <div class="reion-table-card">
+                <div class="reion-card-head">
+                  <span class="reion-card-title">5-Preset Cosmic Dawn &amp; Reionization Scorecard (Click Row to Load)</span>
+                  <span class="reion-badge mono">Planck18 + JWST + QSO</span>
+                </div>
+                <div class="reion-table-scroll">
+                  <table class="reion-table">
+                    <thead>
+                      <tr>
+                        <th>Preset Scenario</th>
+                        <th>UVLF</th>
+                        <th><i>f</i><sub>esc</sub></th>
+                        <th>log<sub>10</sub> <i>ξ</i><sub>ion</sub></th>
+                        <th><i>σ</i><sub>UV</sub></th>
+                        <th><i>f</i><sub>X</sub></th>
+                        <th><i>z</i><sub>50</sub></th>
+                        <th>Δ<i>z</i></th>
+                        <th><i>τ</i><sub>e</sub></th>
+                        <th>Planck σ</th>
+                        <th><i>δT</i><sub>b,min</sub></th>
+                        <th><i>χ</i><sup>2</sup><sub>tot</sub></th>
+                      </tr>
+                    </thead>
+                    <tbody data-slot="preset-table"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="reion-grid-2">
+                <div class="reion-table-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">Observational <i>x</i><sub>HI</sub>(<i>z</i>) Constraints vs. Active Model</span>
+                    <span class="reion-badge mono" data-slot="badge-chi2">10 Benchmarks</span>
+                  </div>
+                  <div class="reion-table-scroll">
+                    <table class="reion-table">
+                      <thead>
+                        <tr>
+                          <th><i>z</i></th>
+                          <th>Observational Probe</th>
+                          <th>Obs. <i>x</i><sub>HI</sub></th>
+                          <th>Model <i>x</i><sub>HI</sub></th>
+                          <th>Ref.</th>
+                        </tr>
+                      </thead>
+                      <tbody data-slot="xhi-table"></tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="reion-table-card">
+                  <div class="reion-card-head">
+                    <span class="reion-card-title">21 cm Global Signal Experiments &amp; Thermal Noise Floors</span>
+                    <span class="reion-badge mono">40–200 MHz</span>
+                  </div>
+                  <div class="reion-table-scroll">
+                    <table class="reion-table">
+                      <thead>
+                        <tr>
+                          <th>Experiment</th>
+                          <th>Band (MHz)</th>
+                          <th>RMS (mK)</th>
+                          <th>Status</th>
+                          <th>Ref.</th>
+                        </tr>
+                      </thead>
+                      <tbody data-slot="radio-table"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+    `;
+
+    this.statusEl = this.el.querySelector('[data-slot="status"]') as HTMLElement;
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]') as HTMLSelectElement;
+    this.uvlfModelSelect = this.el.querySelector('[data-slot="uvlf-select"]') as HTMLSelectElement;
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]') as HTMLElement;
+    this.presetTableBodyEl = this.el.querySelector('[data-slot="preset-table"]') as HTMLElement;
+    this.xhiTableBodyEl = this.el.querySelector('[data-slot="xhi-table"]') as HTMLElement;
+    this.radioTableBodyEl = this.el.querySelector('[data-slot="radio-table"]') as HTMLElement;
+
+    this.xhiCanvas = this.el.querySelector('[data-canvas="xhi"]') as HTMLCanvasElement;
+    this.budgetCanvas = this.el.querySelector('[data-canvas="budget"]') as HTMLCanvasElement;
+    this.tauCanvas = this.el.querySelector('[data-canvas="tau"]') as HTMLCanvasElement;
+    this.uvlfCanvas = this.el.querySelector('[data-canvas="uvlf"]') as HTMLCanvasElement;
+    this.rhoUvCanvas = this.el.querySelector('[data-canvas="rhouv"]') as HTMLCanvasElement;
+    this.signal21Canvas = this.el.querySelector('[data-canvas="signal21"]') as HTMLCanvasElement;
+    this.thermalCanvas = this.el.querySelector('[data-canvas="thermal"]') as HTMLCanvasElement;
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) this.close();
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el
+      .querySelector('[data-action="export-csv"]')
+      ?.addEventListener('click', () => void this.handleExport('csv'));
+    this.el
+      .querySelector('[data-action="export-latex"]')
+      ?.addEventListener('click', () => void this.handleExport('latex'));
+    this.el
+      .querySelector('[data-action="export-bibtex"]')
+      ?.addEventListener('click', () => void this.handleExport('bibtex'));
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab as ReionizationTabId | undefined;
+        if (!tab || tab === this.activeTab) return;
+        this.activeTab = tab;
+        uisfx.play('select');
+        this.syncTabButtons();
+        requestAnimationFrame(() => this.redrawActiveTab());
+      });
+    });
+
+    this.presetSelect.addEventListener('change', () => {
+      const val = this.presetSelect.value as ReionizationPresetId;
+      this.applyPresetDefaults(val);
+      this.scheduleFetch(true);
+    });
+
+    this.uvlfModelSelect.addEventListener('change', () => {
+      this.uvlfModel = this.uvlfModelSelect.value as UvlfModelId;
+      this.scheduleFetch(true);
+    });
+
+    const bindSlider = (key: string, setter: (v: number) => void, fmt: (v: number) => string) => {
+      const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
+      const valEl = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      if (!input || !valEl) return;
+      input.addEventListener('input', () => {
+        const v = Number(input.value);
+        setter(v);
+        valEl.textContent = fmt(v);
+        this.scheduleFetch(false);
+      });
+    };
+
+    bindSlider('fesc', (v) => (this.fEsc = v), (v) => v.toFixed(3));
+    bindSlider('xi', (v) => (this.logXiIon = v), (v) => v.toFixed(2));
+    bindSlider('mlim', (v) => (this.mLim = v), (v) => `−${Math.abs(v).toFixed(1)}`);
+    bindSlider('chii', (v) => (this.cHii = v), (v) => v.toFixed(1));
+    bindSlider('sigmauv', (v) => (this.sigmaUv = v), (v) => `${v.toFixed(2)} mag`);
+    bindSlider('dust', (v) => (this.dustScale = v), (v) => `${v.toFixed(2)}×`);
+    bindSlider('fx', (v) => (this.logFx = v), (v) => Math.pow(10, v).toFixed(2));
+    bindSlider('falpha', (v) => (this.fAlpha = v), (v) => v.toFixed(2));
+
+    const bindToggle = (key: string, setter: (checked: boolean) => void) => {
+      const el = this.el.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`);
+      if (!el) return;
+      el.addEventListener('change', () => {
+        setter(el.checked);
+        this.redrawActiveTab();
+      });
+    };
+    bindToggle('obs', (c) => (this.showObsData = c));
+    bindToggle('smooth', (c) => (this.showSmoothBaseline = c));
+    bindToggle('radio', (c) => (this.showRadioFloors = c));
+
+    const card = this.el.querySelector('.reion-card');
+    if (card && typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.openFlag) this.redrawActiveTab();
+      });
+      this.resizeObserver.observe(card);
+    }
+  }
+
+  private applyPresetDefaults(presetId: ReionizationPresetId): void {
+    this.preset = presetId;
+    this.presetSelect.value = presetId;
+    const d = PRESET_DEFAULTS[presetId];
+    if (!d) return;
+    this.uvlfModel = d.uvlfModel;
+    this.uvlfModelSelect.value = d.uvlfModel;
+    this.fEsc = d.fEsc;
+    this.logXiIon = d.logXiIon;
+    this.mLim = d.mLim;
+    this.cHii = d.cHii;
+    this.sigmaUv = d.sigmaUv;
+    this.dustScale = d.dustScale;
+    this.logFx = d.logFx;
+    this.fAlpha = d.fAlpha;
+
+    const setS = (key: string, val: number, text: string) => {
+      const inp = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
+      const lbl = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      if (inp) inp.value = String(val);
+      if (lbl) lbl.textContent = text;
+    };
+    setS('fesc', this.fEsc, this.fEsc.toFixed(3));
+    setS('xi', this.logXiIon, this.logXiIon.toFixed(2));
+    setS('mlim', this.mLim, `−${Math.abs(this.mLim).toFixed(1)}`);
+    setS('chii', this.cHii, this.cHii.toFixed(1));
+    setS('sigmauv', this.sigmaUv, `${this.sigmaUv.toFixed(2)} mag`);
+    setS('dust', this.dustScale, `${this.dustScale.toFixed(2)}×`);
+    setS('fx', this.logFx, Math.pow(10, this.logFx).toFixed(2));
+    setS('falpha', this.fAlpha, this.fAlpha.toFixed(2));
+  }
+
+  private syncTabButtons(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      const active = btn.dataset.tab === this.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
+      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+    });
+  }
+
+  private buildRequestPayload(): Record<string, unknown> {
+    return {
+      preset: this.preset,
+      uvlf_model: this.uvlfModel,
+      f_esc: this.fEsc,
+      log10_xi_ion: this.logXiIon,
+      m_uv_lim: this.mLim,
+      c_hii_z6: this.cHii,
+      sigma_uv: this.sigmaUv,
+      dust_scale: this.dustScale,
+      f_x: Math.pow(10, this.logFx),
+      f_alpha: this.fAlpha,
+    };
+  }
+
+  private scheduleFetch(immediate: boolean): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    if (immediate) {
+      void this.refreshAll(false);
+    } else {
+      this.fetchTimer = window.setTimeout(() => {
+        this.fetchTimer = null;
+        void this.refreshAll(false);
+      }, 95);
+    }
+  }
+
+  private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    const seq = ++this.reqSeq;
+    this.statusEl.textContent = 'Solving ODE...';
+    try {
+      const tasks: Array<Promise<unknown>> = [
+        fetch(`${API_BASE}/api/reionization/analyze`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(this.buildRequestPayload()),
+        }).then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        }),
+      ];
+
+      if (loadBenchmarks || !this.benchmarks) {
+        tasks.push(
+          fetch(`${API_BASE}/api/reionization/benchmarks`).then((r) => {
+            if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
+            return r.json();
+          }),
+        );
+      }
+
+      const [analysisRes, bmRes] = await Promise.all(tasks);
+      if (seq !== this.reqSeq) return;
+      this.data = analysisRes as ReionizationResult;
+      if (bmRes) this.benchmarks = bmRes as ReionizationBenchmarksBundle;
+
+      this.statusEl.textContent = `${this.data.elapsed_ms.toFixed(1)} ms`;
+      this.renderKpis();
+      this.renderTables();
+      this.redrawActiveTab();
+    } catch (err) {
+      if (seq !== this.reqSeq) return;
+      this.statusEl.textContent = 'Error';
+      this.opts.onNotify?.('Reionization solver error', String(err));
+    }
+  }
+
+  private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/reionization/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ format, params: this.buildRequestPayload() }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const payload = (await resp.json()) as { filename: string; content: string };
+      downloadTextFile(payload.filename, payload.content);
+      this.opts.onNotify?.(`Exported ${payload.filename}`, `Cosmic Dawn & Reionization ${format.toUpperCase()}`);
+    } catch (err) {
+      this.opts.onNotify?.('Export failed', String(err));
+    }
+  }
+
+  private renderKpis(): void {
+    const d = this.data;
+    if (!d) return;
+    const planckSign = d.tau_e_planck_sigma >= 0 ? '+' : '−';
+    const planckTone = Math.abs(d.tau_e_planck_sigma) <= 1.2 ? 'reion-kpi-good' : 'reion-kpi-warn';
+    const t21Sign = d.t21_min_mk < 0 ? '−' : '+';
+
+    this.kpiStripEl.innerHTML = `
+      <div class="reion-kpi reion-kpi-accent">
+        <span class="reion-kpi-label">Midpoint <i>z</i><sub>50</sub></span>
+        <span class="reion-kpi-val mono">${d.z_50.toFixed(2)}</span>
+        <span class="reion-kpi-sub">Δ<i>z</i> = ${d.delta_z_25_75.toFixed(2)} | <i>z</i><sub>end</sub> = ${d.z_end_99.toFixed(2)}</span>
+      </div>
+      <div class="reion-kpi ${planckTone}">
+        <span class="reion-kpi-label">CMB <i>τ</i><sub>e</sub> (Planck18)</span>
+        <span class="reion-kpi-val mono">${d.tau_e.toFixed(4)}</span>
+        <span class="reion-kpi-sub">${planckSign}${Math.abs(d.tau_e_planck_sigma).toFixed(2)}σ vs 0.054 ± 0.007</span>
+      </div>
+      <div class="reion-kpi">
+        <span class="reion-kpi-label">Neutral <i>x</i><sub>HI</sub>(<i>z</i> = 6)</span>
+        <span class="reion-kpi-val mono">${d.x_hi_at_z6.toFixed(3)}</span>
+        <span class="reion-kpi-sub"><i>z</i>=8: ${d.x_hi_at_z8.toFixed(2)} | <i>z</i>=10: ${d.x_hi_at_z10.toFixed(2)}</span>
+      </div>
+      <div class="reion-kpi">
+        <span class="reion-kpi-label">UV Density (<i>z</i> = 12)</span>
+        <span class="reion-kpi-val mono">${d.log10_rho_uv_z12.toFixed(2)}</span>
+        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub> | +${Math.max(0, d.bright_z12_boost_dex).toFixed(2)} dex bursty</span>
+      </div>
+      <div class="reion-kpi">
+        <span class="reion-kpi-label">21 cm Trough <i>δT</i><sub>b,min</sub></span>
+        <span class="reion-kpi-val mono">${t21Sign}${Math.abs(d.t21_min_mk).toFixed(1)} mK</span>
+        <span class="reion-kpi-sub"><i>ν</i> = ${d.nu_min_mhz.toFixed(0)} MHz (<i>z</i> = ${d.z_min_21cm.toFixed(1)})</span>
+      </div>
+      <div class="reion-kpi">
+        <span class="reion-kpi-label">Obs. Scorecard <i>χ</i><sup>2</sup></span>
+        <span class="reion-kpi-val mono">${d.chi2_total.toFixed(1)}</span>
+        <span class="reion-kpi-sub"><i>x</i><sub>HI</sub> ${d.chi2_xhi.toFixed(1)} | UVLF ${d.chi2_uvlf_z12.toFixed(1)}</span>
+      </div>
+    `;
+
+    const badgeXhi = this.el.querySelector('[data-slot="badge-xhi"]');
+    if (badgeXhi) badgeXhi.innerHTML = `<i>z</i><sub>50</sub> = ${d.z_50.toFixed(2)} | Δ<i>z</i> = ${d.delta_z_25_75.toFixed(2)}`;
+    const badgeTau = this.el.querySelector('[data-slot="badge-tau"]');
+    if (badgeTau) badgeTau.innerHTML = `<i>τ</i><sub>e</sub> = ${d.tau_e.toFixed(4)} (${planckSign}${Math.abs(d.tau_e_planck_sigma).toFixed(2)}σ)`;
+    const badgeUvlf = this.el.querySelector('[data-slot="badge-uvlf"]');
+    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${d.sigma_uv.toFixed(2)} mag | +${Math.max(0, d.bright_z12_boost_dex).toFixed(2)} dex`;
+    const badge21 = this.el.querySelector('[data-slot="badge-21cm"]');
+    if (badge21) badge21.innerHTML = `${t21Sign}${Math.abs(d.t21_min_mk).toFixed(1)} mK @ ${d.nu_min_mhz.toFixed(0)} MHz`;
+  }
+
+  private renderTables(): void {
+    const d = this.data;
+    const bm = this.benchmarks;
+    if (!d) return;
+
+    this.presetTableBodyEl.innerHTML = d.preset_comparison
+      .map((row) => {
+        const isCurrent = row.preset_id === d.preset_id;
+        const pSign = row.tau_planck_sigma >= 0 ? '+' : '−';
+        const sigClass = Math.abs(row.tau_planck_sigma) <= 1.2 ? 'reion-sig-good' : 'reion-sig-warn';
+        const uvlfTag = row.uvlf_model_id === 'double_power_law' ? 'DPL' : 'Schechter';
+        return `
+          <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(row.preset_id)}">
+            <td><strong>${formatPresetNameHtml(row.preset_name)}</strong></td>
+            <td class="mono">${uvlfTag}</td>
+            <td class="mono">${row.f_esc.toFixed(3)}</td>
+            <td class="mono">${row.log10_xi_ion.toFixed(2)}</td>
+            <td class="mono">${row.sigma_uv.toFixed(2)}</td>
+            <td class="mono">${row.f_x.toFixed(2)}</td>
+            <td class="mono"><strong>${row.z_50.toFixed(2)}</strong></td>
+            <td class="mono">${row.delta_z.toFixed(2)}</td>
+            <td class="mono">${row.tau_e.toFixed(4)}</td>
+            <td class="mono ${sigClass}"><strong>${pSign}${Math.abs(row.tau_planck_sigma).toFixed(2)}σ</strong></td>
+            <td class="mono">−${Math.abs(row.t21_min_mk).toFixed(0)} mK</td>
+            <td class="mono">${row.chi2_total.toFixed(1)}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    this.presetTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-pick-preset]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const pid = tr.dataset.pickPreset as ReionizationPresetId | undefined;
+        if (!pid) return;
+        this.applyPresetDefaults(pid);
+        this.scheduleFetch(true);
+      });
+    });
+
+    if (bm) {
+      const interpXhi = (zq: number): number => {
+        const h = d.history;
+        if (!h.length) return 0;
+        if (zq <= h[0].z) return h[0].x_hi;
+        if (zq >= h[h.length - 1].z) return h[h.length - 1].x_hi;
+        for (let i = 0; i < h.length - 1; i++) {
+          if (zq >= h[i].z && zq <= h[i + 1].z) {
+            const f = (zq - h[i].z) / Math.max(1e-9, h[i + 1].z - h[i].z);
+            return h[i].x_hi + f * (h[i + 1].x_hi - h[i].x_hi);
+          }
+        }
+        return h[0].x_hi;
+      };
+
+      this.xhiTableBodyEl.innerHTML = bm.xhi_constraints
+        .map((c) => {
+          const obsStr = c.is_upper_limit
+            ? `&lt; ${c.x_hi.toFixed(2)}`
+            : c.is_lower_limit
+              ? `&gt; ${c.x_hi.toFixed(2)}`
+              : `${c.x_hi.toFixed(2)} (+${c.err_hi.toFixed(2)}/−${c.err_lo.toFixed(2)})`;
+          const pred = interpXhi(c.z);
+          return `
+            <tr>
+              <td class="mono"><strong>${c.z.toFixed(2)}</strong></td>
+              <td>${formatProbeHtml(c.probe)}</td>
+              <td class="mono">${obsStr}</td>
+              <td class="mono"><strong>${pred.toFixed(3)}</strong></td>
+              <td>${escapeHtml(c.reference)}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      this.radioTableBodyEl.innerHTML = bm.radio_experiments
+        .map((exp) => `
+          <tr>
+            <td><strong>${escapeHtml(exp.name)}</strong></td>
+            <td class="mono">${exp.nu_min_mhz.toFixed(0)}–${exp.nu_max_mhz.toFixed(0)}</td>
+            <td class="mono"><strong>${exp.noise_rms_mk.toFixed(0)} mK</strong></td>
+            <td>${escapeHtml(exp.status)}</td>
+            <td>${escapeHtml(exp.reference)}</td>
+          </tr>
+        `)
+        .join('');
+    }
+  }
+
+  private redrawActiveTab(): void {
+    if (!this.data) return;
+    if (this.activeTab === 'history') {
+      this.drawXhiPlot();
+      this.drawBudgetPlot();
+      this.drawTauPlot();
+    } else if (this.activeTab === 'uvlf') {
+      this.drawUvlfPlot();
+      this.drawRhoUvPlot();
+    } else if (this.activeTab === 'signal21') {
+      this.drawSignal21Plot();
+      this.drawThermalPlot();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 1 Left: x_HI(z) vs. Observational Constraints
+  // -------------------------------------------------------------------------
+  private drawXhiPlot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.xhiCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 20;
+    const padT = 26;
+    const padB = 42;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const zMin = 4.5;
+    const zMax = 15.5;
+    const xOf = (z: number) => padL + ((z - zMin) / (zMax - zMin)) * pw;
+    const yOf = (xhi: number) => padT + (1.0 - xhi) * ph;
+
+    // Grid
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let z = 5; z <= 15; z += 1) {
+      const gx = xOf(z);
+      ctx.beginPath();
+      ctx.moveTo(gx, padT);
+      ctx.lineTo(gx, padT + ph);
+      ctx.stroke();
+    }
+    for (let v = 0; v <= 1.001; v += 0.2) {
+      const gy = yOf(v);
+      ctx.beginPath();
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(padL + pw, gy);
+      ctx.stroke();
+    }
+
+    // Shaded z_75..z_25 transition band (50% central reionization phase)
+    const xLate = xOf(Math.max(zMin, Math.min(zMax, d.z_75)));
+    const xEarly = xOf(Math.max(zMin, Math.min(zMax, d.z_25)));
+    ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.11)' : 'rgba(56, 189, 248, 0.12)';
+    ctx.fillRect(Math.min(xLate, xEarly), padT, Math.abs(xEarly - xLate), ph);
+
+    // Midpoint z_50 vertical dashed line
+    const x50 = xOf(Math.max(zMin, Math.min(zMax, d.z_50)));
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = t.accent;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(x50, padT);
+    ctx.lineTo(x50, padT + ph);
+    ctx.stroke();
+    ctx.restore();
+
+    drawMathText(ctx, `z_50 = ${d.z_50.toFixed(2)}`, Math.min(x50 + 6, padL + pw - 74), padT + 14, {
+      font: `600 11px ${UI_SANS}`,
+      color: t.accent,
+      align: 'left',
+    });
+
+    // Model curve x_HI(z)
+    ctx.beginPath();
+    let started = false;
+    for (const pt of d.history) {
+      if (pt.z < zMin - 0.1 || pt.z > zMax + 0.1) continue;
+      const px = xOf(Math.max(zMin, Math.min(zMax, pt.z)));
+      const py = yOf(pt.x_hi);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.strokeStyle = t.cyan;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+
+    // Observational constraints
+    if (this.showObsData && this.benchmarks) {
+      for (const c of this.benchmarks.xhi_constraints) {
+        if (c.z < zMin || c.z > zMax) continue;
+        const px = xOf(c.z);
+        const py = yOf(c.x_hi);
+        const isJwst = c.reference.includes('Umeda');
+        const isQso = c.probe.includes('QSO');
+        const isDark = c.probe.includes('Dark') || c.probe.includes('Forest');
+        const color = isJwst ? t.rose : isQso ? t.amber : isDark ? t.emerald : t.violet;
+
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1.5;
+
+        if (c.is_upper_limit) {
+          // Horizontal cap + downward arrow
+          ctx.beginPath();
+          ctx.moveTo(px - 5, py);
+          ctx.lineTo(px + 5, py);
+          ctx.moveTo(px, py);
+          ctx.lineTo(px, Math.min(padT + ph - 3, py + 14));
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(px - 3.5, Math.min(padT + ph - 6, py + 10));
+          ctx.lineTo(px + 3.5, Math.min(padT + ph - 6, py + 10));
+          ctx.lineTo(px, Math.min(padT + ph - 2, py + 15));
+          ctx.closePath();
+          ctx.fill();
+        } else if (c.is_lower_limit) {
+          ctx.beginPath();
+          ctx.moveTo(px - 5, py);
+          ctx.lineTo(px + 5, py);
+          ctx.moveTo(px, py);
+          ctx.lineTo(px, Math.max(padT + 3, py - 14));
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(px - 3.5, Math.max(padT + 6, py - 10));
+          ctx.lineTo(px + 3.5, Math.max(padT + 6, py - 10));
+          ctx.lineTo(px, Math.max(padT + 2, py - 15));
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          const yHi = yOf(Math.min(1.0, c.x_hi + c.err_hi));
+          const yLo = yOf(Math.max(0.0, c.x_hi - c.err_lo));
+          ctx.beginPath();
+          ctx.moveTo(px, yHi);
+          ctx.lineTo(px, yLo);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = t.panelBg;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Axes & ticks
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let z = 5; z <= 15; z += 2) {
+      ctx.fillText(String(z), xOf(z), padT + ph + 6);
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let v = 0; v <= 1.001; v += 0.2) {
+      ctx.fillText(v.toFixed(1), padL - 7, yOf(v));
+    }
+
+    drawMathText(ctx, 'Redshift z', padL + pw / 2, h - 10, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(15, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'Volume-Averaged Neutral Fraction x_HI(z)', 0, 0, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+
+    // Compact legend in bottom-right corner
+    const legItems = [
+      { label: 'Model x_HI(z)', color: t.cyan, kind: 'line' as const },
+      { label: 'JWST Damping Wing (Umeda+24)', color: t.rose, kind: 'dot' as const },
+      { label: 'QSO Damping Wing (Greig+17/22)', color: t.amber, kind: 'dot' as const },
+      { label: 'Lyα EW / LAE (Mason+18/19)', color: t.violet, kind: 'dot' as const },
+      { label: 'Dark Pixels / XQR-30 (McGreer+15)', color: t.emerald, kind: 'dot' as const },
+    ];
+    const legW = 202;
+    const legH = 14 + legItems.length * 16;
+    const legX = padL + pw - legW - 8;
+    const legY = padT + ph - legH - 8;
+    ctx.fillStyle = t.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(13,16,23,0.88)';
+    ctx.fillRect(legX, legY, legW, legH);
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(legX, legY, legW, legH);
+    legItems.forEach((it, idx) => {
+      const ly = legY + 13 + idx * 16;
+      ctx.strokeStyle = it.color;
+      ctx.fillStyle = it.color;
+      if (it.kind === 'line') {
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(legX + 8, ly);
+        ctx.lineTo(legX + 22, ly);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(legX + 15, ly, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawMathText(ctx, it.label, legX + 28, ly, {
+        font: `500 10px ${UI_SANS}`,
+        color: t.textSec,
+        align: 'left',
+        baseline: 'middle',
+      });
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 1 Top-Right: Ionizing Emissivity vs. Recombination Rate
+  // -------------------------------------------------------------------------
+  private drawBudgetPlot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.budgetCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 54;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(60, h - padT - padB);
+
+    const zMin = 4.5;
+    const zMax = 15.5;
+    const yMin = 48.0;
+    const yMax = 52.0;
+    const xOf = (z: number) => padL + ((z - zMin) / (zMax - zMin)) * pw;
+    const yOf = (val: number) => padT + ((yMax - val) / (yMax - yMin)) * ph;
+
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let z = 6; z <= 14; z += 2) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(z), padT);
+      ctx.lineTo(xOf(z), padT + ph);
+      ctx.stroke();
+    }
+    for (let y = 48; y <= 52; y += 1) {
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(y));
+      ctx.lineTo(padL + pw, yOf(y));
+      ctx.stroke();
+    }
+
+    const drawSeries = (getter: (p: ReionizationHistoryPoint) => number, color: string, dash: number[]) => {
+      ctx.save();
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      let started = false;
+      for (const pt of d.history) {
+        if (pt.z < zMin || pt.z > zMax) continue;
+        const val = Math.max(yMin, Math.min(yMax, getter(pt)));
+        const px = xOf(pt.z);
+        const py = yOf(val);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    drawSeries((p) => p.log10_n_dot_ion, t.emerald, []);
+    drawSeries((p) => p.log10_n_dot_rec, t.rose, [5, 4]);
+
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let z = 6; z <= 14; z += 2) {
+      ctx.fillText(String(z), xOf(z), padT + ph + 4);
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let y = 48; y <= 52; y += 1) {
+      ctx.fillText(String(y), padL - 6, yOf(y));
+    }
+
+    drawMathText(ctx, 'Redshift z', padL + pw / 2, h - 8, {
+      font: `600 10.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(14, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'log_10 ṅ (s^-1 Mpc^-3)', 0, 0, {
+      font: `600 10.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+
+    // Compact legend top-right
+    const lx = padL + pw - 165;
+    const ly = padT + 7;
+    ctx.fillStyle = t.isLight ? 'rgba(255,255,255,0.9)' : 'rgba(13,16,23,0.85)';
+    ctx.fillRect(lx, ly, 158, 36);
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx, ly, 158, 36);
+    ctx.strokeStyle = t.emerald;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(lx + 7, ly + 11);
+    ctx.lineTo(lx + 21, ly + 11);
+    ctx.stroke();
+    drawMathText(ctx, 'Ionizing ṅ_ion(z)', lx + 26, ly + 11, {
+      font: `500 10px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'left',
+      baseline: 'middle',
+    });
+    ctx.save();
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = t.rose;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(lx + 7, ly + 25);
+    ctx.lineTo(lx + 21, ly + 25);
+    ctx.stroke();
+    ctx.restore();
+    drawMathText(ctx, 'Recomb. ⟨n_H⟩ / t_rec', lx + 26, ly + 25, {
+      font: `500 10px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'left',
+      baseline: 'middle',
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 1 Bottom-Right: Cumulative CMB Optical Depth tau_e(<z) vs Planck18
+  // -------------------------------------------------------------------------
+  private drawTauPlot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.tauCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 54;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(60, h - padT - padB);
+
+    const zMin = 4.0;
+    const zMax = 16.0;
+    const yMin = 0.015;
+    const yMax = Math.max(0.085, d.tau_e + 0.014);
+    const xOf = (z: number) => padL + ((z - zMin) / (zMax - zMin)) * pw;
+    const yOf = (v: number) => padT + ((yMax - v) / (yMax - yMin)) * ph;
+
+    // Planck 2018 1-sigma and 2-sigma shaded bands
+    const pMean = d.planck18_tau_e;
+    const pErr = d.planck18_tau_e_err;
+    ctx.fillStyle = t.isLight ? 'rgba(180, 83, 9, 0.08)' : 'rgba(234, 179, 8, 0.09)';
+    const y2Hi = yOf(Math.min(yMax, pMean + 2 * pErr));
+    const y2Lo = yOf(Math.max(yMin, pMean - 2 * pErr));
+    ctx.fillRect(padL, y2Hi, pw, y2Lo - y2Hi);
+
+    ctx.fillStyle = t.isLight ? 'rgba(180, 83, 9, 0.16)' : 'rgba(234, 179, 8, 0.18)';
+    const y1Hi = yOf(Math.min(yMax, pMean + pErr));
+    const y1Lo = yOf(Math.max(yMin, pMean - pErr));
+    ctx.fillRect(padL, y1Hi, pw, y1Lo - y1Hi);
+
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = t.accent;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(padL, yOf(pMean));
+    ctx.lineTo(padL + pw, yOf(pMean));
+    ctx.stroke();
+    ctx.restore();
+
+    // Grid
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let z = 6; z <= 14; z += 2) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(z), padT);
+      ctx.lineTo(xOf(z), padT + ph);
+      ctx.stroke();
+    }
+
+    // Cumulative tau_e curve
+    ctx.beginPath();
+    let started = false;
+    for (const pt of d.history) {
+      if (pt.z < zMin || pt.z > zMax) continue;
+      const px = xOf(pt.z);
+      const py = yOf(Math.max(yMin, Math.min(yMax, pt.tau_e_cumulative)));
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.strokeStyle = t.cyan;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    // Labels
+    drawMathText(ctx, 'Planck 2018 (1σ / 2σ)', padL + 8, y1Hi + 10, {
+      font: `600 10px ${UI_SANS}`,
+      color: t.accent,
+      align: 'left',
+    });
+    drawMathText(ctx, `Model τ_e = ${d.tau_e.toFixed(4)}`, padL + pw - 8, yOf(d.tau_e) - 8, {
+      font: `600 10.5px ${UI_SANS}`,
+      color: t.cyan,
+      align: 'right',
+    });
+
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let z = 4; z <= 16; z += 2) {
+      ctx.fillText(String(z), xOf(z), padT + ph + 4);
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let y = 0.02; y <= yMax + 0.001; y += 0.02) {
+      ctx.fillText(y.toFixed(2), padL - 6, yOf(y));
+    }
+
+    drawMathText(ctx, 'Redshift z', padL + pw / 2, h - 8, {
+      font: `600 10.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(14, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'Optical Depth τ_e(< z)', 0, 0, {
+      font: `600 10.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 2 Left: JWST High-z UV Luminosity Function
+  // -------------------------------------------------------------------------
+  private drawUvlfPlot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.uvlfCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 18;
+    const padT = 24;
+    const padB = 42;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const mMin = -23.0;
+    const mMax = -14.5;
+    const yMin = -7.2;
+    const yMax = -0.8;
+    const xOf = (m: number) => padL + ((m - mMin) / (mMax - mMin)) * pw;
+    const yOf = (lp: number) => padT + ((yMax - lp) / (yMax - yMin)) * ph;
+
+    // Grid
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let m = -22; m <= -15; m += 1) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(m), padT);
+      ctx.lineTo(xOf(m), padT + ph);
+      ctx.stroke();
+    }
+    for (let y = -7; y <= -1; y += 1) {
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(y));
+      ctx.lineTo(padL + pw, yOf(y));
+      ctx.stroke();
+    }
+
+    const zColors: Record<number, string> = {
+      6: t.cyan,
+      8: t.emerald,
+      10: t.amber,
+      12: t.rose,
+    };
+
+    // Draw z = 6, 8, 10, 12 curves
+    for (const sl of d.uvlf_slices) {
+      const zKey = Math.round(sl.z);
+      const col = zColors[zKey];
+      if (!col) continue;
+
+      // Dashed smooth baseline (sigma_UV = 0)
+      if (this.showSmoothBaseline && d.sigma_uv > 0.05) {
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        let started = false;
+        for (const pt of sl.points) {
+          if (pt.m_uv < mMin || pt.m_uv > mMax) continue;
+          if (pt.log10_phi_no_burst < yMin - 0.5) continue;
+          const px = xOf(pt.m_uv);
+          const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_phi_no_burst)));
+          if (!started) {
+            ctx.moveTo(px, py);
+            started = true;
+          } else {
+            ctx.lineTo(px, py);
+          }
+        }
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = 0.45;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Solid bursty + dust observed UVLF curve
+      ctx.beginPath();
+      let started = false;
+      for (const pt of sl.points) {
+        if (pt.m_uv < mMin || pt.m_uv > mMax) continue;
+        if (pt.log10_phi_observed < yMin - 0.5) continue;
+        const px = xOf(pt.m_uv);
+        const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_phi_observed)));
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2.3;
+      ctx.stroke();
+    }
+
+    // Observational HST/JWST data points
+    if (this.showObsData && this.benchmarks) {
+      for (const pt of this.benchmarks.uvlf_points) {
+        const col = zColors[Math.round(pt.z)];
+        if (!col || pt.m_uv < mMin || pt.m_uv > mMax) continue;
+        const px = xOf(pt.m_uv);
+        const py = yOf(pt.log10_phi);
+        const yHi = yOf(Math.min(yMax, pt.log10_phi + pt.err_hi));
+        const yLo = yOf(Math.max(yMin, pt.log10_phi - pt.err_lo));
+
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(px, yHi);
+        ctx.lineTo(px, yLo);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(px, py, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = t.panelBg;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let m = -22; m <= -15; m += 1) {
+      ctx.fillText(`−${Math.abs(m)}`, xOf(m), padT + ph + 6);
+    }
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let y = -7; y <= -1; y += 1) {
+      ctx.fillText(`−${Math.abs(y)}`, padL - 7, yOf(y));
+    }
+
+    drawMathText(ctx, 'Rest-Frame UV Absolute Magnitude M_UV (AB mag)', padL + pw / 2, h - 10, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(15, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'log_10 Φ(M_UV) (Mpc^-3 mag^-1)', 0, 0, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+
+    // Legend top-left
+    const legItems = [
+      { label: 'z = 6 (HST Bouwens+21)', color: t.cyan },
+      { label: 'z = 8 (HST + Donnan+24)', color: t.emerald },
+      { label: 'z = 10 (JWST CEERS / JADES)', color: t.amber },
+      { label: 'z = 12 (JWST JADES / GLASS)', color: t.rose },
+    ];
+    const lx = padL + 8;
+    const ly = padT + 8;
+    const lw = 186;
+    const lh = 14 + legItems.length * 16 + (this.showSmoothBaseline ? 14 : 0);
+    ctx.fillStyle = t.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(13,16,23,0.88)';
+    ctx.fillRect(lx, ly, lw, lh);
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx, ly, lw, lh);
+    legItems.forEach((it, i) => {
+      const y = ly + 13 + i * 16;
+      ctx.strokeStyle = it.color;
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      ctx.moveTo(lx + 8, y);
+      ctx.lineTo(lx + 22, y);
+      ctx.stroke();
+      drawMathText(ctx, it.label, lx + 28, y, {
+        font: `500 10px ${UI_SANS}`,
+        color: t.textSec,
+        align: 'left',
+        baseline: 'middle',
+      });
+    });
+    if (this.showSmoothBaseline) {
+      drawMathText(ctx, 'Dashed: Smooth SFH (σ_UV = 0)', lx + 10, ly + lh - 10, {
+        font: `500 9.5px ${UI_SANS}`,
+        color: t.textMuted,
+        align: 'left',
+        baseline: 'middle',
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 2 Right: Cosmic UV Luminosity Density & SFRD(z)
+  // -------------------------------------------------------------------------
+  private drawRhoUvPlot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.rhoUvCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 54;
+    const padT = 24;
+    const padB = 42;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const zMin = 5.0;
+    const zMax = 16.0;
+    const yMin = 23.0;
+    const yMax = 27.0;
+    // log10(SFRD) = log10(rho_UV) + log10(1.15e-28) = log10(rho_UV) - 27.939
+    const logKappa = Math.log10(1.15e-28);
+    const xOf = (z: number) => padL + ((z - zMin) / (zMax - zMin)) * pw;
+    const yOf = (lr: number) => padT + ((yMax - lr) / (yMax - yMin)) * ph;
+
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let z = 6; z <= 16; z += 2) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(z), padT);
+      ctx.lineTo(xOf(z), padT + ph);
+      ctx.stroke();
+    }
+    for (let y = 23; y <= 27; y += 1) {
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(y));
+      ctx.lineTo(padL + pw, yOf(y));
+      ctx.stroke();
+    }
+
+    // Vertical z_50 marker
+    const x50 = xOf(Math.max(zMin, Math.min(zMax, d.z_50)));
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = t.accent;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(x50, padT);
+    ctx.lineTo(x50, padT + ph);
+    ctx.stroke();
+    ctx.restore();
+    drawMathText(ctx, `z_50 = ${d.z_50.toFixed(2)}`, Math.min(x50 + 6, padL + pw - 74), padT + 14, {
+      font: `600 10.5px ${UI_SANS}`,
+      color: t.accent,
+      align: 'left',
+    });
+
+    // Shaded area under rho_UV(z)
+    ctx.beginPath();
+    let started = false;
+    let lastX = padL;
+    for (const pt of d.history) {
+      if (pt.z < zMin || pt.z > zMax) continue;
+      const px = xOf(pt.z);
+      const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_rho_uv)));
+      if (!started) {
+        ctx.moveTo(px, padT + ph);
+        ctx.lineTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+      lastX = px;
+    }
+    ctx.lineTo(lastX, padT + ph);
+    ctx.closePath();
+    ctx.fillStyle = t.isLight ? 'rgba(109, 40, 217, 0.09)' : 'rgba(167, 139, 250, 0.12)';
+    ctx.fill();
+
+    // Curve
+    ctx.beginPath();
+    started = false;
+    for (const pt of d.history) {
+      if (pt.z < zMin || pt.z > zMax) continue;
+      const px = xOf(pt.z);
+      const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_rho_uv)));
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.strokeStyle = t.violet;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+
+    // Highlight UVLF slices (z=6,8,10,12,14) as markers
+    for (const sl of d.uvlf_slices) {
+      if (sl.z < zMin || sl.z > zMax) continue;
+      const px = xOf(sl.z);
+      const py = yOf(Math.max(yMin, Math.min(yMax, sl.log10_rho_uv)));
+      ctx.fillStyle = t.violet;
+      ctx.beginPath();
+      ctx.arc(px, py, 4.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let z = 6; z <= 16; z += 2) {
+      ctx.fillText(String(z), xOf(z), padT + ph + 6);
+    }
+    // Left y-axis: log10 rho_UV
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let y = 23; y <= 27; y += 1) {
+      ctx.fillText(String(y), padL - 7, yOf(y));
+    }
+    // Right y-axis: log10 SFRD
+    ctx.textAlign = 'left';
+    for (let y = 23; y <= 27; y += 1) {
+      const sfrdLog = y + logKappa;
+      ctx.fillText(`−${Math.abs(sfrdLog).toFixed(1)}`, padL + pw + 7, yOf(y));
+    }
+
+    drawMathText(ctx, 'Redshift z', padL + pw / 2, h - 10, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(15, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'log_10 ρ_UV (erg s^-1 Hz^-1 Mpc^-3)', 0, 0, {
+      font: `600 11px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+    ctx.save();
+    ctx.translate(w - 14, padT + ph / 2);
+    ctx.rotate(Math.PI / 2);
+    drawMathText(ctx, 'log_10 SFRD (M_⊙ yr^-1 Mpc^-3)', 0, 0, {
+      font: `600 11px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 3 Left: 21 cm Global Signal delta T_b(nu) (40 - 220 MHz)
+  // -------------------------------------------------------------------------
+  private drawSignal21Plot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.signal21Canvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 18;
+    const padT = 34;
+    const padB = 42;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const nuMin = 40.0;
+    const nuMax = 220.0;
+    const yMin = Math.min(-210, Math.floor((d.t21_min_mk - 25) / 25) * 25);
+    const yMax = Math.max(40, Math.ceil((d.t21_peak_emission_mk + 20) / 20) * 20);
+    const xOf = (nu: number) => padL + ((nu - nuMin) / (nuMax - nuMin)) * pw;
+    const yOf = (tb: number) => padT + ((yMax - tb) / (yMax - yMin)) * ph;
+
+    // Grid
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let nu = 60; nu <= 200; nu += 20) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(nu), padT);
+      ctx.lineTo(xOf(nu), padT + ph);
+      ctx.stroke();
+    }
+    const yStep = yMin < -240 ? 50 : 40;
+    for (let y = Math.ceil(yMin / yStep) * yStep; y <= yMax; y += yStep) {
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(y));
+      ctx.lineTo(padL + pw, yOf(y));
+      ctx.stroke();
+    }
+
+    // Zero baseline
+    const yZero = yOf(0);
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(padL, yZero);
+    ctx.lineTo(padL + pw, yZero);
+    ctx.stroke();
+
+    // Radio experiment sensitivity floor bars (SARAS-3, REACH, PRIZM, SKA-Low)
+    if (this.showRadioFloors && this.benchmarks) {
+      const expColors: Record<string, string> = {
+        saras3: t.rose,
+        reach: t.amber,
+        prizm: t.violet,
+        ska_low: t.emerald,
+      };
+      this.benchmarks.radio_experiments.forEach((exp, idx) => {
+        const col = expColors[exp.id] ?? t.slate;
+        const x1 = xOf(Math.max(nuMin, exp.nu_min_mhz));
+        const x2 = xOf(Math.min(nuMax, exp.nu_max_mhz));
+        const yBar = yOf(-exp.noise_rms_mk);
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(x1, yBar);
+        ctx.lineTo(x2, yBar);
+        ctx.stroke();
+        ctx.restore();
+
+        // Subtle top band bar showing frequency coverage
+        const bandY = padT + 4 + idx * 5;
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.55;
+        ctx.fillRect(x1, bandY, Math.max(4, x2 - x1), 2.8);
+        ctx.globalAlpha = 1.0;
+      });
+    }
+
+    // Shaded absorption fill between 0 and delta T_b
+    ctx.beginPath();
+    ctx.moveTo(xOf(d.global_21cm[0].nu_mhz), yZero);
+    for (const pt of d.global_21cm) {
+      ctx.lineTo(xOf(pt.nu_mhz), yOf(Math.max(yMin, Math.min(yMax, pt.delta_tb_mk))));
+    }
+    ctx.lineTo(xOf(d.global_21cm[d.global_21cm.length - 1].nu_mhz), yZero);
+    ctx.closePath();
+    ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.15)';
+    ctx.fill();
+
+    // Main 21 cm curve
+    ctx.beginPath();
+    d.global_21cm.forEach((pt, idx) => {
+      const px = xOf(pt.nu_mhz);
+      const py = yOf(Math.max(yMin, Math.min(yMax, pt.delta_tb_mk)));
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.strokeStyle = t.cyan;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+
+    // Mark Cosmic Dawn absorption trough minimum
+    const xm = xOf(d.nu_min_mhz);
+    const ym = yOf(Math.max(yMin, Math.min(yMax, d.t21_min_mk)));
+    ctx.fillStyle = t.rose;
+    ctx.beginPath();
+    ctx.arc(xm, ym, 4.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = t.panelBg;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    const callX = Math.min(xm + 8, padL + pw - 148);
+    const callY = Math.min(ym + 14, padT + ph - 12);
+    drawMathText(
+      ctx,
+      `Trough: −${Math.abs(d.t21_min_mk).toFixed(0)} mK @ ${d.nu_min_mhz.toFixed(0)} MHz`,
+      callX,
+      callY,
+      {
+        font: `600 10.5px ${UI_SANS}`,
+        color: t.rose,
+        align: 'left',
+      },
+    );
+
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    // Bottom axis: Frequency (MHz)
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let nu = 40; nu <= 220; nu += 20) {
+      ctx.fillText(String(nu), xOf(nu), padT + ph + 6);
+    }
+
+    // Top axis: corresponding redshift z
+    ctx.textBaseline = 'bottom';
+    for (const zMark of [30, 20, 15, 10, 8, 6]) {
+      const nuMark = 1420.40575 / (1 + zMark);
+      if (nuMark < nuMin + 4 || nuMark > nuMax - 4) continue;
+      const gx = xOf(nuMark);
+      ctx.strokeStyle = t.border;
+      ctx.beginPath();
+      ctx.moveTo(gx, padT);
+      ctx.lineTo(gx, padT - 4);
+      ctx.stroke();
+      ctx.fillStyle = t.textMuted;
+      ctx.fillText(`z=${zMark}`, gx, padT - 6);
+    }
+
+    // Left y-axis
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let y = Math.ceil(yMin / yStep) * yStep; y <= yMax; y += yStep) {
+      const lbl = y < 0 ? `−${Math.abs(y)}` : String(y);
+      ctx.fillText(lbl, padL - 7, yOf(y));
+    }
+
+    drawMathText(ctx, 'Observed Frequency ν (MHz)', padL + pw / 2, h - 10, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(15, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, '21 cm Brightness Temp δT_b (mK)', 0, 0, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+
+    // Radio floors legend bottom-right
+    if (this.showRadioFloors) {
+      const items = [
+        { label: 'SARAS-3 (15 mK)', color: t.rose },
+        { label: 'REACH (8 mK)', color: t.amber },
+        { label: 'PRIZM (20 mK)', color: t.violet },
+        { label: 'SKA-Low (3 mK)', color: t.emerald },
+      ];
+      const lw = 124;
+      const lh = 12 + items.length * 15;
+      const lx = padL + pw - lw - 8;
+      const ly = padT + ph - lh - 8;
+      ctx.fillStyle = t.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(13,16,23,0.88)';
+      ctx.fillRect(lx, ly, lw, lh);
+      ctx.strokeStyle = t.border;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx, ly, lw, lh);
+      items.forEach((it, i) => {
+        const y = ly + 12 + i * 15;
+        ctx.strokeStyle = it.color;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(lx + 7, y);
+        ctx.lineTo(lx + 19, y);
+        ctx.stroke();
+        drawMathText(ctx, it.label, lx + 24, y, {
+          font: `500 9.5px ${UI_SANS}`,
+          color: t.textSec,
+          align: 'left',
+          baseline: 'middle',
+        });
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 3 Right: Thermal History T_gamma(z), T_K(z), T_S(z)
+  // -------------------------------------------------------------------------
+  private drawThermalPlot(): void {
+    const d = this.data;
+    if (!d) return;
+    const setup = setupHiDpiCanvas(this.thermalCanvas);
+    if (!setup) return;
+    const { ctx, w, h } = setup;
+    const t = getPlotTheme();
+
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 56;
+    const padR = 18;
+    const padT = 26;
+    const padB = 42;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const zMin = 5.5;
+    const zMax = 32.0;
+    const yMin = 0.4; // log10(2.5 K)
+    const yMax = 3.6; // log10(4000 K)
+    const xOf = (z: number) => padL + ((z - zMin) / (zMax - zMin)) * pw;
+    const yOf = (logT: number) => padT + ((yMax - logT) / (yMax - yMin)) * ph;
+
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let z = 10; z <= 30; z += 5) {
+      ctx.beginPath();
+      ctx.moveTo(xOf(z), padT);
+      ctx.lineTo(xOf(z), padT + ph);
+      ctx.stroke();
+    }
+    for (let y = 1; y <= 3; y += 1) {
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(y));
+      ctx.lineTo(padL + pw, yOf(y));
+      ctx.stroke();
+    }
+
+    const pts = [...d.global_21cm]
+      .filter((p) => p.z >= zMin && p.z <= zMax)
+      .sort((a, b) => a.z - b.z);
+
+    const drawT = (getter: (p: Global21cmPoint) => number, color: string, width: number, dash: number[]) => {
+      ctx.save();
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        const lt = Math.max(yMin, Math.min(yMax, Math.log10(Math.max(1.0, getter(p)))));
+        const px = xOf(p.z);
+        const py = yOf(lt);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    drawT((p) => p.t_gamma_k, t.amber, 1.9, [5, 4]);
+    drawT((p) => p.t_k_k, t.cyan, 2.3, []);
+    drawT((p) => p.t_s_k, t.rose, 2.6, []);
+
+    // Vertical marker for heating transition (if within plot range)
+    if (d.z_heating_transition >= zMin && d.z_heating_transition <= zMax) {
+      const xh = xOf(d.z_heating_transition);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = t.emerald;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(xh, padT);
+      ctx.lineTo(xh, padT + ph);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(ctx, `z_heat = ${d.z_heating_transition.toFixed(1)}`, xh + 5, padT + 14, {
+        font: `600 10px ${UI_SANS}`,
+        color: t.emerald,
+        align: 'left',
+      });
+    }
+
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    ctx.fillStyle = t.textMuted;
+    ctx.font = `500 10.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let z = 10; z <= 30; z += 5) {
+      ctx.fillText(String(z), xOf(z), padT + ph + 6);
+    }
+    for (let y = 1; y <= 3; y += 1) {
+      drawMathText(ctx, `10^${y}`, padL - 7, yOf(y), {
+        font: `500 10.5px ${UI_SANS}`,
+        color: t.textMuted,
+        align: 'right',
+        baseline: 'middle',
+      });
+    }
+
+    drawMathText(ctx, 'Redshift z', padL + pw / 2, h - 10, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.save();
+    ctx.translate(15, padT + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    drawMathText(ctx, 'IGM Temperature (K, log scale)', 0, 0, {
+      font: `600 11.5px ${UI_SANS}`,
+      color: t.textSec,
+      align: 'center',
+    });
+    ctx.restore();
+
+    // Legend top-right
+    const items = [
+      { label: 'CMB T_γ(z) = 2.725(1+z)', color: t.amber, dash: [4, 3] },
+      { label: 'Gas Kinetic T_K(z)', color: t.cyan, dash: [] },
+      { label: '21 cm Spin T_S(z)', color: t.rose, dash: [] },
+    ];
+    const lw = 166;
+    const lh = 12 + items.length * 16;
+    const lx = padL + pw - lw - 8;
+    const ly = padT + 8;
+    ctx.fillStyle = t.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(13,16,23,0.88)';
+    ctx.fillRect(lx, ly, lw, lh);
+    ctx.strokeStyle = t.border;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx, ly, lw, lh);
+    items.forEach((it, i) => {
+      const y = ly + 12 + i * 16;
+      ctx.save();
+      ctx.setLineDash(it.dash);
+      ctx.strokeStyle = it.color;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(lx + 8, y);
+      ctx.lineTo(lx + 22, y);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(ctx, it.label, lx + 27, y, {
+        font: `500 10px ${UI_SANS}`,
+        color: t.textSec,
+        align: 'left',
+        baseline: 'middle',
+      });
+    });
+  }
+}

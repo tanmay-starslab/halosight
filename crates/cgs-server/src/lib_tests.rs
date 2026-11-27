@@ -1,0 +1,5019 @@
+//! Core `cgs-server` router, caching, telemetry, volume, spectrum, and hosted-asset tests.
+
+use super::*;
+use crate::routes_hosted::C_KMS;
+use crate::routes_system::{
+    is_newer_semver, linux_page_size, linux_process_rss_bytes, linux_total_memory_bytes,
+};
+use crate::routes_volume::demo_voronoi_benchmark_snapshot;
+use axum::http::{header, HeaderMap, StatusCode};
+use cgs_core::{
+    emissivity::{CloudyEmissivitiesResponse, CLOUDY_PROVENANCE},
+    io::{multifile::FileFormat, schema::SimCodeKind},
+    ionization::{CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice},
+    kinematics::CogResponse,
+    roi::{RayBundleResult, RoiHistogramResult},
+    voronoi_render::{render_voronoi_frame, VoronoiCamera, VoronoiField},
+};
+use std::io::Read;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn test_axum_end_to_end_api() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache");
+        let app = build_router(state);
+
+        // 1. GET /api/health
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 2. GET /api/catalogs
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/catalogs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let cat: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cat["atlases"].as_array().unwrap().len(), 4);
+
+        // 3. POST /api/snapshot/open (instant demo-cgm)
+        let open_body = serde_json::json!({
+            "path_or_preset": "demo-cgm",
+            "num_cells": 25000
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(open_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. POST /api/ray/cast (native KD-tree + 16-ion Voigt)
+        let ray_body = serde_json::json!({
+            "ray": {
+                "origin_kpc": [20.0, 5.0, -200.0],
+                "direction": [0.0, 0.0, 1.0],
+                "length_kpc": 400.0,
+                "num_samples": 256
+            },
+            "synthesis": {
+                "v_min_kms": -500.0,
+                "v_max_kms": 500.0,
+                "num_pixels": 401,
+                "b_turb_kms": 5.0,
+                "resolving_power": 20000.0,
+                "snr": 30.0,
+                "noise_seed": 42,
+                "run_voigt_fit": false
+            }
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ray_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let rc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let los_arr = rc["los_profile"]
+            .as_array()
+            .expect("/api/ray/cast response must include los_profile array");
+        assert!(!los_arr.is_empty(), "los_profile must be non-empty");
+        assert!(
+            los_arr.len() <= 256,
+            "los_profile must be capped at <= 256 samples"
+        );
+        let mut prev_s = f64::NEG_INFINITY;
+        for item in los_arr {
+            let s = item["s_kpc"].as_f64().unwrap();
+            assert!(s > prev_s, "los_profile s_kpc must be strictly increasing");
+            prev_s = s;
+            assert!(item["log_nh"].as_f64().is_some());
+            assert!(item["log_t"].as_f64().is_some());
+            assert!(item["log_z"].as_f64().is_some());
+            assert!(item["v_los_kms"].as_f64().is_some());
+        }
+        let spectra_arr = rc["spectra"].as_array().unwrap();
+        assert_eq!(spectra_arr.len(), 16);
+        for spec in spectra_arr {
+            let kin = &spec["kinematics"];
+            assert!(kin.is_object(), "Every /api/ray/cast ion must include kinematics object");
+            assert!(kin["ew_ma"].as_f64().unwrap() >= 0.0);
+            assert!(kin["ew_err_ma"].as_f64().unwrap() > 0.0);
+            assert!(kin["dv90_kms"].as_f64().unwrap() >= 0.0);
+            assert!(kin["v05_kms"].as_f64().is_some());
+            assert!(kin["v95_kms"].as_f64().is_some());
+            assert!(kin["v_centroid_kms"].as_f64().is_some());
+            assert!(kin["log_n_aod"].as_f64().is_some());
+            assert!(kin["saturated"].as_bool().is_some());
+        }
+
+        // 5. POST /api/volume/voxelize (TEMET Pth binary f32 stream)
+        let vol_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 150.0,
+            "resolution": 32,
+            "field": "Pth",
+            "encoding": "f32"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/voxelize")
+                    .header("content-type", "application/json")
+                    .body(Body::from(vol_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-dtype").unwrap().to_str().unwrap(),
+            "f32"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 32 * 32 * 32 * 4);
+
+        // 6. GET /api/emission-lines (12 CLOUDY c17.03 lines)
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/emission-lines").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let el: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(el["lines"].as_array().unwrap().len(), 12);
+        assert_eq!(el["lines"][0]["id"], "Ha_6563");
+        assert_eq!(el["lines"][11]["id"], "FeXXV_1.85");
+
+        // 7. POST /api/volume/voxelize (CLOUDY c17.03 SB_OVII_21.6)
+        let sb_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 150.0,
+            "resolution": 16,
+            "field": "SB_OVII_21.6",
+            "encoding": "f32"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/voxelize")
+                    .header("content-type", "application/json")
+                    .body(Body::from(sb_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-line-id").unwrap().to_str().unwrap(),
+            "OVII_21.6"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 16 * 16 * 16 * 4);
+
+        // 8. GET /api/telemetry (verify perf counters updated)
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/telemetry").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(tel["total_raycasts"].as_u64().unwrap(), 1);
+        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_semver_comparison() {
+        assert!(is_newer_semver("v0.3.1", "0.3.0"));
+        assert!(is_newer_semver("0.4.0", "0.3.0"));
+        assert!(is_newer_semver("1.0.0", "0.9.9"));
+        assert!(!is_newer_semver("v0.3.0", "0.3.0"));
+        assert!(!is_newer_semver("0.2.9", "0.3.0"));
+    }
+
+    #[tokio::test]
+    async fn test_check_update_and_per_object_volume_and_spectrum() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-v3");
+        let app = build_router(state);
+
+        // 1. GET /api/check-update (must succeed gracefully even for private repo / offline)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/check-update")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let upd: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(upd["current_version"], "0.6.0");
+        assert!(upd["latest_version"].is_string());
+        assert!(upd["update_available"].is_boolean());
+        assert!(upd["release_url"]
+            .as_str()
+            .unwrap()
+            .contains("cosmic-gas-studio/releases"));
+        assert!(upd["assets"].is_array());
+        assert_eq!(upd["platform"], std::env::consts::OS);
+        assert_eq!(upd["arch"], std::env::consts::ARCH);
+        assert!(upd["status"].is_string());
+
+        // 2. GET /api/volume for two distinct catalog objects -> distinct & deterministic
+        let uri_a = "/api/volume?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=16";
+        let uri_b = "/api/volume?object_id=cgm-342447&scale=CGM&suite=TNG50-1&box_size=807.2&field=nH&resolution=16";
+
+        let resp_a1 = app
+            .clone()
+            .oneshot(Request::builder().uri(uri_a).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_a1.status(), StatusCode::OK);
+        assert_eq!(
+            resp_a1.headers().get("x-cgs-object-id").unwrap().to_str().unwrap(),
+            "cgm-488530"
+        );
+        let bytes_a1 = resp_a1.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes_a1.len(), 16 * 16 * 16 * 4);
+
+        let resp_a2 = app
+            .clone()
+            .oneshot(Request::builder().uri(uri_a).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_a2.status(), StatusCode::OK);
+        let bytes_a2 = resp_a2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes_a1, bytes_a2, "Volume synthesis must be deterministic");
+
+        let resp_b = app
+            .clone()
+            .oneshot(Request::builder().uri(uri_b).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let bytes_b = resp_b.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes_b.len(), 16 * 16 * 16 * 4);
+        assert_ne!(bytes_a1, bytes_b, "Distinct catalog objects must yield distinct volumes");
+
+        // 3. POST /api/volume with ISM object & box_size scaling
+        let vol_ism = serde_json::json!({
+            "object_id": "ism-RTML_50pc",
+            "scale": "ISM",
+            "suite": "RTML-Athena++",
+            "box_size": 0.05,
+            "field": "T",
+            "resolution": 16
+        });
+        let resp_ism = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header("content-type", "application/json")
+                    .body(Body::from(vol_ism.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ism.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ism.headers().get("x-cgs-scale").unwrap().to_str().unwrap(),
+            "ISM"
+        );
+
+        // 4. GET /api/spectrum for two distinct catalog objects -> distinct & deterministic 16-ion spectra
+        let spec_a_uri = "/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false";
+        let spec_b_uri = "/api/spectrum?object_id=cgm-342447&scale=CGM&suite=TNG50-1&box_size=807.2&include_samples=false";
+
+        let resp_sa1 = app
+            .clone()
+            .oneshot(Request::builder().uri(spec_a_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_sa1.status(), StatusCode::OK);
+        let sa1: serde_json::Value =
+            serde_json::from_slice(&resp_sa1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sa1["object_id"], "cgm-488530");
+        assert_eq!(sa1["spectra"].as_array().unwrap().len(), 16);
+
+        let resp_sa2 = app
+            .clone()
+            .oneshot(Request::builder().uri(spec_a_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let sa2: serde_json::Value =
+            serde_json::from_slice(&resp_sa2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            sa1["total_nh_cm2"], sa2["total_nh_cm2"],
+            "Spectrum synthesis must be deterministic"
+        );
+
+        let resp_sb = app
+            .clone()
+            .oneshot(Request::builder().uri(spec_b_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_sb.status(), StatusCode::OK);
+        let sb: serde_json::Value =
+            serde_json::from_slice(&resp_sb.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sb["spectra"].as_array().unwrap().len(), 16);
+        assert_ne!(
+            sa1["total_nh_cm2"], sb["total_nh_cm2"],
+            "Distinct catalog objects must yield distinct spectra"
+        );
+
+        // 5. POST /api/spectrum with ICM object
+        let spec_icm = serde_json::json!({
+            "object_id": "icm-cluster-0",
+            "scale": "ICM",
+            "suite": "TNG-Cluster",
+            "box_size": 3200.0,
+            "include_samples": false
+        });
+        let resp_sicm = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectrum")
+                    .header("content-type", "application/json")
+                    .body(Body::from(spec_icm.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sicm.status(), StatusCode::OK);
+        let sicm: serde_json::Value =
+            serde_json::from_slice(&resp_sicm.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sicm["scale"], "ICM");
+        assert_eq!(sicm["box_size_kpc"], 3200.0);
+        assert_eq!(sicm["spectra"].as_array().unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn test_hf_cache_proxy_validation_and_portal_serving() {
+        let tmp_cache = std::env::temp_dir().join("cgs-server-test-hf-cache-v4");
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let hf_cached_file = tmp_cache.join("hf/test-repo/resolve/main/cube.bin");
+        std::fs::create_dir_all(hf_cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&hf_cached_file, b"CGS_CUBE_BYTES_1234").unwrap();
+
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // 1. Reject disallowed host
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://evil.example/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Reject path traversal
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/test/../../etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Local SSD cache HIT returns exact bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/test-repo/resolve/main/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-cache").unwrap().to_str().unwrap(),
+            "HIT"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"CGS_CUBE_BYTES_1234");
+
+        // 4. Bundled portals serve index.html if portals/ exists
+        if portals_root.join("cgm/index.html").exists() {
+            for portal in ["ism", "cgm", "icm", "igm"] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/portals/{portal}/index.html"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "portal {portal} should serve 200");
+                assert!(
+                    resp.headers()
+                        .get(header::CONTENT_TYPE)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .contains("text/html")
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_multilevel_volume_endpoints() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-ml");
+        let app = build_router(state);
+
+        // Open synthetic CGM snapshot
+        let open_body = serde_json::json!({
+            "path_or_preset": "demo-cgm",
+            "num_cells": 25000
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(open_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 1. POST /api/volume/multilevel (gas field nH -> 3 * N^3 uint8)
+        let n = 16usize;
+        let ml_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 200.0,
+            "resolution": n,
+            "field": "nH"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/multilevel")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ml_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-dtype").unwrap().to_str().unwrap(),
+            "u8"
+        );
+        assert_eq!(
+            resp.headers().get("x-cgs-levels").unwrap().to_str().unwrap(),
+            "5"
+        );
+        assert_eq!(
+            resp.headers().get("x-cgs-channels").unwrap().to_str().unwrap(),
+            "1"
+        );
+        let hw_hdr = resp
+            .headers()
+            .get("x-cgs-half-widths-kpc")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let hws: Vec<f64> = hw_hdr.split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!(hws.len(), 5);
+        assert!((hws[0] - 200.0).abs() < 1e-4);
+        assert!((hws[1] - 50.0).abs() < 1e-4);
+        assert!((hws[2] - 12.5).abs() < 1e-4);
+        assert!((hws[3] - 3.125).abs() < 1e-4);
+        assert!((hws[4] - 0.75).abs() < 1e-4);
+        let lo: f32 = resp.headers().get("x-cgs-lo").unwrap().to_str().unwrap().parse().unwrap();
+        let hi: f32 = resp.headers().get("x-cgs-hi").unwrap().to_str().unwrap().parse().unwrap();
+        assert!(hi > lo);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 5 * n * n * n);
+
+        // 2. POST /api/volume/multilevel (stars_gri -> 5 * 4 * N^3 RGBA8)
+        let stars_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 200.0,
+            "resolution": n,
+            "field": "stars_gri"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/multilevel")
+                    .header("content-type", "application/json")
+                    .body(Body::from(stars_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-dtype").unwrap().to_str().unwrap(),
+            "rgba8"
+        );
+        assert_eq!(
+            resp.headers().get("x-cgs-channels").unwrap().to_str().unwrap(),
+            "4"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 5 * 4 * n * n * n);
+
+        // 3. GET /api/volume/multilevel (ion OVI + JSON metadata mode)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?field=OVI&resolution=16&encoding=json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["field_name"], "OVI");
+        assert_eq!(meta["levels"].as_array().unwrap().len(), 5);
+        assert!(meta["levels"][2]["non_empty_voxels"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_local_viz_manifest_and_gzipped_cubes() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-localviz")
+            .with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // Open a fast synthetic CGM snapshot
+        let open_body = serde_json::json!({
+            "path_or_preset": "demo-cgm",
+            "num_cells": 20000
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(open_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 1. GET /api/local-viz/manifest_v2.json?n=16
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["schema"], "tng50-viz/2");
+        assert_eq!(manifest["levels"]["L0"]["n"], 16);
+        assert_eq!(manifest["levels"]["S0"]["n"], 16);
+        assert!(manifest["gas"]["fields"]["nH"]["cubes"]["L0"]["webp"].is_null());
+        assert!(manifest["gas"]["fields"]["nH"]["cubes"]["L0"]["gz"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("gas/L0/nH.u8.gz"));
+        assert!(manifest["stars"]["cubes"]["S0"]["gz"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("stars/S0/gri.rgba.gz"));
+
+        // 2. GET /api/local-viz/gas/L0/nH.u8.gz?n=16 -> valid gzipped n^3 bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        let gz_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(gz_bytes.len() >= 2 && gz_bytes[0] == 0x1f && gz_bytes[1] == 0x8b);
+        let mut raw_gas = Vec::new();
+        GzDecoder::new(&gz_bytes[..])
+            .read_to_end(&mut raw_gas)
+            .unwrap();
+        assert_eq!(raw_gas.len(), 16 * 16 * 16);
+        assert!(raw_gas.iter().any(|&b| b > 0));
+
+        // 3. GET /api/local-viz/stars/S0/gri.rgba.gz?n=16 -> valid gzipped 4*n^3 RGBA8 bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/stars/S0/gri.rgba.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let gz_stars = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(gz_stars.len() >= 2 && gz_stars[0] == 0x1f && gz_stars[1] == 0x8b);
+        let mut raw_stars = Vec::new();
+        GzDecoder::new(&gz_stars[..])
+            .read_to_end(&mut raw_stars)
+            .unwrap();
+        assert_eq!(raw_stars.len(), 4 * 16 * 16 * 16);
+
+        // 4. GET /api/local-viz/luts/luts.json -> 200 JSON (if portals/cgm/data/luts exists)
+        if portals_root.join("cgm/data/luts/luts.json").exists() {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/local-viz/luts/luts.json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // 5. Rapid multi-scale switching via object_id preserves query params in cube URLs
+        //    and does NOT clobber the active local HDF5 / demo snapshot.
+        let resp_ism = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=ism-RTML_50pc&scale=ISM&suite=RTML&box_size=0.05")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ism.status(), StatusCode::OK);
+        let ism_manifest: serde_json::Value =
+            serde_json::from_slice(&resp_ism.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let ism_cube_path = ism_manifest["gas"]["fields"]["nH"]["cubes"]["L0"]["gz"]["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            ism_cube_path.contains("object_id=ism-RTML_50pc") && ism_cube_path.contains("scale=ISM"),
+            "cube URL must stay self-contained for rapid scale switching: {ism_cube_path}"
+        );
+
+        // Fetch ISM cube directly via the returned manifest path while switching to ICM
+        let resp_icm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=icm-cluster-0&scale=ICM&suite=TNG-Cluster&box_size=3200")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_icm.status(), StatusCode::OK);
+
+        let resp_ism_cube = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/local-viz/{ism_cube_path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ism_cube.status(), StatusCode::OK);
+
+        // Active local snapshot (demo-cgm) must still be intact after catalog object_id queries
+        let resp_local = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+        let local_manifest: serde_json::Value =
+            serde_json::from_slice(&resp_local.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            local_manifest["galaxy"]["subhalo_id"],
+            manifest["galaxy"]["subhalo_id"],
+            "catalog object_id requests must not clobber the active local snapshot"
+        );
+    }
+
+    type TngsV2LineSpec<'a> = (&'a [u8; 8], f64, f64, f64, &'a [u16]);
+
+    fn build_tngs_v2_sample(v_sys: f64, lines: &[TngsV2LineSpec<'_>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TNGS");
+        buf.push(2u8); // version 2
+        buf.push(lines.len() as u8);
+        buf.extend_from_slice(&[0u8, 0u8]);
+        buf.extend_from_slice(&v_sys.to_le_bytes());
+        for (key, u0, du, rest, samples) in lines {
+            buf.extend_from_slice(*key);
+            buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(&u0.to_le_bytes());
+            buf.extend_from_slice(&du.to_le_bytes());
+            buf.extend_from_slice(&rest.to_le_bytes());
+            for &q in *samples {
+                buf.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn test_decode_tngs_v1_v2_and_gzip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let raw_v2 = build_tngs_v2_sample(
+            29.5,
+            &[
+                (b"HI\0\0\0\0\0\0", -1500.0, 1.0, 1215.67, &[65535, 32768, 0]),
+                (b"OVI\0\0\0\0\0", -1000.0, 1.0, 1031.926, &[65535, 16384]),
+                (b"MgX\0\0\0\0\0", -500.0, 1.0, 609.79, &[65535, 65535]), // unknown -> skipped
+            ],
+        );
+
+        // 1. Raw TNGS v2 decode
+        let dec = decode_tngs_bytes(&raw_v2, None).expect("raw v2 decode");
+        assert_eq!(dec.version, 2);
+        assert_eq!(dec.v_sys, Some(29.5));
+        assert_eq!(dec.skipped, vec!["MgX".to_string()]);
+        assert_eq!(dec.lines.len(), 2);
+        let hi = &dec.lines["HI"];
+        assert_eq!(hi.n, 3);
+        assert!((hi.flux[0] - 1.0).abs() < 1e-6);
+        assert!((hi.flux[1] - 32768.0 / 65535.0).abs() < 1e-6);
+        assert!((hi.flux[2] - 0.0).abs() < 1e-6);
+
+        // 2. Gzip-wrapped TNGS v2 decode
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_v2).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(&gz_bytes[0..2], &[0x1f, 0x8b]);
+        let dec_gz = decode_tngs_bytes(&gz_bytes, None).expect("gzip v2 decode");
+        assert_eq!(dec_gz.lines["OVI"].n, 2);
+        assert!((dec_gz.lines["OVI"].flux[1] - 16384.0 / 65535.0).abs() < 1e-6);
+
+        // 3. Trailing bytes rejected
+        let mut trailing = raw_v2.clone();
+        trailing.push(0);
+        assert!(decode_tngs_bytes(&trailing, None).is_err());
+
+        // 4. Duplicate key rejected
+        let dup = build_tngs_v2_sample(
+            0.0,
+            &[
+                (b"HI\0\0\0\0\0\0", -100.0, 1.0, 1215.67, &[65535]),
+                (b"HI\0\0\0\0\0\0", -100.0, 1.0, 1215.67, &[65535]),
+            ],
+        );
+        assert!(decode_tngs_bytes(&dup, None).is_err());
+
+        // 5. Legacy TNGS v1 decode
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"TNGS");
+        v1.push(1u8);
+        v1.push(3u8);
+        v1.extend_from_slice(&[0u8, 0u8]);
+        for (rest, samples) in [
+            (1031.926_f64, &[65535u16, 32768u16][..]),
+            (1025.722_f64, &[65535u16][..]), // HILyb skipped
+            (977.020_f64, &[0u16, 65535u16][..]),
+        ] {
+            let lam0 = rest * (1.0 - 500.0 / C_KMS);
+            let dlg = rest * (1.0 / C_KMS);
+            v1.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+            v1.extend_from_slice(&lam0.to_le_bytes());
+            v1.extend_from_slice(&dlg.to_le_bytes());
+            v1.extend_from_slice(&rest.to_le_bytes());
+            v1.extend_from_slice(&[0u8; 8]);
+            for &q in samples {
+                v1.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        let dec_v1 = decode_tngs_bytes(&v1, None).expect("v1 decode");
+        assert_eq!(dec_v1.version, 1);
+        assert_eq!(dec_v1.v_sys, None);
+        assert_eq!(dec_v1.skipped, vec!["HILyb".to_string()]);
+        assert_eq!(dec_v1.lines.len(), 2);
+        assert!((dec_v1.lines["OVI"].u0 + 500.0).abs() < 1e-6);
+        assert!((dec_v1.lines["CIII"].du - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_components_parsing_and_annotate_limits() {
+        let raw = serde_json::json!({
+            "comp_keys": ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"],
+            "params_tag": "vpfit/2",
+            "fitter": "sbi-vpfit",
+            "entries": {
+                "rand_b031_a334_s175141482": {
+                    "OVI": [
+                        [-24.5, 1.2, 14.0, 0.05, 22.0, 1.5, 0, 0, 120.0],
+                        [15.0, null, 15.2, null, 18.0, null, 0, 1, 280.0]
+                    ],
+                    "HI": [
+                        { "v": 0.0, "dv": 0.5, "logN": 20.1, "dlogN": 0.03, "b": 30.0, "db": 1.0, "region": 0, "flag": 65, "EW": 1850.0 }
+                    ],
+                    "aod": {
+                        "OVI": [14.7, [[0, -100.0, 100.0, 14.7]]]
+                    }
+                }
+            }
+        });
+        let parsed = parse_components_for_sightline(&raw, "rand_b031_a334_s175141482")
+            .expect("components parsed");
+        assert_eq!(parsed.ions["OVI"].len(), 2);
+        assert!(!parsed.ions["OVI"][0].is_lower_limit);
+        assert!(parsed.ions["OVI"][1].is_lower_limit);
+        // N_tot = 10^14.7 = 5.01187e14, M = 10^14.0 = 1e14 -> pool = 4.01187e14 -> log10 = 14.603
+        assert_eq!(parsed.ions["OVI"][1].log_n_lo, Some(14.603));
+        // HI has SAT|DAMPED (65) -> NOT a lower limit
+        assert!(!parsed.ions["HI"][0].is_lower_limit);
+        assert_eq!(parsed.ions["HI"][0].log_n_lo, None);
+    }
+
+    #[tokio::test]
+    async fn test_hosted_catalog_and_spectrum_endpoints() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+
+        // 1. Validate all 4 bundled portal catalog.json files deserialize cleanly with unknown fields tolerated
+        for portal in ["cgm", "ism", "icm", "igm"] {
+            let p = portals_root.join(portal).join("data/catalog.json");
+            if p.exists() {
+                let bytes = std::fs::read(&p).unwrap();
+                let cat: HostedCatalog = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|e| panic!("failed parsing {portal}/data/catalog.json: {e}"));
+                assert!(
+                    !cat.entries.is_empty(),
+                    "{portal}/data/catalog.json should contain sightlines"
+                );
+            }
+        }
+
+        // 2. End-to-end SSD-cached HF hosted catalog + gzipped TNGS v2 spectrum + components.json
+        let tmp_cache = std::env::temp_dir().join("cgs-server-test-hosted-spectra");
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let hf_obj_dir = tmp_cache.join("hf/tng50-mwm31-web-3/resolve/main/342447");
+        std::fs::create_dir_all(hf_obj_dir.join("s")).unwrap();
+
+        let catalog_json = serde_json::json!({
+            "version": 2,
+            "ions": ["HI", "OVI"],
+            "galaxy": { "sim": "TNG50-1", "subhalo_id": 342447, "R200c_kpc": 403.6 },
+            "entries": [{
+                "id": "rand_b045_a120_s99",
+                "orientation": "random",
+                "b_kpc": 45.2,
+                "azimuth_deg": 120.0,
+                "v_sys": 12.5,
+                "source": "library",
+                "lines": ["HI", "OVI"],
+                "logN": { "HI": 17.4, "OVI": 14.55 },
+                "has_components": true,
+                "rank": 1,
+                "n_showcase_ions": 2,
+                "star": true
+            }]
+        });
+        std::fs::write(
+            hf_obj_dir.join("catalog.json"),
+            serde_json::to_vec(&catalog_json).unwrap(),
+        )
+        .unwrap();
+
+        let raw_bin = build_tngs_v2_sample(
+            12.5,
+            &[
+                (b"HI\0\0\0\0\0\0", -500.0, 1.0, 1215.67, &[65535, 16384, 65535]),
+                (b"OVI\0\0\0\0\0", -500.0, 1.0, 1031.926, &[65535, 32768, 65535]),
+            ],
+        );
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_bin).unwrap();
+        std::fs::write(
+            hf_obj_dir.join("s/rand_b045_a120_s99.bin"),
+            gz.finish().unwrap(),
+        )
+        .unwrap();
+
+        let comps_json = serde_json::json!({
+            "comp_keys": ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"],
+            "entries": {
+                "rand_b045_a120_s99": {
+                    "OVI": [[10.0, 0.8, 14.55, 0.04, 24.0, 1.2, 0, 0, 195.0]]
+                }
+            }
+        });
+        std::fs::write(
+            hf_obj_dir.join("components.json"),
+            serde_json::to_vec(&comps_json).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        let base_url = "https://huggingface.co/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/342447/";
+        let resp_cat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/hosted/catalog?base_url={base_url}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cat.status(), StatusCode::OK);
+        assert_eq!(resp_cat.headers().get("x-cgs-cache").unwrap(), "HIT");
+
+        let resp_spec = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/hosted/spectrum?base_url={base_url}&sid=rand_b045_a120_s99"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let body = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(spec["provenance"], "THOR · CLOUDY c17.03 (HF SSD)");
+        assert_eq!(spec["sid"], "rand_b045_a120_s99");
+        assert_eq!(spec["tngs_version"], 2);
+        assert_eq!(spec["lines"]["OVI"]["n"], 3);
+        assert_eq!(spec["components"]["ions"]["OVI"][0]["logN"], 14.55);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_endpoint() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-list-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(tmp_root.join("z_folder")).unwrap();
+        std::fs::create_dir_all(tmp_root.join("a_folder")).unwrap();
+        std::fs::create_dir_all(tmp_root.join(".hidden_dir")).unwrap();
+        std::fs::write(tmp_root.join("snap_099.hdf5"), vec![0u8; 2048]).unwrap();
+        std::fs::write(tmp_root.join("cutout.H5"), vec![1u8; 512]).unwrap();
+        std::fs::write(tmp_root.join(".secret.hdf5"), vec![2u8; 64]).unwrap();
+        std::fs::write(tmp_root.join("readme.txt"), b"ignore me").unwrap();
+
+        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs");
+        let app = build_router(state);
+
+        // 1. Explicit directory listing: sorted dirs first, then .hdf5/.h5 files, skipping dotfiles & non-HDF5
+        let uri = format!("/api/fs/list?dir={}", canon_root.to_string_lossy());
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: FsListResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.current_dir, canon_root.to_string_lossy());
+        assert_eq!(
+            parsed.parent_dir.as_deref(),
+            canon_root.parent().and_then(|p| p.to_str())
+        );
+
+        let names: Vec<&str> = parsed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["a_folder", "z_folder", "cutout.H5", "snap_099.hdf5"]
+        );
+
+        assert!(parsed.entries[0].is_dir && !parsed.entries[0].is_hdf5);
+        assert!(parsed.entries[1].is_dir && !parsed.entries[1].is_hdf5);
+        assert!(!parsed.entries[2].is_dir && parsed.entries[2].is_hdf5);
+        assert_eq!(parsed.entries[2].size_bytes, 512);
+        assert!(!parsed.entries[3].is_dir && parsed.entries[3].is_hdf5);
+        assert_eq!(parsed.entries[3].size_bytes, 2048);
+        assert_eq!(
+            parsed.entries[3].path,
+            canon_root.join("snap_099.hdf5").to_string_lossy()
+        );
+
+        // 2. Default GET /api/fs/list (no dir query) returns valid current working dir / $HOME
+        let resp_default = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/fs/list").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_default.status(), StatusCode::OK);
+        let default_body = resp_default.into_body().collect().await.unwrap().to_bytes();
+        let default_parsed: FsListResponse = serde_json::from_slice(&default_body).unwrap();
+        assert!(!default_parsed.current_dir.is_empty());
+
+        // 3. Nonexistent directory returns 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/fs/list?dir=/nonexistent_cgs_dir_xyz_999999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_shared_portal_js_fallback() {
+        // 1. Synthetic portals directory: verify `/portals/icm/js/raymarch.js` falls back to
+        //    `portals/shared/js/raymarch.js` while portal-local override in `cgm` takes precedence.
+        let tmp_portals = std::env::temp_dir().join(format!(
+            "cgs-server-test-shared-js-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_portals);
+        std::fs::create_dir_all(tmp_portals.join("shared/js")).unwrap();
+        std::fs::create_dir_all(tmp_portals.join("cgm/js")).unwrap();
+        std::fs::create_dir_all(tmp_portals.join("icm/js")).unwrap();
+        std::fs::write(
+            tmp_portals.join("shared/js/raymarch.js"),
+            b"export const SHARED_RAYMARCH = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_portals.join("cgm/js/raymarch.js"),
+            b"export const CGM_RAYMARCH = true;\n",
+        )
+        .unwrap();
+
+        let tmp_state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-shared-js")
+            .with_portals_dir(&tmp_portals);
+        let tmp_app = build_router(tmp_state);
+
+        let resp_icm = tmp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/icm/js/raymarch.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_icm.status(), StatusCode::OK);
+        assert!(resp_icm
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/javascript"));
+        assert_eq!(
+            resp_icm
+                .headers()
+                .get("x-cgs-portal-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bundled-shared"
+        );
+        let icm_body = resp_icm.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&icm_body[..], b"export const SHARED_RAYMARCH = true;\n");
+
+        // Portal-specific copy takes precedence over shared copy
+        let resp_cgm = tmp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/js/raymarch.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cgm.status(), StatusCode::OK);
+        assert_eq!(
+            resp_cgm
+                .headers()
+                .get("x-cgs-portal-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bundled"
+        );
+        let cgm_body = resp_cgm.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&cgm_body[..], b"export const CGM_RAYMARCH = true;\n");
+
+        // Unified3D falls back to CGM first, and to shared when absent in CGM
+        std::fs::write(
+            tmp_portals.join("shared/js/colormaps.js"),
+            b"export const SHARED_CMAP = 1;\n",
+        )
+        .unwrap();
+        let resp_u3d = tmp_app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/unified3d/js/colormaps.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_u3d.status(), StatusCode::OK);
+        assert_eq!(
+            resp_u3d
+                .headers()
+                .get("x-cgs-portal-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bundled-shared"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_portals);
+
+        // 2. Real workspace `portals/` tree: verify deduplicated shared JS modules serve 200 OK
+        //    with `application/javascript` across all portals and preserve per-portal overrides.
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        let shared_colormaps = portals_root.join("shared/js/colormaps.js");
+        if shared_colormaps.exists() {
+            let expected_bytes = std::fs::read(&shared_colormaps).unwrap();
+            let real_state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-shared-real")
+                .with_portals_dir(&portals_root);
+            let real_app = build_router(real_state);
+
+            for uri in [
+                "/portals/icm/js/colormaps.js",
+                "/portals/cgm/js/colormaps.js",
+                "/portals/igm/js/colormaps.js",
+                "/portals/ism/js/colormaps.js",
+                "/portals/unified3d/js/colormaps.js",
+            ] {
+                let resp = real_app
+                    .clone()
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{uri} should serve 200 OK");
+                assert!(resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("application/javascript"));
+                assert_eq!(
+                    resp.headers()
+                        .get("x-cgs-portal-source")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "bundled-shared",
+                    "{uri} should be served from portals/shared/js/"
+                );
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(&body[..], &expected_bytes[..]);
+            }
+
+            // Portal-specific tfeditor.js in CGM must still serve CGM's local override,
+            // while ICM serves the shared deduped copy.
+            if portals_root.join("cgm/js/tfeditor.js").exists()
+                && portals_root.join("shared/js/tfeditor.js").exists()
+            {
+                let resp_cgm_tf = real_app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/portals/cgm/js/tfeditor.js")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_cgm_tf.status(), StatusCode::OK);
+                assert_eq!(
+                    resp_cgm_tf
+                        .headers()
+                        .get("x-cgs-portal-source")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "bundled"
+                );
+
+                let resp_icm_tf = real_app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/portals/icm/js/tfeditor.js")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_icm_tf.status(), StatusCode::OK);
+                assert_eq!(
+                    resp_icm_tf
+                        .headers()
+                        .get("x-cgs-portal-source")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "bundled-shared"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_portals_learn_offline_story_serving() {
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("portals");
+        let story_index = portals_root.join("learn/how-a-spectrum-is-made/index.html");
+        if !story_index.exists() {
+            return;
+        }
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-learn-story-test-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // 1. Trailing-slash story root and all 5 original cases serve 200 OK text/html
+        for uri in [
+            "/portals/learn/how-a-spectrum-is-made/",
+            "/portals/learn/how-a-spectrum-is-made/index.html",
+            "/portals/learn/how-a-spectrum-is-made/clean/",
+            "/portals/learn/how-a-spectrum-is-made/damped/",
+            "/portals/learn/how-a-spectrum-is-made/empty/",
+            "/portals/learn/how-a-spectrum-is-made/hot/",
+            "/portals/learn/how-a-spectrum-is-made/multiphase/",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} should return 200 OK");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(ct.starts_with("text/html"), "{uri} content-type={ct}");
+        }
+
+        // 2. Bare directory routes redirect to trailing-slash preserving query string
+        for (uri, expected_loc) in [
+            (
+                "/portals/learn/how-a-spectrum-is-made?embed=1",
+                "/portals/learn/how-a-spectrum-is-made/?embed=1",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/clean?embed=1",
+                "/portals/learn/how-a-spectrum-is-made/clean/?embed=1",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::TEMPORARY_REDIRECT,
+                "{uri} should redirect to trailing slash"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected_loc
+            );
+        }
+
+        // 3. Local Three.js bundle, ../../ shared JS, fonts, icons, and m4a audio serve 200 OK
+        for (uri, expected_ct_prefix) in [
+            (
+                "/portals/learn/how-a-spectrum-is-made/vendor/three/three.module.min.js",
+                "application/javascript",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/vendor/three/three.core.min.js",
+                "application/javascript",
+            ),
+            ("/portals/js/fit.js", "application/javascript"),
+            ("/portals/js/vizdata.js", "application/javascript"),
+            ("/portals/js/colormaps.js", "application/javascript"),
+            ("/portals/js/state.js", "application/javascript"),
+            ("/portals/js/raymarch.js", "application/javascript"),
+            ("/portals/js/volcore.js", "application/javascript"),
+            ("/portals/js/tf.js", "application/javascript"),
+            ("/portals/js/liquidbg.js", "application/javascript"),
+            ("/portals/fonts/space-grotesk-latin.woff2", "font/woff2"),
+            (
+                "/portals/fonts/newsreader/newsreader-display-latin.woff2",
+                "font/woff2",
+            ),
+            ("/portals/img/icon/icon.svg", "image/svg+xml"),
+            ("/portals/favicon.ico", "image/x-icon"),
+            (
+                "/portals/data/s/rand_b062_a062.bin",
+                "application/octet-stream",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/media/music_dayone.m4a",
+                "audio/mp4",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} should return 200 OK");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                ct.starts_with(expected_ct_prefix),
+                "{uri} expected {expected_ct_prefix}, got {ct}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_missing_cache_dir() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "cgs-server-stats-nonexistent-{}-{}",
+            std::process::id(),
+            987654321
+        ));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+
+        let app = build_router(AppState::new("ui/dist", &missing_dir));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let stats: StatsResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stats.cache_files, 0);
+        assert_eq!(stats.cache_mb, 0.0);
+        assert!(stats.scales.is_empty());
+        assert_eq!(stats.core_version, env!("CARGO_PKG_VERSION"));
+        if let Some(rss) = stats.process_rss_mb {
+            assert!(rss >= 0.0 && rss.is_finite());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_populated_cache_dir() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-stats-populated-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("cgm/nested")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("hf/icm-atlas")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("ism")).unwrap();
+
+        std::fs::write(tmp_cache.join("cgm/a.bin"), vec![1_u8; 2048]).unwrap();
+        std::fs::write(tmp_cache.join("cgm/nested/b.bin"), vec![2_u8; 4096]).unwrap();
+        std::fs::write(tmp_cache.join("hf/icm-atlas/c.bin"), vec![3_u8; 8192]).unwrap();
+        // Also place a root-level file to ensure total file/byte accounting includes it safely
+        std::fs::write(tmp_cache.join("index.json"), vec![b'x'; 1024]).unwrap();
+
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let stats: StatsResponse = serde_json::from_slice(&body).unwrap();
+        let expected_bytes = 2048_u64 + 4096 + 8192 + 1024;
+        let expected_mb = (expected_bytes as f64) / (1024.0 * 1024.0);
+
+        assert_eq!(stats.cache_files, 4);
+        assert!(
+            (stats.cache_mb - expected_mb).abs() < 1e-12,
+            "cache_mb mismatch: got {}, expected {}",
+            stats.cache_mb,
+            expected_mb
+        );
+        assert_eq!(stats.scales.get("cgm"), Some(&2));
+        assert_eq!(stats.scales.get("hf"), Some(&1));
+        assert_eq!(stats.scales.get("ism"), Some(&0));
+        assert_eq!(stats.core_version, env!("CARGO_PKG_VERSION"));
+        assert!(stats.process_rss_mb.unwrap_or(0.0) > 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_locus_endpoint() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-locus-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Valid OVI query at z=0
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let slice: CloudyIonSlice = serde_json::from_slice(&body).unwrap();
+        assert_eq!(slice.ion, "OVI");
+        assert_eq!(slice.z, 0.0);
+        assert_eq!(slice.grid.len(), slice.log_t_axis.len());
+        assert_eq!(slice.grid[0].len(), slice.log_nh_axis.len());
+        assert!(slice.f_max > 0.1, "expected OVI f_max > 0.1, got {}", slice.f_max);
+        assert!(
+            (5.2..=5.7).contains(&slice.cie_peak_log_t),
+            "expected OVI cie_peak_log_t in [5.2, 5.7], got {}",
+            slice.cie_peak_log_t
+        );
+
+        // 2. Unknown ion returns 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=NotAnIon&z=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_cache_clear_endpoint() {
+        let pid = std::process::id();
+        let tmp_cache = std::env::temp_dir().join(format!("cgs-server-cache-clear-{pid}"));
+        let external_dir = std::env::temp_dir().join(format!("cgs-server-cache-external-{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let _ = std::fs::remove_dir_all(&external_dir);
+
+        std::fs::create_dir_all(tmp_cache.join("hf/cgm-atlas")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("ism/nested")).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        std::fs::write(tmp_cache.join("hf/cgm-atlas/cube.bin"), vec![1_u8; 4096]).unwrap();
+        std::fs::write(tmp_cache.join("ism/nested/meta.json"), vec![b'a'; 2048]).unwrap();
+        std::fs::write(tmp_cache.join("top.bin"), vec![9_u8; 1024]).unwrap();
+
+        let external_file = external_dir.join("do_not_delete.txt");
+        std::fs::write(&external_file, b"precious").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                &external_file,
+                tmp_cache.join("external_link.txt"),
+            );
+        }
+
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // Warm /api/stats first to verify /api/cache/clear invalidates the 5s TTL stats cache.
+        let resp_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_before.status(), StatusCode::OK);
+        let before_body = resp_before.into_body().collect().await.unwrap().to_bytes();
+        let stats_before: StatsResponse = serde_json::from_slice(&before_body).unwrap();
+        assert_eq!(stats_before.cache_files, 3);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let cleared: CacheClearResponse = serde_json::from_slice(&body).unwrap();
+        let expected_bytes = 4096_u64 + 2048 + 1024;
+        let expected_mb = (expected_bytes as f64) / (1024.0 * 1024.0);
+
+        assert_eq!(cleared.cleared_files, 3);
+        assert!(
+            (cleared.freed_mb - expected_mb).abs() < 1e-12,
+            "freed_mb mismatch: got {}, expected {}",
+            cleared.freed_mb,
+            expected_mb
+        );
+
+        // Verify /api/stats now reports 0 cached files and external target file is untouched
+        let resp_stats = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stats.status(), StatusCode::OK);
+        let stats_body = resp_stats.into_body().collect().await.unwrap().to_bytes();
+        let stats: StatsResponse = serde_json::from_slice(&stats_body).unwrap();
+        assert_eq!(stats.cache_files, 0);
+        assert_eq!(stats.cache_mb, 0.0);
+        assert!(external_file.exists(), "external file outside cache_dir must never be touched");
+        assert!(tmp_cache.exists(), "cache_dir root directory should remain intact");
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    #[tokio::test]
+    async fn test_api_kinematics_cog_valid_and_normalized_ions() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-kinematics-cog-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Standard OVI query with explicit b=10,25,50
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=OVI&b=10,25,50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let cog: CogResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cog.ion, "OVI");
+        assert!((cog.lambda0_a - 1031.9261).abs() < 1e-4);
+        assert!((cog.f_osc - 0.1325).abs() < 1e-4);
+        assert!(cog.gamma_s > 1e8);
+        assert_eq!(cog.log_n_grid.len(), 61);
+        assert_eq!(cog.curves.len(), 3);
+        assert_eq!(
+            cog.curves.iter().map(|c| c.b_kms).collect::<Vec<_>>(),
+            vec![10.0, 25.0, 50.0]
+        );
+        for curve in &cog.curves {
+            assert_eq!(curve.ew_ma.len(), cog.log_n_grid.len());
+            assert_eq!(curve.log_ew_ma.len(), cog.log_n_grid.len());
+            for i in 1..curve.ew_ma.len() {
+                assert!(curve.ew_ma[i] > curve.ew_ma[i - 1]);
+                assert!(curve.log_ew_ma[i].is_finite());
+            }
+        }
+
+        // 2. Normalized ion aliases ("HI 1216" -> "HI", "MgII 2796" -> "MgII" with default b)
+        let resp_hi = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=HI%201216&b=10,25,50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::OK);
+        let hi_body = resp_hi.into_body().collect().await.unwrap().to_bytes();
+        let hi_cog: CogResponse = serde_json::from_slice(&hi_body).unwrap();
+        assert_eq!(hi_cog.ion, "HI");
+        assert_eq!(hi_cog.curves.len(), 3);
+        // Verify DLA damping wing sqrt(10) scaling on grid indices 54 (20.5) vs 60 (21.5)
+        let ew_205 = hi_cog.curves[1].ew_ma[54];
+        let ew_215 = hi_cog.curves[1].ew_ma[60];
+        assert!(((ew_215 / ew_205) - 10.0_f64.sqrt()).abs() / 10.0_f64.sqrt() < 0.03);
+
+        let resp_mg = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=MgII%202796")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_mg.status(), StatusCode::OK);
+        let mg_body = resp_mg.into_body().collect().await.unwrap().to_bytes();
+        let mg_cog: CogResponse = serde_json::from_slice(&mg_body).unwrap();
+        assert_eq!(mg_cog.ion, "MgII");
+        assert_eq!(mg_cog.curves.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_api_kinematics_cog_rejects_unknown_ion_and_invalid_b() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-kinematics-cog-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp_unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=NotAnIon&b=10,25,50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unknown.status(), StatusCode::BAD_REQUEST);
+        let body_u = resp_unknown.into_body().collect().await.unwrap().to_bytes();
+        let err_u: serde_json::Value = serde_json::from_slice(&body_u).unwrap();
+        assert!(err_u["error"].as_str().unwrap_or("").contains("Unknown ion"));
+
+        let resp_bad_b = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=OVI&b=-5,abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_b.status(), StatusCode::BAD_REQUEST);
+        let body_b = resp_bad_b.into_body().collect().await.unwrap().to_bytes();
+        let err_b: serde_json::Value = serde_json::from_slice(&body_b).unwrap();
+        assert!(err_b["error"].as_str().unwrap_or("").contains("Invalid Doppler"));
+    }
+
+    #[tokio::test]
+    async fn test_api_telemetry_fast_repeat_latency() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-telemetry-latency");
+        let app = build_router(state);
+
+        // Warm up OnceLock & TTL caches (page size, total RAM, CPU count, disk stats)
+        let warmup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warmup.status(), StatusCode::OK);
+
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/telemetry")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let elapsed = t0.elapsed();
+            samples.push(elapsed);
+
+            let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(tel["version"].as_str(), Some(ENGINE_VERSION));
+            assert!(tel["cpu_cores"].as_u64().unwrap_or(0) > 0);
+            assert!(
+                tel["ram_used_mb"].as_u64().unwrap_or(0) > 0,
+                "expected positive ram_used_mb, got {:?}",
+                tel["ram_used_mb"]
+            );
+            assert!(
+                tel["ram_total_mb"].as_u64().unwrap_or(0) > 0,
+                "expected positive ram_total_mb, got {:?}",
+                tel["ram_total_mb"]
+            );
+            assert!(tel.get("engine_mode").is_some());
+            assert!(tel.get("total_raycasts").is_some());
+            assert!(tel.get("total_voxelizations").is_some());
+        }
+
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "[bench] GET /api/telemetry x20: min={:.3} ms median={:.3} ms max={:.3} ms",
+            samples[0].as_secs_f64() * 1000.0,
+            median.as_secs_f64() * 1000.0,
+            samples[samples.len() - 1].as_secs_f64() * 1000.0
+        );
+        assert!(
+            median < Duration::from_secs_f64(0.002),
+            "expected GET /api/telemetry median < 2.0 ms, got {:.3} ms",
+            median.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_ttl_cache_repeat_hits_and_invalidation() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-stats-ttl-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("cgm")).unwrap();
+        std::fs::write(tmp_cache.join("cgm/first.bin"), vec![1_u8; 2048]).unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // 1. Cold call populates the 5s TTL cache
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        let stats1: StatsResponse = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(stats1.cache_files, 1);
+        assert!(stats1.process_rss_mb.unwrap_or(0.0) > 0.0);
+
+        // 2. Mutate directory on disk directly; repeat calls within 5s TTL must serve cached hit
+        std::fs::write(tmp_cache.join("cgm/second.bin"), vec![2_u8; 4096]).unwrap();
+
+        let mut hit_samples = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/stats")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            hit_samples.push(t0.elapsed());
+
+            let cached: StatsResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(cached.cache_files, 1);
+            assert_eq!(cached.scales.get("cgm"), Some(&1));
+            assert_eq!(cached.process_rss_mb, stats1.process_rss_mb);
+        }
+        hit_samples.sort();
+        let hit_median = hit_samples[hit_samples.len() / 2];
+        eprintln!(
+            "[bench] GET /api/stats (cached hit) x10: min={:.3} ms median={:.3} ms max={:.3} ms",
+            hit_samples[0].as_secs_f64() * 1000.0,
+            hit_median.as_secs_f64() * 1000.0,
+            hit_samples[hit_samples.len() - 1].as_secs_f64() * 1000.0
+        );
+        assert!(
+            hit_median < Duration::from_secs_f64(0.002),
+            "expected cached GET /api/stats median < 2.0 ms, got {:.3} ms",
+            hit_median.as_secs_f64() * 1000.0
+        );
+
+        // 3. Explicit invalidation forces fresh directory scan on next call
+        state.invalidate_stats_cache();
+        let resp_fresh = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fresh.status(), StatusCode::OK);
+        let body_fresh = resp_fresh.into_body().collect().await.unwrap().to_bytes();
+        let fresh: StatsResponse = serde_json::from_slice(&body_fresh).unwrap();
+        assert_eq!(fresh.cache_files, 2);
+        assert_eq!(fresh.scales.get("cgm"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_proc_memory_readers() {
+        let page_size = linux_page_size();
+        assert!(page_size >= 4096 && page_size.is_power_of_two());
+        let rss_bytes = linux_process_rss_bytes().expect("/proc/self/statm should be readable");
+        assert!(rss_bytes > 0);
+        let total_bytes =
+            linux_total_memory_bytes().expect("/proc/meminfo MemTotal should be readable");
+        assert!(total_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_ratio_valid_and_defaults() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-ratio-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Default z=0.0, log_z=-0.5 (0.3 Z_sun CGM) for OVI/HI
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let ratio: CloudyIonRatio = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ratio.ion_num, "OVI");
+        assert_eq!(ratio.ion_den, "HI");
+        assert_eq!(ratio.z, 0.0);
+        assert!((ratio.log_z_sun_assumed - (-0.5)).abs() < 1e-12);
+        assert!(ratio.cie_ratio_min <= ratio.cie_ratio_peak);
+        assert!(ratio.cie_ratio_peak <= ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_log_ratio_min, ratio.cie_ratio_min);
+        assert_eq!(ratio.cie_log_ratio_max, ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_peak_log_ratio, ratio.cie_ratio_peak);
+        assert!(ratio.pie_ratio_min <= ratio.pie_ratio_peak);
+        assert!(ratio.pie_ratio_peak <= ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_log_ratio_min, ratio.pie_ratio_min);
+        assert_eq!(ratio.pie_log_ratio_max, ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_peak_log_ratio, ratio.pie_ratio_peak);
+        assert!(
+            (5.2..=5.7).contains(&ratio.cie_peak_log_t),
+            "expected OVI/HI cie_peak_log_t in [5.2, 5.7], got {}",
+            ratio.cie_peak_log_t
+        );
+
+        // 2. Normalized aliases ("OVI 1032" -> "OVI", "HI 1216" -> "HI") match canonical ratio
+        let resp_alias = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI%201032&ion_den=HI%201216&z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let body_alias = resp_alias.into_body().collect().await.unwrap().to_bytes();
+        let alias_ratio: CloudyIonRatio = serde_json::from_slice(&body_alias).unwrap();
+        assert_eq!(alias_ratio.ion_num, "OVI");
+        assert_eq!(alias_ratio.ion_den, "HI");
+        assert!((alias_ratio.cie_ratio_peak - ratio.cie_ratio_peak).abs() < 1e-12);
+        assert!((alias_ratio.pie_ratio_peak - ratio.pie_ratio_peak).abs() < 1e-12);
+
+        // 3. Normalized aliases + explicit z and log_z for CIV / SiIV
+        let resp_civ = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=C%20IV%201548&ion_den=SiIV%201394&z=0.5&log_z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_civ.status(), StatusCode::OK);
+        let body_civ = resp_civ.into_body().collect().await.unwrap().to_bytes();
+        let civ_ratio: CloudyIonRatio = serde_json::from_slice(&body_civ).unwrap();
+        assert_eq!(civ_ratio.ion_num, "CIV");
+        assert_eq!(civ_ratio.ion_den, "SiIV");
+        assert!((civ_ratio.z - 0.5).abs() < 1e-12);
+        assert!((civ_ratio.log_z_sun_assumed - 0.0).abs() < 1e-12);
+        assert!((-1.5..=2.5).contains(&civ_ratio.cie_ratio_peak));
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_ratio_rejects_unknown_ion() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-ratio-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp_bad_num = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=NotAnIon&ion_den=HI&z=0.0&log_z=-0.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_num.status(), StatusCode::BAD_REQUEST);
+        let body_n = resp_bad_num.into_body().collect().await.unwrap().to_bytes();
+        let err_n: serde_json::Value = serde_json::from_slice(&body_n).unwrap();
+        assert!(err_n["error"].as_str().unwrap_or("").contains("Unknown ion"));
+
+        let resp_bad_den = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=BogusIon&z=0.0&log_z=-0.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_den.status(), StatusCode::BAD_REQUEST);
+        let body_d = resp_bad_den.into_body().collect().await.unwrap().to_bytes();
+        let err_d: serde_json::Value = serde_json::from_slice(&body_d).unwrap();
+        assert!(err_d["error"].as_str().unwrap_or("").contains("Unknown ion"));
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_get_state_capabilities() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-state-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+
+        let reply_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"get_state","params":{}}"#,
+        )
+        .await
+        .expect("get_state should return a JSON-RPC response");
+        let reply: serde_json::Value = serde_json::from_str(&reply_raw).unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], 1);
+        assert!(reply.get("error").is_none());
+        let res = &reply["result"];
+        assert_eq!(res["capabilities"]["projection_bounds_supported"], true);
+        assert_eq!(res["capabilities"]["roi_bundle_supported"], true);
+        assert_eq!(res["capabilities"]["ions_supported"], 16);
+        assert_eq!(res["depth_bounds"]["start_dist"], 0.0);
+        assert_eq!(res["depth_bounds"]["dist_max"], 1.0);
+        assert_eq!(res["projection"], "perspective");
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_set_projection_bounds_and_superseded_guard() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-bounds-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let mut rx = state.live_rpc.subscribe();
+
+        // Advance sequence to 5 with valid bounds
+        let ok_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":2,"method":"set_projection_bounds","params":{"start_dist":0.15,"dist_max":0.85,"sequence":5}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_resp: serde_json::Value = serde_json::from_str(&ok_raw).unwrap();
+        assert!(ok_resp.get("error").is_none(), "unexpected error: {ok_resp}");
+        assert_eq!(ok_resp["result"]["sequence"], 5);
+        assert!((ok_resp["result"]["depth_bounds"]["start_dist"].as_f64().unwrap() - 0.15).abs() < 1e-9);
+        assert!((ok_resp["result"]["depth_bounds"]["dist_max"].as_f64().unwrap() - 0.85).abs() < 1e-9);
+
+        // Verify connected UI subscriber received the broadcast notification
+        let bcast_str = rx.try_recv().expect("expected state_updated broadcast");
+        let bcast: serde_json::Value = serde_json::from_str(&bcast_str).unwrap();
+        assert_eq!(bcast["method"], "state_updated");
+        assert_eq!(bcast["params"]["change"], "projection_bounds");
+        assert_eq!(bcast["params"]["state"]["sequence"], 5);
+
+        // Stale sequence (3 <= 5) MUST be rejected with Superseded (-32001)
+        let stale_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":3,"method":"set_projection_bounds","params":{"start_dist":0.25,"dist_max":0.75,"sequence":3}}"#,
+        )
+        .await
+        .unwrap();
+        let stale_resp: serde_json::Value = serde_json::from_str(&stale_raw).unwrap();
+        assert_eq!(stale_resp["error"]["code"], live_rpc::RPC_ERR_SUPERSEDED);
+        assert_eq!(stale_resp["error"]["message"], "Superseded");
+        assert_eq!(stale_resp["error"]["data"]["current_sequence"], 5);
+
+        // Bounds remain unchanged after rejected stale request
+        let cur = state.live_rpc.snapshot_state();
+        assert!((cur.depth_bounds.start_dist - 0.15).abs() < 1e-9);
+        assert!((cur.depth_bounds.dist_max - 0.85).abs() < 1e-9);
+
+        // Stale get_frame (sequence 4 < 5) is also Superseded; current sequence 5 succeeds with float32 payload
+        let stale_frame_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":4,"method":"get_frame","params":{"nx":4,"ny":4,"sequence":4}}"#,
+        )
+        .await
+        .unwrap();
+        let stale_frame: serde_json::Value = serde_json::from_str(&stale_frame_raw).unwrap();
+        assert_eq!(stale_frame["error"]["code"], live_rpc::RPC_ERR_SUPERSEDED);
+        assert_eq!(stale_frame["error"]["message"], "Superseded");
+
+        let ok_frame_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":5,"method":"get_frame","params":{"nx":4,"ny":4,"sequence":5,"components":["value","weight"]}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_frame: serde_json::Value = serde_json::from_str(&ok_frame_raw).unwrap();
+        assert!(ok_frame.get("error").is_none(), "unexpected get_frame error: {ok_frame}");
+        assert_eq!(ok_frame["result"]["nx"], 4);
+        assert_eq!(ok_frame["result"]["ny"], 4);
+        assert!(ok_frame["result"]["value_f32_b64"].as_str().unwrap().len() > 8);
+        assert!(ok_frame["result"]["weight_f32_b64"].as_str().unwrap().len() > 8);
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_token_auth_enforcement() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-auth-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache).with_live_token("secret-thor-token");
+        let app = build_router(state);
+
+        // 1. Direct helper check for query param & Authorization Bearer header
+        let mut good_headers = HeaderMap::new();
+        good_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-thor-token"),
+        );
+        assert!(live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            Some("secret-thor-token"),
+            &HeaderMap::new()
+        ));
+        assert!(live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            None,
+            &good_headers
+        ));
+        assert!(!live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            Some("wrong-token"),
+            &HeaderMap::new()
+        ));
+        assert!(!live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            None,
+            &HeaderMap::new()
+        ));
+
+        // 2. HTTP route /ws/live rejects unauthorized upgrade attempts with 401 UNAUTHORIZED
+        let resp_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. HTTP route /ws/live with wrong query token also returns 401 UNAUTHORIZED
+        let resp_wrong = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live?token=nope")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wrong.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_api_roi_histogram_and_ray_bundle_http_200() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-roi-bundle-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. POST /api/roi/histogram returns HTTP 200 with log_nh/log_t/log_z distributions
+        let hist_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": -60.0,
+                "y0_kpc": -60.0,
+                "x1_kpc": 60.0,
+                "y1_kpc": 60.0,
+                "depth_start_frac": 0.0,
+                "depth_end_frac": 1.0
+            },
+            "n_bins": 24,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_hist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/roi/histogram")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(hist_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hist.status(), StatusCode::OK);
+        let bytes_h = resp_hist.into_body().collect().await.unwrap().to_bytes();
+        let hist: RoiHistogramResult = serde_json::from_slice(&bytes_h).unwrap();
+        assert!(hist.sample_count > 0, "expected non-empty ROI cells");
+        assert_eq!(hist.n_bins, 24);
+        assert_eq!(hist.log_nh.counts.len(), 24);
+        assert_eq!(hist.log_t.counts.len(), 24);
+        assert_eq!(hist.log_z.counts.len(), 24);
+
+        // 2. POST /api/ray/bundle returns HTTP 200 with n x n ion absorption summary
+        let bundle_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": -40.0,
+                "y0_kpc": -40.0,
+                "x1_kpc": 40.0,
+                "y1_kpc": 40.0,
+                "depth_start_frac": 0.1,
+                "depth_end_frac": 0.9
+            },
+            "grid_n": 2,
+            "ion": "OVI",
+            "log_n_thresh": 13.5,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_bundle = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bundle_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bundle.status(), StatusCode::OK);
+        let bytes_b = resp_bundle.into_body().collect().await.unwrap().to_bytes();
+        let bundle: RayBundleResult = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(bundle.grid_n, 2);
+        assert_eq!(bundle.summary.n_rays, 4);
+        assert_eq!(bundle.summary.ion_name, "OVI");
+        assert!(!bundle.summary.v_kms.is_empty());
+        assert_eq!(bundle.ray_fluxes.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_api_telemetry_schema_and_cache_invalidation() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-telemetry-schema-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("hf/cgm-atlas")).unwrap();
+        std::fs::write(tmp_cache.join("hf/cgm-atlas/a.bin"), vec![1_u8; 4096]).unwrap();
+        std::fs::write(tmp_cache.join("hf/cgm-atlas/b.bin"), vec![2_u8; 8192]).unwrap();
+        std::fs::write(tmp_cache.join("meta.json"), vec![b'z'; 2048]).unwrap();
+
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&body).unwrap();
+
+        assert!(tel.rss_mb >= 0.0 && tel.rss_mb.is_finite());
+        assert_eq!(tel.cache_files, 3);
+        let expected_mb = (((14_336.0_f64) / (1024.0 * 1024.0)) * 1000.0).round() / 1000.0;
+        assert!(
+            (tel.cache_mb - expected_mb).abs() < 1e-9,
+            "cache_mb mismatch: got {}, expected {}",
+            tel.cache_mb,
+            expected_mb
+        );
+        assert!(tel.uptime_sec <= 60);
+        assert_eq!(tel.core_version, ENGINE_VERSION);
+        assert_eq!(tel.version, ENGINE_VERSION);
+        assert!(tel.cpu_cores >= 1);
+
+        // Clearing cache must invalidate the telemetry TTL cache immediately
+        let resp_clear = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clear.status(), StatusCode::OK);
+
+        let resp_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_after.status(), StatusCode::OK);
+        let after_body = resp_after.into_body().collect().await.unwrap().to_bytes();
+        let tel_after: TelemetryResponse = serde_json::from_slice(&after_body).unwrap();
+        assert_eq!(tel_after.cache_files, 0);
+        assert_eq!(tel_after.cache_mb, 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_telemetry_ttl_cache_submillisecond_hit() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-telemetry-ttl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("hf")).unwrap();
+        std::fs::write(tmp_cache.join("hf/one.bin"), vec![7_u8; 4096]).unwrap();
+
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Cold warmup populates the 10s TTL cache
+        let warm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), StatusCode::OK);
+        let warm_body = warm.into_body().collect().await.unwrap().to_bytes();
+        let warm_tel: TelemetryResponse = serde_json::from_slice(&warm_body).unwrap();
+        assert_eq!(warm_tel.cache_files, 1);
+
+        // 2. Write a new file inside the 10s TTL window: cached polls must NOT re-walk disk
+        std::fs::write(tmp_cache.join("hf/two.bin"), vec![9_u8; 8192]).unwrap();
+
+        let mut samples_us: Vec<u128> = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/telemetry")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let dt_us = t0.elapsed().as_micros();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let tel: TelemetryResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                tel.cache_files, 1,
+                "10s TTL cache should serve cached file count without stalling on disk I/O"
+            );
+            assert_eq!(tel.core_version, ENGINE_VERSION);
+            assert!(tel.rss_mb >= 0.0 && tel.rss_mb.is_finite());
+            samples_us.push(dt_us);
+        }
+
+        samples_us.sort_unstable();
+        let median_us = samples_us[samples_us.len() / 2];
+        assert!(
+            median_us < 1000,
+            "expected sub-millisecond cached /api/telemetry median latency, got {median_us} us (samples={samples_us:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    fn decode_base64_for_test(input: &str) -> Result<Vec<u8>, String> {
+        let bytes = input.as_bytes();
+        if !bytes.len().is_multiple_of(4) {
+            return Err(format!("invalid base64 length {}", bytes.len()));
+        }
+        let decode_char = |c: u8| -> Result<u8, String> {
+            match c {
+                b'A'..=b'Z' => Ok(c - b'A'),
+                b'a'..=b'z' => Ok(c - b'a' + 26),
+                b'0'..=b'9' => Ok(c - b'0' + 52),
+                b'+' => Ok(62),
+                b'/' => Ok(63),
+                _ => Err(format!("invalid base64 byte {c}")),
+            }
+        };
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for chunk in chunks {
+            let a = decode_char(chunk[0])?;
+            let b = decode_char(chunk[1])?;
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = decode_char(chunk[2])?;
+                out.push(((b & 0x0f) << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = decode_char(chunk[3])?;
+                    out.push(((c & 0x03) << 6) | d);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_demo_voronoi_strides_4_and_1() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-demo-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // 1. Without a loaded snapshot and demo_voronoi=false -> 412 PRECONDITION_FAILED
+        let resp_unloaded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "width": 64,
+                            "height": 48,
+                            "stride": 4,
+                            "field": "nH"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unloaded.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 2. Coarse pass (stride = 4) with demo_voronoi = true -> HTTP 200 & valid base64 f32 plane
+        let resp_coarse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "fov_deg": 45.0,
+                            "ortho": false,
+                            "ortho_half_height_kpc": 200.0,
+                            "width": 64,
+                            "height": 48,
+                            "stride": 4,
+                            "depth_start_frac": 0.0,
+                            "depth_end_frac": 1.0,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_coarse.status(), StatusCode::OK);
+        let body_coarse = resp_coarse.into_body().collect().await.unwrap().to_bytes();
+        let frame_coarse: LocalVizSuperresResponse =
+            serde_json::from_slice(&body_coarse).unwrap();
+        assert_eq!(frame_coarse.width, 16);
+        assert_eq!(frame_coarse.height, 12);
+        assert_eq!(frame_coarse.stride, 4);
+        assert_eq!(frame_coarse.field, "column_density_nh");
+        assert!(frame_coarse.vmin.is_finite() && frame_coarse.vmax.is_finite());
+        assert!(frame_coarse.vmax >= frame_coarse.vmin);
+        assert!(frame_coarse.sigma_clip_vmin.is_finite() && frame_coarse.sigma_clip_vmax.is_finite());
+        assert!(frame_coarse.cells_visited > 0);
+        assert!(frame_coarse.elapsed_ms >= 0.0);
+
+        let raw_coarse = decode_base64_for_test(&frame_coarse.values_b64).unwrap();
+        assert_eq!(raw_coarse.len(), frame_coarse.width * frame_coarse.height * 4);
+        let finite_coarse = raw_coarse
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .filter(|v| v.is_finite())
+            .count();
+        assert!(finite_coarse > 0, "expected finite Voronoi pixels in coarse pass");
+
+        // 3. Full pass (stride = 1) with demo_voronoi = true -> HTTP 200 & 16x more pixels
+        let resp_full = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "fov_deg": 45.0,
+                            "ortho": false,
+                            "ortho_half_height_kpc": 200.0,
+                            "width": 64,
+                            "height": 48,
+                            "stride": 1,
+                            "depth_start_frac": 0.0,
+                            "depth_end_frac": 1.0,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_full.status(), StatusCode::OK);
+        let body_full = resp_full.into_body().collect().await.unwrap().to_bytes();
+        let frame_full: LocalVizSuperresResponse = serde_json::from_slice(&body_full).unwrap();
+        assert_eq!(frame_full.width, 64);
+        assert_eq!(frame_full.height, 48);
+        assert_eq!(frame_full.stride, 1);
+        assert!(frame_full.seq > frame_coarse.seq);
+        assert!(frame_full.vmin.is_finite() && frame_full.vmax.is_finite());
+        assert!(frame_full.cells_visited > frame_coarse.cells_visited);
+
+        let raw_full = decode_base64_for_test(&frame_full.values_b64).unwrap();
+        assert_eq!(raw_full.len(), frame_full.width * frame_full.height * 4);
+
+        // 4. Unknown field returns 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "field": "not_a_voronoi_field",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_sequence_cancellation_semantics() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-cancel-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // Warm up the cached demo snapshot so render timing measures pure Voronoi work.
+        let demo = demo_voronoi_benchmark_snapshot();
+        assert!(!demo.snapshot.is_empty());
+
+        // 1. Direct atomic cancellation check via AppState::superres_seq (< 5 ms abort).
+        let stale_seq = state.next_superres_seq();
+        let newer_seq = state.next_superres_seq();
+        assert!(newer_seq > stale_seq);
+
+        let local_index = LocalVoronoiIndex::build(&demo.snapshot, [0.0, 0.0, 0.0], None);
+        let cam = VoronoiCamera {
+            eye_kpc: [0.0, 0.0, 320.0],
+            target_kpc: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 45.0,
+            ortho: false,
+            ortho_half_height_kpc: 200.0,
+            width: 512,
+            height: 512,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+            field: VoronoiField::ColumnDensityNh,
+        };
+        let t_cancel = Instant::now();
+        let cancelled_frame = render_voronoi_frame(
+            &local_index,
+            &demo.snapshot,
+            &cam,
+            1,
+            Some(&state.superres_seq),
+            stale_seq,
+        );
+        let cancel_elapsed = t_cancel.elapsed();
+        assert!(
+            cancelled_frame.is_none(),
+            "stale sequence render must abort when AppState::superres_seq has advanced"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_millis(5),
+            "expected < 5 ms cancellation latency, got {:.3} ms",
+            cancel_elapsed.as_secs_f64() * 1000.0
+        );
+
+        // 2. Concurrent HTTP superseding: launch a heavy full-res frame and immediately
+        // supersede it with a newer frame so the older request observes cancellation (409 CONFLICT).
+        let heavy_app = app.clone();
+        let heavy_task = tokio::spawn(async move {
+            heavy_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/superres")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "eye_kpc": [0.0, 0.0, 320.0],
+                                "target_kpc": [0.0, 0.0, 0.0],
+                                "width": 512,
+                                "height": 512,
+                                "stride": 1,
+                                "field": "nH",
+                                "demo_voronoi": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait briefly until the heavy handler has incremented superres_seq, then fire a newer request.
+        let seq_before = state.current_superres_seq();
+        for _ in 0..50 {
+            if state.current_superres_seq() > seq_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let resp_newer = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [15.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "width": 64,
+                            "height": 64,
+                            "stride": 4,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_newer.status(), StatusCode::OK);
+        let newer_body = resp_newer.into_body().collect().await.unwrap().to_bytes();
+        let newer_frame: LocalVizSuperresResponse = serde_json::from_slice(&newer_body).unwrap();
+        assert!(newer_frame.seq > seq_before + 1);
+
+        let resp_heavy = heavy_task.await.unwrap();
+        assert_eq!(
+            resp_heavy.status(),
+            StatusCode::CONFLICT,
+            "superseded in-flight 512x512 render should abort with 409 CONFLICT"
+        );
+        let heavy_body = resp_heavy.into_body().collect().await.unwrap().to_bytes();
+        let heavy_json: serde_json::Value = serde_json::from_slice(&heavy_body).unwrap();
+        assert_eq!(heavy_json["cancelled"].as_bool(), Some(true));
+        assert!(heavy_json["latest_seq"].as_u64().unwrap_or(0) > heavy_json["seq"].as_u64().unwrap_or(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_clipmap_adaptive_brick_and_zoom_refinement() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-clipmap-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state);
+
+        // 1. Coarse halo clipmap brick (half_size = 100 kpc, dim = 32 -> 6250 pc voxels)
+        let resp_wide = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "center_kpc": [0.0, 0.0, 0.0],
+                            "half_size_kpc": 100.0,
+                            "dim": 32
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wide.status(), StatusCode::OK);
+        let body_wide = resp_wide.into_body().collect().await.unwrap().to_bytes();
+        let wide: LocalVizClipmapResponse = serde_json::from_slice(&body_wide).unwrap();
+        assert_eq!(wide.dim, 32);
+        assert!((wide.voxel_size_pc - 6250.0).abs() < 1e-6);
+        assert!(wide.cells_in_frustum > 0);
+        assert!(wide.elapsed_ms >= 0.0);
+        assert_eq!(wide.vram_bytes, 32 * 32 * 32);
+        assert!(wide.quantized_u8_b64.is_none());
+
+        // 2. 10x deeper camera-locked zoom brick around off-center focus (half_size = 10 kpc, dim = 32 -> 625 pc)
+        let resp_zoom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "center_kpc": [4.0, -2.5, 1.0],
+                            "half_size_kpc": 10.0,
+                            "dim": 32,
+                            "field": "nH",
+                            "include_data": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_zoom.status(), StatusCode::OK);
+        let body_zoom = resp_zoom.into_body().collect().await.unwrap().to_bytes();
+        let zoom: LocalVizClipmapResponse = serde_json::from_slice(&body_zoom).unwrap();
+        assert_eq!(zoom.dim, 32);
+        assert!((zoom.voxel_size_pc - 625.0).abs() < 1e-6);
+        assert!((wide.voxel_size_pc / zoom.voxel_size_pc - 10.0).abs() < 1e-6);
+        assert_eq!(zoom.vram_bytes, wide.vram_bytes);
+        assert!(zoom.cells_in_frustum > 0);
+        let u8_bytes = decode_base64_for_test(zoom.quantized_u8_b64.as_deref().unwrap()).unwrap();
+        assert_eq!(u8_bytes.len(), 32 * 32 * 32);
+
+        // 3. Reject invalid half_size_kpc <= 0
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "center_kpc": [0.0, 0.0, 0.0],
+                            "half_size_kpc": -5.0,
+                            "dim": 32
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_loaded_snapshot_and_slice_mode() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-loaded-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(2048, 4242);
+        let _ = state.load_snapshot_blocking(snap, "unit-test-cgm".to_string());
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 260.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "ortho": true,
+                            "ortho_half_height_kpc": 120.0,
+                            "width": 48,
+                            "height": 48,
+                            "stride": 2,
+                            "field": "T",
+                            "mode": "slice",
+                            "demo_voronoi": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let frame: LocalVizSuperresResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(frame.width, 24);
+        assert_eq!(frame.height, 24);
+        assert_eq!(frame.stride, 2);
+        assert_eq!(frame.field, "slice_temp");
+        assert!(frame.vmin.is_finite() && frame.vmax.is_finite());
+        assert!(frame.cells_visited > 0);
+        let raw = decode_base64_for_test(&frame.values_b64).unwrap();
+        assert_eq!(raw.len(), 24 * 24 * 4);
+    }
+
+    fn build_test_fits_cube_3d(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        object: &str,
+        bunit: &str,
+    ) -> Vec<u8> {
+        let cards = [
+            "SIMPLE  =                    T / Standard FITS".to_string(),
+            "BITPIX  =                  -32 / IEEE float32".to_string(),
+            "NAXIS   =                    3".to_string(),
+            format!("NAXIS1  = {nx:>20}"),
+            format!("NAXIS2  = {ny:>20}"),
+            format!("NAXIS3  = {nz:>20}"),
+            format!("BUNIT   = '{bunit:<18}'"),
+            format!("OBJECT  = '{object:<18}'"),
+            "CTYPE1  = 'RA---SIN'".to_string(),
+            "CTYPE2  = 'DEC--SIN'".to_string(),
+            "CTYPE3  = 'VRAD    '".to_string(),
+            "CUNIT1  = 'deg     '".to_string(),
+            "CUNIT2  = 'deg     '".to_string(),
+            "CUNIT3  = 'km/s    '".to_string(),
+            "CRVAL1  =   1.854787500000E+02".to_string(),
+            "CDELT1  =  -2.777777777778E-03".to_string(),
+            "CRPIX1  =   4.000000000000E+00".to_string(),
+            "CRVAL3  =   0.000000000000E+00".to_string(),
+            "CDELT3  =   2.500000000000E+01".to_string(),
+            "CRPIX3  =   4.000000000000E+00".to_string(),
+        ];
+
+        let mut hdr = Vec::new();
+        for c in &cards {
+            let mut card = [b' '; 80];
+            let b = c.as_bytes();
+            let n = b.len().min(80);
+            card[..n].copy_from_slice(&b[..n]);
+            hdr.extend_from_slice(&card);
+        }
+        let mut end_card = [b' '; 80];
+        end_card[..3].copy_from_slice(b"END");
+        hdr.extend_from_slice(&end_card);
+        let rem = hdr.len() % 2880;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (2880 - rem), b' ');
+        }
+
+        let mut payload = Vec::with_capacity(nx * ny * nz * 4);
+        let cx = (nx as f32 - 1.0) * 0.5;
+        let cy = (ny as f32 - 1.0) * 0.5;
+        let cz = (nz as f32 - 1.0) * 0.5;
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let dz = z as f32 - cz;
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    let flux = 0.05 + 10.0 * (-r2 / 6.0).exp();
+                    payload.extend_from_slice(&flux.to_be_bytes());
+                }
+            }
+        }
+        let mut out = hdr;
+        out.extend_from_slice(&payload);
+        let drem = payload.len() % 2880;
+        if drem != 0 {
+            out.resize(out.len() + (2880 - drem), 0u8);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_multifile_collapsing_and_all_formats() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-multifile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let snapdir = tmp_root.join("snapdir_600");
+        let flat_dir = tmp_root.join("flat_shards");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        std::fs::create_dir_all(&flat_dir).unwrap();
+
+        // 8 shards + sidecar inside snapdir_600
+        for idx in 0..8usize {
+            std::fs::write(
+                snapdir.join(format!("snapshot_600.{idx}.hdf5")),
+                vec![0u8; 1024],
+            )
+            .unwrap();
+        }
+        std::fs::write(snapdir.join("snapshot_600.0.hdf5.ewah"), vec![0u8; 256]).unwrap();
+
+        // 16 shards inside flat_shards (simulating 680-shard collapse)
+        for idx in 0..16usize {
+            std::fs::write(flat_dir.join(format!("snap_099.{idx}.hdf5")), vec![1u8; 512]).unwrap();
+        }
+
+        // Single files of every supported format + ignored text file
+        std::fs::write(tmp_root.join("alma_m61.fits"), vec![0u8; 2880]).unwrap();
+        std::fs::write(tmp_root.join("muse_cube.fit"), vec![0u8; 2880]).unwrap();
+        std::fs::write(tmp_root.join("halo.npz"), vec![0u8; 256]).unwrap();
+        std::fs::write(tmp_root.join("density.npy"), vec![0u8; 128]).unwrap();
+        std::fs::write(tmp_root.join("cutout.hdf5"), vec![0u8; 1024]).unwrap();
+        std::fs::write(tmp_root.join("notes.txt"), b"skip").unwrap();
+
+        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-mf"));
+
+        // 1. Listing parent directory tags snapdir_600 & flat_shards as snapshot dirs and recognizes all formats
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_root.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: FsListResponse = serde_json::from_slice(&body).unwrap();
+
+        let snapdir_entry = parsed
+            .entries
+            .iter()
+            .find(|e| e.name == "snapdir_600")
+            .expect("snapdir_600 must be listed");
+        assert!(snapdir_entry.is_dir);
+        assert!(snapdir_entry.is_snapshot_dir);
+        assert!(snapdir_entry.is_simulation);
+        assert_eq!(snapdir_entry.shard_count, 8);
+        assert_eq!(snapdir_entry.size_bytes, 8 * 1024);
+        assert_eq!(snapdir_entry.format.as_deref(), Some("hdf5-multifile"));
+
+        let fmt_for = |fname: &str| {
+            parsed
+                .entries
+                .iter()
+                .find(|e| e.name == fname)
+                .and_then(|e| e.format.as_deref())
+        };
+        assert_eq!(fmt_for("alma_m61.fits"), Some("fits"));
+        assert_eq!(fmt_for("muse_cube.fit"), Some("fits"));
+        assert_eq!(fmt_for("halo.npz"), Some("npz"));
+        assert_eq!(fmt_for("density.npy"), Some("npy"));
+        assert_eq!(fmt_for("cutout.hdf5"), Some("hdf5"));
+        assert!(parsed.entries.iter().all(|e| e.name != "notes.txt"));
+
+        // 2. Listing inside flat_shards collapses all 16 shard files into ONE single entry pointing to shard 0
+        let canon_flat = std::fs::canonicalize(&flat_dir).unwrap();
+        let resp_flat = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_flat.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_flat.status(), StatusCode::OK);
+        let flat_body = resp_flat.into_body().collect().await.unwrap().to_bytes();
+        let flat_parsed: FsListResponse = serde_json::from_slice(&flat_body).unwrap();
+
+        assert_eq!(
+            flat_parsed.entries.len(),
+            1,
+            "16 multi-file shards must collapse into 1 entry, got {:?}",
+            flat_parsed.entries
+        );
+        let collapsed = &flat_parsed.entries[0];
+        assert_eq!(collapsed.name, "snap_099.0.hdf5");
+        assert!(collapsed.is_snapshot_dir);
+        assert!(collapsed.is_hdf5);
+        assert_eq!(collapsed.shard_count, 16);
+        assert_eq!(collapsed.size_bytes, 16 * 512);
+        assert_eq!(collapsed.format.as_deref(), Some("hdf5-multifile"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_inspect_synthetic_fits_cube() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-inspect-fits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fits_path = tmp_dir.join("alma_m61_co21.fits");
+        std::fs::write(
+            &fits_path,
+            build_test_fits_cube_3d(8, 6, 4, "ALMA-M61-CO21", "Jy/beam"),
+        )
+        .unwrap();
+
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fits-ins"));
+        let req_body = serde_json::json!({ "path": fits_path.to_string_lossy() });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.manifest.format, FileFormat::Fits);
+        assert_eq!(parsed.manifest.sim_code, SimCodeKind::FitsCube);
+        assert_eq!(parsed.manifest.shard_count, 1);
+        assert_eq!(parsed.manifest.grid_dims, Some([8, 6, 4]));
+        assert_eq!(parsed.manifest.display_name, "ALMA-M61-CO21");
+        assert!(parsed.manifest.inspect_ms < 150.0);
+        let hdr = parsed
+            .manifest
+            .fits_header
+            .expect("fits_header must be populated");
+        assert_eq!(hdr.bitpix, -32);
+        assert_eq!(hdr.unit, "Jy/beam");
+        assert_eq!(hdr.ctype, ["RA---SIN", "DEC--SIN", "VRAD"]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_open_synthetic_fits_cube_into_local_viz() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-open-fits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fits_path = tmp_dir.join("muse_lya_cube.fits");
+        std::fs::write(
+            &fits_path,
+            build_test_fits_cube_3d(8, 8, 8, "MUSE-LyA-Halo", "erg/s/cm2"),
+        )
+        .unwrap();
+
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-fits-open",
+        ));
+
+        // 1. Open FITS 3D cube purely in Rust (zero Python)
+        let req_body = serde_json::json!({ "path": fits_path.to_string_lossy() });
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+        let open_bytes = resp_open.into_body().collect().await.unwrap().to_bytes();
+        let open_parsed: SimulationOpenResponse = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(open_parsed.status, "ok");
+        assert_eq!(open_parsed.format, "fits");
+        assert_eq!(open_parsed.fits_dims, Some([8, 8, 8]));
+        assert_eq!(open_parsed.meta.num_cells, 512);
+        assert!(open_parsed.meta.name.contains("MUSE-LyA-Halo"));
+        assert_eq!(
+            open_parsed.local_viz_manifest_url,
+            "/api/local-viz/manifest_v2.json"
+        );
+
+        // 2. Verify /api/local-viz/manifest_v2.json serves the live FITS cube immediately
+        let resp_manifest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_manifest.status(), StatusCode::OK);
+        let m_bytes = resp_manifest.into_body().collect().await.unwrap().to_bytes();
+        let m_json: serde_json::Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_json["schema"], "tng50-viz/2");
+        assert!(m_json["galaxy"]["subhalo_id"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MUSE-LyA-Halo"));
+
+        // 3. Verify /api/local-viz/gas/L0/nH.u8.gz returns a valid non-empty 16^3 voxel cube
+        let resp_cube = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cube.status(), StatusCode::OK);
+        let gz_bytes = resp_cube.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+        let mut raw_cube = Vec::new();
+        decoder.read_to_end(&mut raw_cube).unwrap();
+        assert_eq!(raw_cube.len(), 16 * 16 * 16);
+        assert!(
+            raw_cube.iter().any(|&v| v > 128),
+            "Expected bright non-zero voxels from synthetic FITS Gaussian core"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_hdf5_open_backward_compat_alias() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-hdf5-compat",
+        ));
+        let req_body = serde_json::json!({ "path": "demo-cgm", "max_cells": 2048 });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hdf5/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SnapshotOpenResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.status, "ok");
+        assert_eq!(parsed.meta.num_cells, 2048);
+    }
+
+    #[tokio::test]
+    async fn test_cors_loopback_tauri_env_allow_and_evil_reject() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cors");
+        let extra = parse_cors_origins_env(" https://lab.example.org , https://viz.starslab.edu/ ");
+        let app = build_router_with_cors_origins(state, extra);
+
+        let allowed_origins = [
+            "http://127.0.0.1:8795",
+            "http://127.0.0.1",
+            "http://localhost:5173",
+            "http://localhost",
+            "http://[::1]:8795",
+            "http://[::1]",
+            "tauri://localhost",
+            "https://tauri.localhost",
+            "https://lab.example.org",
+            "https://viz.starslab.edu",
+        ];
+
+        for origin in allowed_origins {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                acao,
+                Some(origin),
+                "Expected CORS allow for origin {origin}, got {acao:?}"
+            );
+        }
+
+        let rejected_origins = [
+            "https://evil.example",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://localhost:99999",
+            "http://127.0.0.1:8795/path",
+            "https://attacker.local",
+        ];
+
+        for origin in rejected_origins {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+            assert!(
+                acao.is_none(),
+                "Expected NO Access-Control-Allow-Origin for evil origin {origin}, got {acao:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_viz_progressive_l0_first_and_background_prewarm() {
+        use flate2::read::GzDecoder;
+
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-test-l0-progressive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(16_000)).unwrap();
+        let _ = state.load_snapshot_blocking(snap, "demo-cgm".to_string());
+        let app = build_router(state.clone());
+
+        // 1. Initial L0 request computes ONLY L0 and returns immediately (cache MISS)
+        let resp_l0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_l0.status(), StatusCode::OK);
+        assert_eq!(
+            resp_l0.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let l0_gz = resp_l0.into_body().collect().await.unwrap().to_bytes();
+        let mut dec = GzDecoder::new(l0_gz.as_ref());
+        let mut raw_l0 = Vec::new();
+        dec.read_to_end(&mut raw_l0).unwrap();
+        assert_eq!(raw_l0.len(), 16 * 16 * 16);
+
+        // 2. Repeat L0 request hits the per-level LRU+TTL cache
+        let resp_l0_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_l0_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_l0_hit
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
+        let ver = state.current_snapshot_version();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all_warm = state.local_viz_cache.read().unwrap().contains_fresh(&(
+                ver,
+                "nH".to_string(),
+                16,
+                4,
+            ));
+            if all_warm || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        for li in 1..5 {
+            let uri = format!("/api/local-viz/gas/L{li}/nH.u8.gz?n=16");
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+                Some("HIT"),
+                "Expected background-prewarmed L{li} to be a cache HIT"
+            );
+            let gz = resp.into_body().collect().await.unwrap().to_bytes();
+            let mut d = GzDecoder::new(gz.as_ref());
+            let mut raw = Vec::new();
+            d.read_to_end(&mut raw).unwrap();
+            assert_eq!(raw.len(), 16 * 16 * 16);
+        }
+
+        // 4. Verify telemetry exposes live local_viz cache hit/miss counters
+        let tel_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tel_body = tel_resp.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&tel_body).unwrap();
+        assert_eq!(tel.local_viz_misses, 1);
+        assert!(tel.local_viz_hits >= 5);
+        assert_eq!(tel.local_viz_entries, 5);
+        assert!(tel.local_viz_bytes > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_hf_stale_while_revalidate_circuit_breaker_and_telemetry() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-test-swr-cb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+
+        // Configure DiskCache with 150ms JSON TTL so seeded catalog.json starts Fresh during
+        // seeding (surviving the initial prune_if_due) and then becomes Stale after 200ms,
+        // while binary cube remains Fresh (3600s TTL).
+        let disk_cache = DiskCache::new(&tmp_cache)
+            .with_ttls(Duration::from_millis(150), Duration::from_secs(3600));
+        let catalog_payload = br#"{"galaxy":{"R200c_kpc":246.4},"ions":["HI"],"entries":[]}"#;
+        disk_cache
+            .write_cached(cgs_core::atlas::AtlasScale::Cgm, "catalog.json", catalog_payload)
+            .unwrap();
+        let hf_catalog_path = tmp_cache.join("hf/cgm-atlas/resolve/main/catalog.json");
+        disk_cache
+            .write_path_atomic(&hf_catalog_path, catalog_payload)
+            .unwrap();
+        let hf_fresh_bin = tmp_cache.join("hf/cgm-atlas/resolve/main/cube.bin");
+        disk_cache
+            .write_path_atomic(&hf_fresh_bin, b"FRESH_BIN_PAYLOAD")
+            .unwrap();
+
+        // Trip circuit breaker for huggingface.co (3 failures -> open for 60s)
+        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        cb.record_failure("huggingface.co");
+        cb.record_failure("huggingface.co");
+        cb.record_failure("huggingface.co");
+        assert_eq!(cb.state("huggingface.co"), cache::CircuitState::Open);
+
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_disk_cache(disk_cache)
+            .with_circuit_breaker(cb);
+
+        // Also exercise object_cache miss + hit
+        let _o1 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+        let _o2 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+
+        let app = build_router(state);
+
+        // 1. Fresh binary cube -> HIT (no network, disk_cache_hits += 1)
+        let resp_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        // 2. Wait past the 150ms JSON TTL so catalog.json is Stale, then hit /api/hf/cgm/catalog.json
+        // with open circuit -> STALE fallback
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let resp_stale_proxy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stale_proxy.status(), StatusCode::OK);
+        assert_eq!(
+            resp_stale_proxy
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+        let stale_body = resp_stale_proxy.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(stale_body.as_ref(), catalog_payload);
+
+        // 3. Stale hosted catalog via /api/hosted/catalog with open circuit -> STALE fallback
+        let resp_stale_hosted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hosted/catalog?base_url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stale_hosted.status(), StatusCode::OK);
+        assert_eq!(
+            resp_stale_hosted
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+
+        // 4. Uncached file with open circuit -> immediate 503 Service Unavailable without network call
+        let resp_503 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/missing_file.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 5. Verify /api/telemetry exposes all per-tier counters accurately
+        let resp_tel = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tel.status(), StatusCode::OK);
+        let tel_bytes = resp_tel.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&tel_bytes).unwrap();
+        assert_eq!(tel.object_cache_misses, 1);
+        assert_eq!(tel.object_cache_hits, 1);
+        assert_eq!(tel.object_cache_entries, 1);
+        assert!(tel.object_cache_bytes > 0);
+        assert_eq!(tel.disk_cache_hits, 1);
+        assert_eq!(tel.stale_serves, 2);
+        assert_eq!(tel.circuit_open_skips, 3);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_fractions_valid_and_clamping() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-fractions-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Standard warm-hot CGM point with explicit z=0.0
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let data: CloudyIonFractionsResponse = serde_json::from_slice(&body).unwrap();
+        assert!((data.log_nh - (-3.8)).abs() < 1e-12);
+        assert!((data.log_t - 5.45).abs() < 1e-12);
+        assert!((data.z - 0.0).abs() < 1e-12);
+        assert_eq!(data.fractions.len(), 16);
+        for item in &data.fractions {
+            assert!(item.f_ion.is_finite() && (0.0..=1.0).contains(&item.f_ion));
+            assert!(item.log_f_ion.is_finite() && (-12.0..=0.0).contains(&item.log_f_ion));
+        }
+        let ovi = data
+            .fractions
+            .iter()
+            .find(|p| p.ion == "OVI")
+            .expect("OVI present");
+        assert!(ovi.f_ion > 0.1, "expected OVI > 0.1, got {}", ovi.f_ion);
+
+        // 2. Out-of-range coordinates clamp gracefully to valid CLOUDY table bounds
+        let resp_clamped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-99.0&log_t=15.0&z=9.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let clamped_body = resp_clamped.into_body().collect().await.unwrap().to_bytes();
+        let clamped: CloudyIonFractionsResponse = serde_json::from_slice(&clamped_body).unwrap();
+        assert!((clamped.log_nh - (-7.0)).abs() < 1e-12);
+        assert!((clamped.log_t - 9.0).abs() < 1e-12);
+        assert!((clamped.z - 3.0).abs() < 1e-12);
+        assert_eq!(clamped.fractions.len(), 16);
+
+        // 3. Omitting optional z defaults to z=0.0
+        let resp_default_z = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=0.0&log_t=3.8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_default_z.status(), StatusCode::OK);
+        let default_body = resp_default_z
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let default_data: CloudyIonFractionsResponse =
+            serde_json::from_slice(&default_body).unwrap();
+        assert!((default_data.z - 0.0).abs() < 1e-12);
+        let hi = default_data
+            .fractions
+            .iter()
+            .find(|p| p.ion == "HI")
+            .expect("HI present");
+        assert!(hi.f_ion > 0.5);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_fractions_rejects_non_finite_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-fractions-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        for uri in [
+            "/api/cloudy/ion-fractions?log_nh=NaN&log_t=5.45&z=0.0",
+            "/api/cloudy/ion-fractions?log_nh=-3.8&log_t=inf&z=0.0",
+            "/api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=-Infinity",
+            "/api/cloudy/ion-fractions?log_nh=abc&log_t=5.45&z=0.0",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for {uri}"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                err["error"].as_str().unwrap_or("").contains("finite"),
+                "expected descriptive finite-number error for {uri}, got {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_emissivities_defaults_and_explicit_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-emissivities-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Defaults: log_nh=-2.5, log_t=4.5, log_z=-0.5, path_kpc=15.0
+        let resp_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_default.status(), StatusCode::OK);
+        let default_body = resp_default.into_body().collect().await.unwrap().to_bytes();
+        let default_data: CloudyEmissivitiesResponse =
+            serde_json::from_slice(&default_body).unwrap();
+        assert!((default_data.log_nh - (-2.5)).abs() < 1e-12);
+        assert!((default_data.log_t - 4.5).abs() < 1e-12);
+        assert!((default_data.log_z_sun - (-0.5)).abs() < 1e-12);
+        assert!((default_data.path_kpc - 15.0).abs() < 1e-12);
+        assert_eq!(default_data.provenance, CLOUDY_PROVENANCE);
+        assert_eq!(default_data.lines.len(), 12);
+        for line in &default_data.lines {
+            assert!(line.log_emissivity.is_finite());
+            assert!(line.log_sb.is_finite());
+            assert!(line.wavelength_a > 0.0);
+            assert!(!line.reference_facility.is_empty());
+            assert_eq!(line.detectable, line.log_sb >= line.facility_limit_log_sb);
+        }
+
+        // 2. Explicit parameters and exact +log10(2) path_kpc doubling check
+        let resp_10 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_10.status(), StatusCode::OK);
+        let body_10 = resp_10.into_body().collect().await.unwrap().to_bytes();
+        let d10: CloudyEmissivitiesResponse = serde_json::from_slice(&body_10).unwrap();
+        assert!((d10.log_nh - (-2.0)).abs() < 1e-12);
+        assert!((d10.log_t - 4.2).abs() < 1e-12);
+        assert!((d10.log_z_sun - (-0.5)).abs() < 1e-12);
+        assert!((d10.path_kpc - 10.0).abs() < 1e-12);
+        assert_eq!(d10.lines.len(), 12);
+
+        let resp_20 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=20.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_20.status(), StatusCode::OK);
+        let body_20 = resp_20.into_body().collect().await.unwrap().to_bytes();
+        let d20: CloudyEmissivitiesResponse = serde_json::from_slice(&body_20).unwrap();
+        let log10_2 = 2.0_f64.log10();
+        for (l10, l20) in d10.lines.iter().zip(d20.lines.iter()) {
+            assert_eq!(l10.id, l20.id);
+            assert!(((l20.log_sb - l10.log_sb) - log10_2).abs() < 1e-6);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_emissivities_rejects_invalid_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-emissivities-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        for uri in [
+            "/api/cloudy/emissivities?log_nh=NaN&log_t=4.2&log_z=-0.5&path_kpc=10.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=inf&log_z=-0.5&path_kpc=10.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-Infinity&path_kpc=10.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=-5.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=abc",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for {uri}"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                err["error"].as_str().is_some_and(|s| !s.is_empty()),
+                "expected descriptive JSON error for {uri}, got {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_stretch_headers_on_volume_multilevel_and_local_viz() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-stretch",
+        ));
+
+        for stretch in ["manifest", "minmax", "zscale", "asinh", "percentile"] {
+            let uri = format!(
+                "/api/volume?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=12&encoding=u8&stretch={stretch}"
+            );
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "stretch={stretch} failed");
+            assert_eq!(
+                resp.headers()
+                    .get("x-cgs-stretch")
+                    .and_then(|v| v.to_str().ok()),
+                Some(stretch)
+            );
+            let z1: f64 = resp
+                .headers()
+                .get("x-cgs-z1")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("x-cgs-z1 header must be finite float");
+            let z2: f64 = resp
+                .headers()
+                .get("x-cgs-z2")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("x-cgs-z2 header must be finite float");
+            assert!(z1.is_finite() && z2.is_finite() && z2 > z1);
+        }
+
+        // Multilevel volume with zscale stretch
+        let resp_ml = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=OVI&resolution=16&encoding=u8&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ml.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ml
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("zscale")
+        );
+        assert!(resp_ml.headers().get("x-cgs-z1").is_some());
+        assert!(resp_ml.headers().get("x-cgs-z2").is_some());
+
+        // Local-viz manifest + gas cube with asinh stretch
+        let resp_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=asinh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_m.status(), StatusCode::OK);
+        assert_eq!(
+            resp_m
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("asinh")
+        );
+        assert!(resp_m.headers().get("x-cgs-z1").is_some());
+        assert!(resp_m.headers().get("x-cgs-z2").is_some());
+
+        let resp_g = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_g.status(), StatusCode::OK);
+        assert_eq!(
+            resp_g
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("asinh")
+        );
+        assert!(resp_g.headers().get("x-cgs-z1").is_some());
+        assert!(resp_g.headers().get("x-cgs-z2").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_volume_compare_endpoint() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-compare",
+        ));
+        let req_body = serde_json::json!({
+            "field_a": "HI",
+            "field_b": "OVII",
+            "object_id_a": "cgm-488530",
+            "scale_a": "CGM",
+            "suite_a": "TNG50-1",
+            "box_size_a": 492.8,
+            "resolution": 16,
+            "mode": "robust_significance",
+            "stretch": "zscale",
+            "include_quantized": true,
+            "compute_shift_2d": true
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/compare")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("x-cgs-z1").is_some());
+        assert!(resp.headers().get("x-cgs-z2").is_some());
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["mode"], "robust_significance");
+        assert_eq!(parsed["stretch"], "zscale");
+        assert_eq!(parsed["resolution"], 16);
+        assert_eq!(parsed["same_units"], true);
+        assert!(parsed["hi_shared"].as_f64().unwrap() > parsed["lo_shared"].as_f64().unwrap());
+        assert!(
+            parsed["lo_shared"].as_f64().unwrap() > -13.0,
+            "sparse floor should be excluded from shared ZScale bounds: {}",
+            parsed["lo_shared"]
+        );
+        assert!(parsed["overlap_voxels"].as_u64().unwrap() > 0);
+        assert!(parsed["quantized_a_b64"].as_str().is_some());
+        assert!(parsed["quantized_b_b64"].as_str().is_some());
+        assert!(parsed["quantized_delta_b64"].as_str().is_some());
+        assert!(parsed["shift_2d"].is_object());
+
+        // Cross-unit comparison (nH vs T) must use independent foreground ZScale ranges
+        let cross_req = serde_json::json!({
+            "field_a": "nH",
+            "field_b": "T",
+            "object_id_a": "cgm-488530",
+            "scale_a": "CGM",
+            "suite_a": "TNG50-1",
+            "box_size_a": 492.8,
+            "resolution": 16,
+            "mode": "diff",
+            "stretch": "zscale",
+            "include_quantized": true
+        });
+        let cross_resp = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-compare",
+        ))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/volume/compare")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cross_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cross_resp.headers().get("x-cgs-same-units").and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let cross_body = cross_resp.into_body().collect().await.unwrap().to_bytes();
+        let cross_parsed: serde_json::Value = serde_json::from_slice(&cross_body).unwrap();
+        assert_eq!(cross_parsed["same_units"], false);
+        assert!(cross_parsed["hi_a"].as_f64().unwrap() > cross_parsed["lo_a"].as_f64().unwrap());
+        assert!(cross_parsed["hi_b"].as_f64().unwrap() > cross_parsed["lo_b"].as_f64().unwrap());
+        assert!(
+            cross_parsed["lo_a"].as_f64().unwrap() < 0.0 && cross_parsed["lo_b"].as_f64().unwrap() > 2.0,
+            "expected independent nH (<0) and T (>2) ranges, got A=[{}, {}], B=[{}, {}]",
+            cross_parsed["lo_a"],
+            cross_parsed["hi_a"],
+            cross_parsed["lo_b"],
+            cross_parsed["hi_b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_provenance_and_anomalies_on_ray_and_spectrum() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-prov",
+        ));
+
+        let resp_spec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let bytes = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let prov = parsed
+            .get("provenance")
+            .expect("/api/spectrum must include provenance capsule");
+        assert!(prov["cloudy_table"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CLOUDY"));
+        let stars_src = prov["stars_source"].as_str().unwrap_or("");
+        assert!(stars_src == "parttype4" || stars_src == "gas-proxy");
+        assert!(prov["eeos_applied"].is_boolean());
+        assert!(prov["lut_clamped_fraction"].is_number());
+
+        let ray_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 128
+            }
+        });
+        let resp_ray = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ray.status(), StatusCode::OK);
+        let rbytes = resp_ray.into_body().collect().await.unwrap().to_bytes();
+        let rparsed: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
+        assert!(
+            rparsed.get("provenance").is_some(),
+            "/api/ray/cast must include provenance capsule"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_models_and_c23_fg20_endpoints() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-models-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. GET /api/cloudy/models returns metadata for both c17-fg11 and c23-fg20
+        let resp_models = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_models.status(), StatusCode::OK);
+        let body_models = resp_models.into_body().collect().await.unwrap().to_bytes();
+        let catalog: CloudyModelsResponse = serde_json::from_slice(&body_models).unwrap();
+        assert_eq!(catalog.default_model, "c17-fg11");
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].id, "c17-fg11");
+        assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
+        assert_eq!(catalog.models[1].id, "c23-fg20");
+        assert_eq!(catalog.models[1].label, "CLOUDY c23.01 / FG20");
+
+        // 2. GET /api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20
+        let resp_locus_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=c17-fg11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_locus_c17.status(), StatusCode::OK);
+        let locus_c17: serde_json::Value = serde_json::from_slice(
+            &resp_locus_c17.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(locus_c17["model"], "c17-fg11");
+        assert_eq!(locus_c17["model_label"], "CLOUDY c17.03 / FG11");
+
+        let resp_locus_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_locus_c23.status(), StatusCode::OK);
+        let locus_c23: serde_json::Value = serde_json::from_slice(
+            &resp_locus_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(locus_c23["model"], "c23-fg20");
+        assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert!(
+            locus_c23["pie_peak_log_nh"].as_f64().unwrap()
+                < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
+            "Expected c23-fg20 OVI PIE peak log nH to shift lower than c17-fg11"
+        );
+
+        // 3. GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20
+        let resp_ratio_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ratio_c23.status(), StatusCode::OK);
+        let ratio_c23: serde_json::Value = serde_json::from_slice(
+            &resp_ratio_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ratio_c23["model"], "c23-fg20");
+        assert_eq!(ratio_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(ratio_c23["ion_num"], "OVI");
+        assert_eq!(ratio_c23["ion_den"], "HI");
+
+        // 4. Unknown model parameter returns 400 BAD_REQUEST
+        let resp_bad_model = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=not-a-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_raycast_with_selectable_ionization_model() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-raycast-model-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(4096, 42);
+        state.load_snapshot_blocking(snap, "synthetic-cgm-c23-test".to_string());
+        let app = build_router(state);
+
+        let ray_payload = serde_json::json!({
+            "ray": {
+                "origin_kpc": [45.0, 0.0, -180.0],
+                "direction": [0.0, 0.0, 1.0],
+                "length_kpc": 360.0,
+                "redshift": 0.0
+            },
+            "include_samples": false
+        });
+
+        let resp_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast?model=c17-fg11")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c17.status(), StatusCode::OK);
+        let json_c17: serde_json::Value = serde_json::from_slice(
+            &resp_c17.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_c17["model"], "c17-fg11");
+        assert_eq!(json_c17["model_label"], "CLOUDY c17.03 / FG11");
+
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let json_c23: serde_json::Value = serde_json::from_slice(
+            &resp_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_c23["model"], "c23-fg20");
+        assert_eq!(json_c23["model_label"], "CLOUDY c23.01 / FG20");
+
+        let cols_c17 = json_c17["column_densities_cm2"].as_array().unwrap();
+        let cols_c23 = json_c23["column_densities_cm2"].as_array().unwrap();
+        assert_eq!(cols_c17.len(), 16);
+        assert_eq!(cols_c23.len(), 16);
+        let any_shifted = cols_c17.iter().zip(cols_c23.iter()).any(|(a, b)| {
+            let va = a.as_f64().unwrap_or(0.0);
+            let vb = b.as_f64().unwrap_or(0.0);
+            va > 0.0 && ((vb - va).abs() / va) > 1e-3
+        });
+        assert!(
+            any_shifted,
+            "Expected raycast column densities to shift measurably between c17-fg11 and c23-fg20"
+        );
+
+        // Also verify /api/ray/cast accepts ?model=c23
+        let resp_alias = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let json_alias: serde_json::Value = serde_json::from_slice(
+            &resp_alias.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_alias["model"], "c23-fg20");
+        assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+    }
+
+    #[tokio::test]
+    async fn test_api_simulation_and_snapshot_open_subvolume_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-subvolume-open-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state);
+
+        // 1. Backwards-compatible call without subvolume fields
+        let resp_compat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_compat.status(), StatusCode::OK);
+        let j_compat: serde_json::Value = serde_json::from_slice(
+            &resp_compat.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_compat["meta"]["num_cells"], 2000);
+        assert_eq!(j_compat["streaming_stats"]["cells_loaded"], 2000);
+        assert_eq!(j_compat["streaming_stats"]["cropped_by_radius"], false);
+
+        // 2. Spherical radius crop + center_kpc + max_cells via /api/simulation/open
+        let resp_crop = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path": "demo-cgm",
+                            "center_kpc": [0.0, 0.0, 0.0],
+                            "radius_kpc": 80.0,
+                            "max_cells": 4000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_crop.status(), StatusCode::OK);
+        let j_crop: serde_json::Value = serde_json::from_slice(
+            &resp_crop.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let cropped_n = j_crop["meta"]["num_cells"].as_u64().unwrap();
+        assert!(cropped_n > 0 && cropped_n < 4000);
+        assert_eq!(j_crop["streaming_stats"]["cropped_by_radius"], true);
+        assert_eq!(j_crop["streaming_stats"]["cells_loaded"], cropped_n);
+
+        // 3. Same optional parameters accepted on /api/snapshot/open
+        let resp_snap = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path_or_preset": "demo-cgm",
+                            "radius_kpc": 100.0,
+                            "max_cells": 3000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_snap.status(), StatusCode::OK);
+        let j_snap: serde_json::Value = serde_json::from_slice(
+            &resp_snap.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let snap_n = j_snap["meta"]["num_cells"].as_u64().unwrap();
+        assert!(snap_n > 0 && snap_n < 3000);
+        assert_eq!(j_snap["streaming_stats"]["cropped_by_radius"], true);
+    }
+
+    #[tokio::test]
+    async fn test_kinematics_xcorr_and_spectrum_export_endpoints() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let vel: Vec<f64> = (-150..=150).map(|i| (i as f64) * 2.0).collect();
+        let flux_a: Vec<f64> = vel
+            .iter()
+            .map(|&v| (-1.2 * (-0.5 * (v / 20.0).powi(2)).exp()).exp())
+            .collect();
+        let flux_b: Vec<f64> = vel
+            .iter()
+            .map(|&v| (-1.2 * (-0.5 * ((v - 42.5) / 20.0).powi(2)).exp()).exp())
+            .collect();
+
+        // 1. POST /api/kinematics/xcorr recovers +42.5 km/s shift
+        let resp_xc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/xcorr")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel,
+                            "flux_a": flux_a,
+                            "flux_b": flux_b,
+                            "max_lag_kms": 150.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_xc.status(), StatusCode::OK);
+        let j_xc: serde_json::Value = serde_json::from_slice(
+            &resp_xc.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let dv_peak = j_xc["dv_peak_kms"].as_f64().unwrap();
+        let r_max = j_xc["r_max"].as_f64().unwrap();
+        assert!((dv_peak - 42.5).abs() < 0.5, "got dv_peak={dv_peak}");
+        assert!(r_max > 0.98, "got r_max={r_max}");
+        assert_eq!(j_xc["aligned"], false);
+
+        // 2. POST /api/spectrum/export (FITS)
+        let resp_fits = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectrum/export")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "format": "fits",
+                            "object": "cgm-488530",
+                            "ion": "OVI 1032",
+                            "lambda_rest_a": 1031.9261,
+                            "redshift": 0.2,
+                            "resolving_power": 18000.0,
+                            "snr": 25.0,
+                            "vel_kms": vel,
+                            "flux": flux_a,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fits.status(), StatusCode::OK);
+        assert_eq!(
+            resp_fits.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/fits"
+        );
+        assert!(resp_fits
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(".fits"));
+        let fits_bytes = resp_fits.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(fits_bytes.len() % 2880, 0);
+        assert!(fits_bytes.starts_with(b"SIMPLE  =                    T"));
+
+        // 3. POST /api/spectrum/export (ASCII)
+        let resp_ascii = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectrum/export")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "format": "ascii",
+                            "object": "cgm-488530",
+                            "ion": "OVI 1032",
+                            "lambda_rest_a": 1031.9261,
+                            "redshift": 0.2,
+                            "resolving_power": 18000.0,
+                            "snr": 25.0,
+                            "vel_kms": vel,
+                            "flux": flux_a,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ascii.status(), StatusCode::OK);
+        assert!(resp_ascii
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(".dat"));
+        let ascii_text =
+            String::from_utf8(resp_ascii.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(ascii_text.contains("# OBJECT: cgm-488530"));
+        assert!(ascii_text.contains("v_kms\tlambda_rest_A\tlambda_obs_A\tflux\terror\ttau"));
+    }
+
+    #[tokio::test]
+    async fn test_kinematics_azimuthal_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // Bipolar outflow excess: minor-axis (60°-120°, 240°-300°) ~ 14.6 vs major-axis ~ 13.7
+        let mut az_deg = Vec::new();
+        let mut log_n = Vec::new();
+        for i in 0..48 {
+            let az = (i as f64) * 7.5 + 3.0;
+            let phi = cgs_core::fold_azimuth_deg(az);
+            let ln = if phi >= 60.0 {
+                14.6 + ((i % 3) as f64) * 0.05
+            } else if phi <= 30.0 {
+                13.7 + ((i % 3) as f64) * 0.05
+            } else {
+                14.1
+            };
+            az_deg.push(az);
+            log_n.push(ln);
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/azimuthal")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "az_deg": az_deg,
+                            "log_n": log_n,
+                            "threshold": 14.0,
+                            "n_bins": 6
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["total_rays"].as_u64().unwrap(), 48);
+        assert_eq!(j["bins"].as_array().unwrap().len(), 6);
+        let delta = j["delta_log_n"].as_f64().unwrap();
+        let p_val = j["p_value"].as_f64().unwrap();
+        let z_score = j["mann_whitney_z"].as_f64().unwrap();
+        assert!(delta > 0.7, "expected delta_log_n > 0.7, got {delta}");
+        assert!(z_score > 3.5, "expected z > 3.5, got {z_score}");
+        assert!(p_val < 0.005, "expected p_value < 0.005, got {p_val}");
+
+        // Mismatched lengths -> 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/azimuthal")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "az_deg": [0.0, 90.0],
+                            "log_n": [14.0],
+                            "threshold": 14.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_kinematics_thermal_decomp_single_batch_and_validation() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let m_hi = 1.00794_f64;
+        let m_civ = 12.011_f64;
+        let c_t = 0.01650378_f64;
+        let b_hi = (c_t * 1.0e4 / m_hi + 64.0).sqrt();
+        let b_civ = (c_t * 1.0e4 / m_civ + 64.0).sqrt();
+
+        // 1. Single pair (ion names)
+        let resp_single = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/thermal-decomp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ion_light": "HI 1216",
+                            "ion_heavy": "CIV 1548",
+                            "b_light_kms": b_hi,
+                            "err_b_light_kms": 0.9,
+                            "b_heavy_kms": b_civ,
+                            "err_b_heavy_kms": 0.6
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_single.status(), StatusCode::OK);
+        let j_single: serde_json::Value = serde_json::from_slice(
+            &resp_single.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!((j_single["log_t_k"].as_f64().unwrap() - 4.0).abs() < 0.001);
+        assert!((j_single["b_nt_kms"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(j_single["regime"], "thermally_dominated");
+        assert_eq!(j_single["is_upper_limit_t"], false);
+
+        // 2. Batch of velocity-matched pairs
+        let resp_batch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/thermal-decomp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "pairs": [
+                                {
+                                    "ion_light": "HI",
+                                    "ion_heavy": "CIV",
+                                    "v_cen_kms": -32.4,
+                                    "dv_kms": 2.1,
+                                    "b_light_kms": b_hi,
+                                    "err_b_light_kms": 0.8,
+                                    "b_heavy_kms": b_civ,
+                                    "err_b_heavy_kms": 0.5
+                                },
+                                {
+                                    "ion_light": "HI",
+                                    "ion_heavy": "MgII",
+                                    "v_cen_kms": 15.0,
+                                    "dv_kms": -4.0,
+                                    "b_light_kms": 22.0,
+                                    "err_b_light_kms": 1.0,
+                                    "b_heavy_kms": 3.0,
+                                    "err_b_heavy_kms": 0.4
+                                },
+                                {
+                                    "ion_light": "HI",
+                                    "ion_heavy": "OVI",
+                                    "v_cen_kms": 64.5,
+                                    "dv_kms": 6.2,
+                                    "b_light_kms": 16.0,
+                                    "err_b_light_kms": 1.0,
+                                    "b_heavy_kms": 21.0,
+                                    "err_b_heavy_kms": 1.2
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_batch.status(), StatusCode::OK);
+        let j_batch: serde_json::Value = serde_json::from_slice(
+            &resp_batch.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let results = j_batch["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["regime"], "thermally_dominated");
+        assert_eq!(results[1]["regime"], "upper_limit_thermal");
+        assert_eq!(results[1]["is_upper_limit_t"], true);
+        assert_eq!(results[2]["regime"], "multiphase_unresolved");
+        assert!(results[2]["temperature_k"].is_null());
+
+        // 3. Reject same-element degenerate pair
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/thermal-decomp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ion_light": "CII",
+                            "ion_heavy": "CIV",
+                            "b_light_kms": 18.0,
+                            "b_heavy_kms": 12.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_cast_survey_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Before opening a snapshot -> 412 PRECONDITION_FAILED
+        let resp_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays": 36}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 2. Open built-in CGM preset snapshot
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 20000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        // 3. Cast 36-ray survey with c17-fg11
+        let resp_survey = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_rays": 36,
+                            "b_min_kpc": 10.0,
+                            "b_max_kpc": 180.0,
+                            "model": "c17-fg11"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_survey.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp_survey.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["n_rays"].as_u64().unwrap(), 36);
+        assert_eq!(j["model"].as_str().unwrap(), "c17-fg11");
+        assert!(j["elapsed_ms"].as_f64().unwrap() >= 0.0);
+        let entries = j["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 36);
+        let first = &entries[0];
+        assert!(first["id"].as_str().unwrap().starts_with("local_b"));
+        assert!(first["b_kpc"].as_f64().unwrap() >= 10.0);
+        assert!(first["azimuth_deg"].as_f64().unwrap().is_finite());
+        assert_eq!(first["p0"].as_array().unwrap().len(), 3);
+        assert_eq!(first["p1"].as_array().unwrap().len(), 3);
+        let log_n = first["logN"].as_object().unwrap();
+        assert_eq!(log_n.len(), 16);
+        assert!(log_n["HI"].as_f64().unwrap().is_finite());
+        assert!(log_n["OVI"].as_f64().unwrap().is_finite());
+
+        // 4. Cast with c23-fg20
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "n_rays": 16, "model": "c23-fg20" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let j23: serde_json::Value = serde_json::from_slice(
+            &resp_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j23["n_rays"].as_u64().unwrap(), 16);
+        assert_eq!(j23["model"].as_str().unwrap(), "c23-fg20");
+
+        // 5. Unknown model -> 400 BAD_REQUEST
+        let resp_bad_model = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays": 16, "model": "unknown-grid"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_analysis_radial_profiles_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Hosted Virial NFW+Beta Reference when no local snapshot is loaded
+        let resp_ref = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_bins": 20,
+                            "sector": "all_sky",
+                            "halo_meta": {
+                                "name": "TNG-Cluster-001",
+                                "scale": "ICM",
+                                "m200c": 5.0e14,
+                                "r200c": 1600.0,
+                                "redshift": 0.0
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ref.status(), StatusCode::OK);
+        let j_ref: serde_json::Value = serde_json::from_slice(
+            &resp_ref.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_ref["source_kind"].as_str().unwrap(), "Virial NFW+Beta Reference");
+        assert_eq!(j_ref["bins"].as_array().unwrap().len(), 20);
+        assert!(j_ref["csv"].as_str().unwrap().starts_with("r_inner_kpc,"));
+        assert!(j_ref["latex"].as_str().unwrap().contains("\\begin{deluxetable}"));
+        assert!(j_ref["scorecard"]["min_tcool_tff"].as_f64().unwrap() > 0.0);
+
+        // 2. Open built-in demo-cgm snapshot and verify 3D Voronoi radial profiles + sector toggle
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 25000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        let resp_local = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_bins": 24,
+                            "sector": "minor_outflow"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+        let j_loc: serde_json::Value = serde_json::from_slice(
+            &resp_local.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_loc["sector"].as_str().unwrap(), "minor_outflow");
+        assert_eq!(j_loc["bins"].as_array().unwrap().len(), 24);
+        assert!(j_loc["elapsed_ms"].as_f64().unwrap() >= 0.0);
+        assert!(j_loc["r200c_kpc"].as_f64().unwrap() > 0.0);
+        assert!(j_loc["r500c_kpc"].as_f64().unwrap() > 0.0);
+
+        // 3. Explicit demo_scale ICM check
+        let resp_icm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"demo_scale": "icm", "n_bins": 16}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_icm.status(), StatusCode::OK);
+        let j_icm: serde_json::Value = serde_json::from_slice(
+            &resp_icm.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_icm["bins"].as_array().unwrap().len(), 16);
+        assert!(j_icm["bins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["t_sl_kev"].as_f64().is_some()));
+
+        // 4. Invalid radial bounds -> 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"r_min_kpc": 200.0, "r_max_kpc": 50.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_is_cors_origin_allowed_windows_tauri_v2_and_rejects_lookalikes() {
+        let extra = vec!["https://studio.example.edu".to_string()];
+
+        // Allowed Windows, macOS, and Linux Tauri v2 desktop origins
+        assert!(is_cors_origin_allowed("http://tauri.localhost", &[]));
+        assert!(is_cors_origin_allowed("http://tauri.localhost/", &[]));
+        assert!(is_cors_origin_allowed("HTTP://TAURI.LOCALHOST", &[]));
+        assert!(is_cors_origin_allowed("tauri://localhost", &[]));
+        assert!(is_cors_origin_allowed("https://tauri.localhost", &[]));
+
+        // Allowed loopback origins
+        assert!(is_cors_origin_allowed("http://localhost", &[]));
+        assert!(is_cors_origin_allowed("http://localhost:5173", &[]));
+        assert!(is_cors_origin_allowed("http://127.0.0.1:8790", &[]));
+        assert!(is_cors_origin_allowed("http://[::1]:19043", &[]));
+
+        // Explicit allowlist
+        assert!(is_cors_origin_allowed("https://studio.example.edu", &extra));
+
+        // Rejected evil lookalikes, subdomains, invalid ports, and arbitrary origins
+        assert!(!is_cors_origin_allowed("http://tauri.localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("https://tauri.localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("tauri://localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("http://localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("https://evil.example.com", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.1:99999", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.1:abc", &[]));
+        assert!(!is_cors_origin_allowed("", &[]));
+        assert!(!is_cors_origin_allowed("http://tauri.localhost evil", &[]));
+    }

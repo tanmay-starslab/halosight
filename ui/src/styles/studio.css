@@ -26346,3 +26346,532 @@ input[type='range'].studio-range:focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================================
+ * Wave 59B: Cosmic Dawn, JWST High-z UVLF & Reionization Lab (Issue #253)
+ * ============================================================================ */
+.reion-backdrop {
+  align-items: center;
+  padding: 12px;
+}
+
+.reion-card {
+  width: min(1390px, calc(100vw - 24px));
+  height: min(865px, calc(100vh - 24px));
+  max-height: calc(100vh - 24px);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+}
+
+.modal-backdrop.open .reion-card {
+  animation: modal-glass-in 200ms var(--ease-flow) both;
+}
+
+.reion-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  min-height: 46px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.reion-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.reion-header-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.reion-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.reion-status {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+}
+
+.reion-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.reion-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.reion-ctrl-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.reion-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.reion-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.reion-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-border);
+}
+
+.reion-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.reion-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.reion-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.reion-tab-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.reion-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.reion-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.reion-body {
+  display: grid;
+  grid-template-columns: 266px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.reion-sidebar {
+  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  overflow-y: auto;
+}
+
+.reion-section-head {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.reion-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.reion-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.reion-slider-head .mono {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 10.8px;
+}
+
+.reion-slider-row input[type='range'] {
+  width: 100%;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.reion-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.reion-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.reion-check input {
+  accent-color: var(--gold);
+}
+
+.reion-physics-box {
+  margin-top: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.reion-physics-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent-text);
+}
+
+.reion-physics-line {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.reion-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.reion-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.reion-kpi {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.reion-kpi-accent {
+  border-color: var(--accent-border);
+}
+
+.reion-kpi-good {
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+.reion-kpi-warn {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.reion-kpi-label {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reion-kpi-val {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reion-kpi-sub {
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reion-panel {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.reion-panel.active {
+  display: flex;
+}
+
+.reion-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.reion-stack-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.reion-canvas-card,
+.reion-table-card {
+  border-radius: 10px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.reion-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.reion-card-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.reion-badge {
+  font-size: 10.5px;
+  color: var(--accent-text);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  white-space: nowrap;
+}
+
+.reion-canvas-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.reion-tall-wrap {
+  height: 556px;
+}
+
+.reion-half-wrap {
+  height: 254px;
+}
+
+.reion-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.reion-table-scroll {
+  overflow-x: auto;
+}
+
+.reion-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.reion-table th,
+.reion-table td {
+  padding: 6px 9px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.reion-table th {
+  font-size: 10.2px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  white-space: nowrap;
+}
+
+.reion-table td strong {
+  color: var(--text-primary);
+}
+
+.reion-row-highlight td {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.reion-bench-click {
+  cursor: pointer;
+}
+
+.reion-bench-click:hover td {
+  background: var(--bg-hover);
+}
+
+.reion-sig-good strong {
+  color: #4ade80;
+}
+
+[data-theme='light'] .reion-sig-good strong {
+  color: #15803d;
+}
+
+.reion-sig-warn strong {
+  color: #f59e0b;
+}
+
+[data-theme='light'] .reion-sig-warn strong {
+  color: #b45309;
+}
+
+[data-theme='light'] .reion-card {
+  background: #fcfcf9;
+}
+
+[data-theme='light'] .reion-kpi,
+[data-theme='light'] .reion-canvas-card,
+[data-theme='light'] .reion-table-card,
+[data-theme='light'] .reion-physics-box,
+[data-theme='light'] .reion-select {
+  background: #ffffff;
+}
+
+[data-theme='light'] .reion-sidebar,
+[data-theme='light'] .reion-tabs,
+[data-theme='light'] .reion-card-head,
+[data-theme='light'] .reion-table th {
+  background: #f5f5f0;
+}
+
+@media (max-width: 1120px) {
+  .reion-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .reion-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .reion-grid-2 {
+    grid-template-columns: 1fr;
+  }
+  .reion-tall-wrap {
+    height: 390px;
+  }
+}

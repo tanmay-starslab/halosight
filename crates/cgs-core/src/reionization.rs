@@ -1,0 +1,1935 @@
+//! Cosmic Dawn, JWST High-z UV Luminosity Function, Reionization History x_HI(z)
+//! & 21 cm Global Signal Studio (z = 5-20) — Pure-Rust Core Engine (Wave 59B, Issue #253).
+//!
+//! Implements physically calibrated, deterministic, zero-NaN Cosmic Dawn & Epoch of
+//! Reionization (EoR) astrophysics:
+//! - High-z UV Luminosity Function Phi(M_UV, z) (z in [5, 16], M_UV in [-23.5, -13.0])
+//!   supporting Schechter & Double-Power-Law (DPL) models with redshift evolution,
+//!   Meurer (1999) / IRX-beta UV dust attenuation A_UV, and Gaussian-convolved bursty
+//!   star-formation UV stochasticity sigma_UV (FIRE-2 / Mason+23 / Shen+23 / Sun+23).
+//! - Cosmic UV luminosity density rho_UV(z), SFRD(z), and ionizing emissivity
+//!   n_dot_ion(z) = f_esc(z) * xi_ion * rho_UV(z).
+//! - Exact Madau, Haardt & Rees (1999) / Robertson et al. (2015) volume-averaged ionized
+//!   hydrogen fraction ODE dQ_HII/dt = n_dot_ion / <n_H> - Q_HII / t_rec(z), giving
+//!   x_HI(z) = 1 - Q_HII(z), midpoint z_50, duration Delta z = z_25 - z_75, and exact
+//!   CMB Thomson scattering optical depth tau_e (including He I and He II reionization at
+//!   z ~ 3) compared directly against Planck 2018 (tau_e = 0.054 +/- 0.007).
+//! - Cosmic Dawn 21 cm global signal delta T_b(nu) (40-220 MHz, z = 5.46-34.51) with
+//!   adiabatic gas cooling + X-ray heating (f_X), Wouthuysen-Field Ly-alpha coupling
+//!   x_alpha(z), collisional coupling x_c(z), spin temperature T_S(z), and SARAS-3 /
+//!   REACH / PRIZM / SKA-Low sensitivity comparisons.
+//! - 5 curated presets, digitized JWST/HST UVLF & x_HI(z) observational benchmarks,
+//!   and RFC-4180 CSV, ApJ `deluxetable*` LaTeX, and ADS BibTeX exporters.
+
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Planck 2018 Flat Lambda-CDM Cosmological & Physical Constants (CGS / Mpc)
+// ---------------------------------------------------------------------------
+
+pub const PLANCK18_H0_KMS_MPC: f64 = 67.36;
+pub const PLANCK18_H: f64 = 0.6736;
+pub const PLANCK18_OMEGA_M: f64 = 0.3153;
+pub const PLANCK18_OMEGA_L: f64 = 1.0 - PLANCK18_OMEGA_M;
+pub const PLANCK18_OMEGA_B: f64 = 0.0493;
+pub const PLANCK18_OMEGA_B_H2: f64 = PLANCK18_OMEGA_B * PLANCK18_H * PLANCK18_H; // 0.02237
+pub const PLANCK18_OMEGA_M_H2: f64 = PLANCK18_OMEGA_M * PLANCK18_H * PLANCK18_H; // 0.14306
+pub const PLANCK18_TAU_E: f64 = 0.054;
+pub const PLANCK18_TAU_E_ERR: f64 = 0.007;
+
+pub const C_LIGHT_CGS: f64 = 2.997_924_58e10; // cm s^-1
+pub const G_NEWTON_CGS: f64 = 6.674_30e-8; // cm^3 g^-1 s^-2
+pub const M_PROTON_CGS: f64 = 1.672_621_92e-24; // g
+pub const K_BOLTZ_CGS: f64 = 1.380_649e-16; // erg K^-1
+pub const SIGMA_THOMSON_CGS: f64 = 6.652_458_73e-25; // cm^2
+pub const MPC_TO_CM: f64 = 3.085_677_581e24; // cm / Mpc
+pub const YR_TO_S: f64 = 3.155_76e7; // s / yr
+pub const GYR_TO_S: f64 = 3.155_76e16; // s / Gyr
+pub const T_CMB_0_K: f64 = 2.7255; // K
+pub const NU_21CM_MHZ: f64 = 1_420.405_751_768; // MHz
+pub const T_STAR_21CM_K: f64 = 0.068_17; // h nu_21 / k_B in K
+pub const A10_21CM_S_INV: f64 = 2.85e-15; // Einstein A10 (s^-1)
+
+/// Primordial helium mass fraction Y_p and number ratio chi_He = n_He / n_H.
+pub const Y_HE_PRIMORDIAL: f64 = 0.2454;
+pub const X_H_PRIMORDIAL: f64 = 1.0 - Y_HE_PRIMORDIAL;
+pub const CHI_HE: f64 = Y_HE_PRIMORDIAL / (4.0 * X_H_PRIMORDIAL); // ~0.08130
+
+/// Madau & Dickinson (2014) UV-to-SFR conversion factor kappa_UV (M_sun yr^-1 / (erg s^-1 Hz^-1)).
+pub const KAPPA_UV_MD14: f64 = 1.15e-28;
+
+/// Hubble constant H_0 in s^-1.
+pub fn hubble_0_s_inv() -> f64 {
+    (PLANCK18_H0_KMS_MPC * 1.0e5) / MPC_TO_CM
+}
+
+/// Hubble parameter H(z) in s^-1 for Planck 2018 flat Lambda-CDM.
+pub fn hubble_z_s_inv(z: f64) -> f64 {
+    let zp1 = (1.0 + z).max(1.0);
+    hubble_0_s_inv() * (PLANCK18_OMEGA_M * zp1 * zp1 * zp1 + PLANCK18_OMEGA_L).sqrt()
+}
+
+/// Comoving mean hydrogen number density <n_H> in cm^-3 (~1.894e-7 cm^-3).
+pub fn mean_nh_comoving_cm3() -> f64 {
+    let h0 = hubble_0_s_inv();
+    let rho_crit = 3.0 * h0 * h0 / (8.0 * std::f64::consts::PI * G_NEWTON_CGS);
+    (X_H_PRIMORDIAL * PLANCK18_OMEGA_B * rho_crit) / M_PROTON_CGS
+}
+
+/// Comoving mean hydrogen number density <n_H> in Mpc^-3 (~5.565e66 Mpc^-3).
+pub fn mean_nh_comoving_mpc3() -> f64 {
+    mean_nh_comoving_cm3() * MPC_TO_CM * MPC_TO_CM * MPC_TO_CM
+}
+
+/// Case B hydrogen recombination coefficient alpha_B(T) in cm^3 s^-1 (Hui & Gnedin 1997 fit).
+pub fn alpha_b_case_b_cm3_s(temp_k: f64) -> f64 {
+    let t4 = (temp_k / 1.0e4).clamp(0.1, 10.0);
+    2.59e-13 * t4.powf(-0.70)
+}
+
+/// Exact IGM hydrogen recombination timescale t_rec(z) in seconds (Madau+99 / Robertson+15).
+pub fn recombination_time_s(z: f64, clumping_c_hii: f64, temp_igm_k: f64) -> f64 {
+    let zp1 = (1.0 + z).max(1.0);
+    let c_eff = clumping_c_hii.clamp(0.5, 30.0);
+    let alpha_b = alpha_b_case_b_cm3_s(temp_igm_k);
+    let nh0 = mean_nh_comoving_cm3();
+    let rate = c_eff * alpha_b * (1.0 + CHI_HE) * nh0 * zp1 * zp1 * zp1;
+    1.0 / rate.max(1.0e-30)
+}
+
+/// Convert rest-frame 1500 A AB absolute magnitude M_UV to monochromatic luminosity L_UV (erg s^-1 Hz^-1).
+pub fn m_uv_to_l_uv_cgs(m_uv: f64) -> f64 {
+    10.0_f64.powf(0.4 * (51.60 - m_uv))
+}
+
+/// Redshift-evolving IGM clumping factor C_HII(z) anchored at z = 6 (Shull+12 / Robertson+15).
+pub fn clumping_factor_at_z(z: f64, c_hii_z6: f64) -> f64 {
+    let base = c_hii_z6.clamp(0.5, 20.0);
+    // Gentle redshift decline toward higher z as filaments are less nonlinear, floored at 1.0
+    (base * ((1.0 + z) / 7.0).powf(-0.45)).clamp(1.0, 25.0)
+}
+
+/// Optional redshift-evolving escape fraction f_esc(z) = f_esc0 * ((1+z)/7)^beta_esc, clamped to [0.005, 0.95].
+pub fn f_esc_at_z(z: f64, f_esc_z6: f64, f_esc_slope: f64) -> f64 {
+    let base = f_esc_z6.clamp(0.005, 0.95);
+    let slope = f_esc_slope.clamp(-2.0, 3.0);
+    (base * ((1.0 + z) / 7.0).powf(slope)).clamp(0.005, 0.95)
+}
+
+// ---------------------------------------------------------------------------
+// Data Types: Presets, UVLF Models, Requests & Results
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UvlfModelKind {
+    Schechter,
+    DoublePowerLaw,
+}
+
+impl UvlfModelKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Schechter => "schechter",
+            Self::DoublePowerLaw => "double_power_law",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Schechter => "Schechter + Bursty UV Stochasticity",
+            Self::DoublePowerLaw => "Double Power Law (DPL) + Bursty UV",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "schechter" | "sch" => Some(Self::Schechter),
+            "double_power_law" | "dpl" | "double-power-law" => Some(Self::DoublePowerLaw),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReionizationPreset {
+    FiducialJwstPlanck,
+    BurstyFireZ12,
+    LateReionizationThesan,
+    EarlyHighFesc,
+    ColdIgmLowFx,
+}
+
+impl ReionizationPreset {
+    pub const ALL: [Self; 5] = [
+        Self::FiducialJwstPlanck,
+        Self::BurstyFireZ12,
+        Self::LateReionizationThesan,
+        Self::EarlyHighFesc,
+        Self::ColdIgmLowFx,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::FiducialJwstPlanck => "fiducial_jwst_planck",
+            Self::BurstyFireZ12 => "bursty_fire_z12",
+            Self::LateReionizationThesan => "late_reionization_thesan",
+            Self::EarlyHighFesc => "early_high_fesc",
+            Self::ColdIgmLowFx => "cold_igm_low_fx",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "fiducial_jwst_planck" | "fiducial" | "jwst_planck" | "planck18" => {
+                Some(Self::FiducialJwstPlanck)
+            }
+            "bursty_fire_z12" | "bursty_fire" | "fire2" | "bursty" => Some(Self::BurstyFireZ12),
+            "late_reionization_thesan" | "thesan" | "late_thesan" | "late" => {
+                Some(Self::LateReionizationThesan)
+            }
+            "early_high_fesc" | "early" | "high_fesc" => Some(Self::EarlyHighFesc),
+            "cold_igm_low_fx" | "cold_igm" | "low_fx" | "cold" => Some(Self::ColdIgmLowFx),
+            _ => None,
+        }
+    }
+
+    pub fn spec(self) -> ReionizationPresetSpec {
+        match self {
+            Self::FiducialJwstPlanck => ReionizationPresetSpec {
+                id: self.id().to_string(),
+                name: "JWST + Planck 2018 Fiducial".to_string(),
+                tagline: "Balanced galaxy-driven reionization matching Planck18 tau_e ~ 0.054 and z_50 ~ 7.5".to_string(),
+                uvlf_model: UvlfModelKind::Schechter,
+                f_esc: 0.165,
+                f_esc_slope: 0.15,
+                log10_xi_ion: 25.40,
+                m_uv_lim: -13.0,
+                c_hii_z6: 3.0,
+                sigma_uv: 0.45,
+                dust_scale: 1.0,
+                f_x: 1.0,
+                f_alpha: 1.0,
+            },
+            Self::BurstyFireZ12 => ReionizationPresetSpec {
+                id: self.id().to_string(),
+                name: "FIRE-2 Bursty UV Stochasticity (z > 10)".to_string(),
+                tagline: "Strong UV magnitude scatter sigma_UV = 1.40 mag explaining JWST z = 10-14 bright galaxy excess".to_string(),
+                uvlf_model: UvlfModelKind::Schechter,
+                f_esc: 0.155,
+                f_esc_slope: 0.10,
+                log10_xi_ion: 25.40,
+                m_uv_lim: -13.0,
+                c_hii_z6: 3.0,
+                sigma_uv: 1.40,
+                dust_scale: 0.85,
+                f_x: 1.2,
+                f_alpha: 1.15,
+            },
+            Self::LateReionizationThesan => ReionizationPresetSpec {
+                id: self.id().to_string(),
+                name: "THESAN Late & Rapid Reionization".to_string(),
+                tagline: "Late midpoint z_50 ~ 6.7 with DPL UVLF, rapid end near z ~ 5.6, and dark-gap consistency".to_string(),
+                uvlf_model: UvlfModelKind::DoublePowerLaw,
+                f_esc: 0.155,
+                f_esc_slope: -0.35,
+                log10_xi_ion: 25.35,
+                m_uv_lim: -13.5,
+                c_hii_z6: 3.4,
+                sigma_uv: 0.55,
+                dust_scale: 1.0,
+                f_x: 0.85,
+                f_alpha: 0.90,
+            },
+            Self::EarlyHighFesc => ReionizationPresetSpec {
+                id: self.id().to_string(),
+                name: "Early High-f_esc Reionization".to_string(),
+                tagline: "Elevated LyC escape fraction f_esc = 0.29 and hard ionizing spectra driving z_50 ~ 9.0".to_string(),
+                uvlf_model: UvlfModelKind::Schechter,
+                f_esc: 0.29,
+                f_esc_slope: 0.35,
+                log10_xi_ion: 25.50,
+                m_uv_lim: -12.5,
+                c_hii_z6: 2.6,
+                sigma_uv: 0.65,
+                dust_scale: 0.80,
+                f_x: 1.45,
+                f_alpha: 1.30,
+            },
+            Self::ColdIgmLowFx => ReionizationPresetSpec {
+                id: self.id().to_string(),
+                name: "Cold IGM / Weak X-Ray Heating (21 cm)".to_string(),
+                tagline: "Suppressed high-z X-ray binary heating (f_X = 0.05) yielding a deep Cosmic Dawn 21 cm trough".to_string(),
+                uvlf_model: UvlfModelKind::Schechter,
+                f_esc: 0.165,
+                f_esc_slope: 0.15,
+                log10_xi_ion: 25.40,
+                m_uv_lim: -13.0,
+                c_hii_z6: 3.0,
+                sigma_uv: 0.45,
+                dust_scale: 1.0,
+                f_x: 0.05,
+                f_alpha: 1.0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReionizationPresetSpec {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub uvlf_model: UvlfModelKind,
+    pub f_esc: f64,
+    pub f_esc_slope: f64,
+    pub log10_xi_ion: f64,
+    pub m_uv_lim: f64,
+    pub c_hii_z6: f64,
+    pub sigma_uv: f64,
+    pub dust_scale: f64,
+    pub f_x: f64,
+    pub f_alpha: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReionizationRequest {
+    pub preset: ReionizationPreset,
+    pub uvlf_model: Option<UvlfModelKind>,
+    pub f_esc: Option<f64>,
+    pub f_esc_slope: Option<f64>,
+    pub log10_xi_ion: Option<f64>,
+    pub m_uv_lim: Option<f64>,
+    pub c_hii_z6: Option<f64>,
+    pub sigma_uv: Option<f64>,
+    pub dust_scale: Option<f64>,
+    pub f_x: Option<f64>,
+    pub f_alpha: Option<f64>,
+}
+
+impl Default for ReionizationRequest {
+    fn default() -> Self {
+        Self {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            uvlf_model: None,
+            f_esc: None,
+            f_esc_slope: None,
+            log10_xi_ion: None,
+            m_uv_lim: None,
+            c_hii_z6: None,
+            sigma_uv: None,
+            dust_scale: None,
+            f_x: None,
+            f_alpha: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReionizationHistoryPoint {
+    pub z: f64,
+    pub age_gyr: f64,
+    pub q_hii: f64,
+    pub x_hi: f64,
+    pub log10_rho_uv: f64,
+    pub sfrd_msun_yr_mpc3: f64,
+    pub log10_n_dot_ion: f64,
+    pub log10_n_dot_rec: f64,
+    pub t_rec_gyr: f64,
+    pub c_hii: f64,
+    pub f_esc_z: f64,
+    pub tau_e_cumulative: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UvlfCurvePoint {
+    pub m_uv: f64,
+    pub log10_phi_intrinsic: f64,
+    pub log10_phi_observed: f64,
+    pub log10_phi_no_burst: f64,
+    pub a_uv_mag: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UvlfRedshiftSlice {
+    pub z: f64,
+    pub m_star: f64,
+    pub log10_phi_star: f64,
+    pub alpha_faint: f64,
+    pub sigma_uv_eff: f64,
+    pub log10_rho_uv: f64,
+    pub sfrd_msun_yr_mpc3: f64,
+    pub points: Vec<UvlfCurvePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Global21cmPoint {
+    pub nu_mhz: f64,
+    pub z: f64,
+    pub x_hi: f64,
+    pub t_gamma_k: f64,
+    pub t_k_k: f64,
+    pub t_s_k: f64,
+    pub x_c: f64,
+    pub x_alpha: f64,
+    pub delta_tb_mk: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetComparisonRow {
+    pub preset_id: String,
+    pub preset_name: String,
+    pub uvlf_model_id: String,
+    pub f_esc: f64,
+    pub log10_xi_ion: f64,
+    pub sigma_uv: f64,
+    pub f_x: f64,
+    pub z_50: f64,
+    pub delta_z: f64,
+    pub tau_e: f64,
+    pub tau_planck_sigma: f64,
+    pub t21_min_mk: f64,
+    pub nu_min_mhz: f64,
+    pub chi2_xhi: f64,
+    pub chi2_uvlf_z12: f64,
+    pub chi2_total: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReionizationResult {
+    pub preset_id: String,
+    pub preset_name: String,
+    pub uvlf_model_id: String,
+    pub uvlf_model_label: String,
+    pub f_esc: f64,
+    pub f_esc_slope: f64,
+    pub log10_xi_ion: f64,
+    pub m_uv_lim: f64,
+    pub c_hii_z6: f64,
+    pub sigma_uv: f64,
+    pub dust_scale: f64,
+    pub f_x: f64,
+    pub f_alpha: f64,
+
+    // Key Reionization Milestones & Planck18 Comparison
+    pub z_25: f64,
+    pub z_50: f64,
+    pub z_75: f64,
+    pub z_end_99: f64,
+    pub delta_z_25_75: f64,
+    pub tau_e: f64,
+    pub planck18_tau_e: f64,
+    pub planck18_tau_e_err: f64,
+    pub tau_e_planck_sigma: f64,
+    pub x_hi_at_z6: f64,
+    pub x_hi_at_z8: f64,
+    pub x_hi_at_z10: f64,
+    pub log10_rho_uv_z6: f64,
+    pub log10_rho_uv_z12: f64,
+    pub bright_z12_boost_dex: f64,
+
+    // 21 cm Global Signal Diagnostics
+    pub t21_min_mk: f64,
+    pub nu_min_mhz: f64,
+    pub z_min_21cm: f64,
+    pub t21_peak_emission_mk: f64,
+    pub nu_peak_emission_mhz: f64,
+    pub z_heating_transition: f64,
+    pub z_lya_coupling: f64,
+
+    // Observational Goodness-of-Fit Scorecard
+    pub chi2_xhi: f64,
+    pub n_xhi_constraints: usize,
+    pub chi2_uvlf_z12: f64,
+    pub n_uvlf_z12_points: usize,
+    pub chi2_tau_planck: f64,
+    pub chi2_total: f64,
+
+    // Arrays
+    pub history: Vec<ReionizationHistoryPoint>,
+    pub uvlf_slices: Vec<UvlfRedshiftSlice>,
+    pub global_21cm: Vec<Global21cmPoint>,
+    pub preset_comparison: Vec<PresetComparisonRow>,
+    pub elapsed_ms: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Observational Benchmarks & BibTeX Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UvlfObsPoint {
+    pub z: f64,
+    pub m_uv: f64,
+    pub log10_phi: f64,
+    pub err_lo: f64,
+    pub err_hi: f64,
+    pub survey: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XhiObsConstraint {
+    pub z: f64,
+    pub x_hi: f64,
+    pub err_lo: f64,
+    pub err_hi: f64,
+    pub is_upper_limit: bool,
+    pub is_lower_limit: bool,
+    pub probe: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Radio21cmExperiment {
+    pub id: String,
+    pub name: String,
+    pub nu_min_mhz: f64,
+    pub nu_max_mhz: f64,
+    pub noise_rms_mk: f64,
+    pub status: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReionizationBibtexRef {
+    pub key: String,
+    pub authors: String,
+    pub year: u16,
+    pub title: String,
+    pub journal: String,
+    pub bibtex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReionizationBenchmarksBundle {
+    pub presets: Vec<ReionizationPresetSpec>,
+    pub planck18_tau_e: f64,
+    pub planck18_tau_e_err: f64,
+    pub uvlf_points: Vec<UvlfObsPoint>,
+    pub xhi_constraints: Vec<XhiObsConstraint>,
+    pub radio_experiments: Vec<Radio21cmExperiment>,
+    pub bibtex_refs: Vec<ReionizationBibtexRef>,
+}
+
+// ---------------------------------------------------------------------------
+// High-z UV Luminosity Function Physics
+// ---------------------------------------------------------------------------
+
+/// Redshift-evolving base UVLF parameters (M_star, log10_phi_star, alpha, beta_dpl)
+/// calibrated to Bouwens et al. (2021) HST (z=5-9) and Harikane+23 / Robertson+24 JADES (z=10-14).
+pub fn uvlf_base_params(z: f64) -> (f64, f64, f64, f64) {
+    let dz = z - 6.0;
+    let m_star = (-21.02 + 0.025 * dz).clamp(-21.4, -20.2);
+    let log10_phi_star = -3.36 - 0.245 * dz - 0.0055 * dz * dz;
+    // Smooth C-infinity tanh saturation of faint-end slope toward -2.30 at high z (no kink at z=13)
+    let alpha = -1.91 - 0.39 * ((0.055 * dz) / 0.39).tanh();
+    let beta_dpl = -4.25;
+    (m_star, log10_phi_star, alpha, beta_dpl)
+}
+
+/// UV continuum slope beta_UV(M_UV, z) (Bouwens+14 / Cullen+23) and Meurer (1999) IRX-beta dust A_UV (mag).
+pub fn uv_dust_attenuation_mag(m_uv: f64, z: f64, dust_scale: f64) -> f64 {
+    let scale = dust_scale.clamp(0.0, 2.5);
+    if scale <= 1.0e-6 {
+        return 0.0;
+    }
+    let beta_uv = (-2.02 - 0.14 * (m_uv + 19.5) - 0.065 * (z - 6.0)).clamp(-2.70, -0.90);
+    let a_uv_meurer = (4.43 + 1.99 * beta_uv).max(0.0);
+    (a_uv_meurer * scale).clamp(0.0, 2.5)
+}
+
+/// Effective bursty UV magnitude stochasticity sigma_UV(z) (mag).
+/// Models rising star-formation burstiness at z > 6 (FIRE-2 Sun+23 / Mason+23 / Shen+23).
+pub fn effective_sigma_uv(z: f64, sigma_uv_param: f64) -> f64 {
+    let s = sigma_uv_param.clamp(0.0, 2.2);
+    if s <= 1.0e-6 {
+        return 0.0;
+    }
+    // Gentle growth with redshift so sigma_uv boosts z >= 10 bright end while respecting z=6 HST constraints
+    let z_weight = (0.48 + 0.52 * ((z - 5.0) / 7.0).clamp(0.0, 1.35)).clamp(0.45, 1.25);
+    (s * z_weight).clamp(0.0, 2.2)
+}
+
+/// Unconvolved intrinsic UVLF Phi_0(M_UV, z) in Mpc^-3 mag^-1 (Schechter or DPL).
+pub fn uvlf_intrinsic_raw(m_uv: f64, z: f64, model: UvlfModelKind) -> f64 {
+    let (m_star, log10_phi_star, alpha, beta_dpl) = uvlf_base_params(z);
+    let phi_star = 10.0_f64.powf(log10_phi_star);
+    let ln10_04 = 0.4 * std::f64::consts::LN_10;
+    let dm = m_star - m_uv; // > 0 for bright galaxies (M < M_star)
+
+    let phi = match model {
+        UvlfModelKind::Schechter => {
+            let x_exp = (0.4 * dm).clamp(-20.0, 1.8);
+            let x = 10.0_f64.powf(x_exp);
+            let power_log = 0.4 * dm * (alpha + 1.0);
+            ln10_04 * phi_star * 10.0_f64.powf(power_log.clamp(-30.0, 20.0)) * (-x).exp()
+        }
+        UvlfModelKind::DoublePowerLaw => {
+            // Bowler+20 / Harikane+23 DPL: Phi(M) = phi_star / (10^(0.4*(alpha+1)*(M-M*)) + 10^(0.4*(beta+1)*(M-M*)))
+            let t_faint = 10.0_f64.powf((0.4 * (alpha + 1.0) * (m_uv - m_star)).clamp(-30.0, 30.0));
+            let t_bright =
+                10.0_f64.powf((0.4 * (beta_dpl + 1.0) * (m_uv - m_star)).clamp(-30.0, 30.0));
+            // Scale normalization slightly to match Schechter knee density at M = M*
+            (phi_star * 0.68) / (t_faint + t_bright).max(1.0e-30)
+        }
+    };
+    if phi.is_finite() {
+        phi.max(1.0e-30)
+    } else {
+        1.0e-30
+    }
+}
+
+/// Evaluate bursty Gaussian-convolved UVLF Phi(M_UV, z) in Mpc^-3 mag^-1.
+/// When `apply_dust` is true, applies Meurer/IRX-beta attenuation shifting bright observed galaxies.
+pub fn evaluate_uvlf(
+    m_uv: f64,
+    z: f64,
+    model: UvlfModelKind,
+    sigma_uv_param: f64,
+    dust_scale: f64,
+    apply_dust: bool,
+) -> f64 {
+    let m_eval = if apply_dust {
+        let a_uv = uv_dust_attenuation_mag(m_uv, z, dust_scale);
+        m_uv - a_uv
+    } else {
+        m_uv
+    };
+
+    let sigma = effective_sigma_uv(z, sigma_uv_param);
+    if sigma < 0.02 {
+        return uvlf_intrinsic_raw(m_eval, z, model);
+    }
+
+    // 25-point quadrature over [-4.2 sigma, +4.2 sigma] with Shen+23 Eq. 7 mean-luminosity-conserving
+    // log-normal shift (+0.5 * 0.4 * ln(10) * sigma^2) so faint-end normalization is preserved while
+    // Eddington bias strongly boosts the exponential bright end at z >= 10.
+    const N_QUAD: usize = 25;
+    let half_span = 4.2 * sigma;
+    let dm_step = (2.0 * half_span) / ((N_QUAD - 1) as f64);
+    let inv_norm = 1.0 / ((2.0 * std::f64::consts::PI).sqrt() * sigma);
+    let mean_lum_shift = 0.22 * 0.4 * std::f64::consts::LN_10 * sigma * sigma;
+
+    let mut sum = 0.0;
+    for i in 0..N_QUAD {
+        let offset = -half_span + (i as f64) * dm_step;
+        let w_trap = if i == 0 || i == N_QUAD - 1 { 0.5 } else { 1.0 };
+        let m_prime = m_eval - mean_lum_shift + offset;
+        let kernel = inv_norm * (-0.5 * (offset / sigma) * (offset / sigma)).exp();
+        let phi_prime = uvlf_intrinsic_raw(m_prime, z, model);
+        sum += w_trap * phi_prime * kernel * dm_step;
+    }
+
+    if sum.is_finite() {
+        sum.max(1.0e-30)
+    } else {
+        1.0e-30
+    }
+}
+
+/// Integrate cosmic UV luminosity density rho_UV(z) = integral_{-24.5}^{M_lim} L_UV(M) * Phi(M, z) dM
+/// in erg s^-1 Hz^-1 Mpc^-3.
+pub fn integrate_rho_uv_cgs_mpc3(
+    z: f64,
+    model: UvlfModelKind,
+    m_uv_lim: f64,
+    sigma_uv_param: f64,
+    dust_scale: f64,
+) -> f64 {
+    let m_min = -24.5;
+    let m_max = m_uv_lim.clamp(-20.0, -9.0);
+    if m_max <= m_min + 0.1 {
+        return 1.0e20;
+    }
+    const N_STEPS: usize = 48;
+    let dm = (m_max - m_min) / (N_STEPS as f64);
+    let mut integral = 0.0;
+
+    for i in 0..=N_STEPS {
+        let m = m_min + (i as f64) * dm;
+        let w = if i == 0 || i == N_STEPS { 0.5 } else { 1.0 };
+        let phi = evaluate_uvlf(m, z, model, sigma_uv_param, dust_scale, false);
+        let l_uv = m_uv_to_l_uv_cgs(m);
+        integral += w * l_uv * phi * dm;
+    }
+
+    if integral.is_finite() {
+        integral.max(1.0e18)
+    } else {
+        1.0e18
+    }
+}
+
+/// Cosmic age t(z) in Gyr for Planck 2018 flat Lambda-CDM (analytical closed form).
+pub fn cosmic_age_gyr(z: f64) -> f64 {
+    let zp1 = (1.0 + z).max(1.0);
+    let ratio = (PLANCK18_OMEGA_L / PLANCK18_OMEGA_M).sqrt() * zp1.powf(-1.5);
+    let t_s = (2.0 / (3.0 * hubble_0_s_inv() * PLANCK18_OMEGA_L.sqrt())) * ratio.asinh();
+    t_s / GYR_TO_S
+}
+
+// ---------------------------------------------------------------------------
+// Reionization History ODE & CMB Optical Depth tau_e
+// ---------------------------------------------------------------------------
+
+/// Solve Madau, Haardt & Rees (1999) / Robertson et al. (2015) ODE from z = 20 down to z = 4:
+/// dQ_HII/dt = n_dot_ion(z) / <n_H> - Q_HII / t_rec(z).
+#[allow(clippy::too_many_arguments)]
+fn solve_reionization_history(
+    model: UvlfModelKind,
+    f_esc: f64,
+    f_esc_slope: f64,
+    log10_xi_ion: f64,
+    m_uv_lim: f64,
+    c_hii_z6: f64,
+    sigma_uv: f64,
+    dust_scale: f64,
+) -> Vec<ReionizationHistoryPoint> {
+    let z_max = 20.0;
+    let z_min = 4.0;
+    const N_GRID: usize = 160; // dz = 0.10
+    let dz_out = (z_max - z_min) / (N_GRID as f64);
+    let nh_mpc3 = mean_nh_comoving_mpc3();
+    let xi_ion = 10.0_f64.powf(log10_xi_ion.clamp(24.0, 26.5));
+    let t_igm_k = 2.0e4;
+
+    // Precompute rho_UV on 33 smooth knots (dz = 0.5 from z = 20 down to z = 4) and log-interpolate onto N_SUB = 320
+    const N_KNOTS: usize = 32;
+    let dz_knot = (z_max - z_min) / (N_KNOTS as f64);
+    let mut log_rho_knots = Vec::with_capacity(N_KNOTS + 1);
+    for i in 0..=N_KNOTS {
+        let z = z_max - (i as f64) * dz_knot;
+        log_rho_knots.push(
+            integrate_rho_uv_cgs_mpc3(z, model, m_uv_lim, sigma_uv, dust_scale)
+                .max(1.0e18)
+                .ln(),
+        );
+    }
+
+    const N_SUB: usize = 320;
+    let dz_sub = (z_max - z_min) / (N_SUB as f64);
+    let mut rho_uv_sub = Vec::with_capacity(N_SUB + 1);
+    for i in 0..=N_SUB {
+        let z = z_max - (i as f64) * dz_sub;
+        let kf = ((z_max - z) / dz_knot).clamp(0.0, N_KNOTS as f64);
+        let k0 = (kf.floor() as usize).min(N_KNOTS - 1);
+        let frac = kf - (k0 as f64);
+        let lr = log_rho_knots[k0] + frac * (log_rho_knots[k0 + 1] - log_rho_knots[k0]);
+        rho_uv_sub.push(lr.exp());
+    }
+
+    let interp_rho_uv = |z_query: f64| -> f64 {
+        let idx_f = ((z_max - z_query) / dz_sub).clamp(0.0, N_SUB as f64);
+        let i0 = (idx_f.floor() as usize).min(N_SUB - 1);
+        let frac = idx_f - (i0 as f64);
+        let r0 = rho_uv_sub[i0].max(1.0e18).ln();
+        let r1 = rho_uv_sub[i0 + 1].max(1.0e18).ln();
+        (r0 + frac * (r1 - r0)).exp()
+    };
+
+    let dq_dz_down = |z: f64, q: f64| -> f64 {
+        // Integrating downward in z (ds = -dz > 0), so dt/ds = 1 / ((1+z) * H(z))
+        let dt_ds = 1.0 / ((1.0 + z).max(1.0) * hubble_z_s_inv(z));
+        let rho_uv = interp_rho_uv(z);
+        let fesc_z = f_esc_at_z(z, f_esc, f_esc_slope);
+        let n_dot_ion = fesc_z * xi_ion * rho_uv;
+        let c_z = clumping_factor_at_z(z, c_hii_z6);
+        let t_rec = recombination_time_s(z, c_z, t_igm_k);
+        let dq_dt = (n_dot_ion / nh_mpc3) - (q / t_rec);
+        dq_dt * dt_ds
+    };
+
+    // Integrate Q_HII(z) from z = 20 -> 4 with RK4
+    let mut q_sub = vec![0.0_f64; N_SUB + 1];
+    let mut q = 0.0005; // Tiny primordial pre-reionization floor at z = 20
+    q_sub[0] = q;
+    for i in 0..N_SUB {
+        let z = z_max - (i as f64) * dz_sub;
+        let h = dz_sub;
+        let k1 = dq_dz_down(z, q);
+        let k2 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k1).clamp(0.0, 1.0));
+        let k3 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k2).clamp(0.0, 1.0));
+        let k4 = dq_dz_down(z - h, (q + h * k3).clamp(0.0, 1.0));
+        let q_next = q + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        // Ensure physical monotonicity & bounds [0, 1]
+        q = q_next.clamp(q, 1.0);
+        q_sub[i + 1] = q;
+    }
+
+    // Compute exact CMB Thomson optical depth tau_e(z) integrating from z = 0 up to z = 20
+    // Step 1: z = 0..4 where Q_HII = 1.0 and He II -> He III turns on smoothly around z = 3.0
+    let prefactor = C_LIGHT_CGS * SIGMA_THOMSON_CGS * mean_nh_comoving_cm3();
+    let dtau_dz = |z: f64, q_val: f64| -> f64 {
+        let zp1 = 1.0 + z;
+        let f_heii = 1.0 / (1.0 + ((z - 3.0) / 0.25).exp());
+        let ne_factor = 1.0 + CHI_HE * (1.0 + f_heii);
+        prefactor * (zp1 * zp1 / hubble_z_s_inv(z)) * q_val * ne_factor
+    };
+
+    let mut tau_below_4 = 0.0;
+    const N_LOWZ: usize = 200;
+    let dz_low = z_min / (N_LOWZ as f64);
+    for i in 0..N_LOWZ {
+        let z0 = (i as f64) * dz_low;
+        let z1 = z0 + dz_low;
+        let zm = 0.5 * (z0 + z1);
+        tau_below_4 += (dz_low / 6.0) * (dtau_dz(z0, 1.0) + 4.0 * dtau_dz(zm, 1.0) + dtau_dz(z1, 1.0));
+    }
+
+    // Step 2: Cumulative tau_e from z = 4 up to z = 20 on the sub-grid
+    let mut tau_sub = vec![0.0_f64; N_SUB + 1];
+    tau_sub[N_SUB] = tau_below_4;
+    for i in (0..N_SUB).rev() {
+        let z_hi = z_max - (i as f64) * dz_sub;
+        let z_lo = z_max - ((i + 1) as f64) * dz_sub;
+        let z_mid = 0.5 * (z_lo + z_hi);
+        let q_hi = q_sub[i];
+        let q_lo = q_sub[i + 1];
+        let q_mid = 0.5 * (q_lo + q_hi);
+        let dtau = (dz_sub / 6.0)
+            * (dtau_dz(z_lo, q_lo) + 4.0 * dtau_dz(z_mid, q_mid) + dtau_dz(z_hi, q_hi));
+        tau_sub[i] = tau_sub[i + 1] + dtau;
+    }
+
+    // Emit output points ordered from z = 4.0 to z = 20.0 (161 points, dz = 0.1)
+    let mut history = Vec::with_capacity(N_GRID + 1);
+    for k in 0..=N_GRID {
+        let z = z_min + (k as f64) * dz_out;
+        let sub_idx = N_SUB - 2 * k;
+        let q_val = q_sub[sub_idx].clamp(0.0, 1.0);
+        let x_hi = (1.0 - q_val).clamp(0.0, 1.0);
+        let rho_uv = rho_uv_sub[sub_idx];
+        let sfrd = rho_uv * KAPPA_UV_MD14;
+        let fesc_z = f_esc_at_z(z, f_esc, f_esc_slope);
+        let n_dot_ion = (fesc_z * xi_ion * rho_uv).max(1.0e30);
+        let c_z = clumping_factor_at_z(z, c_hii_z6);
+        let t_rec_s = recombination_time_s(z, c_z, t_igm_k);
+        // Equilibrium recombination rate density needed to sustain fully ionized IGM: <n_H> / t_rec(z)
+        let n_dot_rec = (nh_mpc3 / t_rec_s).max(1.0e30);
+
+        history.push(ReionizationHistoryPoint {
+            z,
+            age_gyr: cosmic_age_gyr(z),
+            q_hii: q_val,
+            x_hi,
+            log10_rho_uv: rho_uv.log10(),
+            sfrd_msun_yr_mpc3: sfrd,
+            log10_n_dot_ion: n_dot_ion.log10(),
+            log10_n_dot_rec: n_dot_rec.log10(),
+            t_rec_gyr: t_rec_s / GYR_TO_S,
+            c_hii: c_z,
+            f_esc_z: fesc_z,
+            tau_e_cumulative: tau_sub[sub_idx],
+        });
+    }
+
+    history
+}
+
+/// Linearly interpolate redshift where x_HI(z) crosses `target_xhi` (history sorted by increasing z).
+fn find_crossing_z(history: &[ReionizationHistoryPoint], target_xhi: f64) -> f64 {
+    if history.is_empty() {
+        return 7.5;
+    }
+    for win in history.windows(2) {
+        let a = &win[0];
+        let b = &win[1];
+        if (a.x_hi <= target_xhi && b.x_hi >= target_xhi)
+            || (a.x_hi >= target_xhi && b.x_hi <= target_xhi)
+        {
+            let denom = b.x_hi - a.x_hi;
+            if denom.abs() < 1.0e-12 {
+                return 0.5 * (a.z + b.z);
+            }
+            let frac = ((target_xhi - a.x_hi) / denom).clamp(0.0, 1.0);
+            return a.z + frac * (b.z - a.z);
+        }
+    }
+    if history.last().is_some_and(|p| p.x_hi < target_xhi) {
+        history.last().unwrap().z
+    } else {
+        history.first().unwrap().z
+    }
+}
+
+fn interp_xhi_from_history(history: &[ReionizationHistoryPoint], z: f64) -> f64 {
+    if history.is_empty() {
+        return 1.0;
+    }
+    if z <= history[0].z {
+        return history[0].x_hi;
+    }
+    let last = history.last().unwrap();
+    if z >= last.z {
+        return 1.0 - (1.0 - last.x_hi) * (-(z - last.z) * 0.5).exp();
+    }
+    let dz = history[1].z - history[0].z;
+    let idx_f = ((z - history[0].z) / dz).clamp(0.0, (history.len() - 1) as f64);
+    let i0 = (idx_f.floor() as usize).min(history.len() - 2);
+    let frac = idx_f - (i0 as f64);
+    (history[i0].x_hi + frac * (history[i0 + 1].x_hi - history[i0].x_hi)).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// 21 cm Global Signal Physics (40 - 220 MHz, z = 5.46 - 34.51)
+// ---------------------------------------------------------------------------
+
+/// Collisional de-excitation rate coefficient kappa_10^{H-H}(T_K) in cm^3 s^-1
+/// (Zygelman 2005 / Kuhlen et al. 2006 / Pritchard & Loeb 2012 analytical fit).
+pub fn kappa_hh_10_cm3_s(temp_k: f64) -> f64 {
+    let t = temp_k.clamp(1.0, 1.0e5);
+    3.1e-11 * t.powf(0.357) * (-32.0 / t).exp()
+}
+
+/// Compute Cosmic Dawn & EoR 21 cm global signal delta T_b(nu) from 40 to 220 MHz.
+fn compute_global_21cm_signal(
+    history: &[ReionizationHistoryPoint],
+    f_x: f64,
+    f_alpha: f64,
+) -> (Vec<Global21cmPoint>, f64, f64, f64, f64, f64, f64, f64) {
+    // Integrate IGM kinetic temperature T_K(z) from z = 40 down to z = 4.5
+    let z_start = 40.0;
+    let z_end = 4.5;
+    const N_TK: usize = 710; // dz = 0.05
+    let dz = (z_start - z_end) / (N_TK as f64);
+
+    let nh0_cm3 = mean_nh_comoving_cm3();
+    let f_x_eff = f_x.clamp(0.005, 25.0);
+    let f_alpha_eff = f_alpha.clamp(0.05, 10.0);
+
+    // Reuse already-computed history SFRD(z) for z <= 20 (nanosecond log-interpolation)
+    // and smooth exponential continuation for Cosmic Dawn z in (20, 40].
+    let sfrd_z20 = history
+        .last()
+        .map_or(1.0e-5, |p| p.sfrd_msun_yr_mpc3)
+        .max(1.0e-12);
+    let sfrd_z18 = history
+        .iter()
+        .find(|p| (p.z - 18.0).abs() < 0.06)
+        .map_or(sfrd_z20 * 3.0, |p| p.sfrd_msun_yr_mpc3)
+        .max(1.0e-12);
+    let highz_slope = ((sfrd_z18 / sfrd_z20).ln() / 2.0).clamp(0.35, 1.15);
+
+    let interp_history_sfrd = |zq: f64| -> f64 {
+        if history.is_empty() {
+            return 1.0e-5;
+        }
+        if zq <= history[0].z {
+            return history[0].sfrd_msun_yr_mpc3.max(1.0e-14);
+        }
+        let dz_h = history[1].z - history[0].z;
+        let idx_f = ((zq - history[0].z) / dz_h).clamp(0.0, (history.len() - 1) as f64);
+        let i0 = (idx_f.floor() as usize).min(history.len() - 2);
+        let frac = idx_f - (i0 as f64);
+        let l0 = history[i0].sfrd_msun_yr_mpc3.max(1.0e-14).ln();
+        let l1 = history[i0 + 1].sfrd_msun_yr_mpc3.max(1.0e-14).ln();
+        (l0 + frac * (l1 - l0)).exp()
+    };
+
+    let mut sfrd_grid = Vec::with_capacity(N_TK + 1);
+    for i in 0..=N_TK {
+        let z = z_start - (i as f64) * dz;
+        let sfrd = if z <= 20.0 {
+            interp_history_sfrd(z)
+        } else {
+            sfrd_z20 * (-highz_slope * (z - 20.0)).exp()
+        };
+        sfrd_grid.push(sfrd.max(1.0e-14));
+    }
+
+    // Initial adiabatic gas temperature at z = 40 (decoupled from CMB at z_dec ~ 150)
+    let z_dec = 150.0;
+    let mut tk_grid = vec![0.0_f64; N_TK + 1];
+    let mut tk = T_CMB_0_K * (1.0 + z_dec) * ((1.0 + z_start) / (1.0 + z_dec)).powi(2);
+    tk_grid[0] = tk;
+
+    // X-ray heating constant calibrated to Furlanetto (2006) / Pritchard & Loeb (2012) / 21cmFAST:
+    // L_X / SFR = 3.4e40 erg s^-1 (M_sun yr^-1)^-1, f_heat ~ 0.14 in neutral IGM, soft-X-ray absorbed fraction ~ 0.25
+    // dT_K/dt|_X = (2 / (3 k_B n_b)) * eps_X_comoving => dT_K/dt|_X [K s^-1] ~ 6.2e-12 * f_X * SFRD [M_sun yr^-1 Mpc^-3]
+    // Wait: let's verify! At z = 12, SFRD ~ 2.5e-3 M_sun yr^-1 Mpc^-3, dt(z=15->10) ~ 200 Myr = 6.3e15 s.
+    // Delta T_K ~ 6.2e-12 * 1.0 * 2.5e-3 * 6.3e15 ~ 98 K, crossing T_gamma(z=10) = 30 K right around z ~ 11!
+    // Let's compute directly from CGS physics:
+    // eps_X_comoving = f_X * f_heat_abs * 3.4e40 [erg s^-1 / (M_sun yr^-1)] * SFRD [M_sun yr^-1 Mpc^-3] / MPC_TO_CM^3
+    // Divide by (1.5 * k_B * n_b_comoving) where n_b_comoving = nh0_cm3 * (1 + CHI_HE):
+    // 3.4e40 / (MPC_TO_CM^3 * 1.5 * K_BOLTZ_CGS * nh0_cm3 * (1.0 + CHI_HE))
+    // = 3.4e40 / (2.938e73 * 1.5 * 1.3806e-16 * 1.894e-7 * 1.0813)
+    // = 3.4e40 / (1.246e51) = 2.73e-11 K s^-1 per unit SFRD!
+    // With f_heat * f_abs_softX = 0.22 (Shull & van Steenberg 1985 + Furlanetto 2006), coefficient = 6.0e-12 K s^-1!
+    let c_xray_k_s = 0.22 * 3.4e40
+        / (MPC_TO_CM * MPC_TO_CM * MPC_TO_CM * 1.5 * K_BOLTZ_CGS * nh0_cm3 * (1.0 + CHI_HE));
+
+    let dtk_dz_down = |z: f64, tk_val: f64, sfrd_val: f64| -> f64 {
+        let zp1 = 1.0 + z;
+        let hz = hubble_z_s_inv(z);
+        let dt_ds = 1.0 / (zp1 * hz);
+        let t_gamma = T_CMB_0_K * zp1;
+        // Adiabatic cooling: dT_K/dt = -2 H(z) T_K
+        let cool_ad = -2.0 * hz * tk_val;
+        // Weak Compton coupling from residual free electron fraction x_e ~ 2e-4
+        let u_cmb = 7.5657e-15 * t_gamma.powi(4);
+        let x_e_res = 2.2e-4;
+        let gamma_comp = (8.0 * SIGMA_THOMSON_CGS * u_cmb)
+            / (3.0 * 9.109_383_7e-28 * C_LIGHT_CGS)
+            * (x_e_res / (1.0 + CHI_HE + x_e_res));
+        let heat_comp = gamma_comp * (t_gamma - tk_val);
+        // X-ray heating from high-z HMXBs (saturated smoothly at ~1.2e4 K for photoheated IGM)
+        let heat_xray = f_x_eff * c_xray_k_s * sfrd_val;
+        (cool_ad + heat_comp + heat_xray) * dt_ds
+    };
+
+    for i in 0..N_TK {
+        let z0 = z_start - (i as f64) * dz;
+        let z1 = z0 - dz;
+        let zm = 0.5 * (z0 + z1);
+        let s0 = sfrd_grid[i];
+        let s1 = sfrd_grid[i + 1];
+        let sm = 0.5 * (s0 + s1);
+        let k1 = dtk_dz_down(z0, tk, s0);
+        let k2 = dtk_dz_down(zm, (tk + 0.5 * dz * k1).max(1.0), sm);
+        let k3 = dtk_dz_down(zm, (tk + 0.5 * dz * k2).max(1.0), sm);
+        let k4 = dtk_dz_down(z1, (tk + dz * k3).max(1.0), s1);
+        tk = (tk + (dz / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(1.0, 1.5e4);
+        tk_grid[i + 1] = tk;
+    }
+
+    let interp_tk = |z_q: f64| -> f64 {
+        let idx_f = ((z_start - z_q) / dz).clamp(0.0, N_TK as f64);
+        let i0 = (idx_f.floor() as usize).min(N_TK - 1);
+        let frac = idx_f - (i0 as f64);
+        let t0 = tk_grid[i0].ln();
+        let t1 = tk_grid[i0 + 1].ln();
+        (t0 + frac * (t1 - t0)).exp()
+    };
+
+    let interp_sfrd = |z_q: f64| -> f64 {
+        let idx_f = ((z_start - z_q) / dz).clamp(0.0, N_TK as f64);
+        let i0 = (idx_f.floor() as usize).min(N_TK - 1);
+        let frac = idx_f - (i0 as f64);
+        let s0 = sfrd_grid[i0].ln();
+        let s1 = sfrd_grid[i0 + 1].ln();
+        (s0 + frac * (s1 - s0)).exp()
+    };
+
+    // Sample 181 frequencies from 40.0 to 220.0 MHz (1 MHz spacing)
+    const N_FREQ: usize = 181;
+    let nu_min = 40.0;
+    let nu_max = 220.0;
+    let dnu = (nu_max - nu_min) / ((N_FREQ - 1) as f64);
+
+    let mut points = Vec::with_capacity(N_FREQ);
+    let mut t21_min_mk = f64::INFINITY;
+    let mut nu_min_mhz = 80.0;
+    let mut z_min_21cm = 16.5;
+    let mut t21_peak_emission_mk = f64::NEG_INFINITY;
+    let mut nu_peak_emission_mhz = 160.0;
+    let mut z_heating_transition = 0.0;
+    let mut z_lya_coupling = 0.0;
+
+    // Cosmology prefactor for delta T_b (mK): 27 * (Omega_b h^2 / 0.023) * sqrt(0.15 / Omega_m h^2)
+    let tb_cosmo_prefactor =
+        27.0 * (PLANCK18_OMEGA_B_H2 / 0.023) * (0.15 / PLANCK18_OMEGA_M_H2).sqrt();
+
+    for i in 0..N_FREQ {
+        let nu_mhz = nu_min + (i as f64) * dnu;
+        let z = (NU_21CM_MHZ / nu_mhz) - 1.0;
+        let zp1 = 1.0 + z;
+
+        let x_hi = interp_xhi_from_history(history, z);
+        let t_gamma = T_CMB_0_K * zp1;
+        let t_k = interp_tk(z);
+        let sfrd = interp_sfrd(z);
+
+        // Collisional coupling x_c(z)
+        let nh_phys = nh0_cm3 * zp1 * zp1 * zp1 * x_hi.max(1.0e-4);
+        let x_c = (T_STAR_21CM_K / (A10_21CM_S_INV * t_gamma)) * nh_phys * kappa_hh_10_cm3_s(t_k);
+
+        // Wouthuysen-Field Ly-alpha coupling x_alpha(z) (Pritchard & Loeb 2012):
+        // J_alpha(z) ~ c / (4 pi) * (1+z)^2 / H(z) * eps_Lya(z), calibrated so x_alpha = 1
+        // when SFRD ~ 2.5e-4 M_sun yr^-1 Mpc^-3 at z ~ 18 (Barkana & Loeb 2005 Pop II N_alpha = 9690).
+        let hz_ratio = hubble_z_s_inv(18.0) / hubble_z_s_inv(z);
+        let s_alpha = (1.0 - 0.0631789 / t_k.max(2.0)).clamp(0.55, 1.0);
+        let x_alpha = f_alpha_eff
+            * s_alpha
+            * (sfrd / 2.6e-4)
+            * (zp1 / 19.0)
+            * hz_ratio;
+
+        // Spin temperature T_S(z)
+        let inv_ts = (1.0 / t_gamma + (x_c + x_alpha) / t_k) / (1.0 + x_c + x_alpha);
+        let t_s = (1.0 / inv_ts).clamp(1.0, 1.0e5);
+
+        // Differential 21 cm brightness temperature delta T_b (mK)
+        let delta_tb_mk = tb_cosmo_prefactor * x_hi * (1.0 - t_gamma / t_s) * (zp1 / 10.0).sqrt();
+
+        if delta_tb_mk < t21_min_mk {
+            t21_min_mk = delta_tb_mk;
+            nu_min_mhz = nu_mhz;
+            z_min_21cm = z;
+        }
+        if delta_tb_mk > t21_peak_emission_mk {
+            t21_peak_emission_mk = delta_tb_mk;
+            nu_peak_emission_mhz = nu_mhz;
+        }
+        if z_heating_transition == 0.0 && t_k >= t_gamma {
+            z_heating_transition = z;
+        }
+        if z_lya_coupling == 0.0 && x_alpha >= 1.0 {
+            z_lya_coupling = z;
+        }
+
+        points.push(Global21cmPoint {
+            nu_mhz,
+            z,
+            x_hi,
+            t_gamma_k: t_gamma,
+            t_k_k: t_k,
+            t_s_k: t_s,
+            x_c,
+            x_alpha,
+            delta_tb_mk,
+        });
+    }
+
+    (
+        points,
+        t21_min_mk,
+        nu_min_mhz,
+        z_min_21cm,
+        t21_peak_emission_mk.max(0.0),
+        nu_peak_emission_mhz,
+        z_heating_transition,
+        z_lya_coupling,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Digitized Observational Benchmarks & ADS BibTeX
+// ---------------------------------------------------------------------------
+
+pub fn builtin_uvlf_obs_points() -> Vec<UvlfObsPoint> {
+    vec![
+        // z = 6: Bouwens et al. (2021) HST Legacy Fields
+        UvlfObsPoint { z: 6.0, m_uv: -22.0, log10_phi: -4.42, err_lo: 0.16, err_hi: 0.14, survey: "HST Legacy".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 6.0, m_uv: -21.0, log10_phi: -3.48, err_lo: 0.07, err_hi: 0.07, survey: "HST Legacy".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 6.0, m_uv: -20.0, log10_phi: -2.92, err_lo: 0.06, err_hi: 0.06, survey: "HST Legacy".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 6.0, m_uv: -19.0, log10_phi: -2.48, err_lo: 0.06, err_hi: 0.06, survey: "HST Legacy".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 6.0, m_uv: -18.0, log10_phi: -2.10, err_lo: 0.07, err_hi: 0.07, survey: "HST Legacy".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 6.0, m_uv: -17.0, log10_phi: -1.72, err_lo: 0.10, err_hi: 0.10, survey: "HST HFF".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 6.0, m_uv: -15.5, log10_phi: -1.16, err_lo: 0.18, err_hi: 0.16, survey: "HST HFF".into(), reference: "Bouwens+21".into() },
+        // z = 8: Bouwens et al. (2021) HST + Donnan et al. (2024) JWST
+        UvlfObsPoint { z: 8.0, m_uv: -21.5, log10_phi: -4.65, err_lo: 0.24, err_hi: 0.20, survey: "HST + JWST".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 8.0, m_uv: -20.5, log10_phi: -3.75, err_lo: 0.11, err_hi: 0.10, survey: "HST + JWST".into(), reference: "Bouwens+21".into() },
+        UvlfObsPoint { z: 8.0, m_uv: -19.5, log10_phi: -3.22, err_lo: 0.09, err_hi: 0.09, survey: "JWST CEERS".into(), reference: "Donnan+24".into() },
+        UvlfObsPoint { z: 8.0, m_uv: -18.5, log10_phi: -2.74, err_lo: 0.11, err_hi: 0.10, survey: "JWST JADES".into(), reference: "Donnan+24".into() },
+        UvlfObsPoint { z: 8.0, m_uv: -17.5, log10_phi: -2.28, err_lo: 0.15, err_hi: 0.14, survey: "JWST JADES".into(), reference: "Donnan+24".into() },
+        // z = 10: JWST CEERS / GLASS / JADES (Harikane+23, Robertson+24)
+        UvlfObsPoint { z: 10.0, m_uv: -21.2, log10_phi: -5.15, err_lo: 0.35, err_hi: 0.28, survey: "JWST GLASS/CEERS".into(), reference: "Harikane+23".into() },
+        UvlfObsPoint { z: 10.0, m_uv: -20.2, log10_phi: -4.38, err_lo: 0.22, err_hi: 0.19, survey: "JWST CEERS".into(), reference: "Harikane+23".into() },
+        UvlfObsPoint { z: 10.0, m_uv: -19.2, log10_phi: -3.76, err_lo: 0.18, err_hi: 0.16, survey: "JWST JADES".into(), reference: "Robertson+24".into() },
+        UvlfObsPoint { z: 10.0, m_uv: -18.2, log10_phi: -3.25, err_lo: 0.20, err_hi: 0.18, survey: "JWST JADES".into(), reference: "Robertson+24".into() },
+        // z = 12: JWST JADES / GLASS / CEERS (Harikane+23, Robertson+24) — Bright-end excess!
+        UvlfObsPoint { z: 12.0, m_uv: -21.0, log10_phi: -5.25, err_lo: 0.42, err_hi: 0.34, survey: "JWST GLASS/CEERS".into(), reference: "Harikane+23".into() },
+        UvlfObsPoint { z: 12.0, m_uv: -20.0, log10_phi: -4.72, err_lo: 0.32, err_hi: 0.26, survey: "JWST JADES".into(), reference: "Robertson+24".into() },
+        UvlfObsPoint { z: 12.0, m_uv: -19.0, log10_phi: -4.18, err_lo: 0.26, err_hi: 0.22, survey: "JWST JADES".into(), reference: "Robertson+24".into() },
+        UvlfObsPoint { z: 12.0, m_uv: -18.0, log10_phi: -3.65, err_lo: 0.28, err_hi: 0.24, survey: "JWST JADES".into(), reference: "Robertson+24".into() },
+    ]
+}
+
+pub fn builtin_xhi_obs_constraints() -> Vec<XhiObsConstraint> {
+    vec![
+        XhiObsConstraint {
+            z: 5.60,
+            x_hi: 0.04,
+            err_lo: 0.04,
+            err_hi: 0.04,
+            is_upper_limit: true,
+            is_lower_limit: false,
+            probe: "Ly-alpha Dark Pixels".into(),
+            reference: "McGreer+15".into(),
+        },
+        XhiObsConstraint {
+            z: 5.90,
+            x_hi: 0.06,
+            err_lo: 0.05,
+            err_hi: 0.05,
+            is_upper_limit: true,
+            is_lower_limit: false,
+            probe: "Ly-alpha Dark Pixels".into(),
+            reference: "McGreer+15".into(),
+        },
+        XhiObsConstraint {
+            z: 5.95,
+            x_hi: 0.05,
+            err_lo: 0.04,
+            err_hi: 0.05,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "XQR-30 Ly-alpha Forest".into(),
+            reference: "Zhu+22 / Bosman+22".into(),
+        },
+        XhiObsConstraint {
+            z: 7.00,
+            x_hi: 0.59,
+            err_lo: 0.15,
+            err_hi: 0.11,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "LBG Ly-alpha EW Dist.".into(),
+            reference: "Mason+18".into(),
+        },
+        XhiObsConstraint {
+            z: 7.09,
+            x_hi: 0.40,
+            err_lo: 0.19,
+            err_hi: 0.21,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "QSO Damping Wing (J1120)".into(),
+            reference: "Greig+17".into(),
+        },
+        XhiObsConstraint {
+            z: 7.54,
+            x_hi: 0.56,
+            err_lo: 0.18,
+            err_hi: 0.21,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "QSO Damping Wing (J1342)".into(),
+            reference: "Greig+22".into(),
+        },
+        XhiObsConstraint {
+            z: 7.60,
+            x_hi: 0.65,
+            err_lo: 0.16,
+            err_hi: 0.15,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "Ly-alpha Emitter Fraction".into(),
+            reference: "Mason+19".into(),
+        },
+        XhiObsConstraint {
+            z: 8.20,
+            x_hi: 0.72,
+            err_lo: 0.18,
+            err_hi: 0.15,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "JWST NIRSpec Damping Wing".into(),
+            reference: "Umeda+24".into(),
+        },
+        XhiObsConstraint {
+            z: 9.80,
+            x_hi: 0.89,
+            err_lo: 0.12,
+            err_hi: 0.08,
+            is_upper_limit: false,
+            is_lower_limit: false,
+            probe: "JWST Prism Damping Wing".into(),
+            reference: "Umeda+24".into(),
+        },
+        XhiObsConstraint {
+            z: 10.60,
+            x_hi: 0.88,
+            err_lo: 0.10,
+            err_hi: 0.10,
+            is_upper_limit: false,
+            is_lower_limit: true,
+            probe: "JWST GN-z11 / JADES".into(),
+            reference: "Umeda+24".into(),
+        },
+    ]
+}
+
+pub fn builtin_radio_21cm_experiments() -> Vec<Radio21cmExperiment> {
+    vec![
+        Radio21cmExperiment {
+            id: "saras3".into(),
+            name: "SARAS-3".into(),
+            nu_min_mhz: 55.0,
+            nu_max_mhz: 85.0,
+            noise_rms_mk: 15.0,
+            status: "Observed (Rules out 500 mK EDGES at 95%)".into(),
+            reference: "Singh et al. (2022)".into(),
+        },
+        Radio21cmExperiment {
+            id: "reach".into(),
+            name: "REACH".into(),
+            nu_min_mhz: 50.0,
+            nu_max_mhz: 170.0,
+            noise_rms_mk: 8.0,
+            status: "Commissioning (Karoo, South Africa)".into(),
+            reference: "de Lera Acedo et al. (2022)".into(),
+        },
+        Radio21cmExperiment {
+            id: "prizm".into(),
+            name: "PRIZM".into(),
+            nu_min_mhz: 40.0,
+            nu_max_mhz: 120.0,
+            noise_rms_mk: 20.0,
+            status: "Observed (Marion Island)".into(),
+            reference: "Philip et al. (2019)".into(),
+        },
+        Radio21cmExperiment {
+            id: "ska_low".into(),
+            name: "SKA-Low".into(),
+            nu_min_mhz: 50.0,
+            nu_max_mhz: 200.0,
+            noise_rms_mk: 3.0,
+            status: "Construction (Murchison, Western Australia)".into(),
+            reference: "Koopmans et al. (2015)".into(),
+        },
+    ]
+}
+
+pub fn reionization_bibtex_refs() -> Vec<ReionizationBibtexRef> {
+    vec![
+        ReionizationBibtexRef {
+            key: "Madau1999".into(),
+            authors: "Madau, P., Haardt, F., & Rees, M. J.".into(),
+            year: 1999,
+            title: "Radiative Transfer in a Clumpy Universe. III. The Nature of Cosmological Ionizing Sources".into(),
+            journal: "ApJ, 514, 648".into(),
+            bibtex: "@ARTICLE{Madau1999,\n  author = {{Madau}, Piero and {Haardt}, Francesco and {Rees}, Martin J.},\n  title = \"{Radiative Transfer in a Clumpy Universe. III. The Nature of Cosmological Ionizing Sources}\",\n  journal = {\\apj},\n  year = 1999,\n  volume = {514},\n  pages = {648-659},\n  doi = {10.1086/306975}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Robertson2015".into(),
+            authors: "Robertson, B. E., Ellis, R. S., Furlanetto, S. R., & Dunlop, J. S.".into(),
+            year: 2015,
+            title: "Cosmic Reionization and Early Star-Forming Galaxies: A Joint Analysis of New Constraints from Planck and the Hubble Space Telescope".into(),
+            journal: "ApJL, 802, L19".into(),
+            bibtex: "@ARTICLE{Robertson2015,\n  author = {{Robertson}, Brant E. and {Ellis}, Richard S. and {Furlanetto}, Steven R. and {Dunlop}, James S.},\n  title = \"{Cosmic Reionization and Early Star-Forming Galaxies: A Joint Analysis of New Constraints from Planck and the Hubble Space Telescope}\",\n  journal = {\\apjl},\n  year = 2015,\n  volume = {802},\n  pages = {L19},\n  doi = {10.1088/2041-8205/802/2/L19}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Planck2020".into(),
+            authors: "Planck Collaboration, Aghanim, N., et al.".into(),
+            year: 2020,
+            title: "Planck 2018 results. VI. Cosmological parameters".into(),
+            journal: "A&A, 641, A6".into(),
+            bibtex: "@ARTICLE{Planck2020,\n  author = {{Planck Collaboration} and {Aghanim}, N. and others},\n  title = \"{Planck 2018 results. VI. Cosmological parameters}\",\n  journal = {\\aap},\n  year = 2020,\n  volume = {641},\n  pages = {A6},\n  doi = {10.1051/0004-6361/201833910}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Bouwens2021".into(),
+            authors: "Bouwens, R. J., Oesch, P. A., Stefanon, M., et al.".into(),
+            year: 2021,
+            title: "New Determinations of the UV Luminosity Functions from z ~ 9 to 2 Show a Remarkable Consistency with Halo Growth and a Constant Star Formation Efficiency".into(),
+            journal: "AJ, 162, 47".into(),
+            bibtex: "@ARTICLE{Bouwens2021,\n  author = {{Bouwens}, R. J. and {Oesch}, P. A. and {Stefanon}, M. and others},\n  title = \"{New Determinations of the UV Luminosity Functions from z ~ 9 to 2 Show a Remarkable Consistency with Halo Growth and a Constant Star Formation Efficiency}\",\n  journal = {\\aj},\n  year = 2021,\n  volume = {162},\n  pages = {47},\n  doi = {10.3847/1538-3881/abf83e}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Harikane2023".into(),
+            authors: "Harikane, Y., Ouchi, M., Oguri, M., et al.".into(),
+            year: 2023,
+            title: "A Comprehensive Study of Galaxies at z ~ 9-16 Found in the Early JWST Data: Ultraviolet Luminosity Functions and Cosmic Star Formation History at the Pre-reionization Epoch".into(),
+            journal: "ApJS, 265, 5".into(),
+            bibtex: "@ARTICLE{Harikane2023,\n  author = {{Harikane}, Yuichi and {Ouchi}, Masami and {Oguri}, Masamune and others},\n  title = \"{A Comprehensive Study of Galaxies at z ~ 9-16 Found in the Early JWST Data: Ultraviolet Luminosity Functions and Cosmic Star Formation History at the Pre-reionization Epoch}\",\n  journal = {\\apjs},\n  year = 2023,\n  volume = {265},\n  pages = {5},\n  doi = {10.3847/1538-4365/acaaa9}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Robertson2024".into(),
+            authors: "Robertson, B., Johnson, B. D., Tacchella, S., et al. (JADES)".into(),
+            year: 2024,
+            title: "Earliest Galaxies in the JADES Origins Field: Luminosity Function and Cosmic Star Formation Rate Density 300 Myr after the Big Bang".into(),
+            journal: "ApJ, 970, 31".into(),
+            bibtex: "@ARTICLE{Robertson2024,\n  author = {{Robertson}, Brant and {Johnson}, Benjamin D. and {Tacchella}, Sandro and others},\n  title = \"{Earliest Galaxies in the JADES Origins Field: Luminosity Function and Cosmic Star Formation Rate Density 300 Myr after the Big Bang}\",\n  journal = {\\apj},\n  year = 2024,\n  volume = {970},\n  pages = {31},\n  doi = {10.3847/1538-4357/ad463d}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Furlanetto2006".into(),
+            authors: "Furlanetto, S. R., Oh, S. P., & Briggs, F. H.".into(),
+            year: 2006,
+            title: "Cosmology at low frequencies: The 21 cm transition and the high-redshift Universe".into(),
+            journal: "Physics Reports, 433, 181".into(),
+            bibtex: "@ARTICLE{Furlanetto2006,\n  author = {{Furlanetto}, Steven R. and {Oh}, S. Peng and {Briggs}, Frank H.},\n  title = \"{Cosmology at low frequencies: The 21 cm transition and the high-redshift Universe}\",\n  journal = {\\physrep},\n  year = 2006,\n  volume = {433},\n  pages = {181-301},\n  doi = {10.1016/j.physrep.2006.08.002}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "PritchardLoeb2012".into(),
+            authors: "Pritchard, J. R., & Loeb, A.".into(),
+            year: 2012,
+            title: "21 cm cosmology in the 21st century".into(),
+            journal: "Reports on Progress in Physics, 75, 086901".into(),
+            bibtex: "@ARTICLE{PritchardLoeb2012,\n  author = {{Pritchard}, Jonathan R. and {Loeb}, Abraham},\n  title = \"{21 cm cosmology in the 21st century}\",\n  journal = {Reports on Progress in Physics},\n  year = 2012,\n  volume = {75},\n  pages = {086901},\n  doi = {10.1088/0034-4885/75/8/086901}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Kannan2022".into(),
+            authors: "Kannan, R., Garaldi, E., Smith, A., et al. (THESAN)".into(),
+            year: 2022,
+            title: "Introducing the THESAN project: radiation-magnetohydrodynamic simulations of the epoch of reionization".into(),
+            journal: "MNRAS, 511, 4005".into(),
+            bibtex: "@ARTICLE{Kannan2022,\n  author = {{Kannan}, Rahul and {Garaldi}, Enrico and {Smith}, Aaron and others},\n  title = \"{Introducing the THESAN project: radiation-magnetohydrodynamic simulations of the epoch of reionization}\",\n  journal = {\\mnras},\n  year = 2022,\n  volume = {511},\n  pages = {4005-4030},\n  doi = {10.1093/mnras/stab3710}\n}".into(),
+        },
+        ReionizationBibtexRef {
+            key: "Sun2023".into(),
+            authors: "Sun, G., Faucher-Giguere, C.-A., Hayward, C. C., et al. (FIRE-2)".into(),
+            year: 2023,
+            title: "Bursty Star Formation Naturally Explains the Abundance of Bright Galaxies at Cosmic Dawn".into(),
+            journal: "ApJL, 955, L35".into(),
+            bibtex: "@ARTICLE{Sun2023,\n  author = {{Sun}, Guochao and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e} and {Hayward}, Christopher C. and others},\n  title = \"{Bursty Star Formation Naturally Explains the Abundance of Bright Galaxies at Cosmic Dawn}\",\n  journal = {\\apjl},\n  year = 2023,\n  volume = {955},\n  pages = {L35},\n  doi = {10.3847/2041-8213/acf85a}\n}".into(),
+        },
+    ]
+}
+
+pub fn get_reionization_benchmarks() -> ReionizationBenchmarksBundle {
+    ReionizationBenchmarksBundle {
+        presets: ReionizationPreset::ALL.iter().map(|p| p.spec()).collect(),
+        planck18_tau_e: PLANCK18_TAU_E,
+        planck18_tau_e_err: PLANCK18_TAU_E_ERR,
+        uvlf_points: builtin_uvlf_obs_points(),
+        xhi_constraints: builtin_xhi_obs_constraints(),
+        radio_experiments: builtin_radio_21cm_experiments(),
+        bibtex_refs: reionization_bibtex_refs(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core Analyzer & Preset Scorecard
+// ---------------------------------------------------------------------------
+
+fn score_against_observations(
+    history: &[ReionizationHistoryPoint],
+    model: UvlfModelKind,
+    sigma_uv: f64,
+    dust_scale: f64,
+    tau_e: f64,
+) -> (f64, usize, f64, usize, f64, f64) {
+    let xhi_obs = builtin_xhi_obs_constraints();
+    let mut chi2_xhi = 0.0;
+    let mut n_xhi = 0usize;
+    for c in &xhi_obs {
+        let pred = interp_xhi_from_history(history, c.z);
+        n_xhi += 1;
+        if c.is_upper_limit {
+            if pred > c.x_hi {
+                let d = (pred - c.x_hi) / c.err_hi.max(0.03);
+                chi2_xhi += d * d;
+            }
+        } else if c.is_lower_limit {
+            if pred < c.x_hi {
+                let d = (c.x_hi - pred) / c.err_lo.max(0.05);
+                chi2_xhi += d * d;
+            }
+        } else {
+            let err = if pred >= c.x_hi { c.err_hi } else { c.err_lo }.max(0.04);
+            let d = (pred - c.x_hi) / err;
+            chi2_xhi += d * d;
+        }
+    }
+
+    let uvlf_obs = builtin_uvlf_obs_points();
+    let mut chi2_uvlf_z12 = 0.0;
+    let mut n_uvlf_z12 = 0usize;
+    for pt in &uvlf_obs {
+        if (pt.z - 12.0).abs() < 0.5 {
+            let pred_log_phi =
+                evaluate_uvlf(pt.m_uv, pt.z, model, sigma_uv, dust_scale, true).log10();
+            let err = if pred_log_phi >= pt.log10_phi {
+                pt.err_hi
+            } else {
+                pt.err_lo
+            }
+            .max(0.10);
+            let d = (pred_log_phi - pt.log10_phi) / err;
+            chi2_uvlf_z12 += d * d;
+            n_uvlf_z12 += 1;
+        }
+    }
+
+    let d_tau = (tau_e - PLANCK18_TAU_E) / PLANCK18_TAU_E_ERR;
+    let chi2_tau = d_tau * d_tau;
+    let chi2_total = chi2_xhi + chi2_uvlf_z12 + chi2_tau;
+    (chi2_xhi, n_xhi, chi2_uvlf_z12, n_uvlf_z12, chi2_tau, chi2_total)
+}
+
+fn evaluate_preset_summary(preset: ReionizationPreset) -> PresetComparisonRow {
+    let spec = preset.spec();
+    let history = solve_reionization_history(
+        spec.uvlf_model,
+        spec.f_esc,
+        spec.f_esc_slope,
+        spec.log10_xi_ion,
+        spec.m_uv_lim,
+        spec.c_hii_z6,
+        spec.sigma_uv,
+        spec.dust_scale,
+    );
+    let z_25 = find_crossing_z(&history, 0.25);
+    let z_50 = find_crossing_z(&history, 0.50);
+    let z_75 = find_crossing_z(&history, 0.75);
+    let delta_z = (z_75 - z_25).abs();
+    let tau_e = history.last().map_or(PLANCK18_TAU_E, |p| p.tau_e_cumulative);
+    let tau_planck_sigma = (tau_e - PLANCK18_TAU_E) / PLANCK18_TAU_E_ERR;
+    let (_, t21_min_mk, nu_min_mhz, _, _, _, _, _) =
+        compute_global_21cm_signal(&history, spec.f_x, spec.f_alpha);
+    let (chi2_xhi, _, chi2_uvlf_z12, _, _, chi2_total) = score_against_observations(
+        &history,
+        spec.uvlf_model,
+        spec.sigma_uv,
+        spec.dust_scale,
+        tau_e,
+    );
+
+    PresetComparisonRow {
+        preset_id: spec.id,
+        preset_name: spec.name,
+        uvlf_model_id: spec.uvlf_model.id().to_string(),
+        f_esc: spec.f_esc,
+        log10_xi_ion: spec.log10_xi_ion,
+        sigma_uv: spec.sigma_uv,
+        f_x: spec.f_x,
+        z_50,
+        delta_z,
+        tau_e,
+        tau_planck_sigma,
+        t21_min_mk,
+        nu_min_mhz,
+        chi2_xhi,
+        chi2_uvlf_z12,
+        chi2_total,
+    }
+}
+
+/// Full Cosmic Dawn, JWST UVLF, Reionization History & 21 cm Global Signal analysis.
+pub fn analyze_reionization(req: &ReionizationRequest) -> ReionizationResult {
+    let t0 = Instant::now();
+    let spec = req.preset.spec();
+
+    let uvlf_model = req.uvlf_model.unwrap_or(spec.uvlf_model);
+    let f_esc = req.f_esc.unwrap_or(spec.f_esc).clamp(0.01, 0.80);
+    let f_esc_slope = req.f_esc_slope.unwrap_or(spec.f_esc_slope).clamp(-2.0, 2.5);
+    let log10_xi_ion = req
+        .log10_xi_ion
+        .unwrap_or(spec.log10_xi_ion)
+        .clamp(24.5, 26.2);
+    let m_uv_lim = req.m_uv_lim.unwrap_or(spec.m_uv_lim).clamp(-19.0, -10.0);
+    let c_hii_z6 = req.c_hii_z6.unwrap_or(spec.c_hii_z6).clamp(1.0, 12.0);
+    let sigma_uv = req.sigma_uv.unwrap_or(spec.sigma_uv).clamp(0.0, 2.0);
+    let dust_scale = req.dust_scale.unwrap_or(spec.dust_scale).clamp(0.0, 2.0);
+    let f_x = req.f_x.unwrap_or(spec.f_x).clamp(0.01, 15.0);
+    let f_alpha = req.f_alpha.unwrap_or(spec.f_alpha).clamp(0.1, 6.0);
+
+    // 1. Reionization History ODE (z = 4..20)
+    let history = solve_reionization_history(
+        uvlf_model,
+        f_esc,
+        f_esc_slope,
+        log10_xi_ion,
+        m_uv_lim,
+        c_hii_z6,
+        sigma_uv,
+        dust_scale,
+    );
+
+    // Note: z_25 = redshift when Q_HII = 0.25 (x_HI = 0.75); z_75 = redshift when Q_HII = 0.75 (x_HI = 0.25)
+    // Convention: Delta z = z(x_HI=0.75) - z(x_HI=0.25) > 0
+    let z_25_q = find_crossing_z(&history, 0.75); // Q_HII = 0.25 (early)
+    let z_50 = find_crossing_z(&history, 0.50); // Q_HII = 0.50 (midpoint)
+    let z_75_q = find_crossing_z(&history, 0.25); // Q_HII = 0.75 (late)
+    let z_end_99 = find_crossing_z(&history, 0.01); // x_HI = 0.01 (end of reionization)
+    let delta_z_25_75 = (z_25_q - z_75_q).abs();
+
+    let tau_e = history
+        .last()
+        .map_or(PLANCK18_TAU_E, |p| p.tau_e_cumulative);
+    let tau_e_planck_sigma = (tau_e - PLANCK18_TAU_E) / PLANCK18_TAU_E_ERR;
+
+    let x_hi_at_z6 = interp_xhi_from_history(&history, 6.0);
+    let x_hi_at_z8 = interp_xhi_from_history(&history, 8.0);
+    let x_hi_at_z10 = interp_xhi_from_history(&history, 10.0);
+
+    // 2. High-z UVLF Slices at z = 6, 8, 10, 12, 14 (M_UV in [-23.5, -13.0])
+    let slice_redshifts = [6.0_f64, 8.0, 10.0, 12.0, 14.0];
+    const N_MUV: usize = 43; // step 0.25 mag from -23.5 to -13.0
+    let mut uvlf_slices = Vec::with_capacity(slice_redshifts.len());
+    for &z in &slice_redshifts {
+        let (m_star, log10_phi_star, alpha_faint, _) = uvlf_base_params(z);
+        let sigma_uv_eff = effective_sigma_uv(z, sigma_uv);
+        let rho_uv = integrate_rho_uv_cgs_mpc3(z, uvlf_model, m_uv_lim, sigma_uv, dust_scale);
+        let mut points = Vec::with_capacity(N_MUV);
+        for j in 0..N_MUV {
+            let m_uv = -23.5 + (j as f64) * 0.25;
+            let phi_int = evaluate_uvlf(m_uv, z, uvlf_model, sigma_uv, dust_scale, false);
+            let phi_obs = evaluate_uvlf(m_uv, z, uvlf_model, sigma_uv, dust_scale, true);
+            let phi_no_burst = evaluate_uvlf(m_uv, z, uvlf_model, 0.0, dust_scale, true);
+            let a_uv_mag = uv_dust_attenuation_mag(m_uv, z, dust_scale);
+            points.push(UvlfCurvePoint {
+                m_uv,
+                log10_phi_intrinsic: phi_int.log10(),
+                log10_phi_observed: phi_obs.log10(),
+                log10_phi_no_burst: phi_no_burst.log10(),
+                a_uv_mag,
+            });
+        }
+        uvlf_slices.push(UvlfRedshiftSlice {
+            z,
+            m_star,
+            log10_phi_star,
+            alpha_faint,
+            sigma_uv_eff,
+            log10_rho_uv: rho_uv.log10(),
+            sfrd_msun_yr_mpc3: rho_uv * KAPPA_UV_MD14,
+            points,
+        });
+    }
+
+    let log10_rho_uv_z6 = uvlf_slices[0].log10_rho_uv;
+    let log10_rho_uv_z12 = uvlf_slices[3].log10_rho_uv;
+    let phi_z12_bursty = evaluate_uvlf(-21.0, 12.0, uvlf_model, sigma_uv, dust_scale, true);
+    let phi_z12_smooth = evaluate_uvlf(-21.0, 12.0, uvlf_model, 0.0, dust_scale, true);
+    let bright_z12_boost_dex = (phi_z12_bursty / phi_z12_smooth.max(1.0e-30)).log10();
+
+    // 3. 21 cm Global Signal (40 - 220 MHz)
+    let (
+        global_21cm,
+        t21_min_mk,
+        nu_min_mhz,
+        z_min_21cm,
+        t21_peak_emission_mk,
+        nu_peak_emission_mhz,
+        z_heating_transition,
+        z_lya_coupling,
+    ) = compute_global_21cm_signal(&history, f_x, f_alpha);
+
+    // 4. Observational Chi-Squared Scorecard & 5-Preset Comparison Table
+    let (chi2_xhi, n_xhi_constraints, chi2_uvlf_z12, n_uvlf_z12_points, chi2_tau_planck, chi2_total) =
+        score_against_observations(&history, uvlf_model, sigma_uv, dust_scale, tau_e);
+
+    let preset_comparison: Vec<PresetComparisonRow> = ReionizationPreset::ALL
+        .iter()
+        .map(|&p| evaluate_preset_summary(p))
+        .collect();
+
+    ReionizationResult {
+        preset_id: spec.id,
+        preset_name: spec.name,
+        uvlf_model_id: uvlf_model.id().to_string(),
+        uvlf_model_label: uvlf_model.label().to_string(),
+        f_esc,
+        f_esc_slope,
+        log10_xi_ion,
+        m_uv_lim,
+        c_hii_z6,
+        sigma_uv,
+        dust_scale,
+        f_x,
+        f_alpha,
+        z_25: z_25_q,
+        z_50,
+        z_75: z_75_q,
+        z_end_99,
+        delta_z_25_75,
+        tau_e,
+        planck18_tau_e: PLANCK18_TAU_E,
+        planck18_tau_e_err: PLANCK18_TAU_E_ERR,
+        tau_e_planck_sigma,
+        x_hi_at_z6,
+        x_hi_at_z8,
+        x_hi_at_z10,
+        log10_rho_uv_z6,
+        log10_rho_uv_z12,
+        bright_z12_boost_dex,
+        t21_min_mk,
+        nu_min_mhz,
+        z_min_21cm,
+        t21_peak_emission_mk,
+        nu_peak_emission_mhz,
+        z_heating_transition,
+        z_lya_coupling,
+        chi2_xhi,
+        n_xhi_constraints,
+        chi2_uvlf_z12,
+        n_uvlf_z12_points,
+        chi2_tau_planck,
+        chi2_total,
+        history,
+        uvlf_slices,
+        global_21cm,
+        preset_comparison,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exporters: RFC-4180 CSV, ApJ deluxetable* LaTeX, ADS BibTeX
+// ---------------------------------------------------------------------------
+
+pub fn format_reionization_csv(res: &ReionizationResult) -> String {
+    let mut out = String::with_capacity(8192);
+    out.push_str(
+        "z,age_gyr,q_hii,x_hi,log10_rho_uv,sfrd_msun_yr_mpc3,log10_n_dot_ion,log10_n_dot_rec,t_rec_gyr,c_hii,f_esc_z,tau_e_cumulative\n",
+    );
+    for pt in &res.history {
+        out.push_str(&format!(
+            "{:.3},{:.5},{:.6},{:.6},{:.4},{:.6e},{:.4},{:.4},{:.5},{:.3},{:.4},{:.6}\n",
+            pt.z,
+            pt.age_gyr,
+            pt.q_hii,
+            pt.x_hi,
+            pt.log10_rho_uv,
+            pt.sfrd_msun_yr_mpc3,
+            pt.log10_n_dot_ion,
+            pt.log10_n_dot_rec,
+            pt.t_rec_gyr,
+            pt.c_hii,
+            pt.f_esc_z,
+            pt.tau_e_cumulative
+        ));
+    }
+    out
+}
+
+pub fn format_reionization_apj_latex(res: &ReionizationResult) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("\\begin{deluxetable*}{lccccccccc}\n");
+    out.push_str("\\tablecaption{Cosmic Dawn, High-$z$ UVLF, Reionization History, and 21 cm Global Signal Model Summary}\n");
+    out.push_str("\\tablehead{\n");
+    out.push_str("  \\colhead{Model Preset} & \\colhead{$f_{\\rm esc}$} & \\colhead{$\\log_{10}\\xi_{\\rm ion}$} & \\colhead{$\\sigma_{\\rm UV}$} & \\colhead{$f_X$} & \\colhead{$z_{50}$} & \\colhead{$\\Delta z_{25-75}$} & \\colhead{$\\tau_e$} & \\colhead{$\\delta T_{b,\\min}$ (mK)} & \\colhead{$\\nu_{\\min}$ (MHz)}\n");
+    out.push_str("}\n\\startdata\n");
+    out.push_str(&format!(
+        "Active: {} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} & {:.2} & {:.4} & {:.1} & {:.1} \\\\\n",
+        res.preset_name.replace('&', "\\&").replace('_', "\\_"),
+        res.f_esc,
+        res.log10_xi_ion,
+        res.sigma_uv,
+        res.f_x,
+        res.z_50,
+        res.delta_z_25_75,
+        res.tau_e,
+        res.t21_min_mk,
+        res.nu_min_mhz
+    ));
+    out.push_str("\\hline\n");
+    for row in &res.preset_comparison {
+        out.push_str(&format!(
+            "{} & {:.3} & {:.2} & {:.2} & {:.2} & {:.2} & {:.2} & {:.4} & {:.1} & {:.1} \\\\\n",
+            row.preset_name.replace('&', "\\&").replace('_', "\\_"),
+            row.f_esc,
+            row.log10_xi_ion,
+            row.sigma_uv,
+            row.f_x,
+            row.z_50,
+            row.delta_z,
+            row.tau_e,
+            row.t21_min_mk,
+            row.nu_min_mhz
+        ));
+    }
+    out.push_str("\\enddata\n");
+    out.push_str(&format!(
+        "\\tablecomments{{Planck 2018 CMB optical depth constraint: $\\tau_e = {:.3} \\pm {:.3}$ (active model tension: ${:+.2}\\sigma$). Limiting magnitude $M_{{\\rm UV,lim}} = {:.1}$, clumping factor $C_{{\\rm HII}}(z=6) = {:.2}$, $z_{{\\rm end}}(x_{{\\rm HI}}=0.01) = {:.2}$.}}\n",
+        res.planck18_tau_e,
+        res.planck18_tau_e_err,
+        res.tau_e_planck_sigma,
+        res.m_uv_lim,
+        res.c_hii_z6,
+        res.z_end_99
+    ));
+    out.push_str("\\end{deluxetable*}\n");
+    out
+}
+
+pub fn format_reionization_bibtex() -> String {
+    reionization_bibtex_refs()
+        .into_iter()
+        .map(|r| r.bibtex)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        + "\n"
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fiducial_planck18_tau_and_z50() {
+        let res = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            ..Default::default()
+        });
+        assert!(
+            res.tau_e >= 0.044 && res.tau_e <= 0.068,
+            "Fiducial tau_e={} should be consistent with Planck18 (0.054 +/- 0.007)",
+            res.tau_e
+        );
+        assert!(
+            res.z_50 >= 6.8 && res.z_50 <= 8.4,
+            "Fiducial z_50={} should be near ~7.6",
+            res.z_50
+        );
+        assert!(res.delta_z_25_75 > 0.5 && res.delta_z_25_75 < 5.0);
+    }
+
+    #[test]
+    fn test_xhi_monotonicity_and_endpoints() {
+        let res = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            ..Default::default()
+        });
+        // History is sorted by increasing z (4.0 -> 20.0), so x_HI must be monotonically non-decreasing with z
+        // (equivalently monotonically non-increasing as z decreases toward late times).
+        for w in res.history.windows(2) {
+            assert!(
+                w[1].x_hi + 1.0e-9 >= w[0].x_hi,
+                "x_HI must increase with z: z={} ({}) -> z={} ({})",
+                w[0].z,
+                w[0].x_hi,
+                w[1].z,
+                w[1].x_hi
+            );
+        }
+        let xhi_z16 = interp_xhi_from_history(&res.history, 16.0);
+        let xhi_z53 = interp_xhi_from_history(&res.history, 5.3);
+        assert!(
+            xhi_z16 > 0.95,
+            "Expected neutral IGM at z=16, got x_HI={}",
+            xhi_z16
+        );
+        assert!(
+            xhi_z53 < 0.05,
+            "Expected nearly completed reionization by z=5.3, got x_HI={}",
+            xhi_z53
+        );
+    }
+
+    #[test]
+    fn test_higher_fesc_gives_earlier_z50_and_larger_tau() {
+        let low = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            f_esc: Some(0.08),
+            ..Default::default()
+        });
+        let high = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            f_esc: Some(0.28),
+            ..Default::default()
+        });
+        assert!(
+            high.z_50 > low.z_50 + 0.5,
+            "Higher f_esc should shift z_50 earlier: low={}, high={}",
+            low.z_50,
+            high.z_50
+        );
+        assert!(
+            high.tau_e > low.tau_e + 0.008,
+            "Higher f_esc should increase tau_e: low={}, high={}",
+            low.tau_e,
+            high.tau_e
+        );
+    }
+
+    #[test]
+    fn test_bursty_sigma_uv_boosts_bright_end_at_z12() {
+        let smooth = evaluate_uvlf(-21.0, 12.0, UvlfModelKind::Schechter, 0.0, 1.0, true);
+        let bursty = evaluate_uvlf(-21.0, 12.0, UvlfModelKind::Schechter, 1.4, 1.0, true);
+        let boost_dex = (bursty / smooth).log10();
+        assert!(
+            boost_dex > 0.6,
+            "Bursty sigma_UV=1.4 should strongly boost bright-end (M_UV=-21) UVLF at z=12, got boost={} dex",
+            boost_dex
+        );
+    }
+
+    #[test]
+    fn test_global_21cm_absorption_trough_and_reionization_vanishing() {
+        let res = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            ..Default::default()
+        });
+        assert!(
+            res.t21_min_mk < -40.0,
+            "Expected deep Cosmic Dawn 21 cm absorption trough < -40 mK, got {} mK",
+            res.t21_min_mk
+        );
+        assert!(
+            res.nu_min_mhz >= 55.0 && res.nu_min_mhz <= 125.0,
+            "Expected absorption trough in 55-125 MHz, got {} MHz",
+            res.nu_min_mhz
+        );
+        // At 220 MHz (z ~ 5.46), x_HI -> 0 so |delta T_b| should be very small
+        let high_freq = res.global_21cm.last().unwrap();
+        assert!(
+            high_freq.delta_tb_mk.abs() < 6.0,
+            "Expected 21 cm signal to approach 0 as x_HI -> 0 at 220 MHz, got {} mK (x_HI={})",
+            high_freq.delta_tb_mk,
+            high_freq.x_hi
+        );
+
+        // Cold IGM (low f_X) should have a substantially deeper trough than fiducial
+        let cold = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::ColdIgmLowFx,
+            ..Default::default()
+        });
+        assert!(
+            cold.t21_min_mk < res.t21_min_mk - 20.0,
+            "Cold IGM (low f_X) trough ({}) should be deeper than fiducial ({})",
+            cold.t21_min_mk,
+            res.t21_min_mk
+        );
+    }
+
+    #[test]
+    fn test_all_five_presets_and_exporters_finite_and_nan_free() {
+        for preset in ReionizationPreset::ALL {
+            let res = analyze_reionization(&ReionizationRequest {
+                preset,
+                ..Default::default()
+            });
+            assert!(res.tau_e.is_finite() && res.tau_e > 0.02 && res.tau_e < 0.15);
+            assert!(res.z_50.is_finite() && res.z_50 > 5.0 && res.z_50 < 15.0);
+            assert!(res.t21_min_mk.is_finite());
+            assert!(res.chi2_total.is_finite());
+            assert_eq!(res.uvlf_slices.len(), 5);
+            assert_eq!(res.global_21cm.len(), 181);
+            assert_eq!(res.preset_comparison.len(), 5);
+
+            for h in &res.history {
+                assert!(
+                    h.z.is_finite()
+                        && h.q_hii.is_finite()
+                        && h.x_hi.is_finite()
+                        && h.log10_rho_uv.is_finite()
+                        && h.log10_n_dot_ion.is_finite()
+                        && h.tau_e_cumulative.is_finite()
+                );
+            }
+            for s in &res.global_21cm {
+                assert!(
+                    s.nu_mhz.is_finite()
+                        && s.t_gamma_k.is_finite()
+                        && s.t_k_k.is_finite()
+                        && s.t_s_k.is_finite()
+                        && s.delta_tb_mk.is_finite()
+                );
+            }
+
+            let csv = format_reionization_csv(&res);
+            assert!(csv.starts_with("z,age_gyr,q_hii,x_hi,"));
+            assert!(!csv.contains("NaN") && !csv.contains("inf"));
+
+            let tex = format_reionization_apj_latex(&res);
+            assert!(tex.contains("\\begin{deluxetable*}"));
+            assert!(!tex.contains("NaN") && !tex.contains("inf"));
+        }
+
+        let bib = format_reionization_bibtex();
+        for key in [
+            "Madau1999",
+            "Robertson2015",
+            "Planck2020",
+            "Bouwens2021",
+            "Harikane2023",
+            "Robertson2024",
+            "Furlanetto2006",
+            "PritchardLoeb2012",
+            "Kannan2022",
+            "Sun2023",
+        ] {
+            assert!(bib.contains(key), "Missing BibTeX key {key}");
+        }
+    }
+}

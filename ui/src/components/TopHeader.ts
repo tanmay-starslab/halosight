@@ -71,6 +71,7 @@ export interface TopHeaderActions {
   onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
+  onOpenReionization?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenMlPhaseSpace?: () => void;
   onOpenAgnSmbh?: () => void;
@@ -421,6 +422,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-reionization">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Cosmic Dawn, JWST UVLF &amp; Reionization Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
@@ -1365,6 +1369,9 @@ export class TopHeader {
         break;
       case 'open-igm-eor':
         this.actions.onOpenIgmEor?.();
+        break;
+      case 'open-reionization':
+        this.actions.onOpenReionization?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();

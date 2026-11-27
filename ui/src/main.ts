@@ -902,6 +902,7 @@ function bootstrap(): void {
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
+  let openReionization = (): void => {};
   let openOutflowsLab = (): void => {};
   let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
@@ -991,6 +992,7 @@ function bootstrap(): void {
     onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
+    onOpenReionization: () => openReionization(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
@@ -1311,6 +1313,12 @@ function bootstrap(): void {
     'lssBao',
     () => import('./components/LssBaoModal'),
     (m) => new m.LssBaoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const reionizationModal = createLazyModal(
+    'reionization',
+    () => import('./components/ReionizationModal'),
+    (m) => new m.ReionizationModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cosmicRaysModal = createLazyModal(
@@ -1901,6 +1909,9 @@ function bootstrap(): void {
         break;
       case 'lssBao':
         openLssBao();
+        break;
+      case 'reionization':
+        openReionization();
         break;
       case 'frbTomography':
         openFrbTomography();
@@ -2871,6 +2882,10 @@ function bootstrap(): void {
     void lssBaoModal.open();
   };
 
+  openReionization = () => {
+    void reionizationModal.open();
+  };
+
   openVoigtLab = () => {
     void voigtLabModal.open('demo_cos_ovi');
   };
@@ -3636,6 +3651,7 @@ function bootstrap(): void {
       onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
+    onOpenReionization: () => openReionization(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
