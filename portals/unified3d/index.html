@@ -2630,6 +2630,11 @@ class UnifiedStudioApp extends EventTarget {
   }
 
   entry(id) {
+    // Hosted catalogs hold hundreds of rows; look one up instead of cloning them all via entries().
+    if (this.hostedEntries.length && id !== "custom-ray") {
+      const row = this.hostedEntries.find((e) => e.id === id);
+      return row ? { ...row } : null;
+    }
     return this.entries().find((e) => e.id === id) || null;
   }
 

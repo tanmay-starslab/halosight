@@ -17,6 +17,13 @@ describe('unified3d hostedCatalogRows', () => {
     assert.equal(hostedCatalogRows(catalog).length, catalog.entries.length);
   });
 
+  it('loadHostedCatalog keeps every row of the catalog', () => {
+    const load = html.match(/async loadHostedCatalog\(\) \{[\s\S]*?\n {2}\}/)?.[0];
+    assert.ok(load, 'loadHostedCatalog not found');
+    assert.match(load, /hostedCatalogRows\(raw\)/);
+    assert.doesNotMatch(load, /\.slice\(/);
+  });
+
   it('still accepts legacy `sightlines` and bare arrays', () => {
     assert.equal(hostedCatalogRows({ sightlines: [{ id: 'a' }] }).length, 1);
     assert.equal(hostedCatalogRows([{ id: 'a' }, { id: 'b' }]).length, 2);
