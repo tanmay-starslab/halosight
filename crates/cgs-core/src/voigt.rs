@@ -1119,6 +1119,128 @@ mod tests {
 
         assert_eq!(fit.components.len(), 2, "Should detect 2 CIV components");
         assert!(fit.reduced_chi2 < 2.5, "Reduced chi2 too high: {}", fit.reduced_chi2);
+        assert_components_recovered(&fit, &true_comps, 0.1, 3.0, 2.0);
+
+        // Noiseless spectrum: the fitter must land on the truth much more tightly.
+        let err = vec![0.01; v_grid.len()];
+        let fit = fit_voigt_components(IonId::CIV, &v_grid, &flux_clean, &err, Some(30_000.0), 4);
+        assert_eq!(fit.components.len(), 2);
+        assert_components_recovered(&fit, &true_comps, 0.02, 0.5, 0.5);
+    }
+
+    fn assert_components_recovered(
+        fit: &VoigtFitResult,
+        truth: &[VoigtComponent],
+        tol_logn: f64,
+        tol_b: f64,
+        tol_v: f64,
+    ) {
+        let mut got = fit.components.clone();
+        assert_eq!(
+            got.len(),
+            truth.len(),
+            "component count mismatch: got {got:?} vs truth {truth:?}"
+        );
+        got.sort_by(|a, b| a.v_center_kms.total_cmp(&b.v_center_kms));
+        for (g, t) in got.iter().zip(truth) {
+            assert!(
+                (g.log10_n_cm2 - t.log10_n_cm2).abs() < tol_logn
+                    && (g.b_kms - t.b_kms).abs() < tol_b
+                    && (g.v_center_kms - t.v_center_kms).abs() < tol_v,
+                "fit {g:?} vs truth {t:?} (tol {tol_logn} dex, {tol_b} km/s, {tol_v} km/s)"
+            );
+        }
+    }
+
+    /// One ray cell at v = 0 holding only `ion`, with column `n_cm2` spread over `dl_kpc`.
+    fn single_ion_cell(ion: IonId, n_cm2: f64, dl_kpc: f64) -> RayCellSample {
+        let mut ion_densities = [0.0; crate::ionization::NUM_IONS];
+        ion_densities[ion.index()] = n_cm2 / (dl_kpc * KPC_TO_CM);
+        RayCellSample {
+            s_kpc: 0.0,
+            dl_kpc,
+            v_los_kms: 0.0,
+            nh_cm3: 1.0,
+            temp_k: 1e4,
+            z_zsun: 1.0,
+            cell_index: 0,
+            ion_densities,
+        }
+    }
+
+    fn clean_cfg() -> SynthesisConfig {
+        SynthesisConfig {
+            v_min_kms: -600.0,
+            v_max_kms: 600.0,
+            num_pixels: 2401, // 0.5 km/s
+            b_turb_kms: 5.0,
+            resolving_power: None,
+            snr: None,
+            noise_seed: 0,
+            run_voigt_fit: false,
+            lsf: None,
+        }
+    }
+
+    #[test]
+    fn test_synthesis_optically_thin_ew_and_column_match_closed_form() {
+        let cfg = clean_cfg();
+        let dv = (cfg.v_max_kms - cfg.v_min_kms) / (cfg.num_pixels - 1) as f64;
+        // N = 1e10 keeps tau_0 < 0.01 even for Mg II, so 1 - exp(-tau) = tau to < 0.5%.
+        let n = 1e10;
+        for ion in [IonId::HI, IonId::OVI, IonId::MgII, IonId::CIV] {
+            let spec = ion.spec();
+            let out = synthesize_ion_spectrum(ion, &[single_ion_cell(ion, n, 1.0)], &cfg);
+            // Linear curve of growth W = (pi e^2 / m_e c^2) N f lambda^2 = 8.8528e-21 N f lambda_A^2 [A]
+            // (Spitzer 1978, Physical Processes in the ISM, eq. 3-48; Draine 2011, eq. 9.15).
+            let w_thin = 8.8528e-21 * n * spec.f_osc * spec.lambda_a * spec.lambda_a;
+            let rel = (out.ew_angstrom / w_thin - 1.0).abs();
+            assert!(rel < 0.01, "{}: EW {} vs thin {w_thin} (rel {rel:.2e})", spec.name, out.ew_angstrom);
+
+            assert!((out.log10_n_cm2 - n.log10()).abs() < 1e-10, "{}: log N {}", spec.name, out.log10_n_cm2);
+
+            // integral tau dv = (pi e^2 / m_e c) f lambda N, pi e^2 / m_e c = 0.026540 cm^2 s^-1
+            // (Morton 2003, ApJS 149, 205, eq. 1), independent of b.
+            let int_tau_cms: f64 = out.tau.iter().sum::<f64>() * dv * 1e5;
+            let n_rec = int_tau_cms / (0.026_540 * spec.f_osc * spec.lambda_a * 1e-8);
+            assert!((n_rec / n - 1.0).abs() < 5e-3, "{}: N from integral tau = {n_rec:.4e}", spec.name);
+        }
+    }
+
+    #[test]
+    fn test_synthesis_split_cell_matches_single_cell() {
+        let cfg = clean_cfg();
+        for ion in [IonId::HI, IonId::CIV] {
+            let n = 3e13;
+            let one = synthesize_ion_spectrum(ion, &[single_ion_cell(ion, n, 1.0)], &cfg);
+            let half = single_ion_cell(ion, 0.5 * n, 0.5);
+            let two = synthesize_ion_spectrum(ion, &[half.clone(), half], &cfg);
+            assert!((one.ew_angstrom / two.ew_angstrom - 1.0).abs() < 1e-10);
+            for (&a, &b) in one.tau.iter().zip(&two.tau) {
+                assert!((a - b).abs() <= 1e-10 * a.abs().max(1e-30));
+            }
+        }
+    }
+
+    #[test]
+    fn test_convolve_lsf_conserves_ew_and_has_fwhm_c_over_r() {
+        let r = 20_000.0;
+        let dv = 1.0;
+        let v: Vec<f64> = (0..2001).map(|i| -1000.0 + i as f64 * dv).collect();
+        let flux: Vec<f64> = v.iter().map(|&x| 1.0 - 0.05 * (-0.5 * (x / 10.0).powi(2)).exp()).collect();
+        let conv = convolve_lsf(&flux, dv, r);
+        let ew = |f: &[f64]| f.iter().map(|&x| 1.0 - x).sum::<f64>();
+        assert!((ew(&conv) / ew(&flux) - 1.0).abs() < 1e-3);
+
+        // A one-pixel dip spreads into the LSF itself: its half-max width is c/R.
+        let mut delta = vec![1.0; 2001];
+        delta[1000] = 1.0 - 1e-3;
+        let conv = convolve_lsf(&delta, dv, r);
+        let depth: Vec<f64> = conv.iter().map(|&x| 1.0 - x).collect();
+        let peak = depth.iter().cloned().fold(0.0, f64::max);
+        let width_pix = depth.iter().filter(|&&d| d >= 0.5 * peak).count() as f64;
+        let fwhm_pix = C_KMS / r / dv;
+        assert!((width_pix - fwhm_pix).abs() <= 1.0, "half-max width {width_pix} px vs c/R {fwhm_pix} px");
     }
 
     #[test]

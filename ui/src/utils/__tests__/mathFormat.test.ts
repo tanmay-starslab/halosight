@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   drawMathText,
@@ -8,7 +8,7 @@ import {
   formatMathHtml,
   measureMathText,
   parseMathRuns,
-} from '../src/utils/mathFormat.ts';
+} from '../mathFormat';
 
 test('XSS safety: escapes dangerous HTML in plain text and inline LaTeX', () => {
   const payload = '<script>alert(1)</script><img src=x onerror=alert(2)>';
@@ -27,7 +27,7 @@ test('XSS safety: escapes dangerous HTML in plain text and inline LaTeX', () => 
 });
 
 test('inline LaTeX $...$ renders astrophysics equations accurately', () => {
-  const cases = [
+  const cases: [string, string[]][] = [
     ['$\\log_{10} N(\\mathrm{O\\,VI}) = 14.39$', ['log<sub>10</sub>', '<var class="cgs-var">N</var>', 'O\u2009VI', '14.39']],
     ['$t_{\\rm cool}/t_{\\rm ff}$', ['<var class="cgs-var">t</var><sub>cool</sub>', '<var class="cgs-var">t</var><sub>ff</sub>']],
     ['$M_\\star = 10^{11}\\,M_\\odot$', ['<var class="cgs-var">M</var><sub>★</sub>', '10<sup>11</sup>', '<sub>⊙</sub>']],
@@ -50,7 +50,7 @@ test('inline LaTeX $...$ renders astrophysics equations accurately', () => {
 });
 
 test('ASCII astrophysics tokens format into publication HTML', () => {
-  const cases = [
+  const cases: [string, string[]][] = [
     ['M200c = 10^14.8 M_sun', ['<var class="cgs-var">M</var><sub>200c</sub>', '10<sup>14.8</sup>', 'M<sub>⊙</sub>']],
     ['log10 N(OVI) [cm^-2]', ['log<sub>10</sub> <var class="cgs-var">N</var>(O VI)', 'cm<sup>\u22122</sup>']],
     ['log M* = 10.7 Msun', ['<var class="cgs-var">M</var><sub>★</sub>', 'M<sub>⊙</sub>']],
@@ -96,7 +96,7 @@ test('Canvas 2D parseMathRuns, measureMathText, and drawMathText work with mock 
   const chiRuns = parseMathRuns('chi^2_nu');
   assert.ok(chiRuns.some((r) => r.stacked?.sup === '2' && r.stacked?.sub === 'ν'));
 
-  const drawn = [];
+  const drawn: { text: string; x: number; y: number }[] = [];
   const mockCtx = {
     font: '600 11px sans-serif',
     fillStyle: '#fff',
@@ -106,13 +106,13 @@ test('Canvas 2D parseMathRuns, measureMathText, and drawMathText work with mock 
     restore() {},
     translate() {},
     scale() {},
-    measureText(text) {
+    measureText(text: string) {
       return { width: text.length * 6.5 };
     },
-    fillText(text, x, y) {
-      drawn.push({ text, x, y, font: this.font });
+    fillText(text: string, x: number, y: number) {
+      drawn.push({ text, x, y });
     },
-  };
+  } as unknown as CanvasRenderingContext2D;
 
   const m = measureMathText(mockCtx, 'Sigma_{SFR} [M_sun yr^-1 kpc^-2]');
   assert.ok(m.width > 0);
