@@ -1436,6 +1436,12 @@ pub fn two_sample_ks(sample_a: &[f64], sample_b: &[f64]) -> (f64, f64) {
     a.sort_by(|u, v| u.total_cmp(v));
     b.sort_by(|u, v| u.total_cmp(v));
 
+    let sample_scale = a[0]
+        .abs()
+        .max(a[n1 - 1].abs())
+        .max(b[0].abs())
+        .max(b[n2 - 1].abs());
+
     let inv1 = 1.0 / (n1 as f64);
     let inv2 = 1.0 / (n2 as f64);
     let mut i = 0usize;
@@ -1449,7 +1455,11 @@ pub fn two_sample_ks(sample_a: &[f64], sample_b: &[f64]) -> (f64, f64) {
             (None, Some(&vb)) => vb,
             (None, None) => break,
         };
-        let tie_tol = 1e-12 * next_val.abs().max(1.0);
+        let tie_tol = if sample_scale == 0.0 {
+            0.0
+        } else {
+            1e-12 * next_val.abs().max(sample_scale)
+        };
         let thresh = next_val + tie_tol;
         while i < n1 && a[i] <= thresh {
             i += 1;
@@ -1638,6 +1648,10 @@ pub fn crossmatch_observations_with_meta(
     sub_sample: Option<&str>,
 ) -> CrossmatchResult {
     let curve = build_sim_curve(sim_x, sim_y, use_log_y);
+    let sim_x_domain = curve
+        .first()
+        .zip(curve.last())
+        .map(|(first, last)| (first.0, last.0));
     let sim_y_clean: Vec<f64> = sim_x
         .iter()
         .zip(sim_y.iter())
@@ -1731,9 +1745,11 @@ pub fn crossmatch_observations_with_meta(
         match pt.limit_flag {
             ObsLimitFlag::Detection => {
                 n_det += 1;
-                obs_det_y.push(obs_y);
-                if !curve.is_empty() {
-                    sim_det_y.push(y_sim);
+                if let Some((sim_x_min, sim_x_max)) = sim_x_domain {
+                    if obs_x >= sim_x_min && obs_x <= sim_x_max {
+                        obs_det_y.push(obs_y);
+                        sim_det_y.push(y_sim);
+                    }
                     let diff = y_sim - obs_y;
                     offsets.push(diff);
                     let sigma = if diff >= 0.0 { sig_hi } else { sig_lo };
@@ -2149,5 +2165,104 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
             by_id.get("planck13_sz").copied().flatten(),
             Some("log10 M_200c")
         );
+    }
+
+    #[test]
+    fn crossmatch_ks_gates_overlapping_x_domain() {
+        let make_det = |x: f64, y: f64| ObsPoint {
+            x,
+            x_alt: None,
+            y,
+            y_err_lo: 0.1,
+            y_err_hi: 0.1,
+            limit_flag: ObsLimitFlag::Detection,
+            ion: Some("OVI".into()),
+            sub_sample: None,
+            label: None,
+        };
+
+        // 1. Disjoint domains: sim_x in [0.5, 1.5] vs obs_x in [0.1, 0.4] -> empty KS overlap (0.0, 1.0).
+        let sim_x_disjoint = vec![0.5, 0.75, 1.0, 1.25, 1.5];
+        let sim_y_disjoint: Vec<f64> = sim_x_disjoint.iter().map(|&x| 15.0 - 2.0 * x).collect();
+        let obs_disjoint: Vec<ObsPoint> = [0.10, 0.18, 0.25, 0.32, 0.40]
+            .iter()
+            .map(|&x| make_det(x, 15.0 - 2.0 * x))
+            .collect();
+        let res_disjoint = crossmatch_observations(&sim_x_disjoint, &sim_y_disjoint, &obs_disjoint, false);
+        assert_eq!(res_disjoint.ks_d, 0.0);
+        assert_eq!(res_disjoint.ks_p, 1.0);
+
+        // 2. Partial overlap: sim_x in [0.2, 0.6], obs_x spans [0.05, 1.20].
+        // Out-of-range detections would disagree with flat-clamped endpoints if not gated out.
+        let sim_x_partial = vec![0.2, 0.3, 0.4, 0.5, 0.6];
+        let sim_y_partial: Vec<f64> = sim_x_partial.iter().map(|&x| 15.0 - 2.0 * x).collect();
+        let obs_partial: Vec<ObsPoint> = [0.05, 0.10, 0.20, 0.28, 0.36, 0.44, 0.52, 0.60, 0.85, 1.20]
+            .iter()
+            .map(|&x| make_det(x, 15.0 - 2.0 * x))
+            .collect();
+        let res_partial = crossmatch_observations(&sim_x_partial, &sim_y_partial, &obs_partial, false);
+        assert!(
+            res_partial.ks_d < 1e-12,
+            "Expected in-domain exact match ks_d ~ 0, got {}",
+            res_partial.ks_d
+        );
+        assert!(
+            res_partial.ks_p > 0.99,
+            "Expected in-domain exact match ks_p > 0.99, got {}",
+            res_partial.ks_p
+        );
+
+        // Shifting the simulation curve must still reject on the overlapping subset.
+        let sim_y_partial_shifted: Vec<f64> = sim_y_partial.iter().map(|&y| y + 2.0).collect();
+        let res_partial_shifted =
+            crossmatch_observations(&sim_x_partial, &sim_y_partial_shifted, &obs_partial, false);
+        assert!(
+            res_partial_shifted.ks_d > 0.9,
+            "Expected shifted partial-overlap ks_d > 0.9, got {}",
+            res_partial_shifted.ks_d
+        );
+        assert!(
+            res_partial_shifted.ks_p < 0.05,
+            "Expected shifted partial-overlap ks_p < 0.05, got {}",
+            res_partial_shifted.ks_p
+        );
+
+        // 3. Empty domains: empty sim, empty obs, and both empty all return (0.0, 1.0).
+        let res_empty_sim = crossmatch_observations(&[], &[], &obs_partial, false);
+        assert_eq!(res_empty_sim.ks_d, 0.0);
+        assert_eq!(res_empty_sim.ks_p, 1.0);
+
+        let res_empty_obs = crossmatch_observations(&sim_x_partial, &sim_y_partial, &[], false);
+        assert_eq!(res_empty_obs.ks_d, 0.0);
+        assert_eq!(res_empty_obs.ks_p, 1.0);
+
+        let res_both_empty = crossmatch_observations(&[], &[], &[], false);
+        assert_eq!(res_both_empty.ks_d, 0.0);
+        assert_eq!(res_both_empty.ks_p, 1.0);
+    }
+
+    #[test]
+    fn two_sample_ks_preserves_small_magnitude_distributions() {
+        let a = [
+            1.00e-18, 1.05e-18, 1.10e-18, 1.15e-18, 1.20e-18, 1.25e-18, 1.30e-18, 1.35e-18,
+        ];
+        let b = [
+            2.00e-18, 2.05e-18, 2.10e-18, 2.15e-18, 2.20e-18, 2.25e-18, 2.30e-18, 2.35e-18,
+        ];
+        let (d, p) = two_sample_ks(&a, &b);
+        assert!(
+            (d - 1.0).abs() < 1e-12,
+            "Expected D = 1.0 for disjoint ~1e-18 vs ~2e-18 samples, got {d}"
+        );
+        assert!(
+            p < 0.01,
+            "Expected small p-value for disjoint ~1e-18 vs ~2e-18 samples, got {p}"
+        );
+
+        // Identical all-zero samples (sample_scale == 0.0) must still cleanly return (0.0, 1.0).
+        let zeros = [0.0, 0.0, 0.0, 0.0];
+        let (d_zero, p_zero) = two_sample_ks(&zeros, &zeros);
+        assert_eq!(d_zero, 0.0);
+        assert_eq!(p_zero, 1.0);
     }
 }
