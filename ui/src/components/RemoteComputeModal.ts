@@ -1,5 +1,5 @@
 import { API_BASE } from '../api/client';
-import { queuedJobLabel } from '../lib/remoteQueue';
+import { queuedJobLabel, validateRemoteResources } from '../lib/remoteQueue';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -36,6 +36,7 @@ export interface RemoteClusterProfile {
   walltime: string;
   remote_binary: string;
   remote_cache_dir?: string | null;
+  remote_snapshot?: string | null;
 }
 
 export interface SshConfigHost {
@@ -108,6 +109,8 @@ export interface RemoteStatusResponse {
   error?: string | null;
   /** Scheduler state while a batch job waits in the queue (for example PENDING). */
   job_state?: string | null;
+  /** Per-session bearer token injected by cgs-server's reverse proxy over the SSH tunnel. */
+  auth_token?: string | null;
   local_hardware: LocalHardwareSummary;
 }
 
@@ -133,6 +136,7 @@ interface DraftClusterForm {
   walltime: string;
   remote_binary: string;
   remote_cache_dir: string;
+  remote_snapshot: string;
 }
 
 const DEFAULT_DRAFT: DraftClusterForm = {
@@ -151,6 +155,7 @@ const DEFAULT_DRAFT: DraftClusterForm = {
   walltime: '02:00:00',
   remote_binary: 'cgs-server',
   remote_cache_dir: '',
+  remote_snapshot: '',
 };
 
 const SCHEDULER_LABELS: Record<SchedulerKind, string> = {
@@ -259,6 +264,7 @@ export class RemoteComputeModal {
   private accountInput!: HTMLInputElement;
   private binaryInput!: HTMLInputElement;
   private cacheDirInput!: HTMLInputElement;
+  private snapshotInput!: HTMLInputElement;
 
   constructor(opts: RemoteComputeModalOptions = {}) {
     this.opts = opts;
@@ -418,7 +424,7 @@ export class RemoteComputeModal {
 
             <section class="rcm-panel">
               <div class="rcm-panel-head">
-                <span class="rcm-panel-title">Compute Resource Allocation</span>
+                <span class="rcm-panel-title">Request Resources</span>
                 <span class="rcm-panel-hint">Mapped to scheduler directives, <code>RAYON_NUM_THREADS</code>, and <code>CGS_CACHE_MAX_MB</code></span>
               </div>
 
@@ -500,9 +506,14 @@ export class RemoteComputeModal {
                   <input type="text" class="rcm-input rcm-mono-input" data-field="remote_binary" placeholder="cgs-server" autocomplete="off" spellcheck="false" />
                 </label>
 
-                <label class="rcm-field rcm-field-span2">
-                  <span class="rcm-label">Remote Scratch Cache Directory (optional)</span>
-                  <input type="text" class="rcm-input rcm-mono-input" data-field="remote_cache_dir" placeholder="/scratch/username/cgs-cache" autocomplete="off" spellcheck="false" />
+                <label class="rcm-field">
+                  <span class="rcm-label">Remote Scratch Cache (optional)</span>
+                  <input type="text" class="rcm-input rcm-mono-input" data-field="remote_cache_dir" placeholder="/scratch/user/cgs-cache" autocomplete="off" spellcheck="false" />
+                </label>
+
+                <label class="rcm-field">
+                  <span class="rcm-label">Remote Snapshot / Preset (optional)</span>
+                  <input type="text" class="rcm-input rcm-mono-input" data-field="remote_snapshot" placeholder="/scratch/user/snap.hdf5" autocomplete="off" spellcheck="false" />
                 </label>
               </div>
 
@@ -594,6 +605,7 @@ export class RemoteComputeModal {
     this.accountInput = this.el.querySelector('[data-field="account"]')!;
     this.binaryInput = this.el.querySelector('[data-field="remote_binary"]')!;
     this.cacheDirInput = this.el.querySelector('[data-field="remote_cache_dir"]')!;
+    this.snapshotInput = this.el.querySelector('[data-field="remote_snapshot"]')!;
   }
 
   private bindEvents(): void {
@@ -665,6 +677,7 @@ export class RemoteComputeModal {
         | 'account'
         | 'remote_binary'
         | 'remote_cache_dir'
+        | 'remote_snapshot'
       >,
     ) => {
       input.addEventListener('input', () => {
@@ -685,6 +698,7 @@ export class RemoteComputeModal {
     onTextField(this.accountInput, 'account');
     onTextField(this.binaryInput, 'remote_binary');
     onTextField(this.cacheDirInput, 'remote_cache_dir');
+    onTextField(this.snapshotInput, 'remote_snapshot');
 
     const bindSliderPair = (
       range: HTMLInputElement,
@@ -794,6 +808,7 @@ export class RemoteComputeModal {
       walltime: profile.walltime || '02:00:00',
       remote_binary: profile.remote_binary || 'cgs-server',
       remote_cache_dir: profile.remote_cache_dir ?? '',
+      remote_snapshot: profile.remote_snapshot ?? '',
     };
     this.syncFormToDom();
     this.renderRailLists();
@@ -834,6 +849,7 @@ export class RemoteComputeModal {
     this.accountInput.value = this.draft.account;
     this.binaryInput.value = this.draft.remote_binary;
     this.cacheDirInput.value = this.draft.remote_cache_dir;
+    this.snapshotInput.value = this.draft.remote_snapshot;
     this.syncSchedulerButtons();
     this.renderEnforcementBox();
   }
@@ -1146,7 +1162,7 @@ export class RemoteComputeModal {
       this.headerBadgeEl.textContent = `Connected: ${host}`;
       this.headerBadgeEl.classList.add('is-remote');
       this.hudStripEl.hidden = false;
-      const parts: string[] = [];
+      const parts: string[] = ['Routing: Remote Tunnel'];
       if (st.local_endpoint) parts.push(`Tunnel: ${st.local_endpoint}`);
       if (st.remote_node) parts.push(`Node: ${st.remote_node}`);
       if (st.job_id) parts.push(`Job: ${st.job_id}`);
@@ -1205,6 +1221,7 @@ export class RemoteComputeModal {
       walltime: this.draft.walltime.trim() || '02:00:00',
       remote_binary: this.draft.remote_binary.trim() || 'cgs-server',
       remote_cache_dir: this.draft.remote_cache_dir.trim() || null,
+      remote_snapshot: this.draft.remote_snapshot.trim() || null,
     };
   }
 
@@ -1308,6 +1325,19 @@ export class RemoteComputeModal {
       this.renderErrorBanner();
       return;
     }
+    const resourceErr = validateRemoteResources({
+      cpus: this.draft.cpus,
+      ram_gb: this.draft.ram_gb,
+      gpus: this.draft.gpus,
+      partition: this.draft.partition,
+      walltime: this.draft.walltime,
+      remote_snapshot: this.draft.remote_snapshot,
+    });
+    if (resourceErr) {
+      this.formError = resourceErr;
+      this.renderErrorBanner();
+      return;
+    }
     this.saving = true;
     this.formError = null;
     this.renderErrorBanner();
@@ -1334,6 +1364,7 @@ export class RemoteComputeModal {
           walltime: this.draft.walltime.trim() || '02:00:00',
           remote_binary: this.draft.remote_binary.trim() || 'cgs-server',
           remote_cache_dir: this.draft.remote_cache_dir.trim() || null,
+          remote_snapshot: this.draft.remote_snapshot.trim() || null,
         }),
       });
       const json = (await res.json()) as RemoteClusterProfile & { error?: string };
@@ -1378,6 +1409,19 @@ export class RemoteComputeModal {
   private async runConnect(): Promise<void> {
     if (!this.draft.ssh_host.trim()) {
       this.formError = 'Enter an SSH host or alias before connecting.';
+      this.renderErrorBanner();
+      return;
+    }
+    const resourceErr = validateRemoteResources({
+      cpus: this.draft.cpus,
+      ram_gb: this.draft.ram_gb,
+      gpus: this.draft.gpus,
+      partition: this.draft.partition,
+      walltime: this.draft.walltime,
+      remote_snapshot: this.draft.remote_snapshot,
+    });
+    if (resourceErr) {
+      this.formError = resourceErr;
       this.renderErrorBanner();
       return;
     }

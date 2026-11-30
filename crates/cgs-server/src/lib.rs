@@ -947,6 +947,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let api = routes_labs::mount_science_lab_routes(core_routes)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
+            remote_ssh::remote_tunnel_proxy_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             perf_api::latency_tracking_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
