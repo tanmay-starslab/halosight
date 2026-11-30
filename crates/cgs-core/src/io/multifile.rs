@@ -1435,6 +1435,9 @@ mod tests {
             snap.meta.format = format;
             snap.nh_cm3[0] = 1.0;
             snap.temp_k[0] = 1e6;
+            if snap.sfr_msun_yr.len() == snap.len() {
+                snap.sfr_msun_yr[0] = 0.05;
+            }
             apply_eeos_unless_grid_code(&mut snap);
             assert_eq!(snap.temp_k[0] < 1e6, expect_clamp, "{format:?}");
         }
