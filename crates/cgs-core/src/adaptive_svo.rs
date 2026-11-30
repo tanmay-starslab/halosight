@@ -939,6 +939,12 @@ impl AdaptiveSvo {
     /// bricks share identical values along their interface (`|A_ghost - B_interior| < 1e-5`).
     pub fn pack_ghost_apron_brick(&self, node_id: u32) -> Option<GhostApronBrick> {
         let node = self.nodes.get(node_id as usize)?;
+        // The build widens every `overlap_cells` list by one voxel, so it covers the apron.
+        Some(self.pack_ghost_apron_brick_from(node, &node.overlap_cells))
+    }
+
+    /// Pack `node`'s brick from `pool`, which must hold every cell touching the padded brick.
+    fn pack_ghost_apron_brick_from(&self, node: &SvoNode, pool: &[u32]) -> GhostApronBrick {
         let b = self.config.normalized_brick_size();
         let p = b + 2;
         let p2 = p * p;
@@ -951,47 +957,17 @@ impl AdaptiveSvo {
         // Gather all cells overlapping the padded brick `[min - dx, max + dx]`
         // (guaranteed to include neighbors across brick faces!)
         let padded_half = node.half_size_kpc + dx;
-        let candidates: Vec<u32> = if node.depth == 0 {
-            node.overlap_cells.clone()
-        } else {
-            // Walk up to parent (or root) overlap list to collect cells touching the 1-voxel ghost apron
-            let search_pool: &[u32] = node
-                .parent_id
-                .and_then(|pid| self.nodes.get(pid as usize))
-                .and_then(|parent| {
-                    // If the ghost apron extends beyond the parent's interior, check root's list
-                    let parent_min_x = parent.center_kpc[0] - parent.half_size_kpc;
-                    let parent_max_x = parent.center_kpc[0] + parent.half_size_kpc;
-                    let parent_min_y = parent.center_kpc[1] - parent.half_size_kpc;
-                    let parent_max_y = parent.center_kpc[1] + parent.half_size_kpc;
-                    let parent_min_z = parent.center_kpc[2] - parent.half_size_kpc;
-                    let parent_max_z = parent.center_kpc[2] + parent.half_size_kpc;
-                    let inside_parent = (node.center_kpc[0] - padded_half) >= parent_min_x
-                        && (node.center_kpc[0] + padded_half) <= parent_max_x
-                        && (node.center_kpc[1] - padded_half) >= parent_min_y
-                        && (node.center_kpc[1] + padded_half) <= parent_max_y
-                        && (node.center_kpc[2] - padded_half) >= parent_min_z
-                        && (node.center_kpc[2] + padded_half) <= parent_max_z;
-                    if inside_parent {
-                        Some(parent.overlap_cells.as_slice())
-                    } else {
-                        self.nodes.first().map(|r| r.overlap_cells.as_slice())
-                    }
-                })
-                .unwrap_or(&node.overlap_cells);
-
-            search_pool
-                .iter()
-                .copied()
-                .filter(|&cid| {
-                    let c = &self.cells[cid as usize];
-                    let margin = padded_half + c.h_kpc;
-                    (c.x - node.center_kpc[0]).abs() <= margin
-                        && (c.y - node.center_kpc[1]).abs() <= margin
-                        && (c.z - node.center_kpc[2]).abs() <= margin
-                })
-                .collect()
-        };
+        let candidates: Vec<u32> = pool
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                let c = &self.cells[cid as usize];
+                let margin = padded_half + c.h_kpc;
+                (c.x - node.center_kpc[0]).abs() <= margin
+                    && (c.y - node.center_kpc[1]).abs() <= margin
+                    && (c.z - node.center_kpc[2]).abs() <= margin
+            })
+            .collect();
 
         let mut values = vec![f32::NAN; total];
         values.par_chunks_mut(p2).enumerate().for_each(|(pz, slab)| {
@@ -1038,7 +1014,7 @@ impl AdaptiveSvo {
             })
             .collect();
 
-        Some(GhostApronBrick {
+        GhostApronBrick {
             node_id: node.id,
             depth: node.depth,
             morton_key: node.morton_key,
@@ -1053,7 +1029,7 @@ impl AdaptiveSvo {
             vram_bytes: self.config.bytes_per_brick(),
             values,
             quantized_u8,
-        })
+        }
     }
 
     /// Frustum-cull, prioritize (`screen_area * gradient_weight / distance` + sightline boost),
@@ -1806,11 +1782,31 @@ fn build_node_recursive(
     let brick_size = cfg.normalized_brick_size();
     let voxel_size_kpc = (2.0 * half_size_kpc) / (brick_size as f64);
 
+    // `overlap` below the root includes the one-voxel ghost-apron margin; node statistics keep
+    // using only the cells that touch the node itself.
+    let touching_cells: Vec<u32>;
+    let touching: &[u32] = if depth == 0 {
+        overlap
+    } else {
+        touching_cells = overlap
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                let c = &cells[cid as usize];
+                let margin = half_size_kpc + c.h_kpc;
+                (c.x - center_kpc[0]).abs() <= margin
+                    && (c.y - center_kpc[1]).abs() <= margin
+                    && (c.z - center_kpc[2]).abs() <= margin
+            })
+            .collect();
+        &touching_cells
+    };
+
     // Compute local statistics over contained cells (falling back to overlap cells for boundary bounds)
     let stat_slice = if !contained.is_empty() {
         contained
     } else {
-        overlap
+        touching
     };
 
     let mut min_val = f32::INFINITY;
@@ -1856,7 +1852,7 @@ fn build_node_recursive(
         }
     }
 
-    let empty = overlap.is_empty()
+    let empty = touching.is_empty()
         || finite_count == 0
         || (!cfg.field.is_linear_velocity() && max_val <= cfg.empty_log_threshold);
 
@@ -1882,7 +1878,7 @@ fn build_node_recursive(
     };
     let shock_term = ((max_mach - 2.0).max(0.0) * 0.12).min(1.5);
     // Gradient contrast score combining density contrast, thermal phase transition, and shocks
-    let gradient_score = if contained.len() >= 2 || (!empty && overlap.len() >= 2) {
+    let gradient_score = if contained.len() >= 2 || (!empty && touching.len() >= 2) {
         delta_rho + 0.65 * delta_temp + shock_term
     } else {
         0.0
@@ -2005,7 +2001,9 @@ fn build_node_recursive(
             .copied()
             .filter(|&cid| {
                 let c = &cells[cid as usize];
-                let margin = child_half + c.h_kpc;
+                // One extra child voxel so the list also covers the ghost apron; same float
+                // expression as pack_ghost_apron_brick's `padded_half + h`.
+                let margin = child_half + (2.0 * child_half) / (brick_size as f64) + c.h_kpc;
                 (c.x - child_center[0]).abs() <= margin
                     && (c.y - child_center[1]).abs() <= margin
                     && (c.z - child_center[2]).abs() <= margin
@@ -2459,6 +2457,39 @@ mod tests {
             "Expected at least one adjacent non-empty sibling leaf pair to validate ghost apron"
         );
         assert!(max_diff < 1e-5);
+    }
+
+    #[test]
+    fn test_ghost_apron_brick_from_own_list_matches_root_list() {
+        let snap = build_off_center_cloud_snapshot();
+        let cfg = AdaptiveSvoConfig {
+            field: VolumeField::NH,
+            refinement_mode: RefinementMode::SimulationDriven,
+            max_depth: 3,
+            brick_size: 8,
+            h_alpha: 1.0,
+            grad_threshold: 0.25,
+            ..Default::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+        let root_list = &svo.nodes[0].overlap_cells;
+        let mut deep_nodes = 0usize;
+        for node in svo.nodes.iter().filter(|n| !n.empty) {
+            // Each node's own list must be far smaller than the root's below depth 0 ...
+            if node.depth >= 2 {
+                deep_nodes += 1;
+                assert!(node.overlap_cells.len() < root_list.len());
+            }
+            // ... and still pack the exact brick the full root list gives.
+            let own = svo.pack_ghost_apron_brick(node.id).unwrap();
+            let full = svo.pack_ghost_apron_brick_from(node, root_list);
+            assert!(
+                own.values.iter().zip(&full.values).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "node {} brick differs from the root-list brick",
+                node.id
+            );
+        }
+        assert!(deep_nodes > 0);
     }
 
     #[test]
