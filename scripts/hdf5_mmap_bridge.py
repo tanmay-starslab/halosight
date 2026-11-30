@@ -1605,7 +1605,8 @@ def load_parttype0_multifile(
                     # FIRE: Metallicity[:,0] = Z, [:,1] = He, so X_H = 1 - Z - Y
                     # shortcut: reads the full 11-wide array again below, slice columns if FIRE loads get slow
                     zy = read_field(z_key)[:, :2]
-                    xh_sel = 1.0 - zy[:, 0] - zy[:, 1]
+                    # Y = 0 means the He species was not stored (gas is never He-free): fall back to XH_DEFAULT
+                    xh_sel = np.where(zy[:, 1] > 0, 1.0 - zy[:, 0] - zy[:, 1], np.nan)
                 if xh_sel is not None:
                     xh_sel = np.where(np.isfinite(xh_sel) & (xh_sel > 0.3) & (xh_sel <= 1.0), xh_sel, XH_DEFAULT)
                 else:
