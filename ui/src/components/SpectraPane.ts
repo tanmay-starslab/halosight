@@ -57,7 +57,18 @@ import {
   type ObservatoryState,
 } from '../lib/observatories';
 import { store } from '../state/store';
-import { selectionStore } from '../state/selection';
+import { selectionStore, type EvaluateContext } from '../state/selection';
+import { velocityBrushStore } from '../state/velocityBrushStore';
+import {
+  buildLosParcelsFromProfile,
+  extractActiveVelocityRange,
+  formatSubsetBadgeLabel,
+  normalizeVelocityWindow,
+  pixelXToVelocity,
+  resolveSubsetOverlaySeries,
+  resolveSubsetStrokeColor,
+  type SubsetFluxOverlaySeries,
+} from '../lib/velocityBrush';
 import type {
   CosmicObject,
   IonSpectrum,
@@ -1948,28 +1959,35 @@ function ensureObservatoryStyles(): void {
       color: #5c3b00;
       box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     }
+    .spectra-toolbar .spectra-subset-strip {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      width: 100%;
+      padding: 5px 0 0;
+      border-top: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .spectra-toolbar .spectra-subset-strip[hidden] {
+      display: none !important;
+    }
     .spectra-subset-badge {
-      position: absolute;
-      top: 6px;
-      right: 8px;
-      height: 24px;
-      max-width: calc(100% - 140px);
+      position: static;
+      height: 22px;
+      max-width: 100%;
       padding: 0 5px 0 8px;
-      border-radius: 7px;
+      border-radius: 6px;
       display: inline-flex;
       align-items: center;
       gap: 6px;
       font-size: 11px;
       font-weight: 600;
-      background: rgba(14, 17, 25, 0.94);
-      backdrop-filter: var(--glass-blur);
-      -webkit-backdrop-filter: var(--glass-blur);
+      background: rgba(14, 17, 25, 0.92);
       border: 1px solid rgba(56, 189, 248, 0.52);
-      box-shadow: var(--shadow-float);
       color: #e0f2fe;
       white-space: nowrap;
       overflow: hidden;
-      z-index: 8;
+      text-overflow: ellipsis;
     }
     .spectra-subset-badge[hidden] {
       display: none !important;
@@ -1978,7 +1996,6 @@ function ensureObservatoryStyles(): void {
       background: rgba(248, 252, 255, 0.96);
       border-color: rgba(2, 132, 199, 0.50);
       color: #0c4a6e;
-      box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     }
     .spectra-subset-swatch {
       width: 7px;
@@ -2353,6 +2370,18 @@ export class SpectraPane {
   private xcorrHovered = false;
   private xcorrHoverTimer: number | null = null;
   private lastStackLayout: StackLayout | null = null;
+  private velocityBrushDrag: {
+    pointerId: number;
+    mode: 'grid' | 'stack';
+    plotX: number;
+    plotW: number;
+    startX: number;
+    startVel: number;
+    curVel: number;
+    vWin: number;
+    ionLabel?: string;
+    dragging: boolean;
+  } | null = null;
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
@@ -2441,6 +2470,7 @@ export class SpectraPane {
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
   private unsubSelection!: () => void;
+  private subsetContribStripEl!: HTMLElement;
   private subsetContribBadgeEl!: HTMLElement;
   private lastAppliedObsPresetId: string = getObservatoryState().presetId;
   private obsControlsEl!: HTMLElement;
@@ -2537,6 +2567,7 @@ export class SpectraPane {
     this.lastLsfKey = this.buildLsfKey(store.get());
     this.unsubSelection = selectionStore.subscribe(() => {
       this.syncSubsetContribBadge();
+      this.draw();
     });
     this.unsubComparison = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
@@ -2774,8 +2805,15 @@ export class SpectraPane {
       } else if (this.xcorrPinned) {
         this.xcorrPinned = false;
         this.syncXcorrPopoverVisibility();
+      } else if (this.velocityBrushDrag) {
+        this.velocityBrushDrag = null;
+        this.draw();
       } else if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack' && this.caliperRange) {
         this.clearCaliper();
+      } else if (selectionStore.hasActiveSubsets() || velocityBrushStore.get().active) {
+        velocityBrushStore.clear();
+        this.syncSelectedHighlight();
+        this.draw();
       } else if (this.selectedIonId) {
         this.selectedIonId = null;
         this.syncInspector();
@@ -2888,49 +2926,103 @@ export class SpectraPane {
     clearPinnedRef();
   }
 
+  private buildSelectionEvalContext(): EvaluateContext {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const boxSizeKpc = Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize * toKpc : 400;
+    return {
+      objectId: obj.id,
+      scale: obj.scale,
+      suite: obj.suite,
+      boxSizeKpc,
+      losParcels: buildLosParcelsFromProfile(this.lastLosProfile, boxSizeKpc),
+      velWindowKms: st.spectraControls.velWindow,
+      profilePixels: 201,
+    };
+  }
+
+  private drawSubsetFluxOverlay(
+    ctx: CanvasRenderingContext2D,
+    overlay: SubsetFluxOverlaySeries,
+    mapX: (v: number) => number,
+    mapY: (f: number) => number,
+    y1: number,
+    plotX: number,
+    plotY: number,
+    plotW: number,
+    plotH: number,
+    isLight: boolean,
+  ): void {
+    const vels = overlay.velocity_kms;
+    const flux = overlay.flux_subset;
+    if (vels.length < 2 || flux.length !== vels.length) return;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plotX, plotY, plotW, plotH);
+    ctx.clip();
+
+    // Shaded subset optical-depth contribution under continuum F = 1.0
+    const strokeCol = resolveSubsetStrokeColor(overlay.color, isLight);
+    ctx.fillStyle = strokeCol;
+    ctx.globalAlpha = isLight ? 0.18 : 0.24;
+    ctx.beginPath();
+    ctx.moveTo(mapX(vels[0]), y1);
+    for (let i = 0; i < vels.length; i++) {
+      ctx.lineTo(mapX(vels[i]), mapY(Math.min(1.0, flux[i])));
+    }
+    ctx.lineTo(mapX(vels[vels.length - 1]), y1);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp subset-isolated flux curve F_subset(v) = exp(-tau_subset(v))
+    ctx.globalAlpha = isLight ? 0.96 : 0.96;
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = isLight ? 1.85 : 1.7;
+    ctx.beginPath();
+    for (let i = 0; i < vels.length; i++) {
+      const px = mapX(vels[i]);
+      const py = mapY(flux[i]);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   private syncSubsetContribBadge(): void {
     if (!this.subsetContribBadgeEl) return;
     const st = selectionStore.get();
     const enabled = st.subsets.filter((s) => s.enabled);
     if (enabled.length === 0 || this.viewMode === 'analysis') {
+      if (this.subsetContribStripEl) this.subsetContribStripEl.hidden = true;
       this.subsetContribBadgeEl.hidden = true;
       this.subsetContribBadgeEl.innerHTML = '';
       return;
     }
 
     const activeSub = enabled[enabled.length - 1];
-    const contribs = st.evaluation?.ion_contributions ?? [];
-    const focusRaw = (this.selectedIonId ?? 'OVI').split(/[\s_-]+/)[0]?.toLowerCase() ?? 'ovi';
-    let match =
-      contribs.find((c) => c.ion.toLowerCase() === focusRaw) ??
-      contribs.find((c) => c.ion === 'OVI') ??
-      contribs.find((c) => c.contribution_frac > 0) ??
-      contribs[0] ??
-      null;
+    const brushState = velocityBrushStore.get();
+    const hasExplicitLos =
+      Boolean(this.lastLosProfile && this.lastLosProfile.length > 0) &&
+      !st.evaluation?.los_is_reference;
+    const labelTxt = formatSubsetBadgeLabel({
+      activeSubsetName: activeSub.name,
+      brushIonLabel: brushState.ionLabel,
+      velocityWindow: brushState.velocityWindow,
+      selectedIonId: this.selectedIonId,
+      ionContributions: st.evaluation?.ion_contributions ?? [],
+      massFraction: st.evaluation ? st.evaluation.combined.mass_fraction : null,
+      hasExplicitLos,
+    });
 
-    if (match && match.contribution_frac <= 0) {
-      const topActive = contribs
-        .filter((c) => c.contribution_frac > 0 && c.total_log_n > 10)
-        .sort((a, b) => b.contribution_frac - a.contribution_frac)[0];
-      if (topActive) match = topActive;
-    }
-
-    let labelTxt: string;
-    if (match && match.total_log_n > 0) {
-      const pct = Math.round(match.contribution_frac * 100);
-      const ionDisp = match.ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
-      labelTxt = `Brushed: ${ionDisp} ${pct}% of log N (${match.subset_log_n > 0 ? match.subset_log_n.toFixed(2) : '<10'} / ${match.total_log_n.toFixed(2)})`;
-    } else if (st.evaluation) {
-      const fm = (st.evaluation.combined.mass_fraction * 100).toFixed(1);
-      labelTxt = `Brushed: ${activeSub.name} | f_M ${fm}%`;
-    } else {
-      labelTxt = `Brushed: ${activeSub.name}`;
-    }
-
+    const badgeCol = resolveSubsetStrokeColor(activeSub.color, store.get().theme === 'light');
+    if (this.subsetContribStripEl) this.subsetContribStripEl.hidden = false;
     this.subsetContribBadgeEl.hidden = false;
-    this.subsetContribBadgeEl.style.borderColor = activeSub.color;
+    this.subsetContribBadgeEl.style.borderColor = badgeCol;
     this.subsetContribBadgeEl.innerHTML = `
-      <span class="spectra-subset-swatch" style="background:${activeSub.color};" aria-hidden="true"></span>
+      <span class="spectra-subset-swatch" style="background:${badgeCol};" aria-hidden="true"></span>
       <span>${labelTxt}</span>
       <button type="button" class="spectra-subset-clear" data-subset-badge-clear aria-label="Clear brushed subset" title="Clear brushed subset (Esc)">×</button>
     `;
@@ -3952,6 +4044,16 @@ export class SpectraPane {
             <span class="mono obs-inband-count" data-obs-inband-count>—</span>
           </div>
         </div>
+
+        <div class="spectra-subset-strip" data-slot="subset-contrib-strip" hidden>
+          <div
+            class="spectra-subset-badge mono"
+            data-slot="subset-contrib-badge"
+            hidden
+            role="status"
+            aria-live="polite"
+          ></div>
+        </div>
       </div>
 
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
@@ -4006,13 +4108,6 @@ export class SpectraPane {
             title="Copy windowed [v_min, v_max] 12-ion LaTeX table"
           >LaTeX</button>
         </div>
-        <div
-          class="spectra-subset-badge mono"
-          data-slot="subset-contrib-badge"
-          hidden
-          role="status"
-          aria-live="polite"
-        ></div>
         <div
           class="spectra-xcorr-strip mono"
           data-xcorr-strip
@@ -4129,13 +4224,16 @@ export class SpectraPane {
     this.caliperRatiosEl = this.el.querySelector('[data-caliper-ratios]')!;
     this.caliperClearBtn = this.el.querySelector('[data-action="clear-caliper"]')!;
     this.caliperLatexBtn = this.el.querySelector('[data-caliper-latex]')!;
+    this.subsetContribStripEl = this.el.querySelector('[data-slot="subset-contrib-strip"]')!;
     this.subsetContribBadgeEl = this.el.querySelector('[data-slot="subset-contrib-badge"]')!;
     this.subsetContribBadgeEl.addEventListener('click', (e) => {
       const clearBtn = (e.target as HTMLElement | null)?.closest('[data-subset-badge-clear]');
       if (clearBtn) {
         e.stopPropagation();
         uisfx.play('click');
-        selectionStore.clearAll();
+        velocityBrushStore.clear();
+        this.syncSelectedHighlight();
+        this.draw();
       }
     });
     this.xcorrStripEl = this.el.querySelector('[data-xcorr-strip]')!;
@@ -6105,15 +6203,74 @@ export class SpectraPane {
       void this.copyLatexTable();
     });
 
-    // Interactive drag velocity caliper in Stack mode (horizontal drag >= 6px selects [v_min, v_max])
+    // Interactive Shift+Drag velocity brushing (Grid & Stack) and drag velocity caliper (Stack)
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      if (this.viewMode !== 'spectra' || this.spectraLayoutMode !== 'stack') return;
-      const sl = this.lastStackLayout;
-      if (!sl || sl.strips.length === 0) return;
+      if (e.button !== 0 || this.viewMode !== 'spectra') return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+
+      // Shift+Drag on any ion spectrum panel brushes [v_min, v_max] into selectionStore -> 3D + Analysis
+      if (e.shiftKey) {
+        if (this.spectraLayoutMode === 'stack') {
+          const sl = this.lastStackLayout;
+          if (!sl || sl.strips.length === 0) return;
+          if (y < sl.plotY || y > sl.axisY + 4) return;
+          if (x < sl.plotX - 4 || x > sl.plotX + sl.plotW + 4) return;
+          const hit = this.hitTestStackStrip(x, y, sl);
+          const startVel = pixelXToVelocity(x, sl.plotX, sl.plotW, sl.vWin);
+          this.velocityBrushDrag = {
+            pointerId: e.pointerId,
+            mode: 'stack',
+            plotX: sl.plotX,
+            plotW: sl.plotW,
+            startX: x,
+            startVel,
+            curVel: startVel,
+            vWin: sl.vWin,
+            ionLabel: hit?.strip.spec.label,
+            dragging: false,
+          };
+          e.preventDefault();
+          try {
+            this.canvas.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore synthetic environments
+          }
+          return;
+        }
+        const visible = this.getVisibleSpectra();
+        const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
+        if (!hit) return;
+        const { col, layout, idx } = hit;
+        const plotX = layout.pad.left + col * layout.cellW + 11;
+        const plotW = Math.max(1, layout.cellW - 22);
+        const vWin = store.get().spectraControls.velWindow;
+        const startVel = pixelXToVelocity(x, plotX, plotW, vWin);
+        this.velocityBrushDrag = {
+          pointerId: e.pointerId,
+          mode: 'grid',
+          plotX,
+          plotW,
+          startX: x,
+          startVel,
+          curVel: startVel,
+          vWin,
+          ionLabel: visible[idx]?.label,
+          dragging: false,
+        };
+        e.preventDefault();
+        try {
+          this.canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore synthetic environments
+        }
+        return;
+      }
+
+      if (this.spectraLayoutMode !== 'stack') return;
+      const sl = this.lastStackLayout;
+      if (!sl || sl.strips.length === 0) return;
       if (y < sl.plotY || y > sl.axisY + 4) return;
       if (x < sl.plotX - 4 || x > sl.plotX + sl.plotW + 4) return;
 
@@ -6133,7 +6290,52 @@ export class SpectraPane {
       }
     });
 
+    const finishVelocityBrushDrag = (e: PointerEvent, cancelled: boolean): boolean => {
+      const drag = this.velocityBrushDrag;
+      if (!drag) return false;
+      if (drag.pointerId !== 0 && e.pointerId !== 0 && drag.pointerId !== e.pointerId) return false;
+      try {
+        if (this.canvas.hasPointerCapture(e.pointerId)) {
+          this.canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      this.velocityBrushDrag = null;
+      if (cancelled) {
+        this.draw();
+        return true;
+      }
+      if (drag.dragging) {
+        this.suppressNextCanvasClick = true;
+        const rect = this.canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const endVel = pixelXToVelocity(x, drag.plotX, drag.plotW, drag.vWin);
+        const win = normalizeVelocityWindow(drag.startVel, endVel, drag.vWin, 2);
+        if (win) {
+          velocityBrushStore.setVelocityWindow(win[0], win[1], {
+            ionLabel: drag.ionLabel,
+            context: this.buildSelectionEvalContext(),
+          });
+          const visible = this.getVisibleSpectra();
+          const matchedSpec =
+            visible.find((s) => s.label === drag.ionLabel) ?? visible[0] ?? null;
+          if (matchedSpec) {
+            this.dispatchVelocityHighlight(matchedSpec, {
+              vKms: 0.5 * (win[0] + win[1]),
+              pinned: true,
+            });
+          }
+          uisfx.play('select');
+        }
+        this.hoverReadout.classList.remove('visible');
+        this.draw();
+      }
+      return true;
+    };
+
     const finishCaliperDrag = (e: PointerEvent, cancelled: boolean) => {
+      if (finishVelocityBrushDrag(e, cancelled)) return;
       const drag = this.caliperDrag;
       if (!drag) return;
       if (drag.pointerId !== 0 && e.pointerId !== 0 && drag.pointerId !== e.pointerId) return;
@@ -6283,6 +6485,35 @@ export class SpectraPane {
       const y = e.clientY - rect.top;
       const visible = this.getVisibleSpectra();
       if (visible.length === 0) return;
+
+      // Active Shift+Drag bidirectional velocity brush
+      if (
+        this.velocityBrushDrag &&
+        (this.velocityBrushDrag.pointerId === e.pointerId ||
+          this.velocityBrushDrag.pointerId === 0 ||
+          e.pointerId === 0)
+      ) {
+        if (Math.abs(x - this.velocityBrushDrag.startX) >= 4) {
+          this.velocityBrushDrag.dragging = true;
+        }
+        if (this.velocityBrushDrag.dragging) {
+          const curVel = pixelXToVelocity(
+            x,
+            this.velocityBrushDrag.plotX,
+            this.velocityBrushDrag.plotW,
+            this.velocityBrushDrag.vWin,
+          );
+          this.velocityBrushDrag.curVel = curVel;
+          this.hoverVel = curVel;
+          const vLo = Math.min(this.velocityBrushDrag.startVel, curVel);
+          const vHi = Math.max(this.velocityBrushDrag.startVel, curVel);
+          this.canvas.style.cursor = 'col-resize';
+          this.hoverReadout.textContent = `Brush v [${formatSignedVelocity(vLo)}, ${formatSignedVelocity(vHi)}] km/s`;
+          this.hoverReadout.classList.add('visible');
+          this.draw();
+          return;
+        }
+      }
 
       if (this.viewMode === 'detectability') {
         const dl = this.lastDetectLayout;
@@ -7492,6 +7723,43 @@ export class SpectraPane {
       ctx.lineTo(xZero, plotY + plotH);
       ctx.stroke();
 
+      // Active GlueViz bidirectional velocity-window brush band [v_min, v_max]
+      const selState = selectionStore.get();
+      const liveBrushWin: [number, number] | null = this.velocityBrushDrag?.dragging
+        ? [
+            Math.min(this.velocityBrushDrag.startVel, this.velocityBrushDrag.curVel),
+            Math.max(this.velocityBrushDrag.startVel, this.velocityBrushDrag.curVel),
+          ]
+        : null;
+      const activeVelBrush = liveBrushWin
+        ? {
+            vMin: liveBrushWin[0],
+            vMax: liveBrushWin[1],
+            color:
+              selState.subsets.filter((s) => s.enabled).slice(-1)[0]?.color ?? '#38bdf8',
+          }
+        : extractActiveVelocityRange(selState.subsets);
+      if (activeVelBrush) {
+        const bx0 = Math.max(plotX, Math.min(plotX + plotW, mapX(activeVelBrush.vMin)));
+        const bx1 = Math.max(plotX, Math.min(plotX + plotW, mapX(activeVelBrush.vMax)));
+        const bw = Math.max(1, bx1 - bx0);
+        const bandCol = resolveSubsetStrokeColor(activeVelBrush.color, pal.isLight);
+        ctx.save();
+        ctx.fillStyle = bandCol;
+        ctx.globalAlpha = pal.isLight ? 0.12 : 0.14;
+        ctx.fillRect(bx0, plotY, bw, plotH);
+        ctx.globalAlpha = pal.isLight ? 0.72 : 0.76;
+        ctx.strokeStyle = bandCol;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx0, plotY);
+        ctx.lineTo(bx0, plotY + plotH);
+        ctx.moveTo(bx1, plotY);
+        ctx.lineTo(bx1, plotY + plotH);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       // 0) Pinned reference comparison: Overlay | Δ Diff (F_active - F_ref + ±3σ envelope) | Blink
       const refSpec = this.findMatchingRefSpectrum(spec);
       const cmpMode = refSpec ? this.compareMode : 'overlay';
@@ -7676,6 +7944,33 @@ export class SpectraPane {
           ctx.strokeStyle = pal.voigtStroke;
           ctx.lineWidth = isSelected ? 1.85 : 1.5;
           strokeSeries(spec.velocity, spec.voigtFit);
+        }
+
+        // 4) GlueViz subset-isolated flux overlay F_subset(v) = exp(-tau_subset(v))
+        const losIsRef =
+          !this.lastLosProfile ||
+          this.lastLosProfile.length === 0 ||
+          Boolean(selState.evaluation?.los_is_reference);
+        const subsetOverlay = resolveSubsetOverlaySeries(
+          spec,
+          selState.subsets,
+          selState.evaluation?.subset_ion_profiles,
+          liveBrushWin,
+          losIsRef,
+        );
+        if (subsetOverlay) {
+          this.drawSubsetFluxOverlay(
+            ctx,
+            subsetOverlay,
+            mapX,
+            mapY,
+            y1,
+            plotX,
+            plotY,
+            plotW,
+            plotH,
+            pal.isLight,
+          );
         }
         if (cmpMode === 'blink') {
           ctx.font = `600 9.5px ${UI_MONO}`;
@@ -7936,6 +8231,43 @@ export class SpectraPane {
     ctx.setLineDash([]);
     ctx.restore();
 
+    // Active GlueViz bidirectional velocity-window brush band [v_min, v_max] across all stacked strips
+    const selStateStack = selectionStore.get();
+    const liveBrushWinStack: [number, number] | null = this.velocityBrushDrag?.dragging
+      ? [
+          Math.min(this.velocityBrushDrag.startVel, this.velocityBrushDrag.curVel),
+          Math.max(this.velocityBrushDrag.startVel, this.velocityBrushDrag.curVel),
+        ]
+      : null;
+    const activeVelBrushStack = liveBrushWinStack
+      ? {
+          vMin: liveBrushWinStack[0],
+          vMax: liveBrushWinStack[1],
+          color:
+            selStateStack.subsets.filter((s) => s.enabled).slice(-1)[0]?.color ?? '#38bdf8',
+        }
+      : extractActiveVelocityRange(selStateStack.subsets);
+    if (activeVelBrushStack) {
+      const bx0 = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(activeVelBrushStack.vMin)));
+      const bx1 = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(activeVelBrushStack.vMax)));
+      const bw = Math.max(1, bx1 - bx0);
+      const bandColStack = resolveSubsetStrokeColor(activeVelBrushStack.color, pal.isLight);
+      ctx.save();
+      ctx.fillStyle = bandColStack;
+      ctx.globalAlpha = pal.isLight ? 0.12 : 0.14;
+      ctx.fillRect(bx0, plotY + 1, bw, plotH - 2);
+      ctx.globalAlpha = pal.isLight ? 0.76 : 0.8;
+      ctx.strokeStyle = bandColStack;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(bx0, plotY);
+      ctx.lineTo(bx0, axisY);
+      ctx.moveTo(bx1, plotY);
+      ctx.lineTo(bx1, axisY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Interactive Drag Caliper shaded integration window [v_min, v_max] across ALL strips simultaneously
     if (this.caliperRange) {
       const vLo = Math.min(this.caliperRange[0], this.caliperRange[1]);
@@ -8138,6 +8470,33 @@ export class SpectraPane {
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
+      }
+
+      // 3b) GlueViz subset-isolated flux overlay F_subset(v) = exp(-tau_subset(v))
+      const stackLosIsRef =
+        !this.lastLosProfile ||
+        this.lastLosProfile.length === 0 ||
+        Boolean(selStateStack.evaluation?.los_is_reference);
+      const stackSubsetOverlay = resolveSubsetOverlaySeries(
+        spec,
+        selStateStack.subsets,
+        selStateStack.evaluation?.subset_ion_profiles,
+        liveBrushWinStack,
+        stackLosIsRef,
+      );
+      if (stackSubsetOverlay) {
+        this.drawSubsetFluxOverlay(
+          ctx,
+          stackSubsetOverlay,
+          mapX,
+          mapY,
+          y1,
+          plotX + 1,
+          strip.y,
+          plotW - 2,
+          strip.h,
+          pal.isLight,
+        );
       }
 
       // 4) Voigt component velocity ticks at top of strip
