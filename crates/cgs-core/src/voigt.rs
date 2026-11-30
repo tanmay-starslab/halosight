@@ -366,6 +366,12 @@ pub const MAX_LSF_PIXELS_PER_SIGMA: f64 = 32.0;
 /// Pixel cap when `run_voigt_fit` is on: the fitter evaluates the convolved model
 /// ~180 times per ion, so it gets the GET endpoint's 4096 limit.
 pub const MAX_FIT_PIXELS: usize = 4096;
+/// Upper bound on the tabulated COS kernel half-width [km/s]: 160.5 COS pixels of at most
+/// 2.64 km/s (G130M at its 1134 A table edge), i.e. <= 423 km/s, plus margin.
+pub const COS_LSF_HALF_WIDTH_KMS: f64 = 435.0;
+/// Most grid pixels the tabulated COS kernel may span on each side, so `CosLsf::convolve`
+/// stays O(n): 1024 px over 435 km/s is 0.42 km/s per pixel, ~35 px per COS FWHM.
+pub const MAX_COS_LSF_RADIUS: f64 = 1024.0;
 
 impl SynthesisConfig {
     /// Bound user-supplied values so a request cannot exhaust memory or CPU:
@@ -395,6 +401,10 @@ impl SynthesisConfig {
             let n_lsf = 1.0 + (v_max_kms - v_min_kms) * MAX_LSF_PIXELS_PER_SIGMA / sigma_kms;
             max_pix = max_pix.min(n_lsf as usize);
         }
+        if self.lsf.is_some() {
+            let n_cos = 1.0 + (v_max_kms - v_min_kms) * MAX_COS_LSF_RADIUS / COS_LSF_HALF_WIDTH_KMS;
+            max_pix = max_pix.min(n_cos as usize);
+        }
         Self {
             v_min_kms,
             v_max_kms,
@@ -405,6 +415,7 @@ impl SynthesisConfig {
                 d.b_turb_kms
             },
             resolving_power,
+            lsf: self.lsf,
             snr: self.snr.filter(|s| s.is_finite()),
             noise_seed: self.noise_seed,
             run_voigt_fit: self.run_voigt_fit,
@@ -1062,6 +1073,23 @@ mod tests {
                     let taps = lsf_taps(&c);
                     assert!(taps <= cap * kernel, "R={r} span={span} fit={fit}: {taps} taps");
                 }
+            }
+        }
+        // Tabulated COS kernel: same bound, measured on the real kernel at the coarsest
+        // COS pixel scale (lines below the table edge use the 1134 A column).
+        for cos in [crate::cos_lsf::CosLsf::CosG130mLp4, crate::cos_lsf::CosLsf::CosG160mLp4] {
+            for span in [100.0, 3_000.0, MAX_SYNTHESIS_SPAN_KMS] {
+                let c = SynthesisConfig {
+                    v_min_kms: -span / 2.0,
+                    v_max_kms: span / 2.0,
+                    num_pixels: usize::MAX,
+                    lsf: Some(cos),
+                    ..SynthesisConfig::default()
+                }
+                .sanitized();
+                let dv = (c.v_max_kms - c.v_min_kms) / (c.num_pixels - 1) as f64;
+                let k = cos.kernel(1032.0, dv, c.num_pixels).len();
+                assert!(k <= 2 * MAX_COS_LSF_RADIUS as usize + 1, "{cos:?} span={span}: {k} taps");
             }
         }
         // Grids that resolve the LSF sensibly are untouched.
