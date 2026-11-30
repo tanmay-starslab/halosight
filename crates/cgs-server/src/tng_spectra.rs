@@ -63,6 +63,8 @@ pub const MAX_SPECTRUM_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Hard ceiling on caller-requested archive byte cap (32 GiB).
 pub const HARD_MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Maximum number of concurrent in-flight archive downloads allowed at once.
+pub const MAX_ACTIVE_ARCHIVE_DOWNLOADS: usize = 4;
 const MAX_TRACKED_ARCHIVE_JOBS: usize = 256;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SIGHTLINES_LIMIT: usize = 512;
@@ -390,11 +392,38 @@ pub struct TngSpectraDownloadArchiveRequest {
     pub overwrite: bool,
 }
 
+/// Result of attempting to register a new active archive download job.
+pub enum StartArchiveJobOutcome {
+    /// A new `Pending` job was registered and reserved an active download slot.
+    Started(TngArchiveDownloadJob),
+    /// An active download targeting the same destination path is already in flight.
+    Coalesced(TngArchiveDownloadJob),
+    /// Active concurrent downloads reached `MAX_ACTIVE_ARCHIVE_DOWNLOADS`.
+    AtCapacity { active: usize, limit: usize },
+}
+
+#[derive(Default)]
+struct TngArchiveDownloadState {
+    jobs: HashMap<String, TngArchiveDownloadJob>,
+    /// Maps destination path -> active `job_id` for all `Pending` / `Downloading` jobs.
+    /// Strictly bounded in size by `max_active_downloads`.
+    active_by_dest: HashMap<PathBuf, String>,
+}
+
 /// Thread-safe in-memory tracker for bulk SALSA HDF5 archive download jobs.
-#[derive(Clone, Default)]
+/// Enforces both per-destination in-flight deduplication and a hard cap on
+/// concurrent active downloads so memory, sockets, and `.part` disk usage stay bounded.
+#[derive(Clone)]
 pub struct TngArchiveDownloadStore {
-    jobs: Arc<RwLock<HashMap<String, TngArchiveDownloadJob>>>,
+    inner: Arc<RwLock<TngArchiveDownloadState>>,
     next_id: Arc<AtomicU64>,
+    max_active_downloads: usize,
+}
+
+impl Default for TngArchiveDownloadStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn unix_now_s() -> u64 {
@@ -404,11 +433,38 @@ fn unix_now_s() -> u64 {
         .unwrap_or(0)
 }
 
+fn evict_terminal_jobs_to_bound(state: &mut TngArchiveDownloadState) {
+    if state.jobs.len() <= MAX_TRACKED_ARCHIVE_JOBS {
+        return;
+    }
+    let mut terminal: Vec<(String, u64)> = state
+        .jobs
+        .iter()
+        .filter(|(_, j)| {
+            matches!(
+                j.status,
+                ArchiveDownloadStatus::Completed | ArchiveDownloadStatus::Failed
+            )
+        })
+        .map(|(k, j)| (k.clone(), j.updated_unix_s))
+        .collect();
+    terminal.sort_by_key(|(_, ts)| *ts);
+    let to_remove = state.jobs.len().saturating_sub(MAX_TRACKED_ARCHIVE_JOBS);
+    for (k, _) in terminal.into_iter().take(to_remove) {
+        state.jobs.remove(&k);
+    }
+}
+
 impl TngArchiveDownloadStore {
     pub fn new() -> Self {
+        Self::with_max_active(MAX_ACTIVE_ARCHIVE_DOWNLOADS)
+    }
+
+    pub fn with_max_active(max_active_downloads: usize) -> Self {
         Self {
-            jobs: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(TngArchiveDownloadState::default())),
             next_id: Arc::new(AtomicU64::new(1)),
+            max_active_downloads: max_active_downloads.clamp(1, MAX_TRACKED_ARCHIVE_JOBS),
         }
     }
 
@@ -417,37 +473,80 @@ impl TngArchiveDownloadStore {
         format!("tng-arch-{}-{seq}", unix_now_s())
     }
 
-    pub fn insert(&self, job: TngArchiveDownloadJob) {
-        if let Ok(mut map) = self.jobs.write() {
-            map.insert(job.job_id.clone(), job);
-            if map.len() > MAX_TRACKED_ARCHIVE_JOBS {
-                // Evict oldest terminal jobs first to keep memory bounded.
-                let mut terminal: Vec<(String, u64)> = map
-                    .iter()
-                    .filter(|(_, j)| {
-                        matches!(
-                            j.status,
-                            ArchiveDownloadStatus::Completed | ArchiveDownloadStatus::Failed
-                        )
-                    })
-                    .map(|(k, j)| (k.clone(), j.updated_unix_s))
-                    .collect();
-                terminal.sort_by_key(|(_, ts)| *ts);
-                let to_remove = map.len().saturating_sub(MAX_TRACKED_ARCHIVE_JOBS);
-                for (k, _) in terminal.into_iter().take(to_remove) {
-                    map.remove(&k);
+    /// Atomically coalesce an already-active download for `dest_path`, reject if at
+    /// concurrency capacity, or register a new `Pending` job and reserve an active slot.
+    pub fn try_start_or_coalesce(
+        &self,
+        dest_path: PathBuf,
+        build_job: impl FnOnce(String) -> TngArchiveDownloadJob,
+    ) -> StartArchiveJobOutcome {
+        let mut state = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(existing_id) = state.active_by_dest.get(&dest_path).cloned() {
+            if let Some(existing_job) = state.jobs.get(&existing_id) {
+                if matches!(
+                    existing_job.status,
+                    ArchiveDownloadStatus::Pending | ArchiveDownloadStatus::Downloading
+                ) {
+                    return StartArchiveJobOutcome::Coalesced(existing_job.clone());
                 }
             }
+            // Stale mapping: remove before continuing.
+            state.active_by_dest.remove(&dest_path);
         }
+
+        if state.active_by_dest.len() >= self.max_active_downloads {
+            return StartArchiveJobOutcome::AtCapacity {
+                active: state.active_by_dest.len(),
+                limit: self.max_active_downloads,
+            };
+        }
+
+        let job_id = self.allocate_job_id();
+        let job = build_job(job_id.clone());
+        state.active_by_dest.insert(dest_path, job_id.clone());
+        state.jobs.insert(job_id, job.clone());
+        evict_terminal_jobs_to_bound(&mut state);
+        StartArchiveJobOutcome::Started(job)
+    }
+
+    pub fn insert(&self, job: TngArchiveDownloadJob) {
+        let mut state = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.jobs.insert(job.job_id.clone(), job);
+        evict_terminal_jobs_to_bound(&mut state);
     }
 
     pub fn get(&self, job_id: &str) -> Option<TngArchiveDownloadJob> {
-        self.jobs.read().ok().and_then(|m| m.get(job_id).cloned())
+        self.inner
+            .read()
+            .ok()
+            .and_then(|s| s.jobs.get(job_id).cloned())
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .read()
+            .map(|s| s.active_by_dest.len())
+            .unwrap_or(0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.read().map(|s| s.jobs.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn set_downloading(&self, job_id: &str, total_bytes: Option<u64>) {
-        if let Ok(mut map) = self.jobs.write() {
-            if let Some(j) = map.get_mut(job_id) {
+        if let Ok(mut state) = self.inner.write() {
+            if let Some(j) = state.jobs.get_mut(job_id) {
                 j.status = ArchiveDownloadStatus::Downloading;
                 if total_bytes.is_some() {
                     j.total_bytes = total_bytes;
@@ -458,37 +557,102 @@ impl TngArchiveDownloadStore {
     }
 
     pub fn update_progress(&self, job_id: &str, bytes_downloaded: u64) {
-        if let Ok(mut map) = self.jobs.write() {
-            if let Some(j) = map.get_mut(job_id) {
+        if let Ok(mut state) = self.inner.write() {
+            if let Some(j) = state.jobs.get_mut(job_id) {
                 j.bytes_downloaded = bytes_downloaded;
                 j.updated_unix_s = unix_now_s();
             }
         }
     }
 
-    pub fn complete(&self, job_id: &str, bytes_downloaded: u64, local_path: String) {
-        if let Ok(mut map) = self.jobs.write() {
-            if let Some(j) = map.get_mut(job_id) {
-                j.status = ArchiveDownloadStatus::Completed;
-                j.bytes_downloaded = bytes_downloaded;
-                if j.total_bytes.is_none() {
-                    j.total_bytes = Some(bytes_downloaded);
-                }
-                j.local_path = Some(local_path);
-                j.error = None;
-                j.updated_unix_s = unix_now_s();
+    pub fn complete(
+        &self,
+        job_id: &str,
+        dest_path: &Path,
+        bytes_downloaded: u64,
+        local_path: String,
+    ) {
+        let mut state = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(j) = state.jobs.get_mut(job_id) {
+            j.status = ArchiveDownloadStatus::Completed;
+            j.bytes_downloaded = bytes_downloaded;
+            if j.total_bytes.is_none() {
+                j.total_bytes = Some(bytes_downloaded);
             }
+            j.local_path = Some(local_path);
+            j.error = None;
+            j.updated_unix_s = unix_now_s();
+        }
+        if state
+            .active_by_dest
+            .get(dest_path)
+            .is_some_and(|id| id == job_id)
+        {
+            state.active_by_dest.remove(dest_path);
         }
     }
 
-    pub fn fail(&self, job_id: &str, error_msg: String) {
-        if let Ok(mut map) = self.jobs.write() {
-            if let Some(j) = map.get_mut(job_id) {
+    pub fn fail(&self, job_id: &str, dest_path: &Path, error_msg: String) {
+        let mut state = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(j) = state.jobs.get_mut(job_id) {
+            j.status = ArchiveDownloadStatus::Failed;
+            j.error = Some(error_msg);
+            j.updated_unix_s = unix_now_s();
+        }
+        if state
+            .active_by_dest
+            .get(dest_path)
+            .is_some_and(|id| id == job_id)
+        {
+            state.active_by_dest.remove(dest_path);
+        }
+    }
+
+    /// Safety-net cleanup invoked by `ActiveArchiveJobGuard::drop` if a download task
+    /// exits or panics without explicitly calling `complete` or `fail`.
+    fn release_active_if_unfinished(&self, dest_path: &Path, job_id: &str) {
+        let mut state = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .active_by_dest
+            .get(dest_path)
+            .is_some_and(|id| id == job_id)
+        {
+            state.active_by_dest.remove(dest_path);
+        }
+        if let Some(j) = state.jobs.get_mut(job_id) {
+            if matches!(
+                j.status,
+                ArchiveDownloadStatus::Pending | ArchiveDownloadStatus::Downloading
+            ) {
                 j.status = ArchiveDownloadStatus::Failed;
-                j.error = Some(error_msg);
+                j.error = Some("Archive download task terminated unexpectedly".to_string());
                 j.updated_unix_s = unix_now_s();
             }
         }
+    }
+}
+
+/// RAII drop guard ensuring an active archive download slot is always released even if
+/// the background task panics or is aborted.
+struct ActiveArchiveJobGuard {
+    store: TngArchiveDownloadStore,
+    dest_path: PathBuf,
+    job_id: String,
+}
+
+impl Drop for ActiveArchiveJobGuard {
+    fn drop(&mut self) {
+        self.store
+            .release_active_if_unfinished(&self.dest_path, &self.job_id);
     }
 }
 
@@ -1155,13 +1319,86 @@ fn validate_redirect_target(
     Ok(next)
 }
 
+fn is_url_token_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b')' | b']' | b'}' | b'"' | b'\'' | b',' | b';' | b'>' | b'<'
+        )
+}
+
+/// Strip query strings from any embedded `http://` / `https://` URLs and redact bare
+/// `token=...` query parameters so signed redirect tokens never survive in error strings.
+fn strip_url_query_strings(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            // Find the end of this URL token.
+            let mut end = i;
+            while end < bytes.len() && !is_url_token_terminator(bytes[end]) {
+                end += 1;
+            }
+            let url_slice = &raw[i..end];
+            if let Some(q_idx) = url_slice.find('?') {
+                out.push_str(&url_slice[..q_idx]);
+                out.push_str("?<redacted>");
+            } else {
+                out.push_str(url_slice);
+            }
+            i = end;
+            continue;
+        }
+
+        // Defense in depth: also redact bare `token=<value>` sequences even without a scheme.
+        if bytes.len().saturating_sub(i) >= 6 && raw[i..i + 6].eq_ignore_ascii_case("token=") {
+            out.push_str(&raw[i..i + 6]);
+            out.push_str("<redacted>");
+            i += 6;
+            while i < bytes.len() && !is_url_token_terminator(bytes[i]) && bytes[i] != b'&' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Advance by one UTF-8 character.
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Scrub the caller's TNG API key and any URL query strings (such as signed `?token=...`)
+/// from an error message before storing it in `TngArchiveDownloadJob.error` or returning it.
+fn sanitize_error_text(raw: &str, api_key: Option<&str>) -> String {
+    let no_key = redact_secret(raw, api_key);
+    strip_url_query_strings(&no_key)
+}
+
+/// Remove the request URL from a `reqwest::Error` via `without_url()` and scrub any
+/// residual query-string tokens or API keys.
+fn sanitize_reqwest_error(err: reqwest::Error, api_key: Option<&str>) -> String {
+    let without_url = err.without_url().to_string();
+    sanitize_error_text(&without_url, api_key)
+}
+
 fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
-        .map_err(|e| ApiError::internal(format!("Failed to build HTTP client: {e}")))
+        .map_err(|e| {
+            ApiError::internal(format!(
+                "Failed to build HTTP client: {}",
+                e.without_url()
+            ))
+        })
 }
 
 /// Perform an authenticated GET to the TNG Web API with manual allowlisted redirect
@@ -1217,8 +1454,9 @@ async fn send_tng_get_following_allowlisted_redirects(
         };
 
         let mut resp = send_once(send_key_first).await.map_err(|e| {
-            let clean = redact_secret(&e.to_string(), api_key);
-            if e.is_timeout() {
+            let is_timeout = e.is_timeout();
+            let clean = sanitize_reqwest_error(e, api_key);
+            if is_timeout {
                 ApiError::new(
                     StatusCode::GATEWAY_TIMEOUT,
                     format!("IllustrisTNG SALSA API timed out: {clean}"),
@@ -1237,14 +1475,14 @@ async fn send_tng_get_following_allowlisted_redirects(
             if send_key_first {
                 drop(resp);
                 resp = send_once(false).await.map_err(|e| {
-                    let clean = redact_secret(&e.to_string(), api_key);
+                    let clean = sanitize_reqwest_error(e, api_key);
                     ApiError::bad_gateway(format!("IllustrisTNG SALSA API unreachable: {clean}"))
                 })?;
                 status = resp.status();
             } else if may_send_key {
                 drop(resp);
                 resp = send_once(true).await.map_err(|e| {
-                    let clean = redact_secret(&e.to_string(), api_key);
+                    let clean = sanitize_reqwest_error(e, api_key);
                     ApiError::bad_gateway(format!("IllustrisTNG SALSA API unreachable: {clean}"))
                 })?;
                 status = resp.status();
@@ -1334,7 +1572,7 @@ async fn fetch_tng_json_capped(
     // Stream chunks with strict byte ceiling.
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        let clean = redact_secret(&e.to_string(), api_key);
+        let clean = sanitize_reqwest_error(e, api_key);
         ApiError::bad_gateway(format!("Error streaming TNG SALSA response: {clean}"))
     })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
@@ -2810,9 +3048,15 @@ async fn run_archive_download_job(
     api_key: Option<String>,
     max_bytes: u64,
 ) {
+    let _active_guard = ActiveArchiveJobGuard {
+        store: state.tng_archive_downloads.clone(),
+        dest_path: dest_path.clone(),
+        job_id: job_id.clone(),
+    };
+
     let fail = |msg: String| {
-        let clean = redact_secret(&msg, api_key.as_deref());
-        state.tng_archive_downloads.fail(&job_id, clean);
+        let clean = sanitize_error_text(&msg, api_key.as_deref());
+        state.tng_archive_downloads.fail(&job_id, &dest_path, clean);
     };
 
     state.tng_archive_downloads.set_downloading(&job_id, None);
@@ -2895,7 +3139,7 @@ async fn run_archive_download_job(
             Err(e) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&part_path).await;
-                let clean = redact_secret(&e.to_string(), api_key.as_deref());
+                let clean = sanitize_reqwest_error(e, api_key.as_deref());
                 fail(format!("Error streaming TNG SALSA archive: {clean}"));
                 return;
             }
@@ -2930,6 +3174,7 @@ async fn run_archive_download_job(
 
     state.tng_archive_downloads.complete(
         &job_id,
+        &dest_path,
         bytes_downloaded,
         dest_path.display().to_string(),
     );
@@ -2986,13 +3231,13 @@ pub async fn tng_spectra_download_archive_handler(
     let cache_dir = tng_spectra_cache_dir(&state);
     let dest_path = cache_dir.join(&filename);
     let now = unix_now_s();
-    let job_id = state.tng_archive_downloads.allocate_job_id();
 
     // Fast path: already cached on disk and caller did not request overwrite.
     if !req.overwrite {
         if let Ok(meta) = tokio::fs::metadata(&dest_path).await {
             if meta.is_file() && meta.len() > 0 {
                 let size = meta.len();
+                let job_id = state.tng_archive_downloads.allocate_job_id();
                 let job = TngArchiveDownloadJob {
                     job_id,
                     filename,
@@ -3022,29 +3267,45 @@ pub async fn tng_spectra_download_archive_handler(
 
     let api_key = resolve_tng_api_key(&headers, &state.tng_api);
 
-    let job = TngArchiveDownloadJob {
-        job_id: job_id.clone(),
-        filename: filename.clone(),
-        sim,
-        snapshot: snap,
-        redshift,
-        z_tag,
-        config,
-        instrument: instrument_opt,
-        ion: ion_opt,
-        integral_field: integral_opt,
-        status: ArchiveDownloadStatus::Pending,
-        bytes_downloaded: 0,
-        total_bytes: None,
-        max_bytes,
-        cache_hit: false,
-        local_path: None,
-        error: None,
-        created_unix_s: now,
-        updated_unix_s: now,
+    let filename_for_job = filename.clone();
+    let job = match state
+        .tng_archive_downloads
+        .try_start_or_coalesce(dest_path.clone(), |job_id| TngArchiveDownloadJob {
+            job_id,
+            filename: filename_for_job,
+            sim,
+            snapshot: snap,
+            redshift,
+            z_tag,
+            config,
+            instrument: instrument_opt,
+            ion: ion_opt,
+            integral_field: integral_opt,
+            status: ArchiveDownloadStatus::Pending,
+            bytes_downloaded: 0,
+            total_bytes: None,
+            max_bytes,
+            cache_hit: false,
+            local_path: None,
+            error: None,
+            created_unix_s: now,
+            updated_unix_s: now,
+        }) {
+        StartArchiveJobOutcome::Started(job) => job,
+        StartArchiveJobOutcome::Coalesced(existing) => {
+            return Ok((StatusCode::ACCEPTED, Json(existing)));
+        }
+        StartArchiveJobOutcome::AtCapacity { active, limit } => {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "Too many concurrent TNG archive downloads in flight ({active}/{limit}). Wait for an active download to finish and retry."
+                ),
+            ));
+        }
     };
-    state.tng_archive_downloads.insert(job.clone());
 
+    let job_id = job.job_id.clone();
     let state_bg = state.clone();
     tokio::spawn(async move {
         run_archive_download_job(
@@ -5057,6 +5318,263 @@ with h5py.File({:?}, "w") as f:
             },
         );
         assert!(render_sightlines_csv(&[bad_entry]).is_err());
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_download_archive_deduplication_and_active_cap() {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let rx_c = release_rx.clone();
+
+        let mock_app = Router::new().route(
+            "/api/TNG50-1/files/{filename}",
+            get(move |AxumPath(_filename): AxumPath<String>| {
+                let hits = Arc::clone(&hits_c);
+                let mut rx = rx_c.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    (StatusCode::OK, vec![0x89u8, b'H', b'D', b'F', 0, 1, 2, 3])
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        let post_ion = |app: Router, ion: &'static str| async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tng/spectra/download-archive")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "sim": "TNG50-1",
+                                "z_tag": "0.0",
+                                "instrument": "idealized",
+                                "ion": ion
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            read_json_body(resp).await
+        };
+
+        // 1. Start MgII download (held in-flight by `release_tx`).
+        let (st1, b1) = post_ion(app.clone(), "MgII").await;
+        assert_eq!(st1, StatusCode::ACCEPTED, "b1: {b1}");
+        let mgii_job_id = b1["job_id"].as_str().unwrap().to_string();
+
+        // 2. Concurrent duplicate request for the SAME dest_path must coalesce to the same job_id.
+        let (st_dup, b_dup) = post_ion(app.clone(), "MgII").await;
+        assert_eq!(st_dup, StatusCode::ACCEPTED, "b_dup: {b_dup}");
+        assert_eq!(b_dup["job_id"].as_str().unwrap(), mgii_job_id);
+
+        // 3. Fill remaining active slots up to MAX_ACTIVE_ARCHIVE_DOWNLOADS (4 total).
+        let (st2, b2) = post_ion(app.clone(), "OVI").await;
+        assert_eq!(st2, StatusCode::ACCEPTED, "b2: {b2}");
+        let ovi_job_id = b2["job_id"].as_str().unwrap().to_string();
+        assert_ne!(ovi_job_id, mgii_job_id);
+
+        let (st3, b3) = post_ion(app.clone(), "CIV").await;
+        assert_eq!(st3, StatusCode::ACCEPTED, "b3: {b3}");
+        let civ_job_id = b3["job_id"].as_str().unwrap().to_string();
+
+        let (st4, b4) = post_ion(app.clone(), "HI").await;
+        assert_eq!(st4, StatusCode::ACCEPTED, "b4: {b4}");
+        let hi_job_id = b4["job_id"].as_str().unwrap().to_string();
+
+        // Duplicate request for an already-active destination still coalesces even at capacity.
+        let (st_ovi_dup, b_ovi_dup) = post_ion(app.clone(), "OVI").await;
+        assert_eq!(st_ovi_dup, StatusCode::ACCEPTED, "b_ovi_dup: {b_ovi_dup}");
+        assert_eq!(b_ovi_dup["job_id"].as_str().unwrap(), ovi_job_id);
+
+        // 4. 5th distinct concurrent download must be rejected with 429 Too Many Requests.
+        let (st5, b5) = post_ion(app.clone(), "FeII").await;
+        assert_eq!(st5, StatusCode::TOO_MANY_REQUESTS, "b5: {b5}");
+
+        // 5. Release all 4 held downloads and verify all complete cleanly.
+        release_tx.send(true).unwrap();
+        for jid in [&mgii_job_id, &ovi_job_id, &civ_job_id, &hi_job_id] {
+            let done = poll_archive_job_until_terminal(&app, jid).await;
+            assert_eq!(done["status"], "completed", "job {jid}: {done}");
+        }
+        // Only 4 upstream requests should have been issued (duplicates were coalesced, 5th rejected).
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+        // 6. Now that slots are free, FeII succeeds.
+        let (st5_retry, b5_retry) = post_ion(app.clone(), "FeII").await;
+        assert_eq!(st5_retry, StatusCode::ACCEPTED, "b5_retry: {b5_retry}");
+        let done_feii =
+            poll_archive_job_until_terminal(&app, b5_retry["job_id"].as_str().unwrap()).await;
+        assert_eq!(done_feii["status"], "completed", "done_feii: {done_feii}");
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+        // 7. Verify TngArchiveDownloadStore stays strictly bounded at MAX_TRACKED_ARCHIVE_JOBS.
+        let store = TngArchiveDownloadStore::new();
+        for idx in 0..(MAX_TRACKED_ARCHIVE_JOBS + 50) {
+            let jid = store.allocate_job_id();
+            store.insert(TngArchiveDownloadJob {
+                job_id: jid,
+                filename: format!("f{idx}.hdf5"),
+                sim: "TNG50-1".to_string(),
+                snapshot: Some(99),
+                redshift: 0.0,
+                z_tag: "0.0".to_string(),
+                config: "n1000d2-fullbox".to_string(),
+                instrument: Some("idealized".to_string()),
+                ion: Some("MgII".to_string()),
+                integral_field: None,
+                status: ArchiveDownloadStatus::Completed,
+                bytes_downloaded: 8,
+                total_bytes: Some(8),
+                max_bytes: 1024,
+                cache_hit: false,
+                local_path: None,
+                error: None,
+                created_unix_s: idx as u64,
+                updated_unix_s: idx as u64,
+            });
+        }
+        assert_eq!(store.len(), MAX_TRACKED_ARCHIVE_JOBS);
+        assert_eq!(store.active_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_download_archive_scrubs_signed_redirect_token_from_errors() {
+        let secret_key = "api-key-super-secret-xyz";
+        let signed_token = "supersecret";
+
+        // Unit check on helper sanitization.
+        let scrubbed = sanitize_error_text(
+            "error sending request for url (https://data.mpcdf.mpg.de/signed/f.hdf5?token=supersecret&exp=123): eof",
+            Some(secret_key),
+        );
+        assert!(!scrubbed.contains(signed_token), "scrubbed: {scrubbed}");
+        assert!(!scrubbed.contains("token="), "scrubbed: {scrubbed}");
+
+        // Case 1: Redirect to an immediately-closed loopback port (reqwest transport error).
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        // Case 2: Redirect to a raw TCP server that sends headers + partial body, then drops the
+        // connection mid-stream (reqwest body streaming error on the redirected URL).
+        let broken_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_addr = broken_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Ok((mut sock, _)) = broken_listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nContent-Type: application/octet-stream\r\n\r\npartialbytes";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                // Abruptly close socket so reqwest fails while reading remaining chunks.
+                drop(sock);
+            }
+        });
+
+        let redirect_dead = format!("http://{dead_addr}/signed/dead.hdf5?token={signed_token}");
+        let redirect_broken =
+            format!("http://{broken_addr}/signed/broken.hdf5?token={signed_token}&exp=9999");
+
+        let primary_app = Router::new()
+            .route(
+                "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_MgII.hdf5",
+                get(move || {
+                    let loc = redirect_dead.clone();
+                    async move { (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response() }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_OVI.hdf5",
+                get(move || {
+                    let loc = redirect_broken.clone();
+                    async move { (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response() }
+                }),
+            );
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(primary_listener, primary_app).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{primary_addr}/api"));
+
+        for ion in ["MgII", "OVI"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tng/spectra/download-archive")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-tng-api-key", secret_key)
+                        .body(Body::from(
+                            json!({
+                                "sim": "TNG50-1",
+                                "z_tag": "0.0",
+                                "instrument": "idealized",
+                                "ion": ion
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (st, body) = read_json_body(resp).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "ion={ion} body={body}");
+            let done =
+                poll_archive_job_until_terminal(&app, body["job_id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "ion={ion} done={done}");
+            let err_str = done["error"].as_str().unwrap();
+            assert!(!err_str.is_empty(), "ion={ion} expected non-empty error");
+            assert!(
+                !err_str.contains(signed_token),
+                "ion={ion} leaked signed token in error: {err_str}"
+            );
+            assert!(
+                !err_str.contains("token="),
+                "ion={ion} leaked token param in error: {err_str}"
+            );
+            assert!(
+                !err_str.contains(secret_key),
+                "ion={ion} leaked api-key in error: {err_str}"
+            );
+        }
+
+        // Verify no leftover `.part` files exist after streaming error.
+        let spectra_dir = cache_dir.join("tng-spectra");
+        if spectra_dir.exists() {
+            let leftover: Vec<_> = std::fs::read_dir(&spectra_dir)
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "expected no leftover files after failed archive downloads, found {leftover:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
