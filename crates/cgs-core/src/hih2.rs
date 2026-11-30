@@ -13,7 +13,6 @@
 //! $M_{\rm HI,i} + M_{\rm H2,i} = M_{\rm neutral\,H,i}$.
 
 use crate::galaxy_props::orthonormal_disk_basis;
-use crate::ionization::{ion_fraction, IonId};
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -177,17 +176,13 @@ pub fn cell_midplane_pressure_k_cm3(
 /// Fast cell-level molecular hydrogen number density $n_{\rm H2}$ [$\mathrm{cm}^{-3}$] via BR06
 /// for 3D volumetric voxelization (`VolumeField::H2`) and Voronoi raytracing (`VoronoiField::H2`).
 #[inline]
-pub fn cell_n_h2_cm3_br06(nh_cm3: f64, temp_k: f64, x_hi: f64, _z_zsun: f64, redshift: f64) -> f64 {
+pub fn cell_n_h2_cm3_br06(nh_cm3: f64, temp_k: f64, x_hi: f64, z_zsun: f64, redshift: f64) -> f64 {
     let nh = nh_cm3.max(0.0);
     let t = temp_k.max(10.0);
     if nh <= 0.0 || t > 3.0e4 {
         return 0.0;
     }
-    let x_neut = if x_hi.is_finite() && x_hi > 0.0 {
-        x_hi.clamp(0.0, 1.0)
-    } else {
-        ion_fraction(IonId::HI, nh.max(1e-12), t, redshift).clamp(0.0, 1.0)
-    };
+    let x_neut = crate::snapshot::neutral_hydrogen_fraction(x_hi, nh, t, z_zsun, redshift);
     if x_neut <= 0.0 {
         return 0.0;
     }
@@ -525,7 +520,7 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
                 let ix = (((xd + max_radius_kpc) / eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
                 let iy = (((yd + max_radius_kpc) / eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
                 let idx = iy * n_pix_side + ix;
-                if (snap.temp_k[i] as f64) <= 1.0e5 || (snap.x_hi[i] as f64) > 1e-3 {
+                if (snap.temp_k[i] as f64) <= 1.0e5 || snap.neutral_fraction(i) > 1e-3 {
                     acc.0[idx] += m;
                 }
                 acc.1[idx] += cell_sfr_msun_yr(snap, i);
@@ -585,12 +580,7 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
             let nh = (snap.nh_cm3[i] as f64).max(0.0);
             let t = (snap.temp_k[i] as f64).max(10.0);
             let z_met = (snap.metallicity_zsun[i] as f64).max(1e-4);
-            let x_hi_raw = snap.x_hi[i] as f64;
-            let x_neut = if x_hi_raw.is_finite() && x_hi_raw > 0.0 {
-                x_hi_raw.clamp(0.0, 1.0)
-            } else {
-                ion_fraction(IonId::HI, nh.max(1e-12), t, z_red).clamp(0.0, 1.0)
-            };
+            let x_neut = snap.neutral_fraction(i);
 
             let m_neut = m * HYDROGEN_MASS_FRAC * x_neut;
             let sfr = cell_sfr_msun_yr(snap, i);
@@ -902,5 +892,68 @@ mod tests {
             assert!(csv.contains("SECTION: radial_surface_density"));
             assert!(csv.contains("SECTION: kennicutt_schmidt_pixels"));
         }
+    }
+
+    #[test]
+    fn test_hih2_uses_cloudy_neutral_fraction_when_xhi_missing() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        let n = snap.len();
+        snap.x_hi = vec![0.0; n];
+
+        let expected_h2 =
+            cell_n_h2_cm3_br06(50.0, 100.0, 0.0, 1.0, 0.0);
+        let f_hi_cloudy = crate::snapshot::neutral_hydrogen_fraction(0.0, 50.0, 100.0, 1.0, 0.0);
+        let expected_h2_explicit =
+            cell_n_h2_cm3_br06(50.0, 100.0, f_hi_cloudy, 1.0, 0.0);
+        assert!(expected_h2 > 0.0);
+        assert!((expected_h2 - expected_h2_explicit).abs() < 1.0e-12);
+
+        for model in [H2Model::Br06, H2Model::K13, H2Model::Gk11] {
+            let res_zero = compute_hih2_and_ks(
+                &snap,
+                &HiH2Request {
+                    model,
+                    pixel_kpc: Some(1.0),
+                    max_radius_kpc: Some(30.0),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                res_zero.m_neutral_h_msun > 0.0,
+                "{model:?}: expected non-zero M_neutral_H with x_hi = 0"
+            );
+            assert!(
+                res_zero.m_hi_msun > 0.0,
+                "{model:?}: expected non-zero M_HI with x_hi = 0"
+            );
+            assert!(res_zero.mass_conservation_rel_err < 1.0e-10);
+        }
+
+        // Also verify empty x_hi vector matches zeroed x_hi
+        let res_br06_zero = compute_hih2_and_ks(
+            &snap,
+            &HiH2Request {
+                model: H2Model::Br06,
+                pixel_kpc: Some(1.0),
+                max_radius_kpc: Some(30.0),
+                ..Default::default()
+            },
+        );
+        snap.x_hi.clear();
+        let res_br06_empty = compute_hih2_and_ks(
+            &snap,
+            &HiH2Request {
+                model: H2Model::Br06,
+                pixel_kpc: Some(1.0),
+                max_radius_kpc: Some(30.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            ((res_br06_empty.m_neutral_h_msun - res_br06_zero.m_neutral_h_msun)
+                / res_br06_zero.m_neutral_h_msun)
+                .abs()
+                < 1.0e-9
+        );
     }
 }

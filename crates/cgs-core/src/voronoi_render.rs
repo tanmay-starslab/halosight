@@ -1104,7 +1104,7 @@ fn accumulate_segment(
         VoronoiField::H2 => {
             let t = (snapshot.temp_k[cid] as f64).max(10.0);
             let z = (snapshot.metallicity_zsun[cid] as f64).max(1e-4);
-            let x_hi = snapshot.x_hi[cid] as f64;
+            let x_hi = snapshot.neutral_fraction(cid);
             let n_h2 = crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, snapshot.meta.redshift);
             *acc_num += n_h2 * dl_cm;
         }
@@ -1345,4 +1345,61 @@ fn compute_frame_stats(values: &[f32]) -> (f32, f32, f32, f32) {
     let sc_min = ((mean - 2.5 * sigma) as f32).clamp(vmin, vmax);
     let sc_max = ((mean + 3.0 * sigma) as f32).clamp(sc_min, vmax);
     (vmin, vmax, sc_min, sc_max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::GasSnapshot;
+
+    #[test]
+    fn test_voronoi_h2_uses_cloudy_neutral_fraction_when_xhi_missing() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+        let n = snap.len();
+        snap.nh_cm3[0] = 50.0;
+        snap.temp_k[0] = 100.0;
+        snap.metallicity_zsun[0] = 1.0;
+        snap.meta.redshift = 0.0;
+        snap.x_hi = vec![0.0; n];
+
+        let f_hi = snap.neutral_fraction(0);
+        assert!(f_hi > 0.5, "expected cool dense cell to be mostly neutral, got {f_hi}");
+
+        let dl_kpc = 1.0;
+        let mut acc_num = 0.0;
+        let mut acc_den = 0.0;
+        accumulate_segment(
+            &snap,
+            0,
+            dl_kpc,
+            [0.0, 0.0, 1.0],
+            VoronoiField::H2,
+            &mut acc_num,
+            &mut acc_den,
+        );
+        let expected_n_h2 =
+            crate::hih2::cell_n_h2_cm3_br06(50.0, 100.0, f_hi, 1.0, 0.0);
+        assert!(expected_n_h2 > 0.0);
+        assert!(
+            ((acc_num / (expected_n_h2 * dl_kpc * KPC_TO_CM)) - 1.0).abs() < 1.0e-9,
+            "Voronoi H2 accumulation {} vs expected {}",
+            acc_num,
+            expected_n_h2 * dl_kpc * KPC_TO_CM
+        );
+
+        // Also verify empty x_hi vector matches
+        snap.x_hi.clear();
+        let mut acc_num_empty = 0.0;
+        let mut acc_den_empty = 0.0;
+        accumulate_segment(
+            &snap,
+            0,
+            dl_kpc,
+            [0.0, 0.0, 1.0],
+            VoronoiField::H2,
+            &mut acc_num_empty,
+            &mut acc_den_empty,
+        );
+        assert!((acc_num_empty - acc_num).abs() < 1.0e-9);
+    }
 }

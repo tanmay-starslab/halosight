@@ -432,7 +432,6 @@ pub fn evaluate_cell_linear_snapshot(
     let vx_kms = snapshot.vx_kms[cid] as f64;
     let vy_kms = snapshot.vy_kms[cid] as f64;
     let vz_kms = snapshot.vz_kms[cid] as f64;
-    let x_hi = snapshot.x_hi[cid] as f64;
 
     match field {
         VolumeField::Bmag => snapshot.b_mag_ug(cid).max(1e-6),
@@ -453,9 +452,15 @@ pub fn evaluate_cell_linear_snapshot(
             let ne = snapshot.electron_density(cid).max(1e-12);
             ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12)
         }
-        VolumeField::H2 => crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0),
+        VolumeField::H2 => {
+            let x_hi = snapshot.neutral_fraction(cid);
+            crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0)
+        }
         VolumeField::Sfr => crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid).max(0.0),
-        _ => evaluate_cell_linear(field, nh, t, z, vx_kms, vy_kms, vz_kms, x_hi, redshift),
+        _ => {
+            let x_hi = snapshot.x_hi.get(cid).copied().unwrap_or(0.0) as f64;
+            evaluate_cell_linear(field, nh, t, z, vx_kms, vy_kms, vz_kms, x_hi, redshift)
+        }
     }
 }
 
@@ -2994,5 +2999,32 @@ mod tests {
             assert_eq!(single.data, expected.data, "bit-exact mismatch at S{li}");
             assert_eq!(single.non_empty_voxels, expected.non_empty_voxels);
         }
+    }
+
+    #[test]
+    fn test_volume_h2_uses_cloudy_neutral_fraction_when_xhi_missing() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+        let n = snap.len();
+        snap.nh_cm3[0] = 50.0;
+        snap.temp_k[0] = 100.0;
+        snap.metallicity_zsun[0] = 1.0;
+        snap.meta.redshift = 0.0;
+        snap.x_hi = vec![0.0; n];
+
+        let f_hi = snap.neutral_fraction(0);
+        assert!(f_hi > 0.5, "CLOUDY f_HI = {f_hi}");
+
+        let n_h2_zero = evaluate_cell_linear_snapshot(VolumeField::H2, &snap, 0, 0.0);
+        let expected = crate::hih2::cell_n_h2_cm3_br06(50.0, 100.0, f_hi, 1.0, 0.0);
+        assert!(n_h2_zero > 0.0, "expected non-zero H2 density when x_hi = 0");
+        assert!(
+            ((n_h2_zero / expected) - 1.0).abs() < 1.0e-9,
+            "volume H2 {n_h2_zero} vs expected {expected}"
+        );
+
+        // Also verify empty x_hi vector matches
+        snap.x_hi.clear();
+        let n_h2_empty = evaluate_cell_linear_snapshot(VolumeField::H2, &snap, 0, 0.0);
+        assert!((n_h2_empty - n_h2_zero).abs() < 1.0e-12);
     }
 }

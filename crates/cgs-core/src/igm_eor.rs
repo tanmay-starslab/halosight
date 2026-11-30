@@ -1814,7 +1814,7 @@ fn extract_snapshot_igm_skewers(
                 let p_center = (v_center / dv_kms).floor() as isize;
 
                 let nh = (snap.nh_cm3[ci] as f64).max(1e-12);
-                let xhi = (snap.x_hi[ci] as f64).clamp(1e-6, 1.0);
+                let xhi = snap.neutral_fraction(ci).clamp(1e-6, 1.0);
                 let temp = (snap.temp_k[ci] as f64).clamp(1e3, 1e7);
                 let b_kms = (2.0 * K_BOLTZ_CGS * temp / M_PROTON_G).sqrt() * 1e-5;
                 let sigma_pix = (b_kms / (std::f64::consts::SQRT_2 * dv_kms)).clamp(0.6, 20.0);

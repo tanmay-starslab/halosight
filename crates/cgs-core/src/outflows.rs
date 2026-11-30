@@ -1008,7 +1008,6 @@ pub fn compute_loading_profiles(
                         continue;
                     }
                     let temp = (snap.temp_k[i] as f64).max(10.0);
-                    let x_hi = (snap.x_hi[i] as f64).clamp(0.0, 1.0);
                     let z_frac =
                         (snap.metallicity_zsun[i] as f64).clamp(1.0e-4, 10.0) * Z_SOLAR_MASS_FRAC;
                     let phase3 = ThermalPhase3::classify(temp);
@@ -1016,6 +1015,7 @@ pub fn compute_loading_profiles(
 
                     let acc = &mut accs[bin];
                     if vr > v_cut {
+                        let x_hi = snap.neutral_fraction(i);
                         // Outflow flux contribution: dM/dt = (m * vr / dr) * KMS_OVER_KPC_TO_YR_INV
                         let dmdot = (m * vr / dr) * KMS_OVER_KPC_TO_YR_INV;
                         let enth = specific_enthalpy_kms2(temp, x_hi);
@@ -1356,7 +1356,7 @@ pub fn compute_bernoulli_diagnostics(
         let vr = (vx * dx + vy * dy + vz * dz) * inv_r;
         let v_tot = (vx * vx + vy * vy + vz * vz).sqrt();
         let temp = (snap.temp_k[i] as f64).max(10.0);
-        let x_hi = (snap.x_hi[i] as f64).clamp(0.0, 1.0);
+        let x_hi = snap.neutral_fraction(i);
         let log_t = temp.log10();
 
         let phi_abs = halo_potential_abs_kms2(
@@ -1737,7 +1737,11 @@ pub fn synthesize_down_the_barrel(
             let nh = (snap.nh_cm3[i] as f64).max(0.0);
             let temp = (snap.temp_k[i] as f64).max(10.0);
             let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-3, 10.0);
-            let x_hi = (snap.x_hi[i] as f64).clamp(0.0, 1.0);
+            let x_hi = if matches!(ion, DtbIonId::NaID) {
+                snap.neutral_fraction(i)
+            } else {
+                0.0
+            };
             let n_ion = dtb_ion_number_density(ion, nh, temp, z_zsun, x_hi, redshift);
             if n_ion < 1.0e-12 {
                 return None;
@@ -3296,5 +3300,38 @@ mod tests {
         assert!(res.csv.contains("radial_loading_profiles"));
         assert!(res.csv.contains("down_the_barrel_spectrum"));
         assert!(res.apj_latex.contains("\\begin{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_outflows_uses_cloudy_neutral_fraction_when_xhi_missing() {
+        let mut snap = build_demo_outflow_snapshot(OutflowDemoPreset::StarburstWind, 4_000);
+        let n = snap.len();
+        snap.x_hi = vec![0.0; n];
+
+        let req = OutflowAnalysisRequest {
+            dtb_ion: Some("NaID".to_string()),
+            inclination_deg: Some(0.0),
+            ..Default::default()
+        };
+        let res_zero = analyze_outflows(&snap, &req, "Starburst Wind (no x_hi)");
+        // Na I D scales directly with x_HI: raw x_hi = 0 would yield ew_abs_ang == 0.0
+        assert!(
+            res_zero.dtb.ew_abs_ang > 0.01,
+            "expected non-zero CLOUDY-fallback NaID absorption EW, got {}",
+            res_zero.dtb.ew_abs_ang
+        );
+        assert!(res_zero.loading.peak_eta_m > 0.5);
+        assert!(res_zero.loading.peak_eta_e > 0.01);
+        assert!(res_zero.bernoulli.hot_f_escape_mass.is_finite());
+
+        // Also verify empty x_hi vector matches zeroed x_hi
+        snap.x_hi.clear();
+        let res_empty = analyze_outflows(&snap, &req, "Starburst Wind (empty x_hi)");
+        assert!(
+            (res_empty.dtb.ew_abs_ang - res_zero.dtb.ew_abs_ang).abs() < 1.0e-9,
+            "empty x_hi NaID EW {} vs zeroed {}",
+            res_empty.dtb.ew_abs_ang,
+            res_zero.dtb.ew_abs_ang
+        );
     }
 }

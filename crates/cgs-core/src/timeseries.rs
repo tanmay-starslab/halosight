@@ -1611,8 +1611,8 @@ pub fn compute_metrics_from_snapshot(
         let temp = (snapshot.temp_k[i] as f64).max(10.0);
         let met = (snapshot.metallicity_zsun[i] as f64).max(1e-4);
         let mass = (snapshot.mass_msun[i] as f64).max(0.0);
-        let ne = snapshot.electron_density(i);
-        let xhi = (snapshot.x_hi[i] as f64).clamp(0.0, 1.0);
+        let xhi = snapshot.neutral_fraction(i);
+        let ne = snapshot.electron_density_with_neutral_fraction(i, xhi);
         let vol_kpc3 = cell_volume_kpc3(snapshot, i);
 
         m_gas_sum += mass;
@@ -2603,5 +2603,38 @@ mod tests {
             + snap.z_kpc[peak_idx].powi(2))
         .sqrt();
         assert!(r_peak < 15.0, "densest core should be near origin, got {r_peak} kpc");
+    }
+
+    #[test]
+    fn test_epoch_metrics_uses_cloudy_neutral_fraction_when_xhi_missing() {
+        let (mut snap, _) = build_synthetic_epoch_snapshot(TimeSeriesPreset::EvolvingCgmOutflow, 2);
+        let n = snap.len();
+        // Ensure some cool, dense cells exist so CLOUDY c17.03 gives substantial neutral H I
+        for i in 0..n.min(64) {
+            snap.nh_cm3[i] = 1.0;
+            snap.temp_k[i] = 5.0e3;
+            snap.metallicity_zsun[i] = 0.5;
+        }
+        snap.x_hi = vec![0.0; n];
+        snap.ne_cm3.clear();
+
+        let m_zero = compute_metrics_from_snapshot(&snap, 2, 50);
+        // Raw x_hi = 0 would clamp log_n_hi to the 12.0 floor; CLOUDY fallback must exceed it
+        assert!(
+            m_zero.log_n_hi > 13.0,
+            "expected CLOUDY-fallback log_n_hi > 13.0, got {}",
+            m_zero.log_n_hi
+        );
+        assert!(m_zero.frb_dm_pc_cm3.is_finite() && m_zero.frb_dm_pc_cm3 > 0.0);
+
+        // Also verify empty x_hi vector produces identical metrics
+        snap.x_hi.clear();
+        let m_empty = compute_metrics_from_snapshot(&snap, 2, 50);
+        assert!(
+            (m_empty.log_n_hi - m_zero.log_n_hi).abs() < 1.0e-9,
+            "empty x_hi log_n_hi {} vs zeroed {}",
+            m_empty.log_n_hi,
+            m_zero.log_n_hi
+        );
     }
 }
