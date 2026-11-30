@@ -577,14 +577,15 @@ fn m4_kernel_weight(q: f64) -> f64 {
     }
 }
 
-/// Exact Rybicki & Lightman (1979) synchrotron prefactor $K_{\rm sync}(p)$ such that:
-/// $$j_\nu = K_{\rm sync}(p) \, C_e \, B_{\perp,\mathrm{G}}^{(p+1)/2} \, \nu_{\mathrm{Hz}}^{-(p-1)/2}$$
+/// Exact Rybicki & Lightman (1979) Eq. (6.36) isotropic synchrotron volume emissivity prefactor
+/// $K_{\rm sync}(p) = P_{\rm tot}(\nu) / (4\pi \, C_e \, B_\perp^{(p+1)/2} \, \nu^{-(p-1)/2})$ such that:
+/// $$j_\nu = \frac{P_{\rm tot}(\nu)}{4\pi} = K_{\rm sync}(p) \, C_e \, B_{\perp,\mathrm{G}}^{(p+1)/2} \, \nu_{\mathrm{Hz}}^{-(p-1)/2}$$
 /// in units of $\mathrm{erg\,s^{-1}\,cm^{-3}\,Hz^{-1}\,sr^{-1}}$.
 pub fn synchrotron_prefactor_cgs(p: f64) -> f64 {
     let g1 = gamma_fn(0.25 * p + 19.0 / 12.0);
     let g2 = gamma_fn(0.25 * p - 1.0 / 12.0);
     let freq_scale = (2.0 * PI * M_E_G * C_CMS / (3.0 * E_ESU)).powf(-0.5 * (p - 1.0));
-    let base = (3.0_f64.sqrt() * E_ESU.powi(3)) / (2.0 * ME_C2_ERG * (p + 1.0));
+    let base = (3.0_f64.sqrt() * E_ESU.powi(3)) / (4.0 * PI * ME_C2_ERG * (p + 1.0));
     base * g1 * g2 * freq_scale
 }
 
@@ -2211,6 +2212,81 @@ mod tests {
             (r1400.spectral_alpha[mid] as f64 - expected_alpha).abs() < 1.0e-5,
             "spectral_alpha mismatch: got {}, expected {expected_alpha}",
             r1400.spectral_alpha[mid]
+        );
+    }
+
+    #[test]
+    fn test_synchrotron_prefactor_rybicki_lightman_eq636_over_4pi() {
+        // Independent textbook values of Rybicki & Lightman (1979) Eq. (6.36) divided by 4*pi sr:
+        //   j_nu / (C_e * B_perp^((p+1)/2) * nu^(-(p-1)/2))
+        //   = [sqrt(3) * e^3 / (4 * pi * m_e * c^2 * (p + 1))]
+        //     * Gamma(p/4 + 19/12) * Gamma(p/4 - 1/12) * (2 * pi * m_e * c / (3 * e))^(-(p-1)/2)
+        let textbook_cases: [(f64, f64); 3] = [
+            (2.0, 3.980_264_789_984_365e-20),
+            (2.5, 1.509_284_338_058_021e-18),
+            (3.0, 6.314_704_038_467_019e-17),
+        ];
+
+        for (p, expected) in textbook_cases {
+            let got = synchrotron_prefactor_cgs(p);
+            let rel_err = (got - expected).abs() / expected;
+            assert!(
+                rel_err < 1.0e-12,
+                "synchrotron_prefactor_cgs({p}) mismatch vs R&L Eq. (6.36)/(4*pi): got {got:.15e}, expected {expected:.15e}, rel_err={rel_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_uniform_slab_exact_absolute_synchrotron_intensity_mjy_sr() {
+        // Uniform magnetized slab with B_perp = 6 uG, L_z = 10 kpc, equipartition CRe, p = 2.5.
+        // Verify stokes_i_mjy_sr matches exact Rybicki & Lightman (1979) Eq. (6.36) / (4*pi) * L_z.
+        let half_xy = 20.0_f64;
+        let half_z = 5.0_f64;
+        let b_perp_ug = 6.0_f64;
+        let p = 2.5_f64;
+        let eta_cr = 0.10_f64;
+
+        let mut snap = build_uniform_magnetized_slab(
+            16, 16, 8, half_xy, half_z, 1.0e-2, 1.0e-2, 1.0e4, b_perp_ug, 0.0, 0.0,
+        );
+        // Use h = dx so the 2D M4 spline (support 2h = 2 dx) forms an exact partition of unity.
+        let dx = (2.0 * half_xy / 16.0) as f32;
+        snap.hsml_kpc.fill(dx);
+
+        let res = compute_synchrotron_maps(
+            &snap,
+            &SynchrotronRequest {
+                band: RadioBand::VlaMeerkat1400MHz,
+                cre_model: CreModel::Equipartition,
+                eta_cr,
+                p_index: p,
+                size: 48,
+                half_extent_kpc: Some(half_xy),
+                view: "xy".to_string(),
+                convolve_beam: false,
+                enable_aging: false,
+                ..Default::default()
+            },
+        );
+
+        let b_g = b_perp_ug * 1.0e-6;
+        let u_cre = eta_cr * (b_g * b_g) / (8.0 * PI);
+        let i_p = (CRE_GAMMA_MAX.powf(2.0 - p) - CRE_GAMMA_MIN.powf(2.0 - p)) / (2.0 - p);
+        let c_e = u_cre / (ME_C2_ERG * i_p);
+        let nu_hz = RadioBand::VlaMeerkat1400MHz.freq_hz();
+        let k_sync_rl_over_4pi = 1.509_284_338_058_021e-18_f64;
+        let j_nu_cgs =
+            k_sync_rl_over_4pi * c_e * b_g.powf(0.5 * (p + 1.0)) * nu_hz.powf(-0.5 * (p - 1.0));
+        let length_cm = (2.0 * half_z) * KPC_TO_CM;
+        let expected_mjy_sr = (j_nu_cgs * length_cm) / (JY_CGS * 1.0e6);
+
+        let mid = 24 * 48 + 24;
+        let got_mjy_sr = res.stokes_i_mjy_sr[mid] as f64;
+        let rel_err = (got_mjy_sr - expected_mjy_sr).abs() / expected_mjy_sr;
+        assert!(
+            rel_err < 5.0e-3,
+            "absolute stokes_i_mjy_sr mismatch vs R&L Eq. (6.36)/(4*pi): got {got_mjy_sr:.6e}, expected {expected_mjy_sr:.6e}, rel_err={rel_err:.3e}"
         );
     }
 
