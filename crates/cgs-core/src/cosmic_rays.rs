@@ -1068,14 +1068,14 @@ fn build_snapshot_background(
 
 /// Solve the steady-state spherical CR energy transport equation on logarithmic shells `r_kpc`:
 ///
-/// $$\nabla\cdot\left[(v_{\rm adv} + v_s) e_{\rm CR} - \kappa_{\rm eff} \nabla e_{\rm CR}\right]
-///   + (\gamma_{\rm CR}-1)(\nabla\cdot(v_{\rm adv}+v_s)) e_{\rm CR}
-///   + (\nu_{\rm had} + \nu_{\rm Coul}) e_{\rm CR} = \dot{q}_{\rm inj}$$
+/// $$\nabla\cdot\left[\gamma_{\rm CR}(v_{\rm adv} + v_s) e_{\rm CR} - \kappa_{\rm eff} \nabla e_{\rm CR}\right]
+///   = (v_{\rm adv} + v_s)\cdot\nabla P_{\rm CR} - (\nu_{\rm had} + \nu_{\rm Coul}) e_{\rm CR} + \dot{q}_{\rm inj}$$
 ///
+/// with $P_{\rm CR} = (\gamma_{\rm CR}-1)e_{\rm CR}$ ($\gamma_{\rm CR} = 4/3$).
 /// Uses exact spherical harmonic diffusive conductance $G_{i+1/2} = \frac{4\pi\kappa_{i+1/2}}{1/r_i - 1/r_{i+1}}$
-/// and exact Robin outer boundary $4\pi\kappa_{N-1} r_{N-1} e_{N-1}$, so in the pure-diffusion
-/// limit ($v=0, \nu=0$) it recovers $e_{\rm CR}(r) = \dot{E}_{\rm CR}/(4\pi\kappa r)$ to
-/// machine precision (`< 1e-10` relative error).
+/// and exact Robin outer boundary $4\pi\kappa_{N-1} r_{N-1} e_{N-1} + \gamma_{\rm CR}\,4\pi r_{N+1/2}^2 v_{\rm out} e_{N-1}$,
+/// so in the pure-diffusion limit ($v=0, \nu=0$) it recovers $e_{\rm CR}(r) = \dot{E}_{\rm CR}/(4\pi\kappa r)$ to
+/// machine precision (`< 1e-10` relative error) and strictly conserves global energy across all transport modes.
 pub fn solve_spherical_cr_profile(
     r_kpc: &[f64],
     nh_cm3: &[f64],
@@ -1153,14 +1153,17 @@ pub fn solve_spherical_cr_profile(
             (g, f_adv)
         };
 
-        // Adiabatic + Alfvén heating work term: (gamma_CR - 1) * div(v_tot) * V_i * e_i
-        // Note: div(v_tot) * V_i = F_adv_right - F_adv_left (using inner face for shell 0 as 4*pi*r_0^2*v_0)
-        let f_adv_inner_for_div = if i == 0 {
-            4.0 * PI * r_face[0] * r_face[0] * v_tot_kms[0].max(0.0) * 1.0e5
-        } else {
-            f_adv_left
-        };
-        let work_coeff = (GAMMA_CR - 1.0) * (f_adv_right - f_adv_inner_for_div).max(0.0);
+        // Conservative enthalpy flux F_CR = gamma_CR * v * e_CR - kappa * de_CR/dr
+        // with upwinded Alfvén wave-heating / adiabatic work sink:
+        //   W_i = (gamma_CR - 1) * f_adv_left * (e_{i-1} - e_i)  (W_0 = 0 at inner boundary).
+        // Substituting into F_{i+1/2} - F_{i-1/2} + W_i + cool_coeff * e_i = rhs_i yields:
+        //   sub[i]  = -(g_left + f_adv_left)
+        //   diag[i] = g_left + g_right + GAMMA_CR * f_adv_right - (GAMMA_CR - 1.0) * f_adv_left + cool_coeff
+        //   sup[i]  = -g_right
+        // At shell 0 (f_adv_left = 0), diag[0] carries the full gamma_CR = 4/3 enthalpy flux,
+        // so summing all shells telescopes identically to:
+        //   E_dot_CR = F_out(r_max) + sum_i W_i + E_dot_had + E_dot_Coul.
+        let enthalpy_work_diag = GAMMA_CR * f_adv_right - (GAMMA_CR - 1.0) * f_adv_left;
 
         // Hadronic + Coulomb radiative/collisional cooling sink
         let cool_coeff = if include_cooling {
@@ -1174,7 +1177,7 @@ pub fn solve_spherical_cr_profile(
         if i > 0 {
             sub[i] = -(g_left + f_adv_left);
         }
-        diag[i] = (g_left + g_right + f_adv_right + work_coeff + cool_coeff).max(1.0e-30);
+        diag[i] = (g_left + g_right + enthalpy_work_diag + cool_coeff).max(1.0e-30);
         if i + 1 < n {
             sup[i] = -g_right;
         }
@@ -1785,24 +1788,37 @@ pub fn analyze_cosmic_rays(
         let cs_eff = effective_sound_speed_kms(p_th, p_cr, nh);
         let cs_boost = if cs_th > 0.0 { cs_eff / cs_th } else { 1.0 };
 
-        // Alfvén wave heating Gamma_A = |v_A * dP_CR / dr| (zero in pure diffusion mode)
-        let dp_dr = if i == 0 {
-            ((GAMMA_CR - 1.0) * (e_active[1] - e_active[0])) / (r_cm[1] - r_cm[0]).max(1.0)
-        } else if i + 1 == n_shells {
-            ((GAMMA_CR - 1.0) * (e_active[i] - e_active[i - 1])) / (r_cm[i] - r_cm[i - 1]).max(1.0)
-        } else {
-            ((GAMMA_CR - 1.0) * (e_active[i + 1] - e_active[i - 1]))
-                / (r_cm[i + 1] - r_cm[i - 1]).max(1.0)
-        };
+        let vol_i = (4.0 * PI / 3.0) * (r_face[i + 1].powi(3) - r_face[i].powi(3));
+
+        // Conservative finite-volume Alfvén wave heating Gamma_A = |v_stream,rad * dP_CR / dr|
+        // (zero in pure diffusion mode). Uses the radially projected streaming speed
+        // v_stream_rad = v_A / sqrt(3) and splits each interior face's discrete work
+        // 4*pi*r_face^2 * v_stream,face * |P_L - P_R| equally between its two adjacent shells,
+        // so sum_i (vol_i * gamma_alfven_i) matches the exact discrete work term in
+        // solve_spherical_cr_profile to machine precision.
         let gamma_alfven = match mode {
             CrTransportMode::Diffusion => 0.0,
-            CrTransportMode::Streaming | CrTransportMode::Combined => (va * 1.0e5 * dp_dr).abs(),
+            CrTransportMode::Streaming | CrTransportMode::Combined => {
+                let mut w_shell = 0.0_f64;
+                if i > 0 {
+                    let v_left = 0.5 * (v_stream_rad[i - 1].max(0.0) + v_stream_rad[i].max(0.0)) * 1.0e5;
+                    let f_left = 4.0 * PI * r_face[i] * r_face[i] * v_left;
+                    let dp_left = ((GAMMA_CR - 1.0) * (e_active[i - 1] - e_active[i])).abs();
+                    w_shell += 0.5 * f_left * dp_left;
+                }
+                if i + 1 < n_shells {
+                    let v_right = 0.5 * (v_stream_rad[i].max(0.0) + v_stream_rad[i + 1].max(0.0)) * 1.0e5;
+                    let f_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_right;
+                    let dp_right = ((GAMMA_CR - 1.0) * (e_active[i] - e_active[i + 1])).abs();
+                    w_shell += 0.5 * f_right * dp_right;
+                }
+                w_shell / vol_i.max(1.0)
+            }
         };
 
         let lam_had = hadronic_loss_rate_cgs(nh, e_cr);
         let lam_coul = coulomb_loss_rate_cgs(ne, e_cr);
 
-        let vol_i = (4.0 * PI / 3.0) * (r_face[i + 1].powi(3) - r_face[i].powi(3));
         total_had_erg_s += vol_i * lam_had;
         total_coul_erg_s += vol_i * lam_coul;
         total_alfven_erg_s += vol_i * gamma_alfven;
@@ -2198,7 +2214,7 @@ mod tests {
         assert!(res.summary.total_coulomb_loss_erg_s > 0.0);
         assert!(res.summary.total_alfven_heating_erg_s > 0.0);
         assert!(
-            total_losses <= res.summary.e_dot_cr_erg_s * 1.05,
+            total_losses <= res.summary.e_dot_cr_erg_s,
             "Total radiative/collisional/wave losses ({total_losses:.3e}) exceeded injected E_dot_CR ({:.3e})",
             res.summary.e_dot_cr_erg_s
         );
@@ -2246,6 +2262,92 @@ mod tests {
         assert_eq!(ctrl.summary.f_cal, 0.0);
         for ion in &ctrl.ion_summaries {
             assert!(ion.delta_fc_inner.abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn global_energy_conservation_across_all_transport_modes() {
+        let f_radial_stream = (1.0 / 3.0_f64).sqrt();
+        let cases = [
+            (CrTransportMode::Streaming, true),
+            (CrTransportMode::Diffusion, true),
+            (CrTransportMode::Combined, false),
+            (CrTransportMode::Combined, true),
+        ];
+
+        for (mode, include_advection) in cases {
+            let req = CosmicRayTransportRequest {
+                preset: Some("fire2_m12i".to_string()),
+                transport_mode: Some(mode),
+                include_advection,
+                ..Default::default()
+            };
+            let res = analyze_cosmic_rays(&req, None);
+            let n = res.shells.len();
+            assert_eq!(n, DEFAULT_N_SHELLS);
+
+            let e_dot_cr = res.summary.e_dot_cr_erg_s;
+            let total_losses = res.summary.total_hadronic_loss_erg_s
+                + res.summary.total_coulomb_loss_erg_s
+                + res.summary.total_alfven_heating_erg_s;
+
+            // Compute outer boundary flux:
+            //   F_out = 4*pi*kappa*r_{N-1}*e_{N-1} + gamma_CR * 4*pi*r_face[N]^2 * v_out * e_{N-1}
+            let r_cm: Vec<f64> = res.shells.iter().map(|s| s.r_kpc * KPC_CM).collect();
+            let ratio_last = (r_cm[n - 1] / r_cm[n - 2]).sqrt();
+            let r_face_out = r_cm[n - 1] * ratio_last;
+            let s_last = &res.shells[n - 1];
+
+            let (kappa_out, v_out_cm_s) = match mode {
+                CrTransportMode::Diffusion => (res.summary.kappa_eff_cm2_s, 0.0),
+                CrTransportMode::Streaming => (0.0, s_last.v_alfven_kms * f_radial_stream * 1.0e5),
+                CrTransportMode::Combined => (
+                    res.summary.kappa_eff_cm2_s,
+                    (s_last.v_adv_kms + s_last.v_alfven_kms * f_radial_stream) * 1.0e5,
+                ),
+            };
+            let outer_flux = 4.0 * PI * kappa_out * r_cm[n - 1] * s_last.e_cr_cgs
+                + GAMMA_CR * 4.0 * PI * r_face_out * r_face_out * v_out_cm_s * s_last.e_cr_cgs;
+
+            // In Combined mode with advection enabled, account for the exact finite-volume
+            // adiabatic work done by the background outflow v_adv across interior faces.
+            let mut r_face = vec![0.0_f64; n + 1];
+            let ratio0 = (r_cm[1] / r_cm[0]).sqrt();
+            r_face[0] = r_cm[0] / ratio0;
+            for i in 0..(n - 1) {
+                r_face[i + 1] = (r_cm[i] * r_cm[i + 1]).sqrt();
+            }
+            r_face[n] = r_face_out;
+            let mut adv_work_erg_s = 0.0_f64;
+            if mode == CrTransportMode::Combined && include_advection {
+                for i in 0..(n - 1) {
+                    let v_adv_face =
+                        0.5 * (res.shells[i].v_adv_kms.max(0.0) + res.shells[i + 1].v_adv_kms.max(0.0))
+                            * 1.0e5;
+                    let f_adv_face = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_adv_face;
+                    adv_work_erg_s +=
+                        f_adv_face * (res.shells[i].p_cr_cgs - res.shells[i + 1].p_cr_cgs);
+                }
+            }
+
+            let loss_ratio = total_losses / e_dot_cr;
+            let full_balance_ratio = (total_losses + adv_work_erg_s + outer_flux) / e_dot_cr;
+
+            assert!(
+                total_losses <= e_dot_cr,
+                "[{mode:?}, adv={include_advection}] total_losses ({total_losses:.4e}) exceeded e_dot_cr ({e_dot_cr:.4e}); ratio={loss_ratio:.6}"
+            );
+            assert!(
+                (full_balance_ratio - 1.0).abs() < 1.0e-10,
+                "[{mode:?}, adv={include_advection}] global energy balance ratio = {full_balance_ratio:.12} deviated from 1.0"
+            );
+            if mode != CrTransportMode::Combined || !include_advection {
+                let balance_ratio = (total_losses + outer_flux) / e_dot_cr;
+                assert!(
+                    (balance_ratio - 1.0).abs() < 1.0e-10,
+                    "[{mode:?}, adv={include_advection}] (total_losses + outer_flux) / e_dot_cr = {balance_ratio:.12} deviated from 1.0"
+                );
+            }
         }
     }
 
