@@ -1019,6 +1019,8 @@ export class Hdf5Modal {
             this.pathInput.focus();
           }
         });
+      } else {
+        this.tngTab.stopArchivePolling();
       }
     };
 

@@ -4126,6 +4126,127 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   flex-shrink: 0;
 }
 
+.tng-salsa-archive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.tng-salsa-archive-left,
+.tng-salsa-export-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tng-salsa-archive-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+}
+
+.tng-salsa-export-group .mini-pill-btn {
+  min-height: 26px;
+  min-width: 44px;
+}
+
+.tng-salsa-export-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.01em;
+}
+
+.tng-salsa-archive-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.tng-salsa-archive-progress[hidden] {
+  display: none !important;
+}
+
+.tng-salsa-archive-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.tng-salsa-archive-status {
+  color: var(--text-primary);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.tng-salsa-archive-bytes {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.tng-salsa-archive-track {
+  position: relative;
+  height: 5px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+.tng-salsa-archive-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent, #d9a441);
+  transition: width 180ms ease-out;
+}
+
+.tng-salsa-archive-progress[data-status='completed'] .tng-salsa-archive-fill {
+  background: #34d399;
+}
+
+.tng-salsa-archive-progress[data-status='failed'] .tng-salsa-archive-fill {
+  background: #f87171;
+}
+
+.tng-salsa-archive-fill.is-indeterminate {
+  animation: tng-archive-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes tng-archive-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tng-salsa-archive-fill {
+    transition: none;
+  }
+  .tng-salsa-archive-fill.is-indeterminate {
+    animation: none;
+  }
+}
+
 .spectra-salsa-banner {
   display: flex;
   align-items: center;
@@ -4243,10 +4364,27 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 [data-theme='light'] .tng-table-wrap,
 [data-theme='light'] .tng-cached-chip,
 [data-theme='light'] .tng-status-box,
-[data-theme='light'] .tng-key-status {
+[data-theme='light'] .tng-key-status,
+[data-theme='light'] .tng-salsa-archive-progress {
   background: rgba(246, 246, 242, 0.98);
   border-color: rgba(17, 19, 24, 0.16);
   color: #111318;
+}
+
+[data-theme='light'] .tng-salsa-archive-track {
+  background: rgba(17, 19, 24, 0.12);
+}
+
+[data-theme='light'] .tng-salsa-archive-fill {
+  background: #9a5f08;
+}
+
+[data-theme='light'] .tng-salsa-archive-progress[data-status='completed'] .tng-salsa-archive-fill {
+  background: #047857;
+}
+
+[data-theme='light'] .tng-salsa-archive-progress[data-status='failed'] .tng-salsa-archive-fill {
+  background: #b91c1c;
 }
 
 [data-theme='light'] .tng-eye-btn:hover {

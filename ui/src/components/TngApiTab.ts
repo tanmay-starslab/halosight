@@ -29,18 +29,24 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import {
   FALLBACK_SALSA_CATALOG,
+  exportTngSightlines,
   fetchTngSightlines,
   fetchTngSpectraCache,
   fetchTngSpectraCatalog,
   fetchTngSpectrum,
   filterConfigsForSimulation,
+  formatArchiveProgress,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
+  pollTngArchiveDownload,
   resolveSalsaPickRequest,
+  startTngArchiveDownload,
   type CachedTngSpectrumEntry,
+  type TngArchiveDownloadJob,
   type TngLoadedSalsaEvent,
   type TngLoadMode,
   type TngSightlineEntry,
+  type TngSightlineExportFormat,
   type TngSightlinePickMode,
   type TngSpectraCatalog,
   type TngSpectraInspectLocalResponse,
@@ -435,11 +441,23 @@ export class TngApiTab {
   private salsaLocalPathInput!: HTMLInputElement;
   private salsaLocalInspectBtn!: HTMLButtonElement;
   private salsaLocalLoadBtn!: HTMLButtonElement;
+  private salsaDownloadArchiveBtn!: HTMLButtonElement;
+  private salsaExportCsvBtn!: HTMLButtonElement;
+  private salsaExportJsonBtn!: HTMLButtonElement;
+  private salsaArchiveProgressEl!: HTMLElement;
+  private salsaArchiveStatusEl!: HTMLElement;
+  private salsaArchiveBytesEl!: HTMLElement;
+  private salsaArchiveBarEl!: HTMLElement;
+  private salsaArchiveBarFillEl!: HTMLElement;
   private salsaStatusBoxEl!: HTMLElement;
   private salsaStatusTextEl!: HTMLElement;
   private salsaCachedCountEl!: HTMLElement;
   private salsaCachedStripEl!: HTMLElement;
   private activeCutoutPosCkpcH: [number, number, number] | null = null;
+  private lastMatchedSightlines: TngSightlineEntry[] = [];
+  private archivePolling = false;
+  private archivePollTimer: number | null = null;
+  private archivePollEpoch = 0;
 
   private simSelect!: HTMLSelectElement;
   private snapPresetSelect!: HTMLSelectElement;
@@ -802,6 +820,53 @@ export class TngApiTab {
           </div>
         </div>
 
+        <div class="tng-salsa-archive-row" data-slot="tng-salsa-archive-row">
+          <div class="tng-salsa-archive-left">
+            <button
+              type="button"
+              class="mini-pill-btn tng-salsa-archive-btn"
+              data-action="tng-salsa-download-archive"
+              title="Download full SALSA HDF5 archive into local SSD cache"
+            >
+              ${iconSvg('download', 12)}
+              <span>Download HDF5 Archive</span>
+            </button>
+          </div>
+          <div class="tng-salsa-export-group" data-slot="tng-salsa-export-group" role="group" aria-label="Export matched SALSA sightlines">
+            <span class="tng-salsa-export-label">Export Sightlines</span>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-action="tng-salsa-export-csv"
+              title="Export matched sightlines as CSV"
+            >CSV</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-action="tng-salsa-export-json"
+              title="Export matched sightlines and summary statistics as JSON"
+            >JSON</button>
+          </div>
+        </div>
+
+        <div class="tng-salsa-archive-progress" data-slot="tng-salsa-archive-progress" aria-live="polite" hidden>
+          <div class="tng-salsa-archive-progress-head">
+            <span class="tng-salsa-archive-status mono" data-slot="tng-salsa-archive-status">Pending</span>
+            <span class="tng-salsa-archive-bytes mono" data-slot="tng-salsa-archive-bytes">0 B downloaded</span>
+          </div>
+          <div
+            class="tng-salsa-archive-track"
+            data-slot="tng-salsa-archive-bar"
+            role="progressbar"
+            aria-label="HDF5 archive download progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div class="tng-salsa-archive-fill" data-slot="tng-salsa-archive-bar-fill"></div>
+          </div>
+        </div>
+
         <div class="tng-status-box" data-slot="tng-salsa-status-box" hidden>
           <div class="tng-status-text mono" data-slot="tng-salsa-status-text"></div>
         </div>
@@ -999,6 +1064,14 @@ export class TngApiTab {
     this.salsaLocalPathInput = this.el.querySelector('[data-slot="tng-salsa-local-path"]')!;
     this.salsaLocalInspectBtn = this.el.querySelector('[data-action="tng-salsa-local-inspect"]')!;
     this.salsaLocalLoadBtn = this.el.querySelector('[data-action="tng-salsa-local-load"]')!;
+    this.salsaDownloadArchiveBtn = this.el.querySelector('[data-action="tng-salsa-download-archive"]')!;
+    this.salsaExportCsvBtn = this.el.querySelector('[data-action="tng-salsa-export-csv"]')!;
+    this.salsaExportJsonBtn = this.el.querySelector('[data-action="tng-salsa-export-json"]')!;
+    this.salsaArchiveProgressEl = this.el.querySelector('[data-slot="tng-salsa-archive-progress"]')!;
+    this.salsaArchiveStatusEl = this.el.querySelector('[data-slot="tng-salsa-archive-status"]')!;
+    this.salsaArchiveBytesEl = this.el.querySelector('[data-slot="tng-salsa-archive-bytes"]')!;
+    this.salsaArchiveBarEl = this.el.querySelector('[data-slot="tng-salsa-archive-bar"]')!;
+    this.salsaArchiveBarFillEl = this.el.querySelector('[data-slot="tng-salsa-archive-bar-fill"]')!;
     this.salsaStatusBoxEl = this.el.querySelector('[data-slot="tng-salsa-status-box"]')!;
     this.salsaStatusTextEl = this.el.querySelector('[data-slot="tng-salsa-status-text"]')!;
     this.salsaCachedCountEl = this.el.querySelector('[data-slot="tng-salsa-cached-count"]')!;
@@ -1162,6 +1235,21 @@ export class TngApiTab {
     this.salsaLocalLoadBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.handleLoadLocalSalsa();
+    });
+
+    this.salsaDownloadArchiveBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.handleDownloadSalsaArchive();
+    });
+
+    this.salsaExportCsvBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.handleExportSalsaSightlines('csv');
+    });
+
+    this.salsaExportJsonBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.handleExportSalsaSightlines('json');
     });
 
     this.snapPresetSelect.addEventListener('change', () => {
@@ -1784,6 +1872,9 @@ export class TngApiTab {
     this.batchClearBtn.disabled = busy || this.batchQueue.length === 0;
     this.prevPageBtn.disabled = busy || this.pageOffset <= 0;
     this.nextPageBtn.disabled = busy || this.pageOffset + this.searchRows.length >= this.totalCount;
+    this.salsaDownloadArchiveBtn.disabled = busy || this.archivePolling;
+    this.salsaExportCsvBtn.disabled = busy;
+    this.salsaExportJsonBtn.disabled = busy;
   }
 
   private setKeyStatus(
@@ -2670,6 +2761,7 @@ export class TngApiTab {
           this.getSessionApiKey(),
         );
         sightlines = slRes.sightlines;
+        this.lastMatchedSightlines = sightlines;
         if (sightlines.length > 0) {
           selectedIndex = sightlines[0].ray_index;
         }
@@ -2764,6 +2856,201 @@ export class TngApiTab {
         payload,
         sightlines: [],
       });
+    } catch (err) {
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  // ============================================================================
+  // TNG SALSA Spectra Phase 4: Archive Download & Multi-Sightline Export
+  // ============================================================================
+
+  stopArchivePolling(): void {
+    this.archivePollEpoch += 1;
+    if (this.archivePollTimer !== null) {
+      window.clearTimeout(this.archivePollTimer);
+      this.archivePollTimer = null;
+    }
+    this.archivePolling = false;
+    if (this.salsaDownloadArchiveBtn) {
+      this.salsaDownloadArchiveBtn.disabled = this.busy;
+    }
+  }
+
+  private updateArchiveProgressUi(job: TngArchiveDownloadJob): void {
+    const progress = formatArchiveProgress(job);
+    this.salsaArchiveProgressEl.hidden = false;
+    this.salsaArchiveProgressEl.dataset.status = job.status;
+    this.salsaArchiveStatusEl.textContent = `${progress.statusLabel} | ${job.filename}`;
+    this.salsaArchiveBytesEl.textContent = progress.bytesText;
+
+    const pct = progress.percent;
+    this.salsaArchiveBarFillEl.classList.toggle('is-indeterminate', pct === null && !progress.isTerminal);
+    if (pct !== null) {
+      this.salsaArchiveBarEl.setAttribute('aria-valuenow', String(pct));
+      this.salsaArchiveBarFillEl.style.width = `${pct}%`;
+    } else if (job.status === 'failed') {
+      this.salsaArchiveBarEl.setAttribute('aria-valuenow', '0');
+      this.salsaArchiveBarFillEl.style.width = '0%';
+    } else {
+      this.salsaArchiveBarEl.removeAttribute('aria-valuenow');
+      this.salsaArchiveBarFillEl.style.width = '35%';
+    }
+  }
+
+  private async handleDownloadSalsaArchive(): Promise<void> {
+    if (this.busy || this.archivePolling) return;
+    const sim = this.getSelectedSim();
+    const snap = this.getSelectedSnap();
+    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
+    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const ion = this.salsaIonSelect.value || 'OVI';
+
+    this.stopArchivePolling();
+    const epoch = this.archivePollEpoch;
+    this.archivePolling = true;
+    this.salsaDownloadArchiveBtn.disabled = true;
+    this.setSalsaStatus(
+      `Starting HDF5 archive download for ${sim} Snap ${snap} ${instrument} ${ion}...`,
+      'loading',
+    );
+
+    try {
+      const job = await startTngArchiveDownload(
+        { sim, snap, config, instrument, ion },
+        this.getSessionApiKey(),
+      );
+      if (epoch !== this.archivePollEpoch) return;
+      this.updateArchiveProgressUi(job);
+
+      if (job.status === 'completed') {
+        this.finishArchiveDownload(job);
+        return;
+      }
+      if (job.status === 'failed') {
+        this.stopArchivePolling();
+        this.setSalsaStatus(job.error ?? 'Archive download failed.', 'error');
+        return;
+      }
+
+      this.scheduleArchivePoll(job.job_id, epoch);
+    } catch (err) {
+      if (epoch !== this.archivePollEpoch) return;
+      this.stopArchivePolling();
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private scheduleArchivePoll(jobId: string, epoch: number): void {
+    this.archivePollTimer = window.setTimeout(() => {
+      void this.pollArchiveJobOnce(jobId, epoch);
+    }, 750);
+  }
+
+  private async pollArchiveJobOnce(jobId: string, epoch: number): Promise<void> {
+    if (epoch !== this.archivePollEpoch) return;
+    try {
+      const job = await pollTngArchiveDownload(jobId);
+      if (epoch !== this.archivePollEpoch) return;
+      this.updateArchiveProgressUi(job);
+
+      if (job.status === 'completed') {
+        this.finishArchiveDownload(job);
+        return;
+      }
+      if (job.status === 'failed') {
+        this.stopArchivePolling();
+        this.setSalsaStatus(job.error ?? 'Archive download failed.', 'error');
+        return;
+      }
+
+      this.scheduleArchivePoll(jobId, epoch);
+    } catch (err) {
+      if (epoch !== this.archivePollEpoch) return;
+      this.stopArchivePolling();
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private finishArchiveDownload(job: TngArchiveDownloadJob): void {
+    this.stopArchivePolling();
+    if (job.local_path) {
+      this.salsaLocalPathInput.value = job.local_path;
+    }
+    const sourceTag = job.cache_hit ? 'SSD cache' : 'downloaded';
+    this.setSalsaStatus(
+      `Archive ready (${sourceTag}): ${job.filename} (${formatBytes(job.bytes_downloaded)})`,
+      'success',
+    );
+    void this.refreshSalsaMetadata();
+  }
+
+  private triggerBrowserDownload(text: string, filename: string, contentType: string): void {
+    const blob = new Blob([text], { type: contentType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  private async handleExportSalsaSightlines(format: TngSightlineExportFormat): Promise<void> {
+    if (this.busy) return;
+    const sim = this.getSelectedSim();
+    const snap = this.getSelectedSnap();
+    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
+    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const ion = this.salsaIonSelect.value || 'OVI';
+    const localPath = this.salsaLocalPathInput.value.trim();
+
+    if (this.lastMatchedSightlines.length === 0 && !this.activeCutoutPosCkpcH) {
+      this.setSalsaStatus(
+        'Load a cutout or match sightlines first to export sightline tables.',
+        'error',
+      );
+      return;
+    }
+
+    this.setBusy(true);
+    this.setSalsaStatus(`Exporting SALSA sightlines as ${format.toUpperCase()}...`, 'loading');
+    try {
+      const result = await exportTngSightlines(
+        this.lastMatchedSightlines.length > 0
+          ? {
+              format,
+              sim,
+              snap,
+              config,
+              sightlines: this.lastMatchedSightlines,
+            }
+          : {
+              format,
+              sim,
+              snap,
+              config,
+              instrument,
+              ion,
+              subhalo_pos_ckpc_h: this.activeCutoutPosCkpcH ?? undefined,
+              max_b_kpc: 250,
+              limit: 32,
+              local_path: localPath.length > 0 ? localPath : undefined,
+            },
+        this.getSessionApiKey(),
+      );
+      this.triggerBrowserDownload(result.text, result.filename, result.contentType);
+      const countBit =
+        result.json?.summary?.total_sightlines !== undefined
+          ? ` (${result.json.summary.total_sightlines} sightlines)`
+          : '';
+      this.setSalsaStatus(
+        `Exported ${format.toUpperCase()}${countBit}: ${result.filename}`,
+        'success',
+      );
     } catch (err) {
       this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
     } finally {
