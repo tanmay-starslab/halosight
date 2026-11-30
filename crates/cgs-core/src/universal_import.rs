@@ -644,13 +644,31 @@ impl UnitConversionSpec {
     /// Convert thermal value (`T` or specific internal energy `u`) to physical `K`.
     #[inline]
     pub fn thermal_to_temp_k(&self, val: f64) -> f64 {
+        self.thermal_to_temp_k_with_mu(val, self.mu)
+    }
+
+    /// Mean molecular weight from the cell's electron abundance `x_e = n_e / n_H`
+    /// (Springel & Hernquist 2003; AREPO/TNG convention), using this spec's X_H.
+    #[inline]
+    pub fn mu_from_electron_abundance(&self, x_e: f64) -> f64 {
+        let xh = if self.hydrogen_mass_fraction.is_finite() && self.hydrogen_mass_fraction > 0.0 {
+            self.hydrogen_mass_fraction
+        } else {
+            DEFAULT_XH
+        };
+        4.0 / (1.0 + 3.0 * xh + 4.0 * xh * x_e.max(0.0))
+    }
+
+    /// [`Self::thermal_to_temp_k`] with an explicit (e.g. per-cell) mean molecular weight.
+    #[inline]
+    pub fn thermal_to_temp_k_with_mu(&self, val: f64, mu: f64) -> f64 {
         let gamma = if self.gamma.is_finite() && self.gamma > 1.0 {
             self.gamma
         } else {
             DEFAULT_GAMMA
         };
-        let mu = if self.mu.is_finite() && self.mu > 0.0 {
-            self.mu
+        let mu = if mu.is_finite() && mu > 0.0 {
+            mu
         } else {
             DEFAULT_MU_IONIZED
         };
@@ -663,7 +681,14 @@ impl UnitConversionSpec {
             ThermalUnit::SpecificInternalEnergyCgs => internal_energy_to_temp_k(val, gamma, mu),
             ThermalUnit::CodeUnit => {
                 let uv = self.effective_unit_velocity_cms();
-                internal_energy_to_temp_k(val * uv * uv, gamma, mu)
+                // SWIFT writes comoving u with a-scale exponent -3(gamma-1) = -2: u_phys = a^-2 u.
+                let a_fac = if self.comoving_a_scaling && matches!(self.preset, UnitPreset::Swift) {
+                    let a = self.safe_a();
+                    1.0 / (a * a)
+                } else {
+                    1.0
+                };
+                internal_energy_to_temp_k(val * uv * uv * a_fac, gamma, mu)
             }
         }
     }
@@ -743,6 +768,9 @@ pub struct SchemaMapping {
     pub bx: Option<String>,
     pub by: Option<String>,
     pub bz: Option<String>,
+    /// Electron abundance `x_e = n_e / n_H` (AREPO/TNG `ElectronAbundance`); sets a per-cell mu.
+    #[serde(default)]
+    pub electron_abundance: Option<String>,
 }
 
 /// 1D log-space histogram used for live pre-load sanity diagnostics.
@@ -2426,29 +2454,26 @@ pub fn parse_gadget_swift_json(
 
     // Extract Header / Units / Cosmology attributes
     let hdr = val.get("Header").unwrap_or(&serde_json::Value::Null);
-    let uobj = val.get("Units").unwrap_or(hdr);
     let cobj = val.get("Cosmology").unwrap_or(hdr);
+    // Units live in SWIFT `Units`, the Header, or (GADGET-4) the `Parameters` group.
+    let unit_attr = |keys: &[&str]| -> Option<f64> {
+        ["Units", "Header", "Parameters"].iter().find_map(|g| {
+            let obj = val.get(*g)?;
+            keys.iter().find_map(|k| obj.get(*k).and_then(|v| v.as_f64()))
+        })
+    };
 
-    if let Some(ul) = uobj
-        .get("UnitLength_in_cm")
-        .or_else(|| uobj.get("Unit length in cgs (U_L)"))
-        .and_then(|v| v.as_f64())
-    {
+    if let Some(ul) = unit_attr(&["UnitLength_in_cm", "Unit length in cgs (U_L)"]) {
         units.unit_length_cm = ul;
     }
-    if let Some(um) = uobj
-        .get("UnitMass_in_g")
-        .or_else(|| uobj.get("Unit mass in cgs (U_M)"))
-        .and_then(|v| v.as_f64())
-    {
+    if let Some(um) = unit_attr(&["UnitMass_in_g", "Unit mass in cgs (U_M)"]) {
         units.unit_mass_g = um;
     }
-    if let Some(uv) = uobj
-        .get("UnitVelocity_in_cm_per_s")
-        .or_else(|| uobj.get("Unit velocity in cgs (U_V)"))
-        .and_then(|v| v.as_f64())
-    {
+    if let Some(uv) = unit_attr(&["UnitVelocity_in_cm_per_s", "Unit velocity in cgs (U_V)"]) {
         units.unit_velocity_cms = uv;
+    } else if let Some(ut) = unit_attr(&["Unit time in cgs (U_t)"]).filter(|t| *t > 0.0) {
+        // SWIFT writes no velocity unit: U_V = U_L / U_t.
+        units.unit_velocity_cms = units.unit_length_cm / ut;
     }
     if let Some(a) = cobj
         .get("ScaleFactor")
@@ -2549,16 +2574,8 @@ pub fn parse_gadget_swift_json(
         }
     }
 
-    // If direct Temperature(s) exists without InternalEnergy(ies), set thermal unit to Kelvin
-    let has_direct_t = columns
-        .keys()
-        .any(|k| k.to_ascii_lowercase().contains("temperature"));
-    let has_u = columns
-        .keys()
-        .any(|k| k.to_ascii_lowercase().contains("internalenerg"));
-    if has_direct_t && !has_u {
-        units.thermal_unit = ThermalUnit::Kelvin;
-    }
+    let col_names: Vec<String> = columns.keys().cloned().collect();
+    align_thermal_unit_to_mapping(&mut units, &suggest_schema_mapping(&col_names));
 
     let box_hint = hdr
         .get("BoxSize")
@@ -3105,6 +3122,25 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
             "B_z",
             "bz",
         ]),
+        electron_abundance: pick(&["PartType0/ElectronAbundance", "ElectronAbundance"]),
+    }
+}
+
+/// Pick the thermal unit of a GADGET-4 / SWIFT import from the column actually mapped to
+/// temperature: a `Temperature(s)` dataset is Kelvin, an `InternalEnergy` dataset is code-unit u.
+/// Files that carry both used to be converted as u even when `Temperatures` was mapped (T ~47x high).
+pub fn align_thermal_unit_to_mapping(units: &mut UnitConversionSpec, mapping: &SchemaMapping) {
+    if !matches!(units.preset, UnitPreset::Gadget4 | UnitPreset::Swift) {
+        return;
+    }
+    let Some(col) = mapping.temperature.as_deref() else {
+        return;
+    };
+    let leaf = col.rsplit('/').next().unwrap_or(col).to_ascii_lowercase();
+    if leaf.contains("temperature") {
+        units.thermal_unit = ThermalUnit::Kelvin;
+    } else if leaf.contains("internalenerg") {
+        units.thermal_unit = ThermalUnit::CodeUnit;
     }
 }
 
@@ -3125,6 +3161,7 @@ fn target_for_column(mapping: &SchemaMapping, col: &str) -> Option<String> {
         (&mapping.bx, "bx"),
         (&mapping.by, "by"),
         (&mapping.bz, "bz"),
+        (&mapping.electron_abundance, "electron_abundance"),
     ];
     for (opt, label) in pairs {
         if opt.as_deref() == Some(col) {
@@ -3265,6 +3302,7 @@ pub fn convert_to_gas_snapshot(
     let col_met = get_col(&mapping.metallicity);
     let col_hsml = get_col(&mapping.hsml);
     let col_xhi = get_col(&mapping.x_hi);
+    let col_xe = get_col(&mapping.electron_abundance);
     let col_bx = get_col(&mapping.bx);
     let col_by = get_col(&mapping.by);
     let col_bz = get_col(&mapping.bz);
@@ -3363,7 +3401,13 @@ pub fn convert_to_gas_snapshot(
 
         let t_raw = col_temp
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.thermal_to_temp_k(v))
+            .map(|v| {
+                let mu = col_xe
+                    .and_then(|c| c.get(i).copied())
+                    .filter(|xe| xe.is_finite())
+                    .map_or(units.mu, |xe| units.mu_from_electron_abundance(xe));
+                units.thermal_to_temp_k_with_mu(v, mu)
+            })
             .unwrap_or(1.0e5);
         let t = if t_raw.is_finite() && t_raw > 0.0 {
             t_raw.clamp(10.0, 1.0e9)
@@ -3814,9 +3858,11 @@ pub fn inspect_parsed_dataset(
     let mapping = mapping_override
         .cloned()
         .unwrap_or_else(|| suggest_schema_mapping(&col_names));
-    let units = units_override
-        .cloned()
-        .unwrap_or_else(|| raw.inferred_units.clone());
+    let units = units_override.cloned().unwrap_or_else(|| {
+        let mut u = raw.inferred_units.clone();
+        align_thermal_unit_to_mapping(&mut u, &mapping);
+        u
+    });
 
     let discovered_columns: Vec<DiscoveredColumn> = raw
         .columns
@@ -3968,7 +4014,8 @@ fn build_swift_eagle_fixture_json(n: usize, seed: u64) -> String {
                 .clamp(1.2e5, 8e6)
         };
         let u_cgs = temp_k_to_internal_energy_cgs(t_phys, DEFAULT_GAMMA, DEFAULT_MU_IONIZED);
-        u_ints.push(u_cgs / (u_v * u_v));
+        // SWIFT stores comoving u (a-scale exponent -2): u_code = u_phys * a^2 / U_V^2
+        u_ints.push(u_cgs * a * a / (u_v * u_v));
 
         masses.push(1.8e6 / 1.0e10);
         let z_sol = (0.85 * (-r_phys_kpc / 110.0).exp() + 0.08).clamp(0.02, 2.5);
@@ -4727,5 +4774,96 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
             assert!(diag.log_nh_hist.counts.iter().sum::<u64>() == snap.len() as u64);
             assert!(diag.log_temp_hist.counts.iter().sum::<u64>() == snap.len() as u64);
         }
+    }
+
+    fn swift_json_with_t_and_u(u_code: f64) -> String {
+        serde_json::json!({
+            "sim_code": "SWIFT",
+            "Header": { "BoxSize": 1.0, "Redshift": 1.0 },
+            "Cosmology": { "ScaleFactor": 0.5, "Redshift": 1.0, "HubbleParam": 0.6777 },
+            "Units": {
+                "Unit length in cgs (U_L)": MPC_CM,
+                "Unit mass in cgs (U_M)": 1.0e10 * MSUN_G,
+                "Unit time in cgs (U_t)": MPC_CM / 1.0e5
+            },
+            "PartType0": {
+                "Coordinates": [[0.1, 0.2, 0.3]],
+                "Densities": [1.0],
+                "Temperatures": [1.0e4],
+                "InternalEnergies": [u_code]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn test_swift_temperatures_dataset_is_kelvin_even_with_internal_energies() {
+        // Regression: Temperatures was mapped but converted as code-unit u (T ~47x too high).
+        let raw = parse_gadget_swift_json(&swift_json_with_t_and_u(123.0), "swift").unwrap();
+        assert_rel_close(raw.inferred_units.unit_velocity_cms, 1.0e5, 1e-12, "U_V = U_L/U_t");
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        assert_eq!(rep.suggested_mapping.temperature.as_deref(), Some("PartType0/Temperatures"));
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None).unwrap();
+        assert_rel_close(snap.temp_k[0] as f64, 1.0e4, 1e-5, "SWIFT Temperatures");
+    }
+
+    #[test]
+    fn test_swift_internal_energy_override_uses_comoving_a2_factor() {
+        // SWIFT u carries a-scale exponent -3(gamma-1) = -2 (Schaller et al. 2024, SWIFT
+        // snapshot format), so u_code = u_phys a^2 / U_V^2 and T must come back at 1e4 K.
+        let a = 0.5;
+        let t_true = 1.0e4;
+        let u_code = temp_k_to_internal_energy_cgs(t_true, DEFAULT_GAMMA, DEFAULT_MU_IONIZED) * a * a
+            / 1.0e10;
+        let raw = parse_gadget_swift_json(&swift_json_with_t_and_u(u_code), "swift").unwrap();
+        let mut mapping = suggest_schema_mapping(&raw.columns.keys().cloned().collect::<Vec<_>>());
+        mapping.temperature = Some("PartType0/InternalEnergies".into());
+        let rep = inspect_parsed_dataset(&raw, Some(&mapping), None).unwrap();
+        assert_eq!(rep.suggested_units.thermal_unit, ThermalUnit::CodeUnit);
+        let (snap, _) = convert_to_gas_snapshot(&raw, &mapping, &rep.suggested_units, None).unwrap();
+        assert_rel_close(snap.temp_k[0] as f64, t_true, 1e-4, "SWIFT u -> T with a^-2");
+    }
+
+    #[test]
+    fn test_gadget_u_to_t_uses_per_cell_electron_abundance() {
+        // mu = 4 / (1 + 3 X_H + 4 X_H x_e) (TNG/AREPO convention, Springel & Hernquist 2003):
+        // neutral gas (x_e = 0) has mu = 1.2195, fully ionised (x_e = 1.157) has mu = 0.588.
+        let u_code = 100.0; // (km/s)^2
+        let payload = serde_json::json!({
+            "Header": { "Time": 1.0, "HubbleParam": 1.0, "Redshift": 0.0 },
+            "PartType0": {
+                "Coordinates": [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                "Density": [1.0, 1.0],
+                "InternalEnergy": [u_code, u_code],
+                "ElectronAbundance": [0.0, 1.157]
+            }
+        })
+        .to_string();
+        let raw = parse_gadget_swift_json(&payload, "tng").unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        assert_eq!(rep.suggested_mapping.electron_abundance.as_deref(), Some("PartType0/ElectronAbundance"));
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None).unwrap();
+        let t_of = |mu: f64| internal_energy_to_temp_k(u_code * 1.0e10, DEFAULT_GAMMA, mu);
+        let mu_neutral = 4.0 / (1.0 + 3.0 * 0.76);
+        let mu_ion = 4.0 / (1.0 + 3.0 * 0.76 + 4.0 * 0.76 * 1.157);
+        assert_rel_close(mu_neutral, 1.219_512, 1e-5, "neutral mu");
+        assert_rel_close(snap.temp_k[0] as f64, t_of(mu_neutral), 1e-5, "x_e = 0 T");
+        assert_rel_close(snap.temp_k[1] as f64, t_of(mu_ion), 1e-5, "x_e = 1.157 T");
+    }
+
+    #[test]
+    fn test_gadget4_units_read_from_parameters_group() {
+        // GADGET-4 writes UnitLength_in_cm etc. to the Parameters group, not the Header.
+        let payload = serde_json::json!({
+            "Header": { "Time": 1.0, "HubbleParam": 1.0 },
+            "Parameters": { "UnitLength_in_cm": MPC_CM, "UnitMass_in_g": 1.989e43,
+                            "UnitVelocity_in_cm_per_s": 1.0e5 },
+            "PartType0": { "Coordinates": [[1.0, 0.0, 0.0]], "Density": [1.0] }
+        })
+        .to_string();
+        let raw = parse_gadget_swift_json(&payload, "g4").unwrap();
+        assert_rel_close(raw.inferred_units.unit_length_cm, MPC_CM, 1e-12, "Parameters U_L");
     }
 }

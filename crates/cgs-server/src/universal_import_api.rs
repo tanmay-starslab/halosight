@@ -20,7 +20,7 @@ use cgs_core::columnar_ipc::{
 };
 use cgs_core::snapshot::{GasSnapshot, SnapshotMeta};
 use cgs_core::universal_import::{
-    convert_to_gas_snapshot, import_formats_catalog, inspect_parsed_dataset,
+    align_thermal_unit_to_mapping, convert_to_gas_snapshot, import_formats_catalog, inspect_parsed_dataset,
     load_demo_raw_dataset, parse_dataset_bytes, parse_dataset_path, suggest_schema_mapping,
     ImportDiagnostics, ParsedRawDataset, SchemaMapping, UnitConversionSpec, UniversalImportError,
 };
@@ -204,7 +204,11 @@ pub async fn import_load_handler(
         let mapping = req
             .mapping
             .unwrap_or_else(|| suggest_schema_mapping(&col_names));
-        let units = req.units.unwrap_or_else(|| raw.inferred_units.clone());
+        let units = req.units.unwrap_or_else(|| {
+            let mut u = raw.inferred_units.clone();
+            align_thermal_unit_to_mapping(&mut u, &mapping);
+            u
+        });
 
         let (mut snapshot, diagnostics) =
             convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;

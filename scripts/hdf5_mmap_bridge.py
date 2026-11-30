@@ -392,18 +392,83 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
     }
 
 
-def _extract_cosmology_and_box(f, sim_code: str) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
-    """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Cosmology."""
+def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
+    """Code units, h, z, a and the comoving flag, looked up in Header, then the GADGET-4
+    `Parameters` group, then GIZMO aliases (SWIFT: the `Units` group, U_V = U_L / U_t).
+    Every fallback to a default is recorded in `warnings`."""
     header = f["Header"].attrs if "Header" in f else {}
+    params = f["Parameters"].attrs if "Parameters" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
+    warnings: list[str] = []
 
-    h = _attr_float(header.get("HubbleParam", cosmo.get("h", 0.6774)), 0.6774)
+    def lookup(*keys):
+        for grp in (header, params):
+            for k in keys:
+                if k in grp:
+                    return grp[k]
+        return None
+
+    def unit(keys, default, label):
+        v = lookup(*keys)
+        if v is None:
+            warnings.append(f"{keys[0]} not found, assuming {label}")
+            return default
+        return _attr_float(v, default)
+
+    if sim_code == "SWIFT" and "Units" in f:
+        u_attrs = f["Units"].attrs
+        unit_len_cm = _attr_float(u_attrs.get("Unit length in cgs (U_L)", 3.085678e24), 3.085678e24)
+        unit_mass_g = _attr_float(u_attrs.get("Unit mass in cgs (U_M)", UNIT_MASS_G), UNIT_MASS_G)
+        unit_time_s = _attr_float(u_attrs.get("Unit time in cgs (U_t)", 0.0), 0.0)
+        if unit_time_s > 0.0:
+            unit_vel_cms = unit_len_cm / unit_time_s
+        else:
+            unit_vel_cms = UNIT_VEL_CMS
+            warnings.append("Unit time in cgs (U_t) not found, assuming km/s velocities")
+    else:
+        unit_len_cm = unit(("UnitLength_in_cm", "UnitLength_In_CGS"), UNIT_LENGTH_CM, "kpc/h")
+        unit_mass_g = unit(("UnitMass_in_g", "UnitMass_In_CGS"), UNIT_MASS_G, "1e10 Msun/h")
+        unit_vel_cms = unit(("UnitVelocity_in_cm_per_s", "UnitVelocity_In_CGS"), UNIT_VEL_CMS, "km/s")
+
+    h_raw = lookup("HubbleParam")
+    if h_raw is None:
+        h_raw = cosmo.get("h")
+    if h_raw is None:
+        warnings.append("HubbleParam not found, assuming h = 0.6774")
+    h = _attr_float(h_raw if h_raw is not None else 0.6774, 0.6774)
     if h <= 0.0:
         h = 0.6774
     z = _attr_float(header.get("Redshift", cosmo.get("Redshift", 0.0)), 0.0)
     if abs(z) < 1e-12:
         z = 0.0
     a = 1.0 / (1.0 + z) if (1.0 + z) > 0.0 else 1.0
+
+    flag = lookup("ComovingIntegrationOn")
+    if flag is None:
+        flag = cosmo.get("Cosmological run")
+    if flag is not None:
+        comoving = bool(_attr_float(flag, 1.0))
+    else:
+        comoving = lookup("HubbleParam", "Omega0") is not None or "Cosmology" in f
+        if not comoving:
+            warnings.append("ComovingIntegrationOn not found and no cosmology, assuming physical units")
+
+    return {
+        "h": h, "z": z, "a": a, "comoving": comoving,
+        "unit_len_cm": unit_len_cm, "unit_mass_g": unit_mass_g, "unit_vel_cms": unit_vel_cms,
+        "time": _attr_float(header.get("Time", 0.0), 0.0),
+        "warnings": warnings,
+    }
+
+
+def _extract_cosmology_and_box(f, sim_code: str) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
+    """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Cosmology."""
+    header = f["Header"].attrs if "Header" in f else {}
+    cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
+    units = _resolve_units_and_cosmology(f, sim_code)
+    z, a, h = units["z"], units["a"], units["h"]
+    # Non-comoving (isolated) runs are already physical: no a or 1/h scaling.
+    a_s, h_s = (a, h) if units["comoving"] else (1.0, 1.0)
 
     omega_m = None
     if "Omega0" in header:
@@ -418,16 +483,13 @@ def _extract_cosmology_and_box(f, sim_code: str) -> tuple[float, float, float, f
         omega_lambda = _attr_float(cosmo["Omega_lambda"], 0.7)
 
     box_raw = _attr_float(header.get("BoxSize", 1000.0), 1000.0)
-    unit_len_cm = _attr_float(header.get("UnitLength_in_cm", UNIT_LENGTH_CM), UNIT_LENGTH_CM)
+    unit_len_cm = units["unit_len_cm"]
+    unit_kpc = unit_len_cm / UNIT_LENGTH_CM if unit_len_cm > 0 else 1.0
     if sim_code == "SWIFT" and "Units" in f:
-        u_attrs = f["Units"].attrs
-        unit_len_cm = _attr_float(u_attrs.get("Unit length in cgs (U_L)", 3.085678e24), 3.085678e24)
-        unit_kpc = unit_len_cm / UNIT_LENGTH_CM
         # SWIFT BoxSize is comoving without 1/h
-        box_size_kpc = box_raw * unit_kpc * a
+        box_size_kpc = box_raw * unit_kpc * a_s
     else:
-        unit_kpc = unit_len_cm / UNIT_LENGTH_CM if unit_len_cm > 0 else 1.0
-        box_size_kpc = box_raw * unit_kpc * a / h
+        box_size_kpc = box_raw * unit_kpc * a_s / h_s
 
     return z, a, h, box_size_kpc, omega_m, omega_lambda
 
@@ -890,6 +952,7 @@ def _load_stars_multifile(
     periodic_box: float = 0.0,
     active_shard_indices: Optional[list[int]] = None,
     chunk_rows: int = SLAB_ROWS,
+    code_age: Optional[tuple[float, float]] = None,
 ) -> Optional[dict]:
     """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards."""
     import numpy as np
@@ -1022,7 +1085,10 @@ def _load_stars_multifile(
                     if vel_raw is not None
                     else np.zeros((ns, 3), dtype=np.float64)
                 )
-                if sft_full is not None:
+                if sft_full is not None and code_age is not None:
+                    # Non-comoving run: age = (Time - StellarFormationTime) * unit_time
+                    age_sel = np.maximum(0.0, (code_age[0] - sft_full[mask]) * code_age[1])
+                elif sft_full is not None:
                     age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, omega_m or 0.3089, omega_lambda or 0.6911)
                 else:
                     age_sel = np.full(ns, 5.0, dtype=np.float64)
@@ -1279,18 +1345,25 @@ def load_parttype0_multifile(
         sim_code, code_type = detect_sim_code(f0, primary)
         z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f0, sim_code)
         header0 = f0["Header"].attrs if "Header" in f0 else {}
-        unit_len_cm = _attr_float(header0.get("UnitLength_in_cm", UNIT_LENGTH_CM), UNIT_LENGTH_CM)
-        unit_mass_g = _attr_float(header0.get("UnitMass_in_g", UNIT_MASS_G), UNIT_MASS_G)
-        unit_vel_cms = _attr_float(header0.get("UnitVelocity_in_cm_per_s", UNIT_VEL_CMS), UNIT_VEL_CMS)
+        units_info = _resolve_units_and_cosmology(f0, sim_code)
+        unit_len_cm = units_info["unit_len_cm"]
+        unit_mass_g = units_info["unit_mass_g"]
+        unit_vel_cms = units_info["unit_vel_cms"]
+        star_code_age = None
+        if not units_info["comoving"]:
+            # Isolated runs: coordinates, masses and densities are physical (no a or 1/h), and
+            # StellarFormationTime is a code time, not a scale factor.
+            a, h = 1.0, 1.0
+            unit_time_gyr = (unit_len_cm / max(unit_vel_cms, 1e-30)) / (YR_TO_S * 1.0e9)
+            star_code_age = (units_info["time"], unit_time_gyr)
         m_tab = header0.get("MassTable", [1e-5])
         m0_default = _attr_float(m_tab[0] if len(m_tab) > 0 else 1e-5, 1e-5)
         if m0_default <= 0.0:
             m0_default = 1e-5
 
         if sim_code == "SWIFT" and "Units" in f0:
-            u_attrs = f0["Units"].attrs
-            unit_len_cm = _attr_float(u_attrs.get("Unit length in cgs (U_L)", 3.085678e24), 3.085678e24)
-            unit_mass_g = _attr_float(u_attrs.get("Unit mass in cgs (U_M)", UNIT_MASS_G), UNIT_MASS_G)
+            # SWIFT u is comoving with a-scale exponent -3(gamma-1) = -2: u_phys = a^-2 u.
+            u_scale = (unit_vel_cms ** 2) / (a ** 2)
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * a
             mass_scale_msun = unit_mass_g / MSUN_G
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) / (a ** 3)
@@ -1300,6 +1373,7 @@ def load_parttype0_multifile(
             mdot_scale_msun_yr = mass_scale_msun / max(unit_time_yr, 1e-30)
             egy_scale_erg = (unit_mass_g * (unit_vel_cms ** 2)) / 1.0e53
         else:
+            u_scale = unit_vel_cms ** 2
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)
             mass_scale_msun = (unit_mass_g / MSUN_G) / h
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) * (h ** 2) / (a ** 3)
@@ -1414,6 +1488,10 @@ def load_parttype0_multifile(
             temp_key = _first_present(pt0, ("Temperature", "Temperatures"))
             u_key = _first_present(pt0, ("InternalEnergy", "InternalEnergies"))
             xe_key = _first_present(pt0, ("ElectronAbundance",))
+            # Per-cell H mass fraction: TNG GFM_Metals[:,0]; EAGLE/SWIFT element fractions [:,0].
+            xh_key = _first_present(
+                pt0, ("GFM_Metals", "ElementMassFractions", "SmoothedElementMassFractions")
+            )
             z_key = _first_present(pt0, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
             hsml_key = _first_present(pt0, ("SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             xhi_key = _first_present(pt0, ("NeutralHydrogenAbundance", "GrackleHI"))
@@ -1520,7 +1598,21 @@ def load_parttype0_multifile(
                     rho_cgs = rho_raw * rho_to_cgs
                 else:
                     rho_cgs = np.full(ns, 1e-27, dtype=np.float64)
-                nh_sel = np.maximum(rho_cgs * XH_DEFAULT / PROTON_MASS_G, 1e-12)
+                xh_sel = None
+                if xh_key is not None:
+                    xh_raw = read_field(xh_key)
+                    if xh_raw is not None and xh_raw.ndim == 2:
+                        xh_sel = xh_raw[:, 0]
+                elif z_key is not None and pt0[z_key].ndim == 2 and pt0[z_key].shape[1] >= 11:
+                    # FIRE: Metallicity[:,0] = Z, [:,1] = He, so X_H = 1 - Z - Y
+                    # shortcut: reads the full 11-wide array again below, slice columns if FIRE loads get slow
+                    zy = read_field(z_key)[:, :2]
+                    xh_sel = 1.0 - zy[:, 0] - zy[:, 1]
+                if xh_sel is not None:
+                    xh_sel = np.where(np.isfinite(xh_sel) & (xh_sel > 0.3) & (xh_sel <= 1.0), xh_sel, XH_DEFAULT)
+                else:
+                    xh_sel = XH_DEFAULT
+                nh_sel = np.maximum(rho_cgs * xh_sel / PROTON_MASS_G, 1e-12)
 
                 m_raw = read_field(mass_key)
                 if m_raw is not None:
@@ -1535,9 +1627,9 @@ def load_parttype0_multifile(
                 else:
                     u_raw = read_field(u_key)
                     if u_raw is not None:
-                        u_int = u_raw * (unit_vel_cms ** 2)
+                        u_int = u_raw * u_scale
                         xe = xe_raw if xe_raw is not None else np.full(ns, 1.16, dtype=np.float64)
-                        mu = 4.0 / (1.0 + 3.0 * XH_DEFAULT + 4.0 * XH_DEFAULT * xe)
+                        mu = 4.0 / (1.0 + 3.0 * xh_sel + 4.0 * xh_sel * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
                     else:
                         t_sel = np.full(ns, 1e5, dtype=np.float64)
@@ -1788,6 +1880,7 @@ def load_parttype0_multifile(
         periodic_box=periodic_box,
         active_shard_indices=active_shard_indices,
         chunk_rows=chunk_rows,
+        code_age=star_code_age,
     )
 
     black_holes = _load_black_holes_multifile(
@@ -1853,6 +1946,8 @@ def load_parttype0_multifile(
         "cropped_by_radius": bool(cropped_by_radius),
         "strided_by_budget": bool(strided_by_budget),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
+        "comoving": bool(units_info["comoving"]),
+        "unit_warnings": list(units_info["warnings"]),
     }
     return meta, arrays, stars, stats
 
