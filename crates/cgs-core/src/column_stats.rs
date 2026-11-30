@@ -8,6 +8,9 @@
 //!    `log10 N` thresholds, in bins of `R / R_vir`,
 //! 3. the 16th, 50th and 84th percentile `log10 N` in the same radial bins.
 //!
+//! These are halo-region statistics, not a cosmic CDDF: the path is only the depth of the loaded
+//! gas around one halo, so `f(N, X)` is biased high relative to a random-sightline survey.
+//!
 //! The absorption path per pixel is `dX = (H0 / c) (1 + z)^3 L`, with `L` the proper depth of
 //! the projection (Bahcall & Peebles 1969; dX/dz = (1+z)^2 H0 / H(z), and dz = (1+z) H dl / c).
 
@@ -18,7 +21,8 @@ use serde::Serialize;
 
 const C_KMS: f64 = 299_792.458;
 const KPC_PER_MPC: f64 = 1000.0;
-/// CDDF bins per dex (0.1 dex bins); integer so `floor(log N * 10)` is exact at bin edges.
+/// CDDF bins per dex (0.1 dex bins). Bins are `[lo, lo + 0.1)`; a column within float rounding
+/// of an edge (e.g. an `f32` that is not exactly `10^k`) can land on either side.
 const CDDF_BINS_PER_DEX: f64 = 10.0;
 /// CDDF histogram range in `log10 N`; pixels outside still count towards the total path.
 const CDDF_LOG_N_MIN: f64 = 8.0;
@@ -287,9 +291,14 @@ mod tests {
 
     #[test]
     fn bin_edge_is_inclusive_of_lower_edge() {
-        // log N = 14.0 exactly must land in the [14.0, 14.1) bin, not [13.9, 14.0).
-        let s = column_statistics(&[1.0e14_f32; 4], 2, 2, &cfg(vec![14.0]));
-        assert!((s.cddf_log_n[0] - 14.05).abs() < 1e-9);
+        // 1e10 is exact in f32 (5^10 < 2^24), so log N = 10.0 exactly: it must land in
+        // [10.0, 10.1), and the next f32 below it in [9.9, 10.0).
+        let below = f32::from_bits(1.0e10_f32.to_bits() - 1);
+        let s = column_statistics(&[1.0e10_f32, below], 2, 1, &cfg(vec![10.0]));
+        assert_eq!(s.cddf_log_n.len(), 2);
+        assert!((s.cddf_log_n[0] - 9.95).abs() < 1e-9);
+        assert!((s.cddf_log_n[1] - 10.05).abs() < 1e-9);
+        assert_eq!(s.cddf_count, vec![1, 1]);
     }
 
     #[test]
