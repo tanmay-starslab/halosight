@@ -1722,6 +1722,7 @@ async fn execute_live_projection_job(
             method,
             camera,
             half_extent_kpc: half,
+            box_rvir: None,
             depth_kpc,
             n_pix: job.resolution,
         };
