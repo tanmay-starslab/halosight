@@ -16,20 +16,23 @@ export const WASM_FIELD_KEYS = Object.freeze([
 ]);
 export const CM_PER_KPC = 3.0856775814913673e21;
 
-const DEFAULT_ATOMS = [
-  {key: "HI",     lam0_A: 1215.670, f: 0.4160, gamma_s: 4.690e8,  mass_amu: 1.008,  b_min: 8.0},
-  {key: "MgII",   lam0_A: 2796.352, f: 0.6123, gamma_s: 2.612e8,  mass_amu: 24.305, b_min: 2.0},
-  {key: "SiII",   lam0_A: 1260.422, f: 1.1800, gamma_s: 2.950e9,  mass_amu: 28.085, b_min: 2.0},
-  {key: "CII",    lam0_A: 1334.532, f: 0.1290, gamma_s: 2.410e8,  mass_amu: 12.011, b_min: 2.5},
-  {key: "SiIII",  lam0_A: 1206.500, f: 1.6300, gamma_s: 2.480e9,  mass_amu: 28.085, b_min: 2.0},
-  {key: "CIII",   lam0_A: 977.020,  f: 0.7586, gamma_s: 1.767e9,  mass_amu: 12.011, b_min: 2.5},
-  {key: "SiIV",   lam0_A: 1402.770, f: 0.2550, gamma_s: 8.630e8,  mass_amu: 28.085, b_min: 2.0},
-  {key: "CIV",    lam0_A: 1548.187, f: 0.1900, gamma_s: 2.650e8,  mass_amu: 12.011, b_min: 2.5},
-  {key: "NV",     lam0_A: 1238.821, f: 0.1560, gamma_s: 3.400e8,  mass_amu: 14.007, b_min: 2.5},
-  {key: "OVI",    lam0_A: 1031.912, f: 0.1330, gamma_s: 4.160e8,  mass_amu: 15.999, b_min: 2.5},
-  {key: "NeVIII", lam0_A: 770.409,  f: 0.1020, gamma_s: 5.720e8,  mass_amu: 20.180, b_min: 2.5},
-  {key: "OVII",   lam0_A: 21.602,   f: 0.6960, gamma_s: 3.300e12, mass_amu: 15.999, b_min: 2.5}
-];
+// Atomic-line defaults synchronized with crates/cgs-core/src/ionization.rs (ION_SPECS):
+// UV/EUV lines from Morton (2003, ApJS 149, 205) Table 2; O VII from Verner, Verner & Ferland (1996, ADNDT 64, 1).
+// Parity against ION_SPECS is enforced by ui/src/data/__tests__/atomicData.test.ts.
+export const DEFAULT_ATOMS = Object.freeze([
+  {key: "HI",     lam0_A: 1215.6701, f: 0.4164, gamma_s: 6.265e8,  mass_amu: 1.008,  b_min: 8.0},
+  {key: "MgII",   lam0_A: 2796.3543, f: 0.6155, gamma_s: 2.625e8,  mass_amu: 24.305, b_min: 2.0},
+  {key: "SiII",   lam0_A: 1260.4221, f: 1.180,  gamma_s: 2.95e9,   mass_amu: 28.085, b_min: 2.0},
+  {key: "CII",    lam0_A: 1334.5323, f: 0.1278, gamma_s: 2.88e8,   mass_amu: 12.011, b_min: 2.5},
+  {key: "SiIII",  lam0_A: 1206.5000, f: 1.630,  gamma_s: 2.48e9,   mass_amu: 28.085, b_min: 2.0},
+  {key: "CIII",   lam0_A: 977.0201,  f: 0.7570, gamma_s: 1.76e9,   mass_amu: 12.011, b_min: 2.5},
+  {key: "SiIV",   lam0_A: 1393.7602, f: 0.5130, gamma_s: 8.80e8,   mass_amu: 28.085, b_min: 2.0},
+  {key: "CIV",    lam0_A: 1548.2040, f: 0.1899, gamma_s: 2.643e8,  mass_amu: 12.011, b_min: 2.5},
+  {key: "NV",     lam0_A: 1238.8210, f: 0.1560, gamma_s: 3.40e8,   mass_amu: 14.007, b_min: 2.5},
+  {key: "OVI",    lam0_A: 1031.9261, f: 0.1325, gamma_s: 4.149e8,  mass_amu: 15.999, b_min: 2.5},
+  {key: "NeVIII", lam0_A: 770.4090,  f: 0.1030, gamma_s: 5.79e8,   mass_amu: 20.180, b_min: 2.5},
+  {key: "OVII",   lam0_A: 21.6019,   f: 0.6960, gamma_s: 3.31e12,  mass_amu: 15.999, b_min: 2.5}
+]);
 
 const nowMs = () => (globalThis.performance && performance.now ? performance.now() : Date.now());
 

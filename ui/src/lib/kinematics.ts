@@ -38,10 +38,10 @@ export interface IonAtomicLine {
 export const ION_ATOMIC_TABLE: ReadonlyArray<IonAtomicLine> = [
   { id: 'HI_1216', ion: 'HI', label: 'HI 1216', lambda0A: 1215.6701, fOsc: 0.4164, gammaS: 6.265e8 },
   { id: 'MgII_2796', ion: 'MgII', label: 'MgII 2796', lambda0A: 2796.3543, fOsc: 0.6155, gammaS: 2.625e8 },
-  { id: 'SiII_1260', ion: 'SiII', label: 'SiII 1260', lambda0A: 1260.4221, fOsc: 1.18, gammaS: 2.57e9 },
+  { id: 'SiII_1260', ion: 'SiII', label: 'SiII 1260', lambda0A: 1260.4221, fOsc: 1.18, gammaS: 2.95e9 },
   { id: 'CII_1335', ion: 'CII', label: 'CII 1335', lambda0A: 1334.5323, fOsc: 0.1278, gammaS: 2.88e8 },
-  { id: 'SiIII_1206', ion: 'SiIII', label: 'SiIII 1206', lambda0A: 1206.500, fOsc: 1.63, gammaS: 2.55e9 },
-  { id: 'CIII_977', ion: 'CIII', label: 'CIII 977', lambda0A: 977.0201, fOsc: 0.757, gammaS: 1.77e9 },
+  { id: 'SiIII_1206', ion: 'SiIII', label: 'SiIII 1206', lambda0A: 1206.500, fOsc: 1.63, gammaS: 2.48e9 },
+  { id: 'CIII_977', ion: 'CIII', label: 'CIII 977', lambda0A: 977.0201, fOsc: 0.757, gammaS: 1.76e9 },
   { id: 'SiIV_1394', ion: 'SiIV', label: 'SiIV 1394', lambda0A: 1393.7602, fOsc: 0.513, gammaS: 8.80e8 },
   { id: 'CIV_1548', ion: 'CIV', label: 'CIV 1548', lambda0A: 1548.2040, fOsc: 0.1899, gammaS: 2.643e8 },
   { id: 'NV_1239', ion: 'NV', label: 'NV 1239', lambda0A: 1238.821, fOsc: 0.156, gammaS: 3.40e8 },

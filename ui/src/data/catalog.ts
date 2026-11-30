@@ -175,10 +175,10 @@ export const FIELD_MAP: Record<string, FieldMeta> = Object.fromEntries(
 export const IONS_16: IonTransition[] = [
   { id: 'HI_1216', ion: 'HI', wavelengthA: 1215.6701, label: 'HI 1216', band: 'UV', logTpeak: 4.1, fOsc: 0.4164, gamma: 6.265e8, defaultEnabled: true },
   { id: 'MgII_2796', ion: 'MgII', wavelengthA: 2796.3543, label: 'MgII 2796', band: 'UV', logTpeak: 4.2, fOsc: 0.6155, gamma: 2.625e8, defaultEnabled: true },
-  { id: 'SiII_1260', ion: 'SiII', wavelengthA: 1260.4221, label: 'SiII 1260', band: 'UV', logTpeak: 4.25, fOsc: 1.18, gamma: 2.57e9, defaultEnabled: true },
+  { id: 'SiII_1260', ion: 'SiII', wavelengthA: 1260.4221, label: 'SiII 1260', band: 'UV', logTpeak: 4.25, fOsc: 1.18, gamma: 2.95e9, defaultEnabled: true },
   { id: 'CII_1335', ion: 'CII', wavelengthA: 1334.5323, label: 'CII 1335', band: 'UV', logTpeak: 4.35, fOsc: 0.1278, gamma: 2.88e8, defaultEnabled: true },
-  { id: 'SiIII_1206', ion: 'SiIII', wavelengthA: 1206.500, label: 'SiIII 1206', band: 'UV', logTpeak: 4.55, fOsc: 1.63, gamma: 2.55e9, defaultEnabled: true },
-  { id: 'CIII_977', ion: 'CIII', wavelengthA: 977.0201, label: 'CIII 977', band: 'UV', logTpeak: 4.85, fOsc: 0.757, gamma: 1.77e9, defaultEnabled: true },
+  { id: 'SiIII_1206', ion: 'SiIII', wavelengthA: 1206.500, label: 'SiIII 1206', band: 'UV', logTpeak: 4.55, fOsc: 1.63, gamma: 2.48e9, defaultEnabled: true },
+  { id: 'CIII_977', ion: 'CIII', wavelengthA: 977.0201, label: 'CIII 977', band: 'UV', logTpeak: 4.85, fOsc: 0.757, gamma: 1.76e9, defaultEnabled: true },
   { id: 'SiIV_1394', ion: 'SiIV', wavelengthA: 1393.7602, label: 'SiIV 1394', band: 'UV', logTpeak: 4.9, fOsc: 0.513, gamma: 8.80e8, defaultEnabled: true },
   { id: 'CIV_1548', ion: 'CIV', wavelengthA: 1548.2040, label: 'CIV 1548', band: 'UV', logTpeak: 5.05, fOsc: 0.1899, gamma: 2.643e8, defaultEnabled: true },
   { id: 'NV_1239', ion: 'NV', wavelengthA: 1238.821, label: 'NV 1239', band: 'UV', logTpeak: 5.25, fOsc: 0.156, gamma: 3.40e8, defaultEnabled: true },
