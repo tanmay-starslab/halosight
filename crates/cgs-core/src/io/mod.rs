@@ -14,6 +14,7 @@ pub mod fits_writer;
 pub mod ifu;
 pub mod multifile;
 pub mod schema;
+pub mod temet_spectra;
 pub mod trident;
 
 pub use brick_index::{
@@ -38,6 +39,24 @@ pub use multifile::{
 pub use schema::{
     CanonicalField, DiscoveredField, FieldAliasTable, PartTypeCounts, ResolvedFieldMap,
     SimCodeKind,
+};
+pub use temet_spectra::{
+    build_abs_spectra_api_path, build_abs_spectra_filename, build_integral_api_path,
+    build_integral_filename, build_local_combined_filename, build_voronoi_sightline_api_path,
+    build_voronoi_sightline_filename, ckpc_h_to_physical_kpc, map_temet_line_to_ion,
+    match_uniform_fullbox_rays, normalize_dir3, obs_ew_to_rest_ew_angstrom,
+    obs_wave_grid_to_velocity_kms, obs_wave_to_velocity_kms, parse_salsa_filename,
+    parse_temet_spectrum_json, periodic_impact_parameter_2d_kpc, periodic_min_image,
+    physical_kpc_to_ckpc_h, salsa_epoch_by_redshift, salsa_epoch_by_tng_snapshot,
+    salsa_instrument_spec, salsa_integral_field_spec, salsa_ion_spec, salsa_line_spec,
+    salsa_registry_catalog, salsa_sightline_config_spec, salsa_simulation_spec,
+    temet_line_rest_wavelength_a, temet_payload_to_ion_spectra, temet_ray_to_cutout_rayspec,
+    uniform_fullbox_ray_pos, CutoutRayGeometry, ParsedSalsaFilename, SalsaEpochSpec,
+    SalsaInstrumentSpec, SalsaIntegralFieldSpec, SalsaIonSpec, SalsaLineSpec,
+    SalsaRegistryCatalog, SalsaSightlineConfigSpec, SalsaSimulationSpec, TemetConvertedLine,
+    TemetLineRawData, TemetSingleSpectrumPayload, UniformGridRayMatch, C_LIGHT_KMS as TEMET_C_KMS,
+    SALSA_INSTRUMENTS, SALSA_INTEGRAL_FIELDS, SALSA_IONS, SALSA_LINES, SALSA_REDSHIFTS,
+    SALSA_SIGHTLINE_CONFIGS, SALSA_SIMULATIONS, TNG_LITTLE_H,
 };
 pub use trident::{
     map_trident_ion_field, parse_trident_lightray_json, trident_lightray_to_raycast,
