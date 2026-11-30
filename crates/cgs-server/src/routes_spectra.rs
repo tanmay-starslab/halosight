@@ -51,7 +51,28 @@ struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Test-only one-shot synchronization gate allowing abort tests to pause the blocking
+/// ray-cast worker right before the pre-synthesis cancellation check, abort the handler
+/// future deterministically, and await worker exit without sleeps or timing races.
+#[cfg(test)]
+pub(crate) struct RayCastTestGate {
+    pub entered_before_synthesis: Arc<tokio::sync::Notify>,
+    pub release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    pub worker_done: Arc<tokio::sync::Notify>,
+    pub synthesis_reached: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 
@@ -1314,19 +1335,42 @@ pub(crate) async fn ray_cast_handler(
     let counters = state.counters.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    #[cfg(test)]
+    let test_gate = state
+        .ray_cast_test_gate
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
     let res = tokio::task::spawn_blocking(move || {
-        if cancelled.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        let _worker_done_guard = test_gate
+            .as_ref()
+            .map(|g| NotifyOnDrop(Arc::clone(&g.worker_done)));
+        if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, z_red, model);
-        if cancelled.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.entered_before_synthesis.notify_one();
+            if let Ok(mut rx_guard) = gate.release_rx.lock() {
+                if let Some(rx) = rx_guard.take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
             return None;
+        }
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.synthesis_reached.store(true, Ordering::Release);
         }
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
@@ -2107,17 +2151,17 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let res = tokio::task::spawn_blocking(move || {
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, z_red, model);
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let t_voigt = std::time::Instant::now();

@@ -289,6 +289,10 @@ pub struct AppState {
     pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
+    /// Test-only one-shot synchronization gate for deterministically testing client-abort
+    /// cancellation in `ray_cast_handler` without wall-clock races.
+    #[cfg(test)]
+    pub(crate) ray_cast_test_gate: Arc<Mutex<Option<routes_spectra::RayCastTestGate>>>,
 }
 
 impl AppState {
@@ -344,6 +348,8 @@ impl AppState {
             auth_token,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
+            #[cfg(test)]
+            ray_cast_test_gate: Arc::new(Mutex::new(None)),
         }
     }
 
