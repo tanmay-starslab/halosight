@@ -21,7 +21,9 @@ import hdf5_fixture as fx  # noqa: E402
 M_P = 1.67262192369e-24
 K_B = 1.380649e-16
 X_H = 0.76  # primordial hydrogen mass fraction used by TNG/FIRE
-Z_SUN = 0.0127  # TNG solar metallicity (Asplund et al. 2009 as adopted by Pillepich et al. 2018)
+# App-wide solar metallicity convention, applied to every code (Asplund et al. 2009, as adopted by
+# Pillepich et al. 2018 for TNG). FIRE-2 papers normalise to 0.02 instead (Hopkins et al. 2018).
+Z_SUN = 0.0127
 
 
 def _load_bridge():

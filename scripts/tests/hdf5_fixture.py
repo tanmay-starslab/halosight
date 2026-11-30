@@ -7,13 +7,15 @@ Cell i (0..63) sits on a 4x4x4 grid. Every field is a closed-form function of i 
 and Rust tests can recompute the expected physical values by hand:
 
   Coordinates      = 500 + 10 * (i % 4, i // 4 % 4, i // 16)   [ckpc/h]
-  Density          = 1e-6 * (1 + i)                            [1e10 Msun/h / (ckpc/h)^3]
+  Density          = 5e-7 * (1 + i)   [code mass / (ckpc/h)^3; max n_H < 0.1, below eEOS]
   InternalEnergy   = 100 * (1 + i)                             [(km/s)^2]
   ElectronAbundance= 1.0 + 0.01 * i
   Metallicity      = 0.0127 * (1 + i) / 64                     [mass fraction]
   Masses           = 1e-5                                      [1e10 Msun/h]
 
-Header: Redshift = 1, HubbleParam = 0.7, BoxSize = 1000 ckpc/h, Gadget code units.
+Header: Redshift = 1, HubbleParam = 0.7, BoxSize = 1000 ckpc/h. UnitMass_in_g and
+UnitVelocity_in_cm_per_s are deliberately 2x the Gadget defaults, so a bridge that ignored the
+header units would fail the density and temperature checks.
 No Velocities, so the bridge's disk-frame rotation is the identity.
 """
 
@@ -26,8 +28,8 @@ REDSHIFT = 1.0
 HUBBLE = 0.7
 BOX_CKPC_H = 1000.0
 UNIT_LENGTH_CM = 3.085678e21
-UNIT_MASS_G = 1.989e43
-UNIT_VEL_CMS = 1.0e5
+UNIT_MASS_G = 2.0 * 1.989e43
+UNIT_VEL_CMS = 2.0e5
 
 
 def fixture_fields():
@@ -37,7 +39,7 @@ def fixture_fields():
     coords = 500.0 + 10.0 * np.stack([i % 4, (i // 4) % 4, i // 16], axis=1)
     return {
         "Coordinates": coords,
-        "Density": 1e-6 * (1.0 + i),
+        "Density": 5e-7 * (1.0 + i),
         "InternalEnergy": 100.0 * (1.0 + i),
         "ElectronAbundance": 1.0 + 0.01 * i,
         "Metallicity": 0.0127 * (1.0 + i) / N_CELLS,

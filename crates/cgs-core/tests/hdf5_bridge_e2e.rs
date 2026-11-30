@@ -12,10 +12,13 @@ use std::process::Command;
 const M_P: f64 = 1.672_621_923_69e-24;
 const K_B: f64 = 1.380_649e-16;
 const X_H: f64 = 0.76;
-/// TNG solar metallicity (Asplund et al. 2009, as adopted by Pillepich et al. 2018).
+/// App-wide solar metallicity convention, applied to every code (Asplund et al. 2009, as adopted
+/// by Pillepich et al. 2018 for TNG). FIRE-2 papers normalise to 0.02 (Hopkins et al. 2018).
 const Z_SUN: f64 = 0.0127;
 const UNIT_LENGTH_CM: f64 = 3.085_678e21;
-const UNIT_MASS_G: f64 = 1.989e43;
+// Mass and velocity units are 2x the Gadget defaults on purpose (see hdf5_fixture.py).
+const UNIT_MASS_G: f64 = 2.0 * 1.989e43;
+const UNIT_VEL_CMS: f64 = 2.0e5;
 const A: f64 = 0.5; // Redshift = 1
 const H: f64 = 0.7;
 
@@ -88,7 +91,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             "{flavor} cell {i}: d={got_d} want {want_d}"
         );
 
-        let rho_cgs = 1e-6 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
+        let rho_cgs = 5e-7 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
         let nh = rho_cgs * X_H / M_P;
         assert!(
             rel(snap.nh_cm3[i], nh) < 1e-5,
@@ -98,7 +101,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
 
         let xe = 1.0 + 0.01 * fi;
         let mu = 4.0 / (1.0 + 3.0 * X_H + 4.0 * X_H * xe);
-        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * 1e10 * mu * M_P / K_B;
+        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * UNIT_VEL_CMS.powi(2) * mu * M_P / K_B;
         assert!(
             rel(snap.temp_k[i], temp) < 1e-5,
             "{flavor} cell {i}: T={} want {temp}",
@@ -117,6 +120,15 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             "{flavor} cell {i}: ne={}",
             snap.ne_cm3[i]
         );
+
+        if flavor == "fire" {
+            // SmoothingLength = 5 ckpc/h.
+            assert!(
+                rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
+                "{flavor} cell {i}: hsml={}",
+                snap.hsml_kpc[i]
+            );
+        }
     }
 }
 
