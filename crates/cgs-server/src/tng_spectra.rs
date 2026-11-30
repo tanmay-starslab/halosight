@@ -11,6 +11,10 @@
 //! - `POST /api/tng/spectra/load-local` — Inspect, match, or extract from a local SALSA HDF5 file
 //!   via `scripts/tng_spectra_bridge.py` in `spawn_blocking`.
 //! - `GET  /api/tng/spectra/cache` — Inspect cached SALSA spectra and HDF5 files on disk.
+//! - `POST /api/tng/spectra/download-archive` — Bounded async streaming download of a SALSA HDF5
+//!   archive (or `dm`/`frm` integral HDF5) with atomic `.part` -> `.hdf5` commit.
+//! - `GET  /api/tng/spectra/download-archive/{job_id}` — Live progress polling for archive downloads.
+//! - `POST /api/tng/spectra/export-sightlines` — Multi-sightline geometry & column-density CSV/JSON export.
 //!
 //! Security & Reliability Invariants:
 //! - User's TNG API key (`x-tng-api-key` or `api-key` header, or `TNG_API_KEY` env) is NEVER
@@ -19,19 +23,22 @@
 //!   `*.mpcdf.mpg.de`, or loopback in tests). `api-key` is NEVER sent to non-`tng-project.org`
 //!   hosts or signed-token redirects.
 //! - Outbound JSON responses are stream-capped at 16 MiB and bounded by `request_timeout`.
+//! - Archive downloads are stream-capped (2 GiB default, configurable up to 32 GiB), written
+//!   asynchronously via `tokio::fs`, and committed atomically from `.part` to `.hdf5`.
 //! - All blocking filesystem and Python HDF5 bridge subprocess work runs in `tokio::task::spawn_blocking`.
-//! - Every numeric float in API responses is strictly verified finite (no NaN/Inf).
+//! - Every numeric float in API responses and exports is strictly verified finite (no NaN/Inf).
 
 use axum::{
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::io::temet_spectra::{
-    build_abs_spectra_api_path, build_abs_spectra_filename, match_uniform_fullbox_rays,
-    parse_salsa_filename, parse_temet_spectrum_json, salsa_epoch_by_redshift,
-    salsa_epoch_by_tng_snapshot, salsa_instrument_spec, salsa_ion_spec, salsa_registry_catalog,
+    build_abs_spectra_api_path, build_abs_spectra_filename, build_integral_api_path,
+    build_integral_filename, match_uniform_fullbox_rays, parse_salsa_filename,
+    parse_temet_spectrum_json, salsa_epoch_by_redshift, salsa_epoch_by_tng_snapshot,
+    salsa_instrument_spec, salsa_integral_field_spec, salsa_ion_spec, salsa_registry_catalog,
     salsa_sightline_config_spec, salsa_simulation_spec, temet_payload_to_ion_spectra,
     temet_ray_to_cutout_rayspec, CutoutRayGeometry, ParsedSalsaFilename, SalsaEpochSpec,
     SalsaInstrumentSpec, SalsaIntegralFieldSpec, SalsaIonSpec, SalsaSightlineConfigSpec,
@@ -40,16 +47,23 @@ use cgs_core::io::temet_spectra::{
 use cgs_core::ENGINE_VERSION;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 
 use crate::tng_api::{redact_secret, sanitize_api_key, TngApiConfig};
 use crate::{resolve_python_executable, AppState};
 
 /// Maximum allowed upstream JSON response size (16 MiB stream cap).
 pub const MAX_SPECTRUM_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Default byte cap for bulk HDF5 archive downloads (2 GiB).
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Hard ceiling on caller-requested archive byte cap (32 GiB).
+pub const HARD_MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const MAX_TRACKED_ARCHIVE_JOBS: usize = 256;
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_SIGHTLINES_LIMIT: usize = 512;
 const DEFAULT_SIGHTLINES_LIMIT: usize = 32;
@@ -318,6 +332,230 @@ pub struct TngSpectraCacheResponse {
     pub total_bytes: u64,
     pub spectra_entries: Vec<CachedTngSpectrumEntry>,
     pub hdf5_files: Vec<CachedTngHdf5Entry>,
+}
+
+/// Lifecycle state of an asynchronous SALSA HDF5 archive download job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveDownloadStatus {
+    Pending,
+    Downloading,
+    Completed,
+    Failed,
+}
+
+/// Live progress snapshot returned by `POST /api/tng/spectra/download-archive`
+/// and `GET /api/tng/spectra/download-archive/{job_id}`.
+/// Never stores or leaks any TNG API key or signed redirect token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngArchiveDownloadJob {
+    pub job_id: String,
+    pub filename: String,
+    pub sim: String,
+    pub snapshot: Option<u32>,
+    pub redshift: f64,
+    pub z_tag: String,
+    pub config: String,
+    pub instrument: Option<String>,
+    pub ion: Option<String>,
+    pub integral_field: Option<String>,
+    pub status: ArchiveDownloadStatus,
+    pub bytes_downloaded: u64,
+    pub total_bytes: Option<u64>,
+    pub max_bytes: u64,
+    pub cache_hit: bool,
+    pub local_path: Option<String>,
+    pub error: Option<String>,
+    pub created_unix_s: u64,
+    pub updated_unix_s: u64,
+}
+
+/// Request body for `POST /api/tng/spectra/download-archive`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TngSpectraDownloadArchiveRequest {
+    pub sim: String,
+    pub snap: Option<u32>,
+    pub redshift: Option<f64>,
+    pub z_tag: Option<String>,
+    pub config: Option<String>,
+    pub instrument: Option<String>,
+    /// Ion key (e.g. `"MgII"`, `"OVI"`). Required unless `integral_field` is specified.
+    pub ion: Option<String>,
+    /// Optional LOS integral field (`"dm"` or `"frm"`) instead of an absorption spectrum archive.
+    pub integral_field: Option<String>,
+    /// Optional byte cap override (defaults to 2 GiB, max 32 GiB).
+    pub max_bytes: Option<u64>,
+    /// Re-download even if the HDF5 archive already exists in the local TNG spectra cache.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Thread-safe in-memory tracker for bulk SALSA HDF5 archive download jobs.
+#[derive(Clone, Default)]
+pub struct TngArchiveDownloadStore {
+    jobs: Arc<RwLock<HashMap<String, TngArchiveDownloadJob>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+fn unix_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl TngArchiveDownloadStore {
+    pub fn new() -> Self {
+        Self {
+            jobs: Arc::new(RwLock::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn allocate_job_id(&self) -> String {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("tng-arch-{}-{seq}", unix_now_s())
+    }
+
+    pub fn insert(&self, job: TngArchiveDownloadJob) {
+        if let Ok(mut map) = self.jobs.write() {
+            map.insert(job.job_id.clone(), job);
+            if map.len() > MAX_TRACKED_ARCHIVE_JOBS {
+                // Evict oldest terminal jobs first to keep memory bounded.
+                let mut terminal: Vec<(String, u64)> = map
+                    .iter()
+                    .filter(|(_, j)| {
+                        matches!(
+                            j.status,
+                            ArchiveDownloadStatus::Completed | ArchiveDownloadStatus::Failed
+                        )
+                    })
+                    .map(|(k, j)| (k.clone(), j.updated_unix_s))
+                    .collect();
+                terminal.sort_by_key(|(_, ts)| *ts);
+                let to_remove = map.len().saturating_sub(MAX_TRACKED_ARCHIVE_JOBS);
+                for (k, _) in terminal.into_iter().take(to_remove) {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, job_id: &str) -> Option<TngArchiveDownloadJob> {
+        self.jobs.read().ok().and_then(|m| m.get(job_id).cloned())
+    }
+
+    pub fn set_downloading(&self, job_id: &str, total_bytes: Option<u64>) {
+        if let Ok(mut map) = self.jobs.write() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.status = ArchiveDownloadStatus::Downloading;
+                if total_bytes.is_some() {
+                    j.total_bytes = total_bytes;
+                }
+                j.updated_unix_s = unix_now_s();
+            }
+        }
+    }
+
+    pub fn update_progress(&self, job_id: &str, bytes_downloaded: u64) {
+        if let Ok(mut map) = self.jobs.write() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.bytes_downloaded = bytes_downloaded;
+                j.updated_unix_s = unix_now_s();
+            }
+        }
+    }
+
+    pub fn complete(&self, job_id: &str, bytes_downloaded: u64, local_path: String) {
+        if let Ok(mut map) = self.jobs.write() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.status = ArchiveDownloadStatus::Completed;
+                j.bytes_downloaded = bytes_downloaded;
+                if j.total_bytes.is_none() {
+                    j.total_bytes = Some(bytes_downloaded);
+                }
+                j.local_path = Some(local_path);
+                j.error = None;
+                j.updated_unix_s = unix_now_s();
+            }
+        }
+    }
+
+    pub fn fail(&self, job_id: &str, error_msg: String) {
+        if let Ok(mut map) = self.jobs.write() {
+            if let Some(j) = map.get_mut(job_id) {
+                j.status = ArchiveDownloadStatus::Failed;
+                j.error = Some(error_msg);
+                j.updated_unix_s = unix_now_s();
+            }
+        }
+    }
+}
+
+/// Request body for `POST /api/tng/spectra/export-sightlines`.
+///
+/// Either supply `sightlines` directly (pre-matched from `/api/tng/spectra/sightlines`)
+/// OR supply `sim` + `subhalo_pos_ckpc_h` (and optional epoch/config/local_path) to match
+/// and export in a single request.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TngSpectraExportSightlinesRequest {
+    /// Output format: `"csv"` (default) or `"json"`.
+    pub format: Option<String>,
+    /// Optional line filter (e.g. `"MgII_2796"`).
+    pub line_name: Option<String>,
+    /// Pre-matched sightlines to export directly (skips re-matching when provided).
+    pub sightlines: Option<Vec<TngSightlineEntry>>,
+    pub sim: Option<String>,
+    pub snap: Option<u32>,
+    pub redshift: Option<f64>,
+    pub z_tag: Option<String>,
+    pub config: Option<String>,
+    pub instrument: Option<String>,
+    pub ion: Option<String>,
+    pub subhalo_pos_ckpc_h: Option<[f64; 3]>,
+    pub box_size_ckpc_h: Option<f64>,
+    pub little_h: Option<f64>,
+    pub max_b_kpc: Option<f64>,
+    pub limit: Option<usize>,
+    pub cutout_half_extent_kpc: Option<f64>,
+    pub local_path: Option<String>,
+}
+
+/// Per-line aggregate statistics across exported sightlines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SightlineLineSummaryStats {
+    pub line_name: String,
+    pub n_sightlines_with_line: usize,
+    pub ew_rest_a_median: Option<f64>,
+    pub ew_rest_a_mean: Option<f64>,
+    pub log10_n_cm2_median: Option<f64>,
+    pub log10_n_cm2_mean: Option<f64>,
+    pub v90_kms_median: Option<f64>,
+    pub v90_kms_mean: Option<f64>,
+}
+
+/// Multi-sightline summary statistics included in JSON sightline exports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngSightlinesExportSummary {
+    pub total_sightlines: usize,
+    pub min_b_kpc: Option<f64>,
+    pub median_b_kpc: Option<f64>,
+    pub max_b_kpc: Option<f64>,
+    pub per_line: Vec<SightlineLineSummaryStats>,
+}
+
+/// Structured JSON export payload returned by `POST /api/tng/spectra/export-sightlines`
+/// when `format = "json"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngSightlinesExportJson {
+    pub sim: String,
+    pub snapshot: Option<u32>,
+    pub redshift: f64,
+    pub z_tag: String,
+    pub config: String,
+    pub matching_mode: String,
+    pub summary: TngSightlinesExportSummary,
+    pub sightlines: Vec<TngSightlineEntry>,
 }
 
 // ============================================================================
@@ -764,7 +1002,7 @@ fn scan_spectra_cache_blocking(cache_dir: &Path) -> TngSpectraCacheResponse {
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if fname.starts_with('.') && fname.ends_with(".tmp") {
+            if fname.starts_with('.') && (fname.ends_with(".tmp") || fname.ends_with(".part")) {
                 continue;
             }
             let size = meta.len();
@@ -927,14 +1165,14 @@ fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiErr
 }
 
 /// Perform an authenticated GET to the TNG Web API with manual allowlisted redirect
-/// handling, strict `api-key` stripping on cross-host/signed redirects, and a hard
-/// `max_bytes` streaming body cap.
-async fn fetch_tng_json_capped(
+/// handling and strict `api-key` stripping on cross-host or signed-token redirects.
+/// Returns the final 2xx `reqwest::Response` ready for bounded streaming.
+async fn send_tng_get_following_allowlisted_redirects(
     cfg: &TngApiConfig,
     relative_path: &str,
     api_key: Option<&str>,
-    max_bytes: usize,
-) -> Result<String, ApiError> {
+    timeout: Duration,
+) -> Result<reqwest::Response, ApiError> {
     let base = cfg.api_base.trim_end_matches('/');
     let allowed_base = reqwest::Url::parse(base)
         .map_err(|_| ApiError::internal("Invalid configured TNG API base URL"))?;
@@ -945,11 +1183,18 @@ async fn fetch_tng_json_capped(
     } else {
         relative_path
     };
-    let initial_url = format!("{base}{}", if rel.starts_with('/') { rel.to_string() } else { format!("/{rel}") });
+    let initial_url = format!(
+        "{base}{}",
+        if rel.starts_with('/') {
+            rel.to_string()
+        } else {
+            format!("/{rel}")
+        }
+    );
     let mut current = reqwest::Url::parse(&initial_url)
         .map_err(|_| ApiError::bad_request("Failed to construct TNG spectra API URL"))?;
 
-    let client = build_no_redirect_client(cfg.request_timeout)?;
+    let client = build_no_redirect_client(timeout)?;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
         let host = current
@@ -1048,44 +1293,64 @@ async fn fetch_tng_json_capped(
             )));
         }
 
-        // Enforce Content-Length cap before reading body.
-        if let Some(cl) = resp.content_length() {
-            if cl > max_bytes as u64 {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!(
-                        "Upstream TNG SALSA response ({cl} bytes) exceeds {} MiB safety cap",
-                        max_bytes / (1024 * 1024)
-                    ),
-                ));
-            }
-        }
-
-        // Stream chunks with strict byte ceiling.
-        let mut buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| {
-            let clean = redact_secret(&e.to_string(), api_key);
-            ApiError::bad_gateway(format!("Error streaming TNG SALSA response: {clean}"))
-        })? {
-            if buf.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!(
-                        "Upstream TNG SALSA response exceeded {} MiB safety cap",
-                        max_bytes / (1024 * 1024)
-                    ),
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-
-        return String::from_utf8(buf)
-            .map_err(|_| ApiError::bad_gateway("Upstream TNG SALSA response was not valid UTF-8"));
+        return Ok(resp);
     }
 
     Err(ApiError::bad_gateway(
         "IllustrisTNG SALSA API exceeded maximum redirect hops",
     ))
+}
+
+/// Perform an authenticated GET to the TNG Web API with manual allowlisted redirect
+/// handling, strict `api-key` stripping on cross-host/signed redirects, and a hard
+/// `max_bytes` streaming body cap.
+async fn fetch_tng_json_capped(
+    cfg: &TngApiConfig,
+    relative_path: &str,
+    api_key: Option<&str>,
+    max_bytes: usize,
+) -> Result<String, ApiError> {
+    let mut resp = send_tng_get_following_allowlisted_redirects(
+        cfg,
+        relative_path,
+        api_key,
+        cfg.request_timeout,
+    )
+    .await?;
+
+    // Enforce Content-Length cap before reading body.
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Upstream TNG SALSA response ({cl} bytes) exceeds {} MiB safety cap",
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+    }
+
+    // Stream chunks with strict byte ceiling.
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let clean = redact_secret(&e.to_string(), api_key);
+        ApiError::bad_gateway(format!("Error streaming TNG SALSA response: {clean}"))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Upstream TNG SALSA response exceeded {} MiB safety cap",
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(buf)
+        .map_err(|_| ApiError::bad_gateway("Upstream TNG SALSA response was not valid UTF-8"))
 }
 
 // ============================================================================
@@ -2010,6 +2275,14 @@ pub async fn tng_spectra_sightlines_handler(
     State(state): State<AppState>,
     Json(req): Json<TngSpectraSightlinesRequest>,
 ) -> Result<Json<TngSpectraSightlinesResponse>, ApiError> {
+    let response = compute_tng_spectra_sightlines(&state, req).await?;
+    Ok(Json(response))
+}
+
+async fn compute_tng_spectra_sightlines(
+    state: &AppState,
+    req: TngSpectraSightlinesRequest,
+) -> Result<TngSpectraSightlinesResponse, ApiError> {
     let sim = resolve_sim_name(&req.sim)?;
     let (snap, redshift, z_tag) = resolve_epoch(req.snap, req.redshift, req.z_tag.as_deref())?;
     let config = resolve_config_name(&sim, req.config.as_deref())?;
@@ -2040,7 +2313,7 @@ pub async fn tng_spectra_sightlines_handler(
     }
 
     // Check if caller supplied `local_path`, or if a matching HDF5 archive is already cached on disk.
-    let cache_root = tng_spectra_cache_dir(&state);
+    let cache_root = tng_spectra_cache_dir(state);
     let resolved_local_hdf5: Option<PathBuf> = if let Some(lp) = req.local_path.as_deref() {
         let lp_owned = lp.to_string();
         let canonical =
@@ -2177,7 +2450,7 @@ pub async fn tng_spectra_sightlines_handler(
         };
         validate_sightlines_response_finite(&response)
             .map_err(|e| ApiError::bad_gateway(format!("Rejected non-finite sightline data: {e}")))?;
-        return Ok(Json(response));
+        return Ok(response);
     }
 
     // O(1) 4x4 tiled full-box uniform grid matching for `n1000d2-fullbox`.
@@ -2278,7 +2551,7 @@ pub async fn tng_spectra_sightlines_handler(
         };
         validate_sightlines_response_finite(&response)
             .map_err(|e| ApiError::bad_gateway(format!("Rejected non-finite sightline data: {e}")))?;
-        return Ok(Json(response));
+        return Ok(response);
     }
 
     Err(ApiError::bad_request(format!(
@@ -2489,6 +2762,688 @@ pub async fn tng_spectra_cache_handler(
         .await
         .map_err(|e| ApiError::internal(format!("Cache scan task failed: {e}")))?;
     Ok(Json(report))
+}
+
+// ============================================================================
+// 8b. Phase 4: Bulk HDF5 Archive Streaming Download & Multi-Sightline Export
+// ============================================================================
+
+fn validate_archive_filename(filename: &str) -> Result<(), ApiError> {
+    if filename.is_empty()
+        || filename.len() > 200
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(ApiError::bad_request("Invalid archive filename"));
+    }
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".hdf5") && !lower.ends_with(".h5") {
+        return Err(ApiError::bad_request(
+            "Archive filename must end with `.hdf5` or `.h5`",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_job_id(job_id: &str) -> Result<&str, ApiError> {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ApiError::bad_request("Invalid `job_id`"));
+    }
+    Ok(trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_archive_download_job(
+    state: AppState,
+    job_id: String,
+    api_path: String,
+    filename: String,
+    dest_path: PathBuf,
+    api_key: Option<String>,
+    max_bytes: u64,
+) {
+    let fail = |msg: String| {
+        let clean = redact_secret(&msg, api_key.as_deref());
+        state.tng_archive_downloads.fail(&job_id, clean);
+    };
+
+    state.tng_archive_downloads.set_downloading(&job_id, None);
+
+    let mut resp = match send_tng_get_following_allowlisted_redirects(
+        &state.tng_api,
+        &api_path,
+        api_key.as_deref(),
+        state.tng_api.download_timeout,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            fail(e.message);
+            return;
+        }
+    };
+
+    let content_length = resp.content_length();
+    state
+        .tng_archive_downloads
+        .set_downloading(&job_id, content_length);
+
+    if let Some(cl) = content_length {
+        if cl > max_bytes {
+            fail(format!(
+                "Upstream TNG SALSA archive ({cl} bytes) exceeds byte cap ({max_bytes} bytes)"
+            ));
+            return;
+        }
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            fail(format!("Failed to create TNG spectra cache directory: {e}"));
+            return;
+        }
+    }
+
+    let seq = SPECTRA_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_path.with_file_name(format!(
+        ".{filename}.{}.{seq}.part",
+        std::process::id()
+    ));
+
+    let mut file = match tokio::fs::File::create(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            fail(format!("Failed to create temporary `.part` archive file: {e}"));
+            return;
+        }
+    };
+
+    let mut bytes_downloaded: u64 = 0;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let next_total = bytes_downloaded.saturating_add(chunk.len() as u64);
+                if next_total > max_bytes {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    fail(format!(
+                        "Upstream TNG SALSA archive stream exceeded byte cap ({max_bytes} bytes)"
+                    ));
+                    return;
+                }
+                if let Err(e) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    fail(format!("Failed writing archive chunk to disk: {e}"));
+                    return;
+                }
+                bytes_downloaded = next_total;
+                state
+                    .tng_archive_downloads
+                    .update_progress(&job_id, bytes_downloaded);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let clean = redact_secret(&e.to_string(), api_key.as_deref());
+                fail(format!("Error streaming TNG SALSA archive: {clean}"));
+                return;
+            }
+        }
+    }
+
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        fail(format!("Failed flushing archive file: {e}"));
+        return;
+    }
+    if let Err(e) = file.sync_all().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        fail(format!("Failed syncing archive file to disk: {e}"));
+        return;
+    }
+    drop(file);
+
+    if bytes_downloaded == 0 {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        fail("Upstream TNG SALSA archive response was empty (0 bytes)".to_string());
+        return;
+    }
+
+    if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        fail(format!("Failed to commit archive file atomically: {e}"));
+        return;
+    }
+
+    state.tng_archive_downloads.complete(
+        &job_id,
+        bytes_downloaded,
+        dest_path.display().to_string(),
+    );
+    state.invalidate_stats_cache();
+}
+
+/// `POST /api/tng/spectra/download-archive`
+///
+/// Starts a bounded async streaming download of a TNG SALSA HDF5 archive (or companion
+/// `dm`/`frm` LOS integral HDF5) into `<cache_root>/tng-spectra/`, writing atomically
+/// via `.part` -> `.hdf5` without blocking Tokio worker threads. Returns a `job_id`
+/// for polling progress via `GET /api/tng/spectra/download-archive/{job_id}`.
+pub async fn tng_spectra_download_archive_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TngSpectraDownloadArchiveRequest>,
+) -> Result<(StatusCode, Json<TngArchiveDownloadJob>), ApiError> {
+    let sim = resolve_sim_name(&req.sim)?;
+    let (snap, redshift, z_tag) = resolve_epoch(req.snap, req.redshift, req.z_tag.as_deref())?;
+    let config = resolve_config_name(&sim, req.config.as_deref())?;
+
+    let max_bytes = req.max_bytes.unwrap_or(DEFAULT_MAX_ARCHIVE_BYTES);
+    if max_bytes == 0 || max_bytes > HARD_MAX_ARCHIVE_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "`max_bytes` must be in 1..={HARD_MAX_ARCHIVE_BYTES}"
+        )));
+    }
+
+    let (filename, api_path, instrument_opt, ion_opt, integral_opt) =
+        if let Some(raw_field) = req.integral_field.as_deref() {
+            let clean = validate_safe_token(raw_field, "integral_field", false)?;
+            let field = salsa_integral_field_spec(&clean)
+                .map(|s| s.key.to_string())
+                .unwrap_or(clean);
+            let fname = build_integral_filename(&sim, &z_tag, &config, &field);
+            let path = build_integral_api_path(&sim, &z_tag, &config, &field);
+            (fname, path, None, None, Some(field))
+        } else if let Some(raw_ion) = req.ion.as_deref() {
+            let ion = resolve_ion_name(raw_ion)?;
+            let instrument = resolve_instrument_name(req.instrument.as_deref())?;
+            let fname =
+                build_abs_spectra_filename(&sim, &z_tag, &config, &instrument, &ion, "hdf5");
+            let path =
+                build_abs_spectra_api_path(&sim, &z_tag, &config, &instrument, &ion, "hdf5", None);
+            (fname, path, Some(instrument), Some(ion), None)
+        } else {
+            return Err(ApiError::bad_request(
+                "Provide either `ion` (e.g. \"MgII\") or `integral_field` (\"dm\" or \"frm\")",
+            ));
+        };
+
+    validate_archive_filename(&filename)?;
+
+    let cache_dir = tng_spectra_cache_dir(&state);
+    let dest_path = cache_dir.join(&filename);
+    let now = unix_now_s();
+    let job_id = state.tng_archive_downloads.allocate_job_id();
+
+    // Fast path: already cached on disk and caller did not request overwrite.
+    if !req.overwrite {
+        if let Ok(meta) = tokio::fs::metadata(&dest_path).await {
+            if meta.is_file() && meta.len() > 0 {
+                let size = meta.len();
+                let job = TngArchiveDownloadJob {
+                    job_id,
+                    filename,
+                    sim,
+                    snapshot: snap,
+                    redshift,
+                    z_tag,
+                    config,
+                    instrument: instrument_opt,
+                    ion: ion_opt,
+                    integral_field: integral_opt,
+                    status: ArchiveDownloadStatus::Completed,
+                    bytes_downloaded: size,
+                    total_bytes: Some(size),
+                    max_bytes,
+                    cache_hit: true,
+                    local_path: Some(dest_path.display().to_string()),
+                    error: None,
+                    created_unix_s: now,
+                    updated_unix_s: now,
+                };
+                state.tng_archive_downloads.insert(job.clone());
+                return Ok((StatusCode::OK, Json(job)));
+            }
+        }
+    }
+
+    let api_key = resolve_tng_api_key(&headers, &state.tng_api);
+
+    let job = TngArchiveDownloadJob {
+        job_id: job_id.clone(),
+        filename: filename.clone(),
+        sim,
+        snapshot: snap,
+        redshift,
+        z_tag,
+        config,
+        instrument: instrument_opt,
+        ion: ion_opt,
+        integral_field: integral_opt,
+        status: ArchiveDownloadStatus::Pending,
+        bytes_downloaded: 0,
+        total_bytes: None,
+        max_bytes,
+        cache_hit: false,
+        local_path: None,
+        error: None,
+        created_unix_s: now,
+        updated_unix_s: now,
+    };
+    state.tng_archive_downloads.insert(job.clone());
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        run_archive_download_job(
+            state_bg,
+            job_id,
+            api_path,
+            filename,
+            dest_path,
+            api_key,
+            max_bytes,
+        )
+        .await;
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// `GET /api/tng/spectra/download-archive/{job_id}`
+///
+/// Returns live progress (`bytes_downloaded`, `total_bytes`, `status`, `local_path`, `error`)
+/// for an archive download job without ever leaking any `api-key`.
+pub async fn tng_spectra_download_archive_status_handler(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<TngArchiveDownloadJob>, ApiError> {
+    let clean_id = validate_job_id(&job_id)?;
+    let job = state
+        .tng_archive_downloads
+        .get(clean_id)
+        .ok_or_else(|| ApiError::not_found(format!("Archive download job `{clean_id}` not found")))?;
+    Ok(Json(job))
+}
+
+fn validate_sightline_entries_finite(sightlines: &[TngSightlineEntry]) -> Result<(), String> {
+    for s in sightlines {
+        if !s.b_kpc.is_finite()
+            || !s.azimuth_deg.is_finite()
+            || !s.ray_pos_ckpc_h.iter().all(|v| v.is_finite())
+        {
+            return Err(format!("Non-finite float in sightline {}", s.ray_index));
+        }
+        check_cutout_geom_finite(&s.cutout_geometry)?;
+        for (ln, m) in &s.lines {
+            for v in [m.ew_obs_a, m.ew_rest_a, m.n_cm2, m.log10_n_cm2, m.v90_kms]
+                .into_iter()
+                .flatten()
+            {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "Non-finite line metric in sightline {} line `{ln}`",
+                        s.ray_index
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finite_median(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() || !vals.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    let med = if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    };
+    med.is_finite().then_some(med)
+}
+
+fn finite_mean(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() || !vals.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mean = vals.iter().sum::<f64>() / (vals.len() as f64);
+    mean.is_finite().then_some(mean)
+}
+
+fn compute_sightlines_export_summary(
+    sightlines: &[TngSightlineEntry],
+) -> TngSightlinesExportSummary {
+    let mut bs: Vec<f64> = sightlines
+        .iter()
+        .map(|s| s.b_kpc)
+        .filter(|v| v.is_finite())
+        .collect();
+    bs.sort_by(|a, b| a.total_cmp(b));
+    let min_b_kpc = bs.first().copied();
+    let max_b_kpc = bs.last().copied();
+    let median_b_kpc = finite_median(&mut bs);
+
+    #[derive(Default)]
+    struct LineStatsAcc {
+        count: usize,
+        ews: Vec<f64>,
+        logns: Vec<f64>,
+        v90s: Vec<f64>,
+    }
+
+    let mut per_line_acc: BTreeMap<String, LineStatsAcc> = BTreeMap::new();
+    for s in sightlines {
+        for (ln, m) in &s.lines {
+            let entry = per_line_acc.entry(ln.clone()).or_default();
+            entry.count += 1;
+            if let Some(v) = m.ew_rest_a.filter(|x| x.is_finite()) {
+                entry.ews.push(v);
+            }
+            if let Some(v) = m.log10_n_cm2.filter(|x| x.is_finite()) {
+                entry.logns.push(v);
+            }
+            if let Some(v) = m.v90_kms.filter(|x| x.is_finite()) {
+                entry.v90s.push(v);
+            }
+        }
+    }
+
+    let per_line = per_line_acc
+        .into_iter()
+        .map(|(line_name, mut acc)| {
+            let ew_rest_a_mean = finite_mean(&acc.ews);
+            let ew_rest_a_median = finite_median(&mut acc.ews);
+            let log10_n_cm2_mean = finite_mean(&acc.logns);
+            let log10_n_cm2_median = finite_median(&mut acc.logns);
+            let v90_kms_mean = finite_mean(&acc.v90s);
+            let v90_kms_median = finite_median(&mut acc.v90s);
+            SightlineLineSummaryStats {
+                line_name,
+                n_sightlines_with_line: acc.count,
+                ew_rest_a_median,
+                ew_rest_a_mean,
+                log10_n_cm2_median,
+                log10_n_cm2_mean,
+                v90_kms_median,
+                v90_kms_mean,
+            }
+        })
+        .collect();
+
+    TngSightlinesExportSummary {
+        total_sightlines: sightlines.len(),
+        min_b_kpc,
+        median_b_kpc,
+        max_b_kpc,
+        per_line,
+    }
+}
+
+fn validate_export_json_finite(doc: &TngSightlinesExportJson) -> Result<(), String> {
+    if !doc.redshift.is_finite() {
+        return Err("Non-finite `redshift` in export".to_string());
+    }
+    for v in [
+        doc.summary.min_b_kpc,
+        doc.summary.median_b_kpc,
+        doc.summary.max_b_kpc,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !v.is_finite() {
+            return Err("Non-finite impact-parameter summary statistic".to_string());
+        }
+    }
+    for ls in &doc.summary.per_line {
+        for v in [
+            ls.ew_rest_a_median,
+            ls.ew_rest_a_mean,
+            ls.log10_n_cm2_median,
+            ls.log10_n_cm2_mean,
+            ls.v90_kms_median,
+            ls.v90_kms_mean,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !v.is_finite() {
+                return Err(format!(
+                    "Non-finite summary statistic for line `{}`",
+                    ls.line_name
+                ));
+            }
+        }
+    }
+    validate_sightline_entries_finite(&doc.sightlines)
+}
+
+fn csv_escape_field(val: &str) -> String {
+    if val.contains(',') || val.contains('"') || val.contains('\n') || val.contains('\r') {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn fmt_opt_finite(v: Option<f64>) -> Result<String, String> {
+    match v {
+        Some(x) if x.is_finite() => Ok(format!("{x:.6}")),
+        Some(_) => Err("Non-finite float cannot be written to CSV".to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+fn render_sightlines_csv(sightlines: &[TngSightlineEntry]) -> Result<String, String> {
+    validate_sightline_entries_finite(sightlines)?;
+    let mut out = String::from(
+        "ray_index,b_kpc,azimuth_deg,ray_x_ckpc_h,ray_y_ckpc_h,ray_z_ckpc_h,p0_x_kpc,p0_y_kpc,p0_z_kpc,p1_x_kpc,p1_y_kpc,p1_z_kpc,cached,line_name,ew_obs_a,ew_rest_a,n_cm2,log10_n_cm2,v90_kms\n",
+    );
+    for s in sightlines {
+        let p0 = s.cutout_geometry.p0_kpc;
+        let p1 = s.cutout_geometry.p1_kpc;
+        let prefix = format!(
+            "{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{}",
+            s.ray_index,
+            s.b_kpc,
+            s.azimuth_deg,
+            s.ray_pos_ckpc_h[0],
+            s.ray_pos_ckpc_h[1],
+            s.ray_pos_ckpc_h[2],
+            p0[0],
+            p0[1],
+            p0[2],
+            p1[0],
+            p1[1],
+            p1[2],
+            s.cached,
+        );
+        if s.lines.is_empty() {
+            out.push_str(&prefix);
+            out.push_str(",,,,,,\n");
+        } else {
+            for (ln, m) in &s.lines {
+                let ew_obs = fmt_opt_finite(m.ew_obs_a)?;
+                let ew_rest = fmt_opt_finite(m.ew_rest_a)?;
+                let n_cm2 = match m.n_cm2 {
+                    Some(x) if x.is_finite() => format!("{x:.6e}"),
+                    Some(_) => return Err("Non-finite `n_cm2` cannot be written to CSV".to_string()),
+                    None => String::new(),
+                };
+                let log10_n = fmt_opt_finite(m.log10_n_cm2)?;
+                let v90 = fmt_opt_finite(m.v90_kms)?;
+                out.push_str(&prefix);
+                out.push(',');
+                out.push_str(&csv_escape_field(ln));
+                out.push(',');
+                out.push_str(&ew_obs);
+                out.push(',');
+                out.push_str(&ew_rest);
+                out.push(',');
+                out.push_str(&n_cm2);
+                out.push(',');
+                out.push_str(&log10_n);
+                out.push(',');
+                out.push_str(&v90);
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `POST /api/tng/spectra/export-sightlines`
+///
+/// Exports matched sightline geometry and pre-computed column densities / observables
+/// as clean CSV (`format = "csv"`, default) or structured JSON with summary statistics
+/// (`format = "json"`), enforcing strict finite-float checks on every numeric field.
+pub async fn tng_spectra_export_sightlines_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TngSpectraExportSightlinesRequest>,
+) -> Result<Response, ApiError> {
+    let format = req
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+    if format != "csv" && format != "json" {
+        return Err(ApiError::bad_request(
+            "`format` must be either `csv` or `json`",
+        ));
+    }
+
+    let line_filter = req
+        .line_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let (sim, snapshot, redshift, z_tag, config, matching_mode, mut sightlines) =
+        if let Some(entries) = req.sightlines {
+            let sim = match req.sim.as_deref() {
+                Some(s) => resolve_sim_name(s)?,
+                None => "TNG50-1".to_string(),
+            };
+            let (snap, z, zt) = resolve_epoch(req.snap, req.redshift, req.z_tag.as_deref())?;
+            let cfg = resolve_config_name(&sim, req.config.as_deref())?;
+            validate_sightline_entries_finite(&entries).map_err(ApiError::bad_request)?;
+            (sim, snap, z, zt, cfg, "provided".to_string(), entries)
+        } else {
+            let sim = req
+                .sim
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "Provide either `sightlines` or (`sim` and `subhalo_pos_ckpc_h`) to export",
+                    )
+                })?;
+            let sub_pos = req.subhalo_pos_ckpc_h.ok_or_else(|| {
+                ApiError::bad_request(
+                    "Provide either `sightlines` or (`sim` and `subhalo_pos_ckpc_h`) to export",
+                )
+            })?;
+            let matched = compute_tng_spectra_sightlines(
+                &state,
+                TngSpectraSightlinesRequest {
+                    sim,
+                    snap: req.snap,
+                    redshift: req.redshift,
+                    z_tag: req.z_tag,
+                    config: req.config,
+                    instrument: req.instrument,
+                    ion: req.ion,
+                    subhalo_pos_ckpc_h: sub_pos,
+                    box_size_ckpc_h: req.box_size_ckpc_h,
+                    little_h: req.little_h,
+                    max_b_kpc: req.max_b_kpc,
+                    limit: req.limit,
+                    cutout_half_extent_kpc: req.cutout_half_extent_kpc,
+                    local_path: req.local_path,
+                },
+            )
+            .await?;
+            (
+                matched.sim,
+                matched.snapshot,
+                matched.redshift,
+                matched.z_tag,
+                matched.config,
+                matched.matching_mode,
+                matched.sightlines,
+            )
+        };
+
+    if let Some(ref lf) = line_filter {
+        for s in &mut sightlines {
+            s.lines.retain(|k, _| k.eq_ignore_ascii_case(lf));
+        }
+    }
+
+    let safe_sim = validate_safe_token(&sim, "sim", false)?;
+    let safe_z_tag = validate_safe_token(&z_tag, "z_tag", true)?;
+
+    if format == "csv" {
+        let csv_body = render_sightlines_csv(&sightlines)
+            .map_err(|e| ApiError::bad_request(format!("Rejected non-finite sightline data: {e}")))?;
+        let disposition = format!(
+            "attachment; filename=\"tng_salsa_sightlines_{safe_sim}_z{safe_z_tag}.csv\""
+        );
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            csv_body,
+        )
+            .into_response());
+    }
+
+    let summary = compute_sightlines_export_summary(&sightlines);
+    let doc = TngSightlinesExportJson {
+        sim: safe_sim.clone(),
+        snapshot,
+        redshift,
+        z_tag: safe_z_tag.clone(),
+        config,
+        matching_mode,
+        summary,
+        sightlines,
+    };
+    validate_export_json_finite(&doc)
+        .map_err(|e| ApiError::bad_request(format!("Rejected non-finite export data: {e}")))?;
+
+    let json_body = serde_json::to_string_pretty(&doc)
+        .map_err(|e| ApiError::internal(format!("Failed to serialize sightlines export: {e}")))?;
+    let disposition = format!(
+        "attachment; filename=\"tng_salsa_sightlines_{safe_sim}_z{safe_z_tag}.json\""
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        json_body,
+    )
+        .into_response())
 }
 
 // ============================================================================
@@ -3508,6 +4463,600 @@ with h5py.File({:?}, "w") as f:
             "recomputed b_kpc ({b_kpc_3}) should differ from first caller ({b_kpc_1})"
         );
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    async fn poll_archive_job_until_terminal(app: &Router, job_id: &str) -> Value {
+        for _ in 0..200 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/tng/spectra/download-archive/{job_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (st, body) = read_json_body(resp).await;
+            assert_eq!(st, StatusCode::OK, "poll status: {body}");
+            let status = body["status"].as_str().unwrap_or("");
+            if status == "completed" || status == "failed" {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("archive download job `{job_id}` did not finish in time");
+    }
+
+    #[tokio::test]
+    async fn test_download_archive_streaming_progress_atomic_commit_and_cache_hit() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+
+        // Build a synthetic 64 KiB HDF5-like payload with the standard HDF5 magic header.
+        let mut payload = vec![0x89u8, b'H', b'D', b'F', b'\r', b'\n', 0x1a, b'\n'];
+        payload.resize(64 * 1024, 0x42);
+        let payload_arc = Arc::new(payload);
+        let payload_srv = Arc::clone(&payload_arc);
+
+        let mock = Router::new().route(
+            "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.7_n1000d2-fullbox_DESI_MgII.hdf5",
+            get(move |headers: HeaderMap| {
+                let c = Arc::clone(&hits_c);
+                let data = Arc::clone(&payload_srv);
+                async move {
+                    let key = headers
+                        .get("api-key")
+                        .and_then(|v| v.to_str().ok());
+                    if key != Some("test-secret-key") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"detail": "Invalid API key"})),
+                        )
+                            .into_response();
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/x-hdf5"),
+                            (header::CONTENT_LENGTH, "65536"),
+                        ],
+                        (*data).clone(),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        // 1. Start streaming archive download
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/download-archive")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", "test-secret-key")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.7",
+                            "config": "n1000d2-fullbox",
+                            "instrument": "DESI",
+                            "ion": "MgII"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st, start_body) = read_json_body(start_resp).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "start_body: {start_body}");
+        let job_id = start_body["job_id"].as_str().unwrap().to_string();
+        assert!(!job_id.is_empty());
+
+        // 2. Poll progress until completed
+        let done = poll_archive_job_until_terminal(&app, &job_id).await;
+        assert_eq!(done["status"], "completed", "done: {done}");
+        assert_eq!(done["bytes_downloaded"], 65536);
+        assert_eq!(done["total_bytes"], 65536);
+        assert!(done["error"].is_null());
+        let local_path = done["local_path"].as_str().unwrap();
+        assert!(local_path.ends_with(".hdf5"));
+        let disk_bytes = std::fs::read(local_path).unwrap();
+        assert_eq!(disk_bytes, *payload_arc);
+
+        // Verify no leftover `.part` files exist in cache dir.
+        let spectra_dir = cache_dir.join("tng-spectra");
+        for entry in std::fs::read_dir(&spectra_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with(".part"), "leftover part file: {name}");
+        }
+
+        // Verify GET /api/tng/spectra/cache reports the downloaded HDF5 archive.
+        let cache_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/tng/spectra/cache")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (cst, cbody) = read_json_body(cache_resp).await;
+        assert_eq!(cst, StatusCode::OK);
+        assert_eq!(cbody["hdf5_files"].as_array().unwrap().len(), 1);
+        assert_eq!(cbody["hdf5_files"][0]["size_bytes"], 65536);
+
+        // 3. Second request without overwrite hits local cache immediately (no upstream hit)
+        let second_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/download-archive")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.7",
+                            "config": "n1000d2-fullbox",
+                            "instrument": "DESI",
+                            "ion": "MgII"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st2, body2) = read_json_body(second_resp).await;
+        assert_eq!(st2, StatusCode::OK, "cache hit: {body2}");
+        assert_eq!(body2["cache_hit"], true);
+        assert_eq!(body2["status"], "completed");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 4. Unknown job_id returns 404
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/tng/spectra/download-archive/nonexistent-job-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_download_archive_byte_cap_rejection_content_length_and_streaming() {
+        // Case A: Content-Length header exceeds `max_bytes`.
+        let mock_cl = Router::new().route(
+            "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_OVI.hdf5",
+            get(|| async {
+                let data = vec![0x55u8; 4096];
+                (StatusCode::OK, [(header::CONTENT_LENGTH, "4096")], data)
+            }),
+        );
+        let listener_cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cl = listener_cl.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_cl, mock_cl).await;
+        });
+
+        let (app_cl, cache_dir_cl) = make_test_app(format!("http://{addr_cl}/api"));
+        let resp_a = app_cl
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/download-archive")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.0",
+                            "instrument": "idealized",
+                            "ion": "OVI",
+                            "max_bytes": 1024
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st_a, body_a) = read_json_body(resp_a).await;
+        assert_eq!(st_a, StatusCode::ACCEPTED);
+        let done_a =
+            poll_archive_job_until_terminal(&app_cl, body_a["job_id"].as_str().unwrap()).await;
+        assert_eq!(done_a["status"], "failed", "done_a: {done_a}");
+        assert!(done_a["error"].as_str().unwrap().contains("byte cap"));
+        assert!(done_a["local_path"].is_null());
+
+        // Case B: Raw HTTP/1.1 Transfer-Encoding: chunked (no Content-Length) exceeding `max_bytes`.
+        let listener_chunked = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_chunked = listener_chunked.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Ok((mut sock, _)) = listener_chunked.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let chunk = vec![0x22u8; 600];
+                let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                for _ in 0..3 {
+                    if sock.write_all(chunk_hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let (app_b, cache_dir_b) = make_test_app(format!("http://{addr_chunked}/api"));
+        let resp_b = app_b
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/download-archive")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.0",
+                            "instrument": "idealized",
+                            "ion": "CIV",
+                            "max_bytes": 1024
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st_b, body_b) = read_json_body(resp_b).await;
+        assert_eq!(st_b, StatusCode::ACCEPTED);
+        let done_b =
+            poll_archive_job_until_terminal(&app_b, body_b["job_id"].as_str().unwrap()).await;
+        assert_eq!(done_b["status"], "failed", "done_b: {done_b}");
+        assert!(done_b["error"].as_str().unwrap().contains("byte cap"));
+        assert!(done_b["local_path"].is_null());
+
+        // Verify neither `.hdf5` nor `.part` files remain on disk in either cache dir.
+        for dir in [&cache_dir_cl, &cache_dir_b] {
+            let spectra_dir = dir.join("tng-spectra");
+            if spectra_dir.exists() {
+                let leftover: Vec<_> = std::fs::read_dir(&spectra_dir)
+                    .unwrap()
+                    .flatten()
+                    .collect();
+                assert!(
+                    leftover.is_empty(),
+                    "expected no files left after byte-cap rejection, found {leftover:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_archive_redirect_strips_api_key_and_blocks_non_allowlisted() {
+        let secret_key = "super-secret-archive-key-999";
+        let target_saw_key = Arc::new(AtomicUsize::new(0));
+        let target_saw_key_c = Arc::clone(&target_saw_key);
+
+        // Secondary loopback server simulating a signed MPCDF/CDN redirect target.
+        let target_app = Router::new().route(
+            "/signed/archive.hdf5",
+            get(move |headers: HeaderMap| {
+                let saw = Arc::clone(&target_saw_key_c);
+                async move {
+                    if headers.contains_key("api-key") {
+                        saw.fetch_add(1, Ordering::SeqCst);
+                        return (StatusCode::BAD_REQUEST, "api-key leaked!").into_response();
+                    }
+                    (StatusCode::OK, vec![0x89u8, b'H', b'D', b'F', 1, 2, 3, 4]).into_response()
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let redirect_good = format!("http://{target_addr}/signed/archive.hdf5?token=signedtok123");
+        let primary_app = Router::new()
+            .route(
+                "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_HI.hdf5",
+                get(move |headers: HeaderMap| {
+                    let loc = redirect_good.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("api-key").and_then(|v| v.to_str().ok()),
+                            Some(secret_key)
+                        );
+                        (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_FeII.hdf5",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "https://evil.example.com/steal.hdf5")],
+                    )
+                        .into_response()
+                }),
+            );
+
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(primary_listener, primary_app).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{primary_addr}/api"));
+
+        // 1. Signed cross-origin loopback redirect: must strip `api-key` and succeed.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/download-archive")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", secret_key)
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.0",
+                            "instrument": "idealized",
+                            "ion": "HI"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st1, b1) = read_json_body(r1).await;
+        assert_eq!(st1, StatusCode::ACCEPTED);
+        let done1 = poll_archive_job_until_terminal(&app, b1["job_id"].as_str().unwrap()).await;
+        assert_eq!(done1["status"], "completed", "done1: {done1}");
+        assert_eq!(done1["bytes_downloaded"], 8);
+        assert_eq!(target_saw_key.load(Ordering::SeqCst), 0);
+
+        // 2. Non-allowlisted redirect: must fail and NEVER leak `api-key`.
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/download-archive")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", secret_key)
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.0",
+                            "instrument": "idealized",
+                            "ion": "FeII"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st2, b2) = read_json_body(r2).await;
+        assert_eq!(st2, StatusCode::ACCEPTED);
+        let done2 = poll_archive_job_until_terminal(&app, b2["job_id"].as_str().unwrap()).await;
+        assert_eq!(done2["status"], "failed", "done2: {done2}");
+        let err_str = done2["error"].as_str().unwrap();
+        assert!(err_str.contains("non-allowlisted"));
+        assert!(!err_str.contains(secret_key));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_export_sightlines_csv_and_json_and_finite_float_checks() {
+        let (mock_base, _counters) = spawn_mock_tng_server().await;
+        let (app, cache_dir) = make_test_app(mock_base);
+
+        // First fetch & cache the nearest sightline around subhalo [17500, 17500, 17500]
+        // so that sightline matching enriches it with precomputed MgII_2796 metrics.
+        let fetch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", "test-secret-key")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.7",
+                            "config": "n1000d2-fullbox",
+                            "instrument": "DESI",
+                            "ion": "MgII",
+                            "index": "nearest",
+                            "subhalo_pos_ckpc_h": [17500.0, 17500.0, 17500.0],
+                            "max_b_kpc": 100.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (fst, fbody) = read_json_body(fetch_resp).await;
+        assert_eq!(fst, StatusCode::OK, "fetch failed: {fbody}");
+
+        // 1. Export as CSV
+        let csv_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/export-sightlines")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "format": "csv",
+                            "sim": "TNG50-1",
+                            "z_tag": "0.7",
+                            "config": "n1000d2-fullbox",
+                            "instrument": "DESI",
+                            "ion": "MgII",
+                            "subhalo_pos_ckpc_h": [17500.0, 17500.0, 17500.0],
+                            "max_b_kpc": 80.0,
+                            "limit": 8
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let ct = csv_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(ct.starts_with("text/csv"), "ct: {ct}");
+        let disp = csv_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(disp.contains("tng_salsa_sightlines_TNG50-1_z0.7.csv"));
+        let csv_bytes = csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert!(lines.len() >= 2, "expected header + rows, got: {csv_text}");
+        assert_eq!(
+            lines[0],
+            "ray_index,b_kpc,azimuth_deg,ray_x_ckpc_h,ray_y_ckpc_h,ray_z_ckpc_h,p0_x_kpc,p0_y_kpc,p0_z_kpc,p1_x_kpc,p1_y_kpc,p1_z_kpc,cached,line_name,ew_obs_a,ew_rest_a,n_cm2,log10_n_cm2,v90_kms"
+        );
+        assert!(
+            csv_text.contains("MgII_2796"),
+            "expected MgII_2796 row in CSV: {csv_text}"
+        );
+        assert!(!csv_text.contains("NaN") && !csv_text.contains("inf"));
+
+        // 2. Export as JSON with summary stats
+        let json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/export-sightlines")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "format": "json",
+                            "sim": "TNG50-1",
+                            "z_tag": "0.7",
+                            "config": "n1000d2-fullbox",
+                            "instrument": "DESI",
+                            "ion": "MgII",
+                            "subhalo_pos_ckpc_h": [17500.0, 17500.0, 17500.0],
+                            "max_b_kpc": 80.0,
+                            "limit": 8
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (jst, jbody) = read_json_body(json_resp).await;
+        assert_eq!(jst, StatusCode::OK, "json export: {jbody}");
+        assert!(jbody["summary"]["total_sightlines"].as_u64().unwrap() >= 1);
+        assert!(jbody["summary"]["min_b_kpc"].as_f64().unwrap().is_finite());
+        assert!(jbody["summary"]["median_b_kpc"].as_f64().unwrap().is_finite());
+        assert!(jbody["summary"]["max_b_kpc"].as_f64().unwrap().is_finite());
+        let per_line = jbody["summary"]["per_line"].as_array().unwrap();
+        assert_eq!(per_line.len(), 1);
+        assert_eq!(per_line[0]["line_name"], "MgII_2796");
+        assert!(per_line[0]["log10_n_cm2_median"].as_f64().unwrap().is_finite());
+        assert!(per_line[0]["ew_rest_a_median"].as_f64().unwrap().is_finite());
+
+        // 3. Invalid format returns 400
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/export-sightlines")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "format": "xml",
+                            "sightlines": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Direct finite-float guard check (rejects NaN / Infinity)
+        let mut bad_entry: TngSightlineEntry =
+            serde_json::from_value(jbody["sightlines"][0].clone()).unwrap();
+        bad_entry.b_kpc = f64::NAN;
+        assert!(render_sightlines_csv(&[bad_entry.clone()]).is_err());
+        bad_entry.b_kpc = 10.0;
+        bad_entry.lines.insert(
+            "OVI_1032".to_string(),
+            SightlineLineMetrics {
+                ew_obs_a: Some(f64::INFINITY),
+                ew_rest_a: Some(0.2),
+                n_cm2: Some(1e14),
+                log10_n_cm2: Some(14.0),
+                v90_kms: Some(50.0),
+            },
+        );
+        assert!(render_sightlines_csv(&[bad_entry]).is_err());
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
