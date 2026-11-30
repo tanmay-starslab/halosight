@@ -30,7 +30,6 @@ pub const CGS1_FLAG_STAR_KINEMATICS: u32 = 1 << 4;
 /// CGS1 v3 optional block bitmask: `PartType5` supermassive black hole particles.
 pub const CGS1_FLAG_BLACK_HOLES: u32 = 1 << 5;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
-pub const EEOS_XHI_THRESHOLD: f32 = 1.0e-2;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
 
 #[derive(Debug, Error)]
@@ -375,12 +374,14 @@ impl GasSnapshot {
     }
 
     /// Apply Springel & Hernquist (2003) effective equation of state (eEOS) cold-phase reconstruction:
-    /// any dense/star-forming or neutral-rich gas cell with `n_H >= 0.10 cm^-3` or `x_HI >= 1e-2`
-    /// is assigned cold-phase temperature `T_cold = 10^3 K`.
+    /// star-forming gas cells (`n_H >= 0.10 cm^-3`, and `SFR > 0` when the snapshot carries
+    /// per-cell SFR) are assigned cold-phase temperature `T_cold = 10^3 K`. Non-star-forming gas
+    /// keeps its simulated temperature whatever its neutral fraction.
     pub fn apply_eeos_cold_phase(&mut self) -> usize {
+        let has_sfr = self.has_sfr();
         let mut count = 0usize;
         for i in 0..self.len() {
-            if self.nh_cm3[i] >= EEOS_NH_THRESHOLD_CM3 || self.x_hi[i] >= EEOS_XHI_THRESHOLD {
+            if self.nh_cm3[i] >= EEOS_NH_THRESHOLD_CM3 && (!has_sfr || self.sfr_msun_yr[i] > 0.0) {
                 if self.temp_k[i] > EEOS_TCOLD_K {
                     self.temp_k[i] = EEOS_TCOLD_K;
                 }
@@ -1832,7 +1833,7 @@ mod tests {
         let reconstructed = snap.apply_eeos_cold_phase();
         assert!(reconstructed > 100, "Expected ISM disk cells to trigger eEOS");
         for i in 0..snap.len() {
-            if snap.nh_cm3[i] >= EEOS_NH_THRESHOLD_CM3 || snap.x_hi[i] >= EEOS_XHI_THRESHOLD {
+            if snap.nh_cm3[i] >= EEOS_NH_THRESHOLD_CM3 && snap.sfr_msun_yr[i] > 0.0 {
                 assert!(
                     snap.temp_k[i] <= EEOS_TCOLD_K + 1e-3,
                     "eEOS cell {i} should have T <= 1000 K, got {}",
@@ -1840,6 +1841,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_eeos_cold_phase_skips_non_star_forming_gas() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 42);
+        // 0: cool neutral CGM cloud, 1: dense non-star-forming, 2: star-forming, 3: diffuse hot halo
+        snap.nh_cm3[..4].copy_from_slice(&[1e-3, 0.5, 0.5, 1e-4]);
+        snap.x_hi[..4].copy_from_slice(&[0.3, 0.9, 0.9, 1e-6]);
+        snap.temp_k[..4].copy_from_slice(&[1.5e4, 2.0e4, 1.0e4, 2.0e6]);
+        snap.sfr_msun_yr[..4].copy_from_slice(&[0.0, 0.0, 1e-3, 0.0]);
+        assert_eq!(snap.apply_eeos_cold_phase(), 1);
+        assert_eq!(snap.temp_k[..4], [1.5e4, 2.0e4, EEOS_TCOLD_K, 2.0e6]);
+
+        // Without a per-cell SFR field the density threshold alone marks star-forming gas.
+        snap.sfr_msun_yr.clear();
+        snap.temp_k[1] = 2.0e4;
+        assert_eq!(snap.apply_eeos_cold_phase(), 2);
+        assert_eq!(snap.temp_k[..4], [1.5e4, EEOS_TCOLD_K, EEOS_TCOLD_K, 2.0e6]);
     }
 
     #[test]
