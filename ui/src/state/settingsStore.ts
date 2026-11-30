@@ -141,14 +141,38 @@ const AI_SESSION_OPT_IN_STORAGE = 'cgs_ai_session_opt_in';
 let memoryAiApiKey = '';
 let aiKeyHydrated = false;
 
+/**
+ * Validate a BYO-AI API key: trims leading/trailing whitespace, then rejects
+ * embedded CR/LF, whitespace, or ASCII control/non-printable characters to
+ * prevent HTTP header injection.
+ */
+export function sanitizeAiApiKey(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) {
+      return '';
+    }
+  }
+  return trimmed;
+}
+
 function hydrateAiSessionKeyOnce(): void {
   if (aiKeyHydrated) return;
   aiKeyHydrated = true;
   if (!isAiSessionStorageOptIn()) return;
   try {
     const raw = sessionStorage.getItem(AI_SESSION_KEY_STORAGE);
-    if (raw && raw.trim()) {
-      memoryAiApiKey = raw.trim();
+    if (raw) {
+      const cleaned = sanitizeAiApiKey(raw);
+      memoryAiApiKey = cleaned;
+      if (!cleaned) {
+        sessionStorage.removeItem(AI_SESSION_KEY_STORAGE);
+      } else if (cleaned !== raw) {
+        sessionStorage.setItem(AI_SESSION_KEY_STORAGE, cleaned);
+      }
     }
   } catch {
     // sessionStorage unavailable
@@ -184,7 +208,7 @@ export function getAiSessionApiKey(): string | undefined {
 
 export function setAiSessionApiKey(raw: string, optInSessionStorage?: boolean): boolean {
   hydrateAiSessionKeyOnce();
-  const cleaned = raw.trim();
+  const cleaned = sanitizeAiApiKey(raw);
   memoryAiApiKey = cleaned;
   const optIn =
     optInSessionStorage !== undefined ? optInSessionStorage : isAiSessionStorageOptIn();
@@ -376,6 +400,9 @@ export function sanitizeBaseUrl(v: unknown, fallback: string): string {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return fallback;
+    }
+    if (parsed.username || parsed.password) {
       return fallback;
     }
     return parsed.toString().replace(/\/+$/, '');

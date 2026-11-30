@@ -9,6 +9,7 @@ import {
   getAiSessionApiKey,
   getDefaultSettings,
   isAiSessionStorageOptIn,
+  sanitizeAiApiKey,
   sanitizeBaseUrl,
   sanitizeSettingsPatch,
   setAiSessionApiKey,
@@ -219,14 +220,83 @@ describe('settingsStore', () => {
     }
   });
 
-  it('SettingsModal includes all 6 Orca-style categories, instant search, and zero dot separators', () => {
+  it('rejects embedded credentials in sanitizeBaseUrl and control/CRLF chars in setAiSessionApiKey', () => {
+    assert.equal(sanitizeBaseUrl('https://user:pass@api.openai.com/v1', 'fallback'), 'fallback');
+    assert.equal(sanitizeBaseUrl('https://user@api.openai.com/v1', 'fallback'), 'fallback');
+    assert.equal(sanitizeBaseUrl('https://:secret@api.openai.com/v1', 'fallback'), 'fallback');
+    assert.equal(sanitizeBaseUrl('http://admin:1234@localhost:11434/v1', 'fallback'), 'fallback');
+
+    const patchWithCreds = sanitizeSettingsPatch({
+      aiProvider: 'openai',
+      aiBaseUrl: 'https://user:pass@evil.example/v1',
+    });
+    assert.equal(patchWithCreds.aiBaseUrl, AI_PROVIDER_DEFAULTS.openai.baseUrl);
+
+    const env = installFakeDom();
+    try {
+      clearAiSessionApiKey();
+      assert.equal(sanitizeAiApiKey('  sk-valid-key-123\n'), 'sk-valid-key-123');
+      assert.equal(sanitizeAiApiKey('sk-evil\r\nX-Injected: 1'), '');
+      assert.equal(sanitizeAiApiKey('sk-evil\nline2'), '');
+      assert.equal(sanitizeAiApiKey('sk-evil\x00nul'), '');
+      assert.equal(sanitizeAiApiKey('sk-evil\x1b[31m'), '');
+      assert.equal(sanitizeAiApiKey('sk-evil\x7fdel'), '');
+      assert.equal(sanitizeAiApiKey('sk-has space'), '');
+
+      assert.equal(setAiSessionApiKey('sk-valid-key-123\n', true), true);
+      assert.equal(getAiSessionApiKey(), 'sk-valid-key-123');
+      assert.equal(env.session.getItem('cgs_ai_session_api_key'), 'sk-valid-key-123');
+
+      assert.equal(setAiSessionApiKey('sk-evil\r\nX-Header: injected', true), false);
+      assert.equal(getAiSessionApiKey(), undefined);
+      assert.equal(env.session.getItem('cgs_ai_session_api_key'), null);
+
+      assert.equal(setAiSessionApiKey('sk-ctrl\x07bell', true), false);
+      assert.equal(getAiSessionApiKey(), undefined);
+    } finally {
+      clearAiSessionApiKey();
+      env.restore();
+    }
+  });
+
+  it('SettingsModal includes all 6 Orca-style categories, WCAG 2.2 AA ARIA wiring, instant search, and zero dot separators', () => {
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+
     for (const cat of ['appearance', 'rendering', 'spectra', 'data_hpc', 'ai_providers', 'shortcuts']) {
       assert.ok(modalSrc.includes(`data-settings-nav="${cat}"`), `Missing nav tab ${cat}`);
       assert.ok(modalSrc.includes(`data-settings-pane="${cat}"`), `Missing pane ${cat}`);
+      assert.ok(
+        modalSrc.includes(`id="cgs-settings-tab-${cat}"`),
+        `Missing tab id for ${cat}`,
+      );
+      assert.ok(
+        modalSrc.includes(`aria-controls="cgs-settings-panel-${cat}"`),
+        `Missing aria-controls for ${cat}`,
+      );
+      assert.ok(
+        modalSrc.includes(`id="cgs-settings-panel-${cat}"`),
+        `Missing panel id for ${cat}`,
+      );
+      assert.ok(
+        modalSrc.includes(`aria-labelledby="cgs-settings-tab-${cat}"`),
+        `Missing aria-labelledby for ${cat}`,
+      );
     }
+    assert.ok(modalSrc.includes("btn.setAttribute('tabindex', isCurrentTab ? '0' : '-1')"), 'Missing roving tabindex update');
+    assert.ok(
+      modalSrc.includes('data-slot="settings-search-count" role="status" aria-live="polite" aria-atomic="true"'),
+      'Missing aria-live polite/atomic on search count',
+    );
+    assert.ok(
+      modalSrc.includes('data-slot="settings-search-empty" role="status" aria-live="polite" aria-atomic="true"'),
+      'Missing aria-live polite/atomic on search empty state',
+    );
     assert.ok(modalSrc.includes('data-slot="settings-search"'), 'Missing instant settings search');
     assert.ok(!modalSrc.includes('\u00b7'), 'SettingsModal must not contain middle-dot separators');
     assert.ok(!modalSrc.includes('\u2022'), 'SettingsModal must not contain bullet dot separators');
+
+    assert.ok(cssSrc.includes('var(--cgs-font-scale'), 'studio.css must wire var(--cgs-font-scale)');
+    assert.ok(cssSrc.includes('264px'), 'studio.css must widen settings sidebar rail to at least 264px');
   });
 });

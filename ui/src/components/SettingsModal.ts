@@ -247,9 +247,11 @@ export class SettingsModal {
     const isSearching = q.length > 0;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-settings-nav]').forEach((btn) => {
-      const isActive = !isSearching && btn.dataset.settingsNav === this.activeTab;
+      const isCurrentTab = btn.dataset.settingsNav === this.activeTab;
+      const isActive = !isSearching && isCurrentTab;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-selected', String(isActive));
+      btn.setAttribute('tabindex', isCurrentTab ? '0' : '-1');
     });
 
     const banner = this.el.querySelector<HTMLElement>('[data-slot="settings-search-banner"]');
@@ -366,27 +368,27 @@ export class SettingsModal {
             </div>
 
             <nav class="settings-nav-list" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
-              <button type="button" class="settings-nav-btn active" role="tab" aria-selected="true" data-settings-nav="appearance">
+              <button type="button" id="cgs-settings-tab-appearance" class="settings-nav-btn active" role="tab" aria-selected="true" aria-controls="cgs-settings-panel-appearance" tabindex="0" data-settings-nav="appearance">
                 <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sun', 14)}</span>
                 <span class="settings-nav-label">Appearance &amp; Workspace</span>
               </button>
-              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="rendering">
+              <button type="button" id="cgs-settings-tab-rendering" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-rendering" tabindex="-1" data-settings-nav="rendering">
                 <span class="settings-nav-icon" aria-hidden="true">${iconSvg('hex', 14)}</span>
                 <span class="settings-nav-label">3D &amp; GPU Rendering</span>
               </button>
-              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="spectra">
+              <button type="button" id="cgs-settings-tab-spectra" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-spectra" tabindex="-1" data-settings-nav="spectra">
                 <span class="settings-nav-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
                 <span class="settings-nav-label">Spectra &amp; Physics</span>
               </button>
-              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="data_hpc">
+              <button type="button" id="cgs-settings-tab-data_hpc" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-data_hpc" tabindex="-1" data-settings-nav="data_hpc">
                 <span class="settings-nav-icon" aria-hidden="true">${iconSvg('server-cluster', 14)}</span>
                 <span class="settings-nav-label">Data, Cache &amp; HPC</span>
               </button>
-              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="ai_providers">
+              <button type="button" id="cgs-settings-tab-ai_providers" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-ai_providers" tabindex="-1" data-settings-nav="ai_providers">
                 <span class="settings-nav-icon" aria-hidden="true">${iconSvg('ask', 14)}</span>
                 <span class="settings-nav-label">AI &amp; Agent Providers</span>
               </button>
-              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="shortcuts">
+              <button type="button" id="cgs-settings-tab-shortcuts" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-shortcuts" tabindex="-1" data-settings-nav="shortcuts">
                 <span class="settings-nav-icon" aria-hidden="true">${iconSvg('terminal', 14)}</span>
                 <span class="settings-nav-label">Keyboard Shortcuts</span>
               </button>
@@ -399,15 +401,15 @@ export class SettingsModal {
 
           <div class="settings-content">
             <div class="settings-search-banner" data-slot="settings-search-banner" hidden>
-              <span class="settings-search-count" data-slot="settings-search-count">0 matching settings</span>
+              <span class="settings-search-count" data-slot="settings-search-count" role="status" aria-live="polite" aria-atomic="true">0 matching settings</span>
               <button type="button" class="mini-pill-btn" data-action="clear-search-banner">Clear Search</button>
             </div>
-            <div class="settings-search-empty" data-slot="settings-search-empty" hidden>
+            <div class="settings-search-empty" data-slot="settings-search-empty" role="status" aria-live="polite" aria-atomic="true" hidden>
               No settings match your filter.
             </div>
 
             <!-- 1. Appearance & Workspace -->
-            <section class="settings-pane" data-settings-pane="appearance" role="tabpanel" aria-label="Appearance and Workspace">
+            <section id="cgs-settings-panel-appearance" class="settings-pane" data-settings-pane="appearance" role="tabpanel" aria-labelledby="cgs-settings-tab-appearance">
               <div class="settings-pane-head">
                 <h3 class="settings-pane-title">Appearance &amp; Workspace</h3>
                 <p class="settings-pane-desc">Theme, layout balance, typography, motion, audio, and tooltips.</p>
@@ -653,7 +655,7 @@ export class SettingsModal {
             </section>
 
             <!-- 2. 3D & GPU Rendering -->
-            <section class="settings-pane" data-settings-pane="rendering" role="tabpanel" aria-label="3D and GPU Rendering" hidden>
+            <section id="cgs-settings-panel-rendering" class="settings-pane" data-settings-pane="rendering" role="tabpanel" aria-labelledby="cgs-settings-tab-rendering" hidden>
               <div class="settings-pane-head">
                 <h3 class="settings-pane-title">3D &amp; GPU Rendering</h3>
                 <p class="settings-pane-desc">Volumetric backend, SVO memory budget, frame pacing, and camera defaults.</p>
@@ -728,7 +730,7 @@ export class SettingsModal {
             </section>
 
             <!-- 3. Spectra & Physics -->
-            <section class="settings-pane" data-settings-pane="spectra" role="tabpanel" aria-label="Spectra and Physics" hidden>
+            <section id="cgs-settings-panel-spectra" class="settings-pane" data-settings-pane="spectra" role="tabpanel" aria-labelledby="cgs-settings-tab-spectra" hidden>
               <div class="settings-pane-head">
                 <h3 class="settings-pane-title">Spectra &amp; Physics</h3>
                 <p class="settings-pane-desc">Default spectrograph, LSF kernel, velocity frame, ionization table, and cosmology.</p>
@@ -813,7 +815,7 @@ export class SettingsModal {
             </section>
 
             <!-- 4. Data, Cache & HPC -->
-            <section class="settings-pane" data-settings-pane="data_hpc" role="tabpanel" aria-label="Data, Cache and HPC" hidden>
+            <section id="cgs-settings-panel-data_hpc" class="settings-pane" data-settings-pane="data_hpc" role="tabpanel" aria-labelledby="cgs-settings-tab-data_hpc" hidden>
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
                   <h3 class="settings-pane-title">Data, Cache &amp; HPC</h3>
@@ -933,7 +935,7 @@ export class SettingsModal {
             </section>
 
             <!-- 5. AI & Agent Providers -->
-            <section class="settings-pane" data-settings-pane="ai_providers" role="tabpanel" aria-label="AI and Agent Providers" hidden>
+            <section id="cgs-settings-panel-ai_providers" class="settings-pane" data-settings-pane="ai_providers" role="tabpanel" aria-labelledby="cgs-settings-tab-ai_providers" hidden>
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
                   <h3 class="settings-pane-title">AI &amp; Agent Providers</h3>
@@ -1055,7 +1057,7 @@ export class SettingsModal {
             </section>
 
             <!-- 6. Keyboard Shortcuts -->
-            <section class="settings-pane" data-settings-pane="shortcuts" role="tabpanel" aria-label="Keyboard Shortcuts" hidden>
+            <section id="cgs-settings-panel-shortcuts" class="settings-pane" data-settings-pane="shortcuts" role="tabpanel" aria-labelledby="cgs-settings-tab-shortcuts" hidden>
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
                   <h3 class="settings-pane-title">Keyboard Shortcuts</h3>
