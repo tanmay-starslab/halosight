@@ -7523,6 +7523,8 @@ export class SpectraPane {
         const mapDiffY = (df: number) =>
           plotY + (1 - (Math.max(-diffLim, Math.min(diffLim, df)) + diffLim) / (2 * diffLim)) * plotH;
         const yZeroDiff = mapDiffY(0);
+        // Per resolution element on purpose: the difference is between noise-free models, so the
+        // envelope marks a 3 sigma difference resolvable per resel, not the per-pixel scatter.
         const sigma3 = Math.min(0.45, (3.0 * Math.SQRT2) / Math.max(2, c.snr));
 
         ctx.save();

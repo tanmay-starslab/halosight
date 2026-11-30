@@ -4578,6 +4578,7 @@ export class IonZoomModal {
 
   private extractComponentsForSpec(spec: IonSpectrum): ThermalComponentInput[] {
     if (!this.context) return [];
+    // Heuristic error scale; uses the S/N per resolution element directly.
     const snr = Math.max(5, this.context.state.spectraControls.snr || 25);
     const estErr = (b: number): number => Math.max(0.6, (b / snr) * 1.6);
 
@@ -4624,6 +4625,7 @@ export class IonZoomModal {
       const c = this.context.state.spectraControls;
       const rBand = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
       const sigLsf = (C_KMS / Math.max(300, rBand)) * FWHM_TO_SIGMA;
+      // Heuristic threshold on the model flux (noise-free when available); uses S/N per resel directly.
       const minDepth = Math.max(0.08, 3.0 / snr);
 
       const peaks: Array<{ idx: number; depth: number }> = [];
