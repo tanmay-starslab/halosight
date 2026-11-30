@@ -2203,6 +2203,7 @@ import {
   isWebGpuAvailable,
   WebGpuRaymarchEngine,
   createWebGpuOverlayController,
+  extractWebGpuCameraState,
 } from "/portals/cgm/js/webgpu_engine.js";
 
 const qs = new URLSearchParams(location.search);
@@ -8489,23 +8490,7 @@ window.addEventListener("message", (ev) => {
 
   const getWebGpuCameraState = () => {
     const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
-    const cam = viewer?.camera;
-    if (cam && cam.position) {
-      const cx = (Number(cam.position.x) || 0) / domHalf;
-      const cy = (Number(cam.position.y) || 0) / domHalf;
-      const cz = (Number(cam.position.z) || domHalf * 2.7) / domHalf;
-      const tgt = viewer?.controls?.target;
-      const tx = tgt ? (Number(tgt.x) || 0) / domHalf : 0;
-      const ty = tgt ? (Number(tgt.y) || 0) / domHalf : 0;
-      const tz = tgt ? (Number(tgt.z) || 0) / domHalf : 0;
-      const up = cam.up;
-      const cameraUp = up
-        ? [Number(up.x) || 0, Number(up.y) || 1, Number(up.z) || 0]
-        : [0, 1, 0];
-      const fovDeg = Number(cam.fov) || 38;
-      return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], cameraUp, fovDeg };
-    }
-    return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], cameraUp: [0, 1, 0], fovDeg: 38 };
+    return extractWebGpuCameraState(viewer, domHalf);
   };
 
   const drawHistogram = (bins) => {

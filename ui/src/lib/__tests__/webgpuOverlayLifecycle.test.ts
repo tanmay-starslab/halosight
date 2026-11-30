@@ -6,6 +6,7 @@ import {
   WebGpuRaymarchEngine,
   computeWebGpuCanvasDimensions,
   createWebGpuOverlayController,
+  extractWebGpuCameraState,
   // @ts-expect-error -- plain JS portal module without type declarations
 } from '../../../../portals/cgm/js/webgpu_engine.js';
 
@@ -461,10 +462,69 @@ test('camera orbit/pan/zoom re-renders via RAF throttle and ResizeObserver updat
   assert.equal(raf.pendingCount(), 0);
 });
 
+test('extractWebGpuCameraState preserves valid zero components (up.y === 0, position.z === 0)', () => {
+  // Face-on preset looking along +Y with up = [0, 0, -1] and position.z === 0
+  const faceOnViewer = {
+    camera: {
+      position: { x: 0, y: 540, z: 0 },
+      up: { x: 0, y: 0, z: -1 },
+      fov: 42,
+    },
+    controls: {
+      target: { x: 0, y: 0, z: 0 },
+    },
+  };
+  assert.deepEqual(extractWebGpuCameraState(faceOnViewer, 200), {
+    cameraPos: [0, 2.7, 0],
+    cameraTarget: [0, 0, 0],
+    cameraUp: [0, 0, -1],
+    fovDeg: 42,
+  });
+
+  // Side-on orbit crossing z = 0 with up = [1, 0, 0]
+  const sideOnViewer = {
+    camera: {
+      position: { x: 400, y: 0, z: 0 },
+      up: { x: 1, y: 0, z: 0 },
+      fov: 38,
+    },
+    controls: {
+      target: { x: 100, y: 0, z: 0 },
+    },
+  };
+  assert.deepEqual(extractWebGpuCameraState(sideOnViewer, 200), {
+    cameraPos: [2, 0, 0],
+    cameraTarget: [0.5, 0, 0],
+    cameraUp: [1, 0, 0],
+    fovDeg: 38,
+  });
+
+  // Non-finite or missing values still fall back to safe defaults
+  const malformedViewer = {
+    camera: {
+      position: { x: NaN, y: undefined, z: null },
+      up: { x: undefined, y: NaN, z: Infinity },
+      fov: NaN,
+    },
+    controls: {
+      target: { x: NaN, y: null, z: undefined },
+    },
+  };
+  assert.deepEqual(extractWebGpuCameraState(malformedViewer, 200), {
+    cameraPos: [0, 0, 2.7],
+    cameraTarget: [0, 0, 0],
+    cameraUp: [0, 1, 0],
+    fovDeg: 38,
+  });
+});
+
 test('portals/unified3d/index.html wires WebGPU lifecycle, teardown, resize, and camera hooks', () => {
   const htmlPath = resolve(process.cwd(), '../portals/unified3d/index.html');
   const html = readFileSync(htmlPath, 'utf8');
   assert.match(html, /createWebGpuOverlayController/, 'unified3d must import and use createWebGpuOverlayController');
+  assert.match(html, /extractWebGpuCameraState/, 'unified3d must use extractWebGpuCameraState for zero-safe camera state');
+  assert.doesNotMatch(html, /Number\(up\.y\)\s*\|\|/, 'unified3d must not coerce camera.up.y === 0 via ||');
+  assert.doesNotMatch(html, /Number\(cam\.position\.z\)\s*\|\|/, 'unified3d must not coerce cam.position.z === 0 via ||');
   assert.match(html, /disposeWebGpuHook\?\.\(\)/, 'disposeStage() must invoke disposeWebGpuHook');
   assert.match(html, /resizeWebGpuOverlayHook\?\.\(\)/, 'window resize handler must invoke resizeWebGpuOverlayHook');
   assert.match(html, /attachWebGpuViewerHook\?\.\(v\)/, 'viewer mount must attach WebGPU controls hook');

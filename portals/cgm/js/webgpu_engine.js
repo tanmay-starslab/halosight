@@ -1229,6 +1229,43 @@ export function computeWebGpuCanvasDimensions(host, dpr = 1, maxDim = 8192) {
   return { width, height, dpr: clampedDpr };
 }
 
+function finiteNumberOr(value, fallback) {
+  if (value === null || value === undefined || value === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Extract normalized WebGPU camera state from a Three.js viewer without falsy-zero coercion.
+ * Preserves valid 0 components such as face-on `camera.up.y === 0` or side-on `camera.position.z === 0`.
+ */
+export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200) {
+  const rawDomHalf = finiteNumberOr(domainHalfSizeKpc, 200);
+  const domHalf = Math.max(1e-3, rawDomHalf > 0 ? rawDomHalf : 200);
+  const cam = viewer?.camera;
+  if (cam && cam.position) {
+    const cx = finiteNumberOr(cam.position.x, 0) / domHalf;
+    const cy = finiteNumberOr(cam.position.y, 0) / domHalf;
+    const cz = finiteNumberOr(cam.position.z, domHalf * 2.7) / domHalf;
+    const tgt = viewer?.controls?.target;
+    const tx = tgt ? finiteNumberOr(tgt.x, 0) / domHalf : 0;
+    const ty = tgt ? finiteNumberOr(tgt.y, 0) / domHalf : 0;
+    const tz = tgt ? finiteNumberOr(tgt.z, 0) / domHalf : 0;
+    const up = cam.up;
+    const cameraUp = up
+      ? [
+          finiteNumberOr(up.x, 0),
+          finiteNumberOr(up.y, 1),
+          finiteNumberOr(up.z, 0),
+        ]
+      : [0, 1, 0];
+    const rawFov = finiteNumberOr(cam.fov, 38);
+    const fovDeg = rawFov > 0 ? rawFov : 38;
+    return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], cameraUp, fovDeg };
+  }
+  return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], cameraUp: [0, 1, 0], fovDeg: 38 };
+}
+
 /**
  * Lifecycle controller for the optional Unified 3D WebGPU overlay.
  *
@@ -1455,7 +1492,9 @@ export function createWebGpuOverlayController(deps = {}) {
 
     if (disposed || seq !== enableSeq || createdEngine.destroyed) {
       try { createdEngine.destroy(); } catch {}
-      if (canvas !== targetCanvas) {
+      if (!disposed && seq === enableSeq) {
+        disable();
+      } else if (canvas !== targetCanvas) {
         try { targetCanvas.remove(); } catch {}
       }
       return false;
