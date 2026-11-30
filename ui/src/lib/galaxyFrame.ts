@@ -12,8 +12,8 @@ export interface GalaxyFrame {
 
 /** One-line toast detail: solved centre and disk inclination to the simulation z axis. */
 export function formatGalaxyFrame(f: GalaxyFrame): string {
-  const c = f.center_kpc.map((v) => v.toFixed(1)).join(', ');
-  return `Center (${c}) kpc, inclination ${f.inclination_deg.toFixed(0)}°`;
+  const c = f.center_kpc.map((v) => v.toFixed(1).replace(/^-0\.0$/, '0.0')).join(', ');
+  return `(${c}) kpc, i = ${f.inclination_deg.toFixed(0)}°`;
 }
 
 /** Solve and apply the galaxy frame of the loaded local snapshot. */

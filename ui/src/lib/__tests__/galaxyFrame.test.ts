@@ -15,7 +15,9 @@ const frame: GalaxyFrame = {
 
 describe('galaxy frame', () => {
   it('formats centre and inclination without separators', () => {
-    assert.equal(formatGalaxyFrame(frame), 'Center (37.0, -12.0, 81.3) kpc, inclination 55°');
+    assert.equal(formatGalaxyFrame(frame), '(37.0, -12.0, 81.3) kpc, i = 55°');
+    const atOrigin = { ...frame, center_kpc: [-0.01, 0.02, -0.04] as [number, number, number] };
+    assert.equal(formatGalaxyFrame(atOrigin), '(0.0, 0.0, 0.0) kpc, i = 55°');
   });
 
   it('posts to the recenter endpoint and surfaces server errors', async () => {
