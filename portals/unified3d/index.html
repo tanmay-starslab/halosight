@@ -2481,6 +2481,13 @@ const vizCfg =
         cache: false,
       };
 
+// Sightline rows of a hosted catalog.json: v2 `entries`, legacy `sightlines`, or a bare array.
+function hostedCatalogRows(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.entries)) return raw.entries;
+  return Array.isArray(raw?.sightlines) ? raw.sightlines : [];
+}
+
 // Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
 function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   const phi = (azimuthDeg * Math.PI) / 180;
@@ -2563,10 +2570,10 @@ class UnifiedStudioApp extends EventTarget {
       if (!resp.ok || cancelled) return;
       const raw = await resp.json();
       if (cancelled) return;
-      const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.sightlines) ? raw.sightlines : [];
+      const rows = hostedCatalogRows(raw);
       if (!rows.length) return;
       const r200 = this.halfKpc || 246.4;
-      this.hostedEntries = rows.slice(0, 180).map((row, idx) => {
+      this.hostedEntries = rows.map((row, idx) => {
         const id = String(row.id ?? row.sid ?? `s${idx}`);
         const bKpc = Number(row.b_kpc ?? row.b ?? row.impact_kpc ?? 0);
         const impactB = Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
