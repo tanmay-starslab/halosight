@@ -235,6 +235,67 @@ pub struct GasSnapshot {
 }
 
 impl GasSnapshot {
+    /// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
+    /// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
+    /// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
+    /// only when it lies inside the cell bounding box.
+    pub fn effective_center_kpc(&self) -> [f64; 3] {
+        let n = self.len();
+        if n == 0 {
+            return self.meta.center_kpc;
+        }
+        let stride = (n / 4096).max(1);
+        let mut min_c = [f64::INFINITY; 3];
+        let mut max_c = [f64::NEG_INFINITY; 3];
+        let mut sum_c = [0.0_f64; 3];
+        let mut count = 0usize;
+
+        let mut i = 0usize;
+        while i < n {
+            let p = [
+                self.x_kpc[i] as f64,
+                self.y_kpc[i] as f64,
+                self.z_kpc[i] as f64,
+            ];
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                for k in 0..3 {
+                    if p[k] < min_c[k] {
+                        min_c[k] = p[k];
+                    }
+                    if p[k] > max_c[k] {
+                        max_c[k] = p[k];
+                    }
+                    sum_c[k] += p[k];
+                }
+                count += 1;
+            }
+            i += stride;
+        }
+        if count == 0 {
+            return [0.0, 0.0, 0.0];
+        }
+
+        let in_bbox = |p: [f64; 3]| -> bool {
+            p.iter().all(|v| v.is_finite())
+                && (0..3).all(|k| {
+                    let pad = ((max_c[k] - min_c[k]).abs() * 0.05).max(1.0);
+                    p[k] >= min_c[k] - pad && p[k] <= max_c[k] + pad
+                })
+        };
+
+        let c_meta = self.meta.center_kpc;
+        let is_zero =
+            c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
+        if is_zero || in_bbox(c_meta) {
+            c_meta
+        } else if in_bbox([0.0, 0.0, 0.0]) {
+            [0.0, 0.0, 0.0]
+        } else {
+            let inv = 1.0 / (count as f64);
+            [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv]
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.x_kpc.len()
@@ -1754,6 +1815,16 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_effective_center_ignores_out_of_frame_meta_center() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(2_000, 3);
+        assert_eq!(snap.effective_center_kpc(), snap.meta.center_kpc);
+        snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
+        assert_eq!(snap.effective_center_kpc(), [0.0, 0.0, 0.0]);
+        snap.meta.center_kpc = [5.0, -3.0, 2.0];
+        assert_eq!(snap.effective_center_kpc(), [5.0, -3.0, 2.0]);
+    }
 
     #[test]
     fn test_eeos_cold_phase_reconstruction() {

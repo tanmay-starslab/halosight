@@ -669,63 +669,6 @@ pub struct NebularSedAnalysisResult {
     pub elapsed_ms: f64,
 }
 
-/// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
-/// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
-/// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
-/// only when it lies inside the cell bounding box.
-fn resolve_snapshot_center(snap: &GasSnapshot) -> [f64; 3] {
-    let n = snap.len();
-    if n == 0 {
-        return snap.meta.center_kpc;
-    }
-    let stride = (n / 4096).max(1);
-    let mut min_c = [f64::INFINITY; 3];
-    let mut max_c = [f64::NEG_INFINITY; 3];
-    let mut sum_c = [0.0_f64; 3];
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < n {
-        let p = [
-            snap.x_kpc[i] as f64,
-            snap.y_kpc[i] as f64,
-            snap.z_kpc[i] as f64,
-        ];
-        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-            for k in 0..3 {
-                if p[k] < min_c[k] {
-                    min_c[k] = p[k];
-                }
-                if p[k] > max_c[k] {
-                    max_c[k] = p[k];
-                }
-                sum_c[k] += p[k];
-            }
-            count += 1;
-        }
-        i += stride;
-    }
-    if count == 0 {
-        return [0.0, 0.0, 0.0];
-    }
-    let in_bbox = |p: [f64; 3]| -> bool {
-        p.iter().all(|v| v.is_finite())
-            && (0..3).all(|k| {
-                let pad = ((max_c[k] - min_c[k]).abs() * 0.05).max(1.0);
-                p[k] >= min_c[k] - pad && p[k] <= max_c[k] + pad
-            })
-    };
-    let c_meta = snap.meta.center_kpc;
-    let is_zero = c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
-    if is_zero || in_bbox(c_meta) {
-        c_meta
-    } else if in_bbox([0.0, 0.0, 0.0]) {
-        [0.0, 0.0, 0.0]
-    } else {
-        let inv = 1.0 / (count as f64);
-        [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv]
-    }
-}
-
 /// Build an orthonormal projection basis `(right, up, los)` from view name.
 fn projection_basis(view: &str, snap: &GasSnapshot) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let xh = snap.meta.xhat;
@@ -890,7 +833,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     let sb_factor = 1.0 / (4.0 * PI * pixel_area_cm2 * 4.254_517e10 * (1.0 + z_eff).powi(4));
 
     let (right, up, los) = projection_basis(&req.view, snap);
-    let [cx, cy, cz] = resolve_snapshot_center(snap);
+    let [cx, cy, cz] = snap.effective_center_kpc();
 
     // Inspect SMBH / AGN state from PartType5 (if present) or override
     let (bh_pos, agn_edd, bh_mass_msun) = if let Some(bhs) = &snap.black_holes {
