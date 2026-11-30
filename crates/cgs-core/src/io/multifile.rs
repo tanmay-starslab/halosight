@@ -1038,7 +1038,7 @@ impl SubvolumeChunkAccumulator {
             stars: filtered_stars,
             black_holes: filtered_bhs,
         };
-        snap.apply_eeos_cold_phase();
+        apply_eeos_unless_grid_code(&mut snap);
 
         let stats = StreamingLoadStats {
             shards_total,
@@ -1363,12 +1363,7 @@ pub fn load_hdf5_subvolume(
 /// Springel & Hernquist (2003) is an AREPO/Gadget sub-grid model; on RAMSES/Enzo/Athena++ cells it
 /// would wrongly cool dense, feedback-heated gas.
 pub fn apply_eeos_unless_grid_code(snap: &mut GasSnapshot) {
-    if !matches!(
-        snap.meta.format,
-        SimFormat::Ramses | SimFormat::AthenaPP | SimFormat::Enzo
-    ) {
-        snap.apply_eeos_cold_phase();
-    }
+    let _ = snap.apply_eeos_cold_phase();
 }
 
 /// Generalized multi-file / single-file subvolume loader supporting HDF5 (single & `snapdir_*`),
@@ -1431,6 +1426,10 @@ mod tests {
     fn eeos_clamp_skips_grid_codes() {
         for (format, expect_clamp) in [
             (SimFormat::ArepoTng, true),
+            (SimFormat::Gadget4, true),
+            (SimFormat::GizmoFire, true),
+            (SimFormat::Simba, true),
+            (SimFormat::Eagle, true),
             (SimFormat::Ramses, false),
             (SimFormat::AthenaPP, false),
             (SimFormat::Enzo, false),
@@ -1444,7 +1443,49 @@ mod tests {
             }
             apply_eeos_unless_grid_code(&mut snap);
             assert_eq!(snap.temp_k[0] < 1e6, expect_clamp, "{format:?}");
+            if !expect_clamp {
+                assert_eq!(snap.meta.eeos_reconstructed_cells, 0, "{format:?}");
+                assert_eq!(snap.meta.eeos_cold_fraction, 0.0, "{format:?}");
+            }
         }
+    }
+
+    #[test]
+    fn filter_and_multifile_cgs_snap_skip_eeos_for_grid_codes() {
+        let dir = make_temp_dir("eeos_grid_gate");
+        for (format, expect_clamp) in [
+            (SimFormat::Ramses, false),
+            (SimFormat::Enzo, false),
+            (SimFormat::AthenaPP, false),
+            (SimFormat::ArepoTng, true),
+        ] {
+            let mut raw = GasSnapshot::generate_synthetic_cgm(8, 23);
+            raw.meta.format = format;
+            raw.x_kpc.fill(0.0);
+            raw.y_kpc.fill(0.0);
+            raw.z_kpc.fill(0.0);
+            raw.nh_cm3.fill(1e-4);
+            raw.temp_k.fill(5.0e5);
+            raw.sfr_msun_yr.fill(0.0);
+            // Hot dense star-forming cell 0
+            raw.nh_cm3[0] = 2.0;
+            raw.temp_k[0] = 4.0e6;
+            raw.sfr_msun_yr[0] = 0.1;
+
+            let (filtered, _) = filter_snapshot_subvolume(&raw, &SubvolumeFilter::default());
+            assert_eq!(filtered.temp_k[0] < 4.0e6, expect_clamp, "filter {format:?}");
+
+            let path = dir.join(format!("grid_{format:?}.cgs-snap"));
+            fs::write(&path, raw.to_cgs1_bytes().unwrap()).unwrap();
+            let (loaded, _) =
+                load_multifile_subvolume(&path, &SubvolumeFilter::default()).unwrap();
+            assert_eq!(loaded.temp_k[0] < 4.0e6, expect_clamp, "multifile {format:?}");
+            if !expect_clamp {
+                assert_eq!(loaded.temp_k[0], 4.0e6, "{format:?}");
+                assert_eq!(loaded.meta.eeos_reconstructed_cells, 0, "{format:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
