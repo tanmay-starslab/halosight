@@ -755,7 +755,7 @@ struct ResolvedGalaxyMeta {
 }
 
 fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> ResolvedGalaxyMeta {
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(snap.meta.lhat);
     let rvir_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 15.0 {
         snap.meta.rvir_kpc

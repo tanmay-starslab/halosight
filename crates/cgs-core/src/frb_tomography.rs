@@ -1293,7 +1293,7 @@ pub fn raytrace_snapshot_halo_profile(
     freq_ghz: f64,
 ) -> HaloProfileCurve {
     let r200 = snapshot.meta.rvir_kpc.max(20.0);
-    let center = snapshot.meta.center_kpc;
+    let center = snapshot.effective_center_kpc();
     let half_len = (3.2 * r200).min(0.49 * snapshot.meta.box_size_kpc.max(6.4 * r200));
     let chord_len = 2.0 * half_len;
     let n_az = n_azimuth.clamp(4, 32);

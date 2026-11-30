@@ -884,7 +884,7 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
     if n == 0 {
         return base;
     }
-    let center = snapshot.meta.center_kpc;
+    let center = snapshot.effective_center_kpc();
     let rvir = snapshot.meta.rvir_kpc.max(200.0);
     let r500 = (rvir * 0.65).max(300.0);
 
@@ -1700,7 +1700,7 @@ fn project_snapshot_sz_maps(
     let total_px = map_size * map_size;
     let pixel_kpc = (2.0 * half_extent_kpc) / (map_size as f64);
     let pixel_area_cm2 = (pixel_kpc * XRISM_KPC_TO_CM).powi(2);
-    let center = snapshot.meta.center_kpc;
+    let center = snapshot.effective_center_kpc();
     let kpc3_to_cm3 = XRISM_KPC_TO_CM.powi(3);
 
     let (y_map, ksz_map, sx_map) = (0..snapshot.len())

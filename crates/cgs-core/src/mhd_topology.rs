@@ -793,9 +793,7 @@ pub fn deposit_mhd_grid(
     let mut temp = vec![0.0_f64; total];
 
     let has_b = snapshot.has_bfield();
-    let cx = snapshot.meta.center_kpc[0];
-    let cy = snapshot.meta.center_kpc[1];
-    let cz = snapshot.meta.center_kpc[2];
+    let [cx, cy, cz] = snapshot.effective_center_kpc();
 
     for i in 0..snapshot.len() {
         let px = (snapshot.x_kpc[i] as f64) - cx;

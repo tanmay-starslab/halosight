@@ -478,9 +478,11 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
         })
         .clamp(max_radius_kpc / 40.0, max_radius_kpc / 4.0);
 
-    // GasSnapshot particle arrays are centered at [0,0,0] and pre-aligned to disk normal [0,0,1]
-    // (meta.center_kpc & meta.lhat store original cosmological box provenance).
-    let center = req.center_kpc.unwrap_or([0.0, 0.0, 0.0]);
+    // Resolve effective cell-frame center (bridge snapshots center cells at [0, 0, 0] while
+    // meta.center_kpc & meta.lhat store original cosmological box provenance).
+    let center = req
+        .center_kpc
+        .unwrap_or_else(|| snap.effective_center_kpc());
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(req.l_hat.unwrap_or([0.0, 0.0, 1.0]));
     let z_cut = if is_ism_box {
         max_radius_kpc * 1.2

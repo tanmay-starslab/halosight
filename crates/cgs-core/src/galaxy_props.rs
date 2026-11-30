@@ -632,10 +632,10 @@ pub fn compute_galaxy_kinematics(
         return empty_kinematics_result(snap, stars_synthesized, t0.elapsed().as_secs_f64() * 1000.0);
     }
 
-    // 1. Stellar center of mass (2-pass shrinking sphere around origin [0,0,0], since GasSnapshot
-    //    particle arrays are already centered in local halo coordinates while meta.center_kpc records
-    //    the original cosmological box coordinates for provenance).
-    let mut center = [0.0_f64, 0.0, 0.0];
+    // 1. Stellar center of mass (2-pass shrinking sphere around the effective cell-frame center;
+    //    on bridge snapshots `effective_center_kpc()` resolves to `[0, 0, 0]` while `meta.center_kpc`
+    //    records the original cosmological box coordinates for provenance).
+    let mut center = snap.effective_center_kpc();
     let init_r = (0.25 * snap.meta.box_size_kpc).clamp(1.0, 40.0);
     for r_shrink in [init_r, (0.35 * init_r).max(0.5)] {
         let r2_max = r_shrink * r_shrink;
@@ -1253,7 +1253,7 @@ fn empty_kinematics_result(
         r_half_star_kpc: 0.0,
         aperture_kpc: 0.0,
         dm_m200c_used_msun: 0.0,
-        center_kpc: snap.meta.center_kpc,
+        center_kpc: snap.effective_center_kpc(),
         bulk_vel_kms: [0.0, 0.0, 0.0],
         l_hat: snap.meta.lhat,
         x_hat: snap.meta.xhat,
