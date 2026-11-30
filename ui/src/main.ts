@@ -40,6 +40,7 @@ import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
 import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
 import { createLazyModal } from './lib/lazyModal';
+import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
   formatObservatoryWindow,
   getObservatoryPreset,
@@ -4211,6 +4212,13 @@ function bootstrap(): void {
         }
         setActiveRightTab(spectra.el, 'analysis');
         void spectra.castLocalSurvey(nRays);
+      },
+      onRecenterGalaxy: () => {
+        recenterLocalGalaxy(API_BASE)
+          .then((f) => showToast('Centered on galaxy', formatGalaxyFrame(f)))
+          .catch((err: unknown) =>
+            showToast('Center on galaxy failed', err instanceof Error ? err.message : String(err)),
+          );
       },
     },
   );

@@ -172,6 +172,7 @@ export interface CommandPaletteActions {
   onLaunchWorkflow?: (workflowId: string) => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
+  onRecenterGalaxy?: () => void;
   onOpenSettings?: () => void;
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
 }
@@ -947,6 +948,15 @@ export class CommandPalette {
       'open simulation hdf5 h5 fits fit npz npy snapdir multi-file cutout local native snapshot file load inspect',
       30,
       () => store.patch({ hdf5ModalOpen: true }),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Center on Galaxy',
+      'Solve center, rest frame and face-on axis of the loaded simulation',
+      'center centre recenter galaxy frame face-on edge-on rotate angular momentum shrinking sphere native',
+      28,
+      () => this.extraActions.onRecenterGalaxy?.(),
     );
     this.pushItem(
       items,
