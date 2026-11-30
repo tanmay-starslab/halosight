@@ -77,6 +77,7 @@ import {
   signedVelocityLabel,
   spacedIonName,
   spectrumIonKey,
+  strongestInOrder,
   type SpiceAbsorber,
 } from '../lib/spiceAbsorbers';
 import { AnalysisView } from './AnalysisView';
@@ -3922,7 +3923,7 @@ export class SpectraPane {
         class="spectra-mm-strip spectra-abs-strip mono"
         data-absorber-strip
         data-tip-title="SPICE absorbers"
-        data-tip="Cell intervals along the sightline holding the ion column (SALSA SPICE: 80% column cuts, 10 km/s merge). Each chip shows log N and column-weighted v_los; click to mark its velocity."
+        data-tip="SALSA SPICE: 80% column cuts, 10 km/s merge. Click a chip to mark its velocity."
         data-tip-placement="top"
         role="region"
         aria-label="SPICE absorbers along the sightline"
@@ -4064,9 +4065,11 @@ export class SpectraPane {
       'wheel',
       (e) => {
         const row = (e.target as HTMLElement).closest<HTMLElement>('.spectra-mm-items');
-        if (!row || row.scrollWidth <= row.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+        if (!row || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+        const before = row.scrollLeft;
         row.scrollLeft += e.deltaY;
-        e.preventDefault();
+        // At either end the page keeps the wheel, so the strip never traps vertical scroll.
+        if (row.scrollLeft !== before) e.preventDefault();
       },
       { passive: false },
     );
@@ -6785,30 +6788,32 @@ export class SpectraPane {
     if (!this.absorberStripEl) return;
     const visible = new Set(this.getVisibleSpectra().map((s) => spectrumIonKey(s.ionId)));
     const velWindow = store.get().spectraControls.velWindow;
-    const chips = this.lastAbsorbers
+    const inWindow = this.lastAbsorbers
       .map((a, i) => ({ a, i }))
-      .filter(({ a }) => visible.has(a.ion) && inVelocityWindow(a, velWindow))
-      .slice(0, 60)
-      .map(({ a, i }) => {
-        const v = signedVelocityLabel(a.vLosKms);
-        const name = spacedIonName(a.ion);
-        const tip =
-          `s ${a.sStartKpc.toFixed(1)} to ${a.sEndKpc.toFixed(1)} kpc, \u03c3_v ${a.sigmaVKms.toFixed(1)} km/s, ` +
-          `log T ${a.logT.toFixed(2)}, log n_H ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
-        const label = `${name} absorber, log N ${a.logN.toFixed(1)}, v ${v} km/s; ${tip}`;
-        return (
-          `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
-          `<span class="spectra-mm-k">${escapeHtml(name)}</span>` +
-          `<span class="spectra-mm-v">${a.logN.toFixed(1)}</span>` +
-          `<span class="spectra-mm-k">${v}</span></button>`
-        );
-      });
+      .filter(({ a }) => visible.has(a.ion) && inVelocityWindow(a, velWindow));
+    // Cap the strip at the 60 strongest; the badge then shows shown/total.
+    const shown = strongestInOrder(inWindow, 60);
+    const chips = shown.map(({ a, i }) => {
+      const v = signedVelocityLabel(a.vLosKms);
+      const name = spacedIonName(a.ion);
+      const tip =
+        `s ${a.sStartKpc.toFixed(1)} to ${a.sEndKpc.toFixed(1)} kpc, \u03c3_v ${a.sigmaVKms.toFixed(1)} km/s, ` +
+        `log T ${a.logT.toFixed(2)}, log n_H ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
+      const label = `${name} absorber, log N ${a.logN.toFixed(1)}, v ${v} km/s; ${tip}`;
+      return (
+        `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
+        `<span class="spectra-mm-k">${escapeHtml(name)}</span>` +
+        `<span class="spectra-mm-v">${a.logN.toFixed(1)}</span>` +
+        `<span class="spectra-mm-k">${v}</span></button>`
+      );
+    });
     if (chips.length === 0 || this.viewMode === 'analysis') {
       this.absorberStripEl.hidden = true;
       return;
     }
     this.absorberStripEl.innerHTML =
-      `<span class="spectra-mm-badge">SPICE</span><div class="spectra-mm-items">${chips.join('')}</div>`;
+      `<span class="spectra-mm-badge">SPICE${shown.length < inWindow.length ? ` ${shown.length}/${inWindow.length}` : ''}</span>` +
+      `<div class="spectra-mm-items">${chips.join('')}</div>`;
     this.absorberStripEl.hidden = false;
   }
 

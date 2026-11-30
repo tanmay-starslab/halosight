@@ -6,6 +6,7 @@ import {
   signedVelocityLabel,
   spacedIonName,
   spectrumIonKey,
+  strongestInOrder,
 } from '../spiceAbsorbers';
 
 const row = {
@@ -71,5 +72,12 @@ describe('chip formatting', () => {
     assert.equal(inVelocityWindow(a, 600), true);
     assert.equal(inVelocityWindow({ ...a, vLosKms: -700 }, 600), false);
     assert.equal(inVelocityWindow({ ...a, vLosKms: 600 }, 600), true);
+  });
+
+  it('caps the strip to the strongest absorbers without reordering', () => {
+    const [a] = parseSpiceAbsorbers([row]);
+    const items = [13.1, 15.0, 12.0, 14.2].map((logN, i) => ({ a: { ...a, logN }, i }));
+    assert.deepEqual(strongestInOrder(items, 2).map((x) => x.i), [1, 3]);
+    assert.equal(strongestInOrder(items, 10), items);
   });
 });

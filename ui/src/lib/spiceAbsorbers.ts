@@ -57,3 +57,10 @@ export function signedVelocityLabel(v: number): string {
 export function inVelocityWindow(a: SpiceAbsorber, velWindow: number): boolean {
   return Math.abs(a.vLosKms) <= velWindow;
 }
+
+/** Keep the `max` highest-log N items, in their original order. */
+export function strongestInOrder<T extends { a: SpiceAbsorber }>(items: T[], max: number): T[] {
+  if (items.length <= max) return items;
+  const keep = new Set([...items].sort((x, y) => y.a.logN - x.a.logN).slice(0, max));
+  return items.filter((it) => keep.has(it));
+}
