@@ -623,7 +623,13 @@ mod tests {
     #[test]
     fn slice_converges_to_projection_and_depth_cuts_cells() {
         // cool midplane |z| < 20 kpc inside hot outer layers
-        let snap = slab(20, 8, 50.0, 40.0, |z| if z.abs() > 20.0 { 1e6 } else { 1e4 });
+        let snap = slab(
+            20,
+            8,
+            50.0,
+            40.0,
+            |z| if z.abs() > 20.0 { 1e6 } else { 1e4 },
+        );
         let proj = render_field_map(&snap, &req(&snap, "T", MapMethod::Weighted)).unwrap();
         let wide = MapMethod::Slice {
             thickness_kpc: 1.0e6,
@@ -637,7 +643,11 @@ mod tests {
         r.depth_kpc = Some(20.0); // |z| <= 10 kpc plus hsml keeps only the cool layers
         let thin = render_field_map(&snap, &r).unwrap();
         assert!(thin.cells_used < proj.cells_used);
-        assert!((centre(&thin) - 4.0).abs() < 1e-4, "thin T {}", centre(&thin));
+        assert!(
+            (centre(&thin) - 4.0).abs() < 1e-4,
+            "thin T {}",
+            centre(&thin)
+        );
     }
 
     #[test]
@@ -658,7 +668,11 @@ mod tests {
         let by_mass = ((10.0 * 1e6 + 1e4) / 11.0_f64).log10();
         let by_vol = (0.5 * (1e6 + 1e4_f64)).log10();
         assert!((t("mass") - by_mass).abs() < 1e-4, "mass {}", t("mass"));
-        assert!((t("volume") - by_vol).abs() < 1e-4, "volume {}", t("volume"));
+        assert!(
+            (t("volume") - by_vol).abs() < 1e-4,
+            "volume {}",
+            t("volume")
+        );
         assert!((t("none") - by_vol).abs() < 1e-4, "none {}", t("none"));
         // n_H V is proportional to mass here
         assert!((t("nH") - by_mass).abs() < 1e-4, "nH-weighted {}", t("nH"));
@@ -700,7 +714,11 @@ mod tests {
             80.0,
             0.5,
         );
-        assert!((centre(&m) - expect).abs() < 0.01, "{} vs {expect}", centre(&m));
+        assert!(
+            (centre(&m) - expect).abs() < 0.01,
+            "{} vs {expect}",
+            centre(&m)
+        );
     }
 
     #[test]
