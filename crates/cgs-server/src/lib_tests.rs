@@ -398,7 +398,9 @@ use std::io::Read;
             "suite": "TNG50-1",
             "box_size": 492.8,
             "include_samples": false,
-            "attribution": { "ion": "HI", "v_lo_kms": 600.0, "v_hi_kms": -600.0 }
+            // Wider than any synthesis grid (and reversed), so the window covers every pixel
+            // whatever the default velocity range is.
+            "attribution": { "ion": "HI", "v_lo_kms": 1.0e5, "v_hi_kms": -1.0e5 }
         });
         let resp = app
             .clone()
@@ -420,13 +422,14 @@ use std::io::Read;
         assert_eq!(v["noise_seed"], seed.to_string());
         let a = &v["attribution"];
         assert_eq!(a["ion"], "HI");
-        assert_eq!(a["v_lo_kms"], -600.0);
+        assert_eq!(a["v_lo_kms"], -1.0e5);
         let hi = v["spectra"]
             .as_array()
             .unwrap()
             .iter()
             .find(|s| s["ion"] == "HI")
             .unwrap();
+        assert_eq!(a["velocity_kms"], hi["velocity_kms"]);
         // Full-window attribution reproduces the spectrum's tau pixel by pixel.
         let taus = |x: &serde_json::Value| -> Vec<f64> {
             x["tau"]
