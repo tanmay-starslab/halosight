@@ -37,8 +37,11 @@ pub struct MultiMessengerIntegrals {
     pub ksz_dt_uk: f64,
     /// True if the snapshot carries explicit 3D magnetic field vectors `(bx_ug, by_ug, bz_ug)`.
     pub has_bfield: bool,
-    /// Total integrated sightline path length [kpc].
+    /// Nominal sightline length requested by the caller [kpc].
     pub path_length_kpc: f64,
+    /// Part of the sightline inside the loaded data region, `sum(dl_kpc)` [kpc].
+    #[serde(default)]
+    pub covered_path_kpc: f64,
 }
 
 /// Spatial KD-tree index over all unstructured gas cell centroids in a [`GasSnapshot`].
@@ -47,6 +50,24 @@ pub struct SpatialIndex {
     pub max_hsml_kpc: f32,
     pub num_cells: usize,
     pub build_ms: f64,
+    /// Data support: cell AABB padded by each cell's `hsml_kpc` ...
+    support_min: [f64; 3],
+    support_max: [f64; 3],
+    /// ... intersected with the bounding sphere about its midpoint (tight for spherical cutouts).
+    support_center: [f64; 3],
+    support_radius: f64,
+}
+
+/// Cell half-size used to pad the data support past the outermost seeds.
+#[inline]
+fn support_pad(hsml: f32) -> f64 {
+    // shortcut: hsml is a cell radius or an SPH smoothing length depending on the loader, so the
+    // support edge is only good to about one cell; use real Voronoi hull faces if that matters.
+    if hsml.is_finite() {
+        (hsml as f64).max(0.05)
+    } else {
+        0.05
+    }
 }
 
 impl SpatialIndex {
@@ -56,12 +77,30 @@ impl SpatialIndex {
         let n = snapshot.len();
         let mut points: Vec<[f32; 3]> = Vec::with_capacity(n);
         let mut max_hsml = 0.0_f32;
+        let mut support_min = [f64::INFINITY; 3];
+        let mut support_max = [f64::NEG_INFINITY; 3];
         for i in 0..n {
-            points.push([snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]]);
+            let p = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
+            points.push(p);
             if snapshot.hsml_kpc[i] > max_hsml {
                 max_hsml = snapshot.hsml_kpc[i];
             }
+            let h = support_pad(snapshot.hsml_kpc[i]);
+            for a in 0..3 {
+                support_min[a] = support_min[a].min(p[a] as f64 - h);
+                support_max[a] = support_max[a].max(p[a] as f64 + h);
+            }
         }
+        let support_center: [f64; 3] =
+            std::array::from_fn(|a| 0.5 * (support_min[a] + support_max[a]));
+        let support_radius = points
+            .iter()
+            .zip(&snapshot.hsml_kpc)
+            .map(|(p, &h)| {
+                let d2: f64 = (0..3).map(|a| (p[a] as f64 - support_center[a]).powi(2)).sum();
+                d2.sqrt() + support_pad(h)
+            })
+            .fold(0.0_f64, f64::max);
         let tree = ImmutableKdTree::new_from_slice(&points);
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Self {
@@ -69,7 +108,59 @@ impl SpatialIndex {
             max_hsml_kpc: max_hsml,
             num_cells: n,
             build_ms,
+            support_min,
+            support_max,
+            support_center,
+            support_radius,
         }
+    }
+
+    /// Clip the ray interval `[0, length_kpc]` to the loaded data support. Returns `None` when
+    /// the ray misses the data, so path outside the cutout is never booked to its boundary cells.
+    pub fn clip_to_support(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+    ) -> Option<(f64, f64)> {
+        let (box_t0, box_t1) = crate::voronoi_render::intersect_aabb(
+            origin,
+            dir,
+            self.support_min,
+            self.support_max,
+        )?;
+        // Ray-sphere intersection with unit `dir`.
+        let oc: [f64; 3] = std::array::from_fn(|a| origin[a] - self.support_center[a]);
+        let b = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
+        let c = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - self.support_radius.powi(2);
+        let disc = b * b - c;
+        if disc.is_nan() || disc <= 0.0 {
+            return None;
+        }
+        let sq = disc.sqrt();
+        let t0 = box_t0.max(-b - sq).max(0.0);
+        let t1 = box_t1.min(-b + sq).min(length_kpc);
+        (t1 > t0).then_some((t0, t1))
+    }
+
+    /// Run `trace` on the part of the ray inside the data support, keeping `s` in the
+    /// original ray coordinate.
+    fn trace_clipped(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+        trace: impl FnOnce([f64; 3], f64) -> Vec<(usize, f64, f64)>,
+    ) -> Vec<(usize, f64, f64)> {
+        let Some((t0, t1)) = self.clip_to_support(origin, dir, length_kpc) else {
+            return Vec::new();
+        };
+        let start: [f64; 3] = std::array::from_fn(|a| origin[a] + dir[a] * t0);
+        let mut segments = trace(start, t1 - t0);
+        for seg in &mut segments {
+            seg.1 += t0;
+        }
+        segments
     }
 
     /// Find the nearest Voronoi/gas cell index to a 3D point `[x, y, z]` in kpc.
@@ -368,7 +459,9 @@ impl SpatialIndex {
 
         // Coalesced segments: (cell_idx, s_mid_kpc, dl_kpc)
         let coalesced: Vec<(usize, f64, f64)> = if let Some(ds_req) = spec.step_kpc {
-            self.trace_fixed_step(spec.origin_kpc, dir, spec.length_kpc, ds_req)
+            self.trace_clipped(spec.origin_kpc, dir, spec.length_kpc, |o, len| {
+                self.trace_fixed_step(o, dir, len, ds_req)
+            })
         } else {
             self.trace_voronoi_bisector(snapshot, spec.origin_kpc, dir, spec.length_kpc)
         };
@@ -411,14 +504,14 @@ impl SpatialIndex {
         let mut rm_acc = 0.0_f64;
         let mut y_acc = 0.0_f64;
         let mut ksz_b_acc = 0.0_f64;
-        let mut path_length_kpc = 0.0_f64;
+        let mut covered_path_kpc = 0.0_f64;
         let mut cum_mm: Vec<(f64, f64, f64)> = Vec::with_capacity(samples.len());
 
         for sample in &samples {
             let dl_kpc = sample.dl_kpc;
             let dl_cm = dl_kpc * KPC_TO_CM;
             let dl_pc = dl_kpc * KPC_TO_PC;
-            path_length_kpc += dl_kpc;
+            covered_path_kpc += dl_kpc;
             total_nh_cm2 += sample.nh_cm3 * dl_cm;
             for (i, col) in column_densities_cm2.iter_mut().enumerate() {
                 *col += sample.ion_densities[i] * dl_cm;
@@ -443,7 +536,8 @@ impl SpatialIndex {
             ksz_b: ksz_b_acc,
             ksz_dt_uk: ksz_b_acc * T_CMB_K * 1.0e6,
             has_bfield,
-            path_length_kpc,
+            path_length_kpc: spec.length_kpc,
+            covered_path_kpc,
         };
 
         // Closest approach along the ray to the snapshot halo center
@@ -510,8 +604,20 @@ impl SpatialIndex {
     }
 
     /// Exact mesh-free Voronoi bisector face-to-face ray-stepping (SALSA, Nelson et al. 2025,
-    /// arXiv:2510.19904, Appendix A).
+    /// arXiv:2510.19904, Appendix A), clipped to the loaded data support.
     pub(crate) fn trace_voronoi_bisector(
+        &self,
+        snapshot: &GasSnapshot,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+    ) -> Vec<(usize, f64, f64)> {
+        self.trace_clipped(origin, dir, length_kpc, |o, len| {
+            self.trace_voronoi_bisector_unclipped(snapshot, o, dir, len)
+        })
+    }
+
+    fn trace_voronoi_bisector_unclipped(
         &self,
         snapshot: &GasSnapshot,
         origin: [f64; 3],
@@ -738,9 +844,136 @@ mod tests {
         assert!(res.total_nh_cm2 > 1e18, "CGM sightline should have realistic N_H: {}", res.total_nh_cm2);
         assert!(res.column_densities_cm2[IonId::OVI.index()] > 1e11);
         assert!(res.column_densities_cm2[IonId::OVII.index()] > 1e13);
-        // Verify total path length conservation
+        // Booked path equals the covered part of the ray, never more than the nominal length
         let total_dl: f64 = res.samples.iter().map(|s| s.dl_kpc).sum();
-        assert!((total_dl - 440.0).abs() < 1e-6);
+        assert!((total_dl - res.multi_messenger.covered_path_kpc).abs() < 1e-9);
+        assert!(total_dl <= 440.0 + 1e-6);
+        assert_eq!(res.multi_messenger.path_length_kpc, 440.0);
+    }
+
+    /// Cubic lattice of `m^3` cells with spacing `h` kpc (centres at `(i + 0.5) h`, so the
+    /// Voronoi cells tile exactly `[0, m h]^3`), uniform density `nh`, keeping only cells for
+    /// which `keep(centre)` holds.
+    fn lattice_snapshot(m: usize, h: f32, nh: f32, keep: impl Fn([f32; 3]) -> bool) -> GasSnapshot {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+        let (mut x, mut y, mut z) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..m {
+            for j in 0..m {
+                for k in 0..m {
+                    let p = [(i as f32 + 0.5) * h, (j as f32 + 0.5) * h, (k as f32 + 0.5) * h];
+                    if keep(p) {
+                        x.push(p[0]);
+                        y.push(p[1]);
+                        z.push(p[2]);
+                    }
+                }
+            }
+        }
+        let n = x.len();
+        let side = m as f64 * h as f64;
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: "lattice".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: side,
+                center_kpc: [0.5 * side; 3],
+                rvir_kpc: 0.5 * side,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![0.0; n],
+            nh_cm3: vec![nh; n],
+            temp_k: vec![1.0e5; n],
+            metallicity_zsun: vec![0.1; n],
+            hsml_kpc: vec![0.5 * h; n],
+            mass_msun: vec![1.0e4; n],
+            x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn test_ray_longer_than_data_books_only_covered_path() {
+        // Uniform cube of side L = 10 kpc; a 3L ray through the centre must give N_H = n L,
+        // not n 3L (the excess used to be booked to the two boundary cells).
+        let (m, h, nh) = (5usize, 2.0_f32, 1.0e-3_f32);
+        let side = m as f64 * h as f64;
+        let snap = lattice_snapshot(m, h, nh, |_| true);
+        let index = SpatialIndex::build(&snap);
+        let expected = nh as f64 * side * KPC_TO_CM;
+        for step_kpc in [None, Some(0.01)] {
+            let ray = RaySpec {
+                origin_kpc: [-side, 0.5 * side, 0.5 * side],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: 3.0 * side,
+                step_kpc,
+                num_samples: None,
+                redshift: Some(0.0),
+            };
+            let res = index.cast_ray(&snap, &ray);
+            let rel = (res.total_nh_cm2 - expected).abs() / expected;
+            assert!(rel < 1e-6, "step {step_kpc:?}: N_H {} vs {expected} (rel {rel})", res.total_nh_cm2);
+            assert!((res.multi_messenger.covered_path_kpc - side).abs() < 1e-6);
+            assert_eq!(res.multi_messenger.path_length_kpc, 3.0 * side);
+            // s stays in the original ray coordinate: the data starts at s = L
+            let s_min = res.samples.iter().map(|s| s.s_kpc - 0.5 * s.dl_kpc).fold(f64::MAX, f64::min);
+            assert!((s_min - side).abs() < 1e-6, "first segment starts at {s_min}");
+        }
+
+        // A ray that misses the data entirely books nothing.
+        let miss = RaySpec {
+            origin_kpc: [-side, 2.0 * side, 0.5 * side],
+            direction: [1.0, 0.0, 0.0],
+            length_kpc: 3.0 * side,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+        };
+        let res = index.cast_ray(&snap, &miss);
+        assert_eq!(res.total_nh_cm2, 0.0);
+        assert!(res.samples.is_empty());
+    }
+
+    #[test]
+    fn test_spherical_cutout_clips_to_sphere_not_box() {
+        // Sphere of radius R = 20 kpc cut from a 2 kpc lattice. A ray at b = 16 kpc has a chord of
+        // 2 sqrt(R^2 - b^2) = 24 kpc inside the data, against 42 kpc across the bounding box.
+        let (m, h) = (21usize, 2.0_f32);
+        let c = 0.5 * m as f32 * h;
+        let r = 20.0_f32;
+        let snap = lattice_snapshot(m, h, 1.0e-4, |p| {
+            (p[0] - c).powi(2) + (p[1] - c).powi(2) + (p[2] - c).powi(2) <= r * r
+        });
+        let index = SpatialIndex::build(&snap);
+        let b = 16.0;
+        let ray = RaySpec {
+            origin_kpc: [-50.0, c as f64 + b, c as f64],
+            direction: [1.0, 0.0, 0.0],
+            length_kpc: 200.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+        };
+        let covered = index.cast_ray(&snap, &ray).multi_messenger.covered_path_kpc;
+        // Support edge is good to about one cell (h = 2 kpc).
+        assert!((20.0..=28.0).contains(&covered), "covered path {covered} kpc, expected ~24");
     }
 
     #[test]

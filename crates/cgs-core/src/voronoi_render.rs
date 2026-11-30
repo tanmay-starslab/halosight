@@ -1156,7 +1156,7 @@ fn bisector_intersection(
 }
 
 #[inline]
-fn intersect_aabb(
+pub(crate) fn intersect_aabb(
     origin: [f64; 3],
     dir: [f64; 3],
     bmin: [f64; 3],
