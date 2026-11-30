@@ -89,11 +89,34 @@ describe('kinematics & observatory band calculations', () => {
     const line = getIonAtomicLine('OVI_1032');
     const unsat = computeKinematics(v, unsaturatedFlux, line.lambda0A, line.fOsc, 30);
     assert.equal(unsat.saturated, false);
-    assert.ok(unsat.ewMa > 50 && Number.isFinite(unsat.ewMa));
     assert.ok(unsat.ewErrMa > 0 && Number.isFinite(unsat.ewErrMa));
-    assert.ok(Math.abs(unsat.vCentroidKms - 20) < 1.5);
-    assert.ok(unsat.dv90Kms > 60 && unsat.dv90Kms < 140);
-    assert.ok(unsat.logNAod > 13.0 && unsat.logNAod < 16.0);
+    // Closed form for tau(v) = 0.8 exp(-(v-20)^2 / 2 sigma^2), sigma = 30 km/s:
+    // integral tau dv = 0.8 sigma sqrt(2 pi); N_AOD = m_e c / (pi e^2) / (f lambda) * that,
+    // with m_e c / (pi e^2) = 3.768e14 cm^-2 (km/s)^-1 A^-1 (Savage & Sembach 1991, ApJ 379, 245).
+    const sigma = 30;
+    const logNExpected = Math.log10((3.768e14 / (line.fOsc * line.lambda0A)) * 0.8 * sigma * Math.sqrt(2 * Math.PI));
+    assert.ok(Math.abs(unsat.logNAod - logNExpected) < 0.005, `logN_AOD ${unsat.logNAod} vs ${logNExpected}`);
+    // dv90 of a Gaussian spans the 5th to 95th percentile: 2 * 1.644854 sigma.
+    assert.ok(Math.abs(unsat.dv90Kms - 2 * 1.644854 * sigma) < 1, `dv90 ${unsat.dv90Kms}`);
+    assert.ok(Math.abs(unsat.vCentroidKms - 20) < 0.1);
+
+    // Reversing the grid must give identical observables.
+    const rev = computeKinematics(
+      Array.from(v).reverse(),
+      Array.from(unsaturatedFlux).reverse(),
+      line.lambda0A,
+      line.fOsc,
+      30,
+    );
+    for (const key of ['ewMa', 'dv90Kms', 'vCentroidKms', 'logNAod'] as const) {
+      assert.ok(Math.abs(rev[key] - unsat[key]) < 1e-9, `${key} differs on a descending grid`);
+    }
+
+    // Optically thin line: W_r = (lambda0 / c) integral tau dv; second-order correction is ~0.35%.
+    const thinFlux = Float64Array.from(v, (vel) => Math.exp(-0.01 * Math.exp(-0.5 * ((vel - 20) / sigma) ** 2)));
+    const thin = computeKinematics(v, thinFlux, line.lambda0A, line.fOsc, 30);
+    const ewThinMa = 1000 * (line.lambda0A / 299792.458) * 0.01 * sigma * Math.sqrt(2 * Math.PI);
+    assert.ok(Math.abs(thin.ewMa / ewThinMa - 1) < 0.01, `thin EW ${thin.ewMa} vs ${ewThinMa}`);
 
     const sat = computeKinematics(v, saturatedFlux, line.lambda0A, line.fOsc, 30);
     assert.equal(sat.saturated, true);
