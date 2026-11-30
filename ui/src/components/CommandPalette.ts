@@ -197,7 +197,7 @@ export class CommandPalette {
     this.rebuildCatalogItems();
 
     store.subscribe((state, changed) => {
-      if (changed.has('nativeSnapshots')) {
+      if (changed.has('nativeSnapshots') || changed.has('engineMode')) {
         this.rebuildCatalogItems();
       }
       if (changed.has('paletteOpen')) {
@@ -949,15 +949,17 @@ export class CommandPalette {
       30,
       () => store.patch({ hdf5ModalOpen: true }),
     );
-    this.pushItem(
-      items,
-      'Actions',
-      'Center on Galaxy',
-      'Solve center, rest frame and face-on axis of the loaded simulation',
-      'center centre recenter galaxy frame face-on edge-on rotate angular momentum shrinking sphere native',
-      28,
-      () => this.extraActions.onRecenterGalaxy?.(),
-    );
+    if (store.get().engineMode === 'rust-local') {
+      this.pushItem(
+        items,
+        'Actions',
+        'Center on Galaxy',
+        'Solve center, rest frame and face-on axis of the loaded simulation',
+        'center centre recenter galaxy frame face-on edge-on rotate angular momentum shrinking sphere native',
+        28,
+        () => this.extraActions.onRecenterGalaxy?.(),
+      );
+    }
     this.pushItem(
       items,
       'Actions',

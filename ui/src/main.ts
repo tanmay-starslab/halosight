@@ -4215,7 +4215,11 @@ function bootstrap(): void {
       },
       onRecenterGalaxy: () => {
         recenterLocalGalaxy(API_BASE)
-          .then((f) => showToast('Centered on galaxy', formatGalaxyFrame(f)))
+          .then((f) => {
+            // Re-select a fresh copy so views refetch the re-framed snapshot.
+            store.selectObject({ ...store.get().activeObject });
+            showToast('Centered on galaxy', formatGalaxyFrame(f));
+          })
           .catch((err: unknown) =>
             showToast('Center on galaxy failed', err instanceof Error ? err.message : String(err)),
           );
