@@ -557,8 +557,9 @@ pub use project_bundle::{
     ProjectValidationReport, ProjectViewportSpec, PROJECT_BUNDLE_SCHEMA_VERSION,
 };
 pub use raycast::{
-    LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,
-    MAX_LOS_SAMPLES,
+    absorption_path_length_dx, advance_redshift_comoving, cast_compound_periodic_ray,
+    CompoundRayResult, CompoundRaySegment, LosSample, MultiMessengerIntegrals, RayCastResult,
+    RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES,
 };
 pub use regions::{
     compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32,
@@ -759,11 +760,13 @@ pub use substructure::{
     TBTF_VMAX_THRESHOLD_KMS,
 };
 pub use survey::{
-    cast_sightline_survey, cast_survey_absorber_catalog, format_absorber_catalog_csv,
-    AbsorberCatalogRow, IonCatalogSummary, IonRadialBinSummary, SurveyAbsorberCatalogConfig,
-    SurveyAbsorberCatalogResult, SurveyConfig, SurveyRayAbsorbers, SurveyRayEntry, SurveyResult,
-    DEFAULT_ABSORBER_RADIAL_BINS, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED,
-    MAX_ABSORBER_RADIAL_BINS, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
+    cast_sightline_survey, cast_survey_absorber_catalog, compute_cddf,
+    compute_kinematic_alignments, format_absorber_catalog_csv, format_cddf_csv,
+    gehrels_poisson_ci68, AbsorberCatalogRow, CddfBin, IonCatalogSummary, IonPairAlignment,
+    IonRadialBinSummary, SurveyAbsorberCatalogConfig, SurveyAbsorberCatalogResult, SurveyConfig,
+    SurveyRayAbsorbers, SurveyRayEntry, SurveyResult, DEFAULT_ABSORBER_RADIAL_BINS,
+    DEFAULT_CDDF_BIN_WIDTH_DEX, DEFAULT_KINEMATIC_MATCH_DS_KPC, DEFAULT_SURVEY_RAYS,
+    DEFAULT_SURVEY_SEED, MAX_ABSORBER_RADIAL_BINS, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
 };
 pub use timeseries::{
     build_synthetic_epoch_snapshot, compute_locked_global_bounds, compute_metrics_from_snapshot,

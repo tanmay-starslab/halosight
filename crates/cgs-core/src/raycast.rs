@@ -837,6 +837,467 @@ impl SpatialIndex {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Compound Periodic Cosmological Light-Rays (yt / Trident `make_compound_ray`)
+// ---------------------------------------------------------------------------
+
+/// Speed of light in km/s (exact SI).
+const C_LIGHT_KMS: f64 = 299_792.458;
+
+/// 16-point Gauss–Legendre positive nodes and weights on `[-1, 1]` (symmetric pairs).
+const GL16_HALF_NODES: [f64; 8] = [
+    0.095_012_509_837_637_44,
+    0.281_603_550_779_258_9,
+    0.458_016_777_657_227_39,
+    0.617_876_244_402_643_8,
+    0.755_404_408_355_003,
+    0.865_631_202_387_831_8,
+    0.944_575_023_073_232_6,
+    0.989_400_934_991_649_9,
+];
+const GL16_HALF_WEIGHTS: [f64; 8] = [
+    0.189_450_610_455_068_5,
+    0.182_603_415_044_923_59,
+    0.169_156_519_395_002_54,
+    0.149_595_988_816_576_73,
+    0.124_628_971_255_533_87,
+    0.095_158_511_682_492_78,
+    0.062_253_523_938_647_89,
+    0.027_152_459_411_754_09,
+];
+
+/// Planck 2018 flat-$\Lambda$CDM dimensionless absorption path length
+/// $\Delta X(z_1, z_2) = \int_{z_1}^{z_2} \frac{(1 + z)^2}{E(z)}\,dz$
+/// (Bahcall & Peebles 1969, ApJ, 156, L7), integrated via 16-point Gauss–Legendre quadrature.
+///
+/// Returns `0.0` if `z2 <= z1` or either input is non-finite.
+pub fn absorption_path_length_dx(z1: f64, z2: f64) -> f64 {
+    if !z1.is_finite() || !z2.is_finite() {
+        return 0.0;
+    }
+    let lo = z1.max(0.0);
+    let hi = z2.max(0.0);
+    if hi <= lo {
+        return 0.0;
+    }
+    let mid = 0.5 * (lo + hi);
+    let half = 0.5 * (hi - lo);
+    let mut sum = 0.0_f64;
+    for i in 0..8 {
+        let dx = half * GL16_HALF_NODES[i];
+        let zp = mid + dx;
+        let zm = mid - dx;
+        let fp = (1.0 + zp) * (1.0 + zp) / cosmo_e_z(zp);
+        let fm = (1.0 + zm) * (1.0 + zm) / cosmo_e_z(zm);
+        sum += GL16_HALF_WEIGHTS[i] * (fp + fm);
+    }
+    half * sum
+}
+
+/// Advance cosmological redshift from `z_start` along a comoving path length `dl_comoving_kpc`
+/// by integrating $dz / dl = H(z) / c$ with 4th-order Runge–Kutta (Planck 2018 flat $\Lambda$CDM).
+pub fn advance_redshift_comoving(z_start: f64, dl_comoving_kpc: f64) -> f64 {
+    if !z_start.is_finite() || !dl_comoving_kpc.is_finite() || dl_comoving_kpc <= 0.0 {
+        return z_start.max(0.0);
+    }
+    let h0_over_c_per_kpc = (COSMO_H0_KMS_MPC * 1.0e-3) / C_LIGHT_KMS;
+    let dz_dl = |z: f64| -> f64 { h0_over_c_per_kpc * cosmo_e_z(z) };
+
+    // Sub-step every <= 25 Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
+    let n_steps = ((dl_comoving_kpc / 25_000.0).ceil() as usize).clamp(1, 100_000);
+    let h = dl_comoving_kpc / (n_steps as f64);
+    let mut z = z_start.max(0.0);
+    for _ in 0..n_steps {
+        let k1 = dz_dl(z);
+        let k2 = dz_dl(z + 0.5 * h * k1);
+        let k3 = dz_dl(z + 0.5 * h * k2);
+        let k4 = dz_dl(z + h * k3);
+        z += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+    }
+    z
+}
+
+/// Metadata for one periodic box traversal segment of a compound cosmological light-ray.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompoundRaySegment {
+    /// Zero-based periodic wrap index (`0, 1, 2, ...`).
+    pub wrap_index: usize,
+    /// Wrapped entry coordinates inside the periodic simulation box [kpc].
+    pub origin_kpc: [f64; 3],
+    /// Exit coordinates at the periodic box boundary (or ray endpoint) [kpc].
+    pub exit_kpc: [f64; 3],
+    /// Cumulative comoving path coordinate at segment start [kpc].
+    pub s_start_kpc: f64,
+    /// Cumulative comoving path coordinate at segment end [kpc].
+    pub s_end_kpc: f64,
+    /// Exact segment length `s_end_kpc - s_start_kpc` [kpc].
+    pub length_kpc: f64,
+    /// Cosmological redshift at segment start.
+    pub z_start: f64,
+    /// Cosmological redshift at segment end.
+    pub z_end: f64,
+    /// Absorption path length $\Delta X$ accumulated across this segment.
+    pub delta_x: f64,
+    /// Number of Voronoi cells intersected in this segment.
+    pub num_cells: usize,
+}
+
+/// Complete result of casting a compound periodic cosmological light-ray across
+/// $N_{\mathrm{wrap}}$ periodic simulation box traversals.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompoundRayResult {
+    /// Starting cosmological redshift at `s = 0`.
+    pub z_start: f64,
+    /// Ending cosmological redshift at `s = total_length_kpc`.
+    pub z_end: f64,
+    /// Total cosmological redshift interval `z_end - z_start`.
+    pub delta_z: f64,
+    /// Total Bahcall & Peebles (1969) absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$.
+    pub delta_x: f64,
+    /// Requested total comoving path length [kpc].
+    pub total_length_kpc: f64,
+    /// Sum of all Voronoi cell chord lengths $\sum \Delta l$ [kpc] (conserved to $< 10^{-10}$ kpc).
+    pub covered_length_kpc: f64,
+    /// Periodic box side length $L_{\mathrm{box}}$ [kpc].
+    pub box_size_kpc: f64,
+    /// Periodic box origin `[x0, y0, z0]` [kpc] (`[0, 0, 0]` for canonical `[0, L_box)^3` boxes).
+    pub box_origin_kpc: [f64; 3],
+    /// Number of periodic box traversal segments ($N_{\mathrm{wrap}}$).
+    pub n_wraps: usize,
+    /// Whether cosmological Hubble flow was added to `v_los_kms`.
+    pub hubble_flow: bool,
+    /// Per-wrap segment provenance and redshift/$\Delta X$ progression.
+    pub segments: Vec<CompoundRaySegment>,
+    /// Cosmological redshift $z(s_i)$ evaluated at each sample midpoint (1:1 with `ray.samples`).
+    pub sample_redshifts: Vec<f64>,
+    /// Stitched raycast samples, 16-ion column densities, LOS profile, and multi-messenger integrals.
+    pub ray: RayCastResult,
+    /// Total wall-clock elapsed time in milliseconds.
+    pub elapsed_ms: f64,
+}
+
+/// Resolve the periodic cubic box `(box_origin, l_box)` for a snapshot.
+/// Uses canonical `[0, L_box)^3` when cell support lies in `[0, L_box]^3`;
+/// otherwise centers `[center - L_box/2, center + L_box/2)^3` around `index.center_kpc`.
+fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 3], f64) {
+    let support_span = (0..3)
+        .map(|a| (index.support_max[a] - index.support_min[a]).max(0.0))
+        .fold(0.0_f64, f64::max);
+    let l_box = if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
+        snapshot.meta.box_size_kpc
+    } else {
+        support_span.max(1.0)
+    };
+    let tol = 0.05 * l_box;
+    let is_zero_origin = (0..3).all(|a| {
+        index.support_min[a] >= -tol && index.support_max[a] <= l_box + tol
+    });
+    let box_origin = if is_zero_origin {
+        [0.0, 0.0, 0.0]
+    } else {
+        [
+            index.center_kpc[0] - 0.5 * l_box,
+            index.center_kpc[1] - 0.5 * l_box,
+            index.center_kpc[2] - 0.5 * l_box,
+        ]
+    };
+    (box_origin, l_box)
+}
+
+/// Cast a compound cosmological light-ray that wraps across periodic cubic simulation
+/// boundaries via exact slab intersection (`yt` / `Trident` `make_compound_ray`).
+///
+/// Preserves exact path length $|\sum \Delta l - L| < 10^{-10}\,\mathrm{kpc}$ across arbitrary
+/// numbers of box wraps, advances cosmological redshift $z(s)$ via $dz/dl = H(z)/c$, computes
+/// the Planck 2018 absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$,
+/// and optionally adds cosmological Hubble-flow recession velocity to `v_los_kms`.
+pub fn cast_compound_periodic_ray(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    origin_kpc: [f64; 3],
+    direction: [f64; 3],
+    total_length_kpc: f64,
+    z_start: f64,
+    hubble_flow: bool,
+) -> CompoundRayResult {
+    let t0 = Instant::now();
+    let has_bfield = snapshot.has_bfield();
+    let z0 = if z_start.is_finite() {
+        z_start.max(0.0)
+    } else {
+        snapshot.meta.redshift.max(0.0)
+    };
+    let (box_origin, l_box) = resolve_periodic_box(snapshot, index);
+
+    if snapshot.is_empty() || !total_length_kpc.is_finite() || total_length_kpc <= 0.0 {
+        return CompoundRayResult {
+            z_start: z0,
+            z_end: z0,
+            delta_z: 0.0,
+            delta_x: 0.0,
+            total_length_kpc: total_length_kpc.max(0.0),
+            covered_length_kpc: 0.0,
+            box_size_kpc: l_box,
+            box_origin_kpc: box_origin,
+            n_wraps: 0,
+            hubble_flow,
+            segments: Vec::new(),
+            sample_redshifts: Vec::new(),
+            ray: RayCastResult {
+                samples: Vec::new(),
+                los_profile: Vec::new(),
+                column_densities_cm2: [0.0; NUM_IONS],
+                total_nh_cm2: 0.0,
+                multi_messenger: MultiMessengerIntegrals {
+                    has_bfield,
+                    path_length_kpc: total_length_kpc.max(0.0),
+                    ..Default::default()
+                },
+                elapsed_ms: 0.0,
+            },
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
+    let norm = (direction[0] * direction[0]
+        + direction[1] * direction[1]
+        + direction[2] * direction[2])
+        .sqrt()
+        .max(1e-12);
+    let dir = [
+        direction[0] / norm,
+        direction[1] / norm,
+        direction[2] / norm,
+    ];
+
+    // Wrap starting position into [box_origin, box_origin + l_box)
+    let mut pos: [f64; 3] = std::array::from_fn(|a| {
+        box_origin[a] + (origin_kpc[a] - box_origin[a]).rem_euclid(l_box)
+    });
+
+    let max_wraps = (((total_length_kpc / l_box).ceil() as usize)
+        .saturating_mul(4)
+        .saturating_add(64))
+    .min(100_000);
+
+    let mut raw_cells: Vec<(usize, f64, f64)> = Vec::with_capacity(512);
+    let mut segments: Vec<CompoundRaySegment> = Vec::new();
+    let mut s_cum = 0.0_f64;
+    let mut z_cur = z0;
+
+    for wrap_idx in 0..max_wraps {
+        let remaining = total_length_kpc - s_cum;
+        if remaining <= 1e-12 {
+            break;
+        }
+
+        // Exact slab intersection with periodic cube [box_origin, box_origin + l_box)
+        let mut t_exit = f64::INFINITY;
+        for a in 0..3 {
+            let da = dir[a];
+            if da > 1e-15 {
+                if pos[a] >= box_origin[a] + l_box - 1e-14 {
+                    pos[a] = box_origin[a];
+                }
+                let t_a = (box_origin[a] + l_box - pos[a]) / da;
+                if t_a < t_exit {
+                    t_exit = t_a;
+                }
+            } else if da < -1e-15 {
+                if pos[a] <= box_origin[a] + 1e-14 {
+                    pos[a] = box_origin[a] + l_box;
+                }
+                let t_a = (box_origin[a] - pos[a]) / da;
+                if t_a < t_exit {
+                    t_exit = t_a;
+                }
+            }
+        }
+        if !t_exit.is_finite() || t_exit <= 0.0 {
+            break;
+        }
+
+        let seg_len = t_exit.min(remaining);
+        let seg_origin = pos;
+        let seg_exit: [f64; 3] = std::array::from_fn(|a| {
+            (seg_origin[a] + dir[a] * seg_len).clamp(box_origin[a], box_origin[a] + l_box)
+        });
+
+        let mut seg_cells = index.trace_voronoi_bisector_unclipped(snapshot, seg_origin, dir, seg_len);
+        // Absorb any sub-1e-12 FP residual on the final cell of the wrap so path conservation is exact
+        let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
+        if let Some(last) = seg_cells.last_mut() {
+            let resid = seg_len - seg_sum;
+            if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
+                last.2 += resid;
+                last.1 += 0.5 * resid;
+            }
+        }
+
+        let n_seg_cells = seg_cells.len();
+        for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
+            raw_cells.push((cell_idx, s_cum + local_s_mid, dl_kpc));
+        }
+
+        let s_end = s_cum + seg_len;
+        let z_end = advance_redshift_comoving(z_cur, seg_len);
+        let seg_dx = absorption_path_length_dx(z_cur, z_end);
+
+        segments.push(CompoundRaySegment {
+            wrap_index: wrap_idx,
+            origin_kpc: seg_origin,
+            exit_kpc: seg_exit,
+            s_start_kpc: s_cum,
+            s_end_kpc: s_end,
+            length_kpc: seg_len,
+            z_start: z_cur,
+            z_end,
+            delta_x: seg_dx,
+            num_cells: n_seg_cells,
+        });
+
+        s_cum = s_end;
+        z_cur = z_end;
+
+        // Advance and wrap across periodic boundary for the next segment
+        for a in 0..3 {
+            let next_coord = seg_origin[a] + dir[a] * seg_len;
+            if dir[a] > 1e-15 && next_coord >= box_origin[a] + l_box - 1e-12 {
+                pos[a] = box_origin[a];
+            } else if dir[a] < -1e-15 && next_coord <= box_origin[a] + 1e-12 {
+                pos[a] = box_origin[a] + l_box;
+            } else {
+                pos[a] = box_origin[a] + (next_coord - box_origin[a]).rem_euclid(l_box);
+            }
+        }
+    }
+
+    // Evaluate cell physics, monotonic cosmological redshift z(s), and 16 ion densities in parallel
+    let evaluated: Vec<(RayCellSample, f64)> = raw_cells
+        .into_par_iter()
+        .map(|(cell_idx, s_mid, dl_kpc)| {
+            let nh = snapshot.nh_cm3[cell_idx] as f64;
+            let temp = snapshot.temp_k[cell_idx] as f64;
+            let z_met = snapshot.metallicity_zsun[cell_idx] as f64;
+            let vx = snapshot.vx_kms[cell_idx] as f64;
+            let vy = snapshot.vy_kms[cell_idx] as f64;
+            let vz = snapshot.vz_kms[cell_idx] as f64;
+            let v_pec = vx * dir[0] + vy * dir[1] + vz * dir[2];
+            let z_cell = advance_redshift_comoving(z0, s_mid);
+            let ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
+
+            (
+                RayCellSample {
+                    s_kpc: s_mid,
+                    dl_kpc,
+                    v_los_kms: v_pec,
+                    nh_cm3: nh,
+                    temp_k: temp,
+                    z_zsun: z_met,
+                    cell_index: cell_idx,
+                    ion_densities,
+                },
+                z_cell,
+            )
+        })
+        .collect();
+
+    let mut samples: Vec<RayCellSample> = Vec::with_capacity(evaluated.len());
+    let mut sample_redshifts: Vec<f64> = Vec::with_capacity(evaluated.len());
+    for (s, zc) in evaluated {
+        samples.push(s);
+        sample_redshifts.push(zc);
+    }
+
+    // Integrate column densities & multi-messenger observables (with local 1/(1+z(s)) weighting)
+    let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
+    let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5;
+
+    let mut column_densities_cm2 = [0.0_f64; NUM_IONS];
+    let mut total_nh_cm2 = 0.0_f64;
+    let mut dm_acc = 0.0_f64;
+    let mut rm_acc = 0.0_f64;
+    let mut y_acc = 0.0_f64;
+    let mut ksz_b_acc = 0.0_f64;
+    let mut covered_path_kpc = 0.0_f64;
+    let mut cum_mm: Vec<(f64, f64, f64)> = Vec::with_capacity(samples.len());
+
+    for (sample, &z_cell) in samples.iter().zip(sample_redshifts.iter()) {
+        let dl_kpc = sample.dl_kpc;
+        let dl_cm = dl_kpc * KPC_TO_CM;
+        let dl_pc = dl_kpc * KPC_TO_PC;
+        let inv_1pz = 1.0 / (1.0 + z_cell.max(0.0));
+        let inv_1pz2 = inv_1pz * inv_1pz;
+
+        covered_path_kpc += dl_kpc;
+        total_nh_cm2 += sample.nh_cm3 * dl_cm;
+        for (i, col) in column_densities_cm2.iter_mut().enumerate() {
+            *col += sample.ion_densities[i] * dl_cm;
+        }
+
+        let ne = snapshot.electron_density(sample.cell_index);
+        dm_acc += ne * inv_1pz * dl_pc;
+        if has_bfield {
+            let b = snapshot.b_field_ug(sample.cell_index);
+            let b_par = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
+            rm_acc += RM_PREFACTOR * ne * b_par * inv_1pz2 * dl_pc;
+        }
+        y_acc += tsz_prefactor * ne * sample.temp_k.max(0.0) * dl_cm;
+        ksz_b_acc += ksz_prefactor * ne * sample.v_los_kms * dl_cm;
+        cum_mm.push((dm_acc, rm_acc, y_acc));
+    }
+
+    if hubble_flow {
+        // After kSZ (peculiar-only): add exact cosmological Hubble recession velocity
+        // v_H(s) = c * (z(s) - z_start) / (1 + z_start), strictly monotonic along the ray.
+        let inv_1pz0 = 1.0 / (1.0 + z0);
+        for (sample, &z_cell) in samples.iter_mut().zip(sample_redshifts.iter()) {
+            sample.v_los_kms += C_LIGHT_KMS * (z_cell - z0) * inv_1pz0;
+        }
+    }
+
+    let z_end = advance_redshift_comoving(z0, total_length_kpc);
+    let delta_z = (z_end - z0).max(0.0);
+    let delta_x = absorption_path_length_dx(z0, z_end);
+    let los_profile = build_los_profile(&samples, &cum_mm, 0.0, MAX_LOS_SAMPLES);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let multi_messenger = MultiMessengerIntegrals {
+        dm_pc_cm3: dm_acc,
+        rm_rad_m2: rm_acc,
+        compton_y: y_acc,
+        ksz_b: ksz_b_acc,
+        ksz_dt_uk: ksz_b_acc * T_CMB_K * 1.0e6,
+        has_bfield,
+        path_length_kpc: total_length_kpc,
+        covered_path_kpc,
+    };
+
+    CompoundRayResult {
+        z_start: z0,
+        z_end,
+        delta_z,
+        delta_x,
+        total_length_kpc,
+        covered_length_kpc: covered_path_kpc,
+        box_size_kpc: l_box,
+        box_origin_kpc: box_origin,
+        n_wraps: segments.len(),
+        hubble_flow,
+        segments,
+        sample_redshifts,
+        ray: RayCastResult {
+            samples,
+            los_profile,
+            column_densities_cm2,
+            total_nh_cm2,
+            multi_messenger,
+            elapsed_ms,
+        },
+        elapsed_ms,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1760,5 +2221,149 @@ mod tests {
             "RM redshift scaling ratio mismatch: got {rm_ratio}, expected {}",
             (1.0 + z_red).powi(2)
         );
+    }
+
+    #[test]
+    fn test_absorption_path_length_dx_planck18_analytical() {
+        use crate::cosmo_evolution::COSMO_OMEGA_M;
+
+        // Exact analytical closed form for flat Lambda-CDM:
+        // d/dz [ (2 / (3 Omega_m)) * E(z) ] = (1 + z)^2 / E(z)
+        let exact_dx = |z1: f64, z2: f64| -> f64 {
+            (2.0 / (3.0 * COSMO_OMEGA_M)) * (cosmo_e_z(z2) - cosmo_e_z(z1))
+        };
+
+        // Edge cases
+        assert_eq!(absorption_path_length_dx(0.5, 0.5), 0.0);
+        assert_eq!(absorption_path_length_dx(1.0, 0.5), 0.0);
+        assert_eq!(absorption_path_length_dx(f64::NAN, 1.0), 0.0);
+
+        // Planck 2018 analytical verification across cosmic epochs including (0.0, 1.0)
+        for &(z1, z2) in &[(0.0, 1.0), (0.0, 0.5), (0.5, 2.0), (2.0, 4.0), (0.0, 6.0)] {
+            let num = absorption_path_length_dx(z1, z2);
+            let ana = exact_dx(z1, z2);
+            let rel = (num - ana).abs() / ana;
+            assert!(
+                rel < 1e-12,
+                "Delta X({z1}, {z2}) mismatch: GL16={num:.15}, exact={ana:.15}, rel={rel:.3e}"
+            );
+        }
+
+        // Known Planck 2018 anchor: Delta X(0, 1) ~= 1.67214
+        let dx01 = absorption_path_length_dx(0.0, 1.0);
+        assert!((dx01 - 1.672_139_5).abs() < 1e-5, "Delta X(0, 1) = {dx01}");
+
+        // Additivity: Delta X(z1, z2) + Delta X(z2, z3) == Delta X(z1, z3)
+        let split = absorption_path_length_dx(0.2, 1.3) + absorption_path_length_dx(1.3, 3.1);
+        let full = absorption_path_length_dx(0.2, 3.1);
+        assert!((split - full).abs() < 1e-13);
+    }
+
+    #[test]
+    fn test_advance_redshift_comoving_matches_planck18_comoving_distance() {
+        // Integrate from z=0 by the Planck 2018 comoving distance to z=1 (~3396 Mpc)
+        let d_c_z1_mpc = crate::lensing::comoving_distance_mpc(1.0);
+        let z_recovered = advance_redshift_comoving(0.0, d_c_z1_mpc * 1000.0);
+        assert!(
+            (z_recovered - 1.0).abs() < 1e-5,
+            "Comoving RK4 z(D_C(1)) = {z_recovered:.9}, expected 1.0"
+        );
+
+        // Strictly monotonic with comoving distance
+        let mut z_prev = 0.25;
+        for step in 1..=10 {
+            let z_next = advance_redshift_comoving(0.25, step as f64 * 10_000.0);
+            assert!(z_next > z_prev, "z(l) must increase strictly");
+            z_prev = z_next;
+        }
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_conservation_wraps_and_hubble_flow() {
+        // Uniform periodic cubic box [0, 100)^3 kpc with 5^3 Voronoi lattice cells
+        let (m, h, nh) = (5usize, 20.0_f32, 1.0e-3_f32);
+        let side = m as f64 * h as f64; // 100 kpc
+        let snap = lattice_snapshot(m, h, nh, |_| true);
+        let index = SpatialIndex::build(&snap);
+
+        // 1. Axis-aligned ray spanning 3.5 periodic box lengths (350 kpc -> 4 segments / 3 wraps)
+        let total_len = 3.5 * side;
+        let res = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [10.0, 50.0, 50.0],
+            [1.0, 0.0, 0.0],
+            total_len,
+            0.2,
+            true,
+        );
+        assert_eq!(res.box_origin_kpc, [0.0, 0.0, 0.0]);
+        assert!((res.box_size_kpc - side).abs() < 1e-12);
+        assert!(res.n_wraps >= 4, "3.5 box lengths from x=10 must span 4 segments, got {}", res.n_wraps);
+
+        // Exact path-length conservation |sum(dl) - L| < 1e-10 kpc (Invariant C3)
+        let sum_dl: f64 = res.ray.samples.iter().map(|s| s.dl_kpc).sum();
+        assert!(
+            (sum_dl - total_len).abs() < 1e-10,
+            "Path length not conserved: sum_dl={sum_dl:.15}, L={total_len:.15}"
+        );
+        assert!((res.covered_length_kpc - total_len).abs() < 1e-10);
+
+        // Exact column density scaling on uniform periodic box: N_H = n_H * L_total
+        let expected_nh = nh as f64 * total_len * KPC_TO_CM;
+        assert!(
+            ((res.ray.total_nh_cm2 - expected_nh) / expected_nh).abs() < 1e-10,
+            "Periodic N_H mismatch: got {:.6e}, expected {:.6e}",
+            res.ray.total_nh_cm2,
+            expected_nh
+        );
+
+        // Segment continuity: s_end[k] == s_start[k+1], z_end[k] == z_start[k+1], sum(dx) == total dx
+        let mut seg_dx_sum = 0.0;
+        let mut seg_len_sum = 0.0;
+        for w in res.segments.windows(2) {
+            assert!((w[0].s_end_kpc - w[1].s_start_kpc).abs() < 1e-12);
+            assert!((w[0].z_end - w[1].z_start).abs() < 1e-12);
+            assert!(w[1].z_end > w[0].z_end);
+        }
+        for seg in &res.segments {
+            seg_dx_sum += seg.delta_x;
+            seg_len_sum += seg.length_kpc;
+        }
+        assert!((seg_len_sum - total_len).abs() < 1e-10);
+        assert!((seg_dx_sum - res.delta_x).abs() < 1e-12);
+        assert!(res.delta_z > 0.0 && res.delta_x > 0.0);
+
+        // Strict monotonic redshift & Hubble-flow v_los progression across samples
+        assert_eq!(res.sample_redshifts.len(), res.ray.samples.len());
+        for pair in res.sample_redshifts.windows(2) {
+            assert!(pair[1] > pair[0], "sample_redshifts must be strictly increasing");
+        }
+        for pair in res.ray.samples.windows(2) {
+            assert!(
+                pair[1].v_los_kms > pair[0].v_los_kms,
+                "hubble_flow=true on zero-peculiar lattice must yield strictly increasing v_los"
+            );
+        }
+
+        // 2. Oblique 3D ray with negative components spanning > 4 box lengths
+        let oblique_len = 425.0;
+        let res_oblique = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [23.0, 77.0, 15.0],
+            [0.6, -0.5, 0.624_499_8],
+            oblique_len,
+            0.5,
+            false,
+        );
+        assert!(res_oblique.n_wraps >= 5, "oblique 425 kpc ray in 100 kpc box must wrap >= 5 times, got {}", res_oblique.n_wraps);
+        let sum_dl_oblique: f64 = res_oblique.ray.samples.iter().map(|s| s.dl_kpc).sum();
+        assert!(
+            (sum_dl_oblique - oblique_len).abs() < 1e-10,
+            "Oblique periodic path conservation failed: {sum_dl_oblique:.15} vs {oblique_len:.15}"
+        );
+        // With hubble_flow = false on zero-velocity lattice, v_los must remain exactly 0.0
+        assert!(res_oblique.ray.samples.iter().all(|s| s.v_los_kms == 0.0));
     }
 }

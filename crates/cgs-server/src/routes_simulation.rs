@@ -1305,13 +1305,20 @@ pub(crate) async fn survey_absorber_catalog_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("json");
-    let as_csv = if fmt_raw.eq_ignore_ascii_case("json") {
-        false
+    enum SurveyExportFormat {
+        Json,
+        CatalogCsv,
+        CddfCsv,
+    }
+    let export_fmt = if fmt_raw.eq_ignore_ascii_case("json") {
+        SurveyExportFormat::Json
     } else if fmt_raw.eq_ignore_ascii_case("csv") {
-        true
+        SurveyExportFormat::CatalogCsv
+    } else if fmt_raw.eq_ignore_ascii_case("cddf_csv") {
+        SurveyExportFormat::CddfCsv
     } else {
         return bad(format!(
-            "Unsupported format '{fmt_raw}'. Supported formats: json, csv"
+            "Unsupported format '{fmt_raw}'. Supported formats: json, csv, cddf_csv"
         ));
     };
 
@@ -1348,26 +1355,31 @@ pub(crate) async fn survey_absorber_catalog_handler(
                 c.last_raycast_ms = Some(result.elapsed_ms / (result.n_rays as f64));
             }
         }
-        if as_csv {
-            Err(format_absorber_catalog_csv(&result.catalog))
-        } else {
-            Ok(result)
+        match export_fmt {
+            SurveyExportFormat::Json => Ok(result),
+            SurveyExportFormat::CatalogCsv => Err((
+                "salsa_absorber_catalog.csv",
+                format_absorber_catalog_csv(&result.catalog),
+            )),
+            SurveyExportFormat::CddfCsv => Err((
+                "salsa_absorber_cddf.csv",
+                cgs_core::format_cddf_csv(&result.ion_summaries),
+            )),
         }
     })
     .await;
 
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(csv)) => {
+        Ok(Err((filename, csv))) => {
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/csv; charset=utf-8"),
             );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment; filename=\"salsa_absorber_catalog.csv\""),
-            );
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+                headers.insert(header::CONTENT_DISPOSITION, val);
+            }
             (StatusCode::OK, headers, csv).into_response()
         }
         Err(e) => (

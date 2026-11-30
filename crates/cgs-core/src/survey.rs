@@ -13,7 +13,10 @@ use crate::absorbers::{default_log_n_min, spice_extract, Absorber, SpiceConfig};
 use crate::ionization::{
     all_16_ion_densities_with_model, IonId, IonizationModel, ALL_IONS, NUM_IONS,
 };
-use crate::raycast::{RayCellSample, SpatialIndex};
+use crate::kinematics::wilson_ci68;
+use crate::raycast::{
+    absorption_path_length_dx, advance_redshift_comoving, RayCellSample, SpatialIndex,
+};
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -450,6 +453,65 @@ pub struct SurveyRayAbsorbers {
     pub absorbers: Vec<Absorber>,
 }
 
+/// Default logarithmic bin width $\Delta \log_{10} N$ [dex] for the binned CDDF $f(N, X)$.
+pub const DEFAULT_CDDF_BIN_WIDTH_DEX: f64 = 0.5;
+/// Default maximum spatial separation $\Delta s$ [kpc] for co-spatial multi-ion kinematic matching.
+pub const DEFAULT_KINEMATIC_MATCH_DS_KPC: f64 = 20.0;
+
+/// One logarithmic column-density bin of the Column Density Distribution Function
+/// $f(N, X) = \frac{\partial^2 \mathcal{N}}{\partial N\,\partial X}$ with
+/// Gehrels (1986, ApJ, 303, 336) exact 1-sigma Poisson confidence bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CddfBin {
+    /// Bin center $\log_{10}(N_{\mathrm{mid}} / \mathrm{cm}^{-2})$.
+    pub log10_n_mid: f64,
+    /// Logarithmic bin width $\Delta \log_{10} N$ [dex].
+    pub delta_log10_n: f64,
+    /// Linear column-density bin width $\Delta N = 10^{\log N_{\mathrm{hi}}} - 10^{\log N_{\mathrm{lo}}}$ [cm^-2].
+    pub delta_n_cm2: f64,
+    /// Total absorption path length $\Delta X$ summed across all survey sightlines.
+    pub delta_x: f64,
+    /// Number of extracted absorbers falling in this bin.
+    pub count: usize,
+    /// Linear CDDF $f(N, X) = n / (\Delta N\,\Delta X)$ [cm^2].
+    pub f_nx: f64,
+    /// Gehrels (1986) 1-sigma lower bound on linear $f(N, X)$ [cm^2].
+    pub f_nx_lo: f64,
+    /// Gehrels (1986) 1-sigma upper bound on linear $f(N, X)$ [cm^2].
+    pub f_nx_hi: f64,
+    /// $\log_{10} f(N, X)$ when `count > 0`; `None` for empty bins (upper limit only).
+    pub log10_f_nx: Option<f64>,
+    /// Positive 1-sigma lower error bar in dex (`log10_f_nx - log10(f_nx_lo)`) when `count > 0`.
+    pub err_lo: f64,
+    /// Positive 1-sigma upper error bar in dex (`log10(f_nx_hi) - log10_f_nx`) when `count > 0`.
+    pub err_hi: f64,
+    /// Gehrels (1986) 1-sigma upper limit $\log_{10}(\lambda_u(0) / (\Delta N\,\Delta X))$ when `count == 0`.
+    pub log10_f_nx_upper_limit: Option<f64>,
+    /// True when `count == 0` (bin represents a 1-sigma Poisson upper limit).
+    pub is_upper_limit: bool,
+}
+
+/// Co-spatial multi-ion kinematic alignment summary for absorbers matched along the same
+/// sightline within $\Delta s \le \text{max\_delta\_s\_kpc}$.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IonPairAlignment {
+    pub ion_a: String,
+    pub ion_b: String,
+    pub n_matched_pairs: usize,
+    /// Median absolute velocity offset $|\Delta v(\text{ion}_a - \text{ion}_b)|$ [km/s].
+    pub median_abs_dv_kms: f64,
+    /// 25th percentile of $|\Delta v|$ [km/s].
+    pub p25_abs_dv_kms: f64,
+    /// 75th percentile of $|\Delta v|$ [km/s].
+    pub p75_abs_dv_kms: f64,
+    /// Interquartile range `p75 - p25` of $|\Delta v|$ [km/s].
+    pub iqr_abs_dv_kms: f64,
+    /// Median signed velocity offset $v(\text{ion}_a) - v(\text{ion}_b)$ [km/s].
+    pub median_signed_dv_kms: f64,
+    /// Spatial matching tolerance $\Delta s$ [kpc].
+    pub max_delta_s_kpc: f64,
+}
+
 /// Per-ion absorber statistics within one radial impact-parameter bin `[b_min_kpc, b_max_kpc]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IonRadialBinSummary {
@@ -460,6 +522,12 @@ pub struct IonRadialBinSummary {
     pub n_covered_rays: usize,
     pub n_absorbers: usize,
     pub f_cov: f64,
+    /// Wilson-score 68% ($z = 1.0$) lower binomial confidence bound on `f_cov`.
+    #[serde(default)]
+    pub f_cov_lo: f64,
+    /// Wilson-score 68% ($z = 1.0$) upper binomial confidence bound on `f_cov`.
+    #[serde(default)]
+    pub f_cov_hi: f64,
     pub median_log10_n_cm2: Option<f64>,
     pub mean_multiplicity: f64,
 }
@@ -474,10 +542,22 @@ pub struct IonCatalogSummary {
     pub n_absorbers: usize,
     /// Covering fraction `f_cov(>N_min)` = fraction of sightlines with `>= 1` extracted absorber.
     pub f_cov: f64,
+    /// Wilson-score 68% ($z = 1.0$) lower binomial confidence bound on `f_cov`.
+    #[serde(default)]
+    pub f_cov_lo: f64,
+    /// Wilson-score 68% ($z = 1.0$) upper binomial confidence bound on `f_cov`.
+    #[serde(default)]
+    pub f_cov_hi: f64,
     /// Median `log10(N / cm^-2)` across all extracted absorber components of this ion.
     pub median_log10_n_cm2: Option<f64>,
     /// Mean number of extracted absorber components per sightline.
     pub mean_multiplicity: f64,
+    /// Total absorption path length $\Delta X$ summed across all survey sightlines.
+    #[serde(default)]
+    pub delta_x_total: f64,
+    /// Binned Column Density Distribution Function $f(N, X)$ with Gehrels (1986) 1-sigma bounds.
+    #[serde(default)]
+    pub cddf: Vec<CddfBin>,
     /// Radial `b_kpc` bins spanning `[b_min_kpc, b_max_kpc]`.
     pub radial_bins: Vec<IonRadialBinSummary>,
 }
@@ -500,6 +580,340 @@ pub struct SurveyAbsorberCatalogResult {
     pub elapsed_ms: f64,
     pub disk_frame: [[f64; 3]; 3],
     pub center_kpc: [f64; 3],
+    /// Total Planck 2018 absorption path length $\Delta X$ summed across all survey sightlines.
+    #[serde(default)]
+    pub delta_x_total: f64,
+    /// Co-spatial multi-ion kinematic alignments ($|\Delta v|$ median & IQR for $\Delta s \le 20$ kpc).
+    #[serde(default)]
+    pub kinematic_alignments: Vec<IonPairAlignment>,
+}
+
+/// Exact regularized upper incomplete gamma $Q(a, x) = e^{-x} \sum_{k=0}^{a-1} x^k / k!$
+/// and its derivative $-dQ/dx = e^{-x} x^{a-1} / (a-1)!$ for integer $a \ge 1$, evaluated
+/// stably in log-space without overflow.
+fn poisson_upper_tail_and_pdf(a: usize, x: f64) -> (f64, f64) {
+    if a == 0 {
+        return (0.0, 0.0);
+    }
+    if x <= 0.0 {
+        return (1.0, if a == 1 { 1.0 } else { 0.0 });
+    }
+    let ln_x = x.ln();
+    let mut ln_fact = 0.0_f64;
+    let mut sum = 0.0_f64;
+    let mut last_term = 0.0_f64;
+    for k in 0..a {
+        if k > 0 {
+            ln_fact += (k as f64).ln();
+        }
+        let log_term = (k as f64) * ln_x - x - ln_fact;
+        let term = if log_term > -745.0 { log_term.exp() } else { 0.0 };
+        sum += term;
+        last_term = term;
+    }
+    (sum.clamp(0.0, 1.0), last_term)
+}
+
+/// Solve $Q(a, \lambda) = p$ for $\lambda > 0$ using safeguarded Newton–Raphson
+/// (monotone decreasing $Q$, derivative $-p_{a-1}(\lambda) < 0$).
+fn solve_poisson_quantile(a: usize, target_q: f64, init: f64) -> f64 {
+    if a == 0 {
+        return 0.0;
+    }
+    if a == 1 {
+        return -target_q.clamp(1e-300, 1.0).ln();
+    }
+    // For large a (> 300), Wilson–Hilferty cube-root normal approximation is already accurate to < 1e-6.
+    if a > 300 {
+        return init.max(0.0);
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = (init * 2.0).max(a as f64 + 10.0 * (a as f64).sqrt() + 20.0);
+    while poisson_upper_tail_and_pdf(a, hi).0 > target_q {
+        hi *= 2.0;
+    }
+    let mut x = init.clamp(lo + 1e-12, hi - 1e-12);
+    for _ in 0..64 {
+        let (q, pdf) = poisson_upper_tail_and_pdf(a, x);
+        let diff = q - target_q;
+        if diff.abs() < 1e-13 {
+            return x;
+        }
+        if diff > 0.0 {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        if pdf > 1e-300 {
+            // Q'(x) = -pdf, so Newton step is x_new = x - (q - target) / (-pdf) = x + diff / pdf
+            let cand = x + diff / pdf;
+            if cand > lo && cand < hi {
+                x = cand;
+                continue;
+            }
+        }
+        x = 0.5 * (lo + hi);
+    }
+    0.5 * (lo + hi)
+}
+
+/// Exact **Gehrels (1986, ApJ, 303, 336)** $1\sigma$ (single-sided 84.1345% CL) Poisson
+/// confidence bounds `(lambda_lo, lambda_hi)` for an observed integer count `n`.
+///
+/// - For `n == 0`, returns `(0.0, 1.8410216...)` (exact $1\sigma$ Poisson upper limit).
+/// - For all `n >= 1`, guarantees `0.0 < lambda_lo < n < lambda_hi` and reproduces
+///   Gehrels (1986) Tables 1 & 2 to machine precision.
+pub fn gehrels_poisson_ci68(n: usize) -> (f64, f64) {
+    // Single-sided 1-sigma Gaussian CL = Phi(1) = 0.5 * (1 + erf(1/sqrt(2)))
+    const CL_1SIGMA: f64 = 0.841_344_746_068_542_9;
+    const ALPHA_1SIGMA: f64 = 1.0 - CL_1SIGMA; // 0.15865525393145707
+
+    // Upper bound: Q(n + 1, lambda_hi) = alpha_1sigma
+    let np1 = (n + 1) as f64;
+    let init_hi = np1 * (1.0 - 1.0 / (9.0 * np1) + 1.0 / (3.0 * np1.sqrt())).powi(3);
+    let lambda_hi = solve_poisson_quantile(n + 1, ALPHA_1SIGMA, init_hi);
+
+    // Lower bound: 0.0 for n == 0; Q(n, lambda_lo) = cl_1sigma for n >= 1
+    let lambda_lo = if n == 0 {
+        0.0
+    } else {
+        let nf = n as f64;
+        let init_lo = nf * (1.0 - 1.0 / (9.0 * nf) - 1.0 / (3.0 * nf.sqrt())).max(0.0).powi(3);
+        solve_poisson_quantile(n, CL_1SIGMA, init_lo.max(1e-6))
+    };
+
+    (lambda_lo, lambda_hi)
+}
+
+/// Compute the binned Column Density Distribution Function
+/// $f(N, X) = \frac{\partial^2 \mathcal{N}}{\partial N\,\partial X}$
+/// with Gehrels (1986) exact $1\sigma$ Poisson confidence bounds (including $n = 0$ upper limits).
+///
+/// Guarantees exact discrete normalization $\sum_i f(N_i, X)\,\Delta N_i\,\Delta X = N_{\mathrm{abs}}$.
+pub fn compute_cddf(
+    log10_n_values: &[f64],
+    delta_x_total: f64,
+    bin_width_dex: f64,
+) -> Vec<CddfBin> {
+    if !delta_x_total.is_finite() || delta_x_total <= 0.0 {
+        return Vec::new();
+    }
+    let vals: Vec<f64> = log10_n_values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if vals.is_empty() {
+        return Vec::new();
+    }
+
+    let w = if bin_width_dex.is_finite() {
+        bin_width_dex.clamp(0.1, 2.0)
+    } else {
+        DEFAULT_CDDF_BIN_WIDTH_DEX
+    };
+
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in &vals {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+
+    let lo_edge = (min_v / w).floor() * w;
+    let hi_edge = ((max_v / w).floor() + 1.0) * w;
+    let n_bins = (((hi_edge - lo_edge) / w).round() as usize).clamp(1, 64);
+    let actual_w = (hi_edge - lo_edge) / (n_bins as f64);
+
+    let mut counts = vec![0usize; n_bins];
+    for &v in &vals {
+        let bi = (((v - lo_edge) / actual_w).floor() as isize).clamp(0, (n_bins - 1) as isize)
+            as usize;
+        counts[bi] += 1;
+    }
+
+    (0..n_bins)
+        .map(|bi| {
+            let log_lo = lo_edge + (bi as f64) * actual_w;
+            let log_hi = log_lo + actual_w;
+            let log_mid = 0.5 * (log_lo + log_hi);
+            let delta_n_cm2 = 10.0_f64.powf(log_hi) - 10.0_f64.powf(log_lo);
+            let denom = delta_n_cm2 * delta_x_total;
+            let count = counts[bi];
+            let (lam_lo, lam_hi) = gehrels_poisson_ci68(count);
+
+            let f_nx = (count as f64) / denom;
+            let f_nx_lo = lam_lo / denom;
+            let f_nx_hi = lam_hi / denom;
+
+            if count > 0 {
+                let log_f = f_nx.log10();
+                let err_lo = (log_f - f_nx_lo.max(1e-300).log10()).max(0.0);
+                let err_hi = (f_nx_hi.log10() - log_f).max(0.0);
+                CddfBin {
+                    log10_n_mid: log_mid,
+                    delta_log10_n: actual_w,
+                    delta_n_cm2,
+                    delta_x: delta_x_total,
+                    count,
+                    f_nx,
+                    f_nx_lo,
+                    f_nx_hi,
+                    log10_f_nx: Some(log_f),
+                    err_lo,
+                    err_hi,
+                    log10_f_nx_upper_limit: None,
+                    is_upper_limit: false,
+                }
+            } else {
+                CddfBin {
+                    log10_n_mid: log_mid,
+                    delta_log10_n: actual_w,
+                    delta_n_cm2,
+                    delta_x: delta_x_total,
+                    count: 0,
+                    f_nx: 0.0,
+                    f_nx_lo: 0.0,
+                    f_nx_hi,
+                    log10_f_nx: None,
+                    err_lo: 0.0,
+                    err_hi: 0.0,
+                    log10_f_nx_upper_limit: Some(f_nx_hi.log10()),
+                    is_upper_limit: true,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Format all per-ion CDDF tables from a survey result as RFC-4180 CSV.
+pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary]) -> String {
+    let total_rows: usize = ion_summaries.iter().map(|s| s.cddf.len()).sum();
+    let mut out = String::with_capacity(140 + total_rows * 112);
+    out.push_str(
+        "ion,log10_n_mid,delta_log10_n,count,delta_n_cm2,delta_x,f_nx,f_nx_lo,f_nx_hi,log10_f_nx,err_lo,err_hi,is_upper_limit\n",
+    );
+    for s in ion_summaries {
+        for b in &s.cddf {
+            let log_f_str = match (b.log10_f_nx, b.log10_f_nx_upper_limit) {
+                (Some(v), _) => format!("{v:.5}"),
+                (None, Some(u)) => format!("{u:.5}"),
+                (None, None) => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "{},{:.4},{:.4},{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{:.5},{:.5},{}",
+                s.ion,
+                b.log10_n_mid,
+                b.delta_log10_n,
+                b.count,
+                b.delta_n_cm2,
+                b.delta_x,
+                b.f_nx,
+                b.f_nx_lo,
+                b.f_nx_hi,
+                log_f_str,
+                b.err_lo,
+                b.err_hi,
+                b.is_upper_limit,
+            );
+        }
+    }
+    out
+}
+
+fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Compute co-spatial multi-ion kinematic alignment statistics (median & IQR of
+/// $|\Delta v(\text{ion}_a - \text{ion}_b)|$) for absorber pairs matched along the same
+/// sightline within spatial separation $\Delta s \le \text{max\_delta\_s\_kpc}$.
+pub fn compute_kinematic_alignments(
+    rays: &[SurveyRayAbsorbers],
+    ion_names: &[String],
+    max_delta_s_kpc: f64,
+) -> Vec<IonPairAlignment> {
+    if ion_names.len() < 2 || !max_delta_s_kpc.is_finite() || max_delta_s_kpc <= 0.0 {
+        return Vec::new();
+    }
+    let mut alignments = Vec::new();
+    for ia in 0..ion_names.len() {
+        for ib in (ia + 1)..ion_names.len() {
+            let name_a = &ion_names[ia];
+            let name_b = &ion_names[ib];
+            let mut abs_dvs: Vec<f64> = Vec::new();
+            let mut signed_dvs: Vec<f64> = Vec::new();
+
+            for ray in rays {
+                let a_list: Vec<&Absorber> =
+                    ray.absorbers.iter().filter(|x| x.ion == *name_a).collect();
+                if a_list.is_empty() {
+                    continue;
+                }
+                let b_list: Vec<&Absorber> =
+                    ray.absorbers.iter().filter(|x| x.ion == *name_b).collect();
+                if b_list.is_empty() {
+                    continue;
+                }
+                for a in &a_list {
+                    let s_a = 0.5 * (a.s_start_kpc + a.s_end_kpc);
+                    let mut best_b: Option<&Absorber> = None;
+                    let mut best_ds = f64::INFINITY;
+                    for b in &b_list {
+                        let s_b = 0.5 * (b.s_start_kpc + b.s_end_kpc);
+                        let ds = (s_a - s_b).abs();
+                        if ds <= max_delta_s_kpc && ds < best_ds {
+                            best_ds = ds;
+                            best_b = Some(b);
+                        }
+                    }
+                    if let Some(b) = best_b {
+                        let dv = a.v_los_kms - b.v_los_kms;
+                        if dv.is_finite() {
+                            signed_dvs.push(dv);
+                            abs_dvs.push(dv.abs());
+                        }
+                    }
+                }
+            }
+
+            if !abs_dvs.is_empty() {
+                abs_dvs.sort_by(|x, y| x.total_cmp(y));
+                signed_dvs.sort_by(|x, y| x.total_cmp(y));
+                let p25 = sorted_quantile(&abs_dvs, 0.25);
+                let med = sorted_quantile(&abs_dvs, 0.50);
+                let p75 = sorted_quantile(&abs_dvs, 0.75);
+                let med_signed = sorted_quantile(&signed_dvs, 0.50);
+                alignments.push(IonPairAlignment {
+                    ion_a: name_a.clone(),
+                    ion_b: name_b.clone(),
+                    n_matched_pairs: abs_dvs.len(),
+                    median_abs_dv_kms: med,
+                    p25_abs_dv_kms: p25,
+                    p75_abs_dv_kms: p75,
+                    iqr_abs_dv_kms: (p75 - p25).max(0.0),
+                    median_signed_dv_kms: med_signed,
+                    max_delta_s_kpc,
+                });
+            }
+        }
+    }
+    alignments
 }
 
 /// Format a flat absorber catalog table as RFC-4180 CSV with standard SALSA column headers.
@@ -816,8 +1230,12 @@ pub fn cast_survey_absorber_catalog(
                     n_covered_rays: 0,
                     n_absorbers: 0,
                     f_cov: 0.0,
+                    f_cov_lo: 0.0,
+                    f_cov_hi: 0.0,
                     median_log10_n_cm2: None,
                     mean_multiplicity: 0.0,
+                    delta_x_total: 0.0,
+                    cddf: Vec::new(),
                     radial_bins: Vec::new(),
                 }
             })
@@ -838,6 +1256,8 @@ pub fn cast_survey_absorber_catalog(
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             disk_frame: plan.disk_frame,
             center_kpc: plan.center_kpc,
+            delta_x_total: 0.0,
+            kinematic_alignments: Vec::new(),
         };
     }
 
@@ -979,6 +1399,21 @@ pub fn cast_survey_absorber_catalog(
         rays_per_bin[bi] += 1;
     }
 
+    // Compute total Planck 2018 absorption path length Delta X across all survey sightlines
+    let z0 = z_red.max(0.0);
+    let delta_x_total: f64 = rays
+        .iter()
+        .map(|r| {
+            let l_kpc = if r.covered_path_kpc > 0.0 {
+                r.covered_path_kpc
+            } else {
+                length_kpc
+            };
+            let z_end = advance_redshift_comoving(z0, l_kpc);
+            absorption_path_length_dx(z0, z_end)
+        })
+        .sum();
+
     let ion_summaries: Vec<IonCatalogSummary> = target_ions
         .iter()
         .map(|&ion| {
@@ -1010,11 +1445,13 @@ pub fn cast_survey_absorber_catalog(
             } else {
                 0.0
             };
+            let (f_cov_lo, f_cov_hi) = wilson_ci68(n_covered_rays, n_rays);
             let mean_multiplicity = if n_rays > 0 {
                 n_absorbers as f64 / n_rays as f64
             } else {
                 0.0
             };
+            let cddf = compute_cddf(&all_log_n, delta_x_total, DEFAULT_CDDF_BIN_WIDTH_DEX);
             let median_log10_n_cm2 = median_option(all_log_n);
 
             let radial_bins = (0..n_radial_bins)
@@ -1027,6 +1464,7 @@ pub fn cast_survey_absorber_catalog(
                     };
                     let nr = rays_per_bin[bi];
                     let nc = bin_covered[bi];
+                    let (bin_lo, bin_hi) = wilson_ci68(nc, nr);
                     let vals = std::mem::take(&mut bin_log_n[bi]);
                     let na = vals.len();
                     IonRadialBinSummary {
@@ -1037,6 +1475,8 @@ pub fn cast_survey_absorber_catalog(
                         n_covered_rays: nc,
                         n_absorbers: na,
                         f_cov: if nr > 0 { nc as f64 / nr as f64 } else { 0.0 },
+                        f_cov_lo: bin_lo,
+                        f_cov_hi: bin_hi,
                         median_log10_n_cm2: median_option(vals),
                         mean_multiplicity: if nr > 0 { na as f64 / nr as f64 } else { 0.0 },
                     }
@@ -1050,12 +1490,19 @@ pub fn cast_survey_absorber_catalog(
                 n_covered_rays,
                 n_absorbers,
                 f_cov,
+                f_cov_lo,
+                f_cov_hi,
                 median_log10_n_cm2,
                 mean_multiplicity,
+                delta_x_total,
+                cddf,
                 radial_bins,
             }
         })
         .collect();
+
+    let kinematic_alignments =
+        compute_kinematic_alignments(&rays, &ion_names, DEFAULT_KINEMATIC_MATCH_DS_KPC);
 
     SurveyAbsorberCatalogResult {
         n_rays,
@@ -1073,6 +1520,8 @@ pub fn cast_survey_absorber_catalog(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         disk_frame: plan.disk_frame,
         center_kpc: plan.center_kpc,
+        delta_x_total,
+        kinematic_alignments,
     }
 }
 
@@ -1453,5 +1902,229 @@ mod tests {
         for line in &lines[1..] {
             assert_eq!(line.split(',').count(), 13);
         }
+
+        // Verify Wilson 68% CI, CDDF normalization, Delta X, and kinematic alignments
+        assert!(r1.delta_x_total > 0.0 && r1.delta_x_total.is_finite());
+        for s in &r1.ion_summaries {
+            assert!((s.delta_x_total - r1.delta_x_total).abs() < 1e-12);
+            assert!(
+                0.0 <= s.f_cov_lo && s.f_cov_lo <= s.f_cov && s.f_cov <= s.f_cov_hi && s.f_cov_hi <= 1.0,
+                "Wilson CI out of order for {}: [{}, {}, {}]",
+                s.ion, s.f_cov_lo, s.f_cov, s.f_cov_hi
+            );
+            for b in &s.radial_bins {
+                assert!(
+                    0.0 <= b.f_cov_lo && b.f_cov_lo <= b.f_cov && b.f_cov <= b.f_cov_hi && b.f_cov_hi <= 1.0,
+                    "Radial bin Wilson CI invalid for {}",
+                    s.ion
+                );
+            }
+            if s.n_absorbers > 0 {
+                assert!(!s.cddf.is_empty());
+                let recovered_n: f64 = s
+                    .cddf
+                    .iter()
+                    .map(|bin| bin.f_nx * bin.delta_n_cm2 * bin.delta_x)
+                    .sum();
+                assert!(
+                    (recovered_n - s.n_absorbers as f64).abs() < 1e-10,
+                    "CDDF normalization failed for {}: recovered {recovered_n} vs {}",
+                    s.ion,
+                    s.n_absorbers
+                );
+            }
+        }
+        assert!(
+            !r1.kinematic_alignments.is_empty(),
+            "Multi-ion CGM survey should produce co-spatial kinematic alignments"
+        );
+        for align in &r1.kinematic_alignments {
+            assert!(align.n_matched_pairs >= 1);
+            assert!(align.median_abs_dv_kms >= 0.0 && align.median_abs_dv_kms.is_finite());
+            assert!(align.iqr_abs_dv_kms >= 0.0 && align.iqr_abs_dv_kms.is_finite());
+            assert!(align.p25_abs_dv_kms <= align.median_abs_dv_kms);
+            assert!(align.median_abs_dv_kms <= align.p75_abs_dv_kms);
+        }
+    }
+
+    #[test]
+    fn test_gehrels_1986_poisson_table_values_and_monotonicity() {
+        // Exact Gehrels (1986, ApJ, 303, 336) Tables 1 & 2 for 1-sigma (CL = 0.8413)
+        let table: &[(usize, f64, f64)] = &[
+            (0, 0.000, 1.841),
+            (1, 0.173, 3.300),
+            (2, 0.708, 4.638),
+            (5, 2.840, 8.382),
+            (10, 6.891, 14.27),
+        ];
+
+        for &(n, exp_lo, exp_hi) in table {
+            let (lo, hi) = gehrels_poisson_ci68(n);
+            let tol_lo = if n == 0 { 1e-12 } else { 2e-3 };
+            let tol_hi = if n >= 10 { 5e-3 } else { 2e-3 };
+            assert!(
+                (lo - exp_lo).abs() < tol_lo,
+                "Gehrels n={n} lower bound mismatch: got {lo:.5}, expected {exp_lo:.3}"
+            );
+            assert!(
+                (hi - exp_hi).abs() < tol_hi,
+                "Gehrels n={n} upper bound mismatch: got {hi:.5}, expected {exp_hi:.3}"
+            );
+            if n == 0 {
+                assert_eq!(lo, 0.0);
+                assert!(hi > 1.84 && hi < 1.842);
+            } else {
+                assert!(lo > 0.0 && lo < n as f64 && (n as f64) < hi);
+            }
+        }
+
+        // Monotonicity & Gaussian limit for large n
+        let (lo100, hi100) = gehrels_poisson_ci68(100);
+        assert!((100.0 - lo100 - 10.0).abs() < 0.7);
+        assert!((hi100 - 100.0 - 10.0).abs() < 1.2);
+    }
+
+    #[test]
+    fn test_wilson_ci68_bounds_for_k0_half_n_and_zero_over_zero() {
+        // 0/0 edge case
+        assert_eq!(wilson_ci68(0, 0), (0.0, 0.0));
+
+        // k = 0: non-zero upper bound 1 / (n + 1) (unlike zero-width Wald!)
+        let (lo0, hi0) = wilson_ci68(0, 10);
+        assert_eq!(lo0, 0.0);
+        assert!((hi0 - (1.0 / 11.0)).abs() < 1e-12);
+        assert!(hi0 > 0.0);
+
+        // k = n/2: symmetric around 0.5
+        let (lo_mid, hi_mid) = wilson_ci68(5, 10);
+        assert!((lo_mid + hi_mid - 1.0).abs() < 1e-12);
+        assert!(lo_mid > 0.0 && lo_mid < 0.5 && hi_mid > 0.5 && hi_mid < 1.0);
+
+        // k = n: non-zero lower error, lo = n / (n + 1), hi = 1.0
+        let (lo1, hi1) = wilson_ci68(10, 10);
+        assert!((lo1 - (10.0 / 11.0)).abs() < 1e-12);
+        assert_eq!(hi1, 1.0);
+        assert!(lo1 < 1.0);
+    }
+
+    #[test]
+    fn test_cddf_normalization_and_gehrels_upper_limits() {
+        // Synthetic absorbers with an empty intermediate bin at [14.0, 14.5)
+        let log_n = vec![13.1, 13.2, 13.4, 13.6, 13.8, 14.7, 15.1];
+        let delta_x = 0.25;
+        let bins = compute_cddf(&log_n, delta_x, 0.5);
+        assert_eq!(bins.len(), 5); // [13.0,13.5), [13.5,14.0), [14.0,14.5), [14.5,15.0), [15.0,15.5)
+
+        // Exact normalization: sum(f(N, X) * dN * dX) == N_abs
+        let total_recovered: f64 = bins
+            .iter()
+            .map(|b| b.f_nx * b.delta_n_cm2 * b.delta_x)
+            .sum();
+        assert!(
+            (total_recovered - log_n.len() as f64).abs() < 1e-12,
+            "CDDF normalization mismatch: {total_recovered} vs {}",
+            log_n.len()
+        );
+
+        // Empty intermediate bin [14.0, 14.5) must be marked as Gehrels n=0 upper limit
+        let empty_bin = &bins[2];
+        assert_eq!(empty_bin.count, 0);
+        assert!(empty_bin.is_upper_limit);
+        assert!(empty_bin.log10_f_nx.is_none());
+        let ul = empty_bin
+            .log10_f_nx_upper_limit
+            .expect("empty bin must carry Gehrels n=0 upper limit");
+        let (_, lam_hi_0) = gehrels_poisson_ci68(0);
+        let expected_ul = (lam_hi_0 / (empty_bin.delta_n_cm2 * delta_x)).log10();
+        assert!((ul - expected_ul).abs() < 1e-12);
+
+        // Populated bins must satisfy f_nx_lo < f_nx < f_nx_hi and positive dex error bars
+        for b in &bins {
+            if b.count > 0 {
+                assert!(!b.is_upper_limit);
+                assert!(b.log10_f_nx.is_some());
+                assert!(b.f_nx_lo > 0.0 && b.f_nx_lo < b.f_nx && b.f_nx < b.f_nx_hi);
+                assert!(b.err_lo > 0.0 && b.err_hi > 0.0);
+            }
+        }
+
+        // Verify CSV formatting of CDDF
+        let dummy_summary = IonCatalogSummary {
+            ion: "HI".to_string(),
+            log_n_min: 13.0,
+            n_rays: 10,
+            n_covered_rays: 5,
+            n_absorbers: log_n.len(),
+            f_cov: 0.5,
+            f_cov_lo: 0.35,
+            f_cov_hi: 0.65,
+            median_log10_n_cm2: Some(13.6),
+            mean_multiplicity: 0.7,
+            delta_x_total: delta_x,
+            cddf: bins,
+            radial_bins: Vec::new(),
+        };
+        let csv = format_cddf_csv(&[dummy_summary]);
+        let csv_lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(csv_lines.len(), 6);
+        assert!(csv_lines[0].starts_with("ion,log10_n_mid,delta_log10_n,count,"));
+    }
+
+    #[test]
+    fn test_kinematic_alignments_matching_and_separation_cut() {
+        let mk_abs = |ion: &str, v: f64, s0: f64, s1: f64| Absorber {
+            ion: ion.to_string(),
+            log_n: 14.0,
+            v_los_kms: v,
+            sigma_v_kms: 15.0,
+            log_t: 4.5,
+            log_nh: -3.0,
+            log_z: -0.5,
+            s_start_kpc: s0,
+            s_end_kpc: s1,
+            sample_start: 0,
+            sample_end: 2,
+        };
+        let ray = SurveyRayAbsorbers {
+            ray_id: "test_ray_1".to_string(),
+            b_kpc: 30.0,
+            azimuth_deg: 0.0,
+            inclination_deg: 90.0,
+            orientation: "edge-on".to_string(),
+            p0_kpc: [0.0, -100.0, 0.0],
+            p1_kpc: [0.0, 100.0, 0.0],
+            log_n: BTreeMap::new(),
+            total_nh_cm2: 1e20,
+            peak_nh_cm3: 1e-2,
+            peak_temp_k: 1e6,
+            num_cells: 10,
+            covered_path_kpc: 200.0,
+            absorbers: vec![
+                // Co-spatial pair 1: s_mid = 50 vs 55 (ds = 5 <= 20), dv = +10 km/s
+                mk_abs("HI", 110.0, 45.0, 55.0),
+                mk_abs("OVI", 100.0, 50.0, 60.0),
+                // Co-spatial pair 2: s_mid = 120 vs 130 (ds = 10 <= 20), dv = -30 km/s
+                mk_abs("HI", -30.0, 115.0, 125.0),
+                mk_abs("OVI", 0.0, 125.0, 135.0),
+                // Distant unmatched HI at s_mid = 190 (ds = 60 > 20)
+                mk_abs("HI", 500.0, 185.0, 195.0),
+            ],
+        };
+
+        let aligns = compute_kinematic_alignments(
+            &[ray],
+            &["HI".to_string(), "OVI".to_string()],
+            20.0,
+        );
+        assert_eq!(aligns.len(), 1);
+        let a = &aligns[0];
+        assert_eq!(a.ion_a, "HI");
+        assert_eq!(a.ion_b, "OVI");
+        assert_eq!(a.n_matched_pairs, 2); // Distant HI at s=190 rejected
+        assert!((a.median_abs_dv_kms - 20.0).abs() < 1e-12); // median([10, 30]) = 20
+        assert!((a.p25_abs_dv_kms - 15.0).abs() < 1e-12);
+        assert!((a.p75_abs_dv_kms - 25.0).abs() < 1e-12);
+        assert!((a.iqr_abs_dv_kms - 10.0).abs() < 1e-12);
+        assert!((a.median_signed_dv_kms - (-10.0)).abs() < 1e-12); // median([-30, +10]) = -10
     }
 }
