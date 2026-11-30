@@ -1648,6 +1648,7 @@ fn extract_transition_slice(
         flux: flx,
         flux_err: err,
         resolving_power,
+        lsf: None,
     })
 }
 
@@ -1831,6 +1832,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         let mut best_fit_k = fit_voigt_lm(&VoigtLmRequest {
             transitions: transitions.clone(),
             resolving_power: r_default,
+            lsf: None,
             initial_components: current_guesses.clone(),
             max_iterations: Some(70),
             v_fit_min_kms: None,
@@ -1864,6 +1866,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
                     if let Ok(alt_fit) = fit_voigt_lm(&VoigtLmRequest {
                         transitions: transitions.clone(),
                         resolving_power: r_default,
+                        lsf: None,
                         initial_components: split_guesses,
                         max_iterations: Some(70),
                         v_fit_min_kms: None,

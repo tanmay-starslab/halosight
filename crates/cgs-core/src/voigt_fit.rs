@@ -23,9 +23,10 @@
 //! 5. **Built-in Benchmark Doublet Spectra** (`build_demo_spectrum`: HST/COS O VI 1032+1038 &
 //!    Keck/HIRES Mg II 2796+2803) and **ApJ LaTeX `deluxetable`** / **CSV** exporters.
 
+use crate::cos_lsf::CosLsf;
 use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
-use crate::voigt::{apply_photon_noise, convolve_lsf, voigt_profile_slice, SQRT_PI_E2_OVER_MEC};
+use crate::voigt::{apply_photon_noise, voigt_profile_slice, LsfPlan, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
@@ -837,6 +838,10 @@ pub struct TransitionSpectrumInput {
     pub flux_err: Vec<f64>,
     #[serde(default)]
     pub resolving_power: Option<f64>,
+    /// Optional tabulated HST/COS instrument LSF; when set and covering `lambda_rest_a`,
+    /// replaces the Gaussian `resolving_power` kernel.
+    #[serde(default)]
+    pub lsf: Option<CosLsf>,
 }
 
 /// Resolved atomic & spectral data for one transition inside the LM fitter.
@@ -850,8 +855,7 @@ struct ResolvedTransition {
     vel_kms: Vec<f64>,
     flux: Vec<f64>,
     flux_err: Vec<f64>,
-    resolving_power: Option<f64>,
-    dv_kms: f64,
+    lsf_plan: LsfPlan,
     mask: Vec<bool>,
 }
 
@@ -881,6 +885,10 @@ pub struct VoigtLmRequest {
     pub transitions: Vec<TransitionSpectrumInput>,
     #[serde(default)]
     pub resolving_power: Option<f64>,
+    /// Optional global tabulated HST/COS LSF applied to transitions whose rest wavelength
+    /// is covered by [`CosLsf::covers`] (replaces the Gaussian `resolving_power` kernel).
+    #[serde(default)]
+    pub lsf: Option<CosLsf>,
     #[serde(default)]
     pub initial_components: Vec<VoigtComponentGuess>,
     #[serde(default)]
@@ -941,6 +949,8 @@ pub struct VoigtLmResult {
     pub log10_n_total: f64,
     pub log10_n_total_err: f64,
     pub resolving_power: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsf: Option<CosLsf>,
     pub components: Vec<FittedVoigtComponent>,
     pub transitions: Vec<TransitionFitOutput>,
     pub covariance: Vec<Vec<f64>>,
@@ -965,6 +975,7 @@ enum ParamSlot {
 fn resolve_transition(
     t: &TransitionSpectrumInput,
     global_r: Option<f64>,
+    global_lsf: Option<CosLsf>,
     v_fit_min: Option<f64>,
     v_fit_max: Option<f64>,
 ) -> Result<ResolvedTransition, String> {
@@ -1019,6 +1030,8 @@ fn resolve_transition(
 
     let dv_kms = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
     let r = t.resolving_power.or(global_r).filter(|&v| v.is_finite() && v > 10.0);
+    let cos_lsf = t.lsf.or(global_lsf);
+    let lsf_plan = LsfPlan::build(n, dv_kms, lambda_rest_a, r, cos_lsf);
 
     let mask: Vec<bool> = vel_kms
         .iter()
@@ -1041,8 +1054,7 @@ fn resolve_transition(
         vel_kms,
         flux,
         flux_err,
-        resolving_power: r,
-        dv_kms,
+        lsf_plan,
         mask,
     })
 }
@@ -1056,6 +1068,28 @@ pub fn evaluate_voigt_transition_flux(
     vel_kms: &[f64],
     components: &[(f64, f64, f64)],
     resolving_power: Option<f64>,
+) -> Vec<f64> {
+    evaluate_voigt_transition_flux_with_lsf(
+        lambda_rest_a,
+        f_osc,
+        gamma_s,
+        vel_kms,
+        components,
+        resolving_power,
+        None,
+    )
+}
+
+/// Evaluate exact multi-component Voigt model flux with optional tabulated HST/COS LSF or
+/// Gaussian LSF convolution for a given transition atomic spec and velocity grid.
+pub fn evaluate_voigt_transition_flux_with_lsf(
+    lambda_rest_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+    vel_kms: &[f64],
+    components: &[(f64, f64, f64)],
+    resolving_power: Option<f64>,
+    lsf: Option<CosLsf>,
 ) -> Vec<f64> {
     let n = vel_kms.len();
     if n == 0 {
@@ -1084,22 +1118,25 @@ pub fn evaluate_voigt_transition_flux(
     }
 
     let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
-    if let Some(r) = resolving_power {
-        if r > 10.0 && n >= 3 {
-            let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
-            return convolve_lsf(&flux, dv, r);
-        }
+    if n >= 3 {
+        let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
+        let plan = LsfPlan::build(n, dv, lambda_rest_a, resolving_power, lsf);
+        let mut out = vec![0.0_f64; n];
+        plan.convolve_into(&flux, &mut out);
+        return out;
     }
     flux
 }
 
-fn eval_transition_model_with_bufs(
+fn eval_transition_model_into(
     tr: &ResolvedTransition,
     comps: &[CompState],
     u_buf: &mut [f64],
     h_buf: &mut [f64],
     tau_buf: &mut [f64],
-) -> Vec<f64> {
+    flux_buf: &mut [f64],
+    out_buf: &mut [f64],
+) {
     let n = tr.vel_kms.len();
     tau_buf[..n].fill(0.0);
     let lambda_cm = tr.lambda_rest_a * 1e-8;
@@ -1121,12 +1158,10 @@ fn eval_transition_model_with_bufs(
         }
     }
 
-    let flux: Vec<f64> = tau_buf[..n].iter().map(|&t| (-t.min(500.0)).exp()).collect();
-    if let Some(r) = tr.resolving_power {
-        convolve_lsf(&flux, tr.dv_kms, r)
-    } else {
-        flux
+    for i in 0..n {
+        flux_buf[i] = (-tau_buf[i].min(500.0)).exp();
     }
+    tr.lsf_plan.convolve_into(&flux_buf[..n], &mut out_buf[..n]);
 }
 
 /// Auto-seed 1..=4 initial Voigt components from apparent optical depth peaks when none are provided.
@@ -1376,6 +1411,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         transitions.push(resolve_transition(
             t,
             req.resolving_power,
+            req.lsf,
             req.v_fit_min_kms,
             req.v_fit_max_kms,
         )?);
@@ -1452,6 +1488,9 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     let mut u_buf = vec![0.0_f64; max_pix];
     let mut h_buf = vec![0.0_f64; max_pix];
     let mut tau_buf = vec![0.0_f64; max_pix];
+    let mut flux_buf = vec![0.0_f64; max_pix];
+    let mut m_plus_buf = vec![0.0_f64; max_pix];
+    let mut m_minus_buf = vec![0.0_f64; max_pix];
 
     // Total active masked data points across all transitions
     let n_data: usize = transitions
@@ -1462,14 +1501,17 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     let eval_residuals_and_chi2 = |c_state: &[CompState],
                                    u: &mut [f64],
                                    h: &mut [f64],
-                                   tau: &mut [f64]|
+                                   tau: &mut [f64],
+                                   flux: &mut [f64]|
      -> (Vec<f64>, f64, Vec<Vec<f64>>) {
         let mut r = Vec::with_capacity(n_data);
         let mut chi2 = 0.0_f64;
         let mut models = Vec::with_capacity(transitions.len());
         for tr in &transitions {
-            let m = eval_transition_model_with_bufs(tr, c_state, u, h, tau);
-            for i in 0..tr.vel_kms.len() {
+            let n_tr = tr.vel_kms.len();
+            let mut m = vec![0.0_f64; n_tr];
+            eval_transition_model_into(tr, c_state, u, h, tau, flux, &mut m);
+            for i in 0..n_tr {
                 if tr.mask[i] {
                     let ri = (tr.flux[i] - m[i]) / tr.flux_err[i];
                     chi2 += ri * ri;
@@ -1484,7 +1526,10 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     let compute_jacobian = |c_state: &[CompState],
                             u: &mut [f64],
                             h: &mut [f64],
-                            tau: &mut [f64]|
+                            tau: &mut [f64],
+                            flux: &mut [f64],
+                            m_plus: &mut [f64],
+                            m_minus: &mut [f64]|
      -> Vec<Vec<f64>> {
         // J[p][data_idx] = (d M_i / d theta_p) / sigma_i
         let mut jac = vec![vec![0.0_f64; n_data]; n_params];
@@ -1523,9 +1568,10 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
             let inv_step = 1.0 / step;
             let mut d_idx = 0usize;
             for tr in &transitions {
-                let m_plus = eval_transition_model_with_bufs(tr, &c_plus, u, h, tau);
-                let m_minus = eval_transition_model_with_bufs(tr, &c_minus, u, h, tau);
-                for i in 0..tr.vel_kms.len() {
+                let n_tr = tr.vel_kms.len();
+                eval_transition_model_into(tr, &c_plus, u, h, tau, flux, &mut m_plus[..n_tr]);
+                eval_transition_model_into(tr, &c_minus, u, h, tau, flux, &mut m_minus[..n_tr]);
+                for i in 0..n_tr {
                     if tr.mask[i] {
                         jac[p][d_idx] = (m_plus[i] - m_minus[i]) * inv_step / tr.flux_err[i];
                         d_idx += 1;
@@ -1537,7 +1583,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     };
 
     let (mut residuals, mut chi2, mut models) =
-        eval_residuals_and_chi2(&comps, &mut u_buf, &mut h_buf, &mut tau_buf);
+        eval_residuals_and_chi2(&comps, &mut u_buf, &mut h_buf, &mut tau_buf, &mut flux_buf);
 
     let max_iter = req.max_iterations.unwrap_or(80).clamp(1, 200);
     let mut lambda = 1e-2_f64;
@@ -1547,7 +1593,15 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     if n_params > 0 {
         for iter in 0..max_iter {
             iterations = iter + 1;
-            let jac = compute_jacobian(&comps, &mut u_buf, &mut h_buf, &mut tau_buf);
+            let jac = compute_jacobian(
+                &comps,
+                &mut u_buf,
+                &mut h_buf,
+                &mut tau_buf,
+                &mut flux_buf,
+                &mut m_plus_buf,
+                &mut m_minus_buf,
+            );
 
             // Build normal matrix H = J^T J and gradient g = J^T r
             let mut h_mat = vec![vec![0.0_f64; n_params]; n_params];
@@ -1610,8 +1664,13 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                 }
                 apply_ties(&mut cand, &guesses);
 
-                let (cand_res, cand_chi2, cand_models) =
-                    eval_residuals_and_chi2(&cand, &mut u_buf, &mut h_buf, &mut tau_buf);
+                let (cand_res, cand_chi2, cand_models) = eval_residuals_and_chi2(
+                    &cand,
+                    &mut u_buf,
+                    &mut h_buf,
+                    &mut tau_buf,
+                    &mut flux_buf,
+                );
                 if cand_chi2.is_finite() && cand_chi2 < chi2 {
                     let d_chi2 = chi2 - cand_chi2;
                     comps = cand;
@@ -1643,7 +1702,15 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
 
     let cov_scale = chi2_red.max(1.0);
     let covariance: Vec<Vec<f64>> = if n_params > 0 {
-        let jac = compute_jacobian(&comps, &mut u_buf, &mut h_buf, &mut tau_buf);
+        let jac = compute_jacobian(
+            &comps,
+            &mut u_buf,
+            &mut h_buf,
+            &mut tau_buf,
+            &mut flux_buf,
+            &mut m_plus_buf,
+            &mut m_minus_buf,
+        );
         let mut h_mat = vec![vec![0.0_f64; n_params]; n_params];
         for p in 0..n_params {
             for q in p..n_params {
@@ -1758,7 +1825,17 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         let component_fluxes: Vec<Vec<f64>> = comps
             .iter()
             .map(|c| {
-                eval_transition_model_with_bufs(tr, &[*c], &mut u_buf, &mut h_buf, &mut tau_buf)
+                let mut cf = vec![0.0_f64; tr.vel_kms.len()];
+                eval_transition_model_into(
+                    tr,
+                    &[*c],
+                    &mut u_buf,
+                    &mut h_buf,
+                    &mut tau_buf,
+                    &mut flux_buf,
+                    &mut cf,
+                );
+                cf
             })
             .collect();
         transition_outputs.push(TransitionFitOutput {
@@ -1795,6 +1872,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         log10_n_total,
         log10_n_total_err,
         resolving_power: req.resolving_power,
+        lsf: req.lsf,
         components: fitted_components,
         transitions: transition_outputs,
         covariance,
@@ -2580,8 +2658,7 @@ fn finalize_parsed_spectrum(
         vel_kms: vel_kms.clone(),
         flux: flux_norm.clone(),
         flux_err: flux_err.clone(),
-        resolving_power,
-        dv_kms: ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1).max(1) as f64)).max(1e-3),
+        lsf_plan: LsfPlan::None,
         mask: vec![true; n],
     };
     let initial_components = auto_seed_components(&dummy_tr, 3);
@@ -3596,8 +3673,10 @@ mod tests {
                 flux: flux_obs,
                 flux_err,
                 resolving_power: Some(r),
+                lsf: None,
             }],
             resolving_power: Some(r),
+            lsf: None,
             initial_components: vec![
                 VoigtComponentGuess {
                     v_center_kms: -32.0,
@@ -3708,6 +3787,7 @@ mod tests {
                     flux: f_s,
                     flux_err: e_s,
                     resolving_power: Some(r),
+                    lsf: None,
                 },
                 TransitionSpectrumInput {
                     line_id: Some("OVI_1038".into()),
@@ -3719,9 +3799,11 @@ mod tests {
                     flux: f_w,
                     flux_err: e_w,
                     resolving_power: Some(r),
+                    lsf: None,
                 },
             ],
             resolving_power: Some(r),
+            lsf: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 4.0,
                 log10_n_cm2: 14.4,
@@ -3932,8 +4014,10 @@ mod tests {
                 flux,
                 flux_err,
                 resolving_power: Some(18_000.0),
+                lsf: None,
             }],
             resolving_power: Some(18_000.0),
+            lsf: None,
             initial_components: vec![VoigtComponentGuess {
                 v_center_kms: 0.0,
                 log10_n_cm2: LOG_N_MIN,
@@ -3998,8 +4082,10 @@ mod tests {
                 flux,
                 flux_err,
                 resolving_power: Some(r),
+                lsf: None,
             }],
             resolving_power: Some(r),
+            lsf: None,
             initial_components: vec![
                 VoigtComponentGuess {
                     v_center_kms: -5.0,
@@ -4075,5 +4161,122 @@ mod tests {
             res.log10_n_total_err,
             diag_only_err
         );
+    }
+
+    #[test]
+    fn test_lm_cos_lsf_recovery_beats_gaussian_mismatch() {
+        // Issue #446: Synthesize HST/COS G130M O VI 1032 + H I Ly-alpha 1216 absorption profiles
+        // with the exact tabulated CosLsf::CosG130mLp4 kernel (which has broad non-Gaussian
+        // scattering wings) and verify that fit_voigt_lm with lsf = Some(CosG130mLp4) recovers
+        // (log10 N, b, v0) tightly and dramatically outperforms a mismatched Gaussian LSF
+        // (R = 15_000, matching the ~20 km/s core FWHM) or no LSF.
+        let cos = CosLsf::CosG130mLp4;
+        let n = 251usize;
+        let vel: Vec<f64> = (0..n).map(|i| -250.0 + 2.0 * (i as f64)).collect();
+        let snr = 60.0;
+
+        let cases = [
+            ("OVI_1032", (15.0, 14.35, 16.0), (12.0, 14.10, 22.0), 446_1032u64),
+            ("HI_1216", (-18.0, 13.80, 20.0), (-14.0, 13.55, 26.0), 446_1216u64),
+        ];
+
+        for (line_id, truth, guess, seed) in cases {
+            let line = lookup_line(line_id).unwrap();
+            let clean = evaluate_voigt_transition_flux_with_lsf(
+                line.lambda_rest_a,
+                line.f_osc,
+                line.gamma_s,
+                &vel,
+                &[truth],
+                None,
+                Some(cos),
+            );
+            let (flux_obs, flux_err) = apply_photon_noise(&clean, snr, seed);
+
+            let make_req = |r: Option<f64>, lsf: Option<CosLsf>| VoigtLmRequest {
+                transitions: vec![TransitionSpectrumInput {
+                    line_id: Some(line_id.into()),
+                    label: None,
+                    lambda_rest_a: None,
+                    f_osc: None,
+                    gamma_s: None,
+                    vel_kms: vel.clone(),
+                    flux: flux_obs.clone(),
+                    flux_err: flux_err.clone(),
+                    resolving_power: None,
+                    lsf: None,
+                }],
+                resolving_power: r,
+                lsf,
+                initial_components: vec![VoigtComponentGuess {
+                    v_center_kms: guess.0,
+                    log10_n_cm2: guess.1,
+                    b_kms: guess.2,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                }],
+                max_iterations: Some(80),
+                v_fit_min_kms: None,
+                v_fit_max_kms: None,
+                object_name: Some(format!("COS-G130M-{line_id}")),
+            };
+
+            let fit_cos = fit_voigt_lm(&make_req(Some(15_000.0), Some(cos))).unwrap();
+            let fit_cos_no_r = fit_voigt_lm(&make_req(None, Some(cos))).unwrap();
+            let fit_gauss = fit_voigt_lm(&make_req(Some(15_000.0), None)).unwrap();
+            let fit_none = fit_voigt_lm(&make_req(None, None)).unwrap();
+
+            assert!(fit_cos.converged, "{line_id}: COS LM fit did not converge");
+            assert_eq!(fit_cos.lsf, Some(cos));
+            // CosLsf replaces Gaussian R, so passing R=15_000 vs R=None must give identical chi2
+            assert!(
+                (fit_cos.chi2_red - fit_cos_no_r.chi2_red).abs() < 1e-12,
+                "{line_id}: COS fit with R=15k ({}) != COS fit with R=None ({})",
+                fit_cos.chi2_red,
+                fit_cos_no_r.chi2_red
+            );
+
+            let c = &fit_cos.components[0];
+            let dv0 = (c.v_center_kms - truth.0).abs();
+            let dlogn = (c.log10_n_cm2 - truth.1).abs();
+            let db = (c.b_kms - truth.2).abs();
+            assert!(dv0 < 0.5, "{line_id}: |dv0|={dv0:.3} >= 0.5 km/s");
+            assert!(dlogn < 0.03, "{line_id}: |dlogN|={dlogn:.4} >= 0.03 dex");
+            assert!(db < 1.0, "{line_id}: |db|={db:.3} >= 1.0 km/s");
+            assert!(
+                (fit_cos.chi2_red - 1.0).abs() < 0.35,
+                "{line_id}: COS chi2_red={:.3} not near 1.0",
+                fit_cos.chi2_red
+            );
+
+            let db_gauss = (fit_gauss.components[0].b_kms - truth.2).abs();
+            let db_none = (fit_none.components[0].b_kms - truth.2).abs();
+            assert!(
+                fit_cos.chi2_red < fit_gauss.chi2_red * 0.85
+                    && fit_gauss.chi2 - fit_cos.chi2 > 50.0,
+                "{line_id}: COS chi2_red ({:.3}, chi2={:.1}) must be significantly tighter than Gaussian mismatch ({:.3}, chi2={:.1})",
+                fit_cos.chi2_red,
+                fit_cos.chi2,
+                fit_gauss.chi2_red,
+                fit_gauss.chi2
+            );
+            assert!(
+                fit_cos.chi2_red < fit_none.chi2_red * 0.78
+                    && fit_none.chi2 - fit_cos.chi2 > 80.0,
+                "{line_id}: COS chi2_red ({:.3}, chi2={:.1}) must be significantly tighter than no-LSF ({:.3}, chi2={:.1})",
+                fit_cos.chi2_red,
+                fit_cos.chi2,
+                fit_none.chi2_red,
+                fit_none.chi2
+            );
+            assert!(
+                db < db_gauss * 0.5 && db < db_none * 0.25,
+                "{line_id}: COS |db|={db:.2} must strongly beat Gaussian ({db_gauss:.2}) and no-LSF ({db_none:.2})"
+            );
+        }
     }
 }

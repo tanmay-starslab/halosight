@@ -743,12 +743,13 @@ fn synthesize_ion_spectrum_impl(
     let (v_centroid_kms, dv90_kms) = compute_kinematics(&velocity_kms, &tau);
 
     let voigt_fit = if cfg.run_voigt_fit && ew_angstrom > 1e-4 {
-        Some(fit_voigt_components(
+        Some(fit_voigt_components_with_lsf(
             ion,
             &velocity_kms,
             &flux_observed,
             &flux_err,
             r_ion,
+            cos_lsf,
             6,
         ))
     } else {
@@ -911,6 +912,80 @@ fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
     out
 }
 
+/// Precomputed LSF convolution plan for repeated forward-model evaluations inside Voigt fitters.
+///
+/// Precomputes either a tabulated HST/COS kernel (`CosLsf::kernel`) or a Gaussian kernel once
+/// per fit so every trial evaluation and Jacobian finite-difference step performs zero kernel
+/// heap allocations.
+#[derive(Debug, Clone)]
+pub(crate) enum LsfPlan {
+    None,
+    /// Precomputed discrete kernel (tabulated HST/COS LSF or direct Gaussian LSF).
+    Direct { kernel: Vec<f64>, radius: usize },
+    /// Coarse-grid Gaussian LSF when `sigma_pix > MAX_LSF_PIXELS_PER_SIGMA`.
+    Coarse { dv: f64, resolving_power: f64 },
+}
+
+impl LsfPlan {
+    /// Build a reusable LSF plan matching [`synthesize_ion_spectrum`]'s exact precedence:
+    /// when `cos_lsf` is `Some(lsf)` and [`crate::cos_lsf::CosLsf::covers`] the rest wavelength
+    /// `lambda_a`, the tabulated COS kernel replaces the Gaussian `resolving_power` kernel;
+    /// otherwise falls back to the Gaussian `resolving_power` kernel (if `> 10.0`).
+    pub(crate) fn build(
+        n: usize,
+        dv: f64,
+        lambda_a: f64,
+        resolving_power: Option<f64>,
+        cos_lsf: Option<crate::cos_lsf::CosLsf>,
+    ) -> Self {
+        if n < 3 || !(dv > 0.0 && dv.is_finite()) {
+            return Self::None;
+        }
+        if let Some(lsf) = cos_lsf {
+            if lambda_a.is_finite() && crate::cos_lsf::CosLsf::covers(lambda_a) {
+                let kernel = lsf.kernel(lambda_a, dv, n);
+                let radius = kernel.len() / 2;
+                return Self::Direct { kernel, radius };
+            }
+        }
+        if let Some(r) = resolving_power {
+            if r.is_finite() && r > 10.0 {
+                let sigma_pix = (C_KMS / r / 2.354_820_045) / dv;
+                if sigma_pix < 0.15 {
+                    return Self::None;
+                } else if sigma_pix > MAX_LSF_PIXELS_PER_SIGMA {
+                    return Self::Coarse {
+                        dv,
+                        resolving_power: r,
+                    };
+                } else {
+                    let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma_pix);
+                    return Self::Direct { kernel, radius };
+                }
+            }
+        }
+        Self::None
+    }
+
+    /// Convolve `flux` into `out` using the precomputed plan (zero allocations for `None`/`Direct`).
+    #[inline]
+    pub(crate) fn convolve_into(&self, flux: &[f64], out: &mut [f64]) {
+        match self {
+            Self::None => out.copy_from_slice(flux),
+            Self::Direct { kernel, radius } => {
+                convolve_lsf_with_kernel_into(flux, kernel, *radius, out);
+            }
+            Self::Coarse {
+                dv,
+                resolving_power,
+            } => {
+                let conv = convolve_lsf(flux, *dv, *resolving_power);
+                out.copy_from_slice(&conv);
+            }
+        }
+    }
+}
+
 /// Per-pixel S/N for a pixel of width `dv_kms` given S/N per resolution element (FWHM = c/R).
 /// Noise adds in quadrature over the FWHM / dv pixels of one element, so
 /// S/N_pix = S/N_res * sqrt(dv / FWHM). Pixels wider than the FWHM, or no LSF, keep S/N_res.
@@ -1037,15 +1112,42 @@ fn eval_voigt_model(
     flux
 }
 
-/// Fast automatic multi-component Voigt fitter:
+/// Fast automatic multi-component Voigt fitter (Gaussian LSF wrapper):
 /// 1. Detects distinct absorption peaks in apparent optical depth $\tau_a(v) = -\ln F(v)$.
 /// 2. Refines $(\log_{10} N_k, b_k, v_k)$ via coordinate-wise damped Gauss-Newton / Nelder-style steps.
+///
+/// For spectra convolved with a tabulated HST/COS LSF, use [`fit_voigt_components_with_lsf`].
 pub fn fit_voigt_components(
     ion: IonId,
     v_grid: &[f64],
     flux_obs: &[f64],
     flux_err: &[f64],
     resolving_power: Option<f64>,
+    max_components: usize,
+) -> VoigtFitResult {
+    fit_voigt_components_with_lsf(
+        ion,
+        v_grid,
+        flux_obs,
+        flux_err,
+        resolving_power,
+        None,
+        max_components,
+    )
+}
+
+/// Fast automatic multi-component Voigt fitter with optional tabulated HST/COS LSF support.
+///
+/// When `lsf` is `Some(cos_lsf)` and [`crate::cos_lsf::CosLsf::covers`] the transition's rest
+/// wavelength, the tabulated COS LSF kernel is precomputed once before coordinate refinement and
+/// replaces the Gaussian `resolving_power` kernel (matching [`synthesize_ion_spectrum`]).
+pub fn fit_voigt_components_with_lsf(
+    ion: IonId,
+    v_grid: &[f64],
+    flux_obs: &[f64],
+    flux_err: &[f64],
+    resolving_power: Option<f64>,
+    lsf: Option<crate::cos_lsf::CosLsf>,
     max_components: usize,
 ) -> VoigtFitResult {
     let n = v_grid.len();
@@ -1118,37 +1220,9 @@ pub fn fit_voigt_components(
         };
     }
 
-    // Precompute Gaussian LSF convolution plan once for the entire coordinate refinement loop.
-    enum LsfPlan {
-        None,
-        Direct { kernel: Vec<f64>, radius: usize },
-        Coarse { dv: f64, resolving_power: f64 },
-    }
-    let lsf_plan = if let Some(r) = resolving_power {
-        if r > 10.0 && n >= 3 {
-            let dv = (v_grid[1] - v_grid[0]).abs();
-            if dv > 0.0 {
-                let sigma_pix = (C_KMS / r / 2.354_820_045) / dv;
-                if sigma_pix < 0.15 {
-                    LsfPlan::None
-                } else if sigma_pix > MAX_LSF_PIXELS_PER_SIGMA {
-                    LsfPlan::Coarse {
-                        dv,
-                        resolving_power: r,
-                    }
-                } else {
-                    let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma_pix);
-                    LsfPlan::Direct { kernel, radius }
-                }
-            } else {
-                LsfPlan::None
-            }
-        } else {
-            LsfPlan::None
-        }
-    } else {
-        LsfPlan::None
-    };
+    // Precompute LSF convolution plan (tabulated COS or Gaussian) once for the entire loop.
+    let dv = (v_grid[1] - v_grid[0]).abs();
+    let lsf_plan = LsfPlan::build(n, dv, spec.lambda_a, resolving_power, lsf);
 
     // Pre-allocate reusable scratch buffers and per-component optical depth cache so the
     // coordinate-refinement loop performs zero per-trial heap allocations and only recomputes
@@ -1180,19 +1254,7 @@ pub fn fit_voigt_components(
         .collect();
 
     let eval_flux_and_chi2 = |flux_buf: &[f64], model_buf: &mut [f64]| -> f64 {
-        match &lsf_plan {
-            LsfPlan::None => model_buf.copy_from_slice(flux_buf),
-            LsfPlan::Direct { kernel, radius } => {
-                convolve_lsf_with_kernel_into(flux_buf, kernel, *radius, model_buf);
-            }
-            LsfPlan::Coarse {
-                dv,
-                resolving_power,
-            } => {
-                let conv = convolve_lsf(flux_buf, *dv, *resolving_power);
-                model_buf.copy_from_slice(&conv);
-            }
-        }
+        lsf_plan.convolve_into(flux_buf, model_buf);
         let mut c2 = 0.0;
         for i in 0..n {
             let r = (flux_obs[i] - model_buf[i]) * inv_err[i];
@@ -2269,5 +2331,194 @@ mod tests {
         let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / (10.0 * (2.0 / fwhm).sqrt());
         let got = sp.flux_err[0];
         assert!((got / want_err - 1.0).abs() < 1e-9, "{got} vs {want_err}");
+    }
+
+    #[test]
+    fn test_voigt_fitter_uses_tabulated_cos_lsf_for_ovi_and_lya() {
+        // Issue #446: synthesize HST/COS G130M O VI 1032 and H I Ly-alpha 1216 absorption profiles
+        // with tabulated CosLsf::CosG130mLp4 and verify that:
+        //   1. fit_voigt_components_with_lsf recovers (log10_N, b, v0) accurately with tight chi2_red
+        //      for both Mode 1 (resolving_power = None) and Mode 2 (resolving_power = Some(20_000)),
+        //      and produces identical model_flux matching CosLsf::convolve to machine precision.
+        //   2. Fitting the exact same COS-convolved spectrum with a mismatched Gaussian LSF
+        //      (R = 20_000) or no LSF inflates Doppler b and degrades reduced_chi2 significantly.
+        //   3. synthesize_ion_spectrum with cfg.lsf = Some(CosG130mLp4) and run_voigt_fit = true
+        //      automatically wires CosLsf into the fitter (and falls back to Gaussian for non-FUV).
+        let cos = crate::cos_lsf::CosLsf::CosG130mLp4;
+        let n = 301usize;
+        let v_grid: Vec<f64> = (0..n).map(|i| -300.0 + 2.0 * (i as f64)).collect();
+        let dv = 2.0;
+
+        let cases = [
+            (IonId::OVI, VoigtComponent { log10_n_cm2: 14.35, b_kms: 18.0, v_center_kms: 15.0 }),
+            (IonId::HI, VoigtComponent { log10_n_cm2: 13.75, b_kms: 22.0, v_center_kms: -20.0 }),
+        ];
+
+        for (ion, truth) in cases {
+            let spec = ion.spec();
+            let flux_true = eval_voigt_model(ion, &v_grid, std::slice::from_ref(&truth), None);
+            let flux_cos = cos.convolve(&flux_true, dv, spec.lambda_a);
+            let flux_err = vec![0.008; n];
+
+            // Mode 1: cfg.lsf = Some(CosG130mLp4), resolving_power = None
+            let fit_mode1 = fit_voigt_components_with_lsf(
+                ion,
+                &v_grid,
+                &flux_cos,
+                &flux_err,
+                None,
+                Some(cos),
+                4,
+            );
+            // Mode 2: cfg.lsf = Some(CosG130mLp4), resolving_power = Some(20_000.0)
+            let fit_mode2 = fit_voigt_components_with_lsf(
+                ion,
+                &v_grid,
+                &flux_cos,
+                &flux_err,
+                Some(20_000.0),
+                Some(cos),
+                4,
+            );
+            // Mismatched baselines: Gaussian R=20_000 and no LSF
+            let fit_gauss_mismatch = fit_voigt_components(
+                ion,
+                &v_grid,
+                &flux_cos,
+                &flux_err,
+                Some(20_000.0),
+                4,
+            );
+            let fit_no_lsf = fit_voigt_components(ion, &v_grid, &flux_cos, &flux_err, None, 4);
+
+            assert_eq!(fit_mode1.components.len(), 1, "{ion:?} mode1 component count");
+            assert_eq!(fit_mode2.components.len(), 1, "{ion:?} mode2 component count");
+            // Mode 1 and Mode 2 must be identical because CosLsf replaces Gaussian R for FUV lines
+            assert!(
+                (fit_mode1.reduced_chi2 - fit_mode2.reduced_chi2).abs() < 1e-12,
+                "{ion:?}: mode1 chi2 ({}) != mode2 chi2 ({})",
+                fit_mode1.reduced_chi2,
+                fit_mode2.reduced_chi2
+            );
+
+            // Model flux inside the fitter must match CosLsf::convolve to machine precision
+            let fitted_true = eval_voigt_model(ion, &v_grid, &fit_mode1.components, None);
+            let expected_model = cos.convolve(&fitted_true, dv, spec.lambda_a);
+            let max_model_diff = fit_mode1
+                .model_flux
+                .iter()
+                .zip(expected_model.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_model_diff < 1e-12,
+                "{ion:?}: COS fitter model_flux max_diff={max_model_diff:.3e} >= 1e-12"
+            );
+
+            let c = &fit_mode1.components[0];
+            assert!(
+                (c.log10_n_cm2 - truth.log10_n_cm2).abs() < 0.04,
+                "{ion:?}: logN={:.3} vs truth {:.3}",
+                c.log10_n_cm2,
+                truth.log10_n_cm2
+            );
+            assert!(
+                (c.b_kms - truth.b_kms).abs() < 1.2,
+                "{ion:?}: b={:.2} vs truth {:.2}",
+                c.b_kms,
+                truth.b_kms
+            );
+            assert!(
+                (c.v_center_kms - truth.v_center_kms).abs() < 1.0,
+                "{ion:?}: v0={:.2} vs truth {:.2}",
+                c.v_center_kms,
+                truth.v_center_kms
+            );
+            assert!(
+                fit_mode1.reduced_chi2 < 0.05,
+                "{ion:?}: noiseless COS fit reduced_chi2={:.4} too high",
+                fit_mode1.reduced_chi2
+            );
+            assert!(
+                fit_mode1.reduced_chi2 * 5.0 < fit_gauss_mismatch.reduced_chi2,
+                "{ion:?}: COS fit chi2 ({:.4}) must be >5x tighter than Gaussian mismatch ({:.4})",
+                fit_mode1.reduced_chi2,
+                fit_gauss_mismatch.reduced_chi2
+            );
+            assert!(
+                fit_mode1.reduced_chi2 * 10.0 < fit_no_lsf.reduced_chi2,
+                "{ion:?}: COS fit chi2 ({:.4}) must be >10x tighter than no-LSF ({:.4})",
+                fit_mode1.reduced_chi2,
+                fit_no_lsf.reduced_chi2
+            );
+            let b_err_cos = (c.b_kms - truth.b_kms).abs();
+            let b_err_gauss = (fit_gauss_mismatch.components[0].b_kms - truth.b_kms).abs();
+            assert!(
+                b_err_cos < b_err_gauss,
+                "{ion:?}: COS b error ({b_err_cos:.2}) must beat Gaussian mismatch ({b_err_gauss:.2})"
+            );
+        }
+
+        // End-to-end synthesize_ion_spectrum wiring check:
+        // Build a single uniform gas cell producing an optically intermediate O VI absorber.
+        let mut sample = single_ion_cell(IonId::OVI, 10.0_f64.powf(14.35), 1.0);
+        sample.temp_k = 2.8e5;
+        sample.v_los_kms = 12.0;
+        let cfg = SynthesisConfig {
+            v_min_kms: -300.0,
+            v_max_kms: 300.0,
+            num_pixels: 301,
+            b_turb_kms: 5.0,
+            resolving_power: None,
+            lsf: Some(cos),
+            snr: None,
+            run_voigt_fit: true,
+            ..SynthesisConfig::default()
+        };
+        let sp = synthesize_ion_spectrum(IonId::OVI, &[sample], &cfg);
+        let fit = sp.voigt_fit.as_ref().expect("voigt_fit must be present");
+        let fitted_true = eval_voigt_model(IonId::OVI, &sp.velocity_kms, &fit.components, None);
+        let expected_cos = cos.convolve(&fitted_true, 2.0, sp.lambda_a);
+        let max_diff = fit
+            .model_flux
+            .iter()
+            .zip(expected_cos.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-12,
+            "synthesize_ion_spectrum O VI voigt_fit must use CosLsf (max_diff={max_diff:.3e})"
+        );
+        assert!(
+            fit.reduced_chi2 < 0.05,
+            "synthesize_ion_spectrum O VI COS voigt_fit reduced_chi2={:.4}",
+            fit.reduced_chi2
+        );
+
+        // Non-FUV line (Mg II 2796 A): CosLsf::covers is false -> falls back to Gaussian R.
+        let mg_truth = VoigtComponent { log10_n_cm2: 13.0, b_kms: 15.0, v_center_kms: 0.0 };
+        let mg_gauss = eval_voigt_model(IonId::MgII, &v_grid, &[mg_truth], Some(20_000.0));
+        let mg_err = vec![0.01; n];
+        let mg_with_cos = fit_voigt_components_with_lsf(
+            IonId::MgII,
+            &v_grid,
+            &mg_gauss,
+            &mg_err,
+            Some(20_000.0),
+            Some(cos),
+            4,
+        );
+        let mg_plain = fit_voigt_components(
+            IonId::MgII,
+            &v_grid,
+            &mg_gauss,
+            &mg_err,
+            Some(20_000.0),
+            4,
+        );
+        assert!(
+            (mg_with_cos.reduced_chi2 - mg_plain.reduced_chi2).abs() < 1e-12,
+            "Mg II (non-FUV) must ignore CosLsf and fall back to Gaussian R"
+        );
     }
 }
