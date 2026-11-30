@@ -631,7 +631,12 @@ export class Viewport3D {
         changed.has('tooltipShowShortcuts') ||
         changed.has('tooltipShowPhysics') ||
         changed.has('reducedMotion') ||
-        changed.has('mathTypography')
+        changed.has('mathTypography') ||
+        changed.has('rendererPreference') ||
+        changed.has('svoBrickBudgetMb') ||
+        changed.has('fpsCap') ||
+        changed.has('powerSaveMode') ||
+        changed.has('defaultCameraProjection')
       ) {
         this.post(settingsStore.getIframeSyncPayload());
       }

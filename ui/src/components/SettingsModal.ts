@@ -1,19 +1,54 @@
 import { API_BASE } from '../api/client';
 import {
+  AI_PROVIDER_DEFAULTS,
+  clearAiSessionApiKey,
+  getAiSessionApiKey,
+  isAiSessionStorageOptIn,
+  setAiSessionApiKey,
+  setAiSessionStorageOptIn,
   settingsStore,
+  type AiProviderId,
+  type AiToolPolicy,
+  type CacheQuotaMb,
+  type CameraProjectionMode,
+  type ContinuumOrder,
+  type CosmologyPreset,
+  type FontScalePct,
+  type FpsCapOption,
+  type InstrumentPreset,
+  type IonizationTableId,
+  type LsfMode,
   type MathTypographyMode,
+  type RendererPreference,
   type StudioSettings,
+  type SvoBrickBudgetMb,
+  type ThemePreference,
   type TooltipDelayMs,
   type UiDensityMode,
-} from '../state/settings';
+  type VelocityFrame,
+} from '../state/settingsStore';
 import { store } from '../state/store';
-import type { ScaleId, ThemeMode } from '../types';
+import {
+  getTngSessionApiKey,
+  isTngRememberSessionEnabled,
+  setTngRememberSessionEnabled,
+  setTngSessionApiKey,
+} from '../state/tngKey';
+import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
-export type SettingsTabId = 'tooltips' | 'appearance' | 'audio' | 'diagnostics';
+export type SettingsCategoryId =
+  | 'appearance'
+  | 'rendering'
+  | 'spectra'
+  | 'data_hpc'
+  | 'ai_providers'
+  | 'shortcuts';
 
-const TNG_SESSION_KEY_STORAGE = 'cgs_tng_session_api_key';
+/** Backward-compatible tab union supporting legacy callers. */
+export type SettingsTabId = SettingsCategoryId | 'tooltips' | 'audio' | 'diagnostics';
 
 export interface SettingsModalOptions {
   onOpenTngApiTab?: () => void;
@@ -56,6 +91,21 @@ interface TelemetryPayload {
   local_viz_misses?: number;
 }
 
+const CATEGORY_ORDER: readonly SettingsCategoryId[] = [
+  'appearance',
+  'rendering',
+  'spectra',
+  'data_hpc',
+  'ai_providers',
+  'shortcuts',
+];
+
+function normalizeTabId(tab: SettingsTabId): SettingsCategoryId {
+  if (tab === 'tooltips' || tab === 'audio') return 'appearance';
+  if (tab === 'diagnostics') return 'data_hpc';
+  return tab;
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -81,10 +131,32 @@ function formatDuration(sec: number | undefined): string {
   return `${h}h ${m % 60}m`;
 }
 
+function renderShortcutTableRows(): string {
+  return SHORTCUT_GROUPS.map((group) => {
+    const rows = group.items
+      .map((item) => {
+        const keysHtml = item.keys
+          .map((k) => `<kbd class="kbd settings-shortcut-key">${escapeHtml(k)}</kbd>`)
+          .join('<span class="settings-shortcut-or" aria-hidden="true">/</span>');
+        const keywords = `${group.title} ${item.description} ${item.keys.join(' ')}`.toLowerCase();
+        return `
+          <tr class="settings-shortcut-row" data-shortcut-item data-search-text="${escapeHtml(keywords)}">
+            <td class="settings-shortcut-cat">${escapeHtml(group.title)}</td>
+            <td class="settings-shortcut-desc">${escapeHtml(item.description)}</td>
+            <td class="settings-shortcut-keys">${keysHtml}</td>
+          </tr>
+        `;
+      })
+      .join('');
+    return rows;
+  }).join('');
+}
+
 export class SettingsModal {
   readonly el: HTMLDivElement;
   private openState = false;
-  private activeTab: SettingsTabId = 'tooltips';
+  private activeTab: SettingsCategoryId = 'appearance';
+  private searchQuery = '';
   private readonly opts: SettingsModalOptions;
   private diagAbort: AbortController | null = null;
   private unsubSettings: (() => void) | null = null;
@@ -121,7 +193,7 @@ export class SettingsModal {
       uisfx.play('popover-open');
     }
     this.syncUI(settingsStore.get());
-    if (this.activeTab === 'diagnostics') {
+    if (this.activeTab === 'data_hpc' || this.activeTab === 'ai_providers') {
       void this.refreshDiagnostics();
     }
   }
@@ -146,18 +218,104 @@ export class SettingsModal {
   }
 
   setTab(tab: SettingsTabId): void {
-    this.activeTab = tab;
+    const normalized = normalizeTabId(tab);
+    this.activeTab = normalized;
+    if (this.searchQuery) {
+      this.setSearchQuery('');
+    }
+    this.applyVisibility();
+    if ((normalized === 'data_hpc' || normalized === 'ai_providers') && this.openState) {
+      void this.refreshDiagnostics();
+    }
+  }
+
+  private setSearchQuery(next: string): void {
+    this.searchQuery = next;
+    const input = this.el.querySelector<HTMLInputElement>('[data-slot="settings-search"]');
+    if (input && input.value !== next) {
+      input.value = next;
+    }
+    const clearBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-search"]');
+    if (clearBtn) {
+      clearBtn.hidden = next.trim().length === 0;
+    }
+    this.applyVisibility();
+  }
+
+  private applyVisibility(): void {
+    const q = this.searchQuery.trim().toLowerCase();
+    const isSearching = q.length > 0;
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-settings-nav]').forEach((btn) => {
-      const isActive = btn.dataset.settingsNav === tab;
+      const isActive = !isSearching && btn.dataset.settingsNav === this.activeTab;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-selected', String(isActive));
     });
+
+    const banner = this.el.querySelector<HTMLElement>('[data-slot="settings-search-banner"]');
+    const bannerCount = this.el.querySelector<HTMLElement>('[data-slot="settings-search-count"]');
+    const emptyState = this.el.querySelector<HTMLElement>('[data-slot="settings-search-empty"]');
+
+    let totalMatches = 0;
+
     this.el.querySelectorAll<HTMLElement>('[data-settings-pane]').forEach((pane) => {
-      const show = pane.dataset.settingsPane === tab;
-      pane.hidden = !show;
+      const paneId = pane.dataset.settingsPane as SettingsCategoryId;
+      const rows = Array.from(pane.querySelectorAll<HTMLElement>('[data-search-row]'));
+      const shortcutRows = Array.from(pane.querySelectorAll<HTMLElement>('[data-shortcut-item]'));
+      const groups = Array.from(pane.querySelectorAll<HTMLElement>('.settings-group, .settings-diag-card'));
+
+      if (!isSearching) {
+        pane.hidden = paneId !== this.activeTab;
+        rows.forEach((r) => {
+          r.hidden = false;
+        });
+        shortcutRows.forEach((r) => {
+          r.hidden = false;
+        });
+        groups.forEach((g) => {
+          g.hidden = false;
+        });
+        return;
+      }
+
+      let paneMatches = 0;
+      for (const row of rows) {
+        const hay = `${row.dataset.searchKeywords ?? ''} ${row.textContent ?? ''}`.toLowerCase();
+        const match = hay.includes(q);
+        row.hidden = !match;
+        if (match) paneMatches += 1;
+      }
+
+      for (const srow of shortcutRows) {
+        const hay = (srow.dataset.searchText ?? srow.textContent ?? '').toLowerCase();
+        const match = hay.includes(q);
+        srow.hidden = !match;
+        if (match) paneMatches += 1;
+      }
+
+      for (const grp of groups) {
+        const childRows = Array.from(grp.querySelectorAll<HTMLElement>('[data-search-row], [data-shortcut-item]'));
+        if (childRows.length > 0) {
+          grp.hidden = !childRows.some((c) => !c.hidden);
+        } else {
+          const hay = (grp.textContent ?? '').toLowerCase();
+          const match = hay.includes(q);
+          grp.hidden = !match;
+          if (match) paneMatches += 1;
+        }
+      }
+
+      pane.hidden = paneMatches === 0;
+      totalMatches += paneMatches;
     });
-    if (tab === 'diagnostics' && this.openState) {
-      void this.refreshDiagnostics();
+
+    if (banner) banner.hidden = !isSearching;
+    if (bannerCount) {
+      bannerCount.textContent =
+        totalMatches === 1 ? '1 matching setting' : `${totalMatches} matching settings`;
+    }
+    if (emptyState) {
+      emptyState.hidden = !isSearching || totalMatches > 0;
     }
   }
 
@@ -167,220 +325,111 @@ export class SettingsModal {
         <header class="settings-header">
           <div class="settings-header-left">
             <span class="settings-header-icon" aria-hidden="true">${iconSvg('settings', 16)}</span>
-            <h2 id="cgs-settings-title" class="settings-title">Studio Settings</h2>
+            <h2 id="cgs-settings-title" class="settings-title">Settings</h2>
             <kbd class="kbd settings-shortcut-badge">⌘,</kbd>
           </div>
-          <button
-            type="button"
-            class="icon-btn-flat settings-close-btn"
-            data-action="close-settings"
-            data-tip-title="Close Settings"
-            data-tip-shortcut="Esc"
-            aria-label="Close Settings"
-          >${iconSvg('close', 14)}</button>
+          <div class="settings-header-actions">
+            <button type="button" class="mini-pill-btn" data-action="export-settings" aria-label="Export settings JSON">Export JSON</button>
+            <button type="button" class="mini-pill-btn" data-action="import-settings" aria-label="Import settings JSON">Import JSON</button>
+            <input type="file" accept="application/json,.json" data-slot="settings-import-input" hidden />
+            <button
+              type="button"
+              class="icon-btn-flat settings-close-btn"
+              data-action="close-settings"
+              data-tip-title="Close Settings"
+              data-tip-shortcut="Esc"
+              aria-label="Close Settings"
+            >${iconSvg('close', 14)}</button>
+          </div>
         </header>
 
         <div class="settings-body">
-          <nav class="settings-sidebar" role="tablist" aria-label="Settings categories">
-            <button
-              type="button"
-              class="settings-nav-btn active"
-              role="tab"
-              aria-selected="true"
-              data-settings-nav="tooltips"
-            >
-              <span class="settings-nav-icon" aria-hidden="true">${iconSvg('help', 14)}</span>
-              <span class="settings-nav-label">Tooltips &amp; Guidance</span>
-            </button>
-            <button
-              type="button"
-              class="settings-nav-btn"
-              role="tab"
-              aria-selected="false"
-              data-settings-nav="appearance"
-            >
-              <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sun', 14)}</span>
-              <span class="settings-nav-label">Appearance &amp; Type</span>
-            </button>
-            <button
-              type="button"
-              class="settings-nav-btn"
-              role="tab"
-              aria-selected="false"
-              data-settings-nav="audio"
-            >
-              <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sound-on', 14)}</span>
-              <span class="settings-nav-label">Audio &amp; Controls</span>
-            </button>
-            <button
-              type="button"
-              class="settings-nav-btn"
-              role="tab"
-              aria-selected="false"
-              data-settings-nav="diagnostics"
-            >
-              <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sliders', 14)}</span>
-              <span class="settings-nav-label">APIs, Cache &amp; Status</span>
-            </button>
-          </nav>
+          <aside class="settings-sidebar" aria-label="Settings navigation">
+            <div class="settings-search-box">
+              <span class="settings-search-icon" aria-hidden="true">${iconSvg('search', 13)}</span>
+              <input
+                type="search"
+                class="settings-search-input"
+                data-slot="settings-search"
+                placeholder="Search settings..."
+                aria-label="Search settings"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button
+                type="button"
+                class="settings-search-clear"
+                data-action="clear-search"
+                aria-label="Clear search"
+                hidden
+              >${iconSvg('close', 11)}</button>
+            </div>
+
+            <nav class="settings-nav-list" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
+              <button type="button" class="settings-nav-btn active" role="tab" aria-selected="true" data-settings-nav="appearance">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sun', 14)}</span>
+                <span class="settings-nav-label">Appearance &amp; Workspace</span>
+              </button>
+              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="rendering">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('hex', 14)}</span>
+                <span class="settings-nav-label">3D &amp; GPU Rendering</span>
+              </button>
+              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="spectra">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
+                <span class="settings-nav-label">Spectra &amp; Physics</span>
+              </button>
+              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="data_hpc">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('server-cluster', 14)}</span>
+                <span class="settings-nav-label">Data, Cache &amp; HPC</span>
+              </button>
+              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="ai_providers">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('ask', 14)}</span>
+                <span class="settings-nav-label">AI &amp; Agent Providers</span>
+              </button>
+              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-nav="shortcuts">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('terminal', 14)}</span>
+                <span class="settings-nav-label">Keyboard Shortcuts</span>
+              </button>
+            </nav>
+
+            <div class="settings-sidebar-footer">
+              <button type="button" class="settings-sidebar-reset" data-action="reset-settings">Reset Defaults</button>
+            </div>
+          </aside>
 
           <div class="settings-content">
-            <!-- 1. Tooltips & Guidance -->
-            <section class="settings-pane" data-settings-pane="tooltips" role="tabpanel" aria-label="Tooltips and Guidance">
+            <div class="settings-search-banner" data-slot="settings-search-banner" hidden>
+              <span class="settings-search-count" data-slot="settings-search-count">0 matching settings</span>
+              <button type="button" class="mini-pill-btn" data-action="clear-search-banner">Clear Search</button>
+            </div>
+            <div class="settings-search-empty" data-slot="settings-search-empty" hidden>
+              No settings match your filter.
+            </div>
+
+            <!-- 1. Appearance & Workspace -->
+            <section class="settings-pane" data-settings-pane="appearance" role="tabpanel" aria-label="Appearance and Workspace">
               <div class="settings-pane-head">
-                <h3 class="settings-pane-title">Tooltips &amp; Guidance</h3>
-                <p class="settings-pane-desc">Control floating scientific tooltips across the workspace, analysis panels, and 3D stage.</p>
-              </div>
-
-              <div class="settings-group settings-hero-group">
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">
-                      <span>Enable Tooltips Across Studio</span>
-                      <span class="settings-status-pill is-on" data-slot="tooltips-live-badge">Active</span>
-                    </div>
-                    <div class="settings-row-sub">
-                      Master switch for both custom floating cards and native browser tooltips in the studio and 3D viewport.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="true"
-                    class="settings-switch"
-                    data-setting="tooltipsEnabled"
-                    aria-label="Enable Tooltips Across Studio"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-              </div>
-
-              <div class="settings-group" data-slot="tooltip-sub-options">
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Hover Delay</div>
-                    <div class="settings-row-sub">Wait duration before floating tooltips appear on pointer hover.</div>
-                  </div>
-                  <div class="segmented settings-seg" role="group" aria-label="Tooltip delay">
-                    <button type="button" class="segmented-btn" data-setting-seg="tooltipDelayMs" data-value="120">Instant 120 ms</button>
-                    <button type="button" class="segmented-btn active" data-setting-seg="tooltipDelayMs" data-value="350">Standard 350 ms</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="tooltipDelayMs" data-value="650">Relaxed 650 ms</button>
-                  </div>
-                </div>
-
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Show Keyboard Shortcuts</div>
-                    <div class="settings-row-sub">Display compact keycap pills (⌘K, ⌘J, ⌘,, F) in tooltip headers.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="true"
-                    class="settings-switch"
-                    data-setting="tooltipShowShortcuts"
-                    aria-label="Show Keyboard Shortcuts in Tooltips"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Detailed Tooltips</div>
-                    <div class="settings-row-sub">Show the full explanation on hover, not only the name.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                    class="settings-switch"
-                    data-setting="tooltipShowDetails"
-                    aria-label="Detailed Tooltips"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Show Physics Equations &amp; Units</div>
-                    <div class="settings-row-sub">Include astrophysical definitions, ionization regimes, and physical units in tooltip footers.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                    class="settings-switch"
-                    data-setting="tooltipShowPhysics"
-                    aria-label="Show Physics Equations and Units in Tooltips"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-              </div>
-
-              <div class="settings-preview-card">
-                <div class="settings-preview-copy">
-                  <div class="settings-row-title">Live Tooltip Preview</div>
-                  <div class="settings-row-sub" data-slot="tooltip-preview-hint">
-                    Hover the pill to feel your current delay, shortcut badge, and physics footer live.
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  class="settings-preview-pill"
-                  data-slot="tooltip-test-pill"
-                  data-tip-title="O VI 1032 Å Warm-Hot CGM Tracer"
-                  data-tip="Tests your live master switch, hover delay, keyboard shortcut badge, and physics equation line."
-                  data-tip-shortcut="⌘,"
-                  data-tip-physics="log(T / K) ≈ 5.45  |  λ₀ = 1031.93 Å  |  f = 0.1325"
-                >Hover me to test tooltip</button>
-              </div>
-            </section>
-
-            <!-- 2. Appearance & Typography -->
-            <section class="settings-pane" data-settings-pane="appearance" role="tabpanel" aria-label="Appearance and Typography" hidden>
-              <div class="settings-pane-head">
-                <h3 class="settings-pane-title">Appearance &amp; Typography</h3>
-                <p class="settings-pane-desc">Customize surface theme, color-vision safety, publication math styling, and layout density.</p>
+                <h3 class="settings-pane-title">Appearance &amp; Workspace</h3>
+                <p class="settings-pane-desc">Theme, layout balance, typography, motion, audio, and tooltips.</p>
               </div>
 
               <div class="settings-group">
-                <div class="settings-row">
+                <div class="settings-row" data-search-row data-search-keywords="theme dark light system surface color">
                   <div class="settings-row-text">
-                    <div class="settings-row-title">Surface Theme</div>
-                    <div class="settings-row-sub">Synced live with the header theme switcher and 3D stage.</div>
+                    <div class="settings-row-title">Theme</div>
+                    <div class="settings-row-sub">Synced with header toggle and 3D stage.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Workspace theme">
-                    <button type="button" class="segmented-btn active" data-setting-seg="theme" data-value="dark">Dark</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="theme" data-value="light">Light</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="themePreference" data-value="dark">Dark</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="themePreference" data-value="light">Light</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="themePreference" data-value="system">System</button>
                   </div>
                 </div>
 
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Colorblind-Safe Palette</div>
-                    <div class="settings-row-sub">Locks 3D colormaps to Cividis and 2D series to Okabe-Ito with hollow saturated markers.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                    class="settings-switch"
-                    data-setting="colorblindSafe"
-                    aria-label="Colorblind-Safe Palette"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">Math Typography</div>
-                    <div class="settings-row-sub">Choose publication-style serif math symbols or crisp plain monospace labels.</div>
-                  </div>
-                  <div class="segmented settings-seg" role="group" aria-label="Math typography mode">
-                    <button type="button" class="segmented-btn active" data-setting-seg="mathTypography" data-value="latex">Publication Math (LaTeX)</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="mathTypography" data-value="plain">Plain Monospace</button>
-                  </div>
-                </div>
-
-                <div class="settings-row">
+                <div class="settings-row" data-search-row data-search-keywords="density compact standard spacing laptop">
                   <div class="settings-row-text">
                     <div class="settings-row-title">UI Density</div>
-                    <div class="settings-row-sub">Tighter vertical spacing for dense multi-panel inspection on smaller laptop displays.</div>
+                    <div class="settings-row-sub">Compact spacing for smaller screens.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="UI density">
                     <button type="button" class="segmented-btn active" data-setting-seg="uiDensity" data-value="standard">Standard</button>
@@ -388,25 +437,45 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row">
+                <div class="settings-row" data-search-row data-search-keywords="font scale size zoom text readability">
                   <div class="settings-row-text">
-                    <div class="settings-row-title">Reduced Motion</div>
-                    <div class="settings-row-sub">Minimizes modal transitions, tooltip fades, and subtle UI motion across the studio.</div>
+                    <div class="settings-row-title">Font Scale</div>
+                    <div class="settings-row-sub">Global UI text scaling.</div>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                    class="settings-switch"
-                    data-setting="reducedMotion"
-                    aria-label="Reduced Motion"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                  <div class="segmented settings-seg" role="group" aria-label="Font scale">
+                    <button type="button" class="segmented-btn" data-setting-seg="fontScale" data-value="90">90%</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="fontScale" data-value="100">100%</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="fontScale" data-value="110">110%</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="fontScale" data-value="120">120%</button>
+                  </div>
                 </div>
 
-                <div class="settings-row">
+                <div class="settings-row" data-search-row data-search-keywords="spectra split ratio width pane layout">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>Default Spectra Split</span>
+                      <span class="settings-value-badge mono" data-slot="spectra-split-val">58%</span>
+                    </div>
+                    <div class="settings-row-sub">Share of workspace width given to spectra.</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="30"
+                      max="75"
+                      step="1"
+                      value="58"
+                      class="settings-range"
+                      data-setting-range="defaultSpectraSplitPct"
+                      aria-label="Default Spectra Split percentage"
+                    />
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="swap sides 3d spectra panes left right">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Swap 3D / Spectra Sides</div>
-                    <div class="settings-row-sub">Place the spectra pane on the left and the 3D viewport on the right (Alt+S).</div>
+                    <div class="settings-row-sub">Place spectra on the left and 3D on the right (Alt+S).</div>
                   </div>
                   <button
                     type="button"
@@ -418,10 +487,68 @@ export class SettingsModal {
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
 
-                <div class="settings-row">
+                <div class="settings-row" data-search-row data-search-keywords="reduced motion animation transitions accessibility">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Reduced Motion</div>
+                    <div class="settings-row-sub">Minimizes transitions and fades across the studio.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="reducedMotion"
+                    aria-label="Reduced Motion"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="sound cues audio effects web audio">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Sound Cues</div>
+                    <div class="settings-row-sub">Subtle Web Audio feedback on sightlines and controls.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="soundEnabled"
+                    aria-label="Sound Cues"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-row" data-search-row data-search-keywords="colorblind cvd palette cividis okabe ito">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Colorblind-Safe Palette</div>
+                    <div class="settings-row-sub">Locks 3D maps to Cividis and 2D series to Okabe-Ito.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="colorblindSafe"
+                    aria-label="Colorblind-Safe Palette"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="math typography latex monospace symbols">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Math Typography</div>
+                    <div class="settings-row-sub">Publication serif math or plain monospace labels.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Math typography mode">
+                    <button type="button" class="segmented-btn active" data-setting-seg="mathTypography" data-value="latex">LaTeX</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="mathTypography" data-value="plain">Plain</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="status bar footer connection credits">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Show Status Bar</div>
-                    <div class="settings-row-sub">Display the bottom status bar with connection state and data credits (Alt+B).</div>
+                    <div class="settings-row-sub">Bottom status bar with connection state (Alt+B).</div>
                   </div>
                   <button
                     type="button"
@@ -432,36 +559,11 @@ export class SettingsModal {
                     aria-label="Show Status Bar"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
-              </div>
-            </section>
 
-            <!-- 3. Audio & Controls -->
-            <section class="settings-pane" data-settings-pane="audio" role="tabpanel" aria-label="Audio and Controls" hidden>
-              <div class="settings-pane-head">
-                <h3 class="settings-pane-title">Audio &amp; Controls</h3>
-                <p class="settings-pane-desc">Configure tactile Web Audio feedback, default cosmic scale, and keyboard navigation.</p>
-              </div>
-
-              <div class="settings-group">
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <div class="settings-row-title">UI Sound Effects</div>
-                    <div class="settings-row-sub">Subtle Web Audio micro-clicks for sightlines, scale switches, and modal transitions.</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked="true"
-                    class="settings-switch"
-                    data-setting="soundEnabled"
-                    aria-label="UI Sound Effects"
-                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
-                </div>
-
-                <div class="settings-row">
+                <div class="settings-row" data-search-row data-search-keywords="default cosmic scale ism cgm icm igm">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Default Cosmic Scale</div>
-                    <div class="settings-row-sub">Preferred starting regime when opening a new workspace without a deep-link hash.</div>
+                    <div class="settings-row-sub">Starting regime when opening a new workspace.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Default cosmic scale">
                     <button type="button" class="segmented-btn" data-setting-seg="defaultScale" data-value="ISM">ISM</button>
@@ -472,36 +574,250 @@ export class SettingsModal {
                 </div>
               </div>
 
-              <div class="settings-group">
-                <div class="settings-row">
+              <div class="settings-group" data-slot="tooltip-options-group">
+                <div class="settings-row" data-search-row data-search-keywords="tooltips hover guidance cards">
                   <div class="settings-row-text">
-                    <div class="settings-row-title">Keyboard Shortcuts Reference</div>
-                    <div class="settings-row-sub">View all navigation, 3D camera, spectra caliper, and studio hotkeys.</div>
+                    <div class="settings-row-title">
+                      <span>Tooltips</span>
+                      <span class="settings-status-pill is-on" data-slot="tooltips-live-badge">Active</span>
+                    </div>
+                    <div class="settings-row-sub">Floating labels across panels and 3D stage.</div>
                   </div>
                   <button
                     type="button"
-                    class="mini-pill-btn"
-                    data-action="open-shortcuts"
-                  >Open Shortcuts <kbd class="kbd" style="margin-left:4px;">?</kbd></button>
+                    role="switch"
+                    aria-checked="true"
+                    class="settings-switch"
+                    data-setting="tooltipsEnabled"
+                    aria-label="Enable Tooltips Across Studio"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
 
-                <div class="settings-shortcuts-strip">
-                  <span class="settings-kbd-chip"><kbd class="kbd">⌘,</kbd><span>Settings</span></span>
-                  <span class="settings-kbd-chip"><kbd class="kbd">⌘K</kbd><span>Command Palette</span></span>
-                  <span class="settings-kbd-chip"><kbd class="kbd">⌘J</kbd><span>Sightline Finder</span></span>
-                  <span class="settings-kbd-chip"><kbd class="kbd">⌘O</kbd><span>Open Simulation</span></span>
-                  <span class="settings-kbd-chip"><kbd class="kbd">Space</kbd><span>Cast Ray</span></span>
-                  <span class="settings-kbd-chip"><kbd class="kbd">T</kbd><span>Theme</span></span>
+                <div class="settings-row" data-search-row data-search-keywords="tooltip delay hover timing ms">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Tooltip Hover Delay</div>
+                    <div class="settings-row-sub">Wait duration before tooltips appear.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Tooltip delay">
+                    <button type="button" class="segmented-btn" data-setting-seg="tooltipDelayMs" data-value="120">120 ms</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="tooltipDelayMs" data-value="350">350 ms</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="tooltipDelayMs" data-value="650">650 ms</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="tooltip shortcuts keycap badges">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Tooltip Shortcut Badges</div>
+                    <div class="settings-row-sub">Show keycap pills in tooltip headers.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="true"
+                    class="settings-switch"
+                    data-setting="tooltipShowShortcuts"
+                    aria-label="Show Keyboard Shortcuts in Tooltips"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="tooltip details description body">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Detailed Tooltips</div>
+                    <div class="settings-row-sub">Show explanatory body text on hover.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="tooltipShowDetails"
+                    aria-label="Detailed Tooltips"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="tooltip physics equations units">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Tooltip Physics Footers</div>
+                    <div class="settings-row-sub">Include physical units and ionization equations.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="tooltipShowPhysics"
+                    aria-label="Show Physics Equations and Units in Tooltips"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
               </div>
             </section>
 
-            <!-- 4. APIs, Cache & Diagnostics -->
-            <section class="settings-pane" data-settings-pane="diagnostics" role="tabpanel" aria-label="APIs, Cache and Diagnostics" hidden>
+            <!-- 2. 3D & GPU Rendering -->
+            <section class="settings-pane" data-settings-pane="rendering" role="tabpanel" aria-label="3D and GPU Rendering" hidden>
+              <div class="settings-pane-head">
+                <h3 class="settings-pane-title">3D &amp; GPU Rendering</h3>
+                <p class="settings-pane-desc">Volumetric backend, SVO memory budget, frame pacing, and camera defaults.</p>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-row" data-search-row data-search-keywords="renderer webgpu webgl2 cpu backend gpu">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Renderer Preference</div>
+                    <div class="settings-row-sub">Preferred 3D volume raymarcher backend.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Renderer preference">
+                    <button type="button" class="segmented-btn active" data-setting-seg="rendererPreference" data-value="auto">Auto WebGPU</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="webgpu">WebGPU</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="webgl2">WebGL2</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="rendererPreference" data-value="cpu">CPU</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="svo brick budget memory vram octree lod">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">SVO Brick Budget</div>
+                    <div class="settings-row-sub">Maximum GPU memory allocated for octree volume bricks.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="SVO brick budget">
+                    <button type="button" class="segmented-btn" data-setting-seg="svoBrickBudgetMb" data-value="256">256 MB</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="svoBrickBudgetMb" data-value="512">512 MB</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="svoBrickBudgetMb" data-value="1024">1 GB</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="svoBrickBudgetMb" data-value="2048">2 GB</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="power save battery thermal throttle gpu">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Power-Save Mode</div>
+                    <div class="settings-row-sub">Reduces idle frame rendering and lowers ray step count on battery.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="powerSaveMode"
+                    aria-label="Power-Save Mode"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="fps cap frame rate limit refresh">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Frame Rate Cap</div>
+                    <div class="settings-row-sub">Maximum 3D viewport frames per second.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Frame rate cap">
+                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="30">30 FPS</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="fpsCap" data-value="60">60 FPS</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="120">120 FPS</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="fpsCap" data-value="0">Uncapped</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="camera projection perspective orthographic 3d">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Default Camera Projection</div>
+                    <div class="settings-row-sub">Perspective depth or parallel orthographic projection.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Default camera projection">
+                    <button type="button" class="segmented-btn active" data-setting-seg="defaultCameraProjection" data-value="perspective">Perspective</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="defaultCameraProjection" data-value="orthographic">Orthographic</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 3. Spectra & Physics -->
+            <section class="settings-pane" data-settings-pane="spectra" role="tabpanel" aria-label="Spectra and Physics" hidden>
+              <div class="settings-pane-head">
+                <h3 class="settings-pane-title">Spectra &amp; Physics</h3>
+                <p class="settings-pane-desc">Default spectrograph, LSF kernel, velocity frame, ionization table, and cosmology.</p>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-row" data-search-row data-search-keywords="instrument spectrograph cos stis hires uves xrism">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Default Instrument</div>
+                    <div class="settings-row-sub">Initial spectrograph preset for synthetic sightlines.</div>
+                  </div>
+                  <select class="settings-select" data-setting-select="defaultInstrument" aria-label="Default Instrument">
+                    <option value="COS_G130M">HST/COS G130M</option>
+                    <option value="COS_G160M">HST/COS G160M</option>
+                    <option value="STIS_E140M">HST/STIS E140M</option>
+                    <option value="HIRES">Keck/HIRES</option>
+                    <option value="UVES">VLT/UVES</option>
+                    <option value="XRISM_RESOLVE">XRISM/Resolve</option>
+                  </select>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="lsf line spread function convolution gaussian">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">LSF Mode</div>
+                    <div class="settings-row-sub">Line-spread function applied to model absorption lines.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="LSF mode">
+                    <button type="button" class="segmented-btn active" data-setting-seg="lsfMode" data-value="instrument">Instrument</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="lsfMode" data-value="gaussian">Gaussian</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="lsfMode" data-value="none">None</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="velocity frame rest observed redshift">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Velocity Frame</div>
+                    <div class="settings-row-sub">Default spectral axis reference frame.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Velocity frame">
+                    <button type="button" class="segmented-btn active" data-setting-seg="velocityFrame" data-value="rest">Rest Frame</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="velocityFrame" data-value="observed">Observed</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="ionization table hm12 fg20 cie cloudy uvb">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Ionization Table Default</div>
+                    <div class="settings-row-sub">Photoionization / collisional equilibrium table for ion fractions.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Ionization table">
+                    <button type="button" class="segmented-btn active" data-setting-seg="ionizationTable" data-value="hm12">HM12</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="ionizationTable" data-value="fg20">FG20</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="ionizationTable" data-value="cie">CIE</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="continuum polynomial order fit degree">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Continuum Polynomial Order</div>
+                    <div class="settings-row-sub">Default polynomial degree for local continuum fitting.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Continuum polynomial order">
+                    <button type="button" class="segmented-btn" data-setting-seg="continuumOrder" data-value="1">1</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="continuumOrder" data-value="2">2</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="continuumOrder" data-value="3">3</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="continuumOrder" data-value="4">4</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="cosmology planck wmap9 tng hubble">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Cosmology Preset</div>
+                    <div class="settings-row-sub">Background cosmology for angular diameter and virial radii.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Cosmology preset">
+                    <button type="button" class="segmented-btn active" data-setting-seg="cosmologyPreset" data-value="planck18">Planck 18</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="cosmologyPreset" data-value="wmap9">WMAP9</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="cosmologyPreset" data-value="tng">TNG</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 4. Data, Cache & HPC -->
+            <section class="settings-pane" data-settings-pane="data_hpc" role="tabpanel" aria-label="Data, Cache and HPC" hidden>
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
-                  <h3 class="settings-pane-title">APIs, Cache &amp; Diagnostics</h3>
-                  <p class="settings-pane-desc">Live server status for Claude AI Ask, IllustrisTNG Web API, and local SSD/memory caches.</p>
+                  <h3 class="settings-pane-title">Data, Cache &amp; HPC</h3>
+                  <p class="settings-pane-desc">IllustrisTNG session key, local cache quota, SLURM defaults, and live cache status.</p>
                 </div>
                 <button type="button" class="mini-pill-btn" data-action="refresh-diag">
                   ${iconSvg('refresh', 12)}
@@ -509,77 +825,269 @@ export class SettingsModal {
                 </button>
               </div>
 
-              <div class="settings-diag-grid">
-                <div class="settings-diag-card" data-diag-card="chat">
-                  <div class="settings-diag-head">
-                    <span class="settings-diag-title">Claude AI Ask Status</span>
-                    <span class="settings-status-pill" data-diag="chat-mode">Checking…</span>
-                  </div>
-                  <div class="settings-diag-meta mono" data-diag="chat-model">Model: —</div>
-                  <div class="settings-quota-wrap">
-                    <div class="settings-quota-labels mono">
-                      <span>Daily Quota</span>
-                      <span data-diag="chat-quota-text">—</span>
+              <div class="settings-group">
+                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="tng api key illustris session secret token">
+                  <div class="settings-row-top">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">
+                        <span>IllustrisTNG API Key</span>
+                        <span class="settings-status-pill" data-diag="tng-key-badge">Checking...</span>
+                      </div>
+                      <div class="settings-row-sub" data-diag="tng-meta">Session-only credential, never saved to localStorage.</div>
                     </div>
-                    <div class="settings-quota-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-diag="chat-quota-bar-wrap">
-                      <div class="settings-quota-fill" data-diag="chat-quota-fill" style="width:0%"></div>
-                    </div>
-                    <div class="settings-diag-sub mono" data-diag="chat-global-text">Global daily usage: —</div>
+                    <button type="button" class="mini-pill-btn" data-action="open-tng-tab">Open TNG Tab</button>
                   </div>
-                </div>
-
-                <div class="settings-diag-card" data-diag-card="tng">
-                  <div class="settings-diag-head">
-                    <span class="settings-diag-title">IllustrisTNG Web API</span>
-                    <span class="settings-status-pill" data-diag="tng-key-badge">Checking…</span>
+                  <div class="settings-inline-form">
+                    <input
+                      type="password"
+                      class="settings-text-input mono"
+                      data-slot="tng-key-input"
+                      placeholder="Paste TNG API key (session only)"
+                      aria-label="IllustrisTNG API key"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <button type="button" class="mini-pill-btn" data-action="save-tng-key">Save Key</button>
+                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Clear Key</button>
                   </div>
-                  <div class="settings-diag-meta mono" data-diag="tng-meta">Supported runs: — | Cached cutouts: —</div>
-                  <div class="settings-diag-actions">
-                    <button type="button" class="mini-pill-btn" data-action="open-tng-tab">Open TNG API Tab ↗</button>
-                    <button
-                      type="button"
-                      class="mini-pill-btn"
-                      data-action="clear-tng-key"
-                      data-tip-title="Clear TNG Session Key"
-                      data-tip="Remove your browser session-stored IllustrisTNG API key from sessionStorage."
-                      hidden
-                    >Clear Session Key</button>
+                  <div class="settings-inline-check">
+                    <label class="settings-checkbox-label">
+                      <input type="checkbox" data-slot="tng-remember-session" checked />
+                      <span>Keep in tab sessionStorage until tab closes</span>
+                    </label>
                   </div>
                 </div>
 
-                <div class="settings-diag-card settings-diag-card-wide" data-diag-card="cache">
-                  <div class="settings-diag-head">
-                    <span class="settings-diag-title">SSD &amp; Memory Cache</span>
-                    <span class="settings-status-pill" data-diag="engine-mode-badge">Checking…</span>
+                <div class="settings-row" data-search-row data-search-keywords="cache quota disk ssd mb gb storage">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Local Cache Quota</div>
+                    <div class="settings-row-sub">Target ceiling for cached HDF5 cutouts and volume bricks.</div>
                   </div>
-                  <div class="settings-diag-stats mono">
-                    <div class="settings-diag-stat">
-                      <span class="settings-diag-stat-lbl">Cache Hit Rate</span>
-                      <span class="settings-diag-stat-val" data-diag="cache-hit-rate">—</span>
+                  <div class="segmented settings-seg" role="group" aria-label="Local cache quota">
+                    <button type="button" class="segmented-btn" data-setting-seg="cacheQuotaMb" data-value="256">256 MB</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="cacheQuotaMb" data-value="512">512 MB</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="cacheQuotaMb" data-value="1024">1 GB</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="cacheQuotaMb" data-value="2048">2 GB</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="cacheQuotaMb" data-value="4096">4 GB</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="slurm partition hpc remote compute queue sol">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Default SLURM Partition</div>
+                    <div class="settings-row-sub">Cluster partition used by Remote HPC jobs.</div>
+                  </div>
+                  <input
+                    type="text"
+                    class="settings-text-input settings-text-input-sm mono"
+                    data-setting-input="slurmPartition"
+                    value="general"
+                    aria-label="Default SLURM Partition"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="slurm cores cpu threads hpc remote compute">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Default SLURM Cores</div>
+                    <div class="settings-row-sub">CPU cores requested per remote worker allocation (1 to 128).</div>
+                  </div>
+                  <input
+                    type="number"
+                    min="1"
+                    max="128"
+                    step="1"
+                    class="settings-text-input settings-text-input-xs mono"
+                    data-setting-number="slurmCores"
+                    value="8"
+                    aria-label="Default SLURM Cores"
+                  />
+                </div>
+              </div>
+
+              <div class="settings-diag-card settings-diag-card-wide" data-diag-card="cache">
+                <div class="settings-diag-head">
+                  <span class="settings-diag-title">SSD &amp; Memory Cache</span>
+                  <span class="settings-status-pill" data-diag="engine-mode-badge">Checking...</span>
+                </div>
+                <div class="settings-diag-stats mono">
+                  <div class="settings-diag-stat">
+                    <span class="settings-diag-stat-lbl">Hit Rate</span>
+                    <span class="settings-diag-stat-val" data-diag="cache-hit-rate">—</span>
+                  </div>
+                  <div class="settings-diag-stat">
+                    <span class="settings-diag-stat-lbl">SSD Disk</span>
+                    <span class="settings-diag-stat-val" data-diag="cache-disk">—</span>
+                  </div>
+                  <div class="settings-diag-stat">
+                    <span class="settings-diag-stat-lbl">Process RSS</span>
+                    <span class="settings-diag-stat-val" data-diag="cache-rss">—</span>
+                  </div>
+                  <div class="settings-diag-stat">
+                    <span class="settings-diag-stat-lbl">Compute / Uptime</span>
+                    <span class="settings-diag-stat-val" data-diag="cache-uptime">—</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 5. AI & Agent Providers -->
+            <section class="settings-pane" data-settings-pane="ai_providers" role="tabpanel" aria-label="AI and Agent Providers" hidden>
+              <div class="settings-pane-head settings-pane-head-row">
+                <div>
+                  <h3 class="settings-pane-title">AI &amp; Agent Providers</h3>
+                  <p class="settings-pane-desc">Bring-your-own LLM provider, endpoint URL, model ID, and tool execution policy.</p>
+                </div>
+                <button type="button" class="mini-pill-btn" data-action="refresh-diag">
+                  ${iconSvg('refresh', 12)}
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-row" data-search-row data-search-keywords="ai provider anthropic openai gemini ollama llm byo">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">BYO-AI Provider</div>
+                    <div class="settings-row-sub">Select upstream LLM provider or local Ollama server.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="AI provider">
+                    <button type="button" class="segmented-btn active" data-setting-seg="aiProvider" data-value="anthropic">Anthropic</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="openai">OpenAI</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="gemini">Gemini</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="ollama">Local Ollama</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="ai base url endpoint api host ollama">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Base URL</div>
+                    <div class="settings-row-sub">HTTP(S) endpoint for API requests.</div>
+                  </div>
+                  <input
+                    type="url"
+                    class="settings-text-input settings-text-input-md mono"
+                    data-setting-input="aiBaseUrl"
+                    value="https://api.anthropic.com"
+                    aria-label="AI provider base URL"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="ai model id claude gpt gemini llama">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Model ID</div>
+                    <div class="settings-row-sub">Model identifier sent to the selected provider.</div>
+                  </div>
+                  <input
+                    type="text"
+                    class="settings-text-input settings-text-input-md mono"
+                    data-setting-input="aiModelId"
+                    value="claude-sonnet-4-20250514"
+                    aria-label="AI model identifier"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+
+                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="ai api key secret token session">
+                  <div class="settings-row-top">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">
+                        <span>Provider API Key</span>
+                        <span class="settings-status-pill is-off" data-slot="ai-key-badge">Not Set</span>
+                      </div>
+                      <div class="settings-row-sub">Kept in memory only unless sessionStorage opt-in is enabled. Never exported or logged.</div>
                     </div>
-                    <div class="settings-diag-stat">
-                      <span class="settings-diag-stat-lbl">SSD Disk Cache</span>
-                      <span class="settings-diag-stat-val" data-diag="cache-disk">—</span>
-                    </div>
-                    <div class="settings-diag-stat">
-                      <span class="settings-diag-stat-lbl">Process RSS</span>
-                      <span class="settings-diag-stat-val" data-diag="cache-rss">—</span>
-                    </div>
-                    <div class="settings-diag-stat">
-                      <span class="settings-diag-stat-lbl">Compute / Uptime</span>
-                      <span class="settings-diag-stat-val" data-diag="cache-uptime">—</span>
-                    </div>
+                  </div>
+                  <div class="settings-inline-form">
+                    <input
+                      type="password"
+                      class="settings-text-input mono"
+                      data-slot="ai-key-input"
+                      placeholder="Optional BYO-AI key (never written to localStorage)"
+                      aria-label="AI provider API key"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <button type="button" class="mini-pill-btn" data-action="save-ai-key">Save Key</button>
+                    <button type="button" class="mini-pill-btn" data-action="clear-ai-key" hidden>Clear Key</button>
+                  </div>
+                  <div class="settings-inline-check">
+                    <label class="settings-checkbox-label">
+                      <input type="checkbox" data-slot="ai-remember-session" />
+                      <span>Opt in to tab sessionStorage (cleared when tab closes)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="tool execution policy agent ask auto compute">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Tool Execution Policy</div>
+                    <div class="settings-row-sub">Confirmation gate before agents run scientific compute tools.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Tool execution policy">
+                    <button type="button" class="segmented-btn active" data-setting-seg="aiToolPolicy" data-value="ask">Ask Before Compute</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="read_only_auto">Auto Read-Only</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="full_auto">Full Auto</button>
                   </div>
                 </div>
               </div>
 
+              <div class="settings-diag-card settings-diag-card-wide" data-diag-card="chat">
+                <div class="settings-diag-head">
+                  <span class="settings-diag-title">Built-in Ask Endpoint Status</span>
+                  <span class="settings-status-pill" data-diag="chat-mode">Checking...</span>
+                </div>
+                <div class="settings-diag-meta mono" data-diag="chat-model">Model: —</div>
+                <div class="settings-quota-wrap">
+                  <div class="settings-quota-labels mono">
+                    <span>Daily Quota</span>
+                    <span data-diag="chat-quota-text">—</span>
+                  </div>
+                  <div class="settings-quota-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-diag="chat-quota-bar-wrap">
+                    <div class="settings-quota-fill" data-diag="chat-quota-fill" style="width:0%"></div>
+                  </div>
+                  <div class="settings-diag-sub mono" data-diag="chat-global-text">Global daily usage: —</div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 6. Keyboard Shortcuts -->
+            <section class="settings-pane" data-settings-pane="shortcuts" role="tabpanel" aria-label="Keyboard Shortcuts" hidden>
+              <div class="settings-pane-head settings-pane-head-row">
+                <div>
+                  <h3 class="settings-pane-title">Keyboard Shortcuts</h3>
+                  <p class="settings-pane-desc">Navigation, 3D camera, spectra analysis, and workspace hotkeys.</p>
+                </div>
+                <button type="button" class="mini-pill-btn" data-action="open-shortcuts">
+                  Popout Reference <kbd class="kbd" style="margin-left:4px;">?</kbd>
+                </button>
+              </div>
+
+              <div class="settings-group settings-shortcuts-table-wrap">
+                <table class="settings-shortcuts-table" aria-label="Keyboard shortcuts">
+                  <thead>
+                    <tr>
+                      <th scope="col">Group</th>
+                      <th scope="col">Action</th>
+                      <th scope="col">Keys</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${renderShortcutTableRows()}
+                  </tbody>
+                </table>
+              </div>
+
               <div class="settings-reset-bar">
                 <div class="settings-row-text">
-                  <div class="settings-row-title">Reset Workspace Preferences</div>
-                  <div class="settings-row-sub">Restore tooltips, theme, math typography, audio, and layout defaults.</div>
+                  <div class="settings-row-title">Reset All Settings</div>
+                  <div class="settings-row-sub">Restore workspace, 3D, spectra, HPC, and AI provider preferences to defaults.</div>
                 </div>
                 <button type="button" class="settings-danger-btn" data-action="reset-settings">
-                  Reset All Settings to Defaults
+                  Reset Defaults
                 </button>
               </div>
             </section>
@@ -596,16 +1104,61 @@ export class SettingsModal {
       }
     });
 
+    this.el.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.openState) {
+        if (this.searchQuery.trim().length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.setSearchQuery('');
+          return;
+        }
+        e.preventDefault();
+        this.close();
+      }
+    });
+
     this.el.querySelector('[data-action="close-settings"]')?.addEventListener('click', () => {
       this.close();
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-settings-nav]').forEach((btn) => {
+    // Search input
+    const searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="settings-search"]');
+    searchInput?.addEventListener('input', () => {
+      this.setSearchQuery(searchInput.value);
+    });
+    this.el.querySelector('[data-action="clear-search"]')?.addEventListener('click', () => {
+      this.setSearchQuery('');
+      searchInput?.focus();
+    });
+    this.el.querySelector('[data-action="clear-search-banner"]')?.addEventListener('click', () => {
+      this.setSearchQuery('');
+      searchInput?.focus();
+    });
+
+    // Left-rail navigation + WCAG keyboard arrow nav
+    const navBtns = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-settings-nav]'));
+    navBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.settingsNav as SettingsTabId;
-        if (tab && tab !== this.activeTab) {
+        const tab = btn.dataset.settingsNav as SettingsCategoryId;
+        if (tab) {
           uisfx.play('select');
           this.setTab(tab);
+        }
+      });
+      btn.addEventListener('keydown', (e) => {
+        const idx = CATEGORY_ORDER.indexOf(btn.dataset.settingsNav as SettingsCategoryId);
+        if (idx < 0) return;
+        let nextIdx = -1;
+        if (e.key === 'ArrowDown') nextIdx = (idx + 1) % CATEGORY_ORDER.length;
+        else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + CATEGORY_ORDER.length) % CATEGORY_ORDER.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = CATEGORY_ORDER.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          const nextTab = CATEGORY_ORDER[nextIdx];
+          this.setTab(nextTab);
+          const nextBtn = this.el.querySelector<HTMLButtonElement>(`[data-settings-nav="${nextTab}"]`);
+          nextBtn?.focus();
         }
       });
     });
@@ -615,8 +1168,7 @@ export class SettingsModal {
       btn.addEventListener('click', () => {
         const key = btn.dataset.setting as keyof StudioSettings;
         const cur = settingsStore.get();
-        const prev = Boolean(cur[key]);
-        const next = !prev;
+        const next = !Boolean(cur[key]);
         if (key !== 'soundEnabled') {
           uisfx.play(next ? 'toggle-on' : 'toggle-off');
         }
@@ -634,27 +1186,225 @@ export class SettingsModal {
       });
     });
 
-    // Segmented selectors
+    // Segmented controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.settingSeg;
         const val = btn.dataset.value;
-        if (!key || !val) return;
+        if (!key || val === undefined) return;
         uisfx.play('select');
-        if (key === 'tooltipDelayMs') {
-          settingsStore.update({ tooltipDelayMs: Number(val) as TooltipDelayMs });
-        } else if (key === 'theme') {
-          settingsStore.update({ theme: val as ThemeMode });
-        } else if (key === 'mathTypography') {
-          settingsStore.update({ mathTypography: val as MathTypographyMode });
-        } else if (key === 'uiDensity') {
-          settingsStore.update({ uiDensity: val as UiDensityMode });
-        } else if (key === 'defaultScale') {
-          settingsStore.update({ defaultScale: val as ScaleId });
+
+        switch (key) {
+          case 'tooltipDelayMs':
+            settingsStore.update({ tooltipDelayMs: Number(val) as TooltipDelayMs });
+            break;
+          case 'themePreference':
+            settingsStore.update({ themePreference: val as ThemePreference });
+            break;
+          case 'mathTypography':
+            settingsStore.update({ mathTypography: val as MathTypographyMode });
+            break;
+          case 'uiDensity':
+            settingsStore.update({ uiDensity: val as UiDensityMode });
+            break;
+          case 'fontScale':
+            settingsStore.update({ fontScale: Number(val) as FontScalePct });
+            break;
+          case 'defaultScale':
+            settingsStore.update({ defaultScale: val as ScaleId });
+            break;
+          case 'rendererPreference':
+            settingsStore.update({ rendererPreference: val as RendererPreference });
+            break;
+          case 'svoBrickBudgetMb':
+            settingsStore.update({ svoBrickBudgetMb: Number(val) as SvoBrickBudgetMb });
+            break;
+          case 'fpsCap':
+            settingsStore.update({ fpsCap: Number(val) as FpsCapOption });
+            break;
+          case 'defaultCameraProjection':
+            settingsStore.update({ defaultCameraProjection: val as CameraProjectionMode });
+            break;
+          case 'lsfMode':
+            settingsStore.update({ lsfMode: val as LsfMode });
+            break;
+          case 'velocityFrame':
+            settingsStore.update({ velocityFrame: val as VelocityFrame });
+            break;
+          case 'ionizationTable':
+            settingsStore.update({ ionizationTable: val as IonizationTableId });
+            break;
+          case 'continuumOrder':
+            settingsStore.update({ continuumOrder: Number(val) as ContinuumOrder });
+            break;
+          case 'cosmologyPreset':
+            settingsStore.update({ cosmologyPreset: val as CosmologyPreset });
+            break;
+          case 'cacheQuotaMb':
+            settingsStore.update({ cacheQuotaMb: Number(val) as CacheQuotaMb });
+            break;
+          case 'aiProvider': {
+            const nextProvider = val as AiProviderId;
+            const cur = settingsStore.get();
+            const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
+            const nextDefaults = AI_PROVIDER_DEFAULTS[nextProvider];
+            const patch: Partial<StudioSettings> = { aiProvider: nextProvider };
+            if (!cur.aiBaseUrl || cur.aiBaseUrl === prevDefaults.baseUrl) {
+              patch.aiBaseUrl = nextDefaults.baseUrl;
+            }
+            if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
+              patch.aiModelId = nextDefaults.modelId;
+            }
+            settingsStore.update(patch);
+            break;
+          }
+          case 'aiToolPolicy':
+            settingsStore.update({ aiToolPolicy: val as AiToolPolicy });
+            break;
         }
       });
     });
 
+    // Range sliders
+    this.el.querySelectorAll<HTMLInputElement>('[data-setting-range]').forEach((input) => {
+      input.addEventListener('input', () => {
+        const key = input.dataset.settingRange;
+        if (key === 'defaultSpectraSplitPct') {
+          settingsStore.update({ defaultSpectraSplitPct: Number(input.value) });
+        }
+      });
+    });
+
+    // Select dropdowns
+    this.el.querySelectorAll<HTMLSelectElement>('[data-setting-select]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const key = sel.dataset.settingSelect;
+        if (key === 'defaultInstrument') {
+          uisfx.play('select');
+          settingsStore.update({ defaultInstrument: sel.value as InstrumentPreset });
+        }
+      });
+    });
+
+    // Text inputs
+    this.el.querySelectorAll<HTMLInputElement>('[data-setting-input]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const key = input.dataset.settingInput;
+        if (key === 'slurmPartition') {
+          settingsStore.update({ slurmPartition: input.value });
+        } else if (key === 'aiBaseUrl') {
+          settingsStore.update({ aiBaseUrl: input.value });
+        } else if (key === 'aiModelId') {
+          settingsStore.update({ aiModelId: input.value });
+        }
+      });
+    });
+
+    // Number inputs
+    this.el.querySelectorAll<HTMLInputElement>('[data-setting-number]').forEach((input) => {
+      input.addEventListener('change', () => {
+        const key = input.dataset.settingNumber;
+        if (key === 'slurmCores') {
+          settingsStore.update({ slurmCores: Number(input.value) });
+        }
+      });
+    });
+
+    // TNG API key session controls
+    const tngInput = this.el.querySelector<HTMLInputElement>('[data-slot="tng-key-input"]');
+    const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
+    tngRemember?.addEventListener('change', () => {
+      setTngRememberSessionEnabled(tngRemember.checked);
+    });
+    this.el.querySelector('[data-action="save-tng-key"]')?.addEventListener('click', () => {
+      if (!tngInput) return;
+      const saved = setTngSessionApiKey(tngInput.value, tngRemember?.checked ?? true);
+      tngInput.value = '';
+      uisfx.play('select');
+      if (saved) {
+        this.opts.onNotify?.('IllustrisTNG session key saved', 'Stored for this browser tab session only');
+      } else {
+        this.opts.onNotify?.('IllustrisTNG key cleared', 'Input was empty or invalid');
+      }
+      this.syncKeyBadges();
+      void this.refreshDiagnostics();
+    });
+    this.el.querySelector('[data-action="clear-tng-key"]')?.addEventListener('click', () => {
+      setTngSessionApiKey('');
+      uisfx.play('select');
+      this.opts.onNotify?.('IllustrisTNG session key cleared', 'Removed from tab session');
+      this.syncKeyBadges();
+      void this.refreshDiagnostics();
+    });
+
+    // BYO-AI key session controls
+    const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
+    const aiRemember = this.el.querySelector<HTMLInputElement>('[data-slot="ai-remember-session"]');
+    aiRemember?.addEventListener('change', () => {
+      setAiSessionStorageOptIn(aiRemember.checked);
+      this.syncKeyBadges();
+    });
+    this.el.querySelector('[data-action="save-ai-key"]')?.addEventListener('click', () => {
+      if (!aiKeyInput) return;
+      const saved = setAiSessionApiKey(aiKeyInput.value, aiRemember?.checked ?? false);
+      aiKeyInput.value = '';
+      uisfx.play('select');
+      if (saved) {
+        this.opts.onNotify?.(
+          'AI provider key set',
+          aiRemember?.checked ? 'Stored in tab sessionStorage' : 'Held in memory for this page only',
+        );
+      } else {
+        this.opts.onNotify?.('AI provider key cleared', 'No key active');
+      }
+      this.syncKeyBadges();
+    });
+    this.el.querySelector('[data-action="clear-ai-key"]')?.addEventListener('click', () => {
+      clearAiSessionApiKey();
+      uisfx.play('select');
+      this.opts.onNotify?.('AI provider key cleared', 'Removed from memory and sessionStorage');
+      this.syncKeyBadges();
+    });
+
+    // Export / Import JSON
+    this.el.querySelector('[data-action="export-settings"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      const json = settingsStore.exportJson();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'cosmic-gas-studio-settings.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      this.opts.onNotify?.('Settings exported', 'Non-secret preferences saved as JSON');
+    });
+
+    const importInput = this.el.querySelector<HTMLInputElement>('[data-slot="settings-import-input"]');
+    this.el.querySelector('[data-action="import-settings"]')?.addEventListener('click', () => {
+      importInput?.click();
+    });
+    importInput?.addEventListener('change', async () => {
+      const file = importInput.files?.[0];
+      importInput.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = settingsStore.importJson(text);
+        if (res.ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Settings imported', `Applied ${res.appliedKeys.length} preferences`);
+        } else {
+          this.opts.onNotify?.('Import failed', res.error ?? 'Invalid settings JSON');
+        }
+      } catch {
+        this.opts.onNotify?.('Import failed', 'Could not read selected file');
+      }
+    });
+
+    // Navigation shortcuts & diagnostics refresh & reset
     this.el.querySelector('[data-action="open-shortcuts"]')?.addEventListener('click', () => {
       this.close({ silent: true });
       this.opts.onOpenShortcuts?.();
@@ -665,31 +1415,44 @@ export class SettingsModal {
       this.opts.onOpenTngApiTab?.();
     });
 
-    this.el.querySelector('[data-action="clear-tng-key"]')?.addEventListener('click', () => {
-      try {
-        sessionStorage.removeItem(TNG_SESSION_KEY_STORAGE);
-      } catch {
-        // ignore storage errors
-      }
-      uisfx.play('select');
-      this.opts.onNotify?.('IllustrisTNG session key cleared', 'Removed from browser sessionStorage');
-      void this.refreshDiagnostics();
+    this.el.querySelectorAll('[data-action="refresh-diag"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        void this.refreshDiagnostics();
+      });
     });
 
-    this.el.querySelector('[data-action="refresh-diag"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.refreshDiagnostics();
-    });
-
-    this.el.querySelector('[data-action="reset-settings"]')?.addEventListener('click', () => {
-      uisfx.play('select');
-      settingsStore.reset();
-      this.opts.onNotify?.('Settings restored to defaults', 'Tooltips on, dark theme, LaTeX math');
+    this.el.querySelectorAll('[data-action="reset-settings"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        settingsStore.reset();
+        this.opts.onNotify?.('Settings restored to defaults', 'All categories reset');
+      });
     });
   }
 
+  private syncKeyBadges(): void {
+    const hasTng = Boolean(getTngSessionApiKey());
+    const clearTngBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-tng-key"]');
+    if (clearTngBtn) clearTngBtn.hidden = !hasTng;
+    const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
+    if (tngRemember) tngRemember.checked = isTngRememberSessionEnabled();
+
+    const hasAi = Boolean(getAiSessionApiKey());
+    const aiBadge = this.el.querySelector<HTMLElement>('[data-slot="ai-key-badge"]');
+    if (aiBadge) {
+      const optIn = isAiSessionStorageOptIn();
+      aiBadge.textContent = hasAi ? (optIn ? 'Session Saved' : 'In Memory') : 'Not Set';
+      aiBadge.classList.toggle('is-on', hasAi);
+      aiBadge.classList.toggle('is-off', !hasAi);
+    }
+    const clearAiBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-ai-key"]');
+    if (clearAiBtn) clearAiBtn.hidden = !hasAi;
+    const aiRemember = this.el.querySelector<HTMLInputElement>('[data-slot="ai-remember-session"]');
+    if (aiRemember) aiRemember.checked = isAiSessionStorageOptIn();
+  }
+
   private syncUI(settings: StudioSettings): void {
-    // Switches
     const boolKeys: Array<keyof StudioSettings> = [
       'tooltipsEnabled',
       'tooltipShowShortcuts',
@@ -699,6 +1462,7 @@ export class SettingsModal {
       'reducedMotion',
       'showPerfFooter',
       'soundEnabled',
+      'powerSaveMode',
     ];
     for (const key of boolKeys) {
       const btn = this.el.querySelector<HTMLButtonElement>(`[data-setting="${key}"]`);
@@ -708,25 +1472,13 @@ export class SettingsModal {
       btn.classList.toggle('is-checked', val);
     }
 
-    // Live Tooltips badge + preview state
     const badge = this.el.querySelector<HTMLElement>('[data-slot="tooltips-live-badge"]');
     if (badge) {
       badge.textContent = settings.tooltipsEnabled ? 'Active' : 'Disabled';
       badge.classList.toggle('is-on', settings.tooltipsEnabled);
       badge.classList.toggle('is-off', !settings.tooltipsEnabled);
     }
-    const subOptions = this.el.querySelector<HTMLElement>('[data-slot="tooltip-sub-options"]');
-    if (subOptions) {
-      subOptions.classList.toggle('is-dimmed', !settings.tooltipsEnabled);
-    }
-    const previewHint = this.el.querySelector<HTMLElement>('[data-slot="tooltip-preview-hint"]');
-    if (previewHint) {
-      previewHint.textContent = settings.tooltipsEnabled
-        ? `Hover the pill to test (${settings.tooltipDelayMs} ms delay, shortcuts ${settings.tooltipShowShortcuts ? 'on' : 'off'}, physics ${settings.tooltipShowPhysics ? 'on' : 'off'}).`
-        : 'Tooltips are currently disabled everywhere — enable the switch above to preview.';
-    }
 
-    // Segmented controls
     const syncSeg = (key: string, activeVal: string) => {
       this.el
         .querySelectorAll<HTMLButtonElement>(`[data-setting-seg="${key}"]`)
@@ -736,11 +1488,55 @@ export class SettingsModal {
           btn.setAttribute('aria-pressed', String(isActive));
         });
     };
+
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
-    syncSeg('theme', settings.theme);
+    syncSeg('themePreference', settings.themePreference);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
+    syncSeg('fontScale', String(settings.fontScale));
     syncSeg('defaultScale', settings.defaultScale);
+    syncSeg('rendererPreference', settings.rendererPreference);
+    syncSeg('svoBrickBudgetMb', String(settings.svoBrickBudgetMb));
+    syncSeg('fpsCap', String(settings.fpsCap));
+    syncSeg('defaultCameraProjection', settings.defaultCameraProjection);
+    syncSeg('lsfMode', settings.lsfMode);
+    syncSeg('velocityFrame', settings.velocityFrame);
+    syncSeg('ionizationTable', settings.ionizationTable);
+    syncSeg('continuumOrder', String(settings.continuumOrder));
+    syncSeg('cosmologyPreset', settings.cosmologyPreset);
+    syncSeg('cacheQuotaMb', String(settings.cacheQuotaMb));
+    syncSeg('aiProvider', settings.aiProvider);
+    syncSeg('aiToolPolicy', settings.aiToolPolicy);
+
+    // Range slider
+    const splitRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="defaultSpectraSplitPct"]',
+    );
+    if (splitRange) splitRange.value = String(settings.defaultSpectraSplitPct);
+    const splitVal = this.el.querySelector<HTMLElement>('[data-slot="spectra-split-val"]');
+    if (splitVal) splitVal.textContent = `${settings.defaultSpectraSplitPct}%`;
+
+    // Select dropdown
+    const instSel = this.el.querySelector<HTMLSelectElement>(
+      '[data-setting-select="defaultInstrument"]',
+    );
+    if (instSel) instSel.value = settings.defaultInstrument;
+
+    // Text & number inputs
+    const syncInput = (key: string, val: string) => {
+      const el = this.el.querySelector<HTMLInputElement>(`[data-setting-input="${key}"]`);
+      if (el && document.activeElement !== el) el.value = val;
+    };
+    syncInput('slurmPartition', settings.slurmPartition);
+    syncInput('aiBaseUrl', settings.aiBaseUrl);
+    syncInput('aiModelId', settings.aiModelId);
+
+    const coresInput = this.el.querySelector<HTMLInputElement>('[data-setting-number="slurmCores"]');
+    if (coresInput && document.activeElement !== coresInput) {
+      coresInput.value = String(settings.slurmCores);
+    }
+
+    this.syncKeyBadges();
   }
 
   private syncWorkspaceSwitches(swapPanes: boolean): void {
@@ -787,11 +1583,14 @@ export class SettingsModal {
     ]);
     if (signal.aborted) return;
 
-    // 1. Claude AI Ask Status
+    // 1. Ask Endpoint Status
     if (chat) {
       const modeLabel = formatChatModeLabel(chat.mode, chat.enabled);
       setPill('chat-mode', modeLabel, chat.enabled ? 'on' : 'warn');
-      setText('chat-model', `Model: ${chat.model || 'local-physics'}  |  Burst: ${chat.burst_remaining ?? 0}/${chat.burst_limit ?? 0}`);
+      setText(
+        'chat-model',
+        `Model: ${chat.model || 'local-physics'}  |  Burst: ${chat.burst_remaining ?? 0}/${chat.burst_limit ?? 0}`,
+      );
       const used = Number(chat.client_daily_used ?? 0);
       const limit = Math.max(1, Number(chat.client_daily_limit ?? 50));
       const pct = Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
@@ -812,16 +1611,8 @@ export class SettingsModal {
     }
 
     // 2. IllustrisTNG Web API
-    let hasSessionKey = false;
-    try {
-      hasSessionKey = Boolean(sessionStorage.getItem(TNG_SESSION_KEY_STORAGE)?.trim());
-    } catch {
-      hasSessionKey = false;
-    }
-    const clearKeyBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-tng-key"]');
-    if (clearKeyBtn) {
-      clearKeyBtn.hidden = !hasSessionKey;
-    }
+    const hasSessionKey = Boolean(getTngSessionApiKey());
+    this.syncKeyBadges();
     if (tng) {
       const hasKey = Boolean(tng.has_server_key);
       const simCount = Array.isArray(tng.simulations) ? tng.simulations.length : 0;
@@ -839,8 +1630,12 @@ export class SettingsModal {
         `${simCount} TNG simulations  |  ${cutoutCount} cached cutout${cutoutCount === 1 ? '' : 's'}`,
       );
     } else {
-      setPill('tng-key-badge', hasSessionKey ? 'Session Key Saved' : 'Offline', hasSessionKey ? 'warn' : 'off');
-      setText('tng-meta', 'TNG Web API metadata unavailable');
+      setPill(
+        'tng-key-badge',
+        hasSessionKey ? 'Session Key Saved' : 'Offline',
+        hasSessionKey ? 'warn' : 'off',
+      );
+      setText('tng-meta', 'Session-only credential, never saved to localStorage.');
     }
 
     // 3. SSD & Memory Cache
@@ -852,7 +1647,8 @@ export class SettingsModal {
         (tel.disk_cache_misses ?? 0) +
         (tel.local_viz_misses ?? 0);
       const total = hits + misses;
-      const hitRate = total > 0 ? `${Math.round((hits / total) * 100)}% (${hits}/${total})` : 'Warm standby';
+      const hitRate =
+        total > 0 ? `${Math.round((hits / total) * 100)}% (${hits}/${total})` : 'Warm standby';
       const diskMb = typeof tel.cache_mb === 'number' ? tel.cache_mb.toFixed(1) : '0.0';
       const files = tel.cache_files ?? 0;
       const rss = typeof tel.rss_mb === 'number' ? `${Math.round(tel.rss_mb)} MB` : '—';
