@@ -2058,15 +2058,19 @@ mod tests {
             })
             .collect();
         // R = 300 puts sigma above MAX_LSF_PIXELS_PER_SIGMA, exercising the coarse-grid branch.
-        let cases: Vec<serde_json::Value> =
-            [(20_000.0, 30.0, IonId::CIV), (3_000.0, 8.0, IonId::OVI), (300.0, 10.0, IonId::OVII)]
+        let cases: Vec<serde_json::Value> = [
+            (20_000.0_f64, 30.0_f64, IonId::CIV),
+            (3_000.0, 8.0, IonId::OVI),
+            (300.0, 10.0, IonId::OVII),
+        ]
             .iter()
             .map(|&(r, snr, ion)| {
                 // Same seed derivation as synthesize_ion_spectrum.
                 let seed = base_seed
                     .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
                 let lsf = convolve_lsf(&flux_true, dv, r);
-                let (obs, _) = apply_photon_noise(&lsf, snr, seed);
+                let snr_pix = snr_per_pixel(snr.clamp(1.0, 1e4), dv, Some(r));
+                let (obs, _) = apply_photon_noise(&lsf, snr_pix, seed);
                 serde_json::json!({
                     "resolving_power": r, "snr": snr, "ion_index": ion.index(),
                     "ion": ion.spec().name,
@@ -2233,13 +2237,16 @@ mod tests {
                 ..SynthesisConfig::default()
             };
             let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+            let dv = (sp.velocity_kms[1] - sp.velocity_kms[0]).abs();
+            let snr_pix = snr_per_pixel(3.0, dv, Some(r));
+            assert!(snr_pix < 0.7, "R={r}: expected per-pixel S/N < 0.7, got {snr_pix}");
             let n = sp.flux_observed.len() as f64;
             let rms =
                 (sp.flux_observed.iter().map(|f| (f - 1.0).powi(2)).sum::<f64>() / n).sqrt();
-            let got = (C_KMS / r / 5.0).sqrt() / rms;
+            let got = (C_KMS / r / dv).sqrt() / rms;
             assert!((got / want - 1.0).abs() < 0.15, "R={r}: S/N_res {got:.2} vs {want:.2}");
             let err_pix = sp.flux_err[0];
-            let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / snr_per_pixel(3.0, 5.0, Some(r));
+            let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / snr_pix;
             assert!((err_pix / want_err - 1.0).abs() < 1e-9, "R={r}: err {err_pix} vs {want_err}");
         }
     }
