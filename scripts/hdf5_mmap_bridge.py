@@ -1979,6 +1979,34 @@ def load_parttype0_multifile(
     return meta, arrays, stars, stats
 
 
+def _parse_enzo_initial_time(path: str) -> Optional[float]:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(65536)
+    except OSError:
+        return None
+    for line in raw.decode("utf-8", errors="ignore").splitlines():
+        m = re.match(r"^\s*InitialTime\s*=\s*(\S+)", line)
+        if m:
+            try:
+                val = float(m.group(1))
+                if val == val and abs(val) != float("inf"):
+                    return val
+            except ValueError:
+                return None
+    return None
+
+
+def _enzo_output_sort_key(path: str) -> tuple[int, int, str]:
+    name = os.path.basename(path)
+    m = re.fullmatch(r"(DD|RD)(\d+)", name)
+    if m:
+        rank = 2 if m.group(1) == "DD" else 1
+        return (rank, int(m.group(2)), name)
+    m_tail = re.search(r"(\d+)$", name)
+    return (0, int(m_tail.group(1)) if m_tail else 0, name)
+
+
 def _find_amr_output(path: str) -> Optional[str]:
     """yt-loadable file of a native RAMSES or Enzo output, else None.
 
@@ -2000,12 +2028,24 @@ def _find_amr_output(path: str) -> Optional[str]:
         for p in entries:
             if is_ramses_info(p):
                 return p
-        # A run directory with flat DD0000, DD0001, ... outputs opens the latest one.
-        for p in reversed(entries):
-            found = enzo_param(p)
-            if found:
-                return found
-        return None
+        candidates = [
+            found
+            for p in entries
+            if not p.endswith(".hierarchy")
+            for found in (enzo_param(p),)
+            if found
+        ]
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        times = [_parse_enzo_initial_time(p) for p in candidates]
+        if all(t is not None for t in times):
+            return max(
+                zip(candidates, times),
+                key=lambda item: (item[1], _enzo_output_sort_key(item[0])),
+            )[0]
+        return max(candidates, key=_enzo_output_sort_key)
     if is_ramses_info(path):
         return path
     return enzo_param(path)
