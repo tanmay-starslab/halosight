@@ -335,7 +335,8 @@ pub struct SynthesisConfig {
     /// Resolving power for X-ray lines (< 100 A); None falls back to `resolving_power`.
     #[serde(default)]
     pub resolving_power_xray: Option<f64>,
-    /// Signal-to-noise ratio per pixel (2 -- 100; None disables noise).
+    /// Continuum S/N per resolution element (FWHM = c/R), converted to per-pixel S/N with
+    /// [`snr_per_pixel`] before noise is drawn (2 -- 100; None disables noise).
     pub snr: Option<f64>,
     /// Deterministic RNG seed for photon noise.
     pub noise_seed: u64,
@@ -706,7 +707,7 @@ fn synthesize_ion_spectrum_impl(
     let (flux_observed, flux_err) = match cfg.snr {
         Some(snr) if snr > 0.0 => apply_photon_noise(
             &flux_lsf,
-            snr,
+            snr_per_pixel(snr, dv, r_ion),
             cfg.noise_seed
                 .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)),
         ),
@@ -885,7 +886,17 @@ fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
     out
 }
 
-/// Apply deterministic seeded photon + readout noise for a target continuum S/N.
+/// Per-pixel S/N for a pixel of width `dv_kms` given S/N per resolution element (FWHM = c/R).
+/// Noise adds in quadrature over the FWHM / dv pixels of one element, so
+/// S/N_pix = S/N_res * sqrt(dv / FWHM). Pixels wider than the FWHM, or no LSF, keep S/N_res.
+pub fn snr_per_pixel(snr_res: f64, dv_kms: f64, resolving_power: Option<f64>) -> f64 {
+    match resolving_power {
+        Some(r) if r > 10.0 && dv_kms > 0.0 => snr_res * (dv_kms * r / C_KMS).min(1.0).sqrt(),
+        _ => snr_res,
+    }
+}
+
+/// Apply deterministic seeded photon + readout noise for a target continuum S/N per pixel.
 pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
     let mut rng = SplitMix64::new(seed);
     let snr = snr.clamp(1.0, 1e4);
@@ -2140,5 +2151,41 @@ mod tests {
                 ref_red
             );
         }
+    }
+
+    /// Measured continuum S/N per resolution element: per-pixel RMS scaled by sqrt(FWHM / dv).
+    fn measured_snr_per_resel(v_half_kms: f64, num_pixels: usize, r: f64) -> f64 {
+        let cfg = SynthesisConfig {
+            v_min_kms: -v_half_kms,
+            v_max_kms: v_half_kms,
+            num_pixels,
+            resolving_power: Some(r),
+            snr: Some(20.0),
+            run_voigt_fit: false,
+            ..SynthesisConfig::default()
+        };
+        let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+        let n = sp.flux_observed.len() as f64;
+        let rms = (sp.flux_observed.iter().map(|f| (f - 1.0).powi(2)).sum::<f64>() / n).sqrt();
+        let dv = 2.0 * v_half_kms / (num_pixels - 1) as f64;
+        (C_KMS / r / dv).sqrt() / rms
+    }
+
+    #[test]
+    fn test_snr_is_per_resolution_element_independent_of_pixel_grid() {
+        // R = 18000 (FWHM 16.7 km/s) sampled at 5, 2 and 0.3 km/s must all give S/N_res = 20.
+        // Continuum sigma carries the sqrt(1 + 0.15^2) = 1.011 readout floor of apply_photon_noise.
+        let want = 20.0 / (1.0_f64 + 0.15 * 0.15).sqrt();
+        for (v_half, n_pix) in [(1500.0, 601), (600.0, 601), (300.0, 2001)] {
+            let got = measured_snr_per_resel(v_half, n_pix, 18_000.0);
+            assert!(
+                (got / want - 1.0).abs() < 0.08,
+                "v_half={v_half} n={n_pix}: S/N_res {got:.2} vs {want:.2}"
+            );
+        }
+        let pix = snr_per_pixel(20.0, 5.0, Some(18_000.0));
+        assert!((pix - 20.0 * (5.0 * 18_000.0 / C_KMS).sqrt()).abs() < 1e-12);
+        assert_eq!(snr_per_pixel(20.0, 50.0, Some(18_000.0)), 20.0);
+        assert_eq!(snr_per_pixel(20.0, 5.0, None), 20.0);
     }
 }

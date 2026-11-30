@@ -139,7 +139,8 @@ impl Default for SpectrumKinematics {
 /// * `flux` - Continuum-normalized flux array $F(v)$ matching `v_kms`.
 /// * `lambda0_a` - Rest-frame transition wavelength $\lambda_0$ in Angstroms.
 /// * `f_osc` - Dimensionless oscillator strength $f_{\mathrm{osc}}$.
-/// * `snr` - Continuum signal-to-noise ratio per pixel ($\sigma_F = 1 / \mathrm{SNR}$).
+/// * `snr` - Continuum signal-to-noise ratio per pixel ($\sigma_F = 1 / \mathrm{SNR}$)
+///   Callers holding S/N per resolution element convert with `voigt::snr_per_pixel`.
 pub fn compute_kinematics(
     v_kms: &[f64],
     flux: &[f64],

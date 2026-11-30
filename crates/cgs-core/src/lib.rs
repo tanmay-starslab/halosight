@@ -826,8 +826,8 @@ pub use vo_interop::{
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
-    synthesize_all_16_ions_scalar, synthesize_ion_spectrum, synthesize_ion_spectrum_scalar,
-    voigt_profile_batch4, voigt_profile_scalar, voigt_profile_slice, IonSpectrum, SynthesisConfig,
+    snr_per_pixel, synthesize_all_16_ions_scalar, synthesize_ion_spectrum,
+    synthesize_ion_spectrum_scalar, voigt_profile_batch4, voigt_profile_scalar, voigt_profile_slice, IonSpectrum, SynthesisConfig,
     VoigtComponent, VoigtFitResult,
 };
 pub use voigt_fit::{
