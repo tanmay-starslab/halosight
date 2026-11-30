@@ -226,19 +226,27 @@ pub fn resolve_half_extent_kpc(
         }
         let rvir = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
             snap.meta.rvir_kpc
-        } else {
+        } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
             (snap.meta.box_size_kpc * 0.5).max(1.0)
+        } else {
+            1.0
         };
         return Ok(0.5 * b * rvir);
     }
     if half_extent_kpc.is_finite() && half_extent_kpc > 0.0 {
         Ok(half_extent_kpc)
     } else {
-        Ok(snap
-            .meta
-            .rvir_kpc
-            .max(snap.meta.box_size_kpc * 0.5)
-            .max(1.0))
+        let rvir = if snap.meta.rvir_kpc.is_finite() {
+            snap.meta.rvir_kpc
+        } else {
+            0.0
+        };
+        let half_box = if snap.meta.box_size_kpc.is_finite() {
+            snap.meta.box_size_kpc * 0.5
+        } else {
+            0.0
+        };
+        Ok(rvir.max(half_box).max(1.0))
     }
 }
 
@@ -656,7 +664,8 @@ pub struct StellarCompositeRequest {
     /// Full LOS depth kept around the centre [kpc]; `None` = whole snapshot.
     pub depth_kpc: Option<f64>,
     pub n_pix: usize,
-    /// Apply foreground gas-column dust screen attenuation (`A_V ∝ N_H * Z`).
+    /// Apply symmetric half-column slab dust screen attenuation
+    /// (`A_V = 0.5 * N_H,tot * (Z / Z_sun) / 1.87e21`, Bohlin+78 / Güver & Özel 2009).
     pub dust_screen: bool,
     /// Lupton+04 softening parameter `Q` (defaults to `8.0` when `<= 0` or non-finite).
     pub asinh_q: f64,
@@ -680,6 +689,8 @@ pub struct StellarCompositeMap {
     pub rvir_kpc: f64,
     pub stars_used: usize,
     pub dust_screen: bool,
+    /// Dust attenuation model identifier when `dust_screen` is enabled (`"symmetric_half_column_slab"`).
+    pub dust_model: Option<String>,
     pub asinh_q: f64,
     pub stretch: f64,
     /// Surface-brightness bounds in `log10(L_AB0 kpc^-2)` over positive-flux pixels.
@@ -695,7 +706,8 @@ pub struct StellarCompositeMap {
 }
 
 /// Project `PartType4` stellar particles into a Lupton+04 asinh `g/r/i` RGB composite
-/// with optional foreground gas-column dust screen attenuation (`A_V ∝ N_H * Z`).
+/// with optional symmetric half-column slab dust screen attenuation
+/// (`A_V = 0.5 * N_H,tot * (Z / Z_sun) / 1.87e21`, Bohlin+78 / Güver & Özel 2009).
 pub fn render_stellar_composite(
     snap: &GasSnapshot,
     req: &StellarCompositeRequest,
@@ -731,6 +743,9 @@ pub fn render_stellar_composite(
             rvir_kpc: snap.meta.rvir_kpc,
             stars_used: 0,
             dust_screen: req.dust_screen,
+            dust_model: req
+                .dust_screen
+                .then(|| "symmetric_half_column_slab".to_string()),
             asinh_q: q,
             stretch: if req.stretch.is_finite() && req.stretch > 0.0 {
                 req.stretch
@@ -845,7 +860,8 @@ pub fn render_stellar_composite(
         })
         .unwrap_or_else(make_star_acc);
 
-    // Optional foreground gas-column dust screen attenuation: A_V = (0.5 * N_H * Z) / 1.87e21
+    // Optional symmetric half-column slab dust screen approximation:
+    // A_V = (0.5 * N_H,tot * Z / Z_sun) / 1.87e21 (Bohlin+78 / Güver & Özel 2009).
     if req.dust_screen && !snap.is_empty() {
         let gas_min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
         let nz_col = (0..snap.len())
@@ -1007,6 +1023,9 @@ pub fn render_stellar_composite(
         rvir_kpc: snap.meta.rvir_kpc,
         stars_used: acc.used,
         dust_screen: req.dust_screen,
+        dust_model: req
+            .dust_screen
+            .then(|| "symmetric_half_column_slab".to_string()),
         asinh_q: q,
         stretch,
         sb_min,
@@ -1592,6 +1611,25 @@ mod tests {
         assert!(
             c_sum_dust < c_sum_nodust,
             "central RGB sum with dust ({c_sum_dust}) must be < without dust ({c_sum_nodust})"
+        );
+        assert_eq!(nodust_fixed.dust_model, None);
+        assert_eq!(
+            with_dust.dust_model.as_deref(),
+            Some("symmetric_half_column_slab")
+        );
+
+        // Dust reddening: shorter-wavelength g-band (B channel) is attenuated strictly more
+        // than longer-wavelength i-band (R channel) since A_g/A_V = 1.196 > A_i/A_V = 0.672.
+        let i_nodust = nodust_fixed.rgba8[c_off] as f64;
+        let g_nodust = nodust_fixed.rgba8[c_off + 2] as f64;
+        let i_dust = with_dust.rgba8[c_off] as f64;
+        let g_dust = with_dust.rgba8[c_off + 2] as f64;
+        assert!(i_nodust > 0.0 && g_nodust > 0.0 && i_dust > 0.0 && g_dust > 0.0);
+        let g_ratio = g_dust / g_nodust;
+        let i_ratio = i_dust / i_nodust;
+        assert!(
+            g_ratio < i_ratio,
+            "dust reddening must attenuate g more than i: g_dust/g_nodust={g_ratio:.4} vs i_dust/i_nodust={i_ratio:.4}"
         );
     }
 
