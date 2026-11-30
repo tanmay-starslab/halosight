@@ -280,6 +280,9 @@ pub struct AppState {
     pub derived_cache: Arc<DerivedDiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
+    /// Dedicated loopback-only HTTP client (`no_proxy` + `redirect::Policy::none`) for SAMP XML-RPC
+    /// calls so the SAMP lockfile `secret` and `samp.private-key` never leak off loopback.
+    pub samp_http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
     pub tng_api: tng_api::TngApiConfig,
@@ -299,6 +302,7 @@ impl AppState {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let samp_http_client = vo_api::build_samp_loopback_client();
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
         let auth_token = std::env::var("CGS_AUTH_TOKEN")
@@ -335,6 +339,7 @@ impl AppState {
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
+            samp_http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),

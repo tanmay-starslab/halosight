@@ -27,8 +27,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
-use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStderr, Command};
 
 const PROFILES_FILENAME: &str = "remote_profiles.json";
 const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -1266,8 +1266,9 @@ pub fn generate_launch_preview(
                 env_parts.push(format!("CGS_SNAPSHOT='{snap}'"));
             }
             // Piped to `sh -s` on stdin so the token and env vars never appear in argv / `ps`.
+            // Logs live under private `${HOME}/.cgs/run` (mode 700), never world-writable `/tmp`.
             let script = format!(
-                "umask 077\nexport {}\nnohup '{}' >/tmp/cgs-direct-{remote_port}.log 2>&1 </dev/null & echo $!\n",
+                "umask 077\nmkdir -p -m 700 \"${{HOME}}/{REMOTE_RUN_DIR}\" || exit 1\nexport {}\nnohup '{}' >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-direct-{remote_port}.log\" 2>&1 </dev/null & echo $!\n",
                 env_parts.join(" "),
                 profile.remote_binary
             );
@@ -1607,17 +1608,84 @@ pub trait ManagedTunnel: Send + Sync {
     fn terminate(&mut self);
 }
 
+const TUNNEL_STDERR_READ_BUF_BYTES: usize = 4096;
+const TUNNEL_STDERR_LOG_BUDGET_BYTES: usize = 16 * 1024;
+const TUNNEL_STDERR_SNIPPET_MAX_BYTES: usize = 512;
+
+/// Continuously drains an SSH tunnel's piped `stderr` so the OS pipe buffer can never fill
+/// and deadlock `ssh -N -L`. Logs a bounded prefix via `tracing::debug!` and discards the rest.
+fn spawn_tunnel_stderr_drainer(
+    mut stderr: ChildStderr,
+    pid: Option<u32>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0u8; TUNNEL_STDERR_READ_BUF_BYTES];
+        let mut logged_bytes: usize = 0;
+        let mut budget_exhausted = false;
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !budget_exhausted {
+                        let raw = String::from_utf8_lossy(&buf[..n]);
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            let remaining =
+                                TUNNEL_STDERR_LOG_BUDGET_BYTES.saturating_sub(logged_bytes);
+                            if remaining == 0 {
+                                budget_exhausted = true;
+                                tracing::debug!(
+                                    target: "cgs_server::remote_ssh::tunnel",
+                                    pid = ?pid,
+                                    "ssh tunnel stderr log budget reached; continuing to drain silently"
+                                );
+                            } else {
+                                let cap = remaining.min(TUNNEL_STDERR_SNIPPET_MAX_BYTES);
+                                let mut end = cap.min(trimmed.len());
+                                while end > 0 && !trimmed.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                let snippet = &trimmed[..end];
+                                logged_bytes = logged_bytes.saturating_add(snippet.len());
+                                tracing::debug!(
+                                    target: "cgs_server::remote_ssh::tunnel",
+                                    pid = ?pid,
+                                    "ssh tunnel stderr: {snippet}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        target: "cgs_server::remote_ssh::tunnel",
+                        pid = ?pid,
+                        "ssh tunnel stderr drain stopped: {err}"
+                    );
+                    break;
+                }
+            }
+        }
+    })
+}
+
 struct ChildManagedTunnel {
     child: Option<Child>,
     pid: Option<u32>,
+    stderr_drain: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ChildManagedTunnel {
-    fn new(child: Child) -> Self {
+    fn new(mut child: Child) -> Self {
         let pid = child.id();
+        let stderr_drain = child
+            .stderr
+            .take()
+            .map(|stderr| spawn_tunnel_stderr_drainer(stderr, pid));
         Self {
             child: Some(child),
             pid,
+            stderr_drain,
         }
     }
 }
@@ -1640,6 +1708,9 @@ impl ManagedTunnel for ChildManagedTunnel {
     fn terminate(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+        }
+        if let Some(handle) = self.stderr_drain.take() {
+            handle.abort();
         }
     }
 }
@@ -3394,8 +3465,16 @@ Host raven
         assert!(direct.script.contains("CGS_BIND=127.0.0.1:18890"));
         assert!(direct.script.contains("RAYON_NUM_THREADS=16"));
         assert!(direct.tunnel_command.contains("127.0.0.1:18790:127.0.0.1:18890"));
-        // Direct mode: token and env vars travel in the stdin script, never in the ssh argv.
+        // Direct mode: token and env vars travel in the stdin script, never in the ssh argv,
+        // and logs go under private `${HOME}/.cgs/run`, never world-writable `/tmp`.
         assert!(direct.script.starts_with("umask 077\n"));
+        assert!(direct
+            .script
+            .contains("mkdir -p -m 700 \"${HOME}/.cgs/run\""));
+        assert!(direct
+            .script
+            .contains(">\"${HOME}/.cgs/run/cgs-direct-18890.log\" 2>&1"));
+        assert!(!direct.script.contains("/tmp/"), "{}", direct.script);
         assert!(direct.script.contains("CGS_AUTH_TOKEN='tok123'"));
         assert!(!direct.submit_command.contains("tok123"));
         assert!(!direct.submit_command.contains("CGS_AUTH_TOKEN"));
@@ -4409,5 +4488,117 @@ Host raven
         assert_eq!(st.state, ConnectionStateKind::Error);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_child_managed_tunnel_drains_large_stderr_without_deadlock() {
+        // Emit >256 KiB to stderr (4x Linux's 64 KiB pipe buffer). Without an active
+        // stderr drainer, the child blocks indefinitely on write(2) and never exits.
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'x' >&2")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn stderr emitter");
+
+        let mut tunnel = ChildManagedTunnel::new(child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tunnel.is_alive() {
+            assert!(
+                Instant::now() < deadline,
+                "ChildManagedTunnel deadlocked on >64 KiB piped stderr output"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tunnel.terminate();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_direct_ssh_script_creates_private_run_dir_and_log_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_home = std::env::temp_dir().join(format!(
+            "cgs-direct-home-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        let profile = RemoteClusterProfile {
+            id: "direct-log-test".into(),
+            name: "Direct Log Test".into(),
+            ssh_host: "workstation".into(),
+            user: None,
+            port: None,
+            scheduler: SchedulerKind::Direct,
+            cpus: 2,
+            ram_gb: 8,
+            gpus: 0,
+            gpu_type: None,
+            partition: None,
+            account: None,
+            walltime: "01:00:00".into(),
+            remote_binary: "/bin/true".into(),
+            remote_cache_dir: None,
+            remote_snapshot: None,
+        };
+        let preview = generate_launch_preview(
+            &profile,
+            SchedulerKind::Direct,
+            18790,
+            19123,
+            "",
+            "secret-tok",
+        );
+        assert!(!preview.script.contains("/tmp/"), "{}", preview.script);
+        assert!(preview
+            .script
+            .contains("mkdir -p -m 700 \"${HOME}/.cgs/run\""));
+        assert!(preview
+            .script
+            .contains(">\"${HOME}/.cgs/run/cgs-direct-19123.log\" 2>&1"));
+
+        // Execute the exact generated script under `sh -s` with an isolated HOME and
+        // verify the directory (0700) and log file (0600) permissions.
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .env("HOME", &fake_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh -s");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(preview.script.as_bytes()).await.unwrap();
+            let _ = stdin.shutdown().await;
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "Direct SSH script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let run_dir = fake_home.join(".cgs/run");
+        let log_file = run_dir.join("cgs-direct-19123.log");
+        assert!(run_dir.is_dir(), "expected private run dir to exist");
+        assert!(log_file.is_file(), "expected direct log file to exist");
+        let dir_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&log_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "run dir must be mode 0700, got {dir_mode:o}");
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "log file must not be group/world accessible, got {file_mode:o}"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }
