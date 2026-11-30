@@ -4317,6 +4317,49 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_ray_cast_stops_when_client_aborts() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-raycast-abort");
+        let app = build_router(state.clone());
+        let body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 128
+            }
+        })
+        .to_string();
+        let cast = || {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+        };
+        let casts = || state.counters.read().unwrap().total_raycasts;
+
+        // Warm the snapshot so the aborted request reaches the blocking worker.
+        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(casts(), 1);
+
+        // Poll once, then drop the future: what an aborted browser fetch does to the handler.
+        let dropped = tokio::time::timeout(std::time::Duration::ZERO, cast()).await;
+        assert!(dropped.is_err(), "request must still be in flight when dropped");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(casts(), 1, "an aborted cast must not run synthesis to completion");
+
+        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(casts(), 2);
+    }
+
+    #[tokio::test]
     async fn test_api_cloudy_models_and_c23_fg20_endpoints() {
         let tmp_cache = std::env::temp_dir().join(format!(
             "cgs-server-cloudy-models-{}",

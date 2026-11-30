@@ -37,7 +37,18 @@ use cgs_core::{
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Set when a raycast handler future is dropped (the client aborted the fetch), so the
+/// blocking worker skips its remaining stages instead of running a superseded cast to the end.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudyModelsResponse {
@@ -1086,9 +1097,17 @@ pub(crate) async fn ray_cast_handler(
     };
 
     let counters = state.counters.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let res = tokio::task::spawn_blocking(move || {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, z_red, model);
         let t_voigt = std::time::Instant::now();
@@ -1123,7 +1142,7 @@ pub(crate) async fn ray_cast_handler(
             c.total_raycasts += 1;
         }
 
-        RayCastApiResponse {
+        Some(RayCastApiResponse {
             model: model.id(),
             model_label: model.label(),
             raycast_ms: rc.elapsed_ms,
@@ -1143,12 +1162,14 @@ pub(crate) async fn ray_cast_handler(
             anomalies: diag.anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
-        }
+        })
     })
     .await;
 
     match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        // Only reachable after the client went away; nobody reads this response.
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Raycast worker failed: {e}") })),
@@ -1623,9 +1644,17 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     let include_samples = req.include_samples;
     let attribution_req = req.attribution.clone();
     let counters = state.counters.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let res = tokio::task::spawn_blocking(move || {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let t_total = std::time::Instant::now();
         let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, z_red, model);
         let t_voigt = std::time::Instant::now();
@@ -1659,7 +1688,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             c.total_raycasts += 1;
         }
 
-        SpectrumApiResponse {
+        Some(SpectrumApiResponse {
             object_id: oid,
             scale: scale_label,
             suite: suite_label,
@@ -1684,12 +1713,14 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             anomalies: diag.anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
-        }
+        })
     })
     .await;
 
     match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        // Only reachable after the client went away; nobody reads this response.
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Spectrum worker failed: {e}") })),
