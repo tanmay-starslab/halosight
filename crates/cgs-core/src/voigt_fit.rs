@@ -1630,7 +1630,6 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
             }
 
             if converged || (!accepted && lambda >= 1e9) {
-                converged = true;
                 break;
             }
         }
@@ -1694,16 +1693,36 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         }
     }
 
-    // Total column density & error propagation: N_tot = sum 10^{logN_i}
-    let mut n_tot = 0.0_f64;
-    let mut var_n_tot = 0.0_f64;
+    // Total column density & full covariance error propagation:
+    //   N_tot = sum_i 10^{logN_i}
+    //   Var(N_tot) = sum_{p,q in LogN} (ln 10)^2 * N_{i(p)} * N_{i(q)} * Cov_{pq}
+    //   sigma(log10 N_tot) = sqrt(max(0, Var(N_tot))) / (N_tot * ln 10)
     let ln10 = 10.0_f64.ln();
-    for i in 0..n_comp {
-        let ni = 10.0_f64.powf(comps[i].log_n);
-        let dni = ni * ln10 * logn_errs[i];
-        n_tot += ni;
-        var_n_tot += dni * dni;
+    let n_vals: Vec<f64> = comps.iter().map(|c| 10.0_f64.powf(c.log_n)).collect();
+    let n_tot: f64 = n_vals.iter().sum();
+    let logn_slots: Vec<(usize, usize)> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(p, &slot)| match slot {
+            ParamSlot::LogN(idx) => Some((p, idx)),
+            _ => None,
+        })
+        .collect();
+    let mut var_n_tot = 0.0_f64;
+    for &(p, idx_p) in &logn_slots {
+        let dp = n_vals[idx_p] * ln10;
+        for &(q, idx_q) in &logn_slots {
+            let cov_pq = covariance
+                .get(p)
+                .and_then(|row| row.get(q))
+                .copied()
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.0);
+            let dq = n_vals[idx_q] * ln10;
+            var_n_tot += dp * dq * cov_pq;
+        }
     }
+    let var_n_tot = var_n_tot.max(0.0);
     let log10_n_total = if n_tot > 0.0 { n_tot.log10() } else { 0.0 };
     let log10_n_total_err = if n_tot > 0.0 {
         var_n_tot.sqrt() / (n_tot * ln10)
@@ -3887,5 +3906,174 @@ mod tests {
         assert_eq!(parsed_fits.vel_kms.len(), 61);
         assert_eq!(parsed_fits.object_name, "FITS-Test-QSO");
         assert!((parsed_fits.flux_norm[30] - flux[30]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_lm_stalled_fit_returns_converged_false() {
+        // Observed flux is uniformly above continuum (1.05 > 1.0) while the single
+        // free component starts at the lower bound LOG_N_MIN. Any positive step in
+        // logN deepens absorption (increasing chi2), while any negative step clamps
+        // back to LOG_N_MIN (cand_chi2 == chi2). The LM damping factor therefore
+        // saturates at lambda >= 1e9 with accepted == false and must report
+        // converged == false rather than silently marking the stalled fit converged.
+        let n = 81usize;
+        let vel: Vec<f64> = (0..n).map(|i| -160.0 + 4.0 * (i as f64)).collect();
+        let flux = vec![1.05; n];
+        let flux_err = vec![0.02; n];
+
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("CIV_1548".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: vel,
+                flux,
+                flux_err,
+                resolving_power: Some(18_000.0),
+            }],
+            resolving_power: Some(18_000.0),
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: 0.0,
+                log10_n_cm2: LOG_N_MIN,
+                b_kms: 20.0,
+                fixed: false,
+                fix_v: true,
+                fix_log_n: false,
+                fix_b: true,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            max_iterations: Some(40),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some("Stalled-LM".into()),
+        };
+
+        let res = fit_voigt_lm(&req).unwrap();
+        assert!(
+            !res.converged,
+            "stalled LM fit with saturated damping (lambda >= 1e9) must return converged = false"
+        );
+        assert!(
+            res.iterations < 40,
+            "expected early exit via lambda >= 1e9 stall guard before max_iterations=40, got {}",
+            res.iterations
+        );
+    }
+
+    #[test]
+    fn test_lm_log10_n_total_err_includes_off_diagonal_covariance() {
+        // Two heavily blended CIV 1548 components separated by less than their Doppler
+        // width (dv = 10 km/s < b = 20 km/s). Their fitted column densities are strongly
+        // anti-correlated (Cov(logN_0, logN_1) < 0), so full covariance propagation
+        // must yield a strictly smaller total column uncertainty than the diagonal-only
+        // quadrature sum and match sum_{i,j} Cov(N_i, N_j) to machine precision.
+        let line = lookup_line("CIV_1548").unwrap();
+        let n = 201usize;
+        let vel: Vec<f64> = (0..n).map(|i| -200.0 + 2.0 * (i as f64)).collect();
+        let r = 18_000.0;
+        let snr = 35.0;
+        let truth = [(-5.0, 13.70, 20.0), (5.0, 13.70, 20.0)];
+
+        let clean = evaluate_voigt_transition_flux(
+            line.lambda_rest_a,
+            line.f_osc,
+            line.gamma_s,
+            &vel,
+            &truth,
+            Some(r),
+        );
+        let (flux, flux_err) = apply_photon_noise(&clean, snr, 421_1548);
+
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("CIV_1548".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: vel,
+                flux,
+                flux_err,
+                resolving_power: Some(r),
+            }],
+            resolving_power: Some(r),
+            initial_components: vec![
+                VoigtComponentGuess {
+                    v_center_kms: -5.0,
+                    log10_n_cm2: 13.65,
+                    b_kms: 20.0,
+                    fixed: false,
+                    fix_v: true,
+                    fix_log_n: false,
+                    fix_b: true,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+                VoigtComponentGuess {
+                    v_center_kms: 5.0,
+                    log10_n_cm2: 13.75,
+                    b_kms: 20.0,
+                    fixed: false,
+                    fix_v: true,
+                    fix_log_n: false,
+                    fix_b: true,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+            ],
+            max_iterations: Some(80),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some("Blended-Cov-CIV".into()),
+        };
+
+        let res = fit_voigt_lm(&req).unwrap();
+        assert!(res.converged, "blended 2-component LM fit should converge");
+        assert_eq!(res.n_free_params, 2);
+        assert_eq!(res.covariance.len(), 2);
+
+        let cov_00 = res.covariance[0][0];
+        let cov_11 = res.covariance[1][1];
+        let cov_01 = res.covariance[0][1];
+        let cov_10 = res.covariance[1][0];
+        assert!(
+            cov_01 < 0.0 && cov_10 < 0.0,
+            "blended components must have negative off-diagonal Cov(logN_0, logN_1), got {cov_01}"
+        );
+        let rho = cov_01 / (cov_00 * cov_11).sqrt();
+        assert!(
+            rho < -0.5,
+            "expected strong anti-correlation (rho < -0.5) for blended components, got rho={rho:.4}"
+        );
+
+        let ln10 = 10.0_f64.ln();
+        let n0 = 10.0_f64.powf(res.components[0].log10_n_cm2);
+        let n1 = 10.0_f64.powf(res.components[1].log10_n_cm2);
+        let n_tot = n0 + n1;
+
+        // Full error propagation: sigma^2(N_tot) = sum_{i,j} Cov(N_i, N_j)
+        let var_n_full =
+            (ln10 * ln10) * (n0 * n0 * cov_00 + n1 * n1 * cov_11 + n0 * n1 * (cov_01 + cov_10));
+        let expected_err_full = var_n_full.max(0.0).sqrt() / (n_tot * ln10);
+
+        // Diagonal-only (buggy) quadrature sum for comparison
+        let var_n_diag = (ln10 * ln10) * (n0 * n0 * cov_00 + n1 * n1 * cov_11);
+        let diag_only_err = var_n_diag.sqrt() / (n_tot * ln10);
+
+        assert!(
+            (res.log10_n_total_err - expected_err_full).abs() < 1e-12,
+            "log10_n_total_err ({:.12}) must match full covariance propagation ({:.12})",
+            res.log10_n_total_err,
+            expected_err_full
+        );
+        assert!(
+            res.log10_n_total_err < diag_only_err * 0.75,
+            "off-diagonal anti-correlation must substantially reduce log10_n_total_err ({:.6}) below diagonal-only quadrature ({:.6})",
+            res.log10_n_total_err,
+            diag_only_err
+        );
     }
 }
