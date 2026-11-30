@@ -557,9 +557,9 @@ pub use project_bundle::{
     ProjectValidationReport, ProjectViewportSpec, PROJECT_BUNDLE_SCHEMA_VERSION,
 };
 pub use raycast::{
-    absorption_path_length_dx, advance_redshift_comoving, cast_compound_periodic_ray,
-    CompoundRayResult, CompoundRaySegment, LosSample, MultiMessengerIntegrals, RayCastResult,
-    RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES,
+    absorption_path_length_dx, advance_redshift_comoving, advance_redshift_proper,
+    cast_compound_periodic_ray, CompoundRayResult, CompoundRaySegment, LosSample,
+    MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES,
 };
 pub use regions::{
     compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32,

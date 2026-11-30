@@ -964,7 +964,8 @@ pub fn absorption_path_length_dx(z1: f64, z2: f64) -> f64 {
 }
 
 /// Advance cosmological redshift from `z_start` along a comoving path length `dl_comoving_kpc`
-/// by integrating $dz / dl = H(z) / c$ with 4th-order Runge–Kutta (Planck 2018 flat $\Lambda$CDM).
+/// [comoving kpc] by integrating $dz / d\chi = H(z) / c = (H_0 / c) E(z)$ with 4th-order
+/// Runge–Kutta (Planck 2018 flat $\Lambda$CDM).
 pub fn advance_redshift_comoving(z_start: f64, dl_comoving_kpc: f64) -> f64 {
     if !z_start.is_finite() || !dl_comoving_kpc.is_finite() || dl_comoving_kpc <= 0.0 {
         return z_start.max(0.0);
@@ -986,6 +987,36 @@ pub fn advance_redshift_comoving(z_start: f64, dl_comoving_kpc: f64) -> f64 {
     z
 }
 
+/// Advance cosmological redshift from `z_start` along a physical (proper) path length
+/// `dl_proper_kpc` [proper kpc] by integrating
+/// $dz / dl_{\mathrm{prop}} = (1 + z)\,H(z) / c = (H_0 / c)(1 + z)\,E(z)$
+/// with 4th-order Runge–Kutta (Planck 2018 flat $\Lambda$CDM; Bahcall & Peebles 1969, ApJ, 156, L7).
+///
+/// Since comoving and proper path elements satisfy $d\chi = (1 + z)\,dl_{\mathrm{prop}}$ and
+/// $dX = [(1 + z)^2 / E(z)]\,dz$, combining this integrator with [`absorption_path_length_dx`]
+/// gives the exact differential absorption path length
+/// $dX / dl_{\mathrm{prop}} = (H_0 / c)(1 + z)^3$.
+pub fn advance_redshift_proper(z_start: f64, dl_proper_kpc: f64) -> f64 {
+    if !z_start.is_finite() || !dl_proper_kpc.is_finite() || dl_proper_kpc <= 0.0 {
+        return z_start.max(0.0);
+    }
+    let h0_over_c_per_kpc = (COSMO_H0_KMS_MPC * 1.0e-3) / C_LIGHT_KMS;
+    let dz_dl = |z: f64| -> f64 { h0_over_c_per_kpc * (1.0 + z) * cosmo_e_z(z) };
+
+    // Sub-step every <= 10 proper Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
+    let n_steps = ((dl_proper_kpc / 10_000.0).ceil() as usize).clamp(1, 100_000);
+    let h = dl_proper_kpc / (n_steps as f64);
+    let mut z = z_start.max(0.0);
+    for _ in 0..n_steps {
+        let k1 = dz_dl(z);
+        let k2 = dz_dl(z + 0.5 * h * k1);
+        let k3 = dz_dl(z + 0.5 * h * k2);
+        let k4 = dz_dl(z + h * k3);
+        z += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+    }
+    z
+}
+
 /// Metadata for one periodic box traversal segment of a compound cosmological light-ray.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompoundRaySegment {
@@ -995,9 +1026,9 @@ pub struct CompoundRaySegment {
     pub origin_kpc: [f64; 3],
     /// Exit coordinates at the periodic box boundary (or ray endpoint) [kpc].
     pub exit_kpc: [f64; 3],
-    /// Cumulative comoving path coordinate at segment start [kpc].
+    /// Cumulative physical (proper) path coordinate at segment start [kpc].
     pub s_start_kpc: f64,
-    /// Cumulative comoving path coordinate at segment end [kpc].
+    /// Cumulative physical (proper) path coordinate at segment end [kpc].
     pub s_end_kpc: f64,
     /// Exact segment length `s_end_kpc - s_start_kpc` [kpc].
     pub length_kpc: f64,
@@ -1021,9 +1052,9 @@ pub struct CompoundRayResult {
     pub z_end: f64,
     /// Total cosmological redshift interval `z_end - z_start`.
     pub delta_z: f64,
-    /// Total Bahcall & Peebles (1969) absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$.
+    /// Total Bahcall & Peebles (1969, ApJ, 156, L7) absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$.
     pub delta_x: f64,
-    /// Requested total comoving path length [kpc].
+    /// Requested total physical (proper) path length [kpc].
     pub total_length_kpc: f64,
     /// Sum of all Voronoi cell chord lengths $\sum \Delta l$ [kpc] (conserved to $< 10^{-10}$ kpc).
     pub covered_length_kpc: f64,
@@ -1077,8 +1108,9 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
 /// boundaries via exact slab intersection (`yt` / `Trident` `make_compound_ray`).
 ///
 /// Preserves exact path length $|\sum \Delta l - L| < 10^{-10}\,\mathrm{kpc}$ across arbitrary
-/// numbers of box wraps, advances cosmological redshift $z(s)$ via $dz/dl = H(z)/c$, computes
-/// the Planck 2018 absorption path length $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$,
+/// numbers of box wraps, advances cosmological redshift $z(s)$ along physical (proper) kpc via
+/// $dz / dl_{\mathrm{prop}} = (1 + z)\,H(z) / c$, computes the Planck 2018 absorption path length
+/// $\Delta X(z_{\mathrm{start}}, z_{\mathrm{end}})$ (Bahcall & Peebles 1969, ApJ, 156, L7),
 /// and optionally adds cosmological Hubble-flow recession velocity to `v_los_kms`.
 pub fn cast_compound_periodic_ray(
     snapshot: &GasSnapshot,
@@ -1209,7 +1241,7 @@ pub fn cast_compound_periodic_ray(
         }
 
         let s_end = s_cum + seg_len;
-        let z_end = advance_redshift_comoving(z_cur, seg_len);
+        let z_end = advance_redshift_proper(z_cur, seg_len);
         let seg_dx = absorption_path_length_dx(z_cur, z_end);
 
         segments.push(CompoundRaySegment {
@@ -1252,7 +1284,7 @@ pub fn cast_compound_periodic_ray(
             let vy = snapshot.vy_kms[cell_idx] as f64;
             let vz = snapshot.vz_kms[cell_idx] as f64;
             let v_pec = vx * dir[0] + vy * dir[1] + vz * dir[2];
-            let z_cell = advance_redshift_comoving(z0, s_mid);
+            let z_cell = advance_redshift_proper(z0, s_mid);
             let ion_densities = all_16_ion_densities(nh, temp, z_met, z_cell);
 
             (
@@ -1325,7 +1357,7 @@ pub fn cast_compound_periodic_ray(
         }
     }
 
-    let z_end = advance_redshift_comoving(z0, total_length_kpc);
+    let z_end = advance_redshift_proper(z0, total_length_kpc);
     let delta_z = (z_end - z0).max(0.0);
     let delta_x = absorption_path_length_dx(z0, z_end);
     let los_profile = build_los_profile(&samples, &cum_mm, 0.0, MAX_LOS_SAMPLES);
@@ -2345,6 +2377,101 @@ mod tests {
             assert!(z_next > z_prev, "z(l) must increase strictly");
             z_prev = z_next;
         }
+    }
+
+    #[test]
+    fn test_advance_redshift_proper_and_dx_per_proper_kpc_z0_z1_z2() {
+        // Bahcall & Peebles (1969, ApJ, 156, L7) + Planck 2018 flat Lambda-CDM:
+        //   dz / dl_prop = (1 + z) H(z) / c = (H0 / c) (1 + z) E(z)
+        //   dX / dz      = (1 + z)^2 / E(z)
+        //   dX / dl_prop = (H0 / c) (1 + z)^3
+        let h0_over_c_per_kpc = (COSMO_H0_KMS_MPC * 1.0e-3) / C_LIGHT_KMS;
+        let dl_prop_kpc = 0.1_f64; // small proper step so O(dz) variation < 2e-7
+
+        // Edge cases
+        assert_eq!(advance_redshift_proper(1.0, 0.0), 1.0);
+        assert_eq!(advance_redshift_proper(1.0, -5.0), 1.0);
+        assert_eq!(advance_redshift_proper(1.0, f64::NAN), 1.0);
+
+        let mut dx_per_kpc_vals = [0.0_f64; 3];
+        for (idx, &z0) in [0.0_f64, 1.0, 2.0].iter().enumerate() {
+            let z_end = advance_redshift_proper(z0, dl_prop_kpc);
+            let dz = z_end - z0;
+            let expected_dz_dl = h0_over_c_per_kpc * (1.0 + z0) * cosmo_e_z(z0);
+            let rel_dz = ((dz / dl_prop_kpc) - expected_dz_dl).abs() / expected_dz_dl;
+            assert!(
+                rel_dz < 1e-6,
+                "z={z0}: dz/dl_prop mismatch: got {:.12e}, expected {:.12e}, rel={rel_dz:.3e}",
+                dz / dl_prop_kpc,
+                expected_dz_dl
+            );
+
+            let dx = absorption_path_length_dx(z0, z_end);
+            let dx_per_kpc = dx / dl_prop_kpc;
+            let expected_dx_dl = h0_over_c_per_kpc * (1.0 + z0).powi(3);
+            let rel_dx = (dx_per_kpc - expected_dx_dl).abs() / expected_dx_dl;
+            assert!(
+                rel_dx < 1e-6,
+                "z={z0}: dX/dl_prop mismatch: got {:.12e}, expected {:.12e}, rel={rel_dx:.3e}",
+                dx_per_kpc,
+                expected_dx_dl
+            );
+
+            // Must also agree with column_stats::absorption_path_per_kpc(z0)
+            let col_stats_dx = crate::column_stats::absorption_path_per_kpc(z0);
+            let rel_cs = (dx_per_kpc - col_stats_dx).abs() / col_stats_dx;
+            assert!(
+                rel_cs < 1e-6,
+                "z={z0}: dX/dl_prop disagrees with column_stats ({col_stats_dx:.12e}), rel={rel_cs:.3e}"
+            );
+
+            dx_per_kpc_vals[idx] = dx_per_kpc;
+        }
+
+        // Exact (1 + z)^3 scaling relative to z = 0: 8x at z = 1, 27x at z = 2
+        let ratio_z1 = dx_per_kpc_vals[1] / dx_per_kpc_vals[0];
+        let ratio_z2 = dx_per_kpc_vals[2] / dx_per_kpc_vals[0];
+        assert!(
+            ((ratio_z1 - 8.0) / 8.0).abs() < 1e-6,
+            "z=1 / z=0 dX/dl_prop ratio must be 8.0, got {ratio_z1:.10}"
+        );
+        assert!(
+            ((ratio_z2 - 27.0) / 27.0).abs() < 1e-6,
+            "z=2 / z=0 dX/dl_prop ratio must be 27.0, got {ratio_z2:.10}"
+        );
+
+        // Compound periodic ray at z = 2.0 must use proper path length consistently for
+        // delta_x and Hubble flow v_H(s) = H(z0) * s_prop (not biased by 1/(1+z0)).
+        let snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true); // 100 proper kpc box
+        let index = SpatialIndex::build(&snap);
+        let total_len = 250.0_f64;
+        let res = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [10.0, 50.0, 50.0],
+            [1.0, 0.0, 0.0],
+            total_len,
+            2.0,
+            true,
+        );
+        let z_mid = 0.5 * (res.z_start + res.z_end);
+        let expected_dx_mid = h0_over_c_per_kpc * (1.0 + z_mid).powi(3) * total_len;
+        let rel_compound = (res.delta_x - expected_dx_mid).abs() / expected_dx_mid;
+        assert!(
+            rel_compound < 1e-6,
+            "Compound ray delta_x at z=2 mismatch: got {:.12e}, expected {:.12e}, rel={rel_compound:.3e}",
+            res.delta_x,
+            expected_dx_mid
+        );
+        // Check Hubble flow slope v_H / s_prop ~= H(z=2) [km/s/kpc] on zero-peculiar lattice
+        let expected_hz_per_kpc = COSMO_H0_KMS_MPC * cosmo_e_z(2.0) * 1.0e-3;
+        let last = res.ray.samples.last().expect("compound ray has samples");
+        let h_eff = last.v_los_kms / last.s_kpc;
+        let rel_h = (h_eff - expected_hz_per_kpc).abs() / expected_hz_per_kpc;
+        assert!(
+            rel_h < 1e-3,
+            "Compound ray Hubble flow H_eff={h_eff:.6e} km/s/kpc vs H(z=2)={expected_hz_per_kpc:.6e}, rel={rel_h:.3e}"
+        );
     }
 
     #[test]
