@@ -2151,6 +2151,7 @@ def main() -> int:
             line = raw_line.strip()
             if not line:
                 continue
+            req_path = ""
             try:
                 req = json.loads(line)
                 if isinstance(req, dict):
@@ -2165,7 +2166,7 @@ def main() -> int:
                     manifest = inspect_path(req_path, primary_only=primary_only)
                     resp = {"ok": True, "manifest": manifest}
             except Exception as exc:
-                resp = {"ok": False, "error": str(exc)}
+                resp = {"ok": False, "error": _describe_error(exc, req_path)}
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         return 0
