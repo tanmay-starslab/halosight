@@ -34,6 +34,7 @@ pub mod clipmap;
 pub mod cmb_spectra;
 pub mod columnar_ipc;
 pub mod compare;
+pub mod cos_lsf;
 pub mod cosmo_evolution;
 pub mod cosmic_rays;
 pub mod derived_cache;

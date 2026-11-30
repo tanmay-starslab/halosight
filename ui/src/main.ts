@@ -1808,6 +1808,7 @@ function bootstrap(): void {
         });
         store.updateSpectraControls({
           rUV: k.resolving_power,
+          uvLsf: k.lsf ?? undefined,
           snr: k.snr,
         });
         break;
@@ -3518,6 +3519,7 @@ function bootstrap(): void {
         resolving_power: state.spectraControls.rUV,
         snr: state.spectraControls.snr,
         redshift: obj.redshift,
+        ...(state.spectraControls.uvLsf ? { lsf: state.spectraControls.uvLsf } : {}),
       });
     }
   });

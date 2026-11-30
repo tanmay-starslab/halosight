@@ -2215,6 +2215,9 @@ export async function castSightlineRay(params: {
           num_pixels: 241,
           b_turb_kms: 5.0,
           resolving_power: rActive,
+          ...(controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
+            ? { lsf: controls.uvLsf }
+            : {}),
           snr: controls.snr,
           noise_seed: 42,
           run_voigt_fit: false,

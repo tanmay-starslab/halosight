@@ -2367,6 +2367,7 @@ export class SpectraPane {
 
   // Slider refs
   private rUvInput!: HTMLInputElement;
+  private uvLsfSelect!: HTMLSelectElement;
   private rEuvInput!: HTMLInputElement;
   private rXrayInput!: HTMLInputElement;
   private snrInput!: HTMLInputElement;
@@ -3582,6 +3583,13 @@ export class SpectraPane {
 
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Spectrograph</div>
+                  <div class="obs-popover-row">
+                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" title="Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900-2150 A">
+                      <option value="">Gaussian R</option>
+                      <option value="cos_g130m_lp4">HST/COS G130M</option>
+                      <option value="cos_g160m_lp4">HST/COS G160M</option>
+                    </select>
+                  </div>
                   <div class="spectra-sliders-grid">
                     <label class="slider-control">
                       <span class="slider-header"><span>R (UV)</span><span class="slider-val mono" data-val="rUV">18,000</span></span>
@@ -4078,6 +4086,7 @@ export class SpectraPane {
     this.spectraObsWindowEl = this.el.querySelector('[data-spectra-obs-window]')!;
 
     this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
+    this.uvLsfSelect = this.el.querySelector('[data-spectra-uv-lsf]')!;
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
     this.rXrayInput = this.el.querySelector('[data-slider="rXray"]')!;
     this.snrInput = this.el.querySelector('[data-slider="snr"]')!;
@@ -5475,6 +5484,10 @@ export class SpectraPane {
     this.rUvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rUV: logSliderToR(Number(this.rUvInput.value)) });
     });
+    this.uvLsfSelect.addEventListener('change', () => {
+      const v = this.uvLsfSelect.value;
+      store.updateSpectraControls({ uvLsf: v === 'cos_g130m_lp4' || v === 'cos_g160m_lp4' ? v : undefined });
+    });
     this.rEuvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rEUV: logSliderToR(Number(this.rEuvInput.value)) });
     });
@@ -6468,6 +6481,10 @@ export class SpectraPane {
     const physB = Math.max(0, Math.min(bounds.maxImpact, r.impactB * bounds.halfBox));
 
     this.rUvInput.value = String(rToLogSlider(c.rUV));
+    this.uvLsfSelect.value = c.uvLsf ?? '';
+    // The COS LSF only reaches FUV lines; R (UV) still sets NUV lines and the fits, so it stays visible.
+    const lsfRow = this.uvLsfSelect.closest<HTMLElement>('.obs-popover-row');
+    if (lsfRow) lsfRow.style.display = c.bandFilter === 'EUV' || c.bandFilter === 'X-ray' ? 'none' : '';
     this.rEuvInput.value = String(rToLogSlider(c.rEUV));
     this.rXrayInput.value = String(rToLogSlider(c.rXray));
     this.snrInput.value = String(c.snr);
@@ -6510,7 +6527,9 @@ export class SpectraPane {
     if (this.telemetryPillEl) {
       const rActive =
         c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
-      this.telemetryPillEl.innerHTML = `<span>R ${formatCompactR(rActive)}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
+      const cosLsf = c.uvLsf && (c.bandFilter === 'ALL' || c.bandFilter === 'UV');
+      const rText = cosLsf ? (c.uvLsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R ${formatCompactR(rActive)}`;
+      this.telemetryPillEl.innerHTML = `<span>${rText}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
     }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {

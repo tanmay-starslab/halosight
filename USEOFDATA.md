@@ -39,6 +39,7 @@ All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json
 | **Voronoi Ray-Tracing &amp; 3D Phases** | Exact SALSA Voronoi bisector ray-stepping (Appendix A) and THOR multiphase transfer function | Nelson et al. (2025), arXiv:[2510.19904](https://arxiv.org/abs/2510.19904); Byrohl &amp; Nelson (2025), THOR Live Display |
 | **Faddeeva / Voigt Quadrature &amp; AOD** | 40-term FP64 rational Faddeeva function $w(z)$ and Apparent Optical Depth method | Weideman (1994), *SIAM J. Numer. Anal.*, 31, 1497 — DOI [`10.1137/0731077`](https://doi.org/10.1137/0731077); Savage &amp; Sembach (1991), *ApJ*, 379, 245 — DOI [`10.1086/170498`](https://doi.org/10.1086/170498) |
 | **Sub-Grid Cold Phase (eEOS)** | Springel &amp; Hernquist (2003) effective equation of state reconstruction | Springel &amp; Hernquist (2003), *MNRAS*, 339, 289 — DOI [`10.1046/j.1365-8711.2003.06206.x`](https://doi.org/10.1046/j.1365-8711.2003.06206.x) |
+| **HST/COS Line Spread Functions** | STScI theoretical FUV LSF tables, G130M/1291 and G160M/1611 at lifetime position 4 (`crates/cgs-core/data/cos_lsf/`, every 4th 5 Å column of `aa_LSFTable_*_LP4_cn.dat`); dispersion 9.97 / 12.23 mÅ pix⁻¹ | STScI COS Spectral Resolution page (https://www.stsci.edu/hst/instrumentation/cos/performance/spectral-resolution); COS ISR 2018-07; COS Instrument Handbook, Table 5.1 |
 
 ---
 

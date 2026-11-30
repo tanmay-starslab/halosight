@@ -329,6 +329,9 @@ pub enum MacroStepKind {
         redshift: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cloudy_model: Option<String>,
+        /// Tabulated HST/COS LSF that replaced the Gaussian `resolving_power` for FUV lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lsf: Option<crate::cos_lsf::CosLsf>,
     },
     FitVoigtMultiplet {
         ion: String,
@@ -1610,6 +1613,7 @@ fn emit_step_code(
             snr,
             redshift,
             cloudy_model,
+            lsf,
         } => {
             let oid = param_expr_opt_str(use_params, param_keys, "object_id", object_id.as_deref());
             let b_e = param_expr_float(use_params, param_keys, "impact_kpc", *impact_kpc);
@@ -1644,6 +1648,12 @@ fn emit_step_code(
                 py_float_literal(*resolving_power),
                 py_float_literal(*snr)
             ));
+            if let Some(l) = lsf {
+                let name = serde_json::to_string(l).unwrap_or_default();
+                lines.push(format!(
+                    "# Recorded with the tabulated {name} LSF for FUV lines; cast_ray applies the Gaussian R."
+                ));
+            }
             lines.push(format!(
                 "primary_ion = {ion_e}\nresults[{}] = {var}\nresults[\"latest_sightline\"] = {var}\nresults[\"primary_ion\"] = primary_ion",
                 py_string_literal(&step.id)
@@ -2652,6 +2662,7 @@ pub fn build_demo_cgm_pipeline() -> MacroPipeline {
                     snr: 25.0,
                     redshift: Some(0.20),
                     cloudy_model: Some("c23-fg20".into()),
+                    lsf: None,
                 },
             },
             MacroStep {
@@ -2872,6 +2883,31 @@ mod tests {
         assert!(report.integrity_verified);
         assert_eq!(report.declared_sha256.as_deref(), Some(report.computed_sha256.as_str()));
         assert_eq!(report.enabled_step_count, 7);
+    }
+
+    #[test]
+    fn cast_sightline_records_cos_lsf() {
+        let step: MacroStepKind = serde_json::from_value(json!({
+            "type": "cast_sightline", "impact_kpc": 45.0, "lsf": "cos_g160m_lp4"
+        }))
+        .unwrap();
+        assert!(matches!(
+            step,
+            MacroStepKind::CastSightline { lsf: Some(crate::cos_lsf::CosLsf::CosG160mLp4), .. }
+        ));
+        assert_eq!(serde_json::to_value(&step).unwrap()["lsf"], "cos_g160m_lp4");
+
+        let mut p = build_demo_cgm_pipeline();
+        for s in &mut p.steps {
+            if let MacroStepKind::CastSightline { lsf, .. } = &mut s.kind {
+                *lsf = Some(crate::cos_lsf::CosLsf::CosG160mLp4);
+            }
+        }
+        let py = compile_python(&p, &CompileOptions::default()).unwrap();
+        assert!(
+            py.python_script.contains("\"cos_g160m_lp4\" LSF"),
+            "python export must name the LSF"
+        );
     }
 
     #[test]

@@ -929,6 +929,7 @@ mod tests {
             num_pixels: 121,
             b_turb_kms: 8.0,
             resolving_power: None,
+            lsf: None,
             snr: None,
             noise_seed: 42,
             run_voigt_fit: false,

@@ -2776,6 +2776,7 @@ pub fn synthesize_active_sightline_spectrum(
         num_pixels: 401,
         b_turb_kms: 12.0,
         resolving_power: Some(r),
+        lsf: None,
         snr: None,
         noise_seed: 5409,
         run_voigt_fit: false,

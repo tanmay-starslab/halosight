@@ -470,6 +470,39 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_spectrum_tabulated_cos_lsf() {
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-coslsf"));
+        let base = "/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false&snr=0";
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+            }
+        };
+        let (s_g, gauss) = get(base.to_string()).await;
+        let (s_c, cos) = get(format!("{base}&lsf=cos_g130m_lp4")).await;
+        assert_eq!((s_g, s_c), (StatusCode::OK, StatusCode::OK));
+        let field = |v: &serde_json::Value, k: &str| -> Vec<serde_json::Value> {
+            v["spectra"].as_array().unwrap().iter().map(|s| s[k].clone()).collect()
+        };
+        assert_eq!(field(&gauss, "flux_true"), field(&cos, "flux_true"));
+        assert_ne!(
+            field(&gauss, "flux_lsf"),
+            field(&cos, "flux_lsf"),
+            "tabulated LSF must change the convolved flux"
+        );
+
+        let (s_bad, _) = get(format!("{base}&lsf=gaussian_magic")).await;
+        assert_eq!(s_bad, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_hf_cache_proxy_validation_and_portal_serving() {
         let tmp_cache = std::env::temp_dir().join("cgs-server-test-hf-cache-v4");
         let _ = std::fs::remove_dir_all(&tmp_cache);
