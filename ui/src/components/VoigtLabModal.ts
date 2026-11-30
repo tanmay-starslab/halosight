@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { snrPerPixel } from '../lib/kinematics';
 import { store } from '../state/store';
 import type { IonSpectrum, StudioState } from '../types';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
@@ -1338,14 +1339,16 @@ export class VoigtLabModal {
     const n = spec.velocity.length;
     const vel = Array.from(spec.velocity);
     const flux = Array.from(spec.noisy.length === n ? spec.noisy : spec.intrinsic);
-    const snr = Math.max(5, st.spectraControls.snr || 25);
-    const err = flux.map((f) => Math.sqrt(Math.max(0.02, f) + 0.0225) / snr);
     const r =
       spec.band === 'X-ray'
         ? st.spectraControls.rXray
         : spec.band === 'EUV'
           ? st.spectraControls.rEUV
           : st.spectraControls.rUV;
+    // The S/N control is per resolution element; the fit needs per-pixel errors.
+    const dv = n > 1 ? Math.abs(vel[1] - vel[0]) : 0;
+    const snr = snrPerPixel(Math.max(5, st.spectraControls.snr || 25), dv, r);
+    const err = flux.map((f) => Math.sqrt(Math.max(0.02, f) + 0.0225) / snr);
     const z = st.activeObject.redshift || 0;
     const initComps =
       spec.components.length > 0

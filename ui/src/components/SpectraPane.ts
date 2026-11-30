@@ -41,6 +41,7 @@ import {
   copyTextToClipboard,
   formatLatexTable,
   getIonAtomicLine,
+  snrPerPixel,
   type LatexKinematicsRow,
 } from '../lib/kinematics';
 import {
@@ -720,6 +721,15 @@ function interpolateFluxAtVelocity(
   return getF(lo) + frac * (getF(hi) - getF(lo));
 }
 
+/** Per-pixel S/N on the spectrum's grid; the S/N control is per resolution element at the band's R. */
+function pixelSnrFor(spec: IonSpectrum, snrRes: number): number {
+  const c = store.get().spectraControls;
+  const R = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
+  const v = spec.velocity;
+  const dv = v.length > 1 ? Math.abs(v[1] - v[0]) : 0;
+  return snrPerPixel(snrRes, dv, R);
+}
+
 function computeWindowedKinematicsForIon(
   spec: IonSpectrum,
   vMinRaw: number,
@@ -769,7 +779,7 @@ function computeWindowedKinematicsForIon(
   fSlice.push(interpolateFluxAtVelocity(vel, fluxSource, clampHi, ascending));
 
   const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
-  const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, snr);
+  const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, pixelSnrFor(spec, snr));
   return {
     ewMa: kin.ewMa,
     ewErrMa: kin.ewErrMa,
@@ -7227,7 +7237,7 @@ export class SpectraPane {
         fluxSource,
         atom.lambda0A,
         atom.fOsc,
-        st.spectraControls.snr,
+        pixelSnrFor(spec, st.spectraControls.snr),
       );
       return {
         ion: spec.label,
