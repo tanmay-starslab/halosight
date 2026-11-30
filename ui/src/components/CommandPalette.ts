@@ -319,7 +319,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Switch to Research Mode (Full Observatory)',
-      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'Shift+E — All objects, labs, Voigt/MCMC fitting and multi-panel spectra',
       'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
       33,
       () => {

@@ -10,7 +10,7 @@
 - **Categorized `Labs` Menu &amp; Header Compute Pill:** Access all **18 flagship astrophysics labs** organized into 5 clean categories (`Spectroscopy & Fitting`, `ISM, Disks & Multi-Messenger`, `Dynamics, Clusters & Lensing`, `Comparison, Brushing & Movies`, and `Workflow, Compute & Interop`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
 - **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`30%–72%`, persisted across sessions; double-click or press `0`/`Home`/`Enter` to reset to `50/50`).
-- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, all 18 lab modals, and the 3D stage in one paint.
+- **Dark and light themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, all 18 lab modals, and the 3D stage in one paint.
 
 ---
 
@@ -54,7 +54,7 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 - **Covering Fraction &amp; Ion-Ion (`f_c + Ion-Ion`):** Radial covering fraction $f_c(b;\, > N_{\mathrm{th}})$ with 68% ($1\sigma$) Wilson score confidence intervals paired with multi-ion `Ion X` vs. `Ion Y` scatter plots overlaid with exact CLOUDY c17.03 CIE/PIE ion-ratio bands.
 - **1D LOS Physical Profile (`LOS`):** Stacked $\log_{10} n_{\mathrm{H}}(s)$, $\log_{10} T(s)$, $\log_{10}(Z/Z_\odot)(s)$, and $v_{\mathrm{LOS}}(s)$ profiles centered at closest approach ($s = 0\,\mathrm{kpc}$) with synchronized dual-canvas hover crosshairs.
 - **Multi-Galaxy Comparison:** Click **Pin as Reference** in Analysis, then select a second galaxy to overlay Reference radial profiles and absorption spectra simultaneously.
-- **Publication Export &amp; Research Sessions:** Composite 2× Retina PNGs in Obsidian Dark or **Light Journal Paper** style, export the **Full Halo Catalog CSV**, or save/load portable `.cgs-session.json` workspace files.
+- **Publication Export &amp; Research Sessions:** Composite 2× Retina PNGs in Dark or **Light Journal Paper** style, export the **Full Halo Catalog CSV**, or save/load portable `.cgs-session.json` workspace files.
 - **Ask Cosmic Gas Studio (`A`) &amp; 5-Case Spectrum Explainer:** Open the offline-capable Ask Chat drawer grounded in your active halo, $b$, $z$, and detected ions, or launch **How Was This Spectrum Made?** for a 5-stage interactive radiative-transfer laboratory across `ISM`, `CGM`, `ICM`, `IGM`, and `Local Sim (SALSA Voronoi)`.
 
 ---
@@ -94,6 +94,6 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | `Shift+Drag` (Ion Zoom) | Measure Custom-Window $W_r$ &amp; $\log_{10} N_{\mathrm{AOD}}$ Caliper |
 | `O` / `H` | Toggle Auto-Orbit / Hands-Free Webcam Tracking |
 | `Space` | Re-cast 16-Ion Sightline Ray |
-| `T` | Toggle Dark Obsidian / Light Alabaster Theme |
+| `T` | Toggle dark/light theme |
 | `A` | Toggle Ask Cosmic Gas Studio Chat Drawer |
 | `Esc` | Close Open Modal / Drawer |
