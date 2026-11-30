@@ -587,7 +587,12 @@ struct SlabThermalEval {
     gamma_xray: f64,
     gamma_tot: f64,
     cool_cii: f64,
+    cool_oi63: f64,
+    cool_oi145: f64,
     cool_oi: f64,
+    cool_ci609: f64,
+    #[allow(dead_code)]
+    cool_ci370: f64,
     cool_ci: f64,
     cool_co: f64,
     lambda_tot: f64,
@@ -730,7 +735,11 @@ fn eval_slab_thermal(
         gamma_xray,
         gamma_tot,
         cool_cii,
+        cool_oi63,
+        cool_oi145,
         cool_oi,
+        cool_ci609,
+        cool_ci370,
         cool_ci,
         cool_co,
         lambda_tot,
@@ -1263,13 +1272,9 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
         // Accumulate emergent fine-structure intensities (erg s^-1 cm^-2 sr^-1)
         let inv_4pi = 1.0 / (4.0 * PI);
         int_cii += last_thermal.cool_cii * d_z_cm * inv_4pi;
-        // Split [O I] 63 vs 145 from slab temperature
-        let oi_ratio_local = (0.045 + 0.08 * (-98.9 / t_gas.max(20.0)).exp()).clamp(0.02, 0.20);
-        let cool_oi63_loc = last_thermal.cool_oi / (1.0 + oi_ratio_local);
-        let cool_oi145_loc = last_thermal.cool_oi - cool_oi63_loc;
-        int_oi63 += cool_oi63_loc * d_z_cm * inv_4pi;
-        int_oi145 += cool_oi145_loc * d_z_cm * inv_4pi;
-        int_ci609 += last_thermal.cool_ci * 0.55 * d_z_cm * inv_4pi;
+        int_oi63 += last_thermal.cool_oi63 * d_z_cm * inv_4pi;
+        int_oi145 += last_thermal.cool_oi145 * d_z_cm * inv_4pi;
+        int_ci609 += last_thermal.cool_ci609 * d_z_cm * inv_4pi;
 
         // CO-weighted molecular core temperature & H2 density for LVG SLED
         let w_co = x_c_tot * f_co * d_nh;
@@ -2098,5 +2103,194 @@ mod tests {
             (a10 - 7.203e-8).abs() / 7.203e-8 < 0.02,
             "CO(1-0) A_10={a10:.4e}"
         );
+    }
+
+    #[test]
+    fn test_oi_145_over_63_responds_to_optical_depth_trapping_and_density() {
+        // 1. Slab-level optical-depth trapping (beta_oi63) at fixed T = 250 K, n_H = 1e5 cm^-3
+        let eval_oi = |n_h: f64, nh_col_cm2: f64| {
+            eval_slab_thermal(
+                250.0, 40.0, n_h, 1.0e3, 1.0, 3.0e-17, 0.0, 1.0, nh_col_cm2, 1.0e14, 3.0, 0.2, 0.5,
+                0.3, 0.2, 0.9, 1.0e-4,
+            )
+        };
+
+        let thin = eval_oi(1.0e5, 1.0e18);
+        let mod_tau = eval_oi(1.0e5, 5.0e21);
+        let thick = eval_oi(1.0e5, 5.0e22);
+
+        for t in [&thin, &mod_tau, &thick] {
+            assert!(
+                (t.cool_oi - (t.cool_oi63 + t.cool_oi145)).abs() <= 1.0e-12 * t.cool_oi.max(1.0e-30),
+                "cool_oi must equal cool_oi63 + cool_oi145"
+            );
+        }
+
+        // Optically thin [O I] 145 cooling is unaffected by N_H, while trapped [O I] 63 drops
+        assert!(
+            (thin.cool_oi145 - thick.cool_oi145).abs() <= 1.0e-12 * thin.cool_oi145,
+            "[O I] 145 should remain optically thin across column densities"
+        );
+        assert!(
+            thick.cool_oi63 < mod_tau.cool_oi63 && mod_tau.cool_oi63 < thin.cool_oi63,
+            "[O I] 63 cooling must decrease with increasing optical depth: thin={:.3e}, mod={:.3e}, thick={:.3e}",
+            thin.cool_oi63,
+            mod_tau.cool_oi63,
+            thick.cool_oi63
+        );
+
+        let r_thin = thin.cool_oi145 / thin.cool_oi63;
+        let r_mod = mod_tau.cool_oi145 / mod_tau.cool_oi63;
+        let r_thick = thick.cool_oi145 / thick.cool_oi63;
+        assert!(
+            r_thick > r_mod && r_mod > r_thin,
+            "[O I] 145/63 must rise with optical-depth trapping: thin={r_thin:.4}, mod={r_mod:.4}, thick={r_thick:.4}"
+        );
+        // Must exceed the old hardcoded temperature-only ceiling (0.045 + 0.08 = 0.125) when optically thick
+        assert!(
+            r_thick > 0.125,
+            "Optically thick [O I] 145/63 ({r_thick:.4}) should exceed the old hardcoded ceiling of 0.125"
+        );
+
+        // 2. Slab-level density dependence at fixed T = 250 K:
+        // Optically thin: A_145 < A_63, so 145 thermalizes earlier and 145/63 drops at high density.
+        let thin_low_n = eval_oi(1.0e2, 1.0e18);
+        let thin_high_n = eval_oi(1.0e6, 1.0e18);
+        let r_thin_low_n = thin_low_n.cool_oi145 / thin_low_n.cool_oi63;
+        let r_thin_high_n = thin_high_n.cool_oi145 / thin_high_n.cool_oi63;
+        assert!(
+            r_thin_low_n > r_thin_high_n * 2.0,
+            "Optically thin [O I] 145/63 must drop as 145 thermalizes at high n_H: low_n={r_thin_low_n:.4}, high_n={r_thin_high_n:.4}"
+        );
+
+        // Optically thick: A_63 * beta_63 < A_145, so 63 thermalizes/traps earlier and 145/63 rises at high density.
+        let thick_low_n = eval_oi(1.0e3, 5.0e22);
+        let thick_high_n = eval_oi(1.0e6, 5.0e22);
+        let r_thick_low_n = thick_low_n.cool_oi145 / thick_low_n.cool_oi63;
+        let r_thick_high_n = thick_high_n.cool_oi145 / thick_high_n.cool_oi63;
+        assert!(
+            r_thick_high_n > r_thick_low_n * 1.5,
+            "Optically thick [O I] 145/63 must rise at high n_H due to 63 um trapping: low_n={r_thick_low_n:.4}, high_n={r_thick_high_n:.4}"
+        );
+
+        // 3. End-to-end solve_core_pdr: narrower linewidth raises tau_oi63 (lowers beta_oi63) and raises oi145_over_oi63
+        let mut req_narrow = PdrAstrochemRequest::from_preset(PdrPreset::OrionBarPdr);
+        req_narrow.delta_v_kms = 1.0;
+        let mut req_broad = req_narrow.clone();
+        req_broad.delta_v_kms = 20.0;
+        let res_narrow = analyze_pdr_astrochem(&req_narrow);
+        let res_broad = analyze_pdr_astrochem(&req_broad);
+        assert!(
+            res_narrow.oi145_over_oi63 > res_broad.oi145_over_oi63,
+            "Orion Bar end-to-end [O I] 145/63 must increase when narrower dv raises tau_oi63: narrow={:.4}, broad={:.4}",
+            res_narrow.oi145_over_oi63,
+            res_broad.oi145_over_oi63
+        );
+
+        let mut arp_narrow = PdrAstrochemRequest::from_preset(PdrPreset::Arp220Ulirg);
+        arp_narrow.delta_v_kms = 1.0;
+        let mut arp_broad = arp_narrow.clone();
+        arp_broad.delta_v_kms = 20.0;
+        let res_arp_narrow = analyze_pdr_astrochem(&arp_narrow);
+        let res_arp_broad = analyze_pdr_astrochem(&arp_broad);
+        assert!(
+            res_arp_narrow.oi145_over_oi63 > res_arp_broad.oi145_over_oi63 * 1.2,
+            "Arp 220 end-to-end [O I] 145/63 must strongly increase when narrower dv traps [O I] 63: narrow={:.4}, broad={:.4}",
+            res_arp_narrow.oi145_over_oi63,
+            res_arp_broad.oi145_over_oi63
+        );
+    }
+
+    #[test]
+    fn test_ci_609_over_370_matches_boltzmann_lvg_cooling_ratio_not_constant_split() {
+        let eval_ci = |temp_k: f64, n_h: f64| {
+            eval_slab_thermal(
+                temp_k, 20.0, n_h, 1.0e2, 1.0, 3.0e-17, 0.0, 2.0, 4.0e21, 1.0e16, 3.0, 0.0, 0.1,
+                0.7, 0.2, 0.8, 1.0e-4,
+            )
+        };
+
+        // 1. Temperature sweep at n_H = 1e3 cm^-3: cool_ci609 / cool_ci drops sharply with T (never constant 0.55)
+        let f15 = {
+            let e = eval_ci(15.0, 1.0e3);
+            assert!(
+                (e.cool_ci - (e.cool_ci609 + e.cool_ci370)).abs() <= 1.0e-12 * e.cool_ci.max(1.0e-30)
+            );
+            e.cool_ci609 / e.cool_ci
+        };
+        let f30 = {
+            let e = eval_ci(30.0, 1.0e3);
+            e.cool_ci609 / e.cool_ci
+        };
+        let f100 = {
+            let e = eval_ci(100.0, 1.0e3);
+            e.cool_ci609 / e.cool_ci
+        };
+        let f300 = {
+            let e = eval_ci(300.0, 1.0e3);
+            e.cool_ci609 / e.cool_ci
+        };
+        assert!(
+            f15 > 0.60 && f30 < 0.45 && f100 < 0.22 && f300 < 0.18,
+            "Expected [C I] 609 fraction to drop from >0.60 (15K) to <0.18 (300K): got 15K={f15:.3}, 30K={f30:.3}, 100K={f100:.3}, 300K={f300:.3}"
+        );
+        assert!(
+            f15 > f30 && f30 > f100 && f100 > f300,
+            "[C I] 609 cooling fraction must decrease monotonically with T"
+        );
+
+        // 2. Exact Boltzmann LTE limit (n_H = 1e8 cm^-3 >> n_crit)
+        for temp_k in [50.0_f64, 200.0_f64] {
+            let lte = eval_ci(temp_k, 1.0e8);
+            let e1 = (-23.6 / temp_k).exp();
+            let e2 = (-62.5 / temp_k).exp();
+            let f_u1 = (3.0 * e1) / (1.0 + 3.0 * e1);
+            let f_u2 = (5.0 * e2) / (1.0 + 5.0 * e2);
+            let expected_ratio = (f_u1 * 7.93e-8 * 23.6) / (f_u2 * 2.65e-7 * 38.9);
+            let got_ratio = lte.cool_ci609 / lte.cool_ci370;
+            assert!(
+                (got_ratio - expected_ratio).abs() / expected_ratio < 1.0e-3,
+                "LTE [C I] 609/370 mismatch at T={temp_k}K: got {got_ratio:.5}, expected {expected_ratio:.5}"
+            );
+        }
+
+        // 3. Exact low-density collisional limit (n_H = 1e-2 cm^-3 << n_crit)
+        let temp_low = 50.0_f64;
+        let low_n = eval_ci(temp_low, 1.0e-2);
+        let expected_low_n =
+            (3.0 * 23.6 * (-23.6 / temp_low).exp()) / (5.0 * 38.9 * (-62.5 / temp_low).exp());
+        let got_low_n = low_n.cool_ci609 / low_n.cool_ci370;
+        assert!(
+            (got_low_n - expected_low_n).abs() / expected_low_n < 1.0e-3,
+            "Low-density [C I] 609/370 mismatch at T={temp_low}K: got {got_low_n:.5}, expected {expected_low_n:.5}"
+        );
+
+        // 4. End-to-end warm PDRs must not use the old hardcoded 0.55 split of total cool_ci
+        for preset in [
+            PdrPreset::OrionBarPdr,
+            PdrPreset::M82Starburst,
+            PdrPreset::Arp220Ulirg,
+        ] {
+            let req = PdrAstrochemRequest::from_preset(preset);
+            let res = analyze_pdr_astrochem(&req);
+            let n_h = 10.0_f64.powf(req.log10_nh_cm3);
+            let inv_4pi = 1.0 / (4.0 * PI);
+            let mut int_ci_hardcoded_55 = 0.0_f64;
+            let mut prev_nh = 0.0_f64;
+            for s in &res.slabs {
+                let d_z_cm = (s.nh_col_cm2 - prev_nh) / n_h;
+                prev_nh = s.nh_col_cm2;
+                int_ci_hardcoded_55 += s.cool_ci_cgs * 0.55 * d_z_cm * inv_4pi;
+            }
+            let co10_cgs = (res.co_sled[0].intensity_w_m2_sr * 1.0e3).max(1.0e-18);
+            let hardcoded_ratio = (int_ci_hardcoded_55 / co10_cgs).clamp(0.1, 250.0);
+            assert!(
+                res.ci609_over_co10 < hardcoded_ratio * 0.75,
+                "Warm PDR {} should yield much lower [C I] 609/CO(1-0) than hardcoded 0.55 split: got {:.3} vs hardcoded {:.3}",
+                preset.id(),
+                res.ci609_over_co10,
+                hardcoded_ratio
+            );
+        }
     }
 }
