@@ -36,8 +36,13 @@ pub struct MapRenderRequest {
     pub depth_fac: Option<f64>,
     #[serde(default)]
     pub n_pix: Option<usize>,
+    /// Forces a demo snapshot (`cgm` or `icm`) even when a snapshot is loaded.
     #[serde(default)]
     pub demo_scale: Option<String>,
+    /// Scale of the selected object (`ISM`/`CGM`/`ICM`/`IGM`); picks the demo when nothing is
+    /// loaded (`ICM` gives the cluster, everything else the CGM halo).
+    #[serde(default)]
+    pub scale: Option<String>,
     #[serde(default)]
     pub right: Option<[f64; 3]>,
     #[serde(default)]
@@ -69,7 +74,18 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
         return Err(bad_request("width_rvir must be in [0.01, 20]".to_string()));
     }
     let method_name = req.method.as_deref().unwrap_or("column");
-    let (loaded, _source) = resolve_target_snapshot(state, req.demo_scale.as_deref());
+    let active = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = match (req.demo_scale.as_deref(), active) {
+        (None, Some(active)) => active,
+        (Some(demo), _) => resolve_target_snapshot(state, Some(demo)).0,
+        (None, None) => {
+            let icm = req
+                .scale
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("icm"));
+            resolve_target_snapshot(state, Some(if icm { "icm" } else { "cgm" })).0
+        }
+    };
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let half = req
         .half_extent_kpc
@@ -197,6 +213,28 @@ mod tests {
         assert_eq!(json["values"].as_array().unwrap().len(), 64 * 64);
         let p99 = json["p99"].as_f64().unwrap();
         assert!((3.0..9.0).contains(&p99), "log T p99 {p99}");
+    }
+
+    #[tokio::test]
+    async fn defaults_to_the_cgm_demo_unless_the_object_is_a_cluster() {
+        let name = |body: serde_json::Value| async move {
+            let (status, bytes) = post("/api/maps/render", body).await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            json["snapshot_name"].as_str().unwrap().to_string()
+        };
+        let cgm = name(serde_json::json!({ "n_pix": 16, "demo_scale": "cgm" })).await;
+        let icm = name(serde_json::json!({ "n_pix": 16, "demo_scale": "icm" })).await;
+        assert_ne!(cgm, icm);
+        assert_eq!(name(serde_json::json!({ "n_pix": 16 })).await, cgm);
+        assert_eq!(
+            name(serde_json::json!({ "n_pix": 16, "scale": "CGM" })).await,
+            cgm
+        );
+        assert_eq!(
+            name(serde_json::json!({ "n_pix": 16, "scale": "ICM" })).await,
+            icm
+        );
     }
 
     #[tokio::test]
