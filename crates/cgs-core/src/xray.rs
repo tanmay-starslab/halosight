@@ -505,7 +505,7 @@ pub fn extract_beam_cells(
     y_kpc: f64,
     aperture_kpc: f64,
 ) -> Vec<XrayBeamCell> {
-    let center = snapshot.meta.center_kpc;
+    let center = snapshot.effective_center_kpc();
     let r_ap = aperture_kpc.max(1e-3);
     let r_ap2 = r_ap * r_ap;
 
@@ -1062,6 +1062,19 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_beam_cells_ignores_bridge_meta_center() {
+        // HDF5 bridge (CGS1) snapshots: cells centred on [0, 0, 0], meta.center_kpc in box coords.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(20_000, 11);
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        let (r, u, l) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let local = extract_beam_cells(&snap, r, u, l, 0.0, 0.0, 30.0).len();
+        snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
+        let bridged = extract_beam_cells(&snap, r, u, l, 0.0, 0.0, 30.0).len();
+        assert!(local > 0);
+        assert_eq!(local, bridged);
+    }
 
     fn synthetic_turbulent_beam(
         n_cells: usize,
