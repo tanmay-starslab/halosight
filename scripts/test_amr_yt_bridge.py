@@ -40,8 +40,37 @@ class FindAmrOutputTest(unittest.TestCase):
                 self.assertEqual(bridge._find_amr_output(target), param)
 
             snap = os.path.join(root, "snap_099.hdf5")
+            notes = os.path.join(root, "snapdir_099")
+            os.mkdir(notes)
+            _touch(os.path.join(notes, "info_notes.txt"))
+            _touch(os.path.join(notes, "info_rt_00080.txt"))
+            self.assertIsNone(bridge._find_amr_output(notes))
             _touch(snap)
             self.assertIsNone(bridge._find_amr_output(snap))
+
+    def test_flat_enzo_run_opens_latest_output(self):
+        with tempfile.TemporaryDirectory() as run:
+            for name in ("DD0000", "DD0001", "DD0002"):
+                _touch(os.path.join(run, name))
+                _touch(os.path.join(run, name + ".hierarchy"))
+            self.assertEqual(bridge._find_amr_output(run), os.path.join(run, "DD0002"))
+
+    def test_main_dispatches_amr_targets_to_yt(self):
+        with tempfile.TemporaryDirectory() as ram:
+            info = os.path.join(ram, "info_00080.txt")
+            _touch(info)
+            argv = ["hdf5_mmap_bridge.py", ram, "--max-cells", "1000", "--radius", "50"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                bridge, "load_amr_via_yt", return_value=({}, {}, None, {})
+            ) as load, mock.patch.object(bridge, "load_parttype0_multifile") as hdf5, mock.patch.object(
+                bridge, "write_cgs1"
+            ):
+                self.assertEqual(bridge.main(), 0)
+            hdf5.assert_not_called()
+            load.assert_called_once()
+            self.assertEqual(load.call_args.args, (info,))
+            self.assertEqual(load.call_args.kwargs["max_cells"], 1000)
+            self.assertEqual(load.call_args.kwargs["radius_kpc"], 50.0)
 
     def test_missing_yt_message(self):
         with mock.patch.dict(sys.modules, {"yt": None}):
@@ -58,7 +87,7 @@ except ImportError:  # pragma: no cover - yt is optional
 
 @unittest.skipIf(yt is None, "yt not installed")
 class AmrCellsFromYtTest(unittest.TestCase):
-    def _uniform_ds(self):
+    def _uniform_ds(self, nprocs=1):
         n = 8
         shape = (n, n, n)
         rho = 1e-26  # g/cm^3
@@ -71,7 +100,7 @@ class AmrCellsFromYtTest(unittest.TestCase):
             "velocity_z": (np.zeros(shape), "km/s"),
         }
         bbox = np.array([[0.0, 80.0], [0.0, 80.0], [0.0, 80.0]])
-        return yt.load_uniform_grid(data, shape, length_unit="kpc", bbox=bbox), rho
+        return yt.load_uniform_grid(data, shape, length_unit="kpc", bbox=bbox, nprocs=nprocs), rho
 
     def test_units_and_conventions(self):
         ds, rho = self._uniform_ds()
@@ -116,6 +145,28 @@ class AmrCellsFromYtTest(unittest.TestCase):
         bridge.write_cgs1(buf, meta, arrays)
         magic, version, n = struct.unpack_from("<4sIQ", buf.getvalue())
         self.assertEqual((magic, n), (b"CGS1", meta["num_cells"]))
+
+    def test_field_data_not_retained(self):
+        """Peak RAM must follow --max-cells: no full-resolution field may stay cached on the region."""
+        ds, _ = self._uniform_ds()
+        regions = []
+        all_data = ds.all_data
+
+        def capture():
+            regions.append(all_data())
+            return regions[-1]
+
+        with mock.patch.object(ds, "all_data", capture):
+            meta, _, _, stats = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=64)
+        self.assertEqual(stats["raw_cells_scanned"], 512)
+        self.assertEqual(meta["num_cells"], 64)
+        self.assertEqual(len(regions[0].field_data), 0)
+
+    def test_stride_is_global_across_chunks(self):
+        ds, _ = self._uniform_ds(nprocs=8)  # 8 grids of 64 cells, read as separate io chunks
+        meta, _, _, _ = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=50)
+        # step = ceil(512 / 50) = 11 -> ceil(512 / 11) = 47 cells; a per-chunk restart gives 48.
+        self.assertEqual(meta["num_cells"], 47)
 
 
 if __name__ == "__main__":

@@ -1801,7 +1801,10 @@ def load_parttype0_multifile(
     else:
         center = np.median(coords, axis=0)
 
-    coords = _periodic_diff(coords, center, periodic_box)
+    # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
+    coords = coords - center
+    per = np.asarray(ds.periodicity, dtype=bool)
+    coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
     r_all = np.linalg.norm(coords, axis=1)
     r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
@@ -1958,8 +1961,8 @@ def _find_amr_output(path: str) -> Optional[str]:
     """
 
     def is_ramses_info(p: str) -> bool:
-        name = os.path.basename(p)
-        return os.path.isfile(p) and name.startswith("info_") and name.endswith(".txt")
+        # info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
+        return os.path.isfile(p) and re.fullmatch(r"info_\d+\.txt", os.path.basename(p)) is not None
 
     def enzo_param(p: str) -> Optional[str]:
         if p.endswith(".hierarchy"):
@@ -1972,7 +1975,8 @@ def _find_amr_output(path: str) -> Optional[str]:
         for p in entries:
             if is_ramses_info(p):
                 return p
-        for p in entries:
+        # A run directory with flat DD0000, DD0001, ... outputs opens the latest one.
+        for p in reversed(entries):
             found = enzo_param(p)
             if found:
                 return found
@@ -2007,7 +2011,6 @@ def amr_cells_from_yt(
 
     t0 = time.perf_counter()
     domain_kpc = ds.domain_width.to("kpc").d
-    periodic_box = float(np.max(domain_kpc)) if all(ds.periodicity) else 0.0
     if center_kpc is not None:
         center = np.asarray(center_kpc, dtype=np.float64)
     elif bbox is not None:
@@ -2025,30 +2028,57 @@ def amr_cells_from_yt(
         region = ds.all_data()
         box_size_kpc = float(np.max(domain_kpc))
 
-    rho = np.asarray(region["gas", "density"].to("g/cm**3").d, dtype=np.float64)
-    n_raw = rho.size
+    # Bounded RAM: count cells from the index, then read each io chunk once and keep only every
+    # step-th cell. yt drops a chunk's field data (and derived-field inputs) when the chunk ends.
+    n_raw = sum(int(chunk["index", "ones"].size) for chunk in region.chunks([], "io"))
     if n_raw == 0:
         raise ValueError("yt dataset has no gas cells in the requested region")
     step = max(1, -(-n_raw // max_cells)) if max_cells else 1
 
-    def field(name: str, units: str, default: Optional[float] = None):
-        """Strided leaf-cell field; `default` fills fields the output does not carry."""
-        if default is not None and ("gas", name) not in ds.derived_field_list:
-            return np.full(len(range(0, n_raw, step)), default, dtype=np.float64)
-        return np.asarray(region["gas", name].to(units).d[::step], dtype=np.float64)
+    specs = {
+        "density": ("g/cm**3", None),
+        "x": ("kpc", None),
+        "y": ("kpc", None),
+        "z": ("kpc", None),
+        "velocity_x": ("km/s", 0.0),
+        "velocity_y": ("km/s", 0.0),
+        "velocity_z": ("km/s", 0.0),
+        "temperature": ("K", 1e5),
+        # Same solar scale and 0.3 Zsun default as the HDF5 path.
+        "metallicity": ("dimensionless", 0.3 * Z_SOLAR),
+        "cell_volume": ("kpc**3", None),
+        "mass": ("Msun", None),
+    }
+    present = {k for k, (_, d) in specs.items() if d is None or ("gas", k) in ds.derived_field_list}
+    parts: dict[str, list] = {k: [] for k in specs}
+    seen = 0
+    for chunk in region.chunks([], "io"):
+        m = int(chunk["index", "ones"].size)
+        sel = slice((-seen) % step, m, step)  # global stride across chunks
+        seen += m
+        k_sel = len(range(m)[sel])
+        for name, (units, default) in specs.items():
+            if name in present:
+                parts[name].append(np.asarray(chunk["gas", name].to(units).d[sel], dtype=np.float64))
+            else:
+                parts[name].append(np.full(k_sel, default, dtype=np.float64))
+    cols = {k: np.concatenate(v) if v else np.zeros(0) for k, v in parts.items()}
 
-    coords = np.stack([field(ax, "kpc") for ax in "xyz"], axis=1)
-    vels = np.stack([field(f"velocity_{ax}", "km/s", 0.0) for ax in "xyz"], axis=1)
-    nh_cm3 = np.maximum(rho[::step] * XH_DEFAULT / PROTON_MASS_G, 1e-12)
-    temp_k = np.clip(field("temperature", "K", 1e5), 10.0, 1e10)
-    # Same solar scale and 0.3 Zsun default as the HDF5 path.
-    z_zsun = np.clip(field("metallicity", "dimensionless", 0.3 * Z_SOLAR) / Z_SOLAR, 1e-6, 1e2)
-    vol_kpc3 = field("cell_volume", "kpc**3")
+    rho = cols["density"]
+    coords = np.stack([cols[ax] for ax in "xyz"], axis=1)
+    vels = np.stack([cols[f"velocity_{ax}"] for ax in "xyz"], axis=1)
+    nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
+    temp_k = np.clip(cols["temperature"], 10.0, 1e10)
+    z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
+    vol_kpc3 = cols["cell_volume"]
     # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
     hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
-    masses_msun = field("mass", "Msun")
+    masses_msun = cols["mass"]
 
-    coords = _periodic_diff(coords, center, periodic_box)
+    # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
+    coords = coords - center
+    per = np.asarray(ds.periodicity, dtype=bool)
+    coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
     n = coords.shape[0]
     r_p90 = float(np.percentile(np.linalg.norm(coords, axis=1), 90.0)) if n else 1.0
 
