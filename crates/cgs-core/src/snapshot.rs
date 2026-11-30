@@ -105,7 +105,17 @@ impl SimFormat {
     /// mesh without the SPH/AREPO sub-grid eEOS, so clamping dense cells would falsely
     /// cool physically hot, feedback-heated gas.
     pub const fn uses_eeos(self) -> bool {
-        !matches!(self, Self::Ramses | Self::AthenaPP | Self::Enzo)
+        match self {
+            Self::ArepoTng
+            | Self::Gadget4
+            | Self::GizmoFire
+            | Self::Simba
+            | Self::Eagle
+            | Self::CgsBinary
+            | Self::NumpyNpz
+            | Self::Synthetic => true,
+            Self::AthenaPP | Self::Ramses | Self::Enzo => false,
+        }
     }
 }
 
@@ -2196,6 +2206,33 @@ mod tests {
         minimal.apply_eeos_cold_phase();
         let dec_min = GasSnapshot::from_cgs1_bytes(&min_bytes, "min-v3".into()).unwrap();
         assert_eq!(dec_min.len(), minimal.len());
+    }
+
+    #[test]
+    fn test_sim_format_code_id_all_variants_roundtrip() {
+        // Pin every SimFormat code ID (0..=10) so CGS1 binary compatibility can never drift.
+        let expected: [(u32, SimFormat); 11] = [
+            (0, SimFormat::ArepoTng),
+            (1, SimFormat::Gadget4),
+            (2, SimFormat::GizmoFire),
+            (3, SimFormat::Simba),
+            (4, SimFormat::Eagle),
+            (5, SimFormat::AthenaPP),
+            (6, SimFormat::Ramses),
+            (7, SimFormat::CgsBinary),
+            (8, SimFormat::NumpyNpz),
+            (9, SimFormat::Synthetic),
+            (10, SimFormat::Enzo),
+        ];
+        for (id, fmt) in expected {
+            assert_eq!(fmt.to_code_id(), id, "to_code_id mismatch for {fmt:?}");
+            assert_eq!(
+                SimFormat::from_code_id(id),
+                fmt,
+                "from_code_id mismatch for id={id}"
+            );
+        }
+        assert_eq!(SimFormat::from_code_id(99), SimFormat::Synthetic);
     }
 
     #[test]
