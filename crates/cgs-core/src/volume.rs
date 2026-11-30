@@ -2514,6 +2514,45 @@ pub fn voxelize_multilevel(
 mod tests {
     use super::*;
 
+    /// `/api/volume` computes the stretch limits once and quantizes directly; that must
+    /// give the same bytes as `to_u8_stretched`, which recomputes them.
+    #[test]
+    fn single_pass_stretch_matches_to_u8_stretched() {
+        let n = 12;
+        let data: Vec<f32> = (0..n * n * n)
+            .map(|i| {
+                let x = i as f32;
+                if i % 97 == 0 { f32::NAN } else { (x * 0.37).sin() * 3.0 + (x * 0.011).cos() }
+            })
+            .collect();
+        let finite = data.iter().copied().filter(|v| v.is_finite());
+        let (lo, hi) = finite.fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        let cube = VolumeCube {
+            resolution: n,
+            center_kpc: [0.0; 3],
+            half_width_kpc: 1.0,
+            field: VolumeField::NH,
+            units: String::new(),
+            min_val: lo,
+            max_val: hi,
+            active_cells_used: 0,
+            elapsed_ms: 0.0,
+            data,
+        };
+        for mode in [
+            StretchMode::ZScale,
+            StretchMode::Percentile,
+            StretchMode::HistogramEqualization,
+            StretchMode::Asinh,
+            StretchMode::Log,
+        ] {
+            let (z1, z2) = compute_stretch_limits(&cube.data, mode, Some((lo, hi)));
+            let single = quantize_with_stretch(&cube.data, mode, z1, z2, false);
+            let (twice, _, _) = cube.to_u8_stretched(mode, Some((z1, z2)));
+            assert_eq!(single, twice, "{mode:?}");
+        }
+    }
+
     #[test]
     fn test_temet_thermodynamic_fields_physics() {
         let pth = evaluate_cell_field(VolumeField::Pth, 1e-2, 5e7, 0.5, 500.0, 0.0, 0.0, 0.0);

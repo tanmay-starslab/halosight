@@ -20,7 +20,7 @@ use cgs_core::{
     },
     raycast::SpatialIndex,
     snapshot::GasSnapshot,
-    stretch::{compute_stretch_limits, StretchMode},
+    stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode},
     volume::{
         voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
         MultilevelVolumeRequest, VolumeField, VolumeRequest,
@@ -176,17 +176,33 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
+    let enc = encoding.clone();
+    // Stretch limits and quantization are O(N log N) on up to 256^3 voxels, so they
+    // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
         let cube = voxelize_cube(&loaded.snapshot, &loaded.index, &vreq);
         if let Ok(mut c) = counters.write() {
             c.last_voxelize_ms = Some(cube.elapsed_ms);
             c.total_voxelizations += 1;
         }
-        cube
+        let (z1, z2) = compute_stretch_limits(
+            &cube.data,
+            stretch_mode,
+            Some((cube.min_val, cube.max_val)),
+        );
+        let body = match enc.as_str() {
+            // JSON is metadata only (`data` is skip_serializing), so it needs no body here.
+            "json" => Vec::new(),
+            "u8" if stretch_mode == StretchMode::Manifest => cube.to_u8_quantized(),
+            // Limits are already known; to_u8_stretched would compute them again.
+            "u8" => quantize_with_stretch(&cube.data, stretch_mode, z1, z2, false),
+            _ => cube.to_f32_le_bytes(),
+        };
+        (cube, z1, z2, body)
     })
     .await;
 
-    let cube = match res {
+    let (cube, z1, z2, body) = match res {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -196,12 +212,6 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                 .into_response()
         }
     };
-
-    let (z1, z2) = compute_stretch_limits(
-        &cube.data,
-        stretch_mode,
-        Some((cube.min_val, cube.max_val)),
-    );
 
     if encoding == "json" {
         let mut headers = HeaderMap::new();
@@ -253,18 +263,8 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .map(|v| headers.insert("x-cgs-sb-max", v));
     }
 
-    let body = if encoding == "u8" {
-        headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
-        if stretch_mode == StretchMode::Manifest {
-            cube.to_u8_quantized()
-        } else {
-            let (qbytes, _, _) = cube.to_u8_stretched(stretch_mode, Some((z1, z2)));
-            qbytes
-        }
-    } else {
-        headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
-        cube.to_f32_le_bytes()
-    };
+    let dtype = if encoding == "u8" { "u8" } else { "f32" };
+    headers.insert("x-cgs-dtype", HeaderValue::from_static(dtype));
 
     (StatusCode::OK, headers, body).into_response()
 }
