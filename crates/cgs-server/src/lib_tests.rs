@@ -5376,6 +5376,7 @@ use std::io::Read;
         // Loopback bind: Host must be loopback, Tauri or a CGS_CORS_ORIGINS host.
         for host in [
             "127.0.0.1:8790",
+            "127.0.0.2:8790",
             "localhost:5173",
             "[::1]:8790",
             "tauri.localhost",
@@ -5395,6 +5396,12 @@ use std::io::Read;
         assert!(!is_request_host_origin_allowed(Some("node123.cluster"), Some("null"), false, &[]));
         let dev = Some("http://localhost:5173");
         assert!(is_request_host_origin_allowed(Some("127.0.0.1:8790"), dev, true, &[]));
+        // Opening a non-loopback bind directly needs its origin in CGS_CORS_ORIGINS: an Origin
+        // equal to Host is not trusted on its own, because that is what a rebound page sends.
+        let same = Some("http://labbox:8790");
+        assert!(!is_request_host_origin_allowed(Some("labbox:8790"), same, false, &[]));
+        let listed = parse_cors_origins_env("http://labbox:8790");
+        assert!(is_request_host_origin_allowed(Some("labbox:8790"), same, false, &listed));
     }
 
     #[tokio::test]
@@ -5444,6 +5451,25 @@ use std::io::Read;
         let node = [("host", "node123.cluster:8790")];
         let resp = send("GET", "/api/health", &node).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        // ...but same-origin POSTs from that hostname need it listed in CGS_CORS_ORIGINS.
+        let same = [
+            ("host", "node123.cluster:8790"),
+            ("origin", "http://node123.cluster:8790"),
+        ];
+        let resp = send("POST", "/api/cache/clear", &same).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let listed = build_router_with_cors_origins(
+            state.clone(),
+            vec!["http://node123.cluster:8790".to_string()],
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/cache/clear")
+            .header("host", "node123.cluster:8790")
+            .header("origin", "http://node123.cluster:8790")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(listed.oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
 
     #[test]

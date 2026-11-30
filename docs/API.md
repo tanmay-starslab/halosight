@@ -4,7 +4,7 @@
 
 Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--host` / `--port`).
 
-Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` get `403`, and on a loopback bind so do requests whose `Host` is not `localhost`, `127.0.0.1`, `[::1]`, `tauri.localhost` or a `CGS_CORS_ORIGINS` host (DNS-rebinding guard).
+Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` get `403`, and on a loopback bind so do requests whose `Host` is not a loopback IP, `localhost`, `tauri.localhost` or a `CGS_CORS_ORIGINS` host (DNS-rebinding guard). A browser opening a non-loopback bind (`--host 0.0.0.0`) directly must list that origin in `CGS_CORS_ORIGINS` for POSTs and WebSockets.
 
 ---
 

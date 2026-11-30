@@ -669,7 +669,7 @@ fn authority_host(authority: &str) -> String {
 /// 1. A request carrying an `Origin` header must come from an allowed origin
 ///    ([`is_cors_origin_allowed`]). This blocks cross-site POSTs and `/ws/live` hijacking,
 ///    which CORS alone cannot: CORS hides responses but never stops the request.
-/// 2. On a loopback bind the `Host` header must name a loopback/Tauri host or the host of a
+/// 2. On a loopback bind the `Host` header must name a loopback IP, `localhost`, Tauri or the host of a
 ///    `CGS_CORS_ORIGINS` entry, so a rebound attacker domain cannot reach the API.
 ///    A request without `Host` is let through: browsers always send it, so only
 ///    non-browser clients (CLI, tests) omit it. Non-loopback binds skip rule 2 because
@@ -687,10 +687,15 @@ pub fn is_request_host_origin_allowed(
         return true;
     };
     let host = authority_host(host);
-    matches!(
-        host.as_str(),
-        "localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost"
-    ) || extra_origins.iter().any(|o| {
+    // Any loopback IP literal (127.0.0.0/8, [::1]) is safe: a rebound page carries its own domain.
+    let loopback_ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    loopback_ip
+        || matches!(host.as_str(), "localhost" | "tauri.localhost")
+        || extra_origins.iter().any(|o| {
         let authority = o.split_once("://").map_or(o.as_str(), |(_, rest)| rest);
         authority_host(authority.split('/').next().unwrap_or_default()) == host
     })
