@@ -59,6 +59,7 @@ pub enum SimFormat {
     CgsBinary,
     NumpyNpz,
     Synthetic,
+    Enzo,
 }
 
 impl SimFormat {
@@ -73,6 +74,7 @@ impl SimFormat {
             6 => Self::Ramses,
             7 => Self::CgsBinary,
             8 => Self::NumpyNpz,
+            10 => Self::Enzo,
             _ => Self::Synthetic,
         }
     }
@@ -89,6 +91,7 @@ impl SimFormat {
             Self::CgsBinary => 7,
             Self::NumpyNpz => 8,
             Self::Synthetic => 9,
+            Self::Enzo => 10,
         }
     }
 }
@@ -1990,6 +1993,30 @@ mod tests {
         minimal.apply_eeos_cold_phase();
         let dec_min = GasSnapshot::from_cgs1_bytes(&min_bytes, "min-v3".into()).unwrap();
         assert_eq!(dec_min.len(), minimal.len());
+    }
+
+    #[test]
+    fn test_sim_format_enzo_code_id_and_cgs1_roundtrip() {
+        // Existing code IDs must remain backwards-compatible, while Enzo gets its own ID (10).
+        assert_eq!(SimFormat::AthenaPP.to_code_id(), 5);
+        assert_eq!(SimFormat::from_code_id(5), SimFormat::AthenaPP);
+        assert_eq!(SimFormat::Ramses.to_code_id(), 6);
+        assert_eq!(SimFormat::from_code_id(6), SimFormat::Ramses);
+        assert_eq!(SimFormat::Enzo.to_code_id(), 10);
+        assert_eq!(SimFormat::from_code_id(10), SimFormat::Enzo);
+        assert_ne!(SimFormat::Enzo, SimFormat::AthenaPP);
+
+        let mut enzo_snap = GasSnapshot::generate_synthetic_cgm(32, 42);
+        enzo_snap.meta.format = SimFormat::Enzo;
+        let bytes = enzo_snap.to_cgs1_bytes().unwrap();
+        let decoded = GasSnapshot::from_cgs1_bytes(&bytes, "DD0046".into()).unwrap();
+        assert_eq!(decoded.meta.format, SimFormat::Enzo);
+
+        let mut athena_snap = GasSnapshot::generate_synthetic_cgm(32, 43);
+        athena_snap.meta.format = SimFormat::AthenaPP;
+        let athena_bytes = athena_snap.to_cgs1_bytes().unwrap();
+        let athena_decoded = GasSnapshot::from_cgs1_bytes(&athena_bytes, "rtml".into()).unwrap();
+        assert_eq!(athena_decoded.meta.format, SimFormat::AthenaPP);
     }
 
     #[test]

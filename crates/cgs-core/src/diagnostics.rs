@@ -534,4 +534,19 @@ mod tests {
         assert!(diag.provenance.log10_total_nh_cm2.is_none());
         assert!(diag.provenance.log10_total_nh_reason.is_some());
     }
+
+    #[test]
+    fn test_provenance_labels_enzo_distinct_from_athenapp() {
+        let mut enzo = GasSnapshot::generate_synthetic_cgm(32, 13);
+        enzo.meta.format = crate::snapshot::SimFormat::Enzo;
+        let enzo_diag = flag_sightline_anomalies(&enzo, &[], &[], None, Some(0.0));
+        assert_eq!(enzo_diag.provenance.snapshot_format, "Enzo");
+        assert_ne!(enzo_diag.provenance.snapshot_format, "AthenaPP");
+        assert_ne!(enzo_diag.provenance.snapshot_format, "Athena++");
+
+        let mut athena = GasSnapshot::generate_synthetic_cgm(32, 14);
+        athena.meta.format = crate::snapshot::SimFormat::AthenaPP;
+        let athena_diag = flag_sightline_anomalies(&athena, &[], &[], None, Some(0.0));
+        assert_eq!(athena_diag.provenance.snapshot_format, "AthenaPP");
+    }
 }

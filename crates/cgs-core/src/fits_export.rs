@@ -1134,6 +1134,7 @@ pub const fn fits_simcode_label(fmt: SimFormat) -> &'static str {
         SimFormat::Eagle => "EAGLE",
         SimFormat::AthenaPP => "Athena++",
         SimFormat::Ramses => "RAMSES",
+        SimFormat::Enzo => "Enzo",
         SimFormat::CgsBinary => "CGS1",
         SimFormat::NumpyNpz => "NumPy-NPZ",
         SimFormat::Synthetic => "CGS-Synthetic",
@@ -1608,5 +1609,46 @@ mod tests {
         let mut bad = vec![b' '; FITS_BLOCK_BYTES];
         bad[..3].copy_from_slice(b"END");
         assert!(inspect_fits_header(&bad).is_err());
+    }
+
+    #[test]
+    fn test_fits_simcode_label_enzo_and_athenapp_headers() {
+        assert_eq!(fits_simcode_label(SimFormat::Enzo), "Enzo");
+        assert_eq!(fits_simcode_label(SimFormat::AthenaPP), "Athena++");
+        assert_eq!(fits_simcode_label(SimFormat::Ramses), "RAMSES");
+
+        let enzo_meta = FitsWcsMetadata::physical_kpc_2d(
+            "DD0046",
+            "nH",
+            "cm^-2",
+            fits_simcode_label(SimFormat::Enzo),
+            4,
+            4,
+            50.0,
+            50.0,
+            [0.0, 0.0],
+            ["X-KPC", "Y-KPC"],
+            2.0,
+        );
+        let enzo_fits = write_fits_2d(&[1.0_f32; 16], 4, 4, &enzo_meta).unwrap();
+        let enzo_hdr = inspect_fits_header(&enzo_fits).unwrap();
+        assert_eq!(enzo_hdr.simcode, "Enzo");
+        assert_ne!(enzo_hdr.simcode, "Athena++");
+
+        let athena_meta = FitsWcsMetadata::physical_kpc_3d(
+            "RTML-Athena",
+            "T",
+            "K",
+            fits_simcode_label(SimFormat::AthenaPP),
+            2,
+            2,
+            2,
+            25.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        let athena_fits = write_fits_3d(&[1e4_f32; 8], 2, 2, 2, &athena_meta).unwrap();
+        let athena_hdr = inspect_fits_header(&athena_fits).unwrap();
+        assert_eq!(athena_hdr.simcode, "Athena++");
     }
 }

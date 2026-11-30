@@ -125,7 +125,7 @@ impl DatasetFormat {
             Self::SwiftHdf5 => SimFormat::Eagle,
             Self::Gadget4Arepo => SimFormat::Gadget4,
             Self::RamsesAmr => SimFormat::Ramses,
-            Self::EnzoAmr => SimFormat::AthenaPP,
+            Self::EnzoAmr => SimFormat::Enzo,
             Self::TipsyBinary => SimFormat::GizmoFire,
             Self::ArrowColumnar => SimFormat::CgsBinary,
             Self::AstropyEcsv | Self::TabularCsvTsv | Self::Unknown => SimFormat::Synthetic,
@@ -3800,6 +3800,7 @@ fn parsed_raw_from_snapshot(snap: GasSnapshot, label: &str) -> ParsedRawDataset 
     let format = match snap.meta.format {
         SimFormat::Eagle => DatasetFormat::SwiftHdf5,
         SimFormat::Ramses => DatasetFormat::RamsesAmr,
+        SimFormat::Enzo => DatasetFormat::EnzoAmr,
         _ => DatasetFormat::Gadget4Arepo,
     };
 
@@ -4646,6 +4647,8 @@ mod tests {
         assert_rel_close(snap.temp_k[0] as f64, 65_000.0, 1e-5, "enzo T_K");
         assert_rel_close(snap.metallicity_zsun[0] as f64, 0.15, 1e-5, "enzo Z_sun");
         assert_rel_close(snap.meta.redshift, 2.5, 1e-5, "enzo z");
+        assert_eq!(snap.meta.format, SimFormat::Enzo);
+        assert_eq!(crate::fits_export::fits_simcode_label(snap.meta.format), "Enzo");
     }
 
     #[test]
