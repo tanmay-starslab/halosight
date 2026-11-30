@@ -1,0 +1,140 @@
+"""Unit/thermo regression tests for scripts/hdf5_mmap_bridge.py.
+
+Run: python3 -m pytest scripts/tests/test_hdf5_bridge_units.py   (or plain python3 <this file>)
+"""
+import os
+import sys
+import tempfile
+
+import h5py
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import hdf5_mmap_bridge as br  # noqa: E402
+
+MPC_CM = 3.085678e24
+KPC_CM = 3.085678e21
+T_TRUE = 1.0e4
+
+
+def _u_code(temp_k, mu, unit_vel_cms):
+    return temp_k * br.BOLTZMANN_K_ERG / (br.GAMMA_MINUS_1 * mu * br.PROTON_MASS_G) / unit_vel_cms**2
+
+
+def _write(path, header, params=None, units=None, cosmo=None, pt0=None):
+    with h5py.File(path, "w") as f:
+        g = f.create_group("Header")
+        for k, v in header.items():
+            g.attrs[k] = v
+        for name, attrs in (("Parameters", params), ("Units", units), ("Cosmology", cosmo)):
+            if attrs is not None:
+                grp = f.create_group(name)
+                for k, v in attrs.items():
+                    grp.attrs[k] = v
+        p = f.create_group("PartType0")
+        for k, v in pt0.items():
+            p.create_dataset(k, data=np.asarray(v))
+
+
+def _load(path):
+    meta, arrays, _stars, stats = br.load_parttype0_multifile(path)
+    return meta, arrays, stats
+
+
+def _gas(n=4, coord=0.1, u=None):
+    pt0 = {
+        "Coordinates": np.full((n, 3), coord) + np.arange(n)[:, None] * 1e-3,
+        "Velocities": np.zeros((n, 3)),
+        "Density": np.full(n, 1.0e-6),
+        "Masses": np.full(n, 1e-4),
+        "SmoothingLength": np.full(n, 1e-3),
+    }
+    if u is not None:
+        pt0["InternalEnergy"] = np.full(n, u)
+    return pt0
+
+
+def test_gadget4_units_from_parameters_group():
+    # GADGET-4 writes UnitLength_in_cm to Parameters; a Mpc/h run must not be read as kpc/h.
+    with tempfile.TemporaryDirectory() as d:
+        hdr = {"BoxSize": 1.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 0.6774, "Git_commit": "x"}
+        p_kpc = os.path.join(d, "kpc.hdf5")
+        p_mpc = os.path.join(d, "mpc.hdf5")
+        _write(p_kpc, hdr, params={"UnitLength_in_cm": KPC_CM, "ComovingIntegrationOn": 1}, pt0=_gas())
+        _write(p_mpc, hdr, params={"UnitLength_in_cm": MPC_CM, "ComovingIntegrationOn": 1}, pt0=_gas())
+        with h5py.File(p_mpc) as f:
+            units = br._resolve_units_and_cosmology(f, "Gadget-4")
+            assert units["unit_len_cm"] == MPC_CM
+            assert units["comoving"] is True
+            assert any("UnitMass_in_g" in w for w in units["warnings"])
+            _z, _a, _h, box_mpc, _om, _ol = br._extract_cosmology_and_box(f, "Gadget-4")
+        with h5py.File(p_kpc) as f:
+            _z, _a, _h, box_kpc, _om, _ol = br._extract_cosmology_and_box(f, "Gadget-4")
+        np.testing.assert_allclose(box_mpc / box_kpc, 1000.0, rtol=1e-9)
+        _, arr_kpc, _ = _load(p_kpc)
+        _, arr_mpc, stats = _load(p_mpc)
+        np.testing.assert_allclose(np.ptp(arr_mpc["x_kpc"]) / np.ptp(arr_kpc["x_kpc"]), 1000.0, rtol=1e-3)
+        assert "unit_warnings" in stats
+
+
+def test_isolated_run_has_no_h_or_a_scaling():
+    # ComovingIntegrationOn = 0: coordinates are physical code units even with HubbleParam = 0.7.
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "iso.hdf5")
+        hdr = {"BoxSize": 100.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 0.7,
+               "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43, "UnitVelocity_in_cm_per_s": 1e5}
+        _write(p, hdr, params={"ComovingIntegrationOn": 0, "Git_commit": "x"}, pt0=_gas(coord=10.0))
+        with h5py.File(p) as f:
+            assert br._resolve_units_and_cosmology(f, "Gadget-4")["comoving"] is False
+            _z, _a, _h, box, _om, _ol = br._extract_cosmology_and_box(f, "Gadget-4")
+        np.testing.assert_allclose(box, 100.0, rtol=1e-9)
+        _, arr, stats = _load(p)
+        np.testing.assert_allclose(np.ptp(arr["x_kpc"]), 3e-3, rtol=1e-3)
+        np.testing.assert_allclose(arr["mass_msun"], 1e-4 * 1.989e43 / br.MSUN_G, rtol=1e-5)
+        assert stats["comoving"] is False
+
+
+def test_swift_internal_energy_uses_comoving_a2_and_UL_over_Ut():
+    # SWIFT u has a-scale exponent -3(gamma-1) = -2 and no velocity unit attribute (U_V = U_L/U_t).
+    a = 0.5
+    mu = 4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 1.16)
+    u_phys_code = _u_code(T_TRUE, mu, 1e5)
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "swift.hdf5")
+        _write(
+            p,
+            {"BoxSize": 1.0, "Redshift": 1.0 / a - 1.0, "Time": a},
+            units={"Unit length in cgs (U_L)": MPC_CM, "Unit mass in cgs (U_M)": 1.989e43,
+                   "Unit time in cgs (U_t)": MPC_CM / 1e5},
+            cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 1.0 / a - 1.0},
+            pt0={**{k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas().items()},
+                 "InternalEnergies": np.full(4, u_phys_code * a * a)},
+        )
+        _, arr, _ = _load(p)
+        np.testing.assert_allclose(arr["temp_k"], T_TRUE, rtol=1e-3)
+
+
+def test_per_cell_hydrogen_fraction_from_gfm_metals():
+    # TNG GFM_Metals[:,0] is X_H; n_H and mu must use it rather than 0.76.
+    xh = 0.70
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "tng.hdf5")
+        hdr = {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 1.0, "Omega0": 0.3,
+               "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43, "UnitVelocity_in_cm_per_s": 1e5}
+        metals = np.zeros((4, 10))
+        metals[:, 0] = xh
+        xe = 1.1
+        mu = 4.0 / (1.0 + 3.0 * xh + 4.0 * xh * xe)
+        _write(p, hdr, pt0={**_gas(u=_u_code(T_TRUE, mu, 1e5)), "GFM_Metals": metals,
+                            "ElectronAbundance": np.full(4, xe)})
+        _, arr, _ = _load(p)
+        rho_cgs = 1.0e-6 * 1.989e43 / KPC_CM**3
+        np.testing.assert_allclose(arr["nh_cm3"], rho_cgs * xh / br.PROTON_MASS_G, rtol=1e-4)
+        np.testing.assert_allclose(arr["temp_k"], T_TRUE, rtol=1e-3)
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)
