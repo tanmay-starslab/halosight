@@ -56,6 +56,7 @@ interface SchemaMapping {
   metallicity?: string | null;
   hsml?: string | null;
   x_hi?: string | null;
+  electron_abundance?: string | null;
   bx?: string | null;
   by?: string | null;
   bz?: string | null;

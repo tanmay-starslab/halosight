@@ -704,7 +704,7 @@ pub fn compute_radial_profiles(
                     if !nh.is_finite() || !temp.is_finite() || !mass.is_finite() || mass <= 0.0 {
                         continue;
                     }
-                    let ne = snap.electron_density(i).max(1.0e-16); // loaded n_e (ElectronAbundance) when present
+                    let ne = snap.electron_density(i).max(1.0e-16); // loaded n_e when the bridge filled ne_cm3, else derived (universal path only sets mu)
                     // Cell volume proxy V_i = m_i / rho_i proportional to m_i / n_H
                     let vol = mass / nh;
 
