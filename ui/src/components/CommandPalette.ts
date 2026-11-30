@@ -106,6 +106,7 @@ export interface CommandPaletteActions {
   onSwitchCloudyModel?: (model: 'c17-fg11' | 'c23-fg20') => void;
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
+  onOpenAgentDashboard?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -363,6 +364,15 @@ export class CommandPalette {
       'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
       29,
       () => this.extraActions.onToggleAsk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Agent Dashboard',
+      'AI Science Workspace for tasks, artifacts, Markdown skills, automations, and BYO-AI tools',
+      'agent dashboard ai workspace tasks artifacts skills automations mcp tools byo-ai ollama anthropic openai gemini',
+      29,
+      () => this.extraActions.onOpenAgentDashboard?.(),
     );
     this.pushItem(
       items,

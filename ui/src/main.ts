@@ -3187,6 +3187,17 @@ function bootstrap(): void {
     return { ok: false, error: `Tool '${name}' is not supported in this Cosmic Gas Studio view.` };
   };
 
+  const agentDashboardModal = createLazyModal(
+    'agentDashboard',
+    () => import('./components/AgentDashboardModal'),
+    (m) =>
+      new m.AgentDashboardModal({
+        apiBase: API_BASE,
+        onNotify: (title, sub) => showToast(title, sub),
+      }),
+    lazyModalBase,
+  );
+
   const askDrawer = createLazyModal(
     'askDrawer',
     () => import('./components/AskChatDrawer'),
@@ -3195,6 +3206,9 @@ function bootstrap(): void {
         getContext: getAskContext,
         onNavigate: handleAskNavigate,
         onToolCall: handleAskToolCall,
+        onOpenWorkspace: () => {
+          void agentDashboardModal.open();
+        },
         apiBase: API_BASE,
         onClose: () => {
           header.setAskOpen(false);
@@ -4191,6 +4205,9 @@ function bootstrap(): void {
       onSwitchCloudyModel: switchCloudyIonizationModel,
       onToggleVoronoiSuperres: toggleVoronoiSuperres,
       onToggleAsk: () => toggleAskDrawer(),
+      onOpenAgentDashboard: () => {
+        void agentDashboardModal.open();
+      },
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
@@ -4374,6 +4391,9 @@ function bootstrap(): void {
     onOpenAdaptiveLod: () => openAdaptiveLod(),
     onOpenPerfProfiler: () => openPerfProfiler(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
+    onOpenAgentDashboard: () => {
+      void agentDashboardModal.open();
+    },
   });
 
   modalManager.register({

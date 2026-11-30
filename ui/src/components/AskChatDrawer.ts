@@ -53,6 +53,7 @@ export interface AskChatDrawerOptions {
   getContext: () => AskStudioContext;
   onNavigate?: (action: AskNavigateAction) => void;
   onToolCall?: AskToolHandler;
+  onOpenWorkspace?: () => void;
   onClose?: () => void;
   apiBase?: string;
   fetchImpl?: typeof fetch;
@@ -2230,6 +2231,7 @@ export class AskChatDrawer {
   private readonly getContext: () => AskStudioContext;
   private readonly onNavigate?: (action: AskNavigateAction) => void;
   private readonly onToolCall?: AskToolHandler;
+  private readonly onOpenWorkspace?: () => void;
   private readonly onClose?: () => void;
   private readonly fetchImpl: typeof fetch;
   private readonly apiBase: string | null;
@@ -2281,6 +2283,7 @@ export class AskChatDrawer {
       this.getContext = optionsOrGetContext.getContext;
       this.onNavigate = optionsOrGetContext.onNavigate;
       this.onToolCall = optionsOrGetContext.onToolCall;
+      this.onOpenWorkspace = optionsOrGetContext.onOpenWorkspace;
       this.onClose = optionsOrGetContext.onClose;
       this.apiBase = resolveConfiguredApiBase(optionsOrGetContext.apiBase);
       this.fetchImpl = optionsOrGetContext.fetchImpl ?? ((...args) => fetch(...args));
@@ -2370,6 +2373,20 @@ export class AskChatDrawer {
 
     const actions = document.createElement('div');
     actions.className = 'ask-header-actions';
+
+    if (this.onOpenWorkspace) {
+      const workspaceBtn = document.createElement('button');
+      workspaceBtn.type = 'button';
+      workspaceBtn.className = 'ask-hdr-btn';
+      workspaceBtn.setAttribute('data-ask-workspace', '');
+      workspaceBtn.setAttribute('aria-label', 'Open AI Science Workspace');
+      workspaceBtn.title = 'Open Agent Dashboard (Tasks, Artifacts, Skills, Automations, BYO-AI)';
+      workspaceBtn.textContent = 'Workspace';
+      workspaceBtn.addEventListener('click', () => {
+        this.onOpenWorkspace?.();
+      });
+      actions.append(workspaceBtn);
+    }
 
     this.clearBtnEl = document.createElement('button');
     this.clearBtnEl.type = 'button';
