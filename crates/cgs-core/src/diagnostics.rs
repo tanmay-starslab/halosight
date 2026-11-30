@@ -10,7 +10,7 @@ use crate::ionization::{
 };
 use crate::kinematics::SpectrumKinematics;
 use crate::raycast::RayCellSample;
-use crate::snapshot::{GasSnapshot, EEOS_NH_THRESHOLD_CM3, EEOS_TCOLD_K};
+use crate::snapshot::{GasSnapshot, EEOS_NH_THRESHOLD_CM3, EEOS_SF_NH_FLOOR_CM3, EEOS_TCOLD_K};
 use crate::voigt::IonSpectrum;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -119,6 +119,38 @@ fn is_high_ion(ion: IonId) -> bool {
     )
 }
 
+/// Returns `true` if a ray sample belongs to the Springel & Hernquist (2003) eEOS cold-phase
+/// regime, mirroring [`GasSnapshot::apply_eeos_cold_phase`]:
+/// - Grid/AMR formats (`Ramses`, `Enzo`, `AthenaPP`) never use the SPH/AREPO eEOS.
+/// - When per-cell SFR is present (`snapshot.has_sfr()`), only star-forming cells
+///   (`sfr > 0` and `n_H >= EEOS_SF_NH_FLOOR_CM3`) count as eEOS cells, preventing dense
+///   non-star-forming clouds from being overcounted.
+/// - Without per-cell SFR, cells above `EEOS_NH_THRESHOLD_CM3` (or clamped to `T_cold` with
+///   `n_H >= 0.05 cm^-3` when `eeos_applied`) count as eEOS cells.
+pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: bool) -> bool {
+    if !snapshot.meta.format.uses_eeos() {
+        return false;
+    }
+    let nh = cell.nh_cm3;
+    if !nh.is_finite() || nh <= 0.0 {
+        return false;
+    }
+    if snapshot.has_sfr() {
+        let sfr = snapshot
+            .sfr_msun_yr
+            .get(cell.cell_index)
+            .copied()
+            .unwrap_or(0.0);
+        sfr > 0.0 && nh >= (EEOS_SF_NH_FLOOR_CM3 as f64)
+    } else {
+        nh >= (EEOS_NH_THRESHOLD_CM3 as f64)
+            || (eeos_applied
+                && cell.temp_k.is_finite()
+                && cell.temp_k <= (EEOS_TCOLD_K as f64) + 5.0
+                && nh >= 0.05)
+    }
+}
+
 /// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`.
 pub fn flag_sightline_anomalies(
     snapshot: &GasSnapshot,
@@ -138,7 +170,8 @@ pub fn flag_sightline_anomalies(
     } else {
         "gas-proxy".to_string()
     };
-    let eeos_applied = snapshot.meta.eeos_reconstructed_cells > 0;
+    let format_uses_eeos = snapshot.meta.format.uses_eeos();
+    let eeos_applied = format_uses_eeos && snapshot.meta.eeos_reconstructed_cells > 0;
 
     let mut log_nh_vals = Vec::with_capacity(samples.len());
     let mut log_t_vals = Vec::with_capacity(samples.len());
@@ -160,12 +193,7 @@ pub fn flag_sightline_anomalies(
             let cell_col = nh * dl_cm;
             total_nh_cm2 += cell_col;
 
-            let is_eeos_cell = nh >= (EEOS_NH_THRESHOLD_CM3 as f64)
-                || (eeos_applied
-                    && temp.is_finite()
-                    && temp <= (EEOS_TCOLD_K as f64) + 5.0
-                    && nh >= 0.05);
-            if is_eeos_cell {
+            if is_eeos_cell(snapshot, cell, eeos_applied) {
                 eeos_cells += 1;
                 eeos_nh_cm2 += cell_col;
             }
@@ -199,8 +227,10 @@ pub fn flag_sightline_anomalies(
     let n_cells = samples.len();
     let eeos_sightline_fraction = if n_cells > 0 {
         (eeos_cells as f32) / (n_cells as f32)
-    } else {
+    } else if format_uses_eeos {
         snapshot.meta.eeos_cold_fraction as f32
+    } else {
+        0.0
     };
     let lut_clamped_fraction = if n_cells > 0 {
         (lut_clamped_cells as f32) / (n_cells as f32)
@@ -463,6 +493,8 @@ mod tests {
     #[test]
     fn test_all_six_anomaly_flags_and_provenance() {
         let mut snap = GasSnapshot::generate_synthetic_cgm(200, 7);
+        snap.nh_cm3[0] = 0.25;
+        snap.sfr_msun_yr[0] = 1e-3;
         snap.apply_eeos_cold_phase();
         snap.stars = None; // verify gas-proxy provenance
 
@@ -548,5 +580,79 @@ mod tests {
         athena.meta.format = crate::snapshot::SimFormat::AthenaPP;
         let athena_diag = flag_sightline_anomalies(&athena, &[], &[], None, Some(0.0));
         assert_eq!(athena_diag.provenance.snapshot_format, "AthenaPP");
+    }
+
+    #[test]
+    fn test_is_eeos_cell_respects_format_and_sfr() {
+        let dense_sample = |cell_index: usize, nh_cm3: f64, temp_k: f64| RayCellSample {
+            s_kpc: 5.0,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3,
+            temp_k,
+            z_zsun: 0.5,
+            cell_index,
+            ion_densities: [0.0; NUM_IONS],
+        };
+
+        // 1. Grid/AMR codes never flag dense cells as eEOS cells, even if T <= 1000 K.
+        for fmt in [
+            crate::snapshot::SimFormat::Ramses,
+            crate::snapshot::SimFormat::Enzo,
+            crate::snapshot::SimFormat::AthenaPP,
+        ] {
+            let mut grid = GasSnapshot::generate_synthetic_cgm(4, 31);
+            grid.meta.format = fmt;
+            grid.nh_cm3.copy_from_slice(&[1.0, 0.5, 0.25, 1e-3]);
+            grid.temp_k.copy_from_slice(&[1e6, 1000.0, 500.0, 1e5]);
+            grid.sfr_msun_yr.copy_from_slice(&[0.1, 0.1, 0.0, 0.0]);
+            grid.apply_eeos_cold_phase();
+
+            let s0 = dense_sample(0, 1.0, 1e6);
+            let s1 = dense_sample(1, 0.5, 1000.0);
+            assert!(!is_eeos_cell(&grid, &s0, true), "{fmt:?} hot dense");
+            assert!(!is_eeos_cell(&grid, &s1, true), "{fmt:?} cold dense");
+
+            let diag = flag_sightline_anomalies(&grid, &[s0, s1], &[], None, Some(0.0));
+            assert!(!diag.provenance.eeos_applied, "{fmt:?}");
+            assert_eq!(diag.provenance.eeos_sightline_fraction, 0.0, "{fmt:?}");
+            assert!(
+                !diag
+                    .anomalies
+                    .iter()
+                    .any(|a| a.kind == AnomalyKind::EeosDominated),
+                "{fmt:?} must not emit EeosDominated"
+            );
+        }
+
+        // 2. SPH/AREPO snapshot WITH per-cell SFR must not overcount dense non-SF cells.
+        let mut tng = GasSnapshot::generate_synthetic_cgm(4, 32);
+        tng.meta.format = crate::snapshot::SimFormat::ArepoTng;
+        tng.nh_cm3.copy_from_slice(&[0.5, 0.5, 0.095, 1e-3]);
+        tng.temp_k.copy_from_slice(&[2.0e4, 1000.0, 1.5e4, 1.0e6]);
+        tng.sfr_msun_yr.copy_from_slice(&[0.0, 0.0, 1e-3, 0.0]);
+        tng.apply_eeos_cold_phase();
+
+        let non_sf_warm = dense_sample(0, 0.5, 2.0e4);
+        let non_sf_cold = dense_sample(1, 0.5, 1000.0);
+        let sf_cell = dense_sample(2, 0.095, 1000.0);
+        assert!(!is_eeos_cell(&tng, &non_sf_warm, true));
+        assert!(!is_eeos_cell(&tng, &non_sf_cold, true));
+        assert!(is_eeos_cell(&tng, &sf_cell, true));
+
+        let diag_non_sf =
+            flag_sightline_anomalies(&tng, &[non_sf_warm, non_sf_cold], &[], None, Some(0.0));
+        assert_eq!(diag_non_sf.provenance.eeos_sightline_fraction, 0.0);
+        assert!(
+            !diag_non_sf
+                .anomalies
+                .iter()
+                .any(|a| a.kind == AnomalyKind::EeosDominated)
+        );
+
+        // 3. SPH/AREPO snapshot WITHOUT per-cell SFR falls back to density threshold.
+        tng.sfr_msun_yr.clear();
+        assert!(is_eeos_cell(&tng, &dense_sample(0, 0.25, 1000.0), true));
+        assert!(!is_eeos_cell(&tng, &dense_sample(3, 1e-3, 1.0e6), true));
     }
 }
