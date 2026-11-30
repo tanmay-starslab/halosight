@@ -1,4 +1,5 @@
 import { settingsStore } from '../state/settings';
+import { tooltipSlots } from '../lib/tooltipSlots';
 
 const TOOLTIP_SELECTOR = '[data-tip], [data-tip-title], [data-native-title], [title]';
 const VIEWPORT_MARGIN = 10;
@@ -268,7 +269,9 @@ export class TooltipManager {
       if (
         this.visible &&
         this.activeAnchor &&
-        (changed.has('tooltipShowShortcuts') || changed.has('tooltipShowPhysics'))
+        (changed.has('tooltipShowShortcuts') ||
+          changed.has('tooltipShowDetails') ||
+          changed.has('tooltipShowPhysics'))
       ) {
         this.renderForAnchor(this.activeAnchor);
       }
@@ -375,10 +378,12 @@ export class TooltipManager {
       return;
     }
 
-    const showShortcut = settings.tooltipShowShortcuts && payload.shortcut.length > 0;
-    const showPhysics = settings.tooltipShowPhysics && payload.physics.length > 0;
-    const showTitle = payload.title.length > 0;
-    const showBody = payload.body.length > 0;
+    const {
+      title: showTitle,
+      shortcut: showShortcut,
+      body: showBody,
+      physics: showPhysics,
+    } = tooltipSlots(settings, payload);
 
     if (!showTitle && !showBody && !showPhysics) {
       this.hide();

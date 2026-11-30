@@ -11,6 +11,7 @@ export interface StudioSettings {
   tooltipsEnabled: boolean;
   tooltipDelayMs: TooltipDelayMs;
   tooltipShowShortcuts: boolean;
+  tooltipShowDetails: boolean;
   tooltipShowPhysics: boolean;
   // Appearance & Accessibility
   theme: ThemeMode;
@@ -74,13 +75,14 @@ export function getDefaultSettings(): StudioSettings {
     tooltipsEnabled: true,
     tooltipDelayMs: 350,
     tooltipShowShortcuts: true,
-    tooltipShowPhysics: true,
+    tooltipShowDetails: false,
+    tooltipShowPhysics: false,
     theme: 'dark',
     colorblindSafe: false,
     mathTypography: 'latex',
     uiDensity: 'standard',
     reducedMotion: detectPrefersReducedMotion(),
-    soundEnabled: true,
+    soundEnabled: false,
     defaultScale: 'CGM',
     showPerfFooter: true,
   };
@@ -100,6 +102,9 @@ function readPersistedSettings(): Partial<StudioSettings> {
     }
     if (typeof parsed.tooltipShowShortcuts === 'boolean') {
       out.tooltipShowShortcuts = parsed.tooltipShowShortcuts;
+    }
+    if (typeof parsed.tooltipShowDetails === 'boolean') {
+      out.tooltipShowDetails = parsed.tooltipShowDetails;
     }
     if (typeof parsed.tooltipShowPhysics === 'boolean') {
       out.tooltipShowPhysics = parsed.tooltipShowPhysics;

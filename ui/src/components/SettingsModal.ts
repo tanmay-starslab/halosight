@@ -277,6 +277,21 @@ export class SettingsModal {
 
                 <div class="settings-row">
                   <div class="settings-row-text">
+                    <div class="settings-row-title">Show Descriptions</div>
+                    <div class="settings-row-sub">Add a one-line description under each tooltip title.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="tooltipShowDetails"
+                    aria-label="Show Descriptions in Tooltips"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row">
+                  <div class="settings-row-text">
                     <div class="settings-row-title">Show Physics Equations &amp; Units</div>
                     <div class="settings-row-sub">Include astrophysical definitions, ionization regimes, and physical units in tooltip footers.</div>
                   </div>
@@ -324,8 +339,8 @@ export class SettingsModal {
                     <div class="settings-row-sub">Synced live with the header theme switcher and 3D stage.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Workspace theme">
-                    <button type="button" class="segmented-btn active" data-setting-seg="theme" data-value="dark">Dark Obsidian</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="theme" data-value="light">Light Alabaster</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="theme" data-value="dark">Dark</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="theme" data-value="light">Light</button>
                   </div>
                 </div>
 
@@ -637,7 +652,7 @@ export class SettingsModal {
     this.el.querySelector('[data-action="reset-settings"]')?.addEventListener('click', () => {
       uisfx.play('select');
       settingsStore.reset();
-      this.opts.onNotify?.('Settings restored to defaults', 'Tooltips On, Dark Obsidian, LaTeX Math');
+      this.opts.onNotify?.('Settings restored to defaults', 'Tooltips on, dark theme, LaTeX math');
     });
   }
 
@@ -646,6 +661,7 @@ export class SettingsModal {
     const boolKeys: Array<keyof StudioSettings> = [
       'tooltipsEnabled',
       'tooltipShowShortcuts',
+      'tooltipShowDetails',
       'tooltipShowPhysics',
       'colorblindSafe',
       'reducedMotion',

@@ -41,7 +41,7 @@ class UiSoundEngine {
     } catch {
       // ignore storage errors
     }
-    return true;
+    return false;
   }
 
   private bindLifecycle(): void {
