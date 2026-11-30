@@ -22,6 +22,7 @@ import {
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import { coveringCurveKpc } from '../lib/columnStats';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { lut } from '../engine/colormaps';
 import {
   clearPinnedRef,
@@ -3002,10 +3003,13 @@ export class AnalysisView {
       <div class="analysis-toolbar" data-slot="analysis-bar">
         <div class="analysis-toolbar-row is-primary">
           <div class="analysis-toolbar-group">
-            <div class="segmented" role="group" aria-label="Analysis diagnostic mode">
+            <div class="segmented" role="tablist" aria-label="Analysis diagnostic mode" data-slot="analysis-mode-tablist">
               <button
                 type="button"
                 class="segmented-btn active"
+                role="tab"
+                aria-selected="true"
+                tabindex="0"
                 data-analysis-mode="radial-phase"
                 data-tip-title="Radial Column &amp; T–n_H Phase"
                 data-tip="Plot radial ion column density N_ion(b) alongside the sightline temperature-density phase diagram."
@@ -3014,6 +3018,9 @@ export class AnalysisView {
               <button
                 type="button"
                 class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-analysis-mode="fc-ion"
                 data-tip-title="Covering Fraction &amp; Ion Ratios"
                 data-tip="Compute radial covering fraction f_c(&gt;N_thresh) with Wilson 68% CI and ion-to-ion CIE/PIE diagnostics."
@@ -3022,6 +3029,9 @@ export class AnalysisView {
               <button
                 type="button"
                 class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-analysis-mode="los"
                 data-tip-title="1D Line-of-Sight Gas Profile"
                 data-tip="Inspect density, temperature, metallicity, and Doppler velocity along the 3D ray path s [kpc]."
@@ -3030,6 +3040,9 @@ export class AnalysisView {
               <button
                 type="button"
                 class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-analysis-mode="azimuthal"
                 data-tip-title="Azimuthal CGM Bimodality"
                 data-tip="Compare major-axis disk inflows (Φ ≤ 30°) against minor-axis biconical outflows (Φ ≥ 60°)."
@@ -3038,6 +3051,9 @@ export class AnalysisView {
               <button
                 type="button"
                 class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-analysis-mode="profiles"
                 data-tip-title="3D Thermodynamic Radial Profiles"
                 data-tip="Spherical/sector profiles of electron density, T_sl, entropy K(r), precipitation t_cool/t_ff, and mass flux."
@@ -3046,6 +3062,9 @@ export class AnalysisView {
               <button
                 type="button"
                 class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-analysis-mode="map"
                 data-tip-title="Field Maps"
                 data-tip="Project, slice or max/min-project any gas field from any view."
@@ -3526,9 +3545,10 @@ export class AnalysisView {
     this.mapHostEl.style.display = isMap ? 'flex' : 'none';
     this.mapPanel.setVisible(this.isVisible && isMap);
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
-    });
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]')),
+      (b) => b.dataset.analysisMode === this.analysisMode,
+    );
     this.ionFieldEl.hidden = isLos;
     this.ionFieldEl.style.display = isLos ? 'none' : 'inline-flex';
     this.ionLabelEl.textContent = isFc ? 'Y' : '';
@@ -3619,6 +3639,10 @@ export class AnalysisView {
   }
 
   private bindEvents(): void {
+    bindRovingTablist(
+      this.el.querySelector<HTMLElement>('[data-slot="analysis-mode-tablist"]'),
+      '[data-analysis-mode]',
+    );
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rawMode = btn.dataset.analysisMode;

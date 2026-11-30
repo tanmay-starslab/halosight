@@ -11,6 +11,77 @@ const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
 export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset' | 'zoom-core' | 'wide-halo';
+export type CameraStepCommand =
+  | { kind: 'orbit'; dAzimuthDeg: number; dElevationDeg: number }
+  | { kind: 'pan'; dx: number; dy: number }
+  | { kind: 'zoom'; factor: number };
+
+export const CAMERA_ORBIT_STEP_DEG = 10;
+export const CAMERA_PAN_STEP_FRAC = 0.12;
+export const CAMERA_ZOOM_IN_FACTOR = 0.85;
+export const CAMERA_ZOOM_OUT_FACTOR = 1.18;
+
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  if (
+    typeof el.closest === 'function' &&
+    Boolean(el.closest('input, textarea, select, [contenteditable="true"]'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * WCAG 2.2 SC 2.5.7 (Dragging Movements): map keyboard gestures to discrete
+ * 3D camera orbit, pan, and zoom steps when the 3D viewport is focused.
+ */
+export function resolveViewportCameraKeyStep(ev: {
+  key: string;
+  code?: string;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+}): CameraStepCommand | null {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return null;
+  const { key, code, shiftKey } = ev;
+  if (key === 'ArrowLeft') {
+    return shiftKey
+      ? { kind: 'pan', dx: -CAMERA_PAN_STEP_FRAC, dy: 0 }
+      : { kind: 'orbit', dAzimuthDeg: -CAMERA_ORBIT_STEP_DEG, dElevationDeg: 0 };
+  }
+  if (key === 'ArrowRight') {
+    return shiftKey
+      ? { kind: 'pan', dx: CAMERA_PAN_STEP_FRAC, dy: 0 }
+      : { kind: 'orbit', dAzimuthDeg: CAMERA_ORBIT_STEP_DEG, dElevationDeg: 0 };
+  }
+  if (key === 'ArrowUp') {
+    return shiftKey
+      ? { kind: 'pan', dx: 0, dy: CAMERA_PAN_STEP_FRAC }
+      : { kind: 'orbit', dAzimuthDeg: 0, dElevationDeg: CAMERA_ORBIT_STEP_DEG };
+  }
+  if (key === 'ArrowDown') {
+    return shiftKey
+      ? { kind: 'pan', dx: 0, dy: -CAMERA_PAN_STEP_FRAC }
+      : { kind: 'orbit', dAzimuthDeg: 0, dElevationDeg: -CAMERA_ORBIT_STEP_DEG };
+  }
+  if (key === '+' || key === '=' || code === 'NumpadAdd') {
+    return { kind: 'zoom', factor: CAMERA_ZOOM_IN_FACTOR };
+  }
+  if (key === '-' || key === '_' || code === 'NumpadSubtract') {
+    return { kind: 'zoom', factor: CAMERA_ZOOM_OUT_FACTOR };
+  }
+  return null;
+}
 export type ExplorerLayerId =
   | 'density'
   | 'temperature'
@@ -370,6 +441,7 @@ export class Viewport3D {
   private onSubsetMaskEventBound: (ev: Event) => void;
   private onAdaptiveLodEventBound: (ev: Event) => void;
   private onLocalResEventBound: (ev: Event) => void;
+  private onViewportKeyDownBound: (ev: KeyboardEvent) => void;
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
@@ -377,6 +449,22 @@ export class Viewport3D {
     ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
+    this.el.tabIndex = 0;
+    this.el.setAttribute('role', 'region');
+    this.el.setAttribute(
+      'aria-label',
+      '3D galaxy viewport (Arrow keys orbit, Shift+Arrow pan, + or - zoom)',
+    );
+
+    this.onViewportKeyDownBound = (ev: KeyboardEvent) => {
+      if (ev.isComposing || isEditableKeyboardTarget(ev.target)) return;
+      const step = resolveViewportCameraKeyStep(ev);
+      if (!step) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.stepCamera(step);
+    };
+    this.el.addEventListener('keydown', this.onViewportKeyDownBound);
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
@@ -1279,6 +1367,12 @@ export class Viewport3D {
     this.post({ type: 'cgs:camera-preset', preset });
   }
 
+  stepCamera(step: CameraStepCommand): void {
+    this.syncActivePresetUI(null);
+    if (!this.iframeReady) return;
+    this.post({ type: 'cgs:camera-step', ...step });
+  }
+
   setSpecies(species: string): void {
     const clean = species.trim();
     if (!clean) return;
@@ -1513,6 +1607,7 @@ export class Viewport3D {
     window.removeEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
     window.removeEventListener('cgs:set-adaptive-lod', this.onAdaptiveLodEventBound);
     window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
+    this.el.removeEventListener('keydown', this.onViewportKeyDownBound);
     this.pendingSubsetMask = null;
     this.pendingAdaptiveLod = null;
     this.pendingVelocityHighlight = null;

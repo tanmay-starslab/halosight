@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  handleRovingTablistKeydown,
+  resolveRovingTabIndex,
+  syncRovingTablistState,
+  type TabElementLike,
+} from '../../lib/rovingTablist';
+import {
+  CAMERA_ORBIT_STEP_DEG,
+  CAMERA_PAN_STEP_FRAC,
+  CAMERA_ZOOM_IN_FACTOR,
+  CAMERA_ZOOM_OUT_FACTOR,
+  isEditableKeyboardTarget,
+  resolveViewportCameraKeyStep,
+} from '../Viewport3D';
+
+const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+const repoSrc = (rel: string) => readFileSync(resolve(process.cwd(), '..', rel), 'utf8');
+
+interface MockTab extends TabElementLike {
+  id: string;
+  attrs: Map<string, string>;
+  classes: Set<string>;
+  focused: number;
+  clicked: number;
+}
+
+function makeMockTab(id: string, opts?: { disabled?: boolean; hidden?: boolean }): MockTab {
+  const attrs = new Map<string, string>();
+  const classes = new Set<string>();
+  const tab: MockTab = {
+    id,
+    attrs,
+    classes,
+    tabIndex: -1,
+    disabled: opts?.disabled ?? false,
+    hidden: opts?.hidden ?? false,
+    focused: 0,
+    clicked: 0,
+    classList: {
+      toggle(token: string, force?: boolean): boolean {
+        const next = force === undefined ? !classes.has(token) : force;
+        if (next) classes.add(token);
+        else classes.delete(token);
+        return next;
+      },
+    },
+    setAttribute(name: string, value: string): void {
+      attrs.set(name, value);
+    },
+    focus(): void {
+      tab.focused += 1;
+    },
+    click(): void {
+      tab.clicked += 1;
+    },
+  };
+  return tab;
+}
+
+describe('WCAG 2.2 ARIA tablist roving tabindex', () => {
+  it('resolves horizontal ArrowLeft/ArrowRight/Home/End wrap-around indices', () => {
+    assert.equal(resolveRovingTabIndex(0, 6, 'ArrowRight'), 1);
+    assert.equal(resolveRovingTabIndex(5, 6, 'ArrowRight'), 0);
+    assert.equal(resolveRovingTabIndex(0, 6, 'ArrowLeft'), 5);
+    assert.equal(resolveRovingTabIndex(3, 6, 'ArrowLeft'), 2);
+    assert.equal(resolveRovingTabIndex(4, 6, 'Home'), 0);
+    assert.equal(resolveRovingTabIndex(1, 6, 'End'), 5);
+    assert.equal(resolveRovingTabIndex(1, 6, 'ArrowUp'), null);
+    assert.equal(resolveRovingTabIndex(0, 0, 'ArrowRight'), null);
+  });
+
+  it('synchronizes aria-selected, active class, and roving tabindex across tabs', () => {
+    const tabs = ['radial-phase', 'fc-ion', 'los', 'azimuthal', 'profiles', 'map'].map((id) =>
+      makeMockTab(id),
+    );
+    syncRovingTablistState(tabs, (t) => t.id === 'los');
+
+    for (const tab of tabs) {
+      const expected = tab.id === 'los';
+      assert.equal(tab.classes.has('active'), expected);
+      assert.equal(tab.attrs.get('aria-selected'), String(expected));
+      assert.equal(tab.tabIndex, expected ? 0 : -1);
+      assert.equal(tab.attrs.get('tabindex'), expected ? '0' : '-1');
+    }
+  });
+
+  it('moves focus and activates the target tab on Arrow/Home/End while ignoring modified keys', () => {
+    const tabs = ['spectra', 'detectability', 'analysis'].map((id) => makeMockTab(id));
+    syncRovingTablistState(tabs, (t) => t.id === 'spectra');
+
+    let prevented = 0;
+    let stopped = 0;
+    const mkEv = (key: string, mods?: { altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }) => ({
+      key,
+      ...mods,
+      preventDefault: () => {
+        prevented += 1;
+      },
+      stopPropagation: () => {
+        stopped += 1;
+      },
+    });
+
+    // Alt+ArrowRight must be ignored so workspace shortcuts still work
+    assert.equal(handleRovingTablistKeydown(tabs, tabs[0], mkEv('ArrowRight', { altKey: true })), null);
+    assert.equal(prevented, 0);
+
+    // ArrowRight moves spectra -> detectability
+    assert.equal(handleRovingTablistKeydown(tabs, tabs[0], mkEv('ArrowRight')), 1);
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
+    assert.equal(tabs[1].focused, 1);
+    assert.equal(tabs[1].clicked, 1);
+    assert.equal(tabs[1].tabIndex, 0);
+    assert.equal(tabs[0].tabIndex, -1);
+
+    // End jumps to analysis
+    assert.equal(handleRovingTablistKeydown(tabs, tabs[1], mkEv('End')), 2);
+    assert.equal(tabs[2].attrs.get('aria-selected'), 'true');
+    assert.equal(tabs[2].tabIndex, 0);
+
+    // Home jumps back to spectra
+    assert.equal(handleRovingTablistKeydown(tabs, tabs[2], mkEv('Home')), 0);
+    assert.equal(tabs[0].attrs.get('aria-selected'), 'true');
+    assert.equal(tabs[0].tabIndex, 0);
+  });
+
+  it('wires role=tablist, role=tab, aria-selected, and roving tabindex in AnalysisView and SpectraPane', () => {
+    const analysisSrc = uiSrc('components/AnalysisView.ts');
+    assert.ok(analysisSrc.includes('role="tablist" aria-label="Analysis diagnostic mode"'));
+    assert.ok(analysisSrc.includes('role="tab"'));
+    assert.ok(analysisSrc.includes('bindRovingTablist('));
+    assert.ok(analysisSrc.includes('syncRovingTablistState('));
+
+    const spectraSrc = uiSrc('components/SpectraPane.ts');
+    assert.ok(spectraSrc.includes('role="tablist" aria-label="Spectra view mode"'));
+    assert.ok(spectraSrc.includes('role="tablist" aria-label="Spectra layout mode"'));
+    assert.ok(spectraSrc.includes('bindRovingTablist('));
+    assert.ok(spectraSrc.includes('syncRovingTablistState('));
+  });
+});
+
+describe('WCAG 2.2 SC 2.4.11 Focus Not Obscured sticky-table scroll margins', () => {
+  it('defines scroll-padding-top and scroll-margin-top for all 8 sticky-header tables in studio.css', () => {
+    const css = uiSrc('styles/studio.css');
+    const wrappers = [
+      '.tng-table-wrap',
+      '.ja-table-scroll',
+      '.dmh-table-scroll',
+      '.sub-table-scroll',
+      '.uimp-table-wrap',
+      '.mlps-table-scroll',
+      '.gal-dyn-table-scroll',
+      '.swind-table-scroll',
+    ];
+    for (const cls of wrappers) {
+      assert.ok(css.includes(cls), `missing scroll wrapper ${cls}`);
+    }
+    const tables = [
+      '.tng-results-table',
+      '.ja-phot-table',
+      '.dmh-score-table',
+      '.sub-sat-table',
+      '.uimp-table',
+      '.mlps-table',
+      '.gal-dyn-table',
+      '.swind-table',
+    ];
+    for (const tbl of tables) {
+      assert.ok(css.includes(tbl), `missing sticky table ${tbl}`);
+    }
+    assert.ok(css.includes('scroll-padding-top: 36px;'));
+    assert.ok(css.includes('scroll-margin-top: 36px;'));
+    assert.ok(css.includes('.viewport-root.local3d-viewport-root:focus-visible'));
+  });
+});
+
+describe('WCAG 2.2 SC 2.5.7 non-drag 3D keyboard camera controls', () => {
+  it('maps Arrow keys to orbit, Shift+Arrow to pan, and +/- to zoom while ignoring modifiers', () => {
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: 'ArrowLeft' }), {
+      kind: 'orbit',
+      dAzimuthDeg: -CAMERA_ORBIT_STEP_DEG,
+      dElevationDeg: 0,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: 'ArrowRight' }), {
+      kind: 'orbit',
+      dAzimuthDeg: CAMERA_ORBIT_STEP_DEG,
+      dElevationDeg: 0,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: 'ArrowUp' }), {
+      kind: 'orbit',
+      dAzimuthDeg: 0,
+      dElevationDeg: CAMERA_ORBIT_STEP_DEG,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: 'ArrowDown' }), {
+      kind: 'orbit',
+      dAzimuthDeg: 0,
+      dElevationDeg: -CAMERA_ORBIT_STEP_DEG,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: 'ArrowLeft', shiftKey: true }), {
+      kind: 'pan',
+      dx: -CAMERA_PAN_STEP_FRAC,
+      dy: 0,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: 'ArrowUp', shiftKey: true }), {
+      kind: 'pan',
+      dx: 0,
+      dy: CAMERA_PAN_STEP_FRAC,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: '+' }), {
+      kind: 'zoom',
+      factor: CAMERA_ZOOM_IN_FACTOR,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: '=' }), {
+      kind: 'zoom',
+      factor: CAMERA_ZOOM_IN_FACTOR,
+    });
+    assert.deepEqual(resolveViewportCameraKeyStep({ key: '-' }), {
+      kind: 'zoom',
+      factor: CAMERA_ZOOM_OUT_FACTOR,
+    });
+    assert.equal(resolveViewportCameraKeyStep({ key: 'ArrowLeft', altKey: true }), null);
+    assert.equal(resolveViewportCameraKeyStep({ key: '+', ctrlKey: true }), null);
+    assert.equal(resolveViewportCameraKeyStep({ key: '-', metaKey: true }), null);
+  });
+
+  it('guards against typing inside inputs, textareas, selects, and contentEditable elements', () => {
+    assert.equal(isEditableKeyboardTarget({ tagName: 'INPUT' } as unknown as EventTarget), true);
+    assert.equal(isEditableKeyboardTarget({ tagName: 'textarea' } as unknown as EventTarget), true);
+    assert.equal(isEditableKeyboardTarget({ tagName: 'SELECT' } as unknown as EventTarget), true);
+    assert.equal(
+      isEditableKeyboardTarget({ tagName: 'DIV', isContentEditable: true } as unknown as EventTarget),
+      true,
+    );
+    assert.equal(isEditableKeyboardTarget({ tagName: 'DIV' } as unknown as EventTarget), false);
+    assert.equal(isEditableKeyboardTarget(null), false);
+  });
+
+  it('wires cgs:camera-step bridge in Viewport3D.ts and portals/unified3d/index.html', () => {
+    const vpSrc = uiSrc('components/Viewport3D.ts');
+    assert.ok(vpSrc.includes("type: 'cgs:camera-step'"));
+    assert.ok(vpSrc.includes('this.el.tabIndex = 0;'));
+    assert.ok(!/[\u00b7\u2022]/.test(vpSrc));
+
+    const u3dSrc = repoSrc('portals/unified3d/index.html');
+    assert.ok(u3dSrc.includes('msg.type === "cgs:camera-step"'));
+    assert.ok(u3dSrc.includes('function applyCameraStep(step)'));
+    assert.ok(!/[\u00b7\u2022]/.test(u3dSrc));
+  });
+});
