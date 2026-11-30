@@ -38,10 +38,6 @@ export interface TopHeaderActions {
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
   onOpenFigureComposer?: () => void;
-  onApplyWorkspacePreset?: (presetId: string) => void;
-  onSaveWorkspacePreset?: () => void;
-  onUndo?: () => void;
-  onRedo?: () => void;
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
@@ -323,14 +319,6 @@ export class TopHeader {
                 <button class="menu-option" role="menuitem" data-cmd="open-scaling-explorer"><span>Scaling Relations</span></button>
                 <button class="menu-option" role="menuitem" data-cmd="open-ifu-viewer"><span>IFU Viewer</span></button>
                 <button class="menu-option" role="menuitem" data-cmd="open-frb-tomography"><span>FRB Tomography</span></button>
-              </div>
-              <div class="menu-divider"></div>
-              <div role="group" aria-label="Data and compute">
-                <div class="menu-cat-head" aria-hidden="true">Data &amp; compute</div>
-                <button class="menu-option" role="menuitem" data-cmd="open-universal-importer"><span>Universal Importer</span></button>
-                <button class="menu-option" role="menuitem" data-cmd="open-remote-compute"><span>Remote Compute</span></button>
-                <button class="menu-option" role="menuitem" data-cmd="open-project-bundler"><span>Project Bundler</span></button>
-                <button class="menu-option" role="menuitem" data-cmd="open-figure-composer"><span>Figure Composer</span></button>
               </div>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-palette">
