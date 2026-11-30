@@ -19,11 +19,10 @@ it('header right side stays small', () => {
   }
 });
 
-it('labs menu is a short list that ends with the searchable launcher', () => {
+it('labs button opens the dedicated Labs Hub window with no stale counts', () => {
   const header = src('components/TopHeader.ts');
-  const labs = header.match(/menu-lab-opt/g) ?? [];
-  assert.ok(labs.length <= 16, `labs menu has ${labs.length} entries`);
-  assert.match(header, /data-cmd="open-palette">\s*<span class="menu-opt-lead">.*More labs/);
+  assert.match(header, /data-cmd="open-labs-hub"[\s\S]*?>Labs<\/button>/);
+  assert.ok(!header.includes('menu-dropdown-labs'), 'legacy labs dropdown still rendered in TopHeader');
   assert.ok(!/\b19 labs\b|\b901\b/.test(header), 'stale catalogue counts in header copy');
 });
 

@@ -90,6 +90,15 @@ function isFavoritesFilter(value: string): boolean {
   return value === SAVED_SUITE_FILTER || value === FAVORITES_DATA_SUITE;
 }
 
+export interface ScaleRailActions {
+  onOpenLabsHub?: () => void;
+  onOpenVoigtLab?: () => void;
+  onOpenIonZoom?: () => void;
+  onOpenBlindFinder?: () => void;
+  onOpenMultiSimCompare?: () => void;
+  onOpenRemoteCompute?: () => void;
+}
+
 export class ScaleRail {
   readonly el: HTMLElement;
   private atlasCountEl!: HTMLElement;
@@ -110,7 +119,7 @@ export class ScaleRail {
   private lastScale: ScaleId | null = null;
   private pendingFocusObjectId: string | null = null;
 
-  constructor() {
+  constructor(private readonly actions: ScaleRailActions = {}) {
     this.favorites = readSavedFavorites();
     this.el = document.createElement('aside');
     this.el.className = 'scale-rail';
@@ -158,20 +167,6 @@ export class ScaleRail {
           aria-label="Toggle Object Sidebar"
         >
           ${iconSvg('chevron-left', 14)}
-        </button>
-      </div>
-
-      <div class="rail-top-actions rail-hide-collapsed">
-        <button
-          type="button"
-          class="rail-local-hdf5-btn"
-          data-action="open-hdf5"
-          data-tip-title="Open Local Simulation or TNG Cutout"
-          data-tip="Load HDF5 snapshots, multi-file snapdirs, FITS 3D cubes, NPZ volumes, or fetch via IllustrisTNG API."
-          data-tip-shortcut="⌘O"
-          data-tip-placement="right"
-        >
-          Open Simulation…
         </button>
       </div>
 
@@ -232,6 +227,79 @@ export class ScaleRail {
 
         <div class="rail-object-list" data-slot="object-list" role="listbox" aria-label="Catalog objects"></div>
       </div>
+
+      <section class="rail-quick-shortcuts rail-hide-collapsed" aria-label="Quick Shortcuts">
+        <div class="rail-shortcuts-head">Quick Shortcuts</div>
+        <div class="rail-shortcuts-grid">
+          <button
+            type="button"
+            class="rail-shortcut-btn rail-shortcut-primary"
+            data-shortcut="labs-hub"
+            data-tip-title="All Labs"
+            data-tip="Open the full Labs Hub window."
+            data-tip-shortcut="⌘⇧L"
+            data-tip-placement="right"
+          >
+            ${iconSvg('ifu-cube', 13, 'rail-shortcut-icon')}
+            <span>All Labs</span>
+          </button>
+          <button
+            type="button"
+            class="rail-shortcut-btn"
+            data-shortcut="voigt-lab"
+            data-tip-title="Voigt & AOD"
+            data-tip="Fit multi-component Voigt profiles and apparent optical depth."
+            data-tip-placement="right"
+          >
+            ${iconSvg('explainer', 13, 'rail-shortcut-icon')}
+            <span>Voigt &amp; AOD</span>
+          </button>
+          <button
+            type="button"
+            class="rail-shortcut-btn"
+            data-shortcut="ion-zoom"
+            data-tip-title="Ion Zoom"
+            data-tip="Inspect single-ion velocity profiles, LSF, and S/N."
+            data-tip-placement="right"
+          >
+            ${iconSvg('search', 13, 'rail-shortcut-icon')}
+            <span>Ion Zoom</span>
+          </button>
+          <button
+            type="button"
+            class="rail-shortcut-btn"
+            data-shortcut="blind-finder"
+            data-tip-title="Blind Line Finder"
+            data-tip="Detect absorption doublets and redshift systems automatically."
+            data-tip-placement="right"
+          >
+            ${iconSvg('scatter', 13, 'rail-shortcut-icon')}
+            <span>Blind Finder</span>
+          </button>
+          <button
+            type="button"
+            class="rail-shortcut-btn"
+            data-shortcut="multisim-compare"
+            data-tip-title="Multi-Sim Compare"
+            data-tip="Compare TNG50, FIRE-2, SIMBA, and EAGLE CGM profiles."
+            data-tip-placement="right"
+          >
+            ${iconSvg('compare', 13, 'rail-shortcut-icon')}
+            <span>Multi-Sim</span>
+          </button>
+          <button
+            type="button"
+            class="rail-shortcut-btn"
+            data-shortcut="remote-compute"
+            data-tip-title="Remote Compute (HPC)"
+            data-tip="Connect SSH clusters and submit Slurm, PBS, or LSF jobs."
+            data-tip-placement="right"
+          >
+            ${iconSvg('server-cluster', 13, 'rail-shortcut-icon')}
+            <span>Remote HPC</span>
+          </button>
+        </div>
+      </section>
     `;
 
     this.atlasCountEl = this.el.querySelector('[data-slot="atlas-count"]')!;
@@ -284,9 +352,30 @@ export class ScaleRail {
       store.patch({ suiteFilter: nextFilter });
     });
 
-    this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      store.patch({ hdf5ModalOpen: true });
+    this.el.querySelectorAll<HTMLButtonElement>('[data-shortcut]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('popover-open');
+        switch (btn.dataset.shortcut) {
+          case 'labs-hub':
+            this.actions.onOpenLabsHub?.();
+            break;
+          case 'voigt-lab':
+            this.actions.onOpenVoigtLab?.();
+            break;
+          case 'ion-zoom':
+            this.actions.onOpenIonZoom?.();
+            break;
+          case 'blind-finder':
+            this.actions.onOpenBlindFinder?.();
+            break;
+          case 'multisim-compare':
+            this.actions.onOpenMultiSimCompare?.();
+            break;
+          case 'remote-compute':
+            this.actions.onOpenRemoteCompute?.();
+            break;
+        }
+      });
     });
   }
 
