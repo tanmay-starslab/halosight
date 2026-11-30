@@ -232,8 +232,9 @@ void main() {
     if (s == 0 || s == 4) { if (mk.y <= ta || mk.x >= ta + tl) continue;
       k0 = max(0, int(floor((mk.x - ta) / h - jit))); n = min(n, int(ceil((mk.y - ta) / h - jit)) + 1); }
     int lm = lg >= 0 ? lg : ls; float lfloor = tfMode ? uTFWin.x : uWin.x;
-    /* macroExit decodes the max code as the highest value, so it needs an increasing code-to-value map */
-    bool skipOk = uMacN > 0 && uGasRange.y > uGasRange.x && uMode == 1 && !velMode && lm >= 0 && cg < 0 && cs < 0 && (lg < 0 || hv(gHave, lg) >= 0.999)
+    /* macroExit decodes the max code as the highest value, so bound gas needs an increasing code-to-value map */
+    bool skipOk = uMacN > 0 && uMode == 1 && !velMode && lm >= 0 && cg < 0 && cs < 0
+      && (lg < 0 || (hv(gHave, lg) >= 0.999 && uGasRange.y > uGasRange.x))
       && (ls < 0 || (ls == lm && hv(uStarHave, ls) >= 0.999));
     for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096) break; it++;
