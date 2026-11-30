@@ -13577,6 +13577,20 @@ html[data-font-scale='120'] {
   color: var(--text-muted);
 }
 
+.settings-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-detected-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .settings-preview-card {
   display: flex;
   align-items: center;

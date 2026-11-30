@@ -42,12 +42,20 @@ pub const MAX_AUTOMATIONS: usize = 200;
 pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SKILL_BYTES: usize = 256 * 1024;
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_OLLAMA_TAGS_BYTES: usize = 256 * 1024;
+pub const MAX_OPENROUTER_EXCHANGE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_PROXY_TIMEOUT_SECS: u64 = 45;
+pub const OLLAMA_PROBE_TIMEOUT_MS: u64 = 800;
 
 const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 const DEFAULT_GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const DEFAULT_OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+const DEFAULT_OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
+pub const OPENROUTER_AUTH_KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
+
+const ALLOWED_LOCAL_CLIS: [&str; 4] = ["claude", "codex", "gemini", "ollama"];
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -669,6 +677,7 @@ pub enum AiProvider {
     Anthropic,
     Openai,
     Gemini,
+    Openrouter,
     Ollama,
     OpenaiCompatible,
 }
@@ -696,6 +705,10 @@ pub struct AiProxyRequest {
     pub endpoint_url: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// When true and `api_key` is omitted, resolve the matching server-side environment
+    /// variable without ever logging or returning the secret to the caller.
+    #[serde(default)]
+    pub use_server_env: bool,
     #[serde(default)]
     pub system: Option<String>,
     pub messages: Vec<ProxyMessage>,
@@ -713,6 +726,7 @@ impl fmt::Debug for AiProxyRequest {
             .field("model", &self.model)
             .field("endpoint_url", &self.endpoint_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("use_server_env", &self.use_server_env)
             .field("message_count", &self.messages.len())
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
@@ -766,6 +780,7 @@ pub fn resolve_and_validate_proxy_url(
             }
             format!("{DEFAULT_GEMINI_BASE}/{clean_model}:generateContent")
         }
+        AiProvider::Openrouter => DEFAULT_OPENROUTER_ENDPOINT.to_string(),
         AiProvider::Ollama | AiProvider::OpenaiCompatible => DEFAULT_OLLAMA_ENDPOINT.to_string(),
     };
 
@@ -812,6 +827,11 @@ pub fn resolve_and_validate_proxy_url(
                 );
             }
         }
+        AiProvider::Openrouter => {
+            if scheme != "https" || host != "openrouter.ai" {
+                return Err("OpenRouter proxy only permits https://openrouter.ai".into());
+            }
+        }
         AiProvider::Ollama | AiProvider::OpenaiCompatible => {
             if (scheme != "http" && scheme != "https") || !is_loopback_host(&host) {
                 return Err(
@@ -839,7 +859,10 @@ fn extract_provider_content(provider: AiProvider, body: &Value) -> (String, Opti
                 .unwrap_or_default();
             (text, body.get("usage").cloned())
         }
-        AiProvider::Openai | AiProvider::Ollama | AiProvider::OpenaiCompatible => {
+        AiProvider::Openai
+        | AiProvider::Openrouter
+        | AiProvider::Ollama
+        | AiProvider::OpenaiCompatible => {
             let text = body
                 .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
@@ -867,6 +890,204 @@ fn extract_provider_content(provider: AiProvider, body: &Value) -> (String, Opti
 }
 
 // ============================================================================
+// Zero-Friction AI Auth: Local Provider Detection & OpenRouter OAuth PKCE
+// ============================================================================
+
+/// Strictly boolean presence flags for server-side environment keys.
+/// SECURITY INVARIANT: Raw secret values MUST NEVER be serialized or returned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedEnvKeys {
+    pub anthropic: bool,
+    pub openai: bool,
+    pub gemini: bool,
+    pub openrouter: bool,
+    pub tng: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedLocalCli {
+    pub id: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedOllamaStatus {
+    pub reachable: bool,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedAiProvidersResponse {
+    pub source: &'static str,
+    pub env_keys: DetectedEnvKeys,
+    pub local_clis: Vec<DetectedLocalCli>,
+    pub ollama: DetectedOllamaStatus,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OpenRouterPkceExchangeRequest {
+    pub code: String,
+    pub code_verifier: String,
+    #[serde(default)]
+    pub code_challenge_method: Option<String>,
+}
+
+/// Privacy invariant: NEVER expose OAuth `code` or `code_verifier` in Debug logs.
+impl fmt::Debug for OpenRouterPkceExchangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenRouterPkceExchangeRequest")
+            .field("code", &"[REDACTED]")
+            .field("code_verifier", &"[REDACTED]")
+            .field("code_challenge_method", &self.code_challenge_method)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OpenRouterPkceExchangeResponse {
+    pub key: String,
+    pub provider: &'static str,
+    pub source: &'static str,
+}
+
+/// Privacy invariant: NEVER expose returned OpenRouter API key in Debug logs.
+impl fmt::Debug for OpenRouterPkceExchangeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenRouterPkceExchangeResponse")
+            .field("key", &"[REDACTED]")
+            .field("provider", &self.provider)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// Validate an OpenRouter OAuth PKCE authorization code.
+pub fn validate_pkce_code(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("OAuth authorization code must be 1 to 512 characters".into());
+    }
+    if !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err("OAuth authorization code contains invalid characters".into());
+    }
+    Ok(trimmed)
+}
+
+/// Validate an RFC 7636 PKCE `code_verifier` (43 to 128 unreserved URI characters).
+pub fn validate_pkce_verifier(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 43 || trimmed.len() > 128 {
+        return Err("PKCE code_verifier must be 43 to 128 characters (RFC 7636)".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err("PKCE code_verifier contains disallowed characters (RFC 7636)".into());
+    }
+    Ok(trimmed)
+}
+
+/// Strictly allowlist `https://openrouter.ai/api/v1/auth/keys` for PKCE exchange
+/// (with loopback permitted only when `allow_loopback_for_tests` is enabled in tests).
+pub fn validate_openrouter_exchange_url(
+    raw: &str,
+    allow_loopback_for_tests: bool,
+) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| "Invalid OpenRouter exchange URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("OpenRouter exchange URL must not contain embedded credentials".into());
+    }
+    if parsed.fragment().is_some() || parsed.query().is_some() {
+        return Err("OpenRouter exchange URL must not contain query or fragment".into());
+    }
+    let scheme = parsed.scheme();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "OpenRouter exchange URL missing host".to_string())?
+        .to_ascii_lowercase();
+
+    if allow_loopback_for_tests
+        && (scheme == "http" || scheme == "https")
+        && is_loopback_host(&host)
+    {
+        return Ok(parsed);
+    }
+
+    if scheme == "https" && host == "openrouter.ai" && parsed.path() == "/api/v1/auth/keys" {
+        return Ok(parsed);
+    }
+
+    Err("OpenRouter PKCE exchange only permits https://openrouter.ai/api/v1/auth/keys".into())
+}
+
+fn is_executable_file(path: &FsPath) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Pure filesystem PATH lookup for strictly allowlisted CLI binary names.
+/// Never spawns subprocesses or executes arbitrary commands.
+fn find_cli_on_path(binary: &str, path_os: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_os) = path_os else {
+        return false;
+    };
+    for dir in std::env::split_paths(path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if is_executable_file(&dir.join(format!("{binary}.{ext}"))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_local_clis_blocking() -> Vec<DetectedLocalCli> {
+    let path_env = std::env::var_os("PATH");
+    ALLOWED_LOCAL_CLIS
+        .iter()
+        .map(|&id| DetectedLocalCli {
+            id: id.to_string(),
+            available: find_cli_on_path(id, path_env.as_deref()),
+        })
+        .collect()
+}
+
+fn env_var_name_for_provider(provider: AiProvider) -> Option<&'static str> {
+    match provider {
+        AiProvider::Anthropic => Some("ANTHROPIC_API_KEY"),
+        AiProvider::Openai => Some("OPENAI_API_KEY"),
+        AiProvider::Gemini => Some("GEMINI_API_KEY"),
+        AiProvider::Openrouter => Some("OPENROUTER_API_KEY"),
+        AiProvider::Ollama | AiProvider::OpenaiCompatible => None,
+    }
+}
+
+// ============================================================================
 // Workspace State
 // ============================================================================
 
@@ -883,9 +1104,13 @@ struct AiWorkspaceInner {
     automations: RwLock<Vec<AiAutomation>>,
     skills_dir: PathBuf,
     proxy_client: reqwest::Client,
+    loopback_probe_client: reqwest::Client,
     proxy_timeout: Duration,
     proxy_max_bytes: usize,
     allow_loopback_for_all: bool,
+    ollama_tags_url: String,
+    openrouter_exchange_url: String,
+    env_override: Option<HashMap<String, String>>,
 }
 
 impl Default for AiWorkspaceState {
@@ -903,33 +1128,11 @@ impl AiWorkspaceState {
             .timeout(proxy_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-
-        Self {
-            inner: Arc::new(AiWorkspaceInner {
-                next_id: AtomicU64::new(1),
-                tasks: RwLock::new(Vec::new()),
-                cancel_flags: RwLock::new(HashMap::new()),
-                artifacts: RwLock::new(Vec::new()),
-                automations: RwLock::new(starter_automations()),
-                skills_dir,
-                proxy_client,
-                proxy_timeout,
-                proxy_max_bytes: MAX_PROXY_RESPONSE_BYTES,
-                allow_loopback_for_all: false,
-            }),
-        }
-    }
-
-    pub fn with_proxy_test_config(
-        skills_dir: PathBuf,
-        timeout: Duration,
-        max_bytes: usize,
-        allow_loopback_for_all: bool,
-    ) -> Self {
-        let proxy_client = reqwest::Client::builder()
-            .user_agent("cosmic-gas-studio-test")
+        let loopback_probe_client = reqwest::Client::builder()
+            .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
+            .timeout(Duration::from_millis(OLLAMA_PROBE_TIMEOUT_MS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -942,11 +1145,88 @@ impl AiWorkspaceState {
                 automations: RwLock::new(starter_automations()),
                 skills_dir,
                 proxy_client,
+                loopback_probe_client,
+                proxy_timeout,
+                proxy_max_bytes: MAX_PROXY_RESPONSE_BYTES,
+                allow_loopback_for_all: false,
+                ollama_tags_url: DEFAULT_OLLAMA_TAGS_URL.to_string(),
+                openrouter_exchange_url: OPENROUTER_AUTH_KEYS_URL.to_string(),
+                env_override: None,
+            }),
+        }
+    }
+
+    pub fn with_proxy_test_config(
+        skills_dir: PathBuf,
+        timeout: Duration,
+        max_bytes: usize,
+        allow_loopback_for_all: bool,
+    ) -> Self {
+        Self::with_auth_test_config(
+            skills_dir,
+            timeout,
+            max_bytes,
+            allow_loopback_for_all,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            None,
+        )
+    }
+
+    pub fn with_auth_test_config(
+        skills_dir: PathBuf,
+        timeout: Duration,
+        max_bytes: usize,
+        allow_loopback_for_all: bool,
+        ollama_tags_url: String,
+        openrouter_exchange_url: String,
+        env_override: Option<HashMap<String, String>>,
+    ) -> Self {
+        let proxy_client = reqwest::Client::builder()
+            .user_agent("cosmic-gas-studio-test")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let loopback_probe_client = reqwest::Client::builder()
+            .user_agent("cosmic-gas-studio-test")
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(OLLAMA_PROBE_TIMEOUT_MS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            inner: Arc::new(AiWorkspaceInner {
+                next_id: AtomicU64::new(1),
+                tasks: RwLock::new(Vec::new()),
+                cancel_flags: RwLock::new(HashMap::new()),
+                artifacts: RwLock::new(Vec::new()),
+                automations: RwLock::new(starter_automations()),
+                skills_dir,
+                proxy_client,
+                loopback_probe_client,
                 proxy_timeout: timeout,
                 proxy_max_bytes: max_bytes,
                 allow_loopback_for_all,
+                ollama_tags_url,
+                openrouter_exchange_url,
+                env_override,
             }),
         }
+    }
+
+    fn read_env_secret(&self, var_name: &str) -> Option<String> {
+        let raw = if let Some(map) = &self.inner.env_override {
+            map.get(var_name).cloned()
+        } else {
+            std::env::var(var_name).ok()
+        };
+        raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
+    fn has_env_key(&self, var_name: &str) -> bool {
+        self.read_env_secret(var_name).is_some()
     }
 
     fn alloc_id(&self, prefix: &str) -> String {
@@ -1366,6 +1646,266 @@ pub async fn automations_post_handler(
     (StatusCode::CREATED, Json(json!({ "automation": automation }))).into_response()
 }
 
+/// `GET /api/ai/providers/detect`
+///
+/// Read-only, non-blocking detection of local zero-friction AI auth methods:
+/// - Server-side environment variable presence (`source: "env"`, booleans only — NEVER raw secrets)
+/// - Strictly allowlisted local CLI agents on `PATH` (`tokio::task::spawn_blocking`)
+/// - Local Ollama loopback probe (`http://127.0.0.1:11434/api/tags`, bounded 800ms timeout)
+pub async fn providers_detect_handler(State(state): State<AppState>) -> Response {
+    let env_keys = DetectedEnvKeys {
+        anthropic: state.ai_workspace.has_env_key("ANTHROPIC_API_KEY"),
+        openai: state.ai_workspace.has_env_key("OPENAI_API_KEY"),
+        gemini: state.ai_workspace.has_env_key("GEMINI_API_KEY"),
+        openrouter: state.ai_workspace.has_env_key("OPENROUTER_API_KEY"),
+        tng: state.ai_workspace.has_env_key("TNG_API_KEY"),
+    };
+
+    let cli_task = tokio::task::spawn_blocking(detect_local_clis_blocking);
+    let ollama_fut = probe_local_ollama(
+        &state.ai_workspace.inner.loopback_probe_client,
+        &state.ai_workspace.inner.ollama_tags_url,
+    );
+
+    let (cli_res, ollama) = tokio::join!(cli_task, ollama_fut);
+    let local_clis = cli_res.unwrap_or_else(|_| {
+        ALLOWED_LOCAL_CLIS
+            .iter()
+            .map(|&id| DetectedLocalCli {
+                id: id.to_string(),
+                available: false,
+            })
+            .collect()
+    });
+
+    Json(DetectedAiProvidersResponse {
+        source: "env",
+        env_keys,
+        local_clis,
+        ollama,
+    })
+    .into_response()
+}
+
+async fn probe_local_ollama(client: &reqwest::Client, tags_url: &str) -> DetectedOllamaStatus {
+    let Ok(parsed) = reqwest::Url::parse(tags_url) else {
+        return DetectedOllamaStatus {
+            reachable: false,
+            models: Vec::new(),
+        };
+    };
+    let Some(host) = parsed.host_str() else {
+        return DetectedOllamaStatus {
+            reachable: false,
+            models: Vec::new(),
+        };
+    };
+    if (parsed.scheme() != "http" && parsed.scheme() != "https") || !is_loopback_host(host) {
+        return DetectedOllamaStatus {
+            reachable: false,
+            models: Vec::new(),
+        };
+    }
+
+    let timeout = Duration::from_millis(OLLAMA_PROBE_TIMEOUT_MS);
+    let resp = match tokio::time::timeout(timeout, client.get(parsed).timeout(timeout).send()).await
+    {
+        Ok(Ok(r)) if r.status().is_success() => r,
+        _ => {
+            return DetectedOllamaStatus {
+                reachable: false,
+                models: Vec::new(),
+            };
+        }
+    };
+
+    let mut resp = resp;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(timeout, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_OLLAMA_TAGS_BYTES {
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            _ => {
+                return DetectedOllamaStatus {
+                    reachable: false,
+                    models: Vec::new(),
+                };
+            }
+        }
+    }
+
+    let models = serde_json::from_slice::<Value>(&buf)
+        .ok()
+        .and_then(|v| v.get("models").and_then(|m| m.as_array()).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|item| {
+                    item.get("name")
+                        .and_then(|n| n.as_str())
+                        .or_else(|| item.get("model").and_then(|n| n.as_str()))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .take(100)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    DetectedOllamaStatus {
+        reachable: true,
+        models,
+    }
+}
+
+/// `POST /api/ai/oauth/openrouter/exchange`
+///
+/// Exchanges an RFC 7636 PKCE authorization `code` + `code_verifier` against the strictly
+/// allowlisted `https://openrouter.ai/api/v1/auth/keys` endpoint with `Policy::none()` redirects.
+/// NEVER logs the authorization code, verifier, or returned API key.
+pub async fn openrouter_pkce_exchange_handler(
+    State(state): State<AppState>,
+    Json(req): Json<OpenRouterPkceExchangeRequest>,
+) -> Response {
+    let code = match validate_pkce_code(&req.code) {
+        Ok(c) => c,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let code_verifier = match validate_pkce_verifier(&req.code_verifier) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let method = req
+        .code_challenge_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("S256");
+    if method != "S256" {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "OpenRouter PKCE exchange requires code_challenge_method 'S256'",
+        );
+    }
+
+    let url = match validate_openrouter_exchange_url(
+        &state.ai_workspace.inner.openrouter_exchange_url,
+        state.ai_workspace.inner.allow_loopback_for_all,
+    ) {
+        Ok(u) => u,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let payload = json!({
+        "code": code,
+        "code_verifier": code_verifier,
+        "code_challenge_method": "S256",
+    });
+
+    let mut upstream = match state
+        .ai_workspace
+        .inner
+        .proxy_client
+        .post(url)
+        .timeout(state.ai_workspace.inner.proxy_timeout)
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            let status = if err.is_timeout() {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            tracing::warn!(
+                timeout = err.is_timeout(),
+                "ai_workspace openrouter pkce exchange request failed"
+            );
+            return json_error(
+                status,
+                if err.is_timeout() {
+                    "OpenRouter OAuth exchange timed out"
+                } else {
+                    "Failed to reach OpenRouter OAuth exchange endpoint"
+                },
+            );
+        }
+    };
+
+    let status = upstream.status();
+    if status.is_redirection() {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            "OpenRouter OAuth exchange refused redirect response",
+        );
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_OPENROUTER_EXCHANGE_BYTES {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "OpenRouter OAuth exchange response exceeded size limit",
+                    );
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "OpenRouter OAuth exchange stream interrupted",
+                );
+            }
+        }
+    }
+
+    if !status.is_success() {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("OpenRouter OAuth exchange returned HTTP {}", status.as_u16()),
+        );
+    }
+
+    let parsed: Value = match serde_json::from_slice(&buf) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "OpenRouter OAuth exchange returned invalid JSON",
+            );
+        }
+    };
+
+    let Some(key) = parsed
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            "OpenRouter OAuth exchange response missing API key",
+        );
+    };
+
+    Json(OpenRouterPkceExchangeResponse {
+        key: key.to_string(),
+        provider: "openrouter",
+        source: "oauth_pkce",
+    })
+    .into_response()
+}
+
 /// `POST /api/ai/proxy`
 pub async fn proxy_post_handler(
     State(state): State<AppState>,
@@ -1389,15 +1929,39 @@ pub async fn proxy_post_handler(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
 
-    let api_key = req
+    let req_api_key = req
         .api_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let resolved_api_key: Option<String> = if req_api_key.is_some() {
+        req_api_key
+    } else if req.use_server_env {
+        match env_var_name_for_provider(req.provider) {
+            Some(var_name) => match state.ai_workspace.read_env_secret(var_name) {
+                Some(secret) => Some(secret),
+                None => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Server environment API key is not configured for this provider",
+                    );
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let api_key = resolved_api_key.as_deref();
 
     let requires_key = matches!(
         req.provider,
-        AiProvider::Anthropic | AiProvider::Openai | AiProvider::Gemini
+        AiProvider::Anthropic
+            | AiProvider::Openai
+            | AiProvider::Gemini
+            | AiProvider::Openrouter
     ) && !state.ai_workspace.inner.allow_loopback_for_all;
     if requires_key && api_key.is_none() {
         return json_error(
@@ -1439,7 +2003,10 @@ pub async fn proxy_post_handler(
             }
             body
         }
-        AiProvider::Openai | AiProvider::Ollama | AiProvider::OpenaiCompatible => {
+        AiProvider::Openai
+        | AiProvider::Openrouter
+        | AiProvider::Ollama
+        | AiProvider::OpenaiCompatible => {
             if let Some(key) = api_key {
                 builder = builder.bearer_auth(key);
             }
@@ -1952,6 +2519,7 @@ mod tests {
             model: "claude-sonnet-4-5".into(),
             endpoint_url: None,
             api_key: Some("sk-ant-super-secret-value".into()),
+            use_server_env: false,
             system: Some("secret system".into()),
             messages: vec![ProxyMessage {
                 role: "user".into(),
@@ -2182,5 +2750,409 @@ mod tests {
 
         timeout_server.abort();
         reset_server.abort();
+    }
+
+    #[tokio::test]
+    async fn detect_providers_reports_booleans_and_ollama_models_with_zero_secret_leakage() {
+        use axum::routing::get;
+
+        let mock_ollama = Router::new().route(
+            "/api/tags",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        { "name": "llama3.1:8b" },
+                        { "name": "qwen2.5:14b" }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_ollama).await;
+        });
+
+        let secret_ant = "sk-ant-never-leak-to-browser-99999";
+        let secret_or = "sk-or-v1-never-leak-to-browser-88888";
+        let secret_tng = "tng-secret-never-leak-77777";
+        let mut env_map = HashMap::new();
+        env_map.insert("ANTHROPIC_API_KEY".to_string(), secret_ant.to_string());
+        env_map.insert("OPENROUTER_API_KEY".to_string(), secret_or.to_string());
+        env_map.insert("TNG_API_KEY".to_string(), secret_tng.to_string());
+        env_map.insert("OPENAI_API_KEY".to_string(), "   ".to_string());
+
+        let ws = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("detect-ok"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            format!("http://{addr}/api/tags"),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(env_map),
+        );
+        let app = test_app_with_workspace(ws);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/providers/detect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+
+        // Zero secret leakage invariant
+        assert!(!raw_text.contains(secret_ant));
+        assert!(!raw_text.contains(secret_or));
+        assert!(!raw_text.contains(secret_tng));
+
+        let body: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        assert_eq!(body["source"], "env");
+        assert_eq!(body["env_keys"]["anthropic"], true);
+        assert_eq!(body["env_keys"]["openai"], false);
+        assert_eq!(body["env_keys"]["gemini"], false);
+        assert_eq!(body["env_keys"]["openrouter"], true);
+        assert_eq!(body["env_keys"]["tng"], true);
+
+        let cli_ids: Vec<&str> = body["local_clis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert_eq!(cli_ids, vec!["claude", "codex", "gemini", "ollama"]);
+
+        assert_eq!(body["ollama"]["reachable"], true);
+        assert_eq!(
+            body["ollama"]["models"],
+            json!(["llama3.1:8b", "qwen2.5:14b"])
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn detect_providers_bounds_slow_ollama_probe_to_800ms() {
+        use axum::routing::get;
+
+        let slow_ollama = Router::new().route(
+            "/api/tags",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Json(json!({ "models": [{ "name": "too-slow" }] }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, slow_ollama).await;
+        });
+
+        let ws = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("detect-slow"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            format!("http://{addr}/api/tags"),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(HashMap::new()),
+        );
+        let app = test_app_with_workspace(ws);
+
+        let started = Instant::now();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/providers/detect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "detect should bound Ollama probe to 800ms, took {elapsed:?}"
+        );
+        let body = read_json(resp).await;
+        assert_eq!(body["ollama"]["reachable"], false);
+        assert_eq!(body["ollama"]["models"], json!([]));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn openrouter_pkce_exchange_validates_inputs_allowlist_no_redirects_and_exchanges() {
+        // 1. Strict allowlist checks
+        assert!(validate_openrouter_exchange_url(OPENROUTER_AUTH_KEYS_URL, false).is_ok());
+        assert!(validate_openrouter_exchange_url("http://openrouter.ai/api/v1/auth/keys", false).is_err());
+        assert!(validate_openrouter_exchange_url("https://evil.example.com/api/v1/auth/keys", false).is_err());
+        assert!(validate_openrouter_exchange_url("https://openrouter.ai/api/v1/other", false).is_err());
+        assert!(validate_openrouter_exchange_url("https://openrouter.ai/api/v1/auth/keys?x=1", false).is_err());
+        assert!(validate_openrouter_exchange_url("https://user:pass@openrouter.ai/api/v1/auth/keys", false).is_err());
+
+        // 2. Debug redaction checks
+        let dbg_req = format!(
+            "{:?}",
+            OpenRouterPkceExchangeRequest {
+                code: "secret-auth-code-123".into(),
+                code_verifier: "a".repeat(64),
+                code_challenge_method: Some("S256".into()),
+            }
+        );
+        assert!(!dbg_req.contains("secret-auth-code-123"));
+        assert!(!dbg_req.contains(&"a".repeat(43)));
+        assert!(dbg_req.contains("[REDACTED]"));
+
+        let dbg_resp = format!(
+            "{:?}",
+            OpenRouterPkceExchangeResponse {
+                key: "sk-or-v1-secret-returned-key".into(),
+                provider: "openrouter",
+                source: "oauth_pkce",
+            }
+        );
+        assert!(!dbg_resp.contains("sk-or-v1-secret-returned-key"));
+        assert!(dbg_resp.contains("[REDACTED]"));
+
+        // 3. Mock loopback OpenRouter exchange server (valid + redirect)
+        let mock_or = Router::new()
+            .route(
+                "/api/v1/auth/keys",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["code"], "valid-or-code");
+                    assert_eq!(body["code_challenge_method"], "S256");
+                    assert!(body["code_verifier"].as_str().unwrap_or("").len() >= 43);
+                    Json(json!({ "key": "sk-or-v1-mocked-pkce-key" }))
+                }),
+            )
+            .route(
+                "/redirect",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "https://evil.example.com/steal")],
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_or).await;
+        });
+
+        let ws = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("pkce-ok"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            format!("http://{addr}/api/v1/auth/keys"),
+            None,
+        );
+        let app = test_app_with_workspace(ws);
+
+        // Reject short verifier (<43 chars)
+        let bad_verifier = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/oauth/openrouter/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "code": "valid-or-code",
+                            "code_verifier": "too-short"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_verifier.status(), StatusCode::BAD_REQUEST);
+
+        // Reject plain method
+        let bad_method = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/oauth/openrouter/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "code": "valid-or-code",
+                            "code_verifier": "A".repeat(48),
+                            "code_challenge_method": "plain"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_method.status(), StatusCode::BAD_REQUEST);
+
+        // Successful exchange
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/oauth/openrouter/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "code": "valid-or-code",
+                            "code_verifier": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json = read_json(ok_resp).await;
+        assert_eq!(ok_json["key"], "sk-or-v1-mocked-pkce-key");
+        assert_eq!(ok_json["provider"], "openrouter");
+        assert_eq!(ok_json["source"], "oauth_pkce");
+
+        // Redirect must be refused (Policy::none)
+        let ws_redir = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("pkce-redir"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            format!("http://{addr}/redirect"),
+            None,
+        );
+        let app_redir = test_app_with_workspace(ws_redir);
+        let redir_resp = app_redir
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/oauth/openrouter/exchange")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "code": "valid-or-code",
+                            "code_verifier": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrs"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), StatusCode::BAD_GATEWAY);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_use_server_env_attaches_env_key_without_leaking_and_rejects_missing_env() {
+        let env_secret = "sk-ant-server-env-only-secret-424242";
+        let expected_secret = env_secret.to_string();
+
+        let mock_anthropic = Router::new().route(
+            "/v1/messages",
+            post(move |headers: axum::http::HeaderMap| {
+                let expected = expected_secret.clone();
+                async move {
+                    let got = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(got, expected, "upstream must receive server env API key");
+                    Json(json!({
+                        "content": [{ "type": "text", "text": "Env-authenticated CGM summary." }],
+                        "usage": { "input_tokens": 10, "output_tokens": 5 }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_anthropic).await;
+        });
+
+        let mut env_map = HashMap::new();
+        env_map.insert("ANTHROPIC_API_KEY".to_string(), env_secret.to_string());
+
+        let ws = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("proxy-env"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(env_map),
+        );
+        let app = test_app_with_workspace(ws);
+
+        // 1. Succeeds using server env key without passing api_key in request
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "anthropic",
+                            "model": "claude-sonnet-4-5",
+                            "endpoint_url": format!("http://{addr}/v1/messages"),
+                            "use_server_env": true,
+                            "messages": [{ "role": "user", "content": "Summarize O VI" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let raw_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        assert!(!raw_text.contains(env_secret));
+        let ok_json: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        assert_eq!(ok_json["content"], "Env-authenticated CGM summary.");
+
+        // 2. Rejects when use_server_env is requested for an unconfigured provider
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "openai",
+                            "model": "gpt-4.1",
+                            "endpoint_url": format!("http://{addr}/v1/messages"),
+                            "use_server_env": true,
+                            "messages": [{ "role": "user", "content": "Missing key" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+
+        handle.abort();
     }
 }

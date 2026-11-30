@@ -1,5 +1,15 @@
 import { API_BASE } from '../api/client';
 import {
+  buildOpenRouterAuthUrl,
+  consumePkceVerifier,
+  createPkcePair,
+  detectLocalAiProviders,
+  exchangeOpenRouterPkceCode,
+  extractOpenRouterCallbackCode,
+  storePkceVerifier,
+  type DetectedAiProviders,
+} from '../lib/aiAuth';
+import {
   AI_PROVIDER_DEFAULTS,
   clearAiSessionApiKey,
   getAiSessionApiKey,
@@ -159,6 +169,8 @@ export class SettingsModal {
   private searchQuery = '';
   private readonly opts: SettingsModalOptions;
   private diagAbort: AbortController | null = null;
+  private detectAbort: AbortController | null = null;
+  private lastDetected: DetectedAiProviders | null = null;
   private unsubSettings: (() => void) | null = null;
 
   constructor(opts: SettingsModalOptions = {}) {
@@ -179,6 +191,7 @@ export class SettingsModal {
       }
     });
     this.syncWorkspaceSwitches(store.get().swapPanes);
+    void this.completePendingOpenRouterOAuth();
   }
 
   isOpen(): boolean {
@@ -204,6 +217,8 @@ export class SettingsModal {
     this.el.classList.remove('open');
     this.diagAbort?.abort();
     this.diagAbort = null;
+    this.detectAbort?.abort();
+    this.detectAbort = null;
     if (!opts.silent) {
       uisfx.play('popover-close');
     }
@@ -939,12 +954,43 @@ export class SettingsModal {
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
                   <h3 class="settings-pane-title">AI &amp; Agent Providers</h3>
-                  <p class="settings-pane-desc">Bring-your-own LLM provider, endpoint URL, model ID, and tool execution policy.</p>
+                  <p class="settings-pane-desc">Bring-your-own LLM provider, local provider detection, OpenRouter OAuth PKCE, and tool execution policy.</p>
                 </div>
                 <button type="button" class="mini-pill-btn" data-action="refresh-diag">
                   ${iconSvg('refresh', 12)}
                   <span>Refresh</span>
                 </button>
+              </div>
+
+              <div class="settings-group">
+                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="detect local providers env ollama claude codex gemini cli openrouter oauth google pkce sign in">
+                  <div class="settings-row-top">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Zero-Friction Authentication</div>
+                      <div class="settings-row-sub">Detect server environment keys (never sent to browser), local Ollama models, and installed CLIs, or sign in via OpenRouter OAuth PKCE.</div>
+                    </div>
+                  </div>
+                  <div class="settings-auth-actions">
+                    <button type="button" class="mini-pill-btn" data-action="detect-local-ai" aria-label="Detect local AI providers">
+                      ${iconSvg('search', 12)}
+                      <span>Detect Local Providers</span>
+                    </button>
+                    <button type="button" class="mini-pill-btn" data-action="openrouter-oauth-signin" aria-label="Sign in with OpenRouter using OAuth or Google">
+                      <span>Sign in with OpenRouter (OAuth / Google)</span>
+                    </button>
+                    <button type="button" class="mini-pill-btn" data-action="use-detected-ollama" hidden>
+                      <span>Use Detected Ollama</span>
+                    </button>
+                  </div>
+                  <div class="settings-detected-badges" data-slot="ai-detected-badges" role="list" aria-label="Detected local AI providers">
+                    <span class="settings-status-pill is-off" role="listitem" data-detect-badge="env">Env</span>
+                    <span class="settings-status-pill is-off" role="listitem" data-detect-badge="ollama">Ollama</span>
+                    <span class="settings-status-pill is-off" role="listitem" data-detect-badge="claude">Claude CLI</span>
+                    <span class="settings-status-pill is-off" role="listitem" data-detect-badge="codex">Codex CLI</span>
+                    <span class="settings-status-pill is-off" role="listitem" data-detect-badge="gemini">Gemini CLI</span>
+                  </div>
+                  <div class="settings-row-sub" data-slot="ai-detect-status" role="status" aria-live="polite" aria-atomic="true">Click Detect Local Providers to probe server env flags, local CLIs, and loopback Ollama.</div>
+                </div>
               </div>
 
               <div class="settings-group">
@@ -1368,6 +1414,26 @@ export class SettingsModal {
       this.syncKeyBadges();
     });
 
+    // Zero-Friction AI Auth: Detect Local Providers + OpenRouter OAuth PKCE
+    this.el.querySelector('[data-action="detect-local-ai"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.runLocalProviderDetection();
+    });
+    this.el.querySelector('[data-action="openrouter-oauth-signin"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.startOpenRouterOAuth();
+    });
+    this.el.querySelector('[data-action="use-detected-ollama"]')?.addEventListener('click', () => {
+      const firstModel = this.lastDetected?.ollama.models[0] || AI_PROVIDER_DEFAULTS.ollama.modelId;
+      uisfx.play('select');
+      settingsStore.update({
+        aiProvider: 'ollama',
+        aiBaseUrl: AI_PROVIDER_DEFAULTS.ollama.baseUrl,
+        aiModelId: firstModel,
+      });
+      this.opts.onNotify?.('Switched to Local Ollama', `Model set to ${firstModel}`);
+    });
+
     // Export / Import JSON
     this.el.querySelector('[data-action="export-settings"]')?.addEventListener('click', () => {
       uisfx.play('click');
@@ -1669,6 +1735,147 @@ export class SettingsModal {
       setText('cache-disk', '—');
       setText('cache-rss', '—');
       setText('cache-uptime', '—');
+    }
+  }
+
+  private async runLocalProviderDetection(): Promise<void> {
+    this.detectAbort?.abort();
+    const controller = new AbortController();
+    this.detectAbort = controller;
+
+    const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
+    const detectBtn = this.el.querySelector<HTMLButtonElement>('[data-action="detect-local-ai"]');
+    if (statusEl) statusEl.textContent = 'Probing server environment flags, local CLIs, and Ollama...';
+    if (detectBtn) detectBtn.disabled = true;
+
+    try {
+      const detected = await detectLocalAiProviders(API_BASE, fetch, controller.signal);
+      if (controller.signal.aborted) return;
+      this.lastDetected = detected;
+      this.renderDetectedBadges(detected);
+    } catch {
+      if (controller.signal.aborted) return;
+      if (statusEl) statusEl.textContent = 'Local provider detection unavailable (server offline).';
+    } finally {
+      if (detectBtn) detectBtn.disabled = false;
+    }
+  }
+
+  private renderDetectedBadges(detected: DetectedAiProviders): void {
+    const updateBadge = (key: string, label: string, active: boolean) => {
+      const pill = this.el.querySelector<HTMLElement>(`[data-detect-badge="${key}"]`);
+      if (!pill) return;
+      pill.textContent = label;
+      pill.classList.toggle('is-on', active);
+      pill.classList.toggle('is-off', !active);
+    };
+
+    const envActiveNames: string[] = [];
+    if (detected.env_keys.anthropic) envActiveNames.push('Anthropic');
+    if (detected.env_keys.openai) envActiveNames.push('OpenAI');
+    if (detected.env_keys.gemini) envActiveNames.push('Gemini');
+    if (detected.env_keys.openrouter) envActiveNames.push('OpenRouter');
+    if (detected.env_keys.tng) envActiveNames.push('TNG');
+
+    updateBadge(
+      'env',
+      envActiveNames.length > 0 ? `Env (${envActiveNames.join(', ')})` : 'Env (None)',
+      envActiveNames.length > 0,
+    );
+
+    const ollamaCount = detected.ollama.models.length;
+    updateBadge(
+      'ollama',
+      detected.ollama.reachable
+        ? `Ollama (${ollamaCount} ${ollamaCount === 1 ? 'model' : 'models'})`
+        : 'Ollama (Offline)',
+      detected.ollama.reachable,
+    );
+
+    const useOllamaBtn = this.el.querySelector<HTMLButtonElement>('[data-action="use-detected-ollama"]');
+    if (useOllamaBtn) {
+      useOllamaBtn.hidden = !detected.ollama.reachable;
+    }
+
+    const cliLabelMap: Array<[string, string]> = [
+      ['claude', 'Claude CLI'],
+      ['codex', 'Codex CLI'],
+      ['gemini', 'Gemini CLI'],
+    ];
+    for (const [id, label] of cliLabelMap) {
+      const avail = detected.local_clis.some((c) => c.id === id && c.available);
+      updateBadge(id, avail ? `${label} Ready` : label, avail);
+    }
+
+    const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
+    if (statusEl) {
+      const summaryParts: string[] = [];
+      if (envActiveNames.length > 0) summaryParts.push(`Env keys: ${envActiveNames.join(', ')}`);
+      if (detected.ollama.reachable) {
+        summaryParts.push(
+          ollamaCount > 0
+            ? `Ollama models: ${detected.ollama.models.slice(0, 3).join(', ')}`
+            : 'Ollama reachable (no models pulled)',
+        );
+      }
+      const cliReady = cliLabelMap
+        .filter(([id]) => detected.local_clis.some((c) => c.id === id && c.available))
+        .map(([, lbl]) => lbl);
+      if (cliReady.length > 0) summaryParts.push(`CLIs: ${cliReady.join(', ')}`);
+      statusEl.textContent =
+        summaryParts.length > 0
+          ? summaryParts.join(' | ')
+          : 'No local env keys, Ollama server, or CLI agents detected.';
+    }
+  }
+
+  private async startOpenRouterOAuth(): Promise<void> {
+    const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
+    try {
+      const { verifier, challenge } = await createPkcePair(64);
+      storePkceVerifier(verifier);
+      const callbackUrl = `${window.location.origin}${window.location.pathname}`;
+      const authUrl = buildOpenRouterAuthUrl(callbackUrl, challenge);
+      if (statusEl) statusEl.textContent = 'Redirecting to OpenRouter OAuth PKCE sign-in...';
+      window.location.assign(authUrl);
+    } catch {
+      if (statusEl) statusEl.textContent = 'Could not initialize OpenRouter OAuth PKCE flow.';
+      this.opts.onNotify?.('OpenRouter OAuth unavailable', 'Web Crypto API is required for PKCE');
+    }
+  }
+
+  private async completePendingOpenRouterOAuth(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const code = extractOpenRouterCallbackCode(window.location.search);
+    if (!code) return;
+    const verifier = consumePkceVerifier();
+    if (!verifier) return;
+
+    try {
+      const cleanedUrl = new URL(window.location.href);
+      cleanedUrl.searchParams.delete('code');
+      window.history.replaceState({}, document.title, cleanedUrl.toString());
+    } catch {
+      // Ignore history errors in restricted frames
+    }
+
+    try {
+      const exchanged = await exchangeOpenRouterPkceCode(code, verifier, API_BASE);
+      setAiSessionApiKey(exchanged.key, isAiSessionStorageOptIn());
+      settingsStore.update({
+        aiProvider: 'openai',
+        aiBaseUrl: 'https://openrouter.ai/api/v1',
+      });
+      this.syncKeyBadges();
+      this.opts.onNotify?.(
+        'Signed in with OpenRouter',
+        'OAuth PKCE session key stored in memory only',
+      );
+    } catch {
+      this.opts.onNotify?.(
+        'OpenRouter OAuth exchange failed',
+        'Please retry sign-in from Settings',
+      );
     }
   }
 
