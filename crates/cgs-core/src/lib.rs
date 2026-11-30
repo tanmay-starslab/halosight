@@ -741,8 +741,11 @@ pub use substructure::{
     TBTF_VMAX_THRESHOLD_KMS,
 };
 pub use survey::{
-    cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
-    DEFAULT_SURVEY_SEED, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
+    cast_sightline_survey, cast_survey_absorber_catalog, format_absorber_catalog_csv,
+    AbsorberCatalogRow, IonCatalogSummary, IonRadialBinSummary, SurveyAbsorberCatalogConfig,
+    SurveyAbsorberCatalogResult, SurveyConfig, SurveyRayAbsorbers, SurveyRayEntry, SurveyResult,
+    DEFAULT_ABSORBER_RADIAL_BINS, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED,
+    MAX_ABSORBER_RADIAL_BINS, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
 };
 pub use timeseries::{
     build_synthetic_epoch_snapshot, compute_locked_global_bounds, compute_metrics_from_snapshot,
