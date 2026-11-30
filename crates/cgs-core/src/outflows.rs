@@ -177,7 +177,9 @@ impl DtbIonId {
             "siii" | "si2" | "siii1260" | "siii12601265" => Some(Self::SiII),
             "civ" | "c4" | "civ1548" | "civ15481551" => Some(Self::CIV),
             "ovi" | "o6" | "ovi1032" | "ovi10321038" => Some(Self::OVI),
-            "naid" | "nai" | "na1" | "nad" | "naid5890" | "na5890" => Some(Self::NaID),
+            "naid" | "nai" | "na1" | "nad" | "naid5890" | "na5890" | "naid5892" | "na5892" => {
+                Some(Self::NaID)
+            }
             _ => None,
         }
     }
@@ -211,7 +213,7 @@ impl DtbIonId {
                 gamma_blue_s: 2.95e9, // Morton (2003, ApJS 149, 205) Table 2
                 lambda_red_ang: 1264.7377,
                 f_osc_red: 1.09,
-                gamma_red_s: 2.54e9,
+                gamma_red_s: 3.04e9, // Morton (2003, ApJS 149, 205) Table 2 (3s^2 3d ^2D_{5/2})
                 atomic_mass_amu: 28.085,
                 is_resonant_doublet: false,
                 fluorescent_label: Some("Si II* 1265"),
@@ -256,17 +258,17 @@ impl DtbIonId {
                 id: Self::NaID,
                 code: "NaID",
                 label: "Na I D",
-                transition_label: "Na I D 5890 / 5896",
-                lambda_blue_ang: 5889.951,
-                f_osc_blue: 0.6408,
+                transition_label: "Na I D 5892 / 5898",
+                lambda_blue_ang: 5891.5833, // Morton (2003, ApJS 149, 205) Table 2 (vacuum)
+                f_osc_blue: 0.6405,
                 gamma_blue_s: 6.16e7,
-                lambda_red_ang: 5895.924,
-                f_osc_red: 0.3201,
+                lambda_red_ang: 5897.5581, // Morton (2003, ApJS 149, 205) Table 2 (vacuum)
+                f_osc_red: 0.3199,
                 gamma_red_s: 6.14e7,
                 atomic_mass_amu: 22.990,
                 is_resonant_doublet: true,
                 fluorescent_label: None,
-                doublet_sep_kms: 303.98,
+                doublet_sep_kms: 304.03,
                 survey_ref: "Keck/DEIMOS & SDSS/MaNGA",
             },
         }
@@ -710,7 +712,7 @@ pub fn evaluate_bernoulli(
 }
 
 /// Exact Barlow & Sargent (1997) / Hamann et al. (1997) partial covering fraction inversion
-/// for a 2:1 oscillator-strength resonant doublet (`Mg II 2796/2803`, `Na I D 5890/5896`,
+/// for a 2:1 oscillator-strength resonant doublet (`Mg II 2796/2803`, `Na I D 5892/5898`,
 /// `C IV 1548/1551`, `O VI 1032/1038`):
 /// $$C_f(v) = \frac{(1 - I_r(v))^2}{1 + I_b(v) - 2 I_r(v)}$$
 /// where $I_b$ is the stronger (blue, $2\tau$) transition and $I_r$ is the weaker (red, $\tau$) transition.
