@@ -221,7 +221,7 @@ export interface SnapshotOpenResponse {
   ok: boolean;
   object: CosmicObject;
   latencyMs: number;
-  source: 'rust-local' | 'synthetic';
+  source: 'rust-local';
   message?: string;
   streamingStats?: StreamingLoadStats;
 }
@@ -359,8 +359,8 @@ export async function inspectSimulation(path: string): Promise<SimulationInspect
 
 /**
  * Open a local simulation snapshot, multi-file snapdir, FITS 3D cube, or NPZ volume
- * via Rust cgs-server (POST /api/simulation/open with fallback to POST /api/snapshot/open)
- * and graceful preview fallback if server is offline.
+ * via Rust cgs-server (POST /api/simulation/open with fallback to POST /api/snapshot/open).
+ * Rejects with the server's error, or when cgs-server is unreachable.
  */
 export async function openNativeSnapshot(
   pathOrPreset: string,
@@ -399,83 +399,52 @@ export async function openNativeSnapshot(
       ),
     });
 
+  let res: Response;
   try {
-    let res = await postOpen('/api/simulation/open');
+    res = await postOpen('/api/simulation/open');
     if (res.status === 404 || res.status === 405) {
       res = await postOpen('/api/snapshot/open');
     }
-    if (res.ok) {
-      const data = await res.json();
-      const meta = data.meta ?? {};
-      const latencyMs = Number(data.kdtree_build_ms ?? data.latency_ms ?? (performance.now() - t0));
-      const defaultScale: CosmicObject['scale'] = isFits ? 'ISM' : 'CGM';
-      const base = presetObject ?? {
-        id: `native-${hashSeed(pathOrPreset).toString(16)}`,
-        name: meta.name || pathOrPreset.split('/').pop() || 'Local Simulation',
-        scale: (data.scale ?? defaultScale) as CosmicObject['scale'],
-        suite: String(meta.format ?? data.format ?? defaultFormatLabel),
-        redshift: Number(meta.redshift ?? data.redshift ?? 0.0),
-        massLabel:
-          data.mass_label ??
-          (Number(data.shard_count) > 1
-            ? `${Number(data.shard_count)} shards`
-            : isFits
-              ? 'FITS 3D Cube'
-              : 'Local Simulation'),
-        boxSize: Number(meta.rvir_kpc ? meta.rvir_kpc * 2 : (meta.box_size_kpc ?? data.box_size ?? 320)),
-        unit: (data.unit ?? (defaultScale === 'ISM' ? 'pc' : 'kpc')) as CosmicObject['unit'],
-        cells: Number(meta.num_cells ?? data.cells ?? 100_000),
-        hdf5Path: pathOrPreset,
-      };
-      const streamingStats: StreamingLoadStats | undefined =
-        data.streaming_stats && typeof data.streaming_stats === 'object'
-          ? (data.streaming_stats as StreamingLoadStats)
-          : undefined;
-      return {
-        ok: true,
-        object: { ...base, cells: Number(meta.num_cells ?? data.cells ?? base.cells), hdf5Path: pathOrPreset },
-        latencyMs,
-        source: 'rust-local',
-        streamingStats,
-      };
-    }
-  } catch {
-    // fallback below
+  } catch (err) {
+    // Without cgs-server nothing can be opened: report it instead of inventing a load.
+    throw new Error(`cgs-server not reachable (${err instanceof Error ? err.message : String(err)})`);
   }
-
-  const latencyMs = Math.max(6.4, performance.now() - t0 + 9.2);
-  const inferredScale: ScaleId =
-    lowerPath.includes('cluster') || lowerPath.includes('icm')
-      ? 'ICM'
-      : lowerPath.includes('igm') || lowerPath.includes('cosmic_web')
-        ? 'IGM'
-        : isFits || lowerPath.includes('ism') || lowerPath.includes('rtml') || lowerPath.includes('gmc')
-          ? 'ISM'
-          : 'CGM';
-  const inferredUnit = SCALE_PHYSICS[inferredScale].unit;
-  const inferredBox =
-    inferredScale === 'ISM' ? 50 : inferredScale === 'ICM' ? 8.0 : inferredScale === 'IGM' ? 20.0 : 320;
-  const fallbackObj: CosmicObject = presetObject
-    ? { ...presetObject, hdf5Path: pathOrPreset }
-    : {
-        id: `native-${hashSeed(pathOrPreset).toString(16)}`,
-        name: pathOrPreset.split('/').pop() || 'snap_099.hdf5',
-        scale: inferredScale,
-        suite: `${defaultFormatLabel} (Preview)`,
-        redshift: 0.0,
-        massLabel: 'KD-Tree Ready',
-        boxSize: inferredBox,
-        unit: inferredUnit,
-        cells: 4_812_900,
-        hdf5Path: pathOrPreset,
-      };
-
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  const meta = data.meta ?? {};
+  const latencyMs = Number(data.kdtree_build_ms ?? data.latency_ms ?? (performance.now() - t0));
+  const defaultScale: CosmicObject['scale'] = isFits ? 'ISM' : 'CGM';
+  const base = presetObject ?? {
+    id: `native-${hashSeed(pathOrPreset).toString(16)}`,
+    name: meta.name || pathOrPreset.split('/').pop() || 'Local Simulation',
+    scale: (data.scale ?? defaultScale) as CosmicObject['scale'],
+    suite: String(meta.format ?? data.format ?? defaultFormatLabel),
+    redshift: Number(meta.redshift ?? data.redshift ?? 0.0),
+    massLabel:
+      data.mass_label ??
+      (Number(data.shard_count) > 1
+        ? `${Number(data.shard_count)} shards`
+        : isFits
+          ? 'FITS 3D Cube'
+          : 'Local Simulation'),
+    boxSize: Number(meta.rvir_kpc ? meta.rvir_kpc * 2 : (meta.box_size_kpc ?? data.box_size ?? 320)),
+    unit: (data.unit ?? (defaultScale === 'ISM' ? 'pc' : 'kpc')) as CosmicObject['unit'],
+    cells: Number(meta.num_cells ?? data.cells ?? 100_000),
+    hdf5Path: pathOrPreset,
+  };
+  const streamingStats: StreamingLoadStats | undefined =
+    data.streaming_stats && typeof data.streaming_stats === 'object'
+      ? (data.streaming_stats as StreamingLoadStats)
+      : undefined;
   return {
     ok: true,
-    object: fallbackObj,
+    object: { ...base, cells: Number(meta.num_cells ?? data.cells ?? base.cells), hdf5Path: pathOrPreset },
     latencyMs,
-    source: 'synthetic',
-    message: 'Offline preview mode (cgs-server not detected on :8787)',
+    source: 'rust-local',
+    streamingStats,
   };
 }
 
