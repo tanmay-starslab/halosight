@@ -2606,6 +2606,47 @@ mod tests {
     }
 
     #[test]
+    fn test_voxelize_extensive_field_conserves_integral() {
+        // Extensive fields are deposited as sum(val * V_cell * W) / V_vox, so when every kernel
+        // footprint lies inside the box, sum(voxels) * V_vox must equal sum(val * V_cell).
+        let snap = GasSnapshot::generate_synthetic_cgm(20_000, 7);
+        let idx = SpatialIndex::build(&snap);
+        let (n, hw) = (64_usize, 600.0_f64);
+        let dx = 2.0 * hw / n as f64;
+        let ovi = VolumeField::from_name("OVI").expect("OVI should parse");
+        for field in [VolumeField::NH, ovi] {
+            let mut expected = 0.0;
+            for cid in 0..snap.x_kpc.len() {
+                let (vol, h) =
+                    cell_volume_and_h_kpc(snap.mass_msun[cid], snap.nh_cm3[cid], snap.hsml_kpc[cid]);
+                let reach = h.max(GAS_H_MIN_VOX as f64 * dx) + dx;
+                let extent = [snap.x_kpc[cid], snap.y_kpc[cid], snap.z_kpc[cid]]
+                    .iter()
+                    .fold(0.0_f64, |m, &c| m.max((c as f64).abs()));
+                assert!(extent + reach < hw, "cell {cid} footprint leaves the box");
+                expected += evaluate_cell_linear_snapshot(field, &snap, cid, 0.0) * vol;
+            }
+            let req = VolumeRequest {
+                center_kpc: [0.0, 0.0, 0.0],
+                half_width_kpc: hw,
+                resolution: n,
+                field,
+                redshift: Some(0.0),
+            };
+            let cube = voxelize_cube_raw(&snap, &idx, &req);
+            let got: f64 = cube
+                .data
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| 10f64.powf(v as f64))
+                .sum::<f64>()
+                * dx.powi(3);
+            let rel = (got / expected - 1.0).abs();
+            assert!(rel < 0.03, "{field:?}: voxel integral {got:.4e} vs cells {expected:.4e} ({rel:.4})");
+        }
+    }
+
+    #[test]
     fn test_voxelize_multilevel_gas_nested_extents_and_core() {
         let mut snap = GasSnapshot::generate_synthetic_cgm(40_000, 42);
         snap.apply_eeos_cold_phase();
