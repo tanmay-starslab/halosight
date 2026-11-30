@@ -230,6 +230,7 @@ export interface RayGeometry {
 
 export interface SpectraControls {
   rUV: number;       // 300..150000
+  uvLsf?: 'cos_g130m_lp4' | 'cos_g160m_lp4'; // tabulated HST/COS LSF replacing the Gaussian rUV kernel
   rEUV: number;      // 300..150000
   rXray: number;     // 300..150000
   snr: number;       // 2..100
