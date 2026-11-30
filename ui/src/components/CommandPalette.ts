@@ -89,6 +89,7 @@ export interface CommandPaletteActions {
   onClearCompare?: () => void;
   onOpenExport?: () => void;
   onTogglePerfHud?: () => void;
+  onResetSplitRatio?: () => void;
   onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
   onToggleRoiProbe?: () => void;
   onToggleProjection?: () => void;
@@ -1310,6 +1311,79 @@ export class CommandPalette {
         const cur = store.get().layoutMode;
         const next = cur === 'split' ? '3d' : cur === '3d' ? 'spectra' : 'split';
         store.patch({ layoutMode: next });
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Swap 3D / Spectra Sides',
+      'Alt+S — Put spectra on the left or right while keeping split ratio',
+      'swap panes sides left right spectra 3d flip layout workspace',
+      24,
+      () => {
+        const next = store.toggleSwapPanes();
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Reset Split Ratio (42 / 58)',
+      'Alt+0 — Restore default 58% spectra width (or double-click divider)',
+      'reset split ratio divider width default 42 58 spectra',
+      22,
+      () => {
+        uisfx.play('click');
+        this.extraActions.onResetSplitRatio?.();
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Atlas Sidebar',
+      '⌘B / \\ — Show or collapse the object sidebar',
+      'toggle atlas sidebar rail collapse hide show panel',
+      22,
+      () => {
+        uisfx.play('click');
+        store.toggleRail();
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle 3D Viewport',
+      'Show or hide the 3D viewport pane',
+      'toggle 3d viewport pane hide show workspace',
+      21,
+      () => {
+        uisfx.play('select');
+        store.toggle3DPane();
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Spectra Pane',
+      'Show or hide the spectra pane',
+      'toggle spectra pane hide show workspace',
+      21,
+      () => {
+        uisfx.play('select');
+        store.toggleSpectraPane();
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Status Bar',
+      'Alt+B — Show or hide the bottom status bar',
+      'toggle status bar footer hide show workspace',
+      21,
+      () => {
+        const next = !settingsStore.get().showPerfFooter;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        settingsStore.update({ showPerfFooter: next });
       },
     );
     this.pushItem(

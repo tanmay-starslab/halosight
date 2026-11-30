@@ -16,6 +16,7 @@
   --glass-blur: blur(24px) saturate(175%);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.125), inset 0 0 0 0.5px rgba(255, 255, 255, 0.045);
   --ease-flow: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-crisp: cubic-bezier(0.2, 0, 0, 1);
   --border-hairline: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.18);
   --text-primary: #f4f5f7;
@@ -49,6 +50,7 @@
   --glass-blur: blur(24px) saturate(175%);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 0 0 0.5px rgba(255, 255, 255, 0.65);
   --ease-flow: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-crisp: cubic-bezier(0.2, 0, 0, 1);
   --border-hairline: rgba(17, 19, 24, 0.13);
   --border-strong: rgba(17, 19, 24, 0.25);
   --text-primary: #111318;
@@ -325,10 +327,10 @@ button {
   gap: 1px;
   z-index: 60;
   opacity: 0;
-  transform: translateY(-4px) scale(0.985);
+  transform: translateY(-4px) scale(0.99);
   transform-origin: top left;
   pointer-events: none;
-  transition: opacity 150ms var(--ease-flow), transform 180ms var(--ease-flow);
+  transition: opacity 130ms var(--ease-crisp), transform 140ms var(--ease-crisp);
 }
 
 .menu-dropdown.open {
@@ -663,7 +665,7 @@ button {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   border-right: 1px solid var(--border-hairline);
-  transition: width 260ms var(--ease-flow);
+  transition: width 160ms var(--ease-crisp);
   overflow: hidden;
   z-index: 20;
 }
@@ -673,7 +675,7 @@ button {
 }
 
 .rail-collapse-btn svg {
-  transition: transform 260ms var(--ease-flow);
+  transition: transform 160ms var(--ease-crisp);
 }
 
 .scale-rail.collapsed .rail-collapse-btn svg {
@@ -1206,6 +1208,10 @@ button {
   overflow: hidden;
 }
 
+.split-workspace[data-swapped='true'] {
+  flex-direction: row-reverse;
+}
+
 .split-pane {
   min-width: 0;
   min-height: 0;
@@ -1216,7 +1222,7 @@ button {
 }
 
 .split-workspace:not(.is-dragging) .split-pane {
-  transition: flex-basis 260ms var(--ease-flow), flex-grow 260ms var(--ease-flow);
+  transition: flex-basis 160ms var(--ease-crisp), flex-grow 160ms var(--ease-crisp);
 }
 
 .split-workspace.is-dragging iframe {
@@ -1224,7 +1230,7 @@ button {
 }
 
 .split-pane.pane-enter {
-  animation: pane-flow-in 240ms var(--ease-flow) both;
+  animation: pane-flow-in 140ms var(--ease-crisp) both;
 }
 
 @keyframes pane-flow-in {
@@ -1441,13 +1447,13 @@ button {
 
 .dock-popover.open {
   display: flex;
-  animation: dock-popover-in 200ms var(--ease-flow) both;
+  animation: dock-popover-in 140ms var(--ease-crisp) both;
 }
 
 @keyframes dock-popover-in {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.985);
+    transform: translateY(5px) scale(0.99);
   }
   to {
     opacity: 1;
@@ -1845,10 +1851,10 @@ button {
   z-index: 65;
   opacity: 0;
   visibility: hidden;
-  transform: translateY(-6px) scale(0.985);
+  transform: translateY(-4px) scale(0.99);
   transform-origin: top right;
   pointer-events: none;
-  transition: opacity 180ms var(--ease-flow), transform 220ms var(--ease-flow), visibility 180ms var(--ease-flow);
+  transition: opacity 130ms var(--ease-crisp), transform 145ms var(--ease-crisp), visibility 130ms var(--ease-crisp);
 }
 
 .spectra-controls-popover.open {
@@ -2245,12 +2251,12 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 
 .modal-backdrop.open {
   display: flex;
-  animation: modal-scrim-in 180ms var(--ease-flow) both;
+  animation: modal-scrim-in 130ms var(--ease-crisp) both;
 }
 
 .modal-backdrop.open .palette-card,
 .modal-backdrop.open .help-card {
-  animation: modal-glass-in 220ms var(--ease-flow) both;
+  animation: modal-glass-in 150ms var(--ease-crisp) both;
 }
 
 @keyframes modal-scrim-in {
@@ -2265,7 +2271,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 @keyframes modal-glass-in {
   from {
     opacity: 0;
-    transform: translateY(-10px) scale(0.975);
+    transform: translateY(-6px) scale(0.99);
   }
   to {
     opacity: 1;
@@ -5630,7 +5636,8 @@ input[type='range'].studio-range:focus-visible {
     .crumb-kbd,
     .top-header .ui-mode-segmented,
     .top-header .header-pill-btn,
-    .top-header .header-export-btn {
+    .top-header .header-export-btn,
+    .top-header [data-open-export] {
       display: none;
     }
 
@@ -5652,7 +5659,9 @@ input[type='range'].studio-range:focus-visible {
       font-size: 11px;
     }
 
-    .status-bar [data-action='open-credits'] {
+    .status-bar [data-action='open-credits'],
+    .status-bar [data-sep='credits'],
+    .status-bar .status-sep:has(+ [data-action='open-credits']) {
       display: none;
     }
   }
@@ -8359,17 +8368,24 @@ input[type='range'].studio-range:focus-visible {
 
 @media (prefers-reduced-motion: reduce) {
   .scale-rail,
+  .rail-collapse-btn svg,
   .split-pane,
+  .split-pane.pane-enter,
   .menu-dropdown,
+  .dock-popover,
+  .dock-popover.open,
   .spectra-controls-popover,
+  .sightline-finder-popover,
   .spectra-inspector-bar,
   .rail-object-list.scale-enter,
   .help-content.help-tab-enter,
   .modal-backdrop.open,
   .modal-backdrop.open .palette-card,
   .modal-backdrop.open .help-card,
+  .modal-backdrop.open .settings-card,
   .modal-backdrop.open .export-card,
   .modal-backdrop.open .shortcuts-card,
+  .nb-drawer,
   .palette-backdrop.open,
   .ion-zoom-backdrop,
   .ion-zoom-card,
@@ -9949,15 +9965,15 @@ input[type='range'].studio-range:focus-visible {
   z-index: 68;
   opacity: 0;
   visibility: hidden;
-  transform: translateY(-6px) scale(0.985);
+  transform: translateY(-4px) scale(0.99);
   transform-origin: top right;
   pointer-events: none;
   outline: none;
   overflow: hidden;
   transition:
-    opacity 170ms var(--ease-flow),
-    transform 210ms var(--ease-flow),
-    visibility 170ms var(--ease-flow);
+    opacity 130ms var(--ease-crisp),
+    transform 145ms var(--ease-crisp),
+    visibility 130ms var(--ease-crisp);
 }
 
 .sightline-finder-popover.open {
@@ -12193,7 +12209,7 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .modal-backdrop.open .settings-card {
-  animation: modal-glass-in 190ms var(--ease-flow) both;
+  animation: modal-glass-in 150ms var(--ease-crisp) both;
 }
 
 .settings-header {
@@ -17166,12 +17182,12 @@ input[type='range'].studio-range:focus-visible {
 [data-ui-mode='explorer'] .scale-rail,
 [data-ui-mode='explorer'] .status-bar,
 [data-ui-mode='explorer'] .split-divider,
-[data-ui-mode='explorer'] .split-workspace > .split-pane:last-child,
+[data-ui-mode='explorer'] .split-workspace > .split-pane[data-pane='spectra'],
 [data-ui-mode='explorer'] .cgs-cam-preset-pill {
   display: none !important;
 }
 
-[data-ui-mode='explorer'] .split-workspace > .split-pane:first-child {
+[data-ui-mode='explorer'] .split-workspace > .split-pane[data-pane='3d'] {
   display: flex !important;
   flex: 1 1 100% !important;
   width: 100% !important;
@@ -19362,7 +19378,7 @@ input[type='range'].studio-range:focus-visible {
   color: var(--text-primary);
   box-shadow: -12px 0 42px rgba(0, 0, 0, 0.45);
   overflow: hidden;
-  transition: transform 200ms var(--ease-flow), opacity 180ms var(--ease-flow);
+  transition: transform 160ms var(--ease-crisp), opacity 140ms var(--ease-crisp);
 }
 
 .nb-drawer[hidden] {

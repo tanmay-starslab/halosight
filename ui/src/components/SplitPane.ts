@@ -7,9 +7,22 @@ export const MIN_SPLIT_RATIO = 0.22;
 const MAX_SPLIT_RATIO = 0.72;
 export const DEFAULT_SPLIT_RATIO = 0.42;
 
-function clampSplitRatio(val: number): number {
+export function clampSplitRatio(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_SPLIT_RATIO;
   return Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, val));
+}
+
+export function computeSplitDragRatio(
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number,
+  swapped: boolean,
+): number {
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return DEFAULT_SPLIT_RATIO;
+  const raw = swapped
+    ? (rectLeft + rectWidth - clientX) / rectWidth
+    : (clientX - rectLeft) / rectWidth;
+  return clampSplitRatio(raw);
 }
 
 function readPersistedSplitRatio(): number {
@@ -39,6 +52,7 @@ export class SplitPane {
   private rightPane: HTMLElement;
   private ratio: number;
   private lastLayout: StudioState['layoutMode'] | null = null;
+  private lastSwapped: boolean | null = null;
   private onResizeCb?: () => void;
 
   constructor(leftChild: HTMLElement, rightChild: HTMLElement, onResize?: () => void) {
@@ -49,6 +63,7 @@ export class SplitPane {
 
     this.leftPane = document.createElement('section');
     this.leftPane.className = 'split-pane';
+    this.leftPane.dataset.pane = '3d';
     this.leftPane.appendChild(leftChild);
 
     this.divider = document.createElement('div');
@@ -59,10 +74,11 @@ export class SplitPane {
     this.divider.setAttribute('aria-valuemin', String(Math.round(MIN_SPLIT_RATIO * 100)));
     this.divider.setAttribute('aria-valuemax', String(Math.round(MAX_SPLIT_RATIO * 100)));
     this.divider.tabIndex = 0;
-    this.divider.title = 'Drag to resize panes (double-click to reset to 50/50)';
+    this.divider.title = 'Drag to resize panes (double-click to reset to default 42/58 split)';
 
     this.rightPane = document.createElement('section');
     this.rightPane.className = 'split-pane';
+    this.rightPane.dataset.pane = 'spectra';
     this.rightPane.appendChild(rightChild);
 
     this.el.append(this.leftPane, this.divider, this.rightPane);
@@ -73,8 +89,9 @@ export class SplitPane {
     window.addEventListener('storage', (ev) => {
       if (ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
       this.ratio = readPersistedSplitRatio();
-      this.applySizes(store.get().layoutMode);
-      window.setTimeout(() => this.onResizeCb?.(), 270);
+      const cur = store.get();
+      this.applySizes(cur.layoutMode, cur.swapPanes);
+      window.setTimeout(() => this.onResizeCb?.(), 180);
     });
   }
 
@@ -85,9 +102,14 @@ export class SplitPane {
   setRatio(nextRatio: number, persist = true): void {
     this.ratio = clampSplitRatio(nextRatio);
     if (persist) persistSplitRatio(this.ratio);
-    this.applySizes(store.get().layoutMode);
+    const cur = store.get();
+    this.applySizes(cur.layoutMode, cur.swapPanes);
     this.onResizeCb?.();
-    window.setTimeout(() => this.onResizeCb?.(), 270);
+    window.setTimeout(() => this.onResizeCb?.(), 180);
+  }
+
+  resetRatio(): void {
+    this.setRatio(DEFAULT_SPLIT_RATIO, true);
   }
 
   private bindDrag(): void {
@@ -97,9 +119,9 @@ export class SplitPane {
       if (!dragging) return;
       const rect = this.el.getBoundingClientRect();
       if (rect.width <= 0) return;
-      const next = (e.clientX - rect.left) / rect.width;
-      this.ratio = clampSplitRatio(next);
-      this.applySizes(store.get().layoutMode);
+      const cur = store.get();
+      this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
+      this.applySizes(cur.layoutMode, cur.swapPanes);
       this.onResizeCb?.();
     };
 
@@ -127,37 +149,37 @@ export class SplitPane {
 
     this.divider.addEventListener('dblclick', () => {
       uisfx.play('click');
-      this.ratio = DEFAULT_SPLIT_RATIO;
-      persistSplitRatio(this.ratio);
-      this.applySizes(store.get().layoutMode);
-      this.onResizeCb?.();
-      window.setTimeout(() => this.onResizeCb?.(), 270);
+      this.resetRatio();
     });
 
     this.divider.addEventListener('keydown', (e) => {
-      if (store.get().layoutMode !== 'split') return;
+      const cur = store.get();
+      if (cur.layoutMode !== 'split') return;
+      const step = cur.swapPanes ? -0.02 : 0.02;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        this.setRatio(this.ratio - 0.02);
+        this.setRatio(this.ratio - step);
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        this.setRatio(this.ratio + 0.02);
+        this.setRatio(this.ratio + step);
       } else if (e.key === 'Home' || e.key === '0' || e.key === 'Enter') {
         e.preventDefault();
         uisfx.play('click');
-        this.setRatio(DEFAULT_SPLIT_RATIO);
+        this.resetRatio();
       }
     });
   }
 
   private sync(state: StudioState): void {
     const modeChanged = this.lastLayout !== null && this.lastLayout !== state.layoutMode;
-    this.applySizes(state.layoutMode);
-    if (modeChanged) {
+    const swapChanged = this.lastSwapped !== null && this.lastSwapped !== state.swapPanes;
+    this.applySizes(state.layoutMode, state.swapPanes);
+    if (modeChanged || swapChanged) {
       this.triggerLayoutTransition(state.layoutMode);
-      window.setTimeout(() => this.onResizeCb?.(), 270);
+      window.setTimeout(() => this.onResizeCb?.(), 180);
     }
     this.lastLayout = state.layoutMode;
+    this.lastSwapped = state.swapPanes;
     requestAnimationFrame(() => this.onResizeCb?.());
   }
 
@@ -175,10 +197,17 @@ export class SplitPane {
     }
   }
 
-  private applySizes(mode: StudioState['layoutMode']): void {
+  private applySizes(mode: StudioState['layoutMode'], swapped: boolean): void {
     this.el.dataset.layout = mode;
+    this.el.dataset.swapped = String(swapped);
     this.el.dataset.splitRatio = this.ratio.toFixed(4);
-    this.divider.setAttribute('aria-valuenow', String(Math.round(this.ratio * 100)));
+    const pct3d = Math.round(this.ratio * 100);
+    const pctSpectra = 100 - pct3d;
+    this.divider.setAttribute('aria-valuenow', String(pct3d));
+    this.divider.setAttribute(
+      'aria-valuetext',
+      swapped ? `Spectra ${pctSpectra}%, 3D ${pct3d}%` : `3D ${pct3d}%, Spectra ${pctSpectra}%`,
+    );
     if (mode === '3d') {
       this.leftPane.classList.remove('hidden');
       this.rightPane.classList.add('hidden');

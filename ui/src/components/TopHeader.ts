@@ -1,5 +1,6 @@
 import { APP_VERSION } from '../data/catalog';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -99,6 +100,7 @@ export interface TopHeaderActions {
   onOpenScaleLadder?: () => void;
   onOpenProjectBundler?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
+  onResetSplitRatio?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -202,9 +204,11 @@ export class TopHeader {
     this.sync(store.get());
     this.syncSound(uisfx.isEnabled());
     this.syncMacro(macroStore.get());
+    this.syncSettings();
     store.subscribe((state) => this.sync(state));
     uisfx.subscribe((enabled) => this.syncSound(enabled));
     macroStore.subscribe((mState) => this.syncMacro(mState));
+    settingsStore.subscribe(() => this.syncSettings());
   }
 
   private render(): void {
@@ -293,10 +297,40 @@ export class TopHeader {
               aria-expanded="false"
             >View</button>
             <div class="menu-dropdown" data-dropdown="view" role="menu">
-              <button class="menu-option" role="menuitem" data-cmd="toggle-rail">
-                <span>Toggle Object Sidebar</span>
-                <span class="menu-kbd">\\ / ⌘B</span>
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-rail">
+                <span>Atlas Sidebar</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-check="railVisible"></span>
+                  <span class="menu-kbd">\\ / ⌘B</span>
+                </span>
               </button>
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-3d-pane">
+                <span>3D Viewport</span>
+                <span class="menu-check" data-check="pane3d"></span>
+              </button>
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-spectra-pane">
+                <span>Spectra Pane</span>
+                <span class="menu-check" data-check="paneSpectra"></span>
+              </button>
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-status-bar">
+                <span>Status Bar</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-check="statusBar"></span>
+                  <span class="menu-kbd">Alt+B</span>
+                </span>
+              </button>
+              <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="swap-panes">
+                <span>Swap 3D / Spectra Sides</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-check="swapPanes"></span>
+                  <span class="menu-kbd">Alt+S</span>
+                </span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="reset-split-ratio">
+                <span>Reset Split Ratio (42 / 58)</span>
+                <span class="menu-kbd">Alt+0</span>
+              </button>
+              <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="recenter" data-tip-title="Re-center 3D Camera" data-tip="Restore home camera framing (1 Face-on, 2 Edge-on, 3 Iso, 0 Reset)." data-tip-shortcut="R">
                 <span>Re-center 3D Camera</span>
                 <span class="menu-kbd">0 / R</span>
@@ -815,6 +849,15 @@ export class TopHeader {
     if (check) check.textContent = enabled ? '✓' : '';
   }
 
+  private syncSettings(): void {
+    const showStatus = settingsStore.get().showPerfFooter;
+    const sb = this.el.querySelector('[data-check="statusBar"]');
+    if (sb) sb.textContent = showStatus ? '✓' : '';
+    this.el
+      .querySelector('[data-cmd="toggle-status-bar"]')
+      ?.setAttribute('aria-checked', String(showStatus));
+  }
+
   private runCommand(cmd: string): void {
     const st = store.get();
     switch (cmd) {
@@ -839,7 +882,30 @@ export class TopHeader {
         break;
       case 'toggle-rail':
         uisfx.play('click');
-        store.patch({ railCollapsed: !st.railCollapsed });
+        store.toggleRail();
+        break;
+      case 'toggle-3d-pane':
+        uisfx.play('select');
+        store.toggle3DPane();
+        break;
+      case 'toggle-spectra-pane':
+        uisfx.play('select');
+        store.toggleSpectraPane();
+        break;
+      case 'toggle-status-bar': {
+        const next = !settingsStore.get().showPerfFooter;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        settingsStore.update({ showPerfFooter: next });
+        break;
+      }
+      case 'swap-panes': {
+        const next = store.toggleSwapPanes();
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        break;
+      }
+      case 'reset-split-ratio':
+        uisfx.play('click');
+        this.actions.onResetSplitRatio?.();
         break;
       case 'recenter':
         uisfx.play('click');
@@ -1203,6 +1269,16 @@ export class TopHeader {
 
     const cvdNode = this.el.querySelector('[data-check="colorblindSafe"]');
     if (cvdNode) cvdNode.textContent = state.colorblindSafe ? '✓' : '';
+
+    const syncViewToggle = (checkKey: string, cmd: string, checked: boolean) => {
+      const node = this.el.querySelector(`[data-check="${checkKey}"]`);
+      if (node) node.textContent = checked ? '✓' : '';
+      this.el.querySelector(`[data-cmd="${cmd}"]`)?.setAttribute('aria-checked', String(checked));
+    };
+    syncViewToggle('railVisible', 'toggle-rail', !state.railCollapsed);
+    syncViewToggle('pane3d', 'toggle-3d-pane', state.layoutMode !== 'spectra');
+    syncViewToggle('paneSpectra', 'toggle-spectra-pane', state.layoutMode !== '3d');
+    syncViewToggle('swapPanes', 'swap-panes', state.swapPanes);
   }
 
   setAskOpen(open: boolean): void {

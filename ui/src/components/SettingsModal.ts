@@ -6,6 +6,7 @@ import {
   type TooltipDelayMs,
   type UiDensityMode,
 } from '../state/settings';
+import { store } from '../state/store';
 import type { ScaleId, ThemeMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -100,6 +101,12 @@ export class SettingsModal {
     this.unsubSettings = settingsStore.subscribe((settings) => {
       this.syncUI(settings);
     });
+    store.subscribe((st, changed) => {
+      if (changed.has('swapPanes')) {
+        this.syncWorkspaceSwitches(st.swapPanes);
+      }
+    });
+    this.syncWorkspaceSwitches(store.get().swapPanes);
   }
 
   isOpen(): boolean {
@@ -298,7 +305,7 @@ export class SettingsModal {
                   <button
                     type="button"
                     role="switch"
-                    aria-checked="true"
+                    aria-checked="false"
                     class="settings-switch"
                     data-setting="tooltipShowPhysics"
                     aria-label="Show Physics Equations and Units in Tooltips"
@@ -398,8 +405,23 @@ export class SettingsModal {
 
                 <div class="settings-row">
                   <div class="settings-row-text">
-                    <div class="settings-row-title">Show Telemetry Footer</div>
-                    <div class="settings-row-sub">Display the bottom status bar with engine latency, memory usage, and data credits.</div>
+                    <div class="settings-row-title">Swap 3D / Spectra Sides</div>
+                    <div class="settings-row-sub">Place the spectra pane on the left and the 3D viewport on the right (Alt+S).</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-workspace-setting="swapPanes"
+                    aria-label="Swap 3D and Spectra Sides"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Show Status Bar</div>
+                    <div class="settings-row-sub">Display the bottom status bar with connection state and data credits (Alt+B).</div>
                   </div>
                   <button
                     type="button"
@@ -407,7 +429,7 @@ export class SettingsModal {
                     aria-checked="true"
                     class="settings-switch"
                     data-setting="showPerfFooter"
-                    aria-label="Show Telemetry Footer"
+                    aria-label="Show Status Bar"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
               </div>
@@ -602,6 +624,16 @@ export class SettingsModal {
       });
     });
 
+    // Workspace switches (StudioStore-backed)
+    this.el.querySelectorAll<HTMLButtonElement>('[data-workspace-setting]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.workspaceSetting === 'swapPanes') {
+          const next = store.toggleSwapPanes();
+          uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        }
+      });
+    });
+
     // Segmented selectors
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -709,6 +741,14 @@ export class SettingsModal {
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('defaultScale', settings.defaultScale);
+  }
+
+  private syncWorkspaceSwitches(swapPanes: boolean): void {
+    const swapBtn = this.el.querySelector<HTMLButtonElement>('[data-workspace-setting="swapPanes"]');
+    if (swapBtn) {
+      swapBtn.setAttribute('aria-checked', String(swapPanes));
+      swapBtn.classList.toggle('is-checked', swapPanes);
+    }
   }
 
   private async refreshDiagnostics(): Promise<void> {

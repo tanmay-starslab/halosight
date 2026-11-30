@@ -114,7 +114,7 @@ export class StatusBar {
         >
           GitHub ↗
         </a>
-        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <span class="status-sep sb-sep" data-sep="credits" aria-hidden="true"></span>
         <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
           Data Credits
         </button>

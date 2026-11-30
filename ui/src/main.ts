@@ -1032,6 +1032,7 @@ function bootstrap(): void {
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenProjectBundler: () => openProjectBundler(),
     onSetUiMode: (mode) => setUiMode(mode),
+    onResetSplitRatio: () => split.resetRatio(),
   });
 
   const showToast = createToastController(root);
@@ -4101,6 +4102,7 @@ function bootstrap(): void {
       onClearCompare: clearComparisonReference,
       onOpenExport: () => openExportStudio('figure'),
       onTogglePerfHud: togglePerfHud,
+      onResetSplitRatio: () => split.resetRatio(),
       onCameraPreset: applyCameraPreset,
       onToggleRoiProbe: toggleRoiProbe,
       onToggleProjection: toggleProjectionMode,
@@ -4631,8 +4633,13 @@ function bootstrap(): void {
   });
 
   store.subscribe((state, changed) => {
-    if (changed.has('railCollapsed') || changed.has('layoutMode') || changed.has('uiMode')) {
-      window.setTimeout(handleResize, 165);
+    if (
+      changed.has('railCollapsed') ||
+      changed.has('layoutMode') ||
+      changed.has('swapPanes') ||
+      changed.has('uiMode')
+    ) {
+      window.setTimeout(handleResize, 175);
     }
     if (changed.has('activeObject') || changed.has('engineMode')) {
       const isLocal =
@@ -4932,6 +4939,25 @@ function bootstrap(): void {
         e.preventDefault();
         if (st.layoutMode !== 'spectra') uisfx.play('select');
         store.patch({ layoutMode: 'spectra' });
+        return;
+      }
+      if (e.code === 'KeyS' || lowerKey === 's') {
+        e.preventDefault();
+        const swapped = store.toggleSwapPanes();
+        uisfx.play(swapped ? 'toggle-on' : 'toggle-off');
+        return;
+      }
+      if (e.code === 'Digit0' || e.key === '0') {
+        e.preventDefault();
+        uisfx.play('click');
+        split.resetRatio();
+        return;
+      }
+      if (e.code === 'KeyB' || lowerKey === 'b') {
+        e.preventDefault();
+        const next = !settingsStore.get().showPerfFooter;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        settingsStore.update({ showPerfFooter: next });
         return;
       }
       return;
