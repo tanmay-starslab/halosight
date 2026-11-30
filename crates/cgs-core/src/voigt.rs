@@ -707,7 +707,7 @@ fn synthesize_ion_spectrum_impl(
     let (flux_observed, flux_err) = match cfg.snr {
         Some(snr) if snr > 0.0 => apply_photon_noise(
             &flux_lsf,
-            snr_per_pixel(snr, dv, r_ion),
+            snr_per_pixel(snr.clamp(1.0, 1e4), dv, r_ion),
             cfg.noise_seed
                 .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)),
         ),
@@ -897,9 +897,12 @@ pub fn snr_per_pixel(snr_res: f64, dv_kms: f64, resolving_power: Option<f64>) ->
 }
 
 /// Apply deterministic seeded photon + readout noise for a target continuum S/N per pixel.
+/// Per-pixel S/N legitimately falls below 1 when a low S/N per resolution element is spread
+/// over many pixels (low R), so only a tiny positive floor guards the division; callers clamp
+/// the per-resolution-element value instead.
 pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
     let mut rng = SplitMix64::new(seed);
-    let snr = snr.clamp(1.0, 1e4);
+    let snr = snr.clamp(1e-3, 1e4);
     let sigma_bg = 0.15;
     let mut noisy = Vec::with_capacity(flux.len());
     let mut errs = Vec::with_capacity(flux.len());
@@ -2187,5 +2190,32 @@ mod tests {
         assert!((pix - 20.0 * (5.0 * 18_000.0 / C_KMS).sqrt()).abs() < 1e-12);
         assert_eq!(snr_per_pixel(20.0, 50.0, Some(18_000.0)), 20.0);
         assert_eq!(snr_per_pixel(20.0, 5.0, None), 20.0);
+    }
+
+    #[test]
+    fn test_low_r_low_snr_is_not_clamped_per_pixel() {
+        // Server grid (241 px over +/-600 km/s, dv = 5 km/s) at R = 300 and R = 2500 with
+        // S/N_res = 3: per-pixel S/N is 0.21 and 0.61, both below the old floor of 1.
+        let want = 3.0 / (1.0_f64 + 0.15 * 0.15).sqrt();
+        for r in [300.0, 2500.0] {
+            let cfg = SynthesisConfig {
+                v_min_kms: -600.0,
+                v_max_kms: 600.0,
+                num_pixels: 241,
+                resolving_power: Some(r),
+                snr: Some(3.0),
+                run_voigt_fit: false,
+                ..SynthesisConfig::default()
+            };
+            let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+            let n = sp.flux_observed.len() as f64;
+            let rms =
+                (sp.flux_observed.iter().map(|f| (f - 1.0).powi(2)).sum::<f64>() / n).sqrt();
+            let got = (C_KMS / r / 5.0).sqrt() / rms;
+            assert!((got / want - 1.0).abs() < 0.15, "R={r}: S/N_res {got:.2} vs {want:.2}");
+            let err_pix = sp.flux_err[0];
+            let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / snr_per_pixel(3.0, 5.0, Some(r));
+            assert!((err_pix / want_err - 1.0).abs() < 1e-9, "R={r}: err {err_pix} vs {want_err}");
+        }
     }
 }
