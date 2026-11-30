@@ -67,6 +67,7 @@ export type MacroStepKind =
       snr: number;
       redshift?: number | null;
       cloudy_model?: string | null;
+      lsf?: 'cos_g130m_lp4' | 'cos_g160m_lp4' | null;
     }
   | {
       type: 'fit_voigt_multiplet';
@@ -216,7 +217,7 @@ export function describeMacroStep(step: MacroStep): string {
     case 'set_rendering':
       return `${k.render_mode} | ${k.field}${k.colormap ? ` | ${k.colormap}` : ''}`;
     case 'cast_sightline':
-      return `b=${k.impact_kpc.toFixed(1)} kpc | ${k.ion} | R=${Math.round(k.resolving_power)} SNR=${Math.round(k.snr)}`;
+      return `b=${k.impact_kpc.toFixed(1)} kpc | ${k.ion} | ${k.lsf ? (k.lsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R=${Math.round(k.resolving_power)}`} SNR=${Math.round(k.snr)}`;
     case 'fit_voigt_multiplet':
       return `${k.ion} | ${k.components} comp | [${Math.round(k.v_min_kms)}, ${Math.round(k.v_max_kms)}] km/s`;
     case 'compute_radial_profiles':
