@@ -1905,6 +1905,14 @@ export class Hdf5Modal {
         `
         : '';
 
+    // Server-side inspection problems (bridge failure, missing shards, no gas).
+    const warnings = Array.isArray(info.raw.warnings)
+      ? info.raw.warnings.filter((w): w is string => typeof w === 'string')
+      : [];
+    const warningsHtml = warnings
+      .map((w) => `<div class="sim-inspect-warning" role="alert" data-sim-warning>${escapeHtml(w)}</div>`)
+      .join('');
+
     const boxTitle = info.isFitsCube && info.dimensionsLabel ? 'Cube' : 'Box Size';
     const boxDisplay =
       info.isFitsCube && info.dimensionsLabel ? info.dimensionsLabel : info.boxSizeLabel;
@@ -1933,6 +1941,8 @@ export class Hdf5Modal {
       </div>
 
       ${fieldsHtml}
+
+      ${warningsHtml}
 
       <div class="sim-inspect-path mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.resolvedPath)}</div>
     `;

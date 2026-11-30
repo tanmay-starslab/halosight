@@ -8325,6 +8325,12 @@ input[type='range'].studio-range:focus-visible {
   white-space: nowrap;
 }
 
+[data-sim-inspect-card] .sim-inspect-warning {
+  font-size: 11px;
+  color: var(--accent-text);
+  overflow-wrap: anywhere;
+}
+
 .sim-inspect-btn:focus-visible,
 .hdf5-fs-inline-btn:focus-visible {
   outline: 2px solid var(--focus-ring);

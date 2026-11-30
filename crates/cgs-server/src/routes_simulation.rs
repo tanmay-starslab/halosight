@@ -103,6 +103,9 @@ pub struct SimulationInspectResponse {
     pub bh_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arrays: Option<serde_json::Value>,
+    /// Problems found during inspection (bridge failure, missing shards, no gas).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -691,6 +694,7 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
     let mut dm_fields: Vec<String> = Vec::new();
     let mut bh_fields: Vec<String> = Vec::new();
     let mut arrays: Option<serde_json::Value> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     match manifest.format {
         FileFormat::Fits => {
@@ -706,7 +710,17 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
                 .first()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| path.clone());
-            if let Ok(bridge_json) = run_bridge_inspect(&inspect_target, true) {
+            let missing = resolve_snapshot_shards(&path)
+                .map(|set| set.missing_shard_indices())
+                .unwrap_or_default();
+            if !missing.is_empty() {
+                warnings.push(format!("Multi-file snapshot is missing shard(s) {missing:?}"));
+            }
+            let bridge = run_bridge_inspect(&inspect_target, true);
+            if let Err(e) = &bridge {
+                warnings.push(format!("Header inspection failed: {e}"));
+            }
+            if let Ok(bridge_json) = bridge {
                 if let Some(z) = bridge_json.get("redshift").and_then(|v| v.as_f64()) {
                     manifest.redshift = Some(z);
                 }
@@ -779,6 +793,21 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
                     let table = FieldAliasTable::new();
                     manifest.fields = table.discover_fields(&gas_refs);
                 }
+                if manifest.part_types.gas == 0 {
+                    warnings.push(format!(
+                        "No gas (PartType0) found; top-level groups: {top_groups:?}"
+                    ));
+                }
+                let num_files_header = bridge_json
+                    .get("num_files_header")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                if num_files_header > manifest.shard_count {
+                    warnings.push(format!(
+                        "Header expects {num_files_header} files but only {} found",
+                        manifest.shard_count
+                    ));
+                }
             }
         }
         FileFormat::Npz | FileFormat::Npy => {
@@ -810,6 +839,7 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
         dm_fields,
         bh_fields,
         arrays,
+        warnings,
     })
 }
 

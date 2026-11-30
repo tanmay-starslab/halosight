@@ -3169,6 +3169,53 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_simulation_inspect_reports_bridge_failure_and_missing_shards() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-inspect-gappy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        // Valid HDF5 superblock magic but no real HDF5 content: Rust accepts it, the bridge cannot.
+        let mut fake = b"\x89HDF\r\n\x1a\n".to_vec();
+        fake.resize(1024, 0);
+        for idx in [0, 1, 3] {
+            std::fs::write(tmp_dir.join(format!("snap_099.{idx}.hdf5")), &fake).unwrap();
+        }
+
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-gappy-ins"));
+        let req_body = serde_json::json!({ "path": tmp_dir.to_string_lossy() });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.manifest.shard_count, 3);
+        assert!(
+            parsed.warnings.iter().any(|w| w.contains("missing shard(s) [2]")),
+            "{:?}",
+            parsed.warnings
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| w.starts_with("Header inspection failed")),
+            "{:?}",
+            parsed.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
     async fn test_simulation_open_synthetic_fits_cube_into_local_viz() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "cgs-server-test-sim-open-fits-{}",
