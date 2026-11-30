@@ -1688,7 +1688,7 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
     let t_bvh = Instant::now();
     let index = MortonBvhIndex::build(&snap);
     let bvh_ms = t_bvh.elapsed().as_secs_f64() * 1000.0;
-    let bvh_mcells_s = (n as f64) / (bvh_ms.max(1e-4) * 1_000.0);
+    let bvh_mcells_s = safe_throughput(n as f64, bvh_ms);
 
     // ------------------------------------------------------------------------
     // Stage 2: BVH-Culled Multi-Sightline Ray Query vs. Linear Scan
@@ -1738,8 +1738,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             }
         }
     }
-    let ray_speedup = ray_base_ms / ray_acc_ms.max(1e-4);
-    let ray_mcells_s = ((n_rays * n) as f64) / (ray_acc_ms.max(1e-4) * 1_000.0);
+    let ray_speedup = safe_speedup_x(ray_base_ms, ray_acc_ms);
+    let ray_mcells_s = safe_throughput((n_rays * n) as f64, ray_acc_ms);
 
     // ------------------------------------------------------------------------
     // Stage 3: Rayon Tile-Parallel Column Projection vs. Single-Thread Baseline
@@ -1762,8 +1762,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             max_proj_rel_diff = rel;
         }
     }
-    let proj_speedup = proj_base_ms / proj_acc_ms.max(1e-4);
-    let proj_mcells_s = (n as f64) / (proj_acc_ms.max(1e-4) * 1_000.0);
+    let proj_speedup = safe_speedup_x(proj_base_ms, proj_acc_ms);
+    let proj_mcells_s = safe_throughput(n as f64, proj_acc_ms);
 
     // ------------------------------------------------------------------------
     // Stage 4: Vectorized 4-Wide Voigt Evaluation vs. Scalar Reference
@@ -1796,8 +1796,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
     // Prevent dead-code elimination while verifying consistency
     let voigt_acc_sum: f64 = voigt_acc_out.iter().sum();
     let voigt_rel = (voigt_acc_sum - voigt_scalar_sum).abs() / voigt_scalar_sum.abs().max(1e-12);
-    let voigt_speedup = voigt_base_ms / voigt_acc_ms.max(1e-4);
-    let voigt_mpts_s = (n_voigt as f64) / (voigt_acc_ms.max(1e-4) * 1_000.0);
+    let voigt_speedup = safe_speedup_x(voigt_base_ms, voigt_acc_ms);
+    let voigt_mpts_s = safe_throughput(n_voigt as f64, voigt_acc_ms);
 
     // ------------------------------------------------------------------------
     // Stage 5: Radix-2 1D FFT Batch Throughput (Rayon vs. Single-Thread)
@@ -1834,9 +1834,9 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
     }
     let fft_base_ms = t_fft_base.elapsed().as_secs_f64() * 1000.0;
     let fft_rel = (fft_acc_chk - fft_base_chk).abs() / fft_base_chk.abs().max(1e-12);
-    let fft_speedup = fft_base_ms / fft_acc_ms.max(1e-4);
+    let fft_speedup = safe_speedup_x(fft_base_ms, fft_acc_ms);
     let fft_total_pts = (n_batches * fft_len * 2) as f64; // forward + inverse
-    let fft_mpts_s = fft_total_pts / (fft_acc_ms.max(1e-4) * 1_000.0);
+    let fft_mpts_s = safe_throughput(fft_total_pts, fft_acc_ms);
 
     let stages = vec![
         BenchmarkStage {
@@ -1846,7 +1846,7 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             accelerated_ms: round3(bvh_ms),
             baseline_ms: round3(bvh_ms),
             speedup_x: 1.0,
-            throughput_value: round3(bvh_mcells_s),
+            throughput_value: round3_positive(bvh_mcells_s),
             throughput_unit: "Mcells/s".into(),
             detail: format!(
                 "{} nodes, depth {}, leaf {} cells",
@@ -1861,8 +1861,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             category: "Ray-Casting".into(),
             accelerated_ms: round3(ray_acc_ms),
             baseline_ms: round3(ray_base_ms),
-            speedup_x: round2(ray_speedup),
-            throughput_value: round3(ray_mcells_s),
+            speedup_x: round2_positive(ray_speedup),
+            throughput_value: round3_positive(ray_mcells_s),
             throughput_unit: "Mcells/s".into(),
             detail: format!(
                 "{n_rays} rays, {total_hits} intersections, {missed_ray_cells} missed cells"
@@ -1874,8 +1874,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             category: "2D Projection".into(),
             accelerated_ms: round3(proj_acc_ms),
             baseline_ms: round3(proj_base_ms),
-            speedup_x: round2(proj_speedup),
-            throughput_value: round3(proj_mcells_s),
+            speedup_x: round2_positive(proj_speedup),
+            throughput_value: round3_positive(proj_mcells_s),
             throughput_unit: "Mcells/s".into(),
             detail: format!(
                 "{grid_n}x{grid_n} Morton-coherent Rayon, max rel diff {:.2e}",
@@ -1888,8 +1888,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             category: "Spectroscopy".into(),
             accelerated_ms: round3(voigt_acc_ms),
             baseline_ms: round3(voigt_base_ms),
-            speedup_x: round2(voigt_speedup),
-            throughput_value: round3(voigt_mpts_s),
+            speedup_x: round2_positive(voigt_speedup),
+            throughput_value: round3_positive(voigt_mpts_s),
             throughput_unit: "Mpts/s".into(),
             detail: format!("{n_voigt} Faddeeva/GH8 evals, rel diff {:.2e}", voigt_rel),
         },
@@ -1899,8 +1899,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
             category: "Spectral / Lensing".into(),
             accelerated_ms: round3(fft_acc_ms),
             baseline_ms: round3(fft_base_ms),
-            speedup_x: round2(fft_speedup),
-            throughput_value: round3(fft_mpts_s),
+            speedup_x: round2_positive(fft_speedup),
+            throughput_value: round3_positive(fft_mpts_s),
             throughput_unit: "Mpts/s".into(),
             detail: format!(
                 "{n_batches}x{fft_len}-pt fwd+inv transforms, rel diff {:.2e}",
@@ -1919,8 +1919,8 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
     BenchmarkReport {
         n_cells: n,
         rayon_threads,
-        total_elapsed_ms: round2(total_t0.elapsed().as_secs_f64() * 1000.0),
-        geometric_speedup_x: round2(geometric_speedup_x),
+        total_elapsed_ms: round2_positive(total_t0.elapsed().as_secs_f64() * 1000.0),
+        geometric_speedup_x: round2_positive(geometric_speedup_x),
         bvh_nodes: index.nodes.len(),
         bvh_depth: index.max_depth,
         bvh_memory_kb: round2((index.memory_bytes() as f64) / 1024.0),
@@ -1931,6 +1931,39 @@ pub fn run_engine_benchmark(n_cells: usize) -> BenchmarkReport {
     }
 }
 
+/// Minimum stage duration floor [ms] so sub-microsecond timings never yield `0.0`, `NaN`, or `inf`.
+const MIN_STAGE_MS: f64 = 1e-6;
+
+#[inline]
+fn safe_speedup_x(baseline_ms: f64, accelerated_ms: f64) -> f64 {
+    let base = if baseline_ms.is_finite() {
+        baseline_ms.max(MIN_STAGE_MS)
+    } else {
+        MIN_STAGE_MS
+    };
+    let acc = if accelerated_ms.is_finite() {
+        accelerated_ms.max(MIN_STAGE_MS)
+    } else {
+        MIN_STAGE_MS
+    };
+    (base / acc).clamp(MIN_STAGE_MS, 1e9)
+}
+
+#[inline]
+fn safe_throughput(work_units: f64, elapsed_ms: f64) -> f64 {
+    let ms = if elapsed_ms.is_finite() {
+        elapsed_ms.max(MIN_STAGE_MS)
+    } else {
+        MIN_STAGE_MS
+    };
+    let work = if work_units.is_finite() {
+        work_units.max(MIN_STAGE_MS)
+    } else {
+        MIN_STAGE_MS
+    };
+    (work / (ms * 1_000.0)).clamp(MIN_STAGE_MS, 1e12)
+}
+
 #[inline]
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -1939,6 +1972,22 @@ fn round2(v: f64) -> f64 {
 #[inline]
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[inline]
+fn round2_positive(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.01;
+    }
+    round2(v).max(0.01)
+}
+
+#[inline]
+fn round3_positive(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.001;
+    }
+    round3(v).max(0.001)
 }
 
 // ============================================================================
@@ -2042,6 +2091,36 @@ mod tests {
                 "axis {axis} max relative error {max_rel:.3e} exceeded 1e-5"
             );
         }
+    }
+
+    #[test]
+    fn safe_speedup_and_throughput_handle_zero_and_extreme_timings() {
+        let edge_pairs = [
+            (0.0, 0.0),
+            (0.0, 5.0),
+            (5.0, 0.0),
+            (1e-12, 1e-12),
+            (0.01, 500.0), // heavy CI thread contention -> raw ratio 2e-5 < 0.005
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::INFINITY),
+            (-1.0, 2.0),
+        ];
+        for (base_ms, acc_ms) in edge_pairs {
+            let s = round2_positive(safe_speedup_x(base_ms, acc_ms));
+            assert!(
+                s.is_finite() && s > 0.0,
+                "safe_speedup_x({base_ms}, {acc_ms}) produced non-positive/non-finite {s}"
+            );
+            let tp = round3_positive(safe_throughput(16_384.0, acc_ms));
+            assert!(
+                tp.is_finite() && tp > 0.0,
+                "safe_throughput(16384, {acc_ms}) produced non-positive/non-finite {tp}"
+            );
+        }
+        assert_eq!(round2_positive(safe_speedup_x(10.0, 2.5)), 4.0);
+        assert_eq!(round2_positive(safe_speedup_x(0.0, 0.0)), 1.0);
     }
 
     #[test]
