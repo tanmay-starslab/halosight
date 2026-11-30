@@ -771,6 +771,7 @@ mod tests {
             v_centroid_kms: 12.5,
             log_n_aod: 14.18,
             saturated: false,
+            ..Default::default()
         };
         let kin_ovii = SpectrumKinematics {
             ew_ma: 6.45,
@@ -781,6 +782,7 @@ mod tests {
             v_centroid_kms: -3.2,
             log_n_aod: 15.62,
             saturated: false,
+            ..Default::default()
         };
 
         let table = format_kinematics_latex(
@@ -814,6 +816,7 @@ mod tests {
             v_centroid_kms: -8.4,
             log_n_aod: 14.92,
             saturated: true,
+            ..Default::default()
         };
         let kin_nondet = SpectrumKinematics::default();
 

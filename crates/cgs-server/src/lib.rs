@@ -800,6 +800,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(
+            "/api/spectra/continuum-fit",
+            post(routes_spectra::spectra_continuum_fit_handler),
+        )
+        .route(
             "/api/kinematics/azimuthal",
             post(routes_spectra::kinematics_azimuthal_handler),
         )

@@ -20,9 +20,11 @@ use cgs_core::{
         IonizationModelInfo, ALL_IONS,
     },
     kinematics::{
-        compute_azimuthal_profile, compute_cog_curves, compute_kinematics, compute_velocity_xcorr,
-        decompose_thermal_turbulent, ion_atomic_mass_amu, AzimuthalProfileResult, CogResponse,
-        SpectrumKinematics, ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
+        compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
+        compute_kinematics_with_continuum_err, compute_velocity_xcorr, compute_windowed_kinematics,
+        decompose_thermal_turbulent, fit_legendre_continuum, ion_atomic_mass_amu,
+        AzimuthalProfileResult, CogResponse, ContinuumFitResult, SpectrumKinematics,
+        ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
     },
     profiles::{
         compute_radial_profiles, compute_virial_reference_profile, CoolCoreScorecard,
@@ -397,6 +399,166 @@ pub(crate) async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequ
 
     let res = compute_velocity_xcorr(&req.vel_kms, &req.flux_a, &req.flux_b, req.max_lag_kms);
     (StatusCode::OK, Json::<VelocityXcorrResult>(res)).into_response()
+}
+
+fn default_continuum_degree() -> usize {
+    1
+}
+
+fn default_continuum_sigma_clip() -> f64 {
+    3.0
+}
+
+fn default_continuum_max_iter() -> usize {
+    5
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SpectraContinuumFitRequest {
+    vel_kms: Vec<f64>,
+    flux: Vec<f64>,
+    #[serde(default)]
+    flux_err: Vec<f64>,
+    #[serde(default)]
+    windows: Vec<[f64; 2]>,
+    #[serde(default = "default_continuum_degree")]
+    degree: usize,
+    #[serde(default = "default_continuum_sigma_clip")]
+    sigma_clip: f64,
+    #[serde(default = "default_continuum_max_iter")]
+    max_iter: usize,
+    #[serde(default)]
+    lambda0_a: Option<f64>,
+    #[serde(default)]
+    f_osc: Option<f64>,
+    #[serde(default)]
+    snr: Option<f64>,
+    #[serde(default)]
+    measure_window: Option<[f64; 2]>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SpectraContinuumFitResponse {
+    #[serde(flatten)]
+    fit: ContinuumFitResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kinematics: Option<SpectrumKinematics>,
+}
+
+pub(crate) async fn spectra_continuum_fit_handler(
+    Json(req): Json<SpectraContinuumFitRequest>,
+) -> Response {
+    if req.vel_kms.len() < 2 || req.vel_kms.len() != req.flux.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms and flux must have equal length >= 2",
+            })),
+        )
+            .into_response();
+    }
+    if req.vel_kms.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Spectrum length exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels"),
+            })),
+        )
+            .into_response();
+    }
+    if !req.flux_err.is_empty() && req.flux_err.len() != req.vel_kms.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "flux_err must either be empty or match vel_kms length",
+            })),
+        )
+            .into_response();
+    }
+    if req.degree > 4 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Legendre polynomial degree must be in 0..=4",
+            })),
+        )
+            .into_response();
+    }
+
+    let task = tokio::task::spawn_blocking(move || {
+        let windows: Vec<(f64, f64)> = req.windows.iter().map(|&[a, b]| (a, b)).collect();
+        let fit = fit_legendre_continuum(
+            &req.vel_kms,
+            &req.flux,
+            &req.flux_err,
+            &windows,
+            req.degree,
+            req.sigma_clip,
+            req.max_iter,
+        );
+
+        let kinematics = match (req.lambda0_a, req.f_osc) {
+            (Some(lam), Some(f_osc))
+                if lam.is_finite() && lam > 0.0 && f_osc.is_finite() && f_osc > 0.0 =>
+            {
+                let snr = req.snr.unwrap_or_else(|| {
+                    let mut valid: Vec<f64> = fit
+                        .normalized_err
+                        .iter()
+                        .copied()
+                        .filter(|e| e.is_finite() && *e > 0.0)
+                        .collect();
+                    if valid.is_empty() {
+                        25.0
+                    } else {
+                        valid.sort_by(|a, b| a.total_cmp(b));
+                        let med_err = valid[valid.len() / 2];
+                        if med_err > 1e-9 {
+                            1.0 / med_err
+                        } else {
+                            1e6
+                        }
+                    }
+                });
+                let kin = if let Some([v_lo, v_hi]) = req.measure_window {
+                    compute_windowed_kinematics(
+                        &req.vel_kms,
+                        &fit.normalized_flux,
+                        v_lo,
+                        v_hi,
+                        lam,
+                        f_osc,
+                        snr,
+                        Some(&fit.continuum_rel_err),
+                    )
+                } else {
+                    compute_kinematics_with_continuum_err(
+                        &req.vel_kms,
+                        &fit.normalized_flux,
+                        lam,
+                        f_osc,
+                        snr,
+                        Some(&fit.continuum_rel_err),
+                    )
+                };
+                Some(kin)
+            }
+            _ => None,
+        };
+
+        SpectraContinuumFitResponse { fit, kinematics }
+    });
+
+    match task.await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Continuum fit worker failed: {err}"),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 fn default_azimuthal_n_bins() -> usize {
