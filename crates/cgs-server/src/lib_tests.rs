@@ -4345,18 +4345,25 @@ use std::io::Read;
         };
         let casts = || state.counters.read().unwrap().total_raycasts;
 
-        // Warm the snapshot so the aborted request reaches the blocking worker.
+        // Warm the snapshot so the aborted request reaches the blocking worker, then time a
+        // warm cast so the wait below scales with machine speed.
         assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
-        assert_eq!(casts(), 1);
+        let t0 = std::time::Instant::now();
+        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
+        let warm = t0.elapsed();
+        assert_eq!(casts(), 2);
 
         // Poll once, then drop the future: what an aborted browser fetch does to the handler.
         let dropped = tokio::time::timeout(std::time::Duration::ZERO, cast()).await;
         assert!(dropped.is_err(), "request must still be in flight when dropped");
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        assert_eq!(casts(), 1, "an aborted cast must not run synthesis to completion");
+        let deadline = std::time::Instant::now() + warm * 4 + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            assert_eq!(casts(), 2, "an aborted cast must not run synthesis to completion");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
 
         assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
-        assert_eq!(casts(), 2);
+        assert_eq!(casts(), 3);
     }
 
     #[tokio::test]

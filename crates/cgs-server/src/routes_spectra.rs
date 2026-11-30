@@ -42,6 +42,8 @@ use std::sync::Arc;
 
 /// Set when a raycast handler future is dropped (the client aborted the fetch), so the
 /// blocking worker skips its remaining stages instead of running a superseded cast to the end.
+/// Relies on hyper dropping the handler when the client disconnects; a buffering reverse proxy
+/// that keeps the upstream request open defeats it.
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -1110,6 +1112,9 @@ pub(crate) async fn ray_cast_handler(
         }
         let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
@@ -1657,6 +1662,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         }
         let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let t_voigt = std::time::Instant::now();
         let snr = synthesis.snr.unwrap_or(30.0);
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
