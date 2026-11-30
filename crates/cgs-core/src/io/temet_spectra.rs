@@ -399,6 +399,9 @@ pub const SALSA_LINES: &[SalsaLineSpec] = &[
     SalsaLineSpec { line_name: "CI_1277", ion_key: "CI", lambda0_a: 1277.2452, f_osc: 0.0853 },
     SalsaLineSpec { line_name: "CI_1276", ion_key: "CI", lambda0_a: 1276.4822, f_osc: 0.00589 },
     SalsaLineSpec { line_name: "CI_1260", ion_key: "CI", lambda0_a: 1260.7351, f_osc: 0.0507 },
+    SalsaLineSpec { line_name: "CI_1194", ion_key: "CI", lambda0_a: 1194.0635, f_osc: 0.0124 },
+    SalsaLineSpec { line_name: "CI_1193", ion_key: "CI", lambda0_a: 1193.0308, f_osc: 0.0409 },
+    SalsaLineSpec { line_name: "CI_1188", ion_key: "CI", lambda0_a: 1188.8332, f_osc: 0.0124 },
     // CII, CIII, CIV
     SalsaLineSpec { line_name: "CII_1334", ion_key: "CII", lambda0_a: 1334.5323, f_osc: 0.1278 },
     SalsaLineSpec { line_name: "CII_1036", ion_key: "CII", lambda0_a: 1036.3367, f_osc: 0.1180 },
@@ -457,9 +460,14 @@ pub const SALSA_LINES: &[SalsaLineSpec] = &[
     SalsaLineSpec { line_name: "FeI_3021", ion_key: "FeI", lambda0_a: 3021.519, f_osc: 0.104 },
     SalsaLineSpec { line_name: "FeI_2984", ion_key: "FeI", lambda0_a: 2984.440, f_osc: 0.043 },
     SalsaLineSpec { line_name: "FeI_2967", ion_key: "FeI", lambda0_a: 2967.765, f_osc: 0.0438 },
+    SalsaLineSpec { line_name: "FeI_2936", ion_key: "FeI", lambda0_a: 2937.7603, f_osc: 0.0253 },
     SalsaLineSpec { line_name: "FeI_2719", ion_key: "FeI", lambda0_a: 2719.833, f_osc: 0.122 },
     SalsaLineSpec { line_name: "FeI_2523", ion_key: "FeI", lambda0_a: 2523.608, f_osc: 0.204 },
+    SalsaLineSpec { line_name: "FeI_2501", ion_key: "FeI", lambda0_a: 2501.8856, f_osc: 0.0499 },
     SalsaLineSpec { line_name: "FeI_2484", ion_key: "FeI", lambda0_a: 2484.021, f_osc: 0.544 },
+    SalsaLineSpec { line_name: "FeI_2298", ion_key: "FeI", lambda0_a: 2298.8768, f_osc: 0.0220 },
+    SalsaLineSpec { line_name: "FeI_2166", ion_key: "FeI", lambda0_a: 2167.4534, f_osc: 0.150 },
+    SalsaLineSpec { line_name: "FeI_1934", ion_key: "FeI", lambda0_a: 1934.535, f_osc: 0.068 },
     // FeII
     SalsaLineSpec { line_name: "FeII_2600", ion_key: "FeII", lambda0_a: 2600.1729, f_osc: 0.2394 },
     SalsaLineSpec { line_name: "FeII_2586", ion_key: "FeII", lambda0_a: 2586.6500, f_osc: 0.06918 },
@@ -471,6 +479,14 @@ pub const SALSA_LINES: &[SalsaLineSpec] = &[
     SalsaLineSpec { line_name: "FeII_1608", ion_key: "FeII", lambda0_a: 1608.4511, f_osc: 0.05770 },
     SalsaLineSpec { line_name: "FeII_1260", ion_key: "FeII", lambda0_a: 1260.5330, f_osc: 0.02400 },
     SalsaLineSpec { line_name: "FeII_1144", ion_key: "FeII", lambda0_a: 1144.9379, f_osc: 0.08300 },
+    SalsaLineSpec { line_name: "FeII_1143", ion_key: "FeII", lambda0_a: 1143.2260, f_osc: 0.01920 },
+    SalsaLineSpec { line_name: "FeII_1125", ion_key: "FeII", lambda0_a: 1125.4477, f_osc: 0.01560 },
+    SalsaLineSpec { line_name: "FeII_1121", ion_key: "FeII", lambda0_a: 1121.9748, f_osc: 0.02900 },
+    SalsaLineSpec { line_name: "FeII_1096", ion_key: "FeII", lambda0_a: 1096.8769, f_osc: 0.03270 },
+    SalsaLineSpec { line_name: "FeII_1081", ion_key: "FeII", lambda0_a: 1081.8748, f_osc: 0.01260 },
+    SalsaLineSpec { line_name: "FeII_1063a", ion_key: "FeII", lambda0_a: 1063.9718, f_osc: 0.00475 },
+    SalsaLineSpec { line_name: "FeII_1063b", ion_key: "FeII", lambda0_a: 1063.1764, f_osc: 0.05470 },
+    SalsaLineSpec { line_name: "FeII_926", ion_key: "FeII", lambda0_a: 926.2257, f_osc: 0.00200 },
 ];
 
 /// Complete serializable SALSA registry bundle for API discovery (`GET /api/tng/spectra/catalog`).
@@ -568,12 +584,14 @@ pub fn salsa_line_spec(line_name: &str) -> Option<&'static SalsaLineSpec> {
     {
         return Some(exact);
     }
-    // Fallback: match ion prefix to primary line if user passed just `"MgII"` or `"OVI"`
-    let ion_prefix = norm.split('_').next().unwrap_or(&norm);
-    if let Some(ion) = salsa_ion_spec(ion_prefix) {
-        return SALSA_LINES
-            .iter()
-            .find(|l| l.line_name.eq_ignore_ascii_case(ion.primary_line));
+    // Fallback ONLY for bare ion keys (no `_` transition suffix, e.g. `"MgII"` or `"OVI"`).
+    // Never silently alias an unlisted transition like `"FeII_9999"` to the ion's primary line!
+    if !norm.contains('_') {
+        if let Some(ion) = salsa_ion_spec(&norm) {
+            return SALSA_LINES
+                .iter()
+                .find(|l| l.line_name.eq_ignore_ascii_case(ion.primary_line));
+        }
     }
     None
 }
@@ -948,10 +966,14 @@ pub fn temet_ray_to_cutout_rayspec(
     }
 }
 
+/// Default spatial tiling per sky dimension used by `temet`'s 16-chunk `n1000d2-fullbox`
+/// (`4 x 4 = 16` tiles of `250 x 250 = 62,500` rays concatenated sequentially by `concat_spectra`).
+pub const SALSA_FULLBOX_TILES_PER_DIM: usize = 4;
+
 /// One matched sightline from the O(1) uniform full-box grid solver (`n1000d2-fullbox`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UniformGridRayMatch {
-    /// Global 1D spectrum index (`ix * n_per_dim + iy`), directly usable in `?index=N`.
+    /// Global 1D spectrum index in the concatenated SALSA catalog, directly usable in `?index=N`.
     pub ray_index: usize,
     pub ix: usize,
     pub iy: usize,
@@ -961,6 +983,35 @@ pub struct UniformGridRayMatch {
     pub b_kpc: f64,
     /// Azimuthal angle in the `(x, y)` sky plane [deg, `0..360`).
     pub azimuth_deg: f64,
+}
+
+/// Compute the global 1D spectrum index for grid cell `(ix, iy)` on an `n_per_dim x n_per_dim`
+/// uniform full-box grid concatenated across `n_tiles_per_dim x n_tiles_per_dim` spatial tiles
+/// (`temet`'s `generate_rays_voronoi_fullbox` + `concat_spectra` layout).
+///
+/// - For SALSA 16-chunk `n1000d2-fullbox`, pass `n_tiles_per_dim = 4` (`SALSA_FULLBOX_TILES_PER_DIM`):
+///   `tile_n = n_per_dim / 4`, `tile_idx = (ix / tile_n) * 4 + (iy / tile_n)`,
+///   `local_idx = (ix % tile_n) * tile_n + (iy % tile_n)`,
+///   `global_idx = tile_idx * (tile_n * tile_n) + local_idx`.
+/// - For an unsplit uniform grid, pass `n_tiles_per_dim = 1` (reduces to `ix * n_per_dim + iy`).
+#[inline]
+pub fn uniform_fullbox_ray_index(
+    ix: usize,
+    iy: usize,
+    n_per_dim: usize,
+    n_tiles_per_dim: usize,
+) -> usize {
+    if n_tiles_per_dim <= 1 || !n_per_dim.is_multiple_of(n_tiles_per_dim) {
+        return ix * n_per_dim + iy;
+    }
+    let tile_n = n_per_dim / n_tiles_per_dim;
+    let tx = ix / tile_n;
+    let ty = iy / tile_n;
+    let lx = ix % tile_n;
+    let ly = iy % tile_n;
+    let tile_idx = tx * n_tiles_per_dim + ty;
+    let local_idx = lx * tile_n + ly;
+    tile_idx * (tile_n * tile_n) + local_idx
 }
 
 /// Compute the `(x, y, 0.0)` starting position [`ckpc/h`] of ray `(ix, iy)` on a uniform
@@ -985,6 +1036,10 @@ pub fn uniform_fullbox_ray_pos(
 /// O(1)-per-candidate subhalo-to-ray-index matcher for `n1000d2-fullbox` (`1000 x 1000` uniform
 /// grid along $\hat{z}$).
 ///
+/// Pass `n_tiles_per_dim = SALSA_FULLBOX_TILES_PER_DIM` (`4`) for `temet`'s 16-chunk concatenated
+/// SALSA catalogs (`4 x 4` spatial tiles of `250 x 250` rays, `cell_centered = false`), or
+/// `n_tiles_per_dim = 1` for unsplit uniform grids.
+///
 /// Computes exact periodic 2D impact parameters around `subhalo_pos_ckpc_h`, returning up to
 /// `limit` sightlines within `max_b_kpc`, sorted by ascending `(b_kpc, ray_index)`.
 /// Matches brute-force `ray_pos` scanning identically without reading any HDF5 arrays.
@@ -996,6 +1051,7 @@ pub fn match_uniform_fullbox_rays(
     little_h: f64,
     max_b_kpc: f64,
     n_per_dim: usize,
+    n_tiles_per_dim: usize,
     cell_centered: bool,
     limit: usize,
 ) -> Vec<UniformGridRayMatch> {
@@ -1027,7 +1083,7 @@ pub fn match_uniform_fullbox_rays(
                 let b2 = dx_phys * dx_phys + dy_phys * dy_phys;
                 if b2 <= max_b_sq_kpc + 1e-12 {
                     matches.push(UniformGridRayMatch {
-                        ray_index: ix * n_per_dim + iy,
+                        ray_index: uniform_fullbox_ray_index(ix, iy, n_per_dim, n_tiles_per_dim),
                         ix,
                         iy,
                         ray_pos_ckpc_h: pos,
@@ -1066,7 +1122,7 @@ pub fn match_uniform_fullbox_rays(
                 let b2 = dx_phys * dx_phys + dy_phys * dy_phys;
                 if b2 <= max_b_sq_kpc + 1e-12 {
                     matches.push(UniformGridRayMatch {
-                        ray_index: ix * n_per_dim + iy,
+                        ray_index: uniform_fullbox_ray_index(ix, iy, n_per_dim, n_tiles_per_dim),
                         ix,
                         iy,
                         ray_pos_ckpc_h: [rx, ry, 0.0],
@@ -1768,32 +1824,55 @@ mod tests {
 
     #[test]
     fn test_o1_uniform_fullbox_matches_bruteforce_across_periodic_boundary() {
-        // Use a smaller N=64 grid so brute force over all 4096 rays is instant in unit tests
+        // Use N=64 grid so brute force over all 4096 rays is instant, testing both:
+        // - n_tiles_per_dim = 4 (SALSA 16-chunk 4x4 spatial tile concatenation)
+        // - n_tiles_per_dim = 1 (unsplit uniform grid)
         let n_per_dim = 64usize;
         let box_size = 35_000.0;
         let z = 0.5;
         let h = TNG_LITTLE_H;
-        // Place subhalo right near corner (0, 0) to force periodic wrapping on BOTH x and y!
+        // Place subhalo right near corner (0, 0) to force periodic wrapping across tile boundaries!
         let sub_pos = [34_920.0, 45.0, 12_000.0];
         let max_b_kpc = 1_500.0;
 
-        for cell_centered in [false, true] {
-            let fast = match_uniform_fullbox_rays(
-                sub_pos,
-                box_size,
-                z,
-                h,
-                max_b_kpc,
-                n_per_dim,
-                cell_centered,
-                1000,
-            );
+        for n_tiles in [1usize, SALSA_FULLBOX_TILES_PER_DIM] {
+            let tile_n = n_per_dim / n_tiles;
+            for cell_centered in [false, true] {
+                // Build explicit concatenated ray_pos table exactly as temet's concat_spectra does
+                let mut ray_table: Vec<[f64; 3]> = Vec::with_capacity(n_per_dim * n_per_dim);
+                for tx in 0..n_tiles {
+                    for ty in 0..n_tiles {
+                        for lx in 0..tile_n {
+                            for ly in 0..tile_n {
+                                let ix = tx * tile_n + lx;
+                                let iy = ty * tile_n + ly;
+                                ray_table.push(uniform_fullbox_ray_pos(
+                                    ix,
+                                    iy,
+                                    n_per_dim,
+                                    box_size,
+                                    cell_centered,
+                                ));
+                            }
+                        }
+                    }
+                }
 
-            // Brute-force scan over all n_per_dim^2 rays
-            let mut brute = Vec::new();
-            for ix in 0..n_per_dim {
-                for iy in 0..n_per_dim {
-                    let pos = uniform_fullbox_ray_pos(ix, iy, n_per_dim, box_size, cell_centered);
+                let fast = match_uniform_fullbox_rays(
+                    sub_pos,
+                    box_size,
+                    z,
+                    h,
+                    max_b_kpc,
+                    n_per_dim,
+                    n_tiles,
+                    cell_centered,
+                    1000,
+                );
+
+                // Brute-force scan directly over the concatenated ray_table
+                let mut brute = Vec::new();
+                for (global_idx, &pos) in ray_table.iter().enumerate() {
                     let (b_kpc, _) = periodic_impact_parameter_2d_kpc(
                         pos,
                         sub_pos,
@@ -1803,19 +1882,40 @@ mod tests {
                         h,
                     );
                     if b_kpc <= max_b_kpc + 1e-12 {
-                        brute.push((ix * n_per_dim + iy, b_kpc));
+                        brute.push((global_idx, b_kpc));
                     }
                 }
-            }
-            brute.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                brute.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-            assert!(!fast.is_empty(), "expected matches near corner");
-            assert_eq!(fast.len(), brute.len(), "O(1) count mismatch (cell_centered={cell_centered})");
-            for (f, (b_idx, b_dist)) in fast.iter().zip(brute.iter()) {
-                assert_eq!(f.ray_index, *b_idx);
-                assert!((f.b_kpc - *b_dist).abs() < 1e-9);
+                assert!(!fast.is_empty(), "expected matches near corner");
+                assert_eq!(
+                    fast.len(),
+                    brute.len(),
+                    "O(1) count mismatch (n_tiles={n_tiles}, cell_centered={cell_centered})"
+                );
+                for (f, (b_idx, b_dist)) in fast.iter().zip(brute.iter()) {
+                    assert_eq!(f.ray_index, *b_idx);
+                    assert!((f.b_kpc - *b_dist).abs() < 1e-9);
+                }
             }
         }
+    }
+
+    #[test]
+    fn test_salsa_line_spec_no_silent_aliasing() {
+        // Newly added temet transitions resolve to their exact rest wavelengths
+        assert!((salsa_line_spec("FeII_1143").unwrap().lambda0_a - 1143.2260).abs() < 1e-6);
+        assert!((salsa_line_spec("FeII_1096").unwrap().lambda0_a - 1096.8769).abs() < 1e-6);
+        assert!((salsa_line_spec("CI_1194").unwrap().lambda0_a - 1194.0635).abs() < 1e-6);
+        assert!((salsa_line_spec("FeI_2936").unwrap().lambda0_a - 2937.7603).abs() < 1e-6);
+
+        // Bare ion key still falls back to primary transition
+        assert_eq!(salsa_line_spec("FeII").unwrap().line_name, "FeII_2600");
+
+        // Unlisted transition of a known ion MUST return None (never silently alias to FeII_2600!)
+        assert!(salsa_line_spec("FeII_9999").is_none());
+        assert!(salsa_line_spec("MgII_9999").is_none());
+        assert!(temet_line_rest_wavelength_a("FeII_9999").is_none());
     }
 
     #[test]

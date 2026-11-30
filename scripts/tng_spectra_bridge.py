@@ -529,6 +529,30 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
         }
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively sanitize floats and NumPy values so strict JSON (`allow_nan=False`) always succeeds.
+
+    Non-finite float scalars (`NaN`, `+Inf`, `-Inf`) are converted to `None` (`null` in JSON);
+    NumPy scalars/arrays are converted to native Python types with non-finite entries sanitized.
+    """
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return v if math.isfinite(v) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        if np.issubdtype(obj.dtype, np.floating):
+            return [float(x) if math.isfinite(float(x)) else None for x in obj.tolist()] if obj.ndim == 1 else _sanitize_json(obj.tolist())
+        return _sanitize_json(obj.tolist())
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(item) for item in obj]
+    return obj
+
+
 def _parse_pos3(raw: str) -> tuple[float, float, float]:
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != 3:
@@ -592,11 +616,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--extract requires --index N")
             payload = extract_spectrum(path=path, index=args.index)
 
-        json.dump(payload, sys.stdout, allow_nan=False)
-        sys.stdout.write("\n")
+        serialized = json.dumps(_sanitize_json(payload), allow_nan=False)
+        sys.stdout.write(serialized + "\n")
         return 0
     except Exception as exc:
-        sys.stderr.write(json.dumps({"error": str(exc)}) + "\n")
+        sys.stderr.write(json.dumps({"error": str(exc)}, allow_nan=False) + "\n")
         return 1
 
 

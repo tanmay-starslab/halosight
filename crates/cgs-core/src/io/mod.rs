@@ -51,12 +51,12 @@ pub use temet_spectra::{
     salsa_instrument_spec, salsa_integral_field_spec, salsa_ion_spec, salsa_line_spec,
     salsa_registry_catalog, salsa_sightline_config_spec, salsa_simulation_spec,
     temet_line_rest_wavelength_a, temet_payload_to_ion_spectra, temet_ray_to_cutout_rayspec,
-    uniform_fullbox_ray_pos, CutoutRayGeometry, ParsedSalsaFilename, SalsaEpochSpec,
-    SalsaInstrumentSpec, SalsaIntegralFieldSpec, SalsaIonSpec, SalsaLineSpec,
+    uniform_fullbox_ray_index, uniform_fullbox_ray_pos, CutoutRayGeometry, ParsedSalsaFilename,
+    SalsaEpochSpec, SalsaInstrumentSpec, SalsaIntegralFieldSpec, SalsaIonSpec, SalsaLineSpec,
     SalsaRegistryCatalog, SalsaSightlineConfigSpec, SalsaSimulationSpec, TemetConvertedLine,
     TemetLineRawData, TemetSingleSpectrumPayload, UniformGridRayMatch, C_LIGHT_KMS as TEMET_C_KMS,
-    SALSA_INSTRUMENTS, SALSA_INTEGRAL_FIELDS, SALSA_IONS, SALSA_LINES, SALSA_REDSHIFTS,
-    SALSA_SIGHTLINE_CONFIGS, SALSA_SIMULATIONS, TNG_LITTLE_H,
+    SALSA_FULLBOX_TILES_PER_DIM, SALSA_INSTRUMENTS, SALSA_INTEGRAL_FIELDS, SALSA_IONS,
+    SALSA_LINES, SALSA_REDSHIFTS, SALSA_SIGHTLINE_CONFIGS, SALSA_SIMULATIONS, TNG_LITTLE_H,
 };
 pub use trident::{
     map_trident_ion_field, parse_trident_lightray_json, trident_lightray_to_raycast,

@@ -625,13 +625,14 @@ pub use io::{
     salsa_epoch_by_tng_snapshot, salsa_instrument_spec, salsa_integral_field_spec, salsa_ion_spec,
     salsa_line_spec, salsa_registry_catalog, salsa_sightline_config_spec, salsa_simulation_spec,
     temet_line_rest_wavelength_a, temet_payload_to_ion_spectra, temet_ray_to_cutout_rayspec,
-    uniform_fullbox_ray_pos, write_image_fits_2d, write_spectrum_fits_1d, CutoutRayGeometry,
-    ImageFitsMeta, ParsedSalsaFilename, SalsaEpochSpec, SalsaInstrumentSpec,
+    uniform_fullbox_ray_index, uniform_fullbox_ray_pos, write_image_fits_2d, write_spectrum_fits_1d,
+    CutoutRayGeometry, ImageFitsMeta, ParsedSalsaFilename, SalsaEpochSpec, SalsaInstrumentSpec,
     SalsaIntegralFieldSpec, SalsaIonSpec, SalsaLineSpec, SalsaRegistryCatalog,
     SalsaSightlineConfigSpec, SalsaSimulationSpec, SpectrumExportMeta, StreamingLoadStats,
     SubvolumeFilter, TemetConvertedLine, TemetLineRawData, TemetSingleSpectrumPayload,
-    UniformGridRayMatch, SALSA_INSTRUMENTS, SALSA_INTEGRAL_FIELDS, SALSA_IONS, SALSA_LINES,
-    SALSA_REDSHIFTS, SALSA_SIGHTLINE_CONFIGS, SALSA_SIMULATIONS, TNG_LITTLE_H,
+    UniformGridRayMatch, SALSA_FULLBOX_TILES_PER_DIM, SALSA_INSTRUMENTS, SALSA_INTEGRAL_FIELDS,
+    SALSA_IONS, SALSA_LINES, SALSA_REDSHIFTS, SALSA_SIGHTLINE_CONFIGS, SALSA_SIMULATIONS,
+    TNG_LITTLE_H,
 };
 pub use projections::{
     export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,

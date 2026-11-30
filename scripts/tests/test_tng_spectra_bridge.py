@@ -205,28 +205,36 @@ def test_match_subhalo_periodic_wrap_across_boxsize(tmp_path: Path) -> None:
     assert math.isclose(matches[1]["b_kpc"], expected_b0, rel_tol=1e-5)
 
 
+@pytest.mark.parametrize("n_tiles", [1, 4])
 @pytest.mark.parametrize("cell_centered", [False, True])
 def test_o1_uniform_fullbox_parity_with_bridge_bruteforce(
-    tmp_path: Path, cell_centered: bool
+    tmp_path: Path, n_tiles: int, cell_centered: bool
 ) -> None:
-    """Verify O(1) n1000d2-fullbox arithmetic matches bridge vectorized ray_pos matching 100%."""
+    """Verify O(1) n1000d2-fullbox arithmetic (both unsplit and 4x4-tiled temet layout) matches bridge."""
     n_per_dim = 32
+    tile_n = n_per_dim // n_tiles
     box_size = 35_000.0
     redshift = 0.5
     dx = box_size / n_per_dim
     offset = 0.5 if cell_centered else 0.0
 
-    # Construct deterministic uniform N x N grid with idx = ix * N + iy
-    coords = (np.arange(n_per_dim, dtype=np.float64) + offset) * dx
-    gx, gy = np.meshgrid(coords, coords, indexing="ij")
-    ray_pos = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(n_per_dim * n_per_dim)])
+    # Construct deterministic concatenated ray_pos table matching temet's generate_rays_voronoi_fullbox + concat_spectra
+    rows: list[tuple[float, float, float]] = []
+    for tx in range(n_tiles):
+        for ty in range(n_tiles):
+            for lx in range(tile_n):
+                for ly in range(tile_n):
+                    ix = tx * tile_n + lx
+                    iy = ty * tile_n + ly
+                    rows.append(((ix + offset) * dx, (iy + offset) * dx, 0.0))
+    ray_pos = np.array(rows, dtype=np.float64)
 
-    h5_path = tmp_path / f"uniform_{int(cell_centered)}.hdf5"
+    h5_path = tmp_path / f"uniform_t{n_tiles}_{int(cell_centered)}.hdf5"
     _write_synthetic_salsa_spectra_h5(
         h5_path, ray_pos=ray_pos, redshift=redshift, snapshot=67, box_size=box_size
     )
 
-    # Subhalo placed near periodic corner (34950, 25, 10000)
+    # Subhalo placed near periodic corner (34950, 25, 10000) to cross both periodic & tile boundaries
     sub = (34_950.0, 25.0, 10_000.0)
     max_b_kpc = 2_500.0
 
@@ -246,7 +254,7 @@ def test_o1_uniform_fullbox_parity_with_bridge_bruteforce(
     )
     bridge_pairs = [(m["ray_index"], m["b_kpc"]) for m in bridge_out["matches"]]
 
-    # O(1) arithmetic solver (mirrors Rust `match_uniform_fullbox_rays`)
+    # O(1) tiled arithmetic solver (mirrors Rust `uniform_fullbox_ray_index` + `match_uniform_fullbox_rays`)
     scale = 1.0 / ((1.0 + redshift) * TNG_H)
     max_b_ckpc_h = max_b_kpc / scale
     cx = round((sub[0] % box_size) / dx - offset)
@@ -264,7 +272,10 @@ def test_o1_uniform_fullbox_parity_with_bridge_bruteforce(
             dy_p = ((ry - sub[1] + 0.5 * box_size) % box_size - 0.5 * box_size) * scale
             b = math.hypot(dx_p, dy_p)
             if b <= max_b_kpc + 1e-12:
-                o1_pairs.append((ix * n_per_dim + iy, b))
+                tx, ty = ix // tile_n, iy // tile_n
+                lx, ly = ix % tile_n, iy % tile_n
+                global_idx = (tx * n_tiles + ty) * (tile_n * tile_n) + (lx * tile_n + ly)
+                o1_pairs.append((global_idx, b))
     o1_pairs.sort(key=lambda t: (t[1], t[0]))
 
     assert len(bridge_pairs) > 0
@@ -307,3 +318,46 @@ def test_extract_out_of_bounds_returns_error(tmp_path: Path) -> None:
     assert proc.returncode != 0
     err = json.loads(proc.stderr)
     assert "out of bounds" in err["error"]
+
+
+def test_nan_and_inf_entries_are_sanitized_to_strict_json(tmp_path: Path) -> None:
+    """Verify NaN/Inf in EW, flux, tau, N, and v90 produce valid strict JSON with zero NaN tokens."""
+    h5_path = tmp_path / "nan_inf_salsa.hdf5"
+    ray_pos = np.array([[100.0, 200.0, 0.0]], dtype=np.float32)
+    _write_synthetic_salsa_spectra_h5(h5_path, ray_pos=ray_pos, include_n_and_v90=True)
+
+    with h5py.File(h5_path, "r+") as f:
+        f["EW_MgII_2796"][0] = np.nan
+        f["N_MgII_2796"][0] = np.inf
+        f["v90_MgII_2796"][0] = -np.inf
+        f["flux"][0, 5] = np.nan
+        f["flux"][0, 6] = np.inf
+        f["tau_MgII_2796"][0, 7] = np.nan
+        f["tau_MgII_2796"][0, 8] = np.inf
+
+    # --extract must succeed and emit strict JSON (no NaN / Infinity tokens)
+    ext_raw = _run_bridge("--extract", str(h5_path), "--index", "0").stdout
+    assert "NaN" not in ext_raw and "Infinity" not in ext_raw
+    ext = json.loads(ext_raw)
+    assert ext["flux"][5] is None
+    assert ext["flux"][6] is None
+    mg = ext["lines"]["MgII_2796"]
+    assert mg["ew_obs_a"] is None
+    assert mg["ew_rest_a"] is None
+    assert mg["n_cm2"] is None
+    assert mg["log10_n_cm2"] is None
+    assert mg["v90_kms"] is None
+    assert mg["tau"][7] is None
+    assert mg["tau"][8] is None
+
+    # --match-subhalo must also emit strict JSON
+    match_raw = _run_bridge(
+        "--match-subhalo", str(h5_path), "--pos", "100,200,0", "--max-b-kpc", "100"
+    ).stdout
+    assert "NaN" not in match_raw and "Infinity" not in match_raw
+    matched = json.loads(match_raw)
+    m_mg = matched["matches"][0]["lines"]["MgII_2796"]
+    assert m_mg["ew_obs_a"] is None
+    assert m_mg["n_cm2"] is None
+    assert m_mg["v90_kms"] is None
+
