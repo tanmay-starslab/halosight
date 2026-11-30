@@ -626,7 +626,7 @@ fn is_valid_numeric_port(port: &str) -> bool {
 }
 
 /// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
-/// `http://127.0.0.1[:port]`, `http://[::1][:port]`), Tauri desktop origins
+/// `http://<loopback IP>[:port]`, e.g. `127.0.0.2` or `[::1]`), Tauri desktop origins
 /// (`tauri://localhost`, `https://tauri.localhost`, and Windows Tauri v2 `http://tauri.localhost`),
 /// and explicit entries configured via `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
 pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
@@ -637,18 +637,20 @@ pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
     let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "http://localhost"
-            | "http://127.0.0.1"
-            | "http://[::1]"
-            | "tauri://localhost"
-            | "http://tauri.localhost"
-            | "https://tauri.localhost"
+        "http://localhost" | "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
     ) {
         return true;
     }
-    for prefix in ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"] {
-        if let Some(port) = normalized.strip_prefix(prefix) {
-            return is_valid_numeric_port(port);
+    if let Some(port) = normalized.strip_prefix("http://localhost:") {
+        return is_valid_numeric_port(port);
+    }
+    if let Some(authority) = normalized.strip_prefix("http://") {
+        let host = authority_host(authority);
+        let port_ok = authority[host.len()..]
+            .strip_prefix(':')
+            .map_or(authority.len() == host.len(), is_valid_numeric_port);
+        if port_ok && is_loopback_ip_host(&host) {
+            return true;
         }
     }
     extra_origins.iter().any(|allowed| allowed == &normalized)
@@ -662,6 +664,12 @@ fn authority_host(authority: &str) -> String {
         return a.split_inclusive(']').next().unwrap_or_default().to_string();
     }
     a.split(':').next().unwrap_or_default().to_string()
+}
+
+/// `127.0.0.0/8` or `[::1]` literal (as returned by [`authority_host`]); a rebound page carries its own domain.
+fn is_loopback_ip_host(host: &str) -> bool {
+    let ip = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// DNS-rebinding and cross-site guard applied to every route (API, WebSockets, static files).
@@ -687,13 +695,7 @@ pub fn is_request_host_origin_allowed(
         return true;
     };
     let host = authority_host(host);
-    // Any loopback IP literal (127.0.0.0/8, [::1]) is safe: a rebound page carries its own domain.
-    let loopback_ip = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
-    loopback_ip
+    is_loopback_ip_host(&host)
         || matches!(host.as_str(), "localhost" | "tauri.localhost")
         || extra_origins.iter().any(|o| {
         let authority = o.split_once("://").map_or(o.as_str(), |(_, rest)| rest);
