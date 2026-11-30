@@ -6886,6 +6886,71 @@ window.addEventListener("cgs:camera-preset", (ev) => {
   if (preset) applyCameraPreset(preset);
 });
 
+function applyCameraStep(step) {
+  if (!step || !viewer || !viewer.THREE || !viewer.camera || !viewer.controls) return false;
+  if (!homeCameraPose) captureHomeCameraPose(viewer);
+
+  const T = viewer.THREE;
+  const camera = viewer.camera;
+  const controls = viewer.controls;
+  const kind = step.kind;
+  if (kind !== "orbit" && kind !== "pan" && kind !== "zoom") return false;
+
+  cancelCameraPresetAnimation({ clearActive: true });
+  onSuperresCameraInteractStart();
+  onCompareInteractStart();
+
+  const off = camera.position.clone().sub(controls.target);
+  const baseDist = homeCameraPose ? homeCameraPose.dist : Math.max(110, off.length());
+
+  if (kind === "orbit") {
+    const dAz = ((Number(step.dAzimuthDeg) || 0) * Math.PI) / 180;
+    const dEl = ((Number(step.dElevationDeg) || 0) * Math.PI) / 180;
+    const sph = new T.Spherical().setFromVector3(off);
+    sph.theta -= dAz;
+    sph.phi = clampNum(sph.phi - dEl, 0.08, Math.PI - 0.08);
+    off.setFromSpherical(sph);
+    camera.position.copy(controls.target).add(off);
+  } else if (kind === "pan") {
+    const dx = Number(step.dx) || 0;
+    const dy = Number(step.dy) || 0;
+    const dist = Math.max(1e-3, off.length());
+    camera.updateMatrixWorld();
+    const right = new T.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+    const up = new T.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+    const delta = right.multiplyScalar(dx * dist).addScaledVector(up, dy * dist);
+    camera.position.add(delta);
+    controls.target.add(delta);
+  } else if (kind === "zoom") {
+    const factor = Number(step.factor);
+    if (!Number.isFinite(factor) || factor <= 0) return false;
+    const nextDist = clampNum(off.length() * factor, baseDist * 0.14, baseDist * 9.0);
+    if (off.lengthSq() > 1e-8) {
+      off.normalize().multiplyScalar(nextDist);
+      camera.position.copy(controls.target).add(off);
+    }
+  }
+
+  camera.lookAt(controls.target);
+  controls.update();
+  viewer.render?.();
+  if (parcelState.active || parcelState.emphasis > 0.005) {
+    updateParcelOverlayDOM();
+  }
+  if (partTypeState.dm || partTypeState.smbh) {
+    renderPartTypeOverlay2D();
+  }
+  if (currentRenderMode !== "clipmap") {
+    scheduleSuperresRender(SUPERRES_SETTLE_MS);
+  }
+  if (cmp3dMode !== "off") {
+    scheduleCompareCapture(CMP_SETTLE_MS);
+  }
+  return true;
+}
+
+window.__cgsCameraStep = applyCameraStep;
+
 function pulseAimReticle(stageX, stageY) {
   if (!aimReticleEl) return;
   aimReticleEl.style.transform = `translate3d(${stageX.toFixed(1)}px, ${stageY.toFixed(1)}px, 0)`;
@@ -7578,6 +7643,27 @@ window.addEventListener("keydown", (e) => {
   } else if (!e.shiftKey && lower === "b") {
     e.preventDefault();
     setRoiMode(!roiMode);
+  } else if (target !== cmpSwipeHandle) {
+    // WCAG 2.2 SC 2.5.7 (Dragging Movements): non-drag keyboard orbit/pan/zoom stepping
+    let step = null;
+    if (key === "ArrowLeft") {
+      step = e.shiftKey ? { kind: "pan", dx: -0.12, dy: 0 } : { kind: "orbit", dAzimuthDeg: -10, dElevationDeg: 0 };
+    } else if (key === "ArrowRight") {
+      step = e.shiftKey ? { kind: "pan", dx: 0.12, dy: 0 } : { kind: "orbit", dAzimuthDeg: 10, dElevationDeg: 0 };
+    } else if (key === "ArrowUp") {
+      step = e.shiftKey ? { kind: "pan", dx: 0, dy: 0.12 } : { kind: "orbit", dAzimuthDeg: 0, dElevationDeg: 10 };
+    } else if (key === "ArrowDown") {
+      step = e.shiftKey ? { kind: "pan", dx: 0, dy: -0.12 } : { kind: "orbit", dAzimuthDeg: 0, dElevationDeg: -10 };
+    } else if (key === "+" || key === "=" || code === "NumpadAdd") {
+      step = { kind: "zoom", factor: 0.85 };
+    } else if (key === "-" || key === "_" || code === "NumpadSubtract") {
+      step = { kind: "zoom", factor: 1.18 };
+    }
+    if (step) {
+      e.preventDefault();
+      e.stopPropagation();
+      applyCameraStep(step);
+    }
   }
 }, true);
 
@@ -8129,6 +8215,8 @@ window.addEventListener("message", (ev) => {
     setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:camera-step") {
+    applyCameraStep(msg);
   } else if (msg.type === "cgs:set-depth-bounds") {
     const s = Number.isFinite(Number(msg.startFrac)) ? Number(msg.startFrac)
       : Number.isFinite(Number(msg.near)) ? Number(msg.near)
