@@ -726,6 +726,9 @@ pub fn parse_salsa_filename(filename: &str) -> Option<ParsedSalsaFilename> {
         }
         let z_tag = parts[1].strip_prefix('z')?;
         let redshift: f64 = z_tag.parse().ok()?;
+        if !redshift.is_finite() {
+            return None;
+        }
         return Some(ParsedSalsaFilename {
             sim: parts[0].to_string(),
             z_tag: z_tag.to_string(),
@@ -753,6 +756,9 @@ pub fn parse_salsa_filename(filename: &str) -> Option<ParsedSalsaFilename> {
     }
     let z_tag = parts[1].strip_prefix('z')?;
     let redshift: f64 = z_tag.parse().ok()?;
+    if !redshift.is_finite() {
+        return None;
+    }
 
     Some(ParsedSalsaFilename {
         sim: parts[0].to_string(),

@@ -1120,7 +1120,18 @@ fn validate_local_hdf5_path_blocking(raw_path: &str) -> Result<PathBuf, ApiError
         ));
     }
     let path = PathBuf::from(trimmed);
-    let ext = path
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::bad_request(
+            "`path` must not contain parent directory (`..`) traversal components",
+        ));
+    }
+    let canonical = std::fs::canonicalize(&path).map_err(|_| {
+        ApiError::not_found(format!("Local SALSA HDF5 file not found: {trimmed}"))
+    })?;
+    let ext = canonical
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -1130,9 +1141,6 @@ fn validate_local_hdf5_path_blocking(raw_path: &str) -> Result<PathBuf, ApiError
             "Local SALSA file must have `.hdf5` or `.h5` extension",
         ));
     }
-    let canonical = std::fs::canonicalize(&path).map_err(|_| {
-        ApiError::not_found(format!("Local SALSA HDF5 file not found: {trimmed}"))
-    })?;
     let meta = std::fs::metadata(&canonical)
         .map_err(|_| ApiError::not_found("Local SALSA HDF5 file is not accessible"))?;
     if !meta.is_file() {
@@ -1881,11 +1889,12 @@ pub async fn tng_spectra_fetch_handler(
                     .await
                     .map_err(|e| ApiError::internal(format!("Cache read task failed: {e}")))?;
             if let Some(mut hit) = cached {
-                // Recompute cutout_geometry if caller passed subhalo_pos_ckpc_h.
+                // Recompute cutout_geometry if caller passed subhalo_pos_ckpc_h;
+                // otherwise explicitly clear it so a prior caller's geometry is never leaked.
                 if let (Some(sub_pos), Some(ray_pos)) = (subhalo_pos, hit.ray_pos_ckpc_h) {
                     let ray_dir = hit.ray_dir.unwrap_or([0.0, 0.0, 1.0]);
                     let ray_dl = hit.ray_total_dl_ckpc_h.unwrap_or(box_size);
-                    hit.cutout_geometry = Some(temet_ray_to_cutout_rayspec(
+                    let geom = temet_ray_to_cutout_rayspec(
                         ray_pos,
                         ray_dir,
                         ray_dl,
@@ -1894,7 +1903,15 @@ pub async fn tng_spectra_fetch_handler(
                         hit.redshift,
                         little_h,
                         cutout_half_kpc,
-                    ));
+                    );
+                    check_cutout_geom_finite(&geom).map_err(|e| {
+                        ApiError::bad_gateway(format!(
+                            "Rejected non-finite SALSA spectrum data: {e}"
+                        ))
+                    })?;
+                    hit.cutout_geometry = Some(geom);
+                } else {
+                    hit.cutout_geometry = None;
                 }
                 return Ok(Json(hit));
             }
@@ -1954,15 +1971,16 @@ pub async fn tng_spectra_fetch_handler(
         let cpath = spectrum_cache_path(
             &cache_root,
             &sim,
-            payload.snapshot.or(snap),
-            &payload.z_tag,
+            snap,
+            &z_tag,
             &config,
             &instrument,
             &ion,
             concrete_idx,
         );
         let cpath_str = cpath.display().to_string();
-        let payload_for_disk = payload.clone();
+        let mut payload_for_disk = payload.clone();
+        payload_for_disk.cutout_geometry = None;
         let write_res = tokio::task::spawn_blocking(move || {
             write_cached_spectrum_atomic_blocking(&cpath, &payload_for_disk)
         })
@@ -3262,6 +3280,234 @@ with h5py.File({:?}, "w") as f:
         let (st3, b3) = read_json_body(r3).await;
         assert_eq!(st3, StatusCode::BAD_REQUEST);
         assert!(b3["error"].as_str().unwrap().contains("local_path"));
+
+        // Non-finite redshift tags in filenames are rejected by parse_salsa_filename
+        assert!(parse_salsa_filename(
+            "abs_spectra_TNG50-1_zNaN_n1000d2-fullbox_COS-G130M_OVI.hdf5"
+        )
+        .is_none());
+        assert!(parse_salsa_filename(
+            "abs_spectra_TNG50-1_zinf_n1000d2-fullbox_COS-G130M_OVI.hdf5"
+        )
+        .is_none());
+        assert!(
+            parse_salsa_filename("integral_TNG50-1_zNaN_n1000d2-fullbox_frm.hdf5").is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_load_local_rejects_parent_dir_traversal_and_symlink_extension_bypass() {
+        let (app, cache_dir) = make_test_app("http://127.0.0.1:1/api".to_string());
+        let sub_dir = cache_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let dummy_h5 = cache_dir.join("real.hdf5");
+        std::fs::write(&dummy_h5, b"not-a-real-hdf5").unwrap();
+
+        // 1. Relative `..` traversal rejected with 400
+        let r_rel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/load-local")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"path": "../real.hdf5"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rel.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Embedded `..` traversal resolving to an existing `.hdf5` file still rejected with 400
+        let traversal_path = format!("{}/../real.hdf5", sub_dir.display());
+        let r_emb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/load-local")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"path": traversal_path}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_emb.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Symlink `evil.hdf5 -> secret.txt` rejected with 400 after canonicalization
+        #[cfg(unix)]
+        {
+            let secret_txt = cache_dir.join("secret.txt");
+            std::fs::write(&secret_txt, b"top secret").unwrap();
+            let evil_link = cache_dir.join("evil.hdf5");
+            std::os::unix::fs::symlink(&secret_txt, &evil_link).unwrap();
+
+            let r_sym = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tng/spectra/load-local")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"path": evil_link.display().to_string()}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_sym.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_cached_spectrum_does_not_leak_cutout_geometry_and_aligns_snap_none_key() {
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+
+        let mock = Router::new().route(
+            "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.15_n1000d2-fullbox_idealized_OVI.json",
+            get(move || {
+                let c = Arc::clone(&hits_clone);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "simName": "TNG50-1",
+                        "redshift": 0.15,
+                        "snapshot": 87,
+                        "instrument": "idealized",
+                        "ray_index": 42,
+                        "ray_pos": [1050.0, 1000.0, 0.0],
+                        "ray_dir": [0.0, 0.0, 1.0],
+                        "ray_total_dl": 35000.0,
+                        "lineNames": ["OVI_1031"],
+                        "wave": [1186.0, 1186.7, 1187.4],
+                        "flux": [1.0, 0.5, 1.0],
+                        "tau_OVI_1031": [0.0, 0.7, 0.0],
+                        "EW_OVI_1031": 0.25
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        // 1. First fetch WITH subhalo_pos_ckpc_h and non-standard z_tag (snap=None in request,
+        //    snapshot=87 in upstream JSON).
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", "test-key")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.15",
+                            "instrument": "idealized",
+                            "ion": "OVI",
+                            "index": 42,
+                            "subhalo_pos_ckpc_h": [1000.0, 1000.0, 1000.0]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st1, b1) = read_json_body(resp1).await;
+        assert_eq!(st1, StatusCode::OK, "resp1: {b1}");
+        assert_eq!(b1["cache_hit"], false);
+        assert!(b1["cutout_geometry"].is_object());
+        let b_kpc_1 = b1["cutout_geometry"]["b_kpc"].as_f64().unwrap();
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // Verify persisted disk cache file does NOT store cutout_geometry.
+        let disk_path = b1["cache_path"].as_str().unwrap();
+        let disk_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(disk_path).unwrap()).unwrap();
+        assert!(
+            disk_json["cutout_geometry"].is_null(),
+            "persisted cache file must not store cutout_geometry: {disk_json}"
+        );
+
+        // 2. Second fetch WITHOUT subhalo_pos_ckpc_h must hit disk cache (same snap=None key)
+        //    and MUST NOT leak the prior caller's cutout_geometry.
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", "test-key")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.15",
+                            "instrument": "idealized",
+                            "ion": "OVI",
+                            "index": 42
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st2, b2) = read_json_body(resp2).await;
+        assert_eq!(st2, StatusCode::OK, "resp2: {b2}");
+        assert_eq!(b2["cache_hit"], true);
+        assert!(
+            b2["cutout_geometry"].is_null(),
+            "cache hit without subhalo_pos_ckpc_h must not leak cutout_geometry: {b2}"
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Third fetch WITH a different subhalo_pos_ckpc_h hits cache and recomputes geometry.
+        let resp3 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", "test-key")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "z_tag": "0.15",
+                            "instrument": "idealized",
+                            "ion": "OVI",
+                            "index": 42,
+                            "subhalo_pos_ckpc_h": [1250.0, 1000.0, 1000.0]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st3, b3) = read_json_body(resp3).await;
+        assert_eq!(st3, StatusCode::OK, "resp3: {b3}");
+        assert_eq!(b3["cache_hit"], true);
+        assert!(b3["cutout_geometry"].is_object());
+        let b_kpc_3 = b3["cutout_geometry"]["b_kpc"].as_f64().unwrap();
+        assert!(
+            (b_kpc_3 - b_kpc_1).abs() > 1.0,
+            "recomputed b_kpc ({b_kpc_3}) should differ from first caller ({b_kpc_1})"
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
