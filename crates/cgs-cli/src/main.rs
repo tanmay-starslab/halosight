@@ -148,23 +148,25 @@ fn escape_latex(input: &str) -> String {
     out
 }
 
-/// Compute closest-approach impact parameter $b$ [kpc] of a ray to the halo origin `(0, 0, 0)`.
-fn ray_impact_parameter_kpc(origin_kpc: [f64; 3], direction: [f64; 3]) -> f64 {
+/// Compute closest-approach impact parameter $b$ [kpc] of a ray to `center_kpc`.
+fn ray_impact_parameter_kpc(
+    origin_kpc: [f64; 3],
+    direction: [f64; 3],
+    center_kpc: [f64; 3],
+) -> f64 {
+    let rx = origin_kpc[0] - center_kpc[0];
+    let ry = origin_kpc[1] - center_kpc[1];
+    let rz = origin_kpc[2] - center_kpc[2];
     let norm2 =
         direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
     if norm2 <= 0.0 || !norm2.is_finite() {
-        return (origin_kpc[0] * origin_kpc[0]
-            + origin_kpc[1] * origin_kpc[1]
-            + origin_kpc[2] * origin_kpc[2])
-            .sqrt();
+        return (rx * rx + ry * ry + rz * rz).sqrt();
     }
-    let dot = origin_kpc[0] * direction[0]
-        + origin_kpc[1] * direction[1]
-        + origin_kpc[2] * direction[2];
+    let dot = rx * direction[0] + ry * direction[1] + rz * direction[2];
     let t = dot / norm2;
-    let px = origin_kpc[0] - t * direction[0];
-    let py = origin_kpc[1] - t * direction[1];
-    let pz = origin_kpc[2] - t * direction[2];
+    let px = rx - t * direction[0];
+    let py = ry - t * direction[1];
+    let pz = rz - t * direction[2];
     (px * px + py * py + pz * pz).sqrt()
 }
 
@@ -348,6 +350,7 @@ fn run_radial_stats_on_snapshot(
     }
     let n_per_bin = rays_per_bin.max(1);
     let idx = SpatialIndex::build(snap);
+    let [cx, cy, cz] = snap.effective_center_kpc();
     let half_len = 0.5 * length_kpc.max(10.0);
     let mut samples = Vec::with_capacity((bin_edges.len() - 1) * n_per_bin);
 
@@ -359,7 +362,11 @@ fn run_radial_stats_on_snapshot(
             let b_kpc = b0 + frac * (b1 - b0);
             let phi = TAU * (((k as f64) + 0.37 * (bin_idx as f64)) / (n_per_bin as f64));
             let ray = RaySpec {
-                origin_kpc: [b_kpc * phi.cos(), b_kpc * phi.sin(), -half_len],
+                origin_kpc: [
+                    cx + b_kpc * phi.cos(),
+                    cy + b_kpc * phi.sin(),
+                    cz - half_len,
+                ],
                 direction: [0.0, 0.0, 1.0],
                 length_kpc: length_kpc.max(10.0),
                 step_kpc: None,
@@ -431,9 +438,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let gen_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let idx = SpatialIndex::build(&snap);
+            let [cx, cy, cz] = snap.effective_center_kpc();
 
             let ray = RaySpec {
-                origin_kpc: [25.0, 5.0, -200.0],
+                origin_kpc: [cx + 25.0, cy + 5.0, cz - 200.0],
                 direction: [0.0, 0.0, 1.0],
                 length_kpc: 400.0,
                 step_kpc: None,
@@ -480,7 +488,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut nh_cube_bytes = Vec::new();
             for field in [VolumeField::NH, VolumeField::Pth, VolumeField::K, VolumeField::Tcool] {
                 let vreq = VolumeRequest {
-                    center_kpc: [0.0, 0.0, 0.0],
+                    center_kpc: [cx, cy, cz],
                     half_width_kpc: 180.0,
                     resolution,
                     field,
@@ -635,7 +643,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
 
             if latex {
-                let b_kpc = ray_impact_parameter_kpc(origin_kpc, dir);
+                let b_kpc = ray_impact_parameter_kpc(origin_kpc, dir, snap.effective_center_kpc());
                 let rows: Vec<(&str, f64, f64, &SpectrumKinematics)> = spectra
                     .iter()
                     .zip(kinematics.iter())
@@ -845,10 +853,101 @@ mod tests {
 
     #[test]
     fn test_ray_impact_parameter_kpc() {
-        let b = ray_impact_parameter_kpc([25.0, 0.0, -200.0], [0.0, 0.0, 1.0]);
+        let origin = [0.0, 0.0, 0.0];
+        let b = ray_impact_parameter_kpc([25.0, 0.0, -200.0], [0.0, 0.0, 1.0], origin);
         assert!((b - 25.0).abs() < 1e-12);
-        let b_diag = ray_impact_parameter_kpc([30.0, 40.0, -150.0], [0.0, 0.0, 2.0]);
+        let b_diag = ray_impact_parameter_kpc([30.0, 40.0, -150.0], [0.0, 0.0, 2.0], origin);
         assert!((b_diag - 50.0).abs() < 1e-12);
+
+        // Rigid translation invariance for an offset halo center
+        let offset = [125.0, -80.0, 42.0];
+        let b_off = ray_impact_parameter_kpc(
+            [offset[0] + 25.0, offset[1], offset[2] - 200.0],
+            [0.0, 0.0, 1.0],
+            offset,
+        );
+        assert!((b_off - 25.0).abs() < 1e-12);
+
+        let b_oblique_origin = ray_impact_parameter_kpc([10.0, 0.0, 0.0], [0.0, 1.0, 1.0], origin);
+        let b_oblique_offset = ray_impact_parameter_kpc(
+            [offset[0] + 10.0, offset[1], offset[2]],
+            [0.0, 1.0, 1.0],
+            offset,
+        );
+        assert!((b_oblique_origin - 10.0).abs() < 1e-12);
+        assert!((b_oblique_offset - b_oblique_origin).abs() < 1e-12);
+
+        // Degenerate zero direction falls back to Euclidean distance from center
+        let b_zero = ray_impact_parameter_kpc(
+            [offset[0] + 3.0, offset[1] + 4.0, offset[2]],
+            [0.0, 0.0, 0.0],
+            offset,
+        );
+        assert!((b_zero - 5.0).abs() < 1e-12);
+    }
+
+    fn translate_snapshot(base: &GasSnapshot, offset: [f64; 3]) -> GasSnapshot {
+        let mut s = base.clone();
+        let [dx, dy, dz] = [offset[0] as f32, offset[1] as f32, offset[2] as f32];
+        for x in &mut s.x_kpc {
+            *x += dx;
+        }
+        for y in &mut s.y_kpc {
+            *y += dy;
+        }
+        for z in &mut s.z_kpc {
+            *z += dz;
+        }
+        s.meta.center_kpc = offset;
+        s
+    }
+
+    #[test]
+    fn test_radial_stats_offset_center_translation_invariance() {
+        let edges = vec![0.0, 50.0, 100.0, 150.0];
+        let snap_origin = GasSnapshot::generate_synthetic_cgm(1500, 42);
+        let stats_origin = run_radial_stats_on_snapshot(&snap_origin, "OVI", &edges, 13.5, 4, 300.0)
+            .expect("origin radial-stats");
+
+        for offset in [[125.0, -80.0, 42.0], [2500.0, -1800.0, 900.0]] {
+            let snap_offset = translate_snapshot(&snap_origin, offset);
+            assert_eq!(snap_offset.effective_center_kpc(), offset);
+
+            let stats_offset =
+                run_radial_stats_on_snapshot(&snap_offset, "OVI", &edges, 13.5, 4, 300.0)
+                    .expect("offset radial-stats");
+
+            assert_eq!(stats_offset.bins.len(), stats_origin.bins.len());
+            assert_eq!(stats_offset.total_rays, stats_origin.total_rays);
+
+            for (b_orig, b_off) in stats_origin.bins.iter().zip(stats_offset.bins.iter()) {
+                assert_eq!(b_off.n_rays, b_orig.n_rays);
+                assert!(
+                    (b_off.covering_fraction - b_orig.covering_fraction).abs() < 1e-9,
+                    "covering fraction mismatch for offset {:?} in bin [{}, {}]: orig={} vs off={}",
+                    offset,
+                    b_orig.b_min_kpc,
+                    b_orig.b_max_kpc,
+                    b_orig.covering_fraction,
+                    b_off.covering_fraction
+                );
+                let med_orig = b_orig.median_log_n.expect("origin median");
+                let med_off = b_off.median_log_n.expect("offset median");
+                assert!(
+                    med_off > 10.0,
+                    "offset snapshot should hit halo cells (got median log N = {med_off})"
+                );
+                assert!(
+                    (med_off - med_orig).abs() < 0.05,
+                    "median log N mismatch for offset {:?} in bin [{}, {}]: orig={} vs off={}",
+                    offset,
+                    b_orig.b_min_kpc,
+                    b_orig.b_max_kpc,
+                    med_orig,
+                    med_off
+                );
+            }
+        }
     }
 
     #[test]
