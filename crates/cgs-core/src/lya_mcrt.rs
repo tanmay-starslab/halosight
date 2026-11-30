@@ -1358,7 +1358,7 @@ pub fn run_lya_snapshot_mcrt(
         }
         let bi = ((rad / dr) as usize).min(n_shells - 1);
         let nh = f64::from(snapshot.nh_cm3[i]).max(0.0);
-        let xhi = f64::from(snapshot.x_hi[i]).clamp(1.0e-6, 1.0);
+        let xhi = snapshot.neutral_fraction(i).clamp(1.0e-6, 1.0);
         let nhi = nh * xhi;
         let t = f64::from(snapshot.temp_k[i]).clamp(1.0e3, 1.0e7);
         let z_sol = f64::from(snapshot.metallicity_zsun[i]).clamp(0.0, 10.0);

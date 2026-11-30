@@ -1521,8 +1521,11 @@ pub fn compute_hi21cm_profile(
         .into_par_iter()
         .filter_map(|i| {
             let mass = snapshot.mass_msun[i] as f64;
-            let xhi = (snapshot.x_hi[i] as f64).clamp(0.0, 1.0);
-            if !mass.is_finite() || mass <= 0.0 || xhi <= 1.0e-9 {
+            if !mass.is_finite() || mass <= 0.0 {
+                return None;
+            }
+            let xhi = snapshot.neutral_fraction(i);
+            if xhi <= 1.0e-9 {
                 return None;
             }
             let m_hi = mass * X_HYDROGEN * xhi;
@@ -2454,5 +2457,43 @@ mod tests {
         let tex = format_radio_apj_latex(&res, Some(&hi));
         assert!(tex.contains("\\begin{deluxetable}"));
         assert!(tex.contains("W_{50}"));
+    }
+
+    #[test]
+    fn test_hi21cm_uses_cloudy_neutral_fraction_when_xhi_missing() {
+        let mut snap = generate_demo_radio_disk(4_000);
+        let n = snap.len();
+        snap.x_hi = vec![0.0; n];
+
+        let res_zero = compute_hi21cm_profile(&snap, &Hi21cmRequest::default());
+        let expected_m_hi: f64 = (0..n)
+            .filter_map(|i| {
+                let mass = snap.mass_msun[i] as f64;
+                let xhi = snap.neutral_fraction(i);
+                (mass.is_finite() && mass > 0.0 && xhi > 1.0e-9).then_some(mass * X_HYDROGEN * xhi)
+            })
+            .sum();
+        assert!(
+            res_zero.m_hi_input_msun > 1.0e8,
+            "expected substantial CLOUDY-fallback HI mass, got {}",
+            res_zero.m_hi_input_msun
+        );
+        assert!(
+            ((res_zero.m_hi_input_msun - expected_m_hi) / expected_m_hi).abs() < 1.0e-6,
+            "HI mass {} vs CLOUDY expectation {}",
+            res_zero.m_hi_input_msun,
+            expected_m_hi
+        );
+        assert!(res_zero.m_hi_derived_msun > 1.0e8);
+        assert!(res_zero.flux_mjy.iter().any(|&f| f > 0.0));
+
+        // Also verify empty x_hi vector falls back identically
+        snap.x_hi.clear();
+        let res_empty = compute_hi21cm_profile(&snap, &Hi21cmRequest::default());
+        assert!(
+            ((res_empty.m_hi_input_msun - res_zero.m_hi_input_msun) / res_zero.m_hi_input_msun)
+                .abs()
+                < 1.0e-9
+        );
     }
 }
