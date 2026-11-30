@@ -11,7 +11,7 @@ use axum::{
 use cgs_core::{
     absorbers::{spice_extract_ions, Absorber, SpiceConfig},
     diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
-    emissivity::{evaluate_all_emissivities, CloudyEmissivitiesResponse},
+    emissivity::{evaluate_all_emissivities_at_z, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
     ionization::{
         all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
@@ -241,6 +241,8 @@ pub(crate) struct CloudyEmissivitiesQuery {
     log_z: Option<String>,
     #[serde(default)]
     path_kpc: Option<String>,
+    #[serde(default, alias = "redshift")]
+    z: Option<String>,
 }
 
 pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -> Response {
@@ -269,8 +271,21 @@ pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissiviti
         )
             .into_response();
     }
+    let z = match parse_finite_query_f64("z", q.z.as_deref(), Some(0.0)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    if z < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'z' must be a non-negative finite number (>= 0), got {z}"),
+            })),
+        )
+            .into_response();
+    }
 
-    let res = evaluate_all_emissivities(log_nh, log_t, log_z, path_kpc);
+    let res = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, path_kpc, z);
     (StatusCode::OK, Json::<CloudyEmissivitiesResponse>(res)).into_response()
 }
 

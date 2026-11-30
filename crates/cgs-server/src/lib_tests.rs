@@ -4011,6 +4011,7 @@ use std::io::Read;
         assert!((default_data.log_t - 4.5).abs() < 1e-12);
         assert!((default_data.log_z_sun - (-0.5)).abs() < 1e-12);
         assert!((default_data.path_kpc - 15.0).abs() < 1e-12);
+        assert!((default_data.redshift - 0.0).abs() < 1e-12);
         assert_eq!(default_data.provenance, CLOUDY_PROVENANCE);
         assert_eq!(default_data.lines.len(), 12);
         for line in &default_data.lines {
@@ -4042,6 +4043,7 @@ use std::io::Read;
         assert_eq!(d10.lines.len(), 12);
 
         let resp_20 = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=20.0")
@@ -4057,6 +4059,67 @@ use std::io::Read;
         for (l10, l20) in d10.lines.iter().zip(d20.lines.iter()) {
             assert_eq!(l10.id, l20.id);
             assert!(((l20.log_sb - l10.log_sb) - log10_2).abs() < 1e-6);
+        }
+
+        // 3. Exact (1 + z)^-4 Tolman dimming via z and redshift alias
+        let resp_z1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&z=1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_z1.status(), StatusCode::OK);
+        let body_z1 = resp_z1.into_body().collect().await.unwrap().to_bytes();
+        let dz1: CloudyEmissivitiesResponse = serde_json::from_slice(&body_z1).unwrap();
+        assert!((dz1.redshift - 1.0).abs() < 1e-12);
+
+        let resp_z3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&z=3.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_z3.status(), StatusCode::OK);
+        let body_z3 = resp_z3.into_body().collect().await.unwrap().to_bytes();
+        let dz3: CloudyEmissivitiesResponse = serde_json::from_slice(&body_z3).unwrap();
+        assert!((dz3.redshift - 3.0).abs() < 1e-12);
+
+        let resp_alias = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&redshift=1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let body_alias = resp_alias.into_body().collect().await.unwrap().to_bytes();
+        let dalias: CloudyEmissivitiesResponse = serde_json::from_slice(&body_alias).unwrap();
+        assert!((dalias.redshift - 1.0).abs() < 1e-12);
+
+        let dim_z1 = 4.0 * 2.0_f64.log10(); // 1.20412 dex
+        let dim_z3 = 4.0 * 4.0_f64.log10(); // 2.40824 dex
+        for (((l0, l1), l3), la) in d10
+            .lines
+            .iter()
+            .zip(dz1.lines.iter())
+            .zip(dz3.lines.iter())
+            .zip(dalias.lines.iter())
+        {
+            assert!(((l0.log_sb - l1.log_sb) - dim_z1).abs() < 1e-6);
+            assert!(((l0.log_sb - l3.log_sb) - dim_z3).abs() < 1e-6);
+            assert!((l1.log_sb - la.log_sb).abs() < 1e-12);
+            assert_eq!(l1.detectable, l1.log_sb >= l1.facility_limit_log_sb);
+            assert_eq!(l3.detectable, l3.log_sb >= l3.facility_limit_log_sb);
         }
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
@@ -4077,6 +4140,11 @@ use std::io::Read;
             "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=0",
             "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=-5.0",
             "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=abc",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&z=-0.1",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&z=NaN",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&z=inf",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&z=abc",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0&redshift=-1.0",
         ] {
             let resp = app
                 .clone()
