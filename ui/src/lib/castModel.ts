@@ -1,16 +1,8 @@
-import type { CosmicObject, EngineMode } from '../types';
-
 /**
- * Cast-key part for the CLOUDY ionization model. Only live raycasts (local snapshot or
- * custom ray) use the model; hosted catalog spectra are precomputed, so they ignore it.
+ * Whether a CLOUDY model change must recast the sightline. Precomputed hosted spectra
+ * ('hf-cloud') ignore the model; every live cast, including the /api/spectrum fallback
+ * when the hosted fetch fails, sends it.
  */
-export function castModelKey(
-  engineMode: EngineMode,
-  object: Pick<CosmicObject, 'id' | 'hdf5Path'>,
-  customRay: boolean,
-  model: string,
-): string {
-  const live =
-    customRay || engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
-  return live ? model : '';
+export function modelChangeRecasts(lastSource: 'rust-local' | 'hf-cloud' | 'synthetic'): boolean {
+  return lastSource !== 'hf-cloud';
 }

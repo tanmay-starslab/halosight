@@ -71,7 +71,7 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
-import { castModelKey } from '../lib/castModel';
+import { modelChangeRecasts } from '../lib/castModel';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
@@ -2392,11 +2392,7 @@ export class SpectraPane {
     this.analysisView = new AnalysisView({
       onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
       onCloudyModelChange: () => {
-        // Live raycasts use the model; hosted catalog spectra keep the same key and skip the recast.
-        const key = this.buildCastKey(store.get());
-        if (key === this.lastCastKey) return;
-        this.lastCastKey = key;
-        this.scheduleCast();
+        if (modelChangeRecasts(this.lastSource)) this.scheduleCast();
       },
     });
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
@@ -3242,12 +3238,6 @@ export class SpectraPane {
       Math.round(r.azimuthDeg),
       Math.round(r.inclinationDeg),
       c.velWindow,
-      castModelKey(
-        st.engineMode,
-        st.activeObject,
-        store.isCustomRayActive(),
-        this.analysisView.getSelectedCloudyModel(),
-      ),
     ].join('|');
   }
 
