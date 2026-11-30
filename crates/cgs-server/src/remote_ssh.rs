@@ -1834,6 +1834,9 @@ pub struct RemoteSshManager {
     profiles_path: PathBuf,
     ssh_config_override: Option<PathBuf>,
     runner: Arc<dyn SshRunner>,
+    /// Dedicated loopback-only HTTP client (`no_proxy` + `redirect::Policy::none`) so
+    /// `Authorization: Bearer <auth_token>` can never leak to `HTTP_PROXY`/`ALL_PROXY` or 3xx targets.
+    tunnel_proxy_client: reqwest::Client,
     session: Arc<Mutex<Option<ActiveRemoteSession>>>,
     profiles_lock: Arc<Mutex<()>>,
     /// Only one connect runs at a time, so a second connect cannot leak the first one's job.
@@ -1842,20 +1845,37 @@ pub struct RemoteSshManager {
     cancel_notify: Arc<tokio::sync::Notify>,
 }
 
+/// Build a dedicated loopback-only `reqwest::Client` that bypasses environment proxies and
+/// refuses HTTP redirects, protecting per-session Bearer tokens sent over the SSH tunnel.
+fn build_loopback_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("failed to build loopback tunnel proxy HTTP client")
+}
+
 /// Error returned when a connect is requested while another one is still running.
 pub const CONNECT_IN_PROGRESS: &str = "Another connect is already in progress";
 
 impl RemoteSshManager {
-    pub fn new(cache_dir: PathBuf, http_client: reqwest::Client) -> Self {
+    pub fn new(cache_dir: PathBuf, _http_client: reqwest::Client) -> Self {
+        let tunnel_proxy_client = build_loopback_proxy_client();
         Self {
             profiles_path: cache_dir.join(PROFILES_FILENAME),
             ssh_config_override: None,
-            runner: Arc::new(RealSshRunner::new(http_client)),
+            runner: Arc::new(RealSshRunner::new(tunnel_proxy_client.clone())),
+            tunnel_proxy_client,
             session: Arc::new(Mutex::new(None)),
             profiles_lock: Arc::new(Mutex::new(())),
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn proxy_client(&self) -> &reqwest::Client {
+        &self.tunnel_proxy_client
     }
 
     pub fn with_runner(mut self, runner: Arc<dyn SshRunner>) -> Self {
@@ -2774,6 +2794,18 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     if !path.starts_with("/api/") {
         return false;
     }
+    // Reject path-traversal / non-canonical segments so normalized paths like
+    // `/api/x/../remote/status` or `/api/%2e%2e/remote/status` can never bypass local-only checks.
+    let lower = path.to_ascii_lowercase();
+    if path.contains("..")
+        || path.contains("//")
+        || path.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return false;
+    }
     const LOCAL_ONLY_EXACT: &[&str] = &[
         "/api/health",
         "/api/check-update",
@@ -2794,6 +2826,7 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
         "/api/fs/",
         "/api/hf/",
         "/api/hosted/",
+        "/api/archive/",
         "/api/tng/",
         "/api/tap/",
         "/api/vo/",
@@ -2805,6 +2838,8 @@ fn is_hop_by_hop_or_stripped_req_header(name: &str) -> bool {
     matches!(
         name,
         "host"
+            | "origin"
+            | "referer"
             | "authorization"
             | "cookie"
             | "connection"
@@ -2881,7 +2916,8 @@ pub async fn remote_tunnel_proxy_middleware(
     };
 
     let mut builder = state
-        .http_client
+        .remote_ssh
+        .proxy_client()
         .request(method, &upstream_url)
         .bearer_auth(&auth_token)
         .header(PROXY_LOOP_HEADER, "1");
@@ -4038,9 +4074,19 @@ Host raven
             "/api/hf-cache",
             "/api/hf/tng50/snap.bin",
             "/api/hosted/catalog",
+            "/api/archive/query",
+            "/api/archive/mast",
             "/api/tng/simulations",
             "/api/tap/query",
             "/api/vo/cone",
+            // Path-traversal / non-canonical bypass attempts must never proxy
+            "/api/x/../remote/status",
+            "/api/..%2fremote/status",
+            "/api/%2e%2e/remote/disconnect",
+            "/api/%2E%2E/remote/status",
+            "/api//remote/status",
+            "/api/x\\..\\remote/status",
+            "/api/x%5c..%5Cremote/status",
             "/ws/live",
             "/",
         ] {
@@ -4055,7 +4101,14 @@ Host raven
     async fn test_remote_tunnel_reverse_proxy_routes_compute_and_falls_back_on_disconnect_or_drop() {
         use axum::routing::any;
 
-        type RecordedProxyReq = (String, String, Option<String>, String);
+        type RecordedProxyReq = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        );
         let seen_requests: Arc<Mutex<Vec<RecordedProxyReq>>> =
             Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen_requests.clone();
@@ -4075,13 +4128,36 @@ Host raven
                         .get(axum::http::header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
+                    let origin = req
+                        .headers()
+                        .get(axum::http::header::ORIGIN)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let referer = req
+                        .headers()
+                        .get(axum::http::header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
                     let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
                         .await
                         .unwrap_or_default();
                     let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
-                    seen.lock()
-                        .unwrap()
-                        .push((method.clone(), path.clone(), auth.clone(), body_str.clone()));
+                    seen.lock().unwrap().push((
+                        method.clone(),
+                        path.clone(),
+                        auth.clone(),
+                        origin,
+                        referer,
+                        body_str.clone(),
+                    ));
+                    if path == "/api/redirect-test" {
+                        return (
+                            StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "http://127.0.0.1:1/leak")],
+                            Json(serde_json::json!({ "redirect": true })),
+                        )
+                            .into_response();
+                    }
                     (
                         StatusCode::OK,
                         Json(serde_json::json!({
@@ -4092,6 +4168,7 @@ Host raven
                             "echo_body": body_str,
                         })),
                     )
+                        .into_response()
                 }
             },
         ));
@@ -4175,6 +4252,7 @@ Host raven
         );
 
         // 3. While connected: compute routes forward to 127.0.0.1:<mock_port> with Bearer token
+        //    and strip Origin / Referer so remote host_origin_guard never rejects CGS_CORS_ORIGINS.
         let resp = app
             .clone()
             .oneshot(
@@ -4182,6 +4260,8 @@ Host raven
                     .method("POST")
                     .uri("/api/ray/cast?mode=test")
                     .header("content-type", "application/json")
+                    .header("origin", "http://localhost:5173")
+                    .header("referer", "http://localhost:5173/")
                     .body(Body::from(r#"{"b_kpc":25.0}"#))
                     .unwrap(),
             )
@@ -4206,7 +4286,23 @@ Host raven
             assert_eq!(recorded[0].0, "POST");
             assert_eq!(recorded[0].1, "/api/ray/cast?mode=test");
             assert_eq!(recorded[0].2.as_deref(), Some(expected_auth.as_str()));
+            assert_eq!(recorded[0].3, None, "Origin header must be stripped on tunnel proxy");
+            assert_eq!(recorded[0].4, None, "Referer header must be stripped on tunnel proxy");
         }
+
+        // 3b. Upstream 3xx redirects are NEVER followed server-side (prevents Bearer token leakage)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/redirect-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(seen_requests.lock().unwrap().len(), 2);
 
         // 4. Local control-plane routes MUST stay local even while connected
         let resp = app
@@ -4221,7 +4317,7 @@ Host raven
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(COMPUTE_TARGET_HEADER).is_none());
-        assert_eq!(seen_requests.lock().unwrap().len(), 1);
+        assert_eq!(seen_requests.lock().unwrap().len(), 2);
 
         // 5. Disconnect -> compute route immediately reverts to local handler
         let resp = app
@@ -4249,7 +4345,7 @@ Host raven
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(COMPUTE_TARGET_HEADER).is_none());
-        assert_eq!(seen_requests.lock().unwrap().len(), 1);
+        assert_eq!(seen_requests.lock().unwrap().len(), 2);
 
         // 6. Tunnel drop mid-session -> connect to dead port, request falls back locally & marks lost
         server_handle.abort();
