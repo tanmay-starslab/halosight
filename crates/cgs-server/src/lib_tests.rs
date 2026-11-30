@@ -4416,6 +4416,120 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_ray_cast_spice_absorbers() {
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-spice"));
+        let open_body = serde_json::json!({ "path_or_preset": "demo-cgm", "num_cells": 25000 });
+        let post = |uri: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let resp = app.clone().oneshot(post("/api/snapshot/open", open_body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let ray = serde_json::json!({
+            "origin_kpc": [20.0, 5.0, -200.0],
+            "direction": [0.0, 0.0, 1.0],
+            "length_kpc": 400.0
+        });
+        let resp = app
+            .clone()
+            .oneshot(post(
+                "/api/ray/cast",
+                serde_json::json!({ "ray": ray, "include_samples": false, "include_absorbers": true }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let rc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let absorbers = rc["absorbers"].as_array().expect("absorbers array when requested");
+        assert!(!absorbers.is_empty(), "demo-cgm sightline through the halo has absorbers");
+        let n_cells = rc["num_cells_intersected"].as_u64().unwrap();
+        for a in absorbers {
+            let ion = cgs_core::IonId::from_name(a["ion"].as_str().unwrap()).unwrap();
+            let total = rc["column_densities_cm2"][ion.index()].as_f64().unwrap();
+            let log_n = a["log_n"].as_f64().unwrap();
+            assert!(10f64.powf(log_n) <= total * (1.0 + 1e-9), "absorber N exceeds total");
+            assert!(log_n >= cgs_core::default_log_n_min(ion));
+            assert!(a["s_start_kpc"].as_f64().unwrap() < a["s_end_kpc"].as_f64().unwrap());
+            assert!(a["sample_end"].as_u64().unwrap() <= n_cells);
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(post("/api/ray/cast", serde_json::json!({ "ray": ray, "include_samples": false })))
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let rc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(rc.get("absorbers").is_none(), "absorbers only when requested");
+
+        let resp = app
+            .oneshot(post(
+                "/api/ray/cast",
+                serde_json::json!({ "ray": ray, "include_absorbers": true, "spice": { "frac": 2.0 } }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The UI casts non-local snapshots through POST /api/spectrum, so check it too.
+    #[tokio::test]
+    async fn test_spectrum_spice_absorbers() {
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-spice-spec"));
+        let post = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "object_id": "cgm-488530",
+                "scale": "CGM",
+                "suite": "TNG50-1",
+                "box_size": 492.8,
+                "include_samples": false
+            });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Request::builder()
+                .method("POST")
+                .uri("/api/spectrum")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let json = |b: bytes::Bytes| -> serde_json::Value { serde_json::from_slice(&b).unwrap() };
+
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "include_absorbers": true, "spice": { "frac": 0.5 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let absorbers = v["absorbers"].as_array().expect("absorbers array when requested");
+        assert!(!absorbers.is_empty(), "catalog CGM sightline has absorbers");
+        for a in absorbers {
+            let ion = cgs_core::IonId::from_name(a["ion"].as_str().unwrap()).unwrap();
+            let total = v["column_densities_cm2"][ion.index()].as_f64().unwrap();
+            let n = 10f64.powf(a["log_n"].as_f64().unwrap());
+            assert!(n <= total * (1.0 + 1e-9), "absorber N exceeds total");
+        }
+
+        let resp = app.clone().oneshot(post(serde_json::json!({}))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        assert!(v.get("absorbers").is_none(), "absorbers only when requested");
+
+        // A spice config alone opts in, so a bad one is rejected rather than ignored.
+        let resp = app
+            .oneshot(post(serde_json::json!({ "spice": { "frac": 0.05 } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_api_cloudy_models_and_c23_fg20_endpoints() {
         let tmp_cache = std::env::temp_dir().join(format!(
             "cgs-server-cloudy-models-{}",

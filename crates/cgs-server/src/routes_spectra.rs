@@ -9,6 +9,7 @@ use axum::{
     Json,
 };
 use cgs_core::{
+    absorbers::{spice_extract_ions, Absorber, SpiceConfig},
     diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
     emissivity::{evaluate_all_emissivities, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
@@ -969,6 +970,27 @@ pub struct RayCastApiRequest {
     /// Optional optical-depth attribution of one ion over a velocity window.
     #[serde(default)]
     pub attribution: Option<AttributionRequest>,
+    /// If true, add SPICE absorbers for all ions to the response.
+    #[serde(default)]
+    pub include_absorbers: bool,
+    /// SPICE parameters (SALSA defaults when omitted); sending them implies `include_absorbers`.
+    #[serde(default)]
+    pub spice: Option<SpiceConfig>,
+}
+
+/// Validated SPICE extraction for the `include_absorbers` flag; sending `spice` also opts in.
+fn absorbers_for(
+    include: bool,
+    spice: Option<SpiceConfig>,
+) -> Result<Option<SpiceConfig>, Box<Response>> {
+    if !include && spice.is_none() {
+        return Ok(None);
+    }
+    let cfg = spice.unwrap_or_default();
+    cfg.validate().map_err(|e| {
+        Box::new((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response())
+    })?;
+    Ok(Some(cfg))
 }
 
 fn default_true() -> bool {
@@ -1030,6 +1052,8 @@ pub struct RayCastApiResponse {
     pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
     /// Base noise seed actually used, as a decimal string: u64 seeds overflow a JS number.
     pub noise_seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absorbers: Option<Vec<Absorber>>,
 }
 
 pub(crate) async fn resolve_snapshot_for_request(
@@ -1087,6 +1111,10 @@ pub(crate) async fn ray_cast_handler(
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
     let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {
         Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let spice = match absorbers_for(req.include_absorbers, req.spice) {
+        Ok(s) => s,
         Err(resp) => return *resp,
     };
     let (loaded, _source) = match resolve_snapshot_for_request(
@@ -1151,6 +1179,7 @@ pub(crate) async fn ray_cast_handler(
             c.total_raycasts += 1;
         }
 
+        let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         Some(RayCastApiResponse {
             model: model.id(),
             model_label: model.label(),
@@ -1160,6 +1189,7 @@ pub(crate) async fn ray_cast_handler(
             total_nh_cm2: rc.total_nh_cm2,
             column_densities_cm2: rc.column_densities_cm2,
             num_cells_intersected: rc.samples.len(),
+            absorbers,
             samples: if req.include_samples {
                 rc.samples
             } else {
@@ -1499,6 +1529,10 @@ pub struct SpectrumPostRequest {
     /// synthesis: `remote_hf` is ignored when this is set.
     #[serde(default)]
     pub attribution: Option<AttributionRequest>,
+    #[serde(default)]
+    pub include_absorbers: bool,
+    #[serde(default)]
+    pub spice: Option<SpiceConfig>,
 }
 
 /// Upper bound on a request's `synthesis.num_pixels` (spectrum, ray cast, ray bundle, Trident load).
@@ -1540,6 +1574,8 @@ pub struct SpectrumApiResponse {
     pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
     /// Base noise seed actually used, as a decimal string: u64 seeds overflow a JS number.
     pub noise_seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absorbers: Option<Vec<Absorber>>,
 }
 
 fn default_impact_b() -> f64 {
@@ -1605,6 +1641,10 @@ fn build_ray_from_angles(
 async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
     let model = match resolve_ionization_model(req.model.as_deref()) {
         Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let spice = match absorbers_for(req.include_absorbers, req.spice) {
+        Ok(s) => s,
         Err(resp) => return *resp,
     };
     let oid = req
@@ -1712,7 +1752,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             c.total_raycasts += 1;
         }
 
+        let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         Some(SpectrumApiResponse {
+            absorbers,
             object_id: oid,
             scale: scale_label,
             suite: suite_label,
@@ -1797,6 +1839,8 @@ pub(crate) async fn spectrum_get_handler(
         remote_hf: q.remote_hf,
         model: q.model,
         attribution: None,
+        include_absorbers: false,
+        spice: None,
     };
     execute_spectrum_request(state, req).await
 }

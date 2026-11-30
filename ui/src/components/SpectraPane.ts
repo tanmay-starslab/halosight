@@ -72,6 +72,14 @@ import type {
 import { uisfx } from '../utils/uisfx';
 import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import {
+  inVelocityWindow,
+  signedVelocityLabel,
+  spacedIonName,
+  spectrumIonKey,
+  strongestInOrder,
+  type SpiceAbsorber,
+} from '../lib/spiceAbsorbers';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
@@ -1440,6 +1448,27 @@ function ensureObservatoryStyles(): void {
       overflow: hidden;
       flex-shrink: 0;
     }
+    .spectra-abs-strip .spectra-mm-items {
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .spectra-abs-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      padding: 1px 6px;
+      border: 1px solid var(--border-hairline);
+      border-radius: 4px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+    }
+    .spectra-abs-chip:hover,
+    .spectra-abs-chip:focus-visible {
+      border-color: var(--gold);
+    }
     .spectra-mm-strip[hidden] {
       display: none !important;
     }
@@ -2316,6 +2345,8 @@ export class SpectraPane {
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
   private lastMultiMessenger: MultiMessengerIntegrals | null = null;
+  private lastAbsorbers: SpiceAbsorber[] = [];
+  private absorberStripEl!: HTMLElement;
   private multiMessengerStripEl!: HTMLElement;
   private compareMode: ComparisonViewMode = getCompareMode();
   private blinkSide: BlinkFrameSide = getBlinkSide();
@@ -3886,6 +3917,17 @@ export class SpectraPane {
         hidden
       ></div>
 
+      <div
+        class="spectra-mm-strip spectra-abs-strip mono"
+        data-absorber-strip
+        data-tip-title="SPICE absorbers"
+        data-tip="SALSA SPICE: 80% column cuts, 10 km/s merge. Click a chip to mark its velocity."
+        data-tip-placement="top"
+        role="region"
+        aria-label="SPICE absorbers along the sightline"
+        hidden
+      ></div>
+
       <div class="spectra-footer-caption" data-provenance data-slot="provenance-bar">
         <div class="spectra-footer-left">
           <span class="spectra-footer-provenance" data-slot="provenance-badge">THOR / CLOUDY c17.03 (HF SSD)</span>
@@ -4015,6 +4057,38 @@ export class SpectraPane {
     this.comparePillTextEl = this.el.querySelector('[data-slot="spectra-compare-pill-text"]')!;
     this.anomalyChipEl = this.el.querySelector('[data-spectra-anomaly-chip]')!;
     this.multiMessengerStripEl = this.el.querySelector('[data-multimessenger-strip]')!;
+    this.absorberStripEl = this.el.querySelector('[data-absorber-strip]')!;
+    // The chip row hides its scrollbar, so map a vertical mouse wheel to horizontal scroll.
+    this.absorberStripEl.addEventListener(
+      'wheel',
+      (e) => {
+        const row = (e.target as HTMLElement).closest<HTMLElement>('.spectra-mm-items');
+        if (!row || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+        const before = row.scrollLeft;
+        row.scrollLeft += e.deltaY;
+        // At either end the page keeps the wheel, so the strip never traps vertical scroll.
+        if (row.scrollLeft !== before) e.preventDefault();
+      },
+      { passive: false },
+    );
+    this.absorberStripEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-abs-idx]');
+      const a = btn ? this.lastAbsorbers[Number(btn.dataset.absIdx)] : undefined;
+      if (!a) return;
+      const spec = this.spectra.find((s) => spectrumIonKey(s.ionId) === a.ion);
+      window.dispatchEvent(
+        new CustomEvent('cgs:highlight-velocity', {
+          detail: {
+            v_kms: a.vLosKms,
+            ion: spec?.label ?? spacedIonName(a.ion),
+            logN: a.logN,
+            band: spec?.band,
+            velWindow: store.get().spectraControls.velWindow,
+            active: true,
+          },
+        }),
+      );
+    });
     this.retryBarEl = this.el.querySelector('[data-spectra-retry-bar]')!;
     this.retryMsgEl = this.el.querySelector('[data-slot="spectra-retry-msg"]')!;
 
@@ -5786,6 +5860,7 @@ export class SpectraPane {
         this.detectIonRailEl.hidden = !isDetectability;
         this.syncEmissionSbStrip(store.get());
         this.syncMultiMessengerStrip();
+        this.syncAbsorberStrip();
         this.provenanceFooterEl.hidden = isAnalysis;
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;
@@ -6433,6 +6508,7 @@ export class SpectraPane {
 
     this.syncAnomalyChip();
     this.syncMultiMessengerStrip();
+    this.syncAbsorberStrip();
 
     if (this.sightlineNavEl && this.sightlineIndexEl) {
       if ((isHostedActive || hasLocalSurvey) && this.activeHosted && this.activeHosted.catalogSize > 1) {
@@ -6706,6 +6782,39 @@ export class SpectraPane {
     return `${mant.toFixed(2)}e${exp}`;
   }
 
+  private syncAbsorberStrip(): void {
+    if (!this.absorberStripEl) return;
+    const visible = new Set(this.getVisibleSpectra().map((s) => spectrumIonKey(s.ionId)));
+    const velWindow = store.get().spectraControls.velWindow;
+    const inWindow = this.lastAbsorbers
+      .map((a, i) => ({ a, i }))
+      .filter(({ a }) => visible.has(a.ion) && inVelocityWindow(a, velWindow));
+    // Cap the strip at the 60 strongest; the badge then shows shown/total.
+    const shown = strongestInOrder(inWindow, 60);
+    const chips = shown.map(({ a, i }) => {
+      const v = signedVelocityLabel(a.vLosKms);
+      const name = spacedIonName(a.ion);
+      const tip =
+        `s ${a.sStartKpc.toFixed(1)} to ${a.sEndKpc.toFixed(1)} kpc, \u03c3_v ${a.sigmaVKms.toFixed(1)} km/s, ` +
+        `log T ${a.logT.toFixed(2)}, log n_H ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
+      const label = `${name} absorber, log N ${a.logN.toFixed(1)}, v ${v} km/s; ${tip}`;
+      return (
+        `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
+        `<span class="spectra-mm-k">${escapeHtml(name)}</span>` +
+        `<span class="spectra-mm-v">${a.logN.toFixed(1)}</span>` +
+        `<span class="spectra-mm-k">${v}</span></button>`
+      );
+    });
+    if (chips.length === 0 || this.viewMode === 'analysis') {
+      this.absorberStripEl.hidden = true;
+      return;
+    }
+    this.absorberStripEl.innerHTML =
+      `<span class="spectra-mm-badge">SPICE${shown.length < inWindow.length ? ` ${shown.length}/${inWindow.length}` : ''}</span>` +
+      `<div class="spectra-mm-items">${chips.join('')}</div>`;
+    this.absorberStripEl.hidden = false;
+  }
+
   private syncMultiMessengerStrip(): void {
     if (!this.multiMessengerStripEl) return;
     const mm = this.lastMultiMessenger;
@@ -6823,6 +6932,7 @@ export class SpectraPane {
       this.lastProvenance = sanitizeDots(res.provenance);
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
       this.lastMultiMessenger = res.multiMessenger ?? null;
+      this.lastAbsorbers = res.absorbers ?? [];
       this.anomaliesDerived = !(Array.isArray(res.anomalies) && res.anomalies.length > 0);
       this.lastAnomalies = this.anomaliesDerived
         ? this.deriveClientAnomalies(res.spectra)
