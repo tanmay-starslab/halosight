@@ -326,6 +326,9 @@ pub struct SynthesisConfig {
     pub b_turb_kms: f64,
     /// Spectrograph resolving power R = lambda / FWHM (300 -- 150,000; 0 or None disables LSF).
     pub resolving_power: Option<f64>,
+    /// Tabulated instrument LSF (HST/COS); when set it replaces the Gaussian `resolving_power` kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsf: Option<crate::cos_lsf::CosLsf>,
     /// Signal-to-noise ratio per pixel (2 -- 100; None disables noise).
     pub snr: Option<f64>,
     /// Deterministic RNG seed for photon noise.
@@ -342,6 +345,7 @@ impl Default for SynthesisConfig {
             num_pixels: 601,
             b_turb_kms: 5.0,
             resolving_power: Some(20_000.0),
+            lsf: None,
             snr: Some(30.0),
             noise_seed: 2026,
             run_voigt_fit: false,
@@ -495,9 +499,10 @@ fn synthesize_ion_spectrum_impl(
 
     let flux_true: Vec<f64> = tau.iter().map(|&t| (-t.min(500.0)).exp()).collect();
 
-    // Gaussian LSF convolution
-    let flux_lsf = match cfg.resolving_power {
-        Some(r) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
+    // LSF convolution: tabulated instrument kernel if chosen, otherwise Gaussian c/R
+    let flux_lsf = match (cfg.lsf, cfg.resolving_power) {
+        (Some(lsf), _) => lsf.convolve(&flux_true, dv, spec.lambda_a),
+        (None, Some(r)) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
         _ => flux_true.clone(),
     };
 
