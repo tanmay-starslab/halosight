@@ -1173,6 +1173,570 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
     })
 }
 
+/// Extracted iso-contour polylines for a single scalar level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IsoContourLevel {
+    /// Scalar threshold value for this contour level.
+    pub level: f64,
+    /// Connected polylines in 0-based image coordinates where pixel `(ix, iy)` has center `(ix + 0.5, iy + 0.5)`.
+    pub polylines: Vec<Vec<[f64; 2]>>,
+    /// Parallel flag indicating whether each polyline forms a closed loop.
+    pub closed: Vec<bool>,
+    /// Total raw Marching-Squares segments extracted at this level before stitching.
+    pub segment_count: usize,
+}
+
+/// Peak-preserving min/max envelope decimated 1D profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecimatedProfile {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub original_len: usize,
+    pub decimated: bool,
+}
+
+/// NaN-safe normalized separable Gaussian pre-smoothing on a 2D row-major grid.
+/// Non-finite pixels remain `NaN` and do not contaminate neighboring finite pixels.
+pub fn smooth_grid_gaussian(grid: &[f32], width: usize, height: usize, sigma_px: f64) -> Vec<f64> {
+    let n = width.saturating_mul(height);
+    if n == 0 || grid.len() < n {
+        return Vec::new();
+    }
+    if !sigma_px.is_finite() || sigma_px <= 1e-6 {
+        return grid[..n]
+            .iter()
+            .map(|&v| if v.is_finite() { f64::from(v) } else { f64::NAN })
+            .collect();
+    }
+
+    let sigma = sigma_px.clamp(0.0, 12.0);
+    let radius = (3.0 * sigma).ceil() as isize;
+    let klen = (2 * radius + 1) as usize;
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    let mut kernel = Vec::with_capacity(klen);
+    for d in -radius..=radius {
+        let df = d as f64;
+        kernel.push((-df * df * inv_2s2).exp());
+    }
+
+    // Horizontal pass
+    let mut horiz = vec![f64::NAN; n];
+    for iy in 0..height {
+        let row = iy * width;
+        for ix in 0..width {
+            let center = grid[row + ix];
+            if !center.is_finite() {
+                continue;
+            }
+            let mut sum = 0.0;
+            let mut wsum = 0.0;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let nx = ix as isize + (ki as isize - radius);
+                if nx < 0 || nx >= width as isize {
+                    continue;
+                }
+                let val = grid[row + nx as usize];
+                if val.is_finite() {
+                    sum += kw * f64::from(val);
+                    wsum += kw;
+                }
+            }
+            if wsum > 0.0 {
+                horiz[row + ix] = sum / wsum;
+            }
+        }
+    }
+
+    // Vertical pass
+    let mut out = vec![f64::NAN; n];
+    for iy in 0..height {
+        let row = iy * width;
+        for ix in 0..width {
+            if !grid[row + ix].is_finite() {
+                continue;
+            }
+            let mut sum = 0.0;
+            let mut wsum = 0.0;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let ny = iy as isize + (ki as isize - radius);
+                if ny < 0 || ny >= height as isize {
+                    continue;
+                }
+                let val = horiz[ny as usize * width + ix];
+                if val.is_finite() {
+                    sum += kw * val;
+                    wsum += kw;
+                }
+            }
+            if wsum > 0.0 {
+                out[row + ix] = sum / wsum;
+            }
+        }
+    }
+    out
+}
+
+/// Compute automatic contour levels for a 2D scalar grid.
+/// Supported modes: `"sigma"` (3σ, 5σ, 10σ above median using MAD RMS), `"log"`, and `"linear"`.
+pub fn compute_auto_contour_levels(grid: &[f32], mode: &str, count: usize) -> Vec<f64> {
+    let mut finite: Vec<f64> = grid
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .collect();
+    if finite.is_empty() {
+        return Vec::new();
+    }
+    finite.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let n = finite.len();
+    let vmin = finite[0];
+    let vmax = finite[n - 1];
+    if (vmax - vmin).abs() <= 1e-30 {
+        return Vec::new();
+    }
+    let k = count.clamp(1, 32);
+
+    let linear_fallback = |lo: f64, hi: f64, m: usize| -> Vec<f64> {
+        let span = hi - lo;
+        if span <= 1e-30 {
+            return Vec::new();
+        }
+        (0..m)
+            .map(|i| lo + span * ((i + 1) as f64) / ((m + 1) as f64))
+            .collect()
+    };
+
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "sigma" => {
+            let median = if n % 2 == 1 {
+                finite[n / 2]
+            } else {
+                0.5 * (finite[n / 2 - 1] + finite[n / 2])
+            };
+            let mut abs_dev: Vec<f64> = finite.iter().map(|&v| (v - median).abs()).collect();
+            abs_dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            let mad = if n % 2 == 1 {
+                abs_dev[n / 2]
+            } else {
+                0.5 * (abs_dev[n / 2 - 1] + abs_dev[n / 2])
+            };
+            let sigma = MAD_TO_RMS * mad;
+            if sigma > 1e-30 {
+                let multipliers: &[f64] = match k {
+                    1 => &[3.0],
+                    2 => &[3.0, 5.0],
+                    3 => &[3.0, 5.0, 10.0],
+                    4 => &[2.0, 3.0, 5.0, 10.0],
+                    5 => &[2.0, 3.0, 5.0, 10.0, 20.0],
+                    _ => &[1.5, 2.0, 3.0, 5.0, 10.0, 20.0, 40.0],
+                };
+                let levels: Vec<f64> = multipliers
+                    .iter()
+                    .take(k)
+                    .map(|&m| median + m * sigma)
+                    .filter(|&lv| lv > vmin && lv < vmax)
+                    .collect();
+                if !levels.is_empty() {
+                    return levels;
+                }
+            }
+            linear_fallback(vmin, vmax, k)
+        }
+        "log" => {
+            let min_pos = finite.iter().copied().find(|&v| v > 0.0);
+            if let Some(mp) = min_pos {
+                if vmax > mp * 1.01 {
+                    let lo = mp.max(vmax * 1e-4);
+                    let hi = vmax * 0.92;
+                    if hi > lo * 1.01 {
+                        let log_lo = lo.log10();
+                        let log_hi = hi.log10();
+                        return (0..k)
+                            .map(|i| {
+                                let f = if k == 1 {
+                                    0.5
+                                } else {
+                                    (i as f64) / ((k - 1) as f64)
+                                };
+                                10.0_f64.powf(log_lo + f * (log_hi - log_lo))
+                            })
+                            .collect();
+                    }
+                }
+            }
+            linear_fallback(vmin, vmax, k)
+        }
+        _ => {
+            // "linear"
+            let p10 = finite[(n as f64 * 0.10) as usize];
+            let p95 = finite[((n - 1) as f64 * 0.95) as usize];
+            if p95 > p10 + 1e-30 {
+                linear_fallback(p10, p95, k)
+            } else {
+                linear_fallback(vmin, vmax, k)
+            }
+        }
+    }
+}
+
+/// Exact Marching-Squares iso-contour extraction with linear edge interpolation,
+/// Nielson-Hamann asymptotic decider saddle disambiguation, NaN-safe Gaussian pre-smoothing,
+/// and topological edge-key polyline stitching.
+pub fn extract_iso_contours(
+    grid: &[f32],
+    width: usize,
+    height: usize,
+    levels: &[f64],
+    smooth_sigma_px: f64,
+) -> Vec<IsoContourLevel> {
+    if width < 2 || height < 2 || grid.len() < width.saturating_mul(height) || levels.is_empty() {
+        return Vec::new();
+    }
+
+    let field = smooth_grid_gaussian(grid, width, height, smooth_sigma_px);
+
+    // Canonical topological edge key:
+    // kind = 0 => horizontal edge between (ix, iy) and (ix + 1, iy)
+    // kind = 1 => vertical edge between (ix, iy) and (ix, iy + 1)
+    type EdgeKey = (u8, usize, usize);
+
+    let interp_edge = |edge: u8,
+                       ix: usize,
+                       iy: usize,
+                       v00: f64,
+                       v10: f64,
+                       v11: f64,
+                       v01: f64,
+                       level: f64|
+     -> (EdgeKey, [f64; 2]) {
+        let fx = ix as f64 + 0.5;
+        let fy = iy as f64 + 0.5;
+        let frac = |va: f64, vb: f64| -> f64 {
+            let denom = vb - va;
+            if denom.abs() <= 1e-30 {
+                0.5
+            } else {
+                ((level - va) / denom).clamp(0.0, 1.0)
+            }
+        };
+        match edge {
+            0 => {
+                // bottom: c0(fx, fy) -> c1(fx+1, fy)
+                let t = frac(v00, v10);
+                ((0, ix, iy), [fx + t, fy])
+            }
+            1 => {
+                // right: c1(fx+1, fy) -> c2(fx+1, fy+1)
+                let t = frac(v10, v11);
+                ((1, ix + 1, iy), [fx + 1.0, fy + t])
+            }
+            2 => {
+                // top: c3(fx, fy+1) -> c2(fx+1, fy+1)
+                let t = frac(v01, v11);
+                ((0, ix, iy + 1), [fx + t, fy + 1.0])
+            }
+            _ => {
+                // left: c0(fx, fy) -> c3(fx, fy+1)
+                let t = frac(v00, v01);
+                ((1, ix, iy), [fx, fy + t])
+            }
+        }
+    };
+
+    let mut out = Vec::with_capacity(levels.len());
+    for &level in levels {
+        if !level.is_finite() {
+            continue;
+        }
+
+        // Map each crossed grid edge to a compact vertex ID
+        let mut edge_to_vid: std::collections::HashMap<EdgeKey, usize> =
+            std::collections::HashMap::new();
+        let mut coords: Vec<[f64; 2]> = Vec::new();
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+
+        let mut add_seg = |ea: (EdgeKey, [f64; 2]), eb: (EdgeKey, [f64; 2])| {
+            if !ea.1[0].is_finite()
+                || !ea.1[1].is_finite()
+                || !eb.1[0].is_finite()
+                || !eb.1[1].is_finite()
+            {
+                return;
+            }
+            let va = *edge_to_vid.entry(ea.0).or_insert_with(|| {
+                let id = coords.len();
+                coords.push(ea.1);
+                id
+            });
+            let vb = *edge_to_vid.entry(eb.0).or_insert_with(|| {
+                let id = coords.len();
+                coords.push(eb.1);
+                id
+            });
+            if va != vb {
+                segments.push((va, vb));
+            }
+        };
+
+        for iy in 0..(height - 1) {
+            let row0 = iy * width;
+            let row1 = (iy + 1) * width;
+            for ix in 0..(width - 1) {
+                let v00 = field[row0 + ix];
+                let v10 = field[row0 + ix + 1];
+                let v11 = field[row1 + ix + 1];
+                let v01 = field[row1 + ix];
+                if !(v00.is_finite() && v10.is_finite() && v11.is_finite() && v01.is_finite()) {
+                    continue;
+                }
+
+                let mut mask = 0u8;
+                if v00 >= level {
+                    mask |= 1;
+                }
+                if v10 >= level {
+                    mask |= 2;
+                }
+                if v11 >= level {
+                    mask |= 4;
+                }
+                if v01 >= level {
+                    mask |= 8;
+                }
+                if mask == 0 || mask == 15 {
+                    continue;
+                }
+
+                let pt = |e: u8| interp_edge(e, ix, iy, v00, v10, v11, v01, level);
+                match mask {
+                    1 | 14 => add_seg(pt(3), pt(0)),
+                    2 | 13 => add_seg(pt(0), pt(1)),
+                    3 | 12 => add_seg(pt(3), pt(1)),
+                    4 | 11 => add_seg(pt(1), pt(2)),
+                    6 | 9 => add_seg(pt(0), pt(2)),
+                    7 | 8 => add_seg(pt(3), pt(2)),
+                    5 => {
+                        // Nielson-Hamann asymptotic decider for bilinear saddle
+                        let det = (v00 - level) * (v11 - level) - (v10 - level) * (v01 - level);
+                        if det >= 0.0 {
+                            add_seg(pt(0), pt(1));
+                            add_seg(pt(2), pt(3));
+                        } else {
+                            add_seg(pt(3), pt(0));
+                            add_seg(pt(1), pt(2));
+                        }
+                    }
+                    10 => {
+                        let det = (v00 - level) * (v11 - level) - (v10 - level) * (v01 - level);
+                        if det <= 0.0 {
+                            add_seg(pt(3), pt(0));
+                            add_seg(pt(1), pt(2));
+                        } else {
+                            add_seg(pt(0), pt(1));
+                            add_seg(pt(2), pt(3));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let segment_count = segments.len();
+        if segment_count == 0 {
+            out.push(IsoContourLevel {
+                level,
+                polylines: Vec::new(),
+                closed: Vec::new(),
+                segment_count: 0,
+            });
+            continue;
+        }
+
+        // Build adjacency list of (neighbor_vertex, segment_idx)
+        let n_verts = coords.len();
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
+        for (si, &(a, b)) in segments.iter().enumerate() {
+            adj[a].push((b, si));
+            adj[b].push((a, si));
+        }
+        let mut used = vec![false; segment_count];
+        let mut polylines: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut closed_flags: Vec<bool> = Vec::new();
+
+        // Pass 1: trace open chains starting from vertices with degree != 2
+        for start in 0..n_verts {
+            if adj[start].len() == 2 {
+                continue;
+            }
+            for &(next_v, seg_idx) in &adj[start] {
+                if used[seg_idx] {
+                    continue;
+                }
+                used[seg_idx] = true;
+                let mut chain = vec![coords[start], coords[next_v]];
+                let mut cur = next_v;
+                loop {
+                    let mut advanced = false;
+                    for &(nb, si) in &adj[cur] {
+                        if !used[si] {
+                            used[si] = true;
+                            chain.push(coords[nb]);
+                            cur = nb;
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if !advanced {
+                        break;
+                    }
+                }
+                if chain.len() >= 2 {
+                    let is_closed = cur == start && chain.len() >= 4;
+                    polylines.push(chain);
+                    closed_flags.push(is_closed);
+                }
+            }
+        }
+
+        // Pass 2: trace remaining closed loops
+        for seg_idx in 0..segment_count {
+            if used[seg_idx] {
+                continue;
+            }
+            let (start, next_v) = segments[seg_idx];
+            used[seg_idx] = true;
+            let mut chain = vec![coords[start], coords[next_v]];
+            let mut cur = next_v;
+            loop {
+                let mut advanced = false;
+                for &(nb, si) in &adj[cur] {
+                    if !used[si] {
+                        used[si] = true;
+                        chain.push(coords[nb]);
+                        cur = nb;
+                        advanced = true;
+                        break;
+                    }
+                }
+                if !advanced {
+                    break;
+                }
+            }
+            if chain.len() >= 2 {
+                let is_closed = cur == start && chain.len() >= 4;
+                polylines.push(chain);
+                closed_flags.push(is_closed);
+            }
+        }
+
+        out.push(IsoContourLevel {
+            level,
+            polylines,
+            closed: closed_flags,
+            segment_count,
+        });
+    }
+
+    out
+}
+
+/// CARTA-style O(N) peak-preserving min/max envelope decimation for 1D spectral profiles.
+///
+/// Partitions `(x, y)` into `max_buckets` contiguous buckets and emits the exact finite
+/// `(min, max)` pair per bucket in index order, guaranteeing that narrow absorption troughs
+/// and emission spikes are never aliased away when `x.len() > 2 * max_buckets`.
+pub fn decimate_minmax_envelope(x: &[f64], y: &[f64], max_buckets: usize) -> DecimatedProfile {
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return DecimatedProfile {
+            x: Vec::new(),
+            y: Vec::new(),
+            original_len: 0,
+            decimated: false,
+        };
+    }
+
+    if max_buckets == 0 || n <= max_buckets.saturating_mul(2) {
+        let mut ox = Vec::with_capacity(n);
+        let mut oy = Vec::with_capacity(n);
+        for i in 0..n {
+            if x[i].is_finite() && y[i].is_finite() {
+                ox.push(x[i]);
+                oy.push(y[i]);
+            }
+        }
+        return DecimatedProfile {
+            x: ox,
+            y: oy,
+            original_len: n,
+            decimated: false,
+        };
+    }
+
+    let mut ox = Vec::with_capacity(max_buckets * 2);
+    let mut oy = Vec::with_capacity(max_buckets * 2);
+
+    for b in 0..max_buckets {
+        let start = (b * n) / max_buckets;
+        let end = ((b + 1) * n) / max_buckets;
+        if start >= end {
+            continue;
+        }
+        let mut min_idx: Option<usize> = None;
+        let mut max_idx: Option<usize> = None;
+        let mut min_val = f64::INFINITY;
+        let mut max_val = f64::NEG_INFINITY;
+
+        for i in start..end {
+            let xi = x[i];
+            let yi = y[i];
+            if !xi.is_finite() || !yi.is_finite() {
+                continue;
+            }
+            if yi < min_val {
+                min_val = yi;
+                min_idx = Some(i);
+            }
+            if yi > max_val {
+                max_val = yi;
+                max_idx = Some(i);
+            }
+        }
+
+        match (min_idx, max_idx) {
+            (Some(i_min), Some(i_max)) => {
+                if i_min < i_max {
+                    ox.push(x[i_min]);
+                    oy.push(y[i_min]);
+                    ox.push(x[i_max]);
+                    oy.push(y[i_max]);
+                } else if i_max < i_min {
+                    ox.push(x[i_max]);
+                    oy.push(y[i_max]);
+                    ox.push(x[i_min]);
+                    oy.push(y[i_min]);
+                } else {
+                    ox.push(x[i_min]);
+                    oy.push(y[i_min]);
+                }
+            }
+            (Some(idx), None) | (None, Some(idx)) => {
+                ox.push(x[idx]);
+                oy.push(y[idx]);
+            }
+            (None, None) => {}
+        }
+    }
+
+    DecimatedProfile {
+        x: ox,
+        y: oy,
+        original_len: n,
+        decimated: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,5 +2074,169 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_extract_iso_contours_gaussian_subpixel_radius_and_finite() {
+        let w = 64usize;
+        let h = 64usize;
+        let cx = 32.0_f64;
+        let cy = 32.0_f64;
+        let sigma = 10.0_f64;
+        let mut grid = vec![0.0_f32; w * h];
+        for iy in 0..h {
+            let py = iy as f64 + 0.5;
+            for ix in 0..w {
+                let px = ix as f64 + 0.5;
+                let r2 = (px - cx).powi(2) + (py - cy).powi(2);
+                grid[iy * w + ix] = (-0.5 * r2 / (sigma * sigma)).exp() as f32;
+            }
+        }
+
+        // Exact analytical radii for levels exp(-0.5 * (r/sigma)^2):
+        // r = sigma * sqrt(-2 * ln(level))
+        let levels = [0.2_f64, 0.5_f64, 0.8_f64];
+        let contours = extract_iso_contours(&grid, w, h, &levels, 0.0);
+        assert_eq!(contours.len(), 3);
+
+        for (ci, iso) in contours.iter().enumerate() {
+            let expected_r = sigma * (-2.0 * levels[ci].ln()).sqrt();
+            assert_eq!(
+                iso.polylines.len(),
+                1,
+                "Gaussian level {} should stitch into a single closed loop, got {}",
+                levels[ci],
+                iso.polylines.len()
+            );
+            assert!(iso.closed[0], "Gaussian contour at {} must be closed", levels[ci]);
+            let poly = &iso.polylines[0];
+            assert!(poly.len() >= 16);
+            let mut max_err = 0.0_f64;
+            for &[x, y] in poly {
+                assert!(x.is_finite() && y.is_finite(), "Non-finite contour coord");
+                let r = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                max_err = max_err.max((r - expected_r).abs());
+            }
+            assert!(
+                max_err < 0.15,
+                "Sub-pixel radius accuracy violated at level {}: max_err={max_err:.4} px (expected r={expected_r:.3})",
+                levels[ci]
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_iso_contours_saddle_disambiguation() {
+        // Case 5 with positive saddle center (v00=2, v11=2, v10=-1, v01=-1, level=0)
+        // High corners c0,c2 are connected => segments separate low corners c1 (0-1) and c3 (2-3).
+        let grid_connected = vec![2.0_f32, -1.0, -1.0, 2.0];
+        let res_conn = extract_iso_contours(&grid_connected, 2, 2, &[0.0], 0.0);
+        assert_eq!(res_conn.len(), 1);
+        assert_eq!(res_conn[0].segment_count, 2);
+        assert_eq!(res_conn[0].polylines.len(), 2);
+
+        // Case 5 with negative saddle center (v00=1, v11=1, v10=-2, v01=-2, level=0)
+        // High corners c0,c2 are disconnected => segments separate high corners c0 (3-0) and c2 (1-2).
+        let grid_split = vec![1.0_f32, -2.0, -2.0, 1.0];
+        let res_split = extract_iso_contours(&grid_split, 2, 2, &[0.0], 0.0);
+        assert_eq!(res_split.len(), 1);
+        assert_eq!(res_split[0].segment_count, 2);
+        assert_eq!(res_split[0].polylines.len(), 2);
+
+        // Verify the two saddle topologies produce distinct endpoint pairings
+        assert_ne!(res_conn[0].polylines, res_split[0].polylines);
+    }
+
+    #[test]
+    fn test_extract_iso_contours_nan_masking_and_smoothing() {
+        let w = 32usize;
+        let h = 32usize;
+        let mut grid = vec![0.0_f32; w * h];
+        for iy in 0..h {
+            for ix in 0..w {
+                let dx = ix as f64 - 16.0;
+                let dy = iy as f64 - 16.0;
+                grid[iy * w + ix] = (-(dx * dx + dy * dy) / 50.0).exp() as f32;
+            }
+        }
+        // Inject a NaN mask wedge across the right half of the contour ring
+        for iy in 12..20 {
+            for ix in 18..28 {
+                grid[iy * w + ix] = f32::NAN;
+            }
+        }
+
+        let contours = extract_iso_contours(&grid, w, h, &[0.3, 0.6], 1.0);
+        assert_eq!(contours.len(), 2);
+        for iso in &contours {
+            assert!(iso.segment_count > 0);
+            for poly in &iso.polylines {
+                for &[x, y] in poly {
+                    assert!(x.is_finite() && y.is_finite(), "NaN leaked into contour");
+                    assert!(x >= 0.0 && x <= w as f64 && y >= 0.0 && y <= h as f64);
+                }
+            }
+        }
+        // Outer contour intersects NaN wedge so it must open cleanly
+        assert!(contours[0].closed.iter().any(|&c| !c));
+    }
+
+    #[test]
+    fn test_compute_auto_contour_levels_modes() {
+        let w = 48usize;
+        let h = 48usize;
+        let mut grid = vec![0.0_f32; w * h];
+        for iy in 0..h {
+            for ix in 0..w {
+                let dx = ix as f64 - 24.0;
+                let dy = iy as f64 - 24.0;
+                // Background ripple + bright core so MAD > 0 and 3σ/5σ/10σ lie in range
+                let bg = 0.05 * ((ix as f64 * 0.7).sin() + (iy as f64 * 0.5).cos());
+                let core = 5.0 * (-(dx * dx + dy * dy) / 36.0).exp();
+                grid[iy * w + ix] = (1.0 + bg + core) as f32;
+            }
+        }
+
+        let sig = compute_auto_contour_levels(&grid, "sigma", 3);
+        assert_eq!(sig.len(), 3);
+        assert!(sig[0] < sig[1] && sig[1] < sig[2]);
+
+        let lin = compute_auto_contour_levels(&grid, "linear", 4);
+        assert_eq!(lin.len(), 4);
+        assert!(lin.windows(2).all(|w| w[0] < w[1]));
+
+        let log = compute_auto_contour_levels(&grid, "log", 4);
+        assert_eq!(log.len(), 4);
+        assert!(log.windows(2).all(|w| w[0] < w[1] && w[0] > 0.0));
+    }
+
+    #[test]
+    fn test_decimate_minmax_envelope_preserves_narrow_spikes() {
+        let n = 10_000usize;
+        let x: Vec<f64> = (0..n).map(|i| -500.0 + (i as f64) * 0.1).collect();
+        let mut y = vec![1.0_f64; n];
+        // Inject a 1-channel narrow absorption trough and a 1-channel emission spike
+        let trough_idx = 2_347;
+        let spike_idx = 7_891;
+        y[trough_idx] = 0.04;
+        y[spike_idx] = 4.75;
+
+        let dec = decimate_minmax_envelope(&x, &y, 200);
+        assert!(dec.decimated);
+        assert_eq!(dec.original_len, n);
+        assert!(dec.x.len() <= 400 && dec.x.len() == dec.y.len());
+
+        // Exact extrema must be preserved without any aliasing
+        let min_y = dec.y.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_y = dec.y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_y - 0.04).abs() < 1e-12, "Narrow absorption trough aliased: min_y={min_y}");
+        assert!((max_y - 4.75).abs() < 1e-12, "Narrow emission spike aliased: max_y={max_y}");
+        // Output x must stay monotonically non-decreasing
+        assert!(dec.x.windows(2).all(|w| w[0] <= w[1]));
+
+        // Small input passes through undecimated
+        let small = decimate_minmax_envelope(&x[..50], &y[..50], 200);
+        assert!(!small.decimated);
+        assert_eq!(small.x.len(), 50);
     }
 }

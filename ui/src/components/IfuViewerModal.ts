@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { decimateMinMaxPairs } from '../lib/spectralDecimation';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -1587,7 +1588,13 @@ export class IfuViewerModal {
     ctx.stroke();
 
     // Sort pairs by velocity for clean step/polyline rendering (handles descending VOPT like M61!)
-    const pairs = vArr.map((v, idx) => ({ v, f: fArr[idx] })).sort((a, b) => a.v - b.v);
+    // Apply CARTA peak-preserving min/max envelope decimation when channels exceed canvas width.
+    const sortedPairs = vArr.map((v, idx) => ({ v, f: fArr[idx] })).sort((a, b) => a.v - b.v);
+    const maxBuckets = Math.max(64, Math.floor(plotW));
+    const pairs =
+      sortedPairs.length > maxBuckets * 2
+        ? decimateMinMaxPairs(sortedPairs, maxBuckets)
+        : sortedPairs;
 
     // Area fill under curve
     ctx.beginPath();

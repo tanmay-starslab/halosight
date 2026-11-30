@@ -18,6 +18,7 @@ import {
   type HostedSightlineMeta,
   type VelocityXcorrResult,
 } from '../api/client';
+import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import {
   clearPinnedRef,
   cloneIonSpectra,
@@ -7578,46 +7579,43 @@ export class SpectraPane {
           }
         }
 
-        // 1) Noisy spectrum
-        if (c.showNoise && spec.noisy.length > 1) {
-          ctx.strokeStyle = pal.noiseStroke;
-          ctx.lineWidth = 1;
+        const decBuckets = Math.max(64, Math.floor(plotW));
+        const strokeSeries = (velArr: ArrayLike<number>, fluxArr: ArrayLike<number>) => {
+          const env =
+            velArr.length > decBuckets * 2
+              ? decimateMinMaxEnvelope(velArr, fluxArr, decBuckets)
+              : null;
+          const xs = env ? env.x : velArr;
+          const ys = env ? env.y : fluxArr;
           ctx.beginPath();
-          for (let i = 0; i < spec.velocity.length; i++) {
-            const px = mapX(spec.velocity[i]);
-            const py = mapY(spec.noisy[i]);
+          for (let i = 0; i < xs.length; i++) {
+            const px = mapX(xs[i]);
+            const py = mapY(ys[i]);
             if (i === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           }
           ctx.stroke();
+        };
+
+        // 1) Noisy spectrum
+        if (c.showNoise && spec.noisy.length > 1) {
+          ctx.strokeStyle = pal.noiseStroke;
+          ctx.lineWidth = 1;
+          strokeSeries(spec.velocity, spec.noisy);
         }
 
         // 2) Intrinsic unconvolved profile
         if (c.showIntrinsic && spec.intrinsic.length > 1) {
           ctx.strokeStyle = pal.intrinsicStroke;
           ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          for (let i = 0; i < spec.velocity.length; i++) {
-            const px = mapX(spec.velocity[i]);
-            const py = mapY(spec.intrinsic[i]);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.stroke();
+          strokeSeries(spec.velocity, spec.intrinsic);
         }
 
         // 3) Voigt Fit (LSF-convolved)
         if (c.showVoigtFit && spec.voigtFit.length > 1) {
           ctx.strokeStyle = pal.voigtStroke;
           ctx.lineWidth = isSelected ? 1.85 : 1.5;
-          ctx.beginPath();
-          for (let i = 0; i < spec.velocity.length; i++) {
-            const px = mapX(spec.velocity[i]);
-            const py = mapY(spec.voigtFit[i]);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.stroke();
+          strokeSeries(spec.velocity, spec.voigtFit);
         }
         if (cmpMode === 'blink') {
           ctx.font = `600 9.5px ${UI_MONO}`;

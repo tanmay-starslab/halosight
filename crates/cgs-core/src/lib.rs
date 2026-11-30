@@ -560,10 +560,12 @@ pub use raycast::{
     MAX_LOS_SAMPLES,
 };
 pub use regions::{
-    compute_region_stats, compute_region_stats_f32, extract_pv_slice, format_ds9_regions,
-    parse_ds9_regions, planck18_angular_diameter_distance_mpc, wcs_kpc_per_arcsec,
-    wcs_kpc_per_arcsec_or_distance, wcs_scale_info, Ds9RegionFile, PvSliceResult, PvSlit,
-    RadialProfilePoint, Region2D, RegionStats, WcsScaleInfo,
+    compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32,
+    decimate_minmax_envelope, extract_iso_contours, extract_pv_slice, format_ds9_regions,
+    parse_ds9_regions, planck18_angular_diameter_distance_mpc, smooth_grid_gaussian,
+    wcs_kpc_per_arcsec, wcs_kpc_per_arcsec_or_distance, wcs_scale_info, DecimatedProfile,
+    Ds9RegionFile, IsoContourLevel, PvSliceResult, PvSlit, RadialProfilePoint, Region2D,
+    RegionStats, WcsScaleInfo,
 };
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
