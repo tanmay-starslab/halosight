@@ -1,7 +1,7 @@
 //! Simulation & snapshot inspection, generalized HDF5/FITS loading bridge,
 //! subvolume streaming, and Monte Carlo sightline survey handlers.
 
-use crate::{routes_spectra::resolve_ionization_model, AppState};
+use crate::{routes_spectra::resolve_ionization_model, AppState, LoadedSnapshot};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -22,13 +22,14 @@ use cgs_core::{
     },
     frame::{solve_galaxy_frame, FrameOpts, FrameTracer, GalaxyFrame},
     ionization::ALL_IONS,
+    raycast::SpatialIndex,
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     survey::{cast_sightline_survey, SurveyConfig, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
@@ -1233,16 +1234,25 @@ pub(crate) async fn simulation_recenter_handler(
     let opts = FrameOpts { center_kpc: req.center, radius_kpc: req.radius_kpc, tracer: req.tracer };
     let state_clone = state.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let frame = solve_galaxy_frame(&loaded.snapshot, &opts)?;
-        let mut snap = loaded.snapshot.clone();
-        snap.apply_frame(&frame);
-        let meta = state_clone.load_snapshot_blocking(snap, loaded.source.clone()).meta;
-        Some(RecenterResponse { frame, meta })
+        let frame = solve_galaxy_frame(&loaded.snapshot, &opts).ok_or(StatusCode::BAD_REQUEST)?;
+        let mut snapshot = loaded.snapshot.clone();
+        snapshot.apply_frame(&frame);
+        let meta = snapshot.meta.clone();
+        let index = SpatialIndex::build(&snapshot);
+        let entry = Arc::new(LoadedSnapshot { snapshot, index, source: loaded.source.clone() });
+        // A snapshot opened while we solved wins; never overwrite it with the stale re-frame.
+        state_clone.replace_loaded_snapshot_if(&loaded, entry).ok_or(StatusCode::CONFLICT)?;
+        Ok(RecenterResponse { frame, meta })
     })
     .await;
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(None) => bad_request("No massive tracers to centre on."),
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(StatusCode::CONFLICT)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Another snapshot was opened; recenter again." })),
+        )
+            .into_response(),
+        Ok(Err(_)) => bad_request("No massive tracers to centre on."),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Recenter worker failed: {e}") })),

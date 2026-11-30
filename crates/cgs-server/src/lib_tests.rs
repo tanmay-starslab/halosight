@@ -5105,10 +5105,21 @@ use std::io::Read;
         let c = j["frame"]["center_kpc"].as_array().unwrap();
         assert!((c[0].as_f64().unwrap() - 50.0).abs() < 5.0, "{c:?}");
         let loaded = state.loaded.read().unwrap().clone().unwrap();
-        assert_eq!(
-            serde_json::to_value(loaded.snapshot.meta.center_kpc).unwrap(),
-            j["meta"]["center_kpc"]
-        );
+        assert_eq!(loaded.snapshot.meta.center_kpc, [0.0; 3]);
+        assert_eq!(serde_json::json!([0.0, 0.0, 0.0]), j["meta"]["center_kpc"]);
+
+        // A recenter that finishes after another snapshot was opened must not replace it.
+        let newer = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+        state.load_snapshot_blocking(newer, "newer".into());
+        let ver = state.current_snapshot_version();
+        let entry = Arc::new(LoadedSnapshot {
+            snapshot: loaded.snapshot.clone(),
+            index: SpatialIndex::build(&loaded.snapshot),
+            source: loaded.source.clone(),
+        });
+        assert!(state.replace_loaded_snapshot_if(&loaded, entry).is_none());
+        assert_eq!(state.loaded.read().unwrap().as_ref().unwrap().source, "newer");
+        assert_eq!(state.current_snapshot_version(), ver);
     }
 
     #[tokio::test]

@@ -505,6 +505,27 @@ impl AppState {
         if let Ok(mut guard) = self.loaded.write() {
             *guard = Some(entry);
         }
+        self.bump_snapshot_version()
+    }
+
+    /// Swap in `entry` only while `expected` is still the loaded snapshot (check and swap under
+    /// one write lock); `None` when another snapshot was opened in the meantime.
+    pub fn replace_loaded_snapshot_if(
+        &self,
+        expected: &Arc<LoadedSnapshot>,
+        entry: Arc<LoadedSnapshot>,
+    ) -> Option<u64> {
+        {
+            let mut guard = self.loaded.write().ok()?;
+            if !guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+                return None;
+            }
+            *guard = Some(entry);
+        }
+        Some(self.bump_snapshot_version())
+    }
+
+    fn bump_snapshot_version(&self) -> u64 {
         let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
