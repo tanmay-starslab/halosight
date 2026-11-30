@@ -77,6 +77,7 @@ pub struct SelectionEvaluateResponse {
     pub matched_los_indices: Vec<usize>,
     pub matched_sightline_indices: Vec<usize>,
     pub preview_cloud_xyz: Vec<[f32; 3]>,
+    pub los_is_reference: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subset_ion_profiles: Option<Vec<SubsetIonFluxOverlay>>,
     pub elapsed_ms: f64,
@@ -233,7 +234,7 @@ pub async fn selection_evaluate_handler(
             Vec::new()
         };
 
-        let subset_ion_profiles = if eval.subset_ion_profiles.is_empty() {
+        let subset_ion_profiles = if eval.los_is_reference || eval.subset_ion_profiles.is_empty() {
             None
         } else {
             Some(eval.subset_ion_profiles)
@@ -249,6 +250,7 @@ pub async fn selection_evaluate_handler(
             matched_los_indices: eval.matched_los_indices,
             matched_sightline_indices,
             preview_cloud_xyz: eval.preview_cloud_xyz,
+            los_is_reference: eval.los_is_reference,
             subset_ion_profiles,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
@@ -464,7 +466,44 @@ mod tests {
         assert!(j1["combined"]["volume_fraction"].as_f64().unwrap() > 0.0);
         assert_eq!(j1["ion_contributions"].as_array().unwrap().len(), 16);
         assert!(!j1["preview_cloud_xyz"].as_array().unwrap().is_empty());
-        let profiles = j1["subset_ion_profiles"].as_array().unwrap();
+        assert_eq!(j1["los_is_reference"].as_bool(), Some(true));
+        assert!(
+            j1.get("subset_ion_profiles").is_none() || j1["subset_ion_profiles"].is_null(),
+            "synthetic reference chord must omit subset_ion_profiles"
+        );
+
+        // 1b. POST /api/selection/evaluate with explicit los_parcels returns exact subset_ion_profiles
+        let mut payload_with_los = payload.clone();
+        payload_with_los["los_parcels"] = serde_json::json!([
+            {
+                "log_nh": -3.5,
+                "log_t": 5.4,
+                "log_z": -0.2,
+                "dl_kpc": 15.0,
+                "v_los_kms": 0.0,
+                "v_r_kms": 0.0,
+                "b_mag_ug": 0.5,
+                "radius_kpc": 40.0
+            }
+        ]);
+        let resp1b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/selection/evaluate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload_with_los.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1b.status(), StatusCode::OK);
+        let j1b: serde_json::Value =
+            serde_json::from_slice(&resp1b.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(j1b["los_is_reference"].as_bool(), Some(false));
+        let profiles = j1b["subset_ion_profiles"].as_array().unwrap();
         assert_eq!(profiles.len(), 16);
         assert_eq!(profiles[0]["velocity_kms"].as_array().unwrap().len(), 201);
         assert_eq!(profiles[0]["flux_subset"].as_array().unwrap().len(), 201);

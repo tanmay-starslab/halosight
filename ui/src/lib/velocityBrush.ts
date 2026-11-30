@@ -1,4 +1,9 @@
-import type { LosParcelPayload, SelectionSubset, SubsetIonFluxOverlay } from '../state/selection';
+import type {
+  IonColumnContribution,
+  LosParcelPayload,
+  SelectionSubset,
+  SubsetIonFluxOverlay,
+} from '../state/selection';
 import type { LosProfileSample } from '../types';
 
 export interface ActiveVelocityBrushWindow {
@@ -169,7 +174,13 @@ export function buildLocalSubsetFluxFallback(
   return { velocity_kms, flux_subset };
 }
 
-/** Resolve the subset flux overlay series for a single ion panel (exact Rust profile preferred). */
+/**
+ * Resolve the subset flux overlay series for a single ion panel.
+ * Only uses backend `subset_ion_profiles` when they were synthesized on explicit LOS parcels
+ * matching the displayed sightline (`losIsReference === false`); otherwise falls back to
+ * `buildLocalSubsetFluxFallback()` for velocity-window brushes so `F_subset(v) >= F_total(v)`
+ * always holds on hosted/library spectra.
+ */
 export function resolveSubsetOverlaySeries(
   spec: {
     ionId: string;
@@ -181,6 +192,7 @@ export function resolveSubsetOverlaySeries(
   subsets: readonly SelectionSubset[],
   profiles: readonly SubsetIonFluxOverlay[] | undefined,
   liveDragWindow: [number, number] | null = null,
+  losIsReference = false,
 ): SubsetFluxOverlaySeries | null {
   const enabled = subsets.filter((s) => s.enabled);
   const activeColor = enabled[enabled.length - 1]?.color ?? '#38bdf8';
@@ -197,18 +209,20 @@ export function resolveSubsetOverlaySeries(
 
   if (enabled.length === 0) return null;
 
-  const backendMatch = findSubsetProfileForIon(profiles, spec.ionId, spec.label);
-  if (
-    backendMatch &&
-    backendMatch.velocity_kms.length > 1 &&
-    backendMatch.flux_subset.length === backendMatch.velocity_kms.length
-  ) {
-    return {
-      velocity_kms: backendMatch.velocity_kms,
-      flux_subset: backendMatch.flux_subset,
-      color: activeColor,
-      isExactBackend: true,
-    };
+  if (!losIsReference) {
+    const backendMatch = findSubsetProfileForIon(profiles, spec.ionId, spec.label);
+    if (
+      backendMatch &&
+      backendMatch.velocity_kms.length > 1 &&
+      backendMatch.flux_subset.length === backendMatch.velocity_kms.length
+    ) {
+      return {
+        velocity_kms: backendMatch.velocity_kms,
+        flux_subset: backendMatch.flux_subset,
+        color: activeColor,
+        isExactBackend: true,
+      };
+    }
   }
 
   const velWin = extractActiveVelocityRange(enabled);
@@ -223,6 +237,69 @@ export function resolveSubsetOverlaySeries(
   }
 
   return null;
+}
+
+export interface SubsetBadgeLabelInput {
+  activeSubsetName: string;
+  brushIonLabel: string | null;
+  velocityWindow: readonly [number, number] | null;
+  selectedIonId: string | null;
+  ionContributions: readonly IonColumnContribution[];
+  massFraction: number | null;
+  hasExplicitLos: boolean;
+}
+
+function fmtSignedVel(v: number): string {
+  const r = Math.round(v);
+  return r >= 0 ? `+${r}` : `${r}`;
+}
+
+/**
+ * Format the docked brushed-subset status badge text.
+ * Resolves the active ion from `brushIonLabel` when present, and omits synthetic-chord
+ * `log N` numbers on hosted/library sightlines (`hasExplicitLos === false`).
+ */
+export function formatSubsetBadgeLabel(input: SubsetBadgeLabelInput): string {
+  const brushIon = input.brushIonLabel?.trim() || '';
+  const hasMassFrac =
+    typeof input.massFraction === 'number' && Number.isFinite(input.massFraction);
+  const fmSuffix = hasMassFrac ? ` | f_M ${(input.massFraction! * 100).toFixed(1)}%` : '';
+
+  if (input.hasExplicitLos) {
+    const focusRaw = canonicalIonKey(brushIon || input.selectedIonId || 'OVI') || 'ovi';
+    let match =
+      input.ionContributions.find((c) => canonicalIonKey(c.ion) === focusRaw) ??
+      input.ionContributions.find((c) => c.ion === 'OVI') ??
+      input.ionContributions.find((c) => c.contribution_frac > 0) ??
+      input.ionContributions[0] ??
+      null;
+
+    if (match && match.contribution_frac <= 0) {
+      const topActive = input.ionContributions
+        .filter((c) => c.contribution_frac > 0 && c.total_log_n > 10)
+        .sort((a, b) => b.contribution_frac - a.contribution_frac)[0];
+      if (topActive) match = topActive;
+    }
+
+    if (match && match.total_log_n > 0) {
+      const pct = Math.round(match.contribution_frac * 100);
+      const ionDisp = brushIon || match.ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
+      const subStr = match.subset_log_n > 0 ? match.subset_log_n.toFixed(2) : '<10';
+      return `Brushed: ${ionDisp} ${pct}% of log N (${subStr} / ${match.total_log_n.toFixed(2)})`;
+    }
+  }
+
+  if (input.velocityWindow) {
+    const lo = Math.min(input.velocityWindow[0], input.velocityWindow[1]);
+    const hi = Math.max(input.velocityWindow[0], input.velocityWindow[1]);
+    const winStr = `[${fmtSignedVel(lo)}, ${fmtSignedVel(hi)}] km/s`;
+    if (brushIon) {
+      return `Brushed: ${brushIon} ${winStr}${fmSuffix}`;
+    }
+    return `Brushed: ${winStr}${fmSuffix}`;
+  }
+
+  return `Brushed: ${input.activeSubsetName}${fmSuffix}`;
 }
 
 /** Convert SpectraPane's `LosProfileSample[]` to backend `LosParcelPayload[]`. */

@@ -113,6 +113,7 @@ export interface SelectionEvaluateResponse {
   matched_los_indices: number[];
   matched_sightline_indices: number[];
   preview_cloud_xyz: Array<[number, number, number]>;
+  los_is_reference?: boolean;
   subset_ion_profiles?: SubsetIonFluxOverlay[];
   elapsed_ms: number;
 }

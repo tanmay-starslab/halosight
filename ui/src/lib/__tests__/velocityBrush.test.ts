@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
   buildLocalSubsetFluxFallback,
@@ -6,6 +8,7 @@ import {
   canonicalIonKey,
   extractActiveVelocityRange,
   findSubsetProfileForIon,
+  formatSubsetBadgeLabel,
   normalizeVelocityWindow,
   pixelXToVelocity,
   resolveSubsetOverlaySeries,
@@ -165,5 +168,114 @@ describe('subset overlay data resolution & fallback', () => {
     assert.equal(parcels[0].v_los_kms, -45);
     assert.equal(parcels[1].v_los_kms, 30);
     assert.equal(buildLosParcelsFromProfile(null, 200), undefined);
+  });
+
+  it('ignores synthetic reference-chord backend profiles on hosted rays and guarantees F_subset(v) >= F_total(v)', () => {
+    const hostedSpec = {
+      ionId: 'SiIII_1206',
+      label: 'SiIII 1206',
+      velocity: [-400, -250, -150, -100, -58, 0, 100, 300],
+      // Continuum F = 1.0 across [-400, -58], real trough only near v = 0
+      intrinsic: [1.0, 1.0, 1.0, 1.0, 1.0, 0.25, 0.9, 1.0],
+      voigtFit: [1.0, 1.0, 1.0, 1.0, 1.0, 0.25, 0.9, 1.0],
+    };
+    const syntheticBackendProfiles: SubsetIonFluxOverlay[] = [
+      {
+        ion: 'SiIII',
+        label: 'Si III 1206.5',
+        velocity_kms: [-400, -150, -100, -58, 0, 300],
+        // Phantom synthetic trough dropping to F=0.05 where hosted spectrum is F=1.0
+        tau_subset: [0.0, 3.0, 3.0, 2.5, 0.0, 0.0],
+        flux_subset: [1.0, 0.05, 0.05, 0.08, 1.0, 1.0],
+        tau_total: [0.0, 3.0, 3.0, 2.5, 0.0, 0.0],
+        flux_total: [1.0, 0.05, 0.05, 0.08, 1.0, 1.0],
+      },
+    ];
+    const subsets = [
+      {
+        id: 'sub-hosted',
+        name: 'HI [-561, -58] km/s',
+        color: '#38bdf8',
+        predicates: [
+          { kind: 'range1d' as const, field: 'vlos_kms' as const, min: -561, max: -58 },
+        ],
+        combine_op: 'union' as const,
+        enabled: true,
+        origin: 'spectra' as const,
+      },
+    ];
+
+    // With losIsReference = true, backend synthetic-chord profile MUST be ignored
+    const hostedOverlay = resolveSubsetOverlaySeries(
+      hostedSpec,
+      subsets,
+      syntheticBackendProfiles,
+      null,
+      true,
+    );
+    assert.ok(hostedOverlay);
+    assert.equal(hostedOverlay.isExactBackend, false);
+    assert.equal(hostedOverlay.flux_subset.length, hostedSpec.velocity.length);
+    for (let i = 0; i < hostedSpec.velocity.length; i++) {
+      assert.ok(
+        hostedOverlay.flux_subset[i] >= hostedSpec.intrinsic[i] - 1e-12,
+        `pixel ${i} (v=${hostedSpec.velocity[i]}): F_subset=${hostedOverlay.flux_subset[i]} < F_total=${hostedSpec.intrinsic[i]}`,
+      );
+    }
+    // Specifically inside [-150, -58] where spectrum is continuum 1.0, no phantom trough
+    assert.equal(hostedOverlay.flux_subset[2], 1.0);
+    assert.equal(hostedOverlay.flux_subset[3], 1.0);
+  });
+
+  it('formats docked subset badge using brushed ionLabel and omits synthetic log N on hosted rays', () => {
+    const syntheticContribs = [
+      { ion: 'OVI', label: 'O VI 1031.9', subset_log_n: 12.43, total_log_n: 14.73, contribution_frac: 0.01 },
+      { ion: 'HI', label: 'H I 1215.7', subset_log_n: 16.5, total_log_n: 16.7, contribution_frac: 0.63 },
+    ];
+
+    const hostedLabel = formatSubsetBadgeLabel({
+      activeSubsetName: 'HI [-561, -58] km/s',
+      brushIonLabel: 'HI 1216',
+      velocityWindow: [-561, -58],
+      selectedIonId: null,
+      ionContributions: syntheticContribs,
+      massFraction: 0.227,
+      hasExplicitLos: false,
+    });
+    assert.equal(hostedLabel, 'Brushed: HI 1216 [-561, -58] km/s | f_M 22.7%');
+    assert.ok(!hostedLabel.includes('log N'), 'hosted sightline badge must omit synthetic-chord log N');
+    assert.ok(!hostedLabel.includes('O VI'), 'hosted sightline badge must not default to O VI');
+
+    const localLabel = formatSubsetBadgeLabel({
+      activeSubsetName: 'HI [-561, -58] km/s',
+      brushIonLabel: 'HI 1216',
+      velocityWindow: [-561, -58],
+      selectedIonId: null,
+      ionContributions: syntheticContribs,
+      massFraction: 0.227,
+      hasExplicitLos: true,
+    });
+    assert.equal(localLabel, 'Brushed: HI 1216 63% of log N (16.50 / 16.70)');
+  });
+
+  it('docks .spectra-subset-badge in the spectra toolbar outside .spectra-canvas-wrap (zero header occlusion)', () => {
+    const spectraPanePath = resolve(process.cwd(), 'src/components/SpectraPane.ts');
+    const src = readFileSync(spectraPanePath, 'utf8');
+
+    const badgeCssMatch = src.match(/\.spectra-subset-badge\s*\{[^}]*\}/);
+    assert.ok(badgeCssMatch, '.spectra-subset-badge CSS rule must exist');
+    assert.ok(
+      !badgeCssMatch[0].includes('position: absolute'),
+      '.spectra-subset-badge must be docked, not position: absolute',
+    );
+
+    const stripIdx = src.indexOf('data-slot="subset-contrib-strip"');
+    const badgeIdx = src.indexOf('data-slot="subset-contrib-badge"');
+    const canvasWrapIdx = src.indexOf('class="spectra-canvas-wrap"');
+    assert.ok(stripIdx > 0 && badgeIdx > stripIdx, 'subset badge must be nested inside docked strip');
+    assert.ok(
+      badgeIdx < canvasWrapIdx,
+      'subset badge must appear in the toolbar before .spectra-canvas-wrap so it never occludes spectrum headers',
+    );
   });
 });

@@ -364,7 +364,11 @@ pub struct SubsetEvalResult {
     pub matched_los_indices: Vec<usize>,
     /// Uniformly subsampled 3D positions `[x, y, z]` [kpc relative to center] of selected cells for rapid 3D overlay.
     pub preview_cloud_xyz: Vec<[f32; 3]>,
-    /// Per-ion subset-isolated optical depth and normalized flux profiles for spectral overlays.
+    /// True when `active_los_opt` was absent/empty and evaluation fell back to a synthetic reference chord.
+    #[serde(default)]
+    pub los_is_reference: bool,
+    /// Per-ion subset-isolated optical depth and normalized flux profiles for spectral overlays
+    /// (populated only when explicit LOS parcels were supplied).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subset_ion_profiles: Vec<SubsetIonFluxOverlay>,
 }
@@ -1158,6 +1162,8 @@ pub fn evaluate_subsets_with_vel_grid(
     let combined = summarize_mask(snap, &selected_mask, total_mass, total_vol);
 
     // Evaluate subset-isolated column densities across all 16 ions on active LOS (or representative chord)
+    let has_explicit_los = matches!(active_los_opt, Some(p) if !p.is_empty());
+    let los_is_reference = !has_explicit_los;
     let synth_los;
     let los_parcels: &[LosParcelInput] = match active_los_opt {
         Some(p) if !p.is_empty() => p,
@@ -1222,11 +1228,14 @@ pub fn evaluate_subsets_with_vel_grid(
     }
 
     let has_enabled_subset = subsets.iter().any(|s| s.enabled);
-    let subset_ion_profiles = if has_enabled_subset && !ray_samples.is_empty() {
-        synthesize_subset_ion_profiles(&ray_samples, &los_mask, vel_window_kms, num_pixels)
-    } else {
-        Vec::new()
-    };
+    // Only synthesize subset_ion_profiles when explicit LOS parcels matching the displayed ray were supplied.
+    // Never return synthetic-chord profiles for hosted/library rays (would violate F_subset >= F_total).
+    let subset_ion_profiles =
+        if has_enabled_subset && has_explicit_los && !ray_samples.is_empty() {
+            synthesize_subset_ion_profiles(&ray_samples, &los_mask, vel_window_kms, num_pixels)
+        } else {
+            Vec::new()
+        };
 
     let ion_contributions: Vec<IonColumnContribution> = ALL_IONS
         .iter()
@@ -1260,6 +1269,7 @@ pub fn evaluate_subsets_with_vel_grid(
         ion_contributions,
         matched_los_indices,
         preview_cloud_xyz,
+        los_is_reference,
         subset_ion_profiles,
     }
 }
@@ -2020,5 +2030,68 @@ mod tests {
                 assert!(err < 1e-12 * (1.0 + a.tau_total[idx]));
             }
         }
+    }
+
+    #[test]
+    fn reference_chord_omits_subset_ion_profiles_and_flags_los_is_reference() {
+        let snap = GasSnapshot::generate_synthetic_cgm(1000, 99);
+        let vel_sub = SubsetSpec {
+            id: "v-ref".into(),
+            name: "HI [-300, -50] km/s".into(),
+            color: "#38bdf8".into(),
+            predicates: vec![SelectionPredicate::Range1D {
+                field: SelectionField::VlosKms,
+                min: -300.0,
+                max: -50.0,
+            }],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+
+        let eval_no_los = evaluate_subsets_with_vel_grid(
+            &snap,
+            std::slice::from_ref(&vel_sub),
+            None,
+            500.0,
+            201,
+        );
+        assert!(
+            eval_no_los.los_is_reference,
+            "missing LOS parcels must set los_is_reference = true"
+        );
+        assert!(
+            eval_no_los.subset_ion_profiles.is_empty(),
+            "synthetic reference chord must NOT populate subset_ion_profiles"
+        );
+
+        let eval_empty_los = evaluate_subsets_with_vel_grid(
+            &snap,
+            std::slice::from_ref(&vel_sub),
+            Some(&[]),
+            500.0,
+            201,
+        );
+        assert!(eval_empty_los.los_is_reference);
+        assert!(eval_empty_los.subset_ion_profiles.is_empty());
+
+        let explicit_parcels = vec![LosParcelInput {
+            log_nh: -3.5,
+            log_t: 5.3,
+            log_z: -0.2,
+            dl_kpc: 15.0,
+            v_los_kms: -120.0,
+            v_r_kms: -120.0,
+            b_mag_ug: 0.5,
+            radius_kpc: 40.0,
+        }];
+        let eval_explicit = evaluate_subsets_with_vel_grid(
+            &snap,
+            &[vel_sub],
+            Some(&explicit_parcels),
+            500.0,
+            201,
+        );
+        assert!(!eval_explicit.los_is_reference);
+        assert_eq!(eval_explicit.subset_ion_profiles.len(), NUM_IONS);
     }
 }

@@ -60,6 +60,7 @@ import { velocityBrushStore } from '../state/velocityBrushStore';
 import {
   buildLosParcelsFromProfile,
   extractActiveVelocityRange,
+  formatSubsetBadgeLabel,
   normalizeVelocityWindow,
   pixelXToVelocity,
   resolveSubsetOverlaySeries,
@@ -1926,28 +1927,35 @@ function ensureObservatoryStyles(): void {
       color: #5c3b00;
       box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     }
+    .spectra-toolbar .spectra-subset-strip {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      width: 100%;
+      padding: 5px 0 0;
+      border-top: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .spectra-toolbar .spectra-subset-strip[hidden] {
+      display: none !important;
+    }
     .spectra-subset-badge {
-      position: absolute;
-      top: 6px;
-      right: 8px;
-      height: 24px;
-      max-width: calc(100% - 140px);
+      position: static;
+      height: 22px;
+      max-width: 100%;
       padding: 0 5px 0 8px;
-      border-radius: 7px;
+      border-radius: 6px;
       display: inline-flex;
       align-items: center;
       gap: 6px;
       font-size: 11px;
       font-weight: 600;
-      background: rgba(14, 17, 25, 0.94);
-      backdrop-filter: var(--glass-blur);
-      -webkit-backdrop-filter: var(--glass-blur);
+      background: rgba(14, 17, 25, 0.92);
       border: 1px solid rgba(56, 189, 248, 0.52);
-      box-shadow: var(--shadow-float);
       color: #e0f2fe;
       white-space: nowrap;
       overflow: hidden;
-      z-index: 8;
+      text-overflow: ellipsis;
     }
     .spectra-subset-badge[hidden] {
       display: none !important;
@@ -1956,7 +1964,6 @@ function ensureObservatoryStyles(): void {
       background: rgba(248, 252, 255, 0.96);
       border-color: rgba(2, 132, 199, 0.50);
       color: #0c4a6e;
-      box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     }
     .spectra-subset-swatch {
       width: 7px;
@@ -2431,6 +2438,7 @@ export class SpectraPane {
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
   private unsubSelection!: () => void;
+  private subsetContribStripEl!: HTMLElement;
   private subsetContribBadgeEl!: HTMLElement;
   private lastAppliedObsPresetId: string = getObservatoryState().presetId;
   private obsControlsEl!: HTMLElement;
@@ -2956,41 +2964,29 @@ export class SpectraPane {
     const st = selectionStore.get();
     const enabled = st.subsets.filter((s) => s.enabled);
     if (enabled.length === 0 || this.viewMode === 'analysis') {
+      if (this.subsetContribStripEl) this.subsetContribStripEl.hidden = true;
       this.subsetContribBadgeEl.hidden = true;
       this.subsetContribBadgeEl.innerHTML = '';
       return;
     }
 
     const activeSub = enabled[enabled.length - 1];
-    const contribs = st.evaluation?.ion_contributions ?? [];
-    const focusRaw = (this.selectedIonId ?? 'OVI').split(/[\s_-]+/)[0]?.toLowerCase() ?? 'ovi';
-    let match =
-      contribs.find((c) => c.ion.toLowerCase() === focusRaw) ??
-      contribs.find((c) => c.ion === 'OVI') ??
-      contribs.find((c) => c.contribution_frac > 0) ??
-      contribs[0] ??
-      null;
-
-    if (match && match.contribution_frac <= 0) {
-      const topActive = contribs
-        .filter((c) => c.contribution_frac > 0 && c.total_log_n > 10)
-        .sort((a, b) => b.contribution_frac - a.contribution_frac)[0];
-      if (topActive) match = topActive;
-    }
-
-    let labelTxt: string;
-    if (match && match.total_log_n > 0) {
-      const pct = Math.round(match.contribution_frac * 100);
-      const ionDisp = match.ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
-      labelTxt = `Brushed: ${ionDisp} ${pct}% of log N (${match.subset_log_n > 0 ? match.subset_log_n.toFixed(2) : '<10'} / ${match.total_log_n.toFixed(2)})`;
-    } else if (st.evaluation) {
-      const fm = (st.evaluation.combined.mass_fraction * 100).toFixed(1);
-      labelTxt = `Brushed: ${activeSub.name} | f_M ${fm}%`;
-    } else {
-      labelTxt = `Brushed: ${activeSub.name}`;
-    }
+    const brushState = velocityBrushStore.get();
+    const hasExplicitLos =
+      Boolean(this.lastLosProfile && this.lastLosProfile.length > 0) &&
+      !st.evaluation?.los_is_reference;
+    const labelTxt = formatSubsetBadgeLabel({
+      activeSubsetName: activeSub.name,
+      brushIonLabel: brushState.ionLabel,
+      velocityWindow: brushState.velocityWindow,
+      selectedIonId: this.selectedIonId,
+      ionContributions: st.evaluation?.ion_contributions ?? [],
+      massFraction: st.evaluation ? st.evaluation.combined.mass_fraction : null,
+      hasExplicitLos,
+    });
 
     const badgeCol = resolveSubsetStrokeColor(activeSub.color, store.get().theme === 'light');
+    if (this.subsetContribStripEl) this.subsetContribStripEl.hidden = false;
     this.subsetContribBadgeEl.hidden = false;
     this.subsetContribBadgeEl.style.borderColor = badgeCol;
     this.subsetContribBadgeEl.innerHTML = `
@@ -4000,6 +3996,16 @@ export class SpectraPane {
             <span class="mono obs-inband-count" data-obs-inband-count>—</span>
           </div>
         </div>
+
+        <div class="spectra-subset-strip" data-slot="subset-contrib-strip" hidden>
+          <div
+            class="spectra-subset-badge mono"
+            data-slot="subset-contrib-badge"
+            hidden
+            role="status"
+            aria-live="polite"
+          ></div>
+        </div>
       </div>
 
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
@@ -4054,13 +4060,6 @@ export class SpectraPane {
             title="Copy windowed [v_min, v_max] 12-ion LaTeX table"
           >LaTeX</button>
         </div>
-        <div
-          class="spectra-subset-badge mono"
-          data-slot="subset-contrib-badge"
-          hidden
-          role="status"
-          aria-live="polite"
-        ></div>
         <div
           class="spectra-xcorr-strip mono"
           data-xcorr-strip
@@ -4177,6 +4176,7 @@ export class SpectraPane {
     this.caliperRatiosEl = this.el.querySelector('[data-caliper-ratios]')!;
     this.caliperClearBtn = this.el.querySelector('[data-action="clear-caliper"]')!;
     this.caliperLatexBtn = this.el.querySelector('[data-caliper-latex]')!;
+    this.subsetContribStripEl = this.el.querySelector('[data-slot="subset-contrib-strip"]')!;
     this.subsetContribBadgeEl = this.el.querySelector('[data-slot="subset-contrib-badge"]')!;
     this.subsetContribBadgeEl.addEventListener('click', (e) => {
       const clearBtn = (e.target as HTMLElement | null)?.closest('[data-subset-badge-clear]');
@@ -7889,11 +7889,16 @@ export class SpectraPane {
         }
 
         // 4) GlueViz subset-isolated flux overlay F_subset(v) = exp(-tau_subset(v))
+        const losIsRef =
+          !this.lastLosProfile ||
+          this.lastLosProfile.length === 0 ||
+          Boolean(selState.evaluation?.los_is_reference);
         const subsetOverlay = resolveSubsetOverlaySeries(
           spec,
           selState.subsets,
           selState.evaluation?.subset_ion_profiles,
           liveBrushWin,
+          losIsRef,
         );
         if (subsetOverlay) {
           this.drawSubsetFluxOverlay(
@@ -8410,11 +8415,16 @@ export class SpectraPane {
       }
 
       // 3b) GlueViz subset-isolated flux overlay F_subset(v) = exp(-tau_subset(v))
+      const stackLosIsRef =
+        !this.lastLosProfile ||
+        this.lastLosProfile.length === 0 ||
+        Boolean(selStateStack.evaluation?.los_is_reference);
       const stackSubsetOverlay = resolveSubsetOverlaySeries(
         spec,
         selStateStack.subsets,
         selStateStack.evaluation?.subset_ion_profiles,
         liveBrushWinStack,
+        stackLosIsRef,
       );
       if (stackSubsetOverlay) {
         this.drawSubsetFluxOverlay(
