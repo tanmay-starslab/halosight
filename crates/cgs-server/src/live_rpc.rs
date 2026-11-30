@@ -1168,7 +1168,7 @@ fn render_frame_summary(
             VolumeField::H2 => cgs_core::hih2::cell_n_h2_cm3_br06(
                 nh,
                 temp,
-                f64::from(snap.x_hi[i]),
+                snap.neutral_fraction(i),
                 metal,
                 snap.meta.redshift,
             )
