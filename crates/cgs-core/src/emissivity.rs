@@ -350,6 +350,8 @@ pub struct CloudyEmissivitiesResponse {
     pub log_t: f64,
     pub log_z_sun: f64,
     pub path_kpc: f64,
+    #[serde(default)]
+    pub redshift: f64,
     pub provenance: String,
     pub lines: Vec<EmissionLinePrediction>,
 }
@@ -368,21 +370,25 @@ fn reference_facility_for_line(line_id: &str) -> (&'static str, f64) {
 }
 
 /// Evaluate all 12 CLOUDY c17.03 emission lines at `(log10 nH, log10 T, log10 Z/Zsun)` over a
-/// uniform path length `path_kpc` (at $z = 0$) from the exact embedded `cloudy_emissivity_z0.bin`
-/// 4D lookup table.
+/// uniform path length `path_kpc` at cosmological redshift `redshift` from the exact embedded
+/// `cloudy_emissivity_z0.bin` 4D lookup table.
 ///
 /// - The embedded CLOUDY table already encodes metallicity dependence along its `Z` axis
 ///   (`Z_MIN = -3.0` to `Z_MAX = +1.0` dex solar): metal lines scale with `10^log_z_sun` while
 ///   the hydrogen recombination lines (`Ha_6563`, `Lya_1216`) remain invariant.
-/// - Projected surface brightness in `erg s^-1 cm^-2 arcsec^-2` is computed directly in log space:
-///   `log_sb = log_emissivity + log10(path_kpc * CM_PER_KPC) - LOG10_4PI_ARCSEC2_PER_SR`.
+/// - Projected surface brightness in `erg s^-1 cm^-2 arcsec^-2` applies exact cosmological
+///   $(1 + z)^{-4}$ Tolman surface-brightness dimming (Tolman 1930, PNAS 16, 511) directly in
+///   log space before evaluating facility detectability:
+///   `log_sb = log_emissivity + log10(path_kpc * CM_PER_KPC) - LOG10_4PI_ARCSEC2_PER_SR - 4 * log10(1 + z)`.
 /// - Out-of-bounds phase-space coordinates are clamped to valid CLOUDY table bounds; non-positive
-///   or non-finite `path_kpc` defaults safely to `1.0` kpc.
-pub fn evaluate_all_emissivities(
+///   or non-finite `path_kpc` defaults safely to `1.0` kpc; negative or non-finite `redshift`
+///   clamps safely to `0.0`.
+pub fn evaluate_all_emissivities_at_z(
     log_nh: f64,
     log_t: f64,
     log_z_sun: f64,
     path_kpc: f64,
+    redshift: f64,
 ) -> CloudyEmissivitiesResponse {
     let log_nh_eff = if log_nh.is_finite() {
         log_nh.clamp(NH_MIN, NH_MAX)
@@ -404,13 +410,20 @@ pub fn evaluate_all_emissivities(
     } else {
         1.0
     };
+    let redshift_eff = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
 
     let log_path_cm = (path_kpc_eff * CM_PER_KPC).log10();
+    // Exact cosmological (1 + z)^-4 Tolman surface-brightness dimming (Tolman 1930, PNAS 16, 511).
+    let tolman_dim_dex = 4.0 * (1.0 + redshift_eff).log10();
     let mut lines = Vec::with_capacity(NUM_LINES);
 
     for (idx, spec) in EMISSION_LINES.iter().enumerate() {
         let log_emissivity = log10_emissivity(idx, log_nh_eff, log_z_eff, log_t_eff);
-        let log_sb = log_emissivity + log_path_cm - LOG10_4PI_ARCSEC2_PER_SR;
+        let log_sb = log_emissivity + log_path_cm - LOG10_4PI_ARCSEC2_PER_SR - tolman_dim_dex;
         let (facility, limit_log_sb) = reference_facility_for_line(spec.id);
         lines.push(EmissionLinePrediction {
             id: spec.id.to_string(),
@@ -430,9 +443,22 @@ pub fn evaluate_all_emissivities(
         log_t: log_t_eff,
         log_z_sun: log_z_eff,
         path_kpc: path_kpc_eff,
+        redshift: redshift_eff,
         provenance: CLOUDY_PROVENANCE.to_string(),
         lines,
     }
+}
+
+/// Evaluate all 12 CLOUDY c17.03 emission lines at `z = 0.0`.
+///
+/// Backwards-compatible wrapper around [`evaluate_all_emissivities_at_z`].
+pub fn evaluate_all_emissivities(
+    log_nh: f64,
+    log_t: f64,
+    log_z_sun: f64,
+    path_kpc: f64,
+) -> CloudyEmissivitiesResponse {
+    evaluate_all_emissivities_at_z(log_nh, log_t, log_z_sun, path_kpc, 0.0)
 }
 
 #[cfg(test)]
@@ -680,5 +706,104 @@ mod tests {
         // Non-finite inputs stay finite.
         assert!(log10_emissivity(ha, f64::NAN, 0.0, 4.1).is_finite());
         assert!(log10_emissivity(ha, -1.0, f64::NEG_INFINITY, 4.1).is_finite());
+    }
+
+    #[test]
+    fn test_evaluate_all_emissivities_at_z_tolman_dimming_exact() {
+        // Tolman (1930, PNAS 16, 511): SB_obs = SB_rest / (1 + z)^4
+        // => log10 SB(z) = log10 SB(0) - 4 * log10(1 + z)
+        let r0 = evaluate_all_emissivities(-2.0, 4.5, -0.5, 10.0);
+        let r0_at_z = evaluate_all_emissivities_at_z(-2.0, 4.5, -0.5, 10.0, 0.0);
+        let r1 = evaluate_all_emissivities_at_z(-2.0, 4.5, -0.5, 10.0, 1.0);
+        let r2 = evaluate_all_emissivities_at_z(-2.0, 4.5, -0.5, 10.0, 2.0);
+        let r3 = evaluate_all_emissivities_at_z(-2.0, 4.5, -0.5, 10.0, 3.0);
+
+        assert!((r0.redshift - 0.0).abs() < 1e-12);
+        assert!((r0_at_z.redshift - 0.0).abs() < 1e-12);
+        assert!((r1.redshift - 1.0).abs() < 1e-12);
+        assert!((r2.redshift - 2.0).abs() < 1e-12);
+        assert!((r3.redshift - 3.0).abs() < 1e-12);
+
+        let dim_z1 = 4.0 * 2.0_f64.log10(); // 1.2041199826559248 dex
+        let dim_z2 = 4.0 * 3.0_f64.log10(); // 1.9084850188786497 dex
+        let dim_z3 = 4.0 * 4.0_f64.log10(); // 2.4082399653118496 dex
+
+        for i in 0..NUM_LINES {
+            let l0 = &r0.lines[i];
+            let l0z = &r0_at_z.lines[i];
+            let l1 = &r1.lines[i];
+            let l2 = &r2.lines[i];
+            let l3 = &r3.lines[i];
+
+            assert!((l0.log_sb - l0z.log_sb).abs() < 1e-12);
+            // Intrinsic volume emissivity must not depend on redshift z
+            assert!((l1.log_emissivity - l0.log_emissivity).abs() < 1e-12);
+            assert!((l2.log_emissivity - l0.log_emissivity).abs() < 1e-12);
+            assert!((l3.log_emissivity - l0.log_emissivity).abs() < 1e-12);
+
+            // Exact (1 + z)^-4 Tolman dimming to < 1e-6 dex
+            assert!(
+                ((l0.log_sb - l1.log_sb) - dim_z1).abs() < 1e-6,
+                "{}: z=1 dimming = {:.9}, expected {dim_z1:.9}",
+                l0.id,
+                l0.log_sb - l1.log_sb
+            );
+            assert!(
+                ((l0.log_sb - l2.log_sb) - dim_z2).abs() < 1e-6,
+                "{}: z=2 dimming = {:.9}, expected {dim_z2:.9}",
+                l0.id,
+                l0.log_sb - l2.log_sb
+            );
+            assert!(
+                ((l0.log_sb - l3.log_sb) - dim_z3).abs() < 1e-6,
+                "{}: z=3 dimming = {:.9}, expected {dim_z3:.9}",
+                l0.id,
+                l0.log_sb - l3.log_sb
+            );
+
+            // Detectability flag must match dimmed log_sb >= facility_limit_log_sb
+            assert_eq!(l1.detectable, l1.log_sb >= l1.facility_limit_log_sb);
+            assert_eq!(l2.detectable, l2.log_sb >= l2.facility_limit_log_sb);
+            assert_eq!(l3.detectable, l3.log_sb >= l3.facility_limit_log_sb);
+        }
+
+        // Negative or non-finite redshift clamps safely to 0.0
+        let r_neg = evaluate_all_emissivities_at_z(-2.0, 4.5, -0.5, 10.0, -1.5);
+        let r_nan = evaluate_all_emissivities_at_z(-2.0, 4.5, -0.5, 10.0, f64::NAN);
+        assert!((r_neg.redshift - 0.0).abs() < 1e-12);
+        assert!((r_nan.redshift - 0.0).abs() < 1e-12);
+        assert!((r_neg.lines[0].log_sb - r0.lines[0].log_sb).abs() < 1e-12);
+        assert!((r_nan.lines[0].log_sb - r0.lines[0].log_sb).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_tolman_dimming_flips_facility_detectability_at_high_z() {
+        // Calibrate path length so Ha_6563 is ~0.5 dex above the MUSE/KCWI limit (-19.0) at z = 0,
+        // meaning it is detectable at z = 0 but drops ~0.7 dex below the limit at z = 1
+        // (-1.20412 dex dimming) and ~1.9 dex below at z = 3 (-2.40824 dex dimming).
+        let base = evaluate_all_emissivities_at_z(-2.0, 4.2, 0.0, 1.0, 0.0);
+        let ha_base = base.lines.iter().find(|l| l.id == "Ha_6563").unwrap();
+        let target_log_sb_z0 = ha_base.facility_limit_log_sb + 0.5;
+        let path_kpc = 10.0_f64.powf(target_log_sb_z0 - ha_base.log_sb);
+
+        let at_z0 = evaluate_all_emissivities_at_z(-2.0, 4.2, 0.0, path_kpc, 0.0);
+        let at_z1 = evaluate_all_emissivities_at_z(-2.0, 4.2, 0.0, path_kpc, 1.0);
+        let at_z3 = evaluate_all_emissivities_at_z(-2.0, 4.2, 0.0, path_kpc, 3.0);
+
+        let ha0 = at_z0.lines.iter().find(|l| l.id == "Ha_6563").unwrap();
+        let ha1 = at_z1.lines.iter().find(|l| l.id == "Ha_6563").unwrap();
+        let ha3 = at_z3.lines.iter().find(|l| l.id == "Ha_6563").unwrap();
+
+        assert!(ha0.detectable, "Ha_6563 should be detectable at z=0 (log_sb={:.3})", ha0.log_sb);
+        assert!(
+            !ha1.detectable,
+            "Ha_6563 should flip to undetectable at z=1 after -1.204 dex dimming (log_sb={:.3})",
+            ha1.log_sb
+        );
+        assert!(
+            !ha3.detectable,
+            "Ha_6563 should remain undetectable at z=3 after -2.408 dex dimming (log_sb={:.3})",
+            ha3.log_sb
+        );
     }
 }
