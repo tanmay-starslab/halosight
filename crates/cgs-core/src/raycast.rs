@@ -97,7 +97,9 @@ impl SpatialIndex {
             .iter()
             .zip(&snapshot.hsml_kpc)
             .map(|(p, &h)| {
-                let d2: f64 = (0..3).map(|a| (p[a] as f64 - support_center[a]).powi(2)).sum();
+                let d2: f64 = (0..3)
+                    .map(|a| (p[a] as f64 - support_center[a]).powi(2))
+                    .sum();
                 d2.sqrt() + support_pad(h)
             })
             .fold(0.0_f64, f64::max);
@@ -123,12 +125,8 @@ impl SpatialIndex {
         dir: [f64; 3],
         length_kpc: f64,
     ) -> Option<(f64, f64)> {
-        let (box_t0, box_t1) = crate::voronoi_render::intersect_aabb(
-            origin,
-            dir,
-            self.support_min,
-            self.support_max,
-        )?;
+        let (box_t0, box_t1) =
+            crate::voronoi_render::intersect_aabb(origin, dir, self.support_min, self.support_max)?;
         // Ray-sphere intersection with unit `dir`.
         let oc: [f64; 3] = std::array::from_fn(|a| origin[a] - self.support_center[a]);
         let b = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
@@ -860,7 +858,11 @@ mod tests {
         for i in 0..m {
             for j in 0..m {
                 for k in 0..m {
-                    let p = [(i as f32 + 0.5) * h, (j as f32 + 0.5) * h, (k as f32 + 0.5) * h];
+                    let p = [
+                        (i as f32 + 0.5) * h,
+                        (j as f32 + 0.5) * h,
+                        (k as f32 + 0.5) * h,
+                    ];
                     if keep(p) {
                         x.push(p[0]);
                         y.push(p[1]);
@@ -929,12 +931,23 @@ mod tests {
             };
             let res = index.cast_ray(&snap, &ray);
             let rel = (res.total_nh_cm2 - expected).abs() / expected;
-            assert!(rel < 1e-6, "step {step_kpc:?}: N_H {} vs {expected} (rel {rel})", res.total_nh_cm2);
+            assert!(
+                rel < 1e-6,
+                "step {step_kpc:?}: N_H {} vs {expected} (rel {rel})",
+                res.total_nh_cm2
+            );
             assert!((res.multi_messenger.covered_path_kpc - side).abs() < 1e-6);
             assert_eq!(res.multi_messenger.path_length_kpc, 3.0 * side);
             // s stays in the original ray coordinate: the data starts at s = L
-            let s_min = res.samples.iter().map(|s| s.s_kpc - 0.5 * s.dl_kpc).fold(f64::MAX, f64::min);
-            assert!((s_min - side).abs() < 1e-6, "first segment starts at {s_min}");
+            let s_min = res
+                .samples
+                .iter()
+                .map(|s| s.s_kpc - 0.5 * s.dl_kpc)
+                .fold(f64::MAX, f64::min);
+            assert!(
+                (s_min - side).abs() < 1e-6,
+                "first segment starts at {s_min}"
+            );
         }
 
         // A ray that misses the data entirely books nothing.
@@ -973,7 +986,10 @@ mod tests {
         };
         let covered = index.cast_ray(&snap, &ray).multi_messenger.covered_path_kpc;
         // Support edge is good to about one cell (h = 2 kpc).
-        assert!((20.0..=28.0).contains(&covered), "covered path {covered} kpc, expected ~24");
+        assert!(
+            (20.0..=28.0).contains(&covered),
+            "covered path {covered} kpc, expected ~24"
+        );
     }
 
     #[test]
