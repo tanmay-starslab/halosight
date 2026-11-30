@@ -12,6 +12,7 @@ and Rust tests can recompute the expected physical values by hand:
   ElectronAbundance= 1.0 + 0.01 * i
   Metallicity      = 0.0127 * (1 + i) / 64                     [mass fraction]
   Masses           = 1e-5                                      [1e10 Msun/h]
+  FIRE only: Metallicity[:, 1] (helium) = 0.25, SmoothingLength = 5 ckpc/h
 
 Header: Redshift = 1, HubbleParam = 0.7, BoxSize = 1000 ckpc/h. UnitMass_in_g and
 UnitVelocity_in_cm_per_s are deliberately 2x the Gadget defaults, so a bridge that ignored the
@@ -30,6 +31,15 @@ BOX_CKPC_H = 1000.0
 UNIT_LENGTH_CM = 3.085678e21
 UNIT_MASS_G = 2.0 * 1.989e43
 UNIT_VEL_CMS = 2.0e5
+FIRE_HELIUM = 0.25  # Metallicity[:, 1]; differs from 1 - 0.76 so per-cell X_H is exercised
+X_H_DEFAULT = 0.76  # bridge fallback when a code stores no per-cell hydrogen fraction (TNG here)
+
+
+def x_h(flavor: str):
+    """Hydrogen mass fraction the bridge should use for each fixture cell."""
+    if flavor == "fire":
+        return 1.0 - fixture_fields()["Metallicity"] - FIRE_HELIUM
+    return X_H_DEFAULT
 
 
 def fixture_fields():
@@ -76,9 +86,11 @@ def write_fixture(path: str, flavor: str = "tng") -> None:
         if flavor == "tng":
             pt0.create_dataset("GFM_Metallicity", data=fields["Metallicity"].astype(np.float32))
         else:
-            # GIZMO stores 11 species; column 0 is the total metal mass fraction.
+            # GIZMO stores 11 species: column 0 is total metals Z, column 1 is helium Y,
+            # so the bridge uses a per-cell X_H = 1 - Z - Y (see fire_x_h).
             met = np.zeros((N_CELLS, 11), dtype=np.float32)
             met[:, 0] = fields["Metallicity"]
+            met[:, 1] = FIRE_HELIUM
             pt0.create_dataset("Metallicity", data=met)
             pt0.create_dataset("SmoothingLength", data=np.full(N_CELLS, 5.0, dtype=np.float32))
 
