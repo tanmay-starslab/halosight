@@ -589,7 +589,7 @@ pub fn analyze_shocks(
     let mut map_mach_den = vec![0.0_f64; n_pix];
     let mut map_ediss_sum = vec![0.0_f64; n_pix];
 
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let pix_kpc = (2.0 * half_ext) / map_size as f64;
     let pix_area_kpc2 = pix_kpc * pix_kpc;
 
@@ -1196,7 +1196,7 @@ pub fn analyze_rps(
 ) -> RpsAnalysisResult {
     let t0 = Instant::now();
     let n_bins = req.radial_bins.unwrap_or(24).clamp(8, 60);
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(snap.meta.lhat);
 
     // Resolve stellar particles (real PartType4 or synthesized MW/TNG50-like disk)
@@ -2099,7 +2099,7 @@ pub fn detect_xray_cavities_from_snapshot(
         .unwrap_or_else(|| vec![0.0; size * size]);
 
     // Build radial ambient pressure & sound speed lookup from snapshot 3D shells
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let n_shells = 24usize;
     let dr = (half_ext * 1.2) / n_shells as f64;
     let mut p_sum = vec![0.0_f64; n_shells];

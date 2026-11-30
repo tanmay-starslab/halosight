@@ -1453,9 +1453,7 @@ fn build_metal_budget_from_state(st: &EvoState, params: &ResolvedChemParams) -> 
 /// directly from an active 3D `GasSnapshot`.
 pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> MetalBudgetResult {
     let n = snap.len();
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let [cx, cy, cz] = snap.effective_center_kpc();
     let rvir = snap.meta.rvir_kpc.max(50.0);
     let r_ism = (0.12 * rvir).clamp(8.0, 28.0);
     let has_dust = snap.has_dust();

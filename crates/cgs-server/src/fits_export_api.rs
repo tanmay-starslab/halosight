@@ -315,6 +315,15 @@ pub async fn export_fits_2d_handler(
             "2D M4 cubic-spline projection along {}-axis (source: {source})",
             axis.label()
         ));
+        let box_center = snap.meta.center_kpc;
+        if box_center.iter().all(|v| v.is_finite())
+            && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
+        {
+            meta.comments.push(format!(
+                "BOXCENTER_KPC: [{:.2}, {:.2}, {:.2}] (meta.center_kpc)",
+                box_center[0], box_center[1], box_center[2]
+            ));
+        }
         meta.history
             .push("Exported via Cosmic Gas Studio POST /api/export/fits-2d".to_string());
 
@@ -429,6 +438,15 @@ pub async fn export_fits_cube_handler(
             "3D N^3 voxelized datacube (source: {source}, cells: {})",
             cube.active_cells_used
         ));
+        let box_center = snap.meta.center_kpc;
+        if box_center.iter().all(|v| v.is_finite())
+            && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
+        {
+            meta.comments.push(format!(
+                "BOXCENTER_KPC: [{:.2}, {:.2}, {:.2}] (meta.center_kpc)",
+                box_center[0], box_center[1], box_center[2]
+            ));
+        }
         meta.history
             .push("Exported via Cosmic Gas Studio POST /api/export/fits-cube".to_string());
 
@@ -607,6 +625,68 @@ mod tests {
         assert_eq!(summary.cunit, vec!["kpc", "kpc", "kpc"]);
         assert_eq!(summary.layer, "nH");
         assert_eq!(summary.origin, "Cosmic Gas Studio");
+    }
+
+    #[tokio::test]
+    async fn test_api_export_fits_bridge_records_box_center_provenance() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-i335-fits-bridge-test"),
+        );
+        let mut snap = cgs_core::snapshot::GasSnapshot::generate_synthetic_cgm(512, 19);
+        snap.meta.center_kpc = [25_000.0, 12_000.0, 31_000.0];
+        state.load_snapshot_blocking(snap, "bridge-test.cgs1".into());
+        let app = build_router(state);
+
+        // 2D FITS export
+        let resp_2d = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "field": "nH", "axis": "z", "nx": 32, "ny": 32 })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_2d.status(), StatusCode::OK);
+        let bytes_2d = resp_2d.into_body().collect().await.unwrap().to_bytes();
+        let hdr_2d = inspect_fits_header(&bytes_2d).expect("valid 2D FITS");
+        assert!(hdr_2d.crval.iter().all(|v| v.abs() < 1e-6));
+        let raw_2d = String::from_utf8_lossy(&bytes_2d[..FITS_BLOCK_BYTES * 2]);
+        assert!(
+            raw_2d.contains("BOXCENTER_KPC: [25000.00, 12000.00, 31000.00] (meta.center_kpc)"),
+            "2D FITS header should preserve bridge meta.center_kpc provenance on a single card"
+        );
+
+        // 3D FITS cube export
+        let resp_3d = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-cube")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "field": "nH", "grid_n": 16 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_3d.status(), StatusCode::OK);
+        let bytes_3d = resp_3d.into_body().collect().await.unwrap().to_bytes();
+        let hdr_3d = inspect_fits_header(&bytes_3d).expect("valid 3D FITS");
+        assert!(hdr_3d.crval.iter().all(|v| v.abs() < 1e-6));
+        let raw_3d = String::from_utf8_lossy(&bytes_3d[..FITS_BLOCK_BYTES * 2]);
+        assert!(
+            raw_3d.contains("BOXCENTER_KPC: [25000.00, 12000.00, 31000.00] (meta.center_kpc)"),
+            "3D FITS header should preserve bridge meta.center_kpc provenance on a single card"
+        );
     }
 
     #[tokio::test]

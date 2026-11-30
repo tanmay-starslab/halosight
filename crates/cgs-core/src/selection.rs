@@ -46,15 +46,20 @@ pub enum SelectionField {
 }
 
 impl SelectionField {
-    /// Evaluate this physical field in FP64 for cell `i` of `snap`.
+    /// Evaluate this physical field in FP64 for cell `i` of `snap` using its effective center.
     #[inline]
     pub fn evaluate_cell(self, snap: &GasSnapshot, i: usize) -> f64 {
+        self.evaluate_cell_with_center(snap, i, snap.effective_center_kpc())
+    }
+
+    /// Evaluate this physical field in FP64 for cell `i` of `snap` relative to a pre-resolved
+    /// `center` (avoids rescanning `effective_center_kpc()` inside per-cell loops).
+    #[inline]
+    pub fn evaluate_cell_with_center(self, snap: &GasSnapshot, i: usize, center: [f64; 3]) -> f64 {
         let nh = (snap.nh_cm3[i] as f64).max(1e-12);
         let t = (snap.temp_k[i] as f64).max(10.0);
         let z = (snap.metallicity_zsun[i] as f64).max(1e-6);
-        let cx = snap.meta.center_kpc[0];
-        let cy = snap.meta.center_kpc[1];
-        let cz = snap.meta.center_kpc[2];
+        let [cx, cy, cz] = center;
         let dx = snap.x_kpc[i] as f64 - cx;
         let dy = snap.y_kpc[i] as f64 - cy;
         let dz = snap.z_kpc[i] as f64 - cz;
@@ -262,10 +267,11 @@ impl LosParcelInput {
     pub fn from_ray_sample(sample: &RayCellSample, snap: Option<&GasSnapshot>) -> Self {
         let (b_mag_ug, radius_kpc, v_r_kms) = if let Some(s) = snap {
             if sample.cell_index < s.len() {
+                let center = s.effective_center_kpc();
                 (
                     s.b_mag_ug(sample.cell_index),
-                    SelectionField::RadiusKpc.evaluate_cell(s, sample.cell_index),
-                    SelectionField::VrKms.evaluate_cell(s, sample.cell_index),
+                    SelectionField::RadiusKpc.evaluate_cell_with_center(s, sample.cell_index, center),
+                    SelectionField::VrKms.evaluate_cell_with_center(s, sample.cell_index, center),
                 )
             } else {
                 (0.0, sample.s_kpc.abs(), sample.v_los_kms)
@@ -527,7 +533,7 @@ impl<'a> CompiledPredicate<'a> {
     }
 
     #[inline]
-    fn matches_cell(&self, snap: &GasSnapshot, i: usize, redshift: f64) -> bool {
+    fn matches_cell(&self, snap: &GasSnapshot, i: usize, redshift: f64, center: [f64; 3]) -> bool {
         match self {
             Self::Box2D {
                 x_field,
@@ -537,11 +543,11 @@ impl<'a> CompiledPredicate<'a> {
                 y_min,
                 y_max,
             } => {
-                let x = x_field.evaluate_cell(snap, i);
+                let x = x_field.evaluate_cell_with_center(snap, i, center);
                 if x < *x_min || x > *x_max {
                     return false;
                 }
-                let y = y_field.evaluate_cell(snap, i);
+                let y = y_field.evaluate_cell_with_center(snap, i, center);
                 y >= *y_min && y <= *y_max
             }
             Self::Polygon2D {
@@ -550,12 +556,12 @@ impl<'a> CompiledPredicate<'a> {
                 vertices,
                 bbox,
             } => {
-                let x = x_field.evaluate_cell(snap, i);
-                let y = y_field.evaluate_cell(snap, i);
+                let x = x_field.evaluate_cell_with_center(snap, i, center);
+                let y = y_field.evaluate_cell_with_center(snap, i, center);
                 point_in_polygon_2d_with_bbox(x, y, vertices, *bbox)
             }
             Self::Range1D { field, min, max } => {
-                let v = field.evaluate_cell(snap, i);
+                let v = field.evaluate_cell_with_center(snap, i, center);
                 v >= *min && v <= *max
             }
             Self::IonThreshold { ion, min_log_n } => {
@@ -718,9 +724,10 @@ fn evaluate_single_subset_cells(snap: &GasSnapshot, spec: &SubsetSpec) -> Vec<bo
         .map(CompiledPredicate::compile)
         .collect();
     let z_red = snap.meta.redshift;
+    let center = snap.effective_center_kpc();
     (0..n)
         .into_par_iter()
-        .map(|i| compiled.iter().all(|p| p.matches_cell(snap, i, z_red)))
+        .map(|i| compiled.iter().all(|p| p.matches_cell(snap, i, z_red, center)))
         .collect()
 }
 
@@ -773,9 +780,7 @@ fn summarize_mask(
         };
     }
 
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let [cx, cy, cz] = snap.effective_center_kpc();
 
     let selected_indices: Vec<usize> = (0..n)
         .into_par_iter()
@@ -968,9 +973,8 @@ fn synthesize_reference_los(snap: &GasSnapshot) -> Vec<LosParcelInput> {
     if n == 0 {
         return Vec::new();
     }
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let center = snap.effective_center_kpc();
+    let [cx, cy, cz] = center;
     let hw = (snap.meta.box_size_kpc * 0.5).max(1.0);
     let target_b = (snap.meta.rvir_kpc * 0.25).clamp(1.0, hw * 0.7);
     let tube_r = (hw * 0.14).max(2.0);
@@ -1008,9 +1012,9 @@ fn synthesize_reference_los(snap: &GasSnapshot) -> Vec<LosParcelInput> {
             log_z: (snap.metallicity_zsun[i] as f64).max(1e-6).log10(),
             dl_kpc: dl_default,
             v_los_kms: snap.vz_kms[i] as f64,
-            v_r_kms: SelectionField::VrKms.evaluate_cell(snap, i),
+            v_r_kms: SelectionField::VrKms.evaluate_cell_with_center(snap, i, center),
             b_mag_ug: snap.b_mag_ug(i),
-            radius_kpc: SelectionField::RadiusKpc.evaluate_cell(snap, i),
+            radius_kpc: SelectionField::RadiusKpc.evaluate_cell_with_center(snap, i, center),
         })
         .collect()
 }
@@ -1164,9 +1168,10 @@ fn extract_preview_cloud_xyz(
     if selected.is_empty() {
         return Vec::new();
     }
-    let cx = snap.meta.center_kpc[0] as f32;
-    let cy = snap.meta.center_kpc[1] as f32;
-    let cz = snap.meta.center_kpc[2] as f32;
+    let center = snap.effective_center_kpc();
+    let cx = center[0] as f32;
+    let cy = center[1] as f32;
+    let cz = center[2] as f32;
     let stride = (selected.len() as f64 / max_points as f64).max(1.0);
     let count = selected.len().min(max_points);
     let mut out = Vec::with_capacity(count);
@@ -1188,9 +1193,8 @@ fn extract_preview_cloud_xyz(
 pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> SubsetMaskVolume {
     let d = if dim >= 96 { 128 } else if dim <= 64 { dim.clamp(16, 64) } else { 64 };
     let total_vox = d * d * d;
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let center = snap.effective_center_kpc();
+    let [cx, cy, cz] = center;
     let half_w = (snap.meta.box_size_kpc * 0.5).max(1e-3);
     let inv_span = (d as f64) / (2.0 * half_w);
 
@@ -1199,7 +1203,7 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
         return SubsetMaskVolume {
             dim: d,
             half_width_kpc: half_w,
-            center_kpc: snap.meta.center_kpc,
+            center_kpc: center,
             selected_voxels: 0,
             data: vec![0u8; total_vox],
         };
@@ -1290,7 +1294,7 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
     SubsetMaskVolume {
         dim: d,
         half_width_kpc: half_w,
-        center_kpc: snap.meta.center_kpc,
+        center_kpc: center,
         selected_voxels,
         data,
     }
@@ -1303,6 +1307,7 @@ pub fn export_subset_csv(snap: &GasSnapshot, mask: &[bool], max_rows: usize) -> 
     );
     let n = snap.len().min(mask.len());
     let limit = max_rows.max(1);
+    let center = snap.effective_center_kpc();
     let mut written = 0usize;
     for (i, &sel) in mask.iter().enumerate().take(n) {
         if !sel {
@@ -1315,16 +1320,16 @@ pub fn export_subset_csv(snap: &GasSnapshot, mask: &[bool], max_rows: usize) -> 
             snap.x_kpc[i],
             snap.y_kpc[i],
             snap.z_kpc[i],
-            SelectionField::RadiusKpc.evaluate_cell(snap, i),
-            SelectionField::Log10Nh.evaluate_cell(snap, i),
-            SelectionField::Log10T.evaluate_cell(snap, i),
-            SelectionField::Log10Z.evaluate_cell(snap, i),
-            SelectionField::VrKms.evaluate_cell(snap, i),
-            SelectionField::VlosKms.evaluate_cell(snap, i),
-            SelectionField::BMagUg.evaluate_cell(snap, i),
-            SelectionField::Log10Pth.evaluate_cell(snap, i),
-            SelectionField::Log10EntropyK.evaluate_cell(snap, i),
-            SelectionField::Mach.evaluate_cell(snap, i),
+            SelectionField::RadiusKpc.evaluate_cell_with_center(snap, i, center),
+            SelectionField::Log10Nh.evaluate_cell_with_center(snap, i, center),
+            SelectionField::Log10T.evaluate_cell_with_center(snap, i, center),
+            SelectionField::Log10Z.evaluate_cell_with_center(snap, i, center),
+            SelectionField::VrKms.evaluate_cell_with_center(snap, i, center),
+            SelectionField::VlosKms.evaluate_cell_with_center(snap, i, center),
+            SelectionField::BMagUg.evaluate_cell_with_center(snap, i, center),
+            SelectionField::Log10Pth.evaluate_cell_with_center(snap, i, center),
+            SelectionField::Log10EntropyK.evaluate_cell_with_center(snap, i, center),
+            SelectionField::Mach.evaluate_cell_with_center(snap, i, center),
             snap.mass_msun[i],
         );
         written += 1;
@@ -1344,6 +1349,7 @@ pub fn export_subset_json(
 ) -> serde_json::Value {
     let n = snap.len().min(eval.selected_mask.len());
     let limit = max_rows.max(1);
+    let center = snap.effective_center_kpc();
     let mut rows = Vec::new();
     for (i, &sel) in eval.selected_mask.iter().enumerate().take(n) {
         if !sel {
@@ -1354,16 +1360,16 @@ pub fn export_subset_json(
             "x_kpc": snap.x_kpc[i],
             "y_kpc": snap.y_kpc[i],
             "z_kpc": snap.z_kpc[i],
-            "radius_kpc": SelectionField::RadiusKpc.evaluate_cell(snap, i),
-            "log10_nh": SelectionField::Log10Nh.evaluate_cell(snap, i),
-            "log10_t": SelectionField::Log10T.evaluate_cell(snap, i),
-            "log10_z": SelectionField::Log10Z.evaluate_cell(snap, i),
-            "v_r_kms": SelectionField::VrKms.evaluate_cell(snap, i),
-            "v_los_kms": SelectionField::VlosKms.evaluate_cell(snap, i),
-            "b_mag_ug": SelectionField::BMagUg.evaluate_cell(snap, i),
-            "log10_pth": SelectionField::Log10Pth.evaluate_cell(snap, i),
-            "log10_entropy_k": SelectionField::Log10EntropyK.evaluate_cell(snap, i),
-            "mach": SelectionField::Mach.evaluate_cell(snap, i),
+            "radius_kpc": SelectionField::RadiusKpc.evaluate_cell_with_center(snap, i, center),
+            "log10_nh": SelectionField::Log10Nh.evaluate_cell_with_center(snap, i, center),
+            "log10_t": SelectionField::Log10T.evaluate_cell_with_center(snap, i, center),
+            "log10_z": SelectionField::Log10Z.evaluate_cell_with_center(snap, i, center),
+            "v_r_kms": SelectionField::VrKms.evaluate_cell_with_center(snap, i, center),
+            "v_los_kms": SelectionField::VlosKms.evaluate_cell_with_center(snap, i, center),
+            "b_mag_ug": SelectionField::BMagUg.evaluate_cell_with_center(snap, i, center),
+            "log10_pth": SelectionField::Log10Pth.evaluate_cell_with_center(snap, i, center),
+            "log10_entropy_k": SelectionField::Log10EntropyK.evaluate_cell_with_center(snap, i, center),
+            "mach": SelectionField::Mach.evaluate_cell_with_center(snap, i, center),
             "mass_msun": snap.mass_msun[i],
         }));
         if rows.len() >= limit {

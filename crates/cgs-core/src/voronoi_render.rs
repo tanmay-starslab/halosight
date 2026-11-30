@@ -1204,26 +1204,12 @@ fn compute_full_snapshot_aabb(
         let half = 0.5 * snapshot.meta.box_size_kpc;
         // Standard CGS1/HDF5 bridge snapshots already subtract the galaxy center so gas cells live
         // around [0, 0, 0] while `meta.center_kpc` records the original cosmological box coordinate.
-        // Detect whether cell coordinates are centered near [0, 0, 0] vs `meta.center_kpc` so we
-        // never stretch the ray-clipping AABB out to 10-50 Mpc cosmological coordinates.
-        let data_mid_world = [
-            0.5 * (data_min[0] + data_max[0]) + origin_kpc[0],
-            0.5 * (data_min[1] + data_max[1]) + origin_kpc[1],
-            0.5 * (data_min[2] + data_max[2]) + origin_kpc[2],
-        ];
-        let c_meta = snapshot.meta.center_kpc;
-        let dist_zero_sq = data_mid_world[0] * data_mid_world[0]
-            + data_mid_world[1] * data_mid_world[1]
-            + data_mid_world[2] * data_mid_world[2];
-        let dist_meta_sq = (data_mid_world[0] - c_meta[0]).powi(2)
-            + (data_mid_world[1] - c_meta[1]).powi(2)
-            + (data_mid_world[2] - c_meta[2]).powi(2);
-        let centered_at_origin = dist_zero_sq <= dist_meta_sq;
-        let box_center = if centered_at_origin {
-            [0.0, 0.0, 0.0]
-        } else {
-            c_meta
-        };
+        // Delegate to `effective_center_kpc()` so we never stretch the ray-clipping AABB out to
+        // 10-50 Mpc cosmological coordinates.
+        let box_center = snapshot.effective_center_kpc();
+        let centered_at_origin = box_center[0].abs() < 1.0e-9
+            && box_center[1].abs() < 1.0e-9
+            && box_center[2].abs() < 1.0e-9;
         let box_min = [
             box_center[0] - half - origin_kpc[0],
             box_center[1] - half - origin_kpc[1],

@@ -936,9 +936,7 @@ fn build_snapshot_background(
     }
 
     let n = bg.r_kpc.len();
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let [cx, cy, cz] = snap.effective_center_kpc();
     let r200 = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 10.0 {
         snap.meta.rvir_kpc
     } else {

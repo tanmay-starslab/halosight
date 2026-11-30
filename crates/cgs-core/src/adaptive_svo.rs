@@ -2109,7 +2109,7 @@ fn detect_refinement_hotspots(
 }
 
 fn compute_domain_bounds(snapshot: &GasSnapshot) -> ([f64; 3], f64) {
-    let mut center = snapshot.meta.center_kpc;
+    let mut center = snapshot.effective_center_kpc();
     if !center[0].is_finite() || !center[1].is_finite() || !center[2].is_finite() {
         center = [0.0, 0.0, 0.0];
     }

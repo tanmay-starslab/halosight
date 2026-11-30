@@ -756,7 +756,7 @@ pub fn compute_synchrotron_maps(
     };
     let sigma_beam_pix = beam_fwhm_pix * FWHM_TO_SIGMA;
 
-    let center = snapshot.meta.center_kpc;
+    let center = snapshot.effective_center_kpc();
     let right = camera.right;
     let up = camera.up;
     let los = camera.los;

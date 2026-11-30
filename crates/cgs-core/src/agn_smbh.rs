@@ -1976,7 +1976,7 @@ struct ExtractedSnapshotSmbh {
 }
 
 fn extract_snapshot_smbh(snap: &GasSnapshot) -> ExtractedSnapshotSmbh {
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let rvir = snap.meta.rvir_kpc.max(40.0);
 
     // Estimate halo mass from virial radius (Planck18 rho_crit ~ 127 Msun/kpc^3)

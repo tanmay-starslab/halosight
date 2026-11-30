@@ -1520,9 +1520,10 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
 
     let stride = (n / 8192).max(1);
     let r_cut = (0.25 * snap.meta.rvir_kpc.max(20.0)) as f32;
-    let cx = snap.meta.center_kpc[0] as f32;
-    let cy = snap.meta.center_kpc[1] as f32;
-    let cz = snap.meta.center_kpc[2] as f32;
+    let center = snap.effective_center_kpc();
+    let cx = center[0] as f32;
+    let cy = center[1] as f32;
+    let cz = center[2] as f32;
 
     let mut i = 0usize;
     while i < n {

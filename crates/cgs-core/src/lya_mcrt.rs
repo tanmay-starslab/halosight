@@ -1346,9 +1346,7 @@ pub fn run_lya_snapshot_mcrt(
     let mut sum_w = vec![0.0_f64; n_shells];
     let mut counts = vec![0usize; n_shells];
 
-    let cx = snapshot.meta.center_kpc[0];
-    let cy = snapshot.meta.center_kpc[1];
-    let cz = snapshot.meta.center_kpc[2];
+    let [cx, cy, cz] = snapshot.effective_center_kpc();
 
     for i in 0..snapshot.len() {
         let dx = f64::from(snapshot.x_kpc[i]) - cx;

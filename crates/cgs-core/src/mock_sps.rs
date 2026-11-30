@@ -1193,7 +1193,7 @@ fn extract_snapshot_stars(
     if st.is_empty() {
         return None;
     }
-    let c = snapshot.meta.center_kpc;
+    let c = snapshot.effective_center_kpc();
     let xh = snapshot.meta.xhat;
     let yh = snapshot.meta.yhat;
     let has_kin = st.has_kinematics();

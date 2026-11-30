@@ -331,9 +331,7 @@ pub fn extract_samples_from_snapshot(
     indices.sort_unstable();
     indices.dedup();
 
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let [cx, cy, cz] = snap.effective_center_kpc();
     let rvir = snap.meta.rvir_kpc.max(snap.meta.box_size_kpc * 0.25).max(1.0);
     let lhat = {
         let l = snap.meta.lhat;

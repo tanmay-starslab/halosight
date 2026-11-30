@@ -1092,9 +1092,7 @@ fn deposit_snapshot_for_dust(
     let n = grid_n.clamp(24, 64);
     let total = n * n * n;
     let has_b = snap.has_bfield();
-    let cx = snap.meta.center_kpc[0];
-    let cy = snap.meta.center_kpc[1];
-    let cz = snap.meta.center_kpc[2];
+    let [cx, cy, cz] = snap.effective_center_kpc();
 
     // Determine effective half-extent around snapshot center (focused on dense ISM/CGM core)
     let mut half_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
