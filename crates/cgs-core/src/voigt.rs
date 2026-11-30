@@ -16,13 +16,9 @@ const KPC_TO_CM: f64 = 3.085677581491367e21;
 const C_KMS: f64 = 299_792.458;
 const K_B_ERG: f64 = 1.380649e-16;
 const AMU_G: f64 = 1.66053906660e-24;
-/// Classical absorption cross-section prefactor: sqrt(pi) * e^2 / (m_e * c) [cm^2 / s].
-const VOIGT_PREFACTOR_CGS: f64 = 0.014971475; // sqrt(pi) * 2.6540e-2 / sqrt(pi) -> exact = 0.014971475...
-// Wait: let's compute exact sqrt(pi) * e^2 / (m_e * c):
-// e = 4.80320425e-10 statC, m_e = 9.1093837015e-28 g, c = 2.99792458e10 cm/s
-// pi * e^2 / (m_e * c) = 0.026540087 cm^2 s^-1
-// sqrt(pi) * e^2 / (m_e * c) = 0.014973585 cm^2 s^-1
-const SQRT_PI_E2_OVER_MEC: f64 = 0.01497358506;
+/// Classical absorption prefactor sqrt(pi) e^2 / (m_e c) [cm^2 s^-1]; the single definition
+/// shared by synthesis, fitting, kinematics and the line finder.
+pub const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_585_06;
 
 const WEIDEMAN_N: usize = 40;
 
@@ -114,7 +110,6 @@ pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
     // Re[ 2 * p(Z) / (L - i*z)^2 + (1 / sqrt(pi)) / (L - i*z) ]
     let term1_re = 2.0 * (pr * inv_d2_re - pi * inv_d2_im);
     let term2_re = (1.0 / PI.sqrt()) * inv_d_re;
-    let _ = VOIGT_PREFACTOR_CGS; // keep constant referenced if needed
     (term1_re + term2_re).max(0.0)
 }
 
@@ -870,6 +865,17 @@ pub fn fit_voigt_components(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tau_0 = sqrt(pi) e^2 f lambda N / (m_e c b) (e.g. Draine 2011, eq. 9.10).
+    /// N = 1e14 cm^-2, f = 1, lambda = 1000 A, b = 10 km/s gives tau_0 = 14.974.
+    #[test]
+    fn test_voigt_prefactor_tau0() {
+        let tau0 = SQRT_PI_E2_OVER_MEC * 1.0 * 1000.0e-8 * 1.0e14 / 10.0e5;
+        assert!((tau0 / 14.974 - 1.0).abs() < 1e-4, "tau0 = {tau0}");
+        // CODATA 2018: e = 4.803204713e-10 statC, m_e = 9.1093837015e-28 g, c = 2.99792458e10 cm/s.
+        let exact = PI.sqrt() * 4.803_204_713e-10_f64.powi(2) / (9.109_383_701_5e-28 * 2.997_924_58e10);
+        assert!((SQRT_PI_E2_OVER_MEC / exact - 1.0).abs() < 1e-5);
+    }
 
     /// Direct high-accuracy numerical quadrature of the exact Voigt integral:
     /// $H(a, u) = \frac{a}{\pi} \int_{-\infty}^{\infty} \frac{e^{-t^2}}{(u - t)^2 + a^2} dt$.

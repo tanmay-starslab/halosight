@@ -25,13 +25,11 @@
 
 use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
-use crate::voigt::{apply_photon_noise, convolve_lsf, voigt_profile_slice};
+use crate::voigt::{apply_photon_noise, convolve_lsf, voigt_profile_slice, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
 
-/// Exact classical Voigt prefactor: $\sqrt{\pi} e^2 / (m_e c)\;[\mathrm{cm^2\,s^{-1}}]$.
-const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_585_06;
 
 /// Minimum allowed flux floor when evaluating $\tau_a(v) = -\ln(\max(F, F_{\rm floor}))$.
 const AOD_FLUX_FLOOR: f64 = 0.005;
