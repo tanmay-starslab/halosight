@@ -71,6 +71,7 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import { modelChangeRecasts } from '../lib/castModel';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import {
   inVelocityWindow,
@@ -2421,6 +2422,9 @@ export class SpectraPane {
     this.el.className = 'spectra-root';
     this.analysisView = new AnalysisView({
       onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
+      onCloudyModelChange: () => {
+        if (modelChangeRecasts(this.lastSource)) this.scheduleCast();
+      },
     });
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
     this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);

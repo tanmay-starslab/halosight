@@ -531,21 +531,7 @@ export class Viewport3D {
         if (this.ignoreNextRaySync) {
           this.ignoreNextRaySync = false;
         } else {
-          const activeSid = store.getSelectedSightlineId();
-          const surveyMatch =
-            activeSid && this.pendingLocalSurvey
-              ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
-              : null;
-          this.post({
-            type: 'cgs-sync-ray',
-            sid: activeSid ?? undefined,
-            impactB: state.ray.impactB,
-            azimuthDeg: state.ray.azimuthDeg,
-            inclinationDeg: state.ray.inclinationDeg,
-            ...(surveyMatch?.p0 && surveyMatch?.p1
-              ? { p0: surveyMatch.p0, p1: surveyMatch.p1, bKpc: surveyMatch.b_kpc }
-              : {}),
-          });
+          this.postSyncRay(state);
         }
       }
     });
@@ -886,12 +872,7 @@ export class Viewport3D {
       this.pendingSpecies = null;
       this.post({ type: 'cgs:set-species', species: sp });
     }
-    this.post({
-      type: 'cgs-sync-ray',
-      impactB: state.ray.impactB,
-      azimuthDeg: state.ray.azimuthDeg,
-      inclinationDeg: state.ray.inclinationDeg,
-    });
+    this.postSyncRay(state);
     if (state.autoOrbit) {
       this.post({ type: 'cgs-set-orbit', value: true });
     }
@@ -971,6 +952,25 @@ export class Viewport3D {
         this.postRaw({ type: 'cgs:capture-frame', requestId: reqId });
       }
     }
+  }
+
+  /** Send the selected sightline (sid, and survey endpoints when known) so the 3D ray matches the spectra. */
+  private postSyncRay(state: StudioState): void {
+    const activeSid = store.getSelectedSightlineId();
+    const surveyMatch =
+      activeSid && this.pendingLocalSurvey
+        ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
+        : null;
+    this.post({
+      type: 'cgs-sync-ray',
+      sid: activeSid ?? undefined,
+      impactB: state.ray.impactB,
+      azimuthDeg: state.ray.azimuthDeg,
+      inclinationDeg: state.ray.inclinationDeg,
+      ...(surveyMatch?.p0 && surveyMatch?.p1
+        ? { p0: surveyMatch.p0, p1: surveyMatch.p1, bKpc: surveyMatch.b_kpc }
+        : {}),
+    });
   }
 
   /** Forward Rayon-parallel local survey sightline endpoints to the 3D viewport. */

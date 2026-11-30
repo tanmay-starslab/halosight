@@ -471,6 +471,7 @@ export interface AnalysisViewUpdate {
 export interface AnalysisViewCallbacks {
   onSelectSightline: (point: RadialSightlinePoint) => void;
   onHighlightVelocity?: (detail: LosVelocityHighlightDetail) => void;
+  onCloudyModelChange?: (model: CloudyModelId) => void;
 }
 
 interface AnalysisPalette {
@@ -3788,6 +3789,7 @@ export class AnalysisView {
       this.ensureCloudyLocusLoaded();
       this.ensureCloudyRatioLoaded();
       this.draw();
+      this.callbacks.onCloudyModelChange?.(nextModel);
     });
 
     this.comparePinBtn.addEventListener('click', () => {
