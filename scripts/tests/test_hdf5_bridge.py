@@ -20,8 +20,9 @@ import hdf5_fixture as fx  # noqa: E402
 # CODATA 2018 proton mass and exact SI-2019 Boltzmann constant, in CGS.
 M_P = 1.67262192369e-24
 K_B = 1.380649e-16
-X_H = 0.76  # primordial hydrogen mass fraction used by TNG/FIRE
-Z_SUN = 0.0127  # TNG solar metallicity (Asplund et al. 2009 as adopted by Pillepich et al. 2018)
+# App-wide solar metallicity convention, applied to every code (Asplund et al. 2009, as adopted by
+# Pillepich et al. 2018 for TNG). FIRE-2 papers normalise to 0.02 instead (Hopkins et al. 2018).
+Z_SUN = 0.0127
 
 
 def _load_bridge():
@@ -31,17 +32,18 @@ def _load_bridge():
     return mod
 
 
-def _expected():
+def _expected(flavor: str):
     f = fx.fixture_fields()
+    x_h = fx.x_h(flavor)
     a = 1.0 / (1.0 + fx.REDSHIFT)
     h = fx.HUBBLE
     pos_kpc = f["Coordinates"] * a / h
     rho_cgs = f["Density"] * fx.UNIT_MASS_G / fx.UNIT_LENGTH_CM**3 * h**2 / a**3
-    mu = 4.0 / (1.0 + 3.0 * X_H + 4.0 * X_H * f["ElectronAbundance"])
+    mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * f["ElectronAbundance"])
     temp = (2.0 / 3.0) * f["InternalEnergy"] * fx.UNIT_VEL_CMS**2 * mu * M_P / K_B
     return {
         "pos_kpc": pos_kpc,
-        "nh": rho_cgs * X_H / M_P,
+        "nh": rho_cgs * x_h / M_P,
         "temp": temp,
         "zsun": f["Metallicity"] / Z_SUN,
         "a": a,
@@ -54,7 +56,7 @@ def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> N
     path = tmp_path / f"{flavor}_cutout.hdf5"
     fx.write_fixture(str(path), flavor)
     meta, arrays, _stars, _stats = _load_bridge().load_parttype0_multifile(str(path))
-    exp = _expected()
+    exp = _expected(flavor)
 
     assert meta["code_type"] == code_type
     assert meta["num_cells"] == fx.N_CELLS
