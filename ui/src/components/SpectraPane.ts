@@ -4059,6 +4059,17 @@ export class SpectraPane {
     this.anomalyChipEl = this.el.querySelector('[data-spectra-anomaly-chip]')!;
     this.multiMessengerStripEl = this.el.querySelector('[data-multimessenger-strip]')!;
     this.absorberStripEl = this.el.querySelector('[data-absorber-strip]')!;
+    // The chip row hides its scrollbar, so map a vertical mouse wheel to horizontal scroll.
+    this.absorberStripEl.addEventListener(
+      'wheel',
+      (e) => {
+        const row = (e.target as HTMLElement).closest<HTMLElement>('.spectra-mm-items');
+        if (!row || row.scrollWidth <= row.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
+        row.scrollLeft += e.deltaY;
+        e.preventDefault();
+      },
+      { passive: false },
+    );
     this.absorberStripEl.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-abs-idx]');
       const a = btn ? this.lastAbsorbers[Number(btn.dataset.absIdx)] : undefined;
