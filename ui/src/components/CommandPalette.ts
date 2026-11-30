@@ -95,6 +95,7 @@ export interface CommandPaletteActions {
   onToggleProjection?: () => void;
   onResetDepthSlab?: () => void;
   onCopyLatexTable?: () => void;
+  onCopyCitationsBibtex?: () => void;
   onOpenShortcuts?: () => void;
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
@@ -1131,6 +1132,15 @@ export class CommandPalette {
       'copy latex table kinematics ew dv90 aod tex paper spectra 12-ion',
       26,
       () => this.extraActions.onCopyLatexTable?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Copy Citations (BibTeX)',
+      'Copy verified NASA ADS BibTeX references for active halo and atomic data',
+      'copy citations bibtex ads literature references morton cloudy tumlinson nelson bib paper',
+      25,
+      () => this.extraActions.onCopyCitationsBibtex?.(),
     );
     this.pushItem(
       items,

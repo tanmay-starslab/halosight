@@ -7,6 +7,8 @@ import {
   openNativeSnapshot,
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
+import { buildContextCitationsBibtex } from './data/literatureRegistry';
+import { copyTextToClipboard } from './lib/kinematics';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
@@ -3990,6 +3992,17 @@ function bootstrap(): void {
     });
   };
 
+  const copyCitationsBibtex = () => {
+    const snap = store.get();
+    const bibtex = buildContextCitationsBibtex({
+      suite: snap.activeObject.suite,
+      scale: snap.activeObject.scale,
+    });
+    void copyTextToClipboard(bibtex).then(() => {
+      showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
+    });
+  };
+
   const handleViewportRayPick = (pick: RayPickResult) => {
     const st = store.get();
     const obj = st.activeObject;
@@ -4106,6 +4119,7 @@ function bootstrap(): void {
       onToggleProjection: toggleProjectionMode,
       onResetDepthSlab: resetDepthSlab,
       onCopyLatexTable: copy12IonLatexTable,
+      onCopyCitationsBibtex: copyCitationsBibtex,
       onOpenShortcuts: toggleShortcutsModal,
       onHistoryBack: navigateHistoryBack,
       onHistoryForward: navigateHistoryForward,

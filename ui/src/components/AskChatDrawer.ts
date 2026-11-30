@@ -1,5 +1,12 @@
 import { uisfx } from '../utils/uisfx';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
+import { copyTextToClipboard } from '../lib/kinematics';
+import {
+  buildAdsAbstractUrl,
+  buildLodestoneUrl,
+  resolveCitation,
+  type LiteratureEntry,
+} from '../data/literatureRegistry';
 
 export interface AskTopIon {
   name: string;
@@ -422,6 +429,7 @@ const SVG_ICONS = {
   send: '<path d="M8 12.75V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
   copy: '<rect x="5.2" y="5.2" width="7.6" height="8.2" rx="1.5"/><path d="M3.2 10.6V3.9a1.4 1.4 0 0 1 1.4-1.4h5.6"/>',
   reask: '<path d="M3.2 8a4.8 4.8 0 1 0 1.45-3.45"/><path d="M3.2 2.8v2.8H6"/>',
+  external: '<path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M9.5 2.5h4v4"/><path d="M7.5 8.5 13.5 2.5"/>',
 } as const;
 
 function createSvgIcon(name: keyof typeof SVG_ICONS, size = 14): SVGSVGElement {
@@ -1182,20 +1190,108 @@ function ensureAskDrawerStyles(): void {
     .ask-msg-citations {
       display: flex;
       flex-wrap: wrap;
-      gap: 5px;
-      padding-top: 2px;
+      align-items: center;
+      gap: 6px;
+      padding-top: 3px;
     }
 
     .ask-cite-pill {
       display: inline-flex;
       align-items: center;
-      padding: 2px 7px;
+      min-height: 24px;
+      padding: 0 8px;
       border-radius: 999px;
       border: 1px solid var(--border-hairline);
       background: color-mix(in srgb, var(--bg-surface-2) 60%, transparent);
       color: var(--text-muted);
       font-size: 11px;
       font-variant-numeric: tabular-nums;
+    }
+
+    .ask-cite-chip {
+      display: inline-flex;
+      align-items: stretch;
+      min-height: 24px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface-2) 68%, transparent);
+      overflow: hidden;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      transition: border-color 140ms ease, background-color 140ms ease;
+    }
+
+    .ask-cite-chip:hover {
+      border-color: var(--accent-border);
+      background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface-2));
+    }
+
+    .ask-cite-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px 2px 9px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-weight: 500;
+      line-height: 1.25;
+      transition: color 140ms ease;
+    }
+
+    .ask-cite-link:hover {
+      color: var(--accent-text);
+    }
+
+    .ask-cite-link:focus-visible,
+    .ask-cite-bib-btn:focus-visible,
+    .ask-cite-ext-ref:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -1px;
+    }
+
+    .ask-cite-bib-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px 8px 2px 6px;
+      border: 0;
+      border-left: 1px solid var(--border-hairline);
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-mono, ui-monospace, monospace);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      transition: color 140ms ease, background-color 140ms ease;
+    }
+
+    .ask-cite-bib-btn:hover {
+      color: var(--accent-text);
+      background: color-mix(in srgb, var(--accent-soft) 80%, transparent);
+    }
+
+    .ask-cite-bib-btn.is-copied {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+    }
+
+    .ask-cite-ext-ref {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 24px;
+      padding: 0 7px;
+      border-radius: 6px;
+      color: var(--text-muted);
+      font-size: 10.5px;
+      text-decoration: none;
+      transition: color 140ms ease, background-color 140ms ease;
+    }
+
+    .ask-cite-ext-ref:hover {
+      color: var(--text-secondary);
+      background: color-mix(in srgb, var(--bg-surface-2) 65%, transparent);
     }
 
     .ask-msg-actions {
@@ -2701,12 +2797,81 @@ export class AskChatDrawer {
     if (reply.citations && reply.citations.length > 0) {
       const cites = document.createElement('div');
       cites.className = 'ask-msg-citations';
+      cites.setAttribute('aria-label', 'Primary literature citations');
+      const seenEntryIds = new Set<string>();
+      let externalBackground: LiteratureEntry['lodestoneRef'] | undefined;
+
       for (const cite of reply.citations) {
-        const pill = document.createElement('span');
-        pill.className = 'ask-cite-pill';
-        pill.textContent = cite;
-        cites.appendChild(pill);
+        const resolved = resolveCitation(cite);
+        if (resolved.length === 0) {
+          const pill = document.createElement('span');
+          pill.className = 'ask-cite-pill';
+          pill.textContent = cite;
+          cites.appendChild(pill);
+          continue;
+        }
+
+        for (const entry of resolved) {
+          if (seenEntryIds.has(entry.id)) continue;
+          seenEntryIds.add(entry.id);
+          if (!externalBackground && entry.lodestoneRef) {
+            externalBackground = entry.lodestoneRef;
+          }
+
+          const chip = document.createElement('span');
+          chip.className = 'ask-cite-chip';
+          chip.setAttribute('data-ask-cite-id', entry.id);
+
+          const link = document.createElement('a');
+          link.className = 'ask-cite-link';
+          link.href = buildAdsAbstractUrl(entry.bibcode);
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.setAttribute('data-ask-cite-ads', entry.bibcode);
+          link.title = `Open ${entry.shortLabel} (${entry.bibcode}) on NASA ADS`;
+          const linkText = document.createElement('span');
+          linkText.textContent = entry.shortLabel;
+          link.append(linkText, createSvgIcon('external', 10));
+
+          const bibBtn = document.createElement('button');
+          bibBtn.type = 'button';
+          bibBtn.className = 'ask-cite-bib-btn';
+          bibBtn.setAttribute('data-ask-cite-bibtex', entry.bibtexKey);
+          bibBtn.setAttribute('aria-label', `Copy BibTeX for ${entry.shortLabel}`);
+          bibBtn.title = `Copy NASA ADS BibTeX (${entry.bibtexKey})`;
+          bibBtn.textContent = 'BibTeX';
+          bibBtn.addEventListener('click', () => {
+            uisfx.play('click');
+            void copyTextToClipboard(entry.bibtex).then((ok) => {
+              if (!ok) return;
+              bibBtn.classList.add('is-copied');
+              bibBtn.textContent = 'Copied';
+              window.setTimeout(() => {
+                bibBtn.classList.remove('is-copied');
+                bibBtn.textContent = 'BibTeX';
+              }, 1500);
+            });
+          });
+
+          chip.append(link, bibBtn);
+          cites.appendChild(chip);
+        }
       }
+
+      if (externalBackground) {
+        const extLink = document.createElement('a');
+        extLink.className = 'ask-cite-ext-ref';
+        extLink.href = buildLodestoneUrl(externalBackground.slug);
+        extLink.target = '_blank';
+        extLink.rel = 'noopener noreferrer';
+        extLink.setAttribute('data-ask-cite-lodestone', externalBackground.slug);
+        extLink.title = 'External third-party alpha background reading on lodestone.wiki';
+        const extText = document.createElement('span');
+        extText.textContent = 'External: Lodestone (alpha)';
+        extLink.append(extText, createSvgIcon('external', 10));
+        cites.appendChild(extLink);
+      }
+
       bubble.appendChild(cites);
     }
 

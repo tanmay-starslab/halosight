@@ -8,6 +8,7 @@ import {
   type RadialEnsembleStats,
 } from '../lib/kinematics';
 import { uisfx } from '../utils/uisfx';
+import { buildContextCitationsBibtex } from '../data/literatureRegistry';
 import { iconSvg } from './IconSprite';
 
 export type ExportTheme = 'dark' | 'light';
@@ -1279,6 +1280,13 @@ export class ExportModal {
               type="button"
               class="mini-pill-btn"
               style="height:28px;padding:0 11px;"
+              data-export-copy-citations
+              title="Copy verified NASA ADS BibTeX entries for the active galaxy, scale, and atomic data"
+            >Copy Citations (BibTeX)</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              style="height:28px;padding:0 11px;"
               data-open-vo-interop
               title="Open IVOA VOTable 1.4, SAMP Hub Bridge (TOPCAT/Aladin/DS9), .cgs.json Session Bundles & Auto-BibTeX"
             >VO / SAMP / BibTeX</button>
@@ -1495,6 +1503,23 @@ export class ExportModal {
     this.exportCatalogBtn.addEventListener('click', () => {
       uisfx.play('select');
       this.exportCatalogCsv();
+    });
+
+    const copyCitationsBtn = this.el.querySelector<HTMLButtonElement>('[data-export-copy-citations]');
+    copyCitationsBtn?.addEventListener('click', () => {
+      uisfx.play('select');
+      const ctx = this.opts.getContext();
+      const bibtex = buildContextCitationsBibtex({
+        suite: ctx.suite,
+        scale: ctx.scale,
+      });
+      void copyTextToClipboard(bibtex).then(() => {
+        this.setFigureStatus('Copied verified NASA ADS BibTeX');
+        copyCitationsBtn.textContent = 'Copied BibTeX';
+        window.setTimeout(() => {
+          copyCitationsBtn.textContent = 'Copy Citations (BibTeX)';
+        }, 1600);
+      });
     });
 
     this.el.querySelector('[data-session-load-btn]')?.addEventListener('click', () => {
