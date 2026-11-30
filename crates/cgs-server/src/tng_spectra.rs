@@ -4390,26 +4390,28 @@ with h5py.File({:?}, "w") as f:
     f.attrs["snapshot"] = 67
     f.attrs["instrument"] = "DESI"
     f.attrs["lineNames"] = np.array([b"MgII_2796"])
-    f.attrs["count"] = 4
+    f.attrs["count"] = 5
     f.create_dataset("wave", data=np.array([4194.0, 4194.53, 4195.0], dtype=np.float64))
-    f.create_dataset("flux", data=np.full((4, 3), 0.8, dtype=np.float32))
-    f.create_dataset("tau_MgII_2796", data=np.full((4, 3), 0.22, dtype=np.float32))
-    f.create_dataset("EW_MgII_2796", data=np.array([0.3, 0.45, 0.6, 0.15], dtype=np.float32))
-    f.create_dataset("N_MgII_2796", data=np.array([1e13, 2e13, 3e13, 4e13], dtype=np.float32))
-    f.create_dataset("v90_MgII_2796", data=np.array([50.0, 60.0, 70.0, 80.0], dtype=np.float32))
+    f.create_dataset("flux", data=np.full((5, 3), 0.8, dtype=np.float32))
+    f.create_dataset("tau_MgII_2796", data=np.full((5, 3), 0.22, dtype=np.float32))
+    f.create_dataset("EW_MgII_2796", data=np.array([0.3, 0.45, 0.6, 0.15, 0.25], dtype=np.float32))
+    f.create_dataset("N_MgII_2796", data=np.array([1e13, 2e13, 3e13, 4e13, 5e13], dtype=np.float32))
+    f.create_dataset("v90_MgII_2796", data=np.array([50.0, 60.0, 70.0, 80.0, 90.0], dtype=np.float32))
     f.create_dataset("ray_pos", data=np.array([
         [10500.0, 10000.0, 0.0],
+        [9850.0, 10020.0, 10000.0],
+        [10000.0, 5000.0, 10040.0],
+        [9000.0, 9000.0, 10500.0],
         [0.0, 10020.0, 10000.0],
-        [10000.0, 0.0, 10040.0],
-        [10010.0, 10010.0, 10500.0],
     ], dtype=np.float32))
     f.create_dataset("ray_dir", data=np.array([
         [0.0, 0.0, 1.0],
         [1.0, 0.0, 0.0],
         [0.0, 3.0, 0.0],
         [1.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
     ], dtype=np.float64))
-    f.create_dataset("ray_total_dl", data=np.array([35000.0, 300.0, 10000.0, 5000.0], dtype=np.float64))
+    f.create_dataset("ray_total_dl", data=np.array([35000.0, 300.0, 10000.0, 5000.0, 300.0], dtype=np.float64))
 "#,
             h5_path.display().to_string()
         );
@@ -4449,10 +4451,12 @@ with h5py.File({:?}, "w") as f:
         assert_eq!(st_s, StatusCode::OK, "sightlines body: {bs}");
         assert_eq!(bs["total_matched"], 2);
 
-        // Match 0 -> Ray 1 (+x direction, short dl=300 ckpc/h)
+        // Match 0 -> Ray 1 (+x direction, short dl=300 ckpc/h; Ray 4 starting at x=0 is excluded)
         let s1 = &bs["sightlines"][0];
         assert_eq!(s1["ray_index"], 1);
         assert!((s1["b_kpc"].as_f64().unwrap() - 20.0 * scale).abs() < 1e-4);
+        assert!((s1["azimuth_deg"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert!((s1["cutout_geometry"]["azimuth_deg"].as_f64().unwrap() - 0.0).abs() < 1e-4);
         assert!((s1["ray_dir"][0].as_f64().unwrap() - 1.0).abs() < 1e-9);
         assert!(s1["ray_dir"][2].as_f64().unwrap().abs() < 1e-9);
         assert!((s1["ray_total_dl_ckpc_h"].as_f64().unwrap() - 300.0).abs() < 1e-9);
@@ -4463,6 +4467,8 @@ with h5py.File({:?}, "w") as f:
         let s2 = &bs["sightlines"][1];
         assert_eq!(s2["ray_index"], 2);
         assert!((s2["b_kpc"].as_f64().unwrap() - 40.0 * scale).abs() < 1e-4);
+        assert!((s2["azimuth_deg"].as_f64().unwrap() - 270.0).abs() < 1e-4);
+        assert!((s2["cutout_geometry"]["azimuth_deg"].as_f64().unwrap() - 270.0).abs() < 1e-4);
         assert!((s2["ray_dir"][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
         assert!((s2["ray_total_dl_ckpc_h"].as_f64().unwrap() - 10000.0).abs() < 1e-9);
         assert!((s2["cutout_geometry"]["ray_spec"]["direction"][1].as_f64().unwrap() - 1.0).abs() < 1e-9);

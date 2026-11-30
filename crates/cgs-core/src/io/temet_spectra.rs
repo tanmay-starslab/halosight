@@ -846,8 +846,53 @@ pub fn normalize_dir3(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// Construct a deterministic right-handed orthonormal basis `(e1, e2)` in the sky plane
+/// perpendicular to `ray_dir`, reducing to `e1 = (+1, 0, 0), e2 = (0, +1, 0)` when
+/// `ray_dir = (0, 0, +1)` so existing `+z` azimuth conventions are preserved.
+#[inline]
+pub fn sky_plane_basis(ray_dir: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let d = normalize_dir3(ray_dir);
+    let ref_v = if d[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let dot = ref_v[0] * d[0] + ref_v[1] * d[1] + ref_v[2] * d[2];
+    let raw_e1 = [
+        ref_v[0] - dot * d[0],
+        ref_v[1] - dot * d[1],
+        ref_v[2] - dot * d[2],
+    ];
+    let e1_norm = (raw_e1[0] * raw_e1[0] + raw_e1[1] * raw_e1[1] + raw_e1[2] * raw_e1[2]).sqrt();
+    let e1 = [raw_e1[0] / e1_norm, raw_e1[1] / e1_norm, raw_e1[2] / e1_norm];
+    let e2 = [
+        d[1] * e1[2] - d[2] * e1[1],
+        d[2] * e1[0] - d[0] * e1[2],
+        d[0] * e1[1] - d[1] * e1[0],
+    ];
+    (e1, e2)
+}
+
+/// Compute the azimuthal angle [deg, `0..360`) of displacement vector `offset` in the
+/// sky plane perpendicular to `ray_dir`.
+#[inline]
+pub fn sky_plane_azimuth_deg(offset: [f64; 3], ray_dir: [f64; 3]) -> f64 {
+    let (e1, e2) = sky_plane_basis(ray_dir);
+    let c1 = offset[0] * e1[0] + offset[1] * e1[1] + offset[2] * e1[2];
+    let c2 = offset[0] * e2[0] + offset[1] * e2[1] + offset[2] * e2[2];
+    let deg = c2.atan2(c1).to_degrees().rem_euclid(360.0);
+    if !deg.is_finite() || deg >= 360.0 {
+        0.0
+    } else {
+        deg
+    }
+}
+
 /// Compute the 2D periodic impact parameter `b_kpc` (perpendicular to `ray_dir`) and the
 /// perpendicular displacement vector [physical kpc] from `subhalo_pos_ckpc_h` to `ray_pos_ckpc_h`.
+///
+/// For oblique rays in a periodic box (`box_size_ckpc_h > 0`), minimizes perpendicular distance
+/// across the adjacent periodic image shifts `{-1, 0, +1}^3`.
 pub fn periodic_impact_parameter_2d_kpc(
     ray_pos_ckpc_h: [f64; 3],
     subhalo_pos_ckpc_h: [f64; 3],
@@ -857,31 +902,57 @@ pub fn periodic_impact_parameter_2d_kpc(
     little_h: f64,
 ) -> (f64, [f64; 3]) {
     let d_hat = normalize_dir3(ray_dir);
-    let dx_phys = [
-        ckpc_h_to_physical_kpc(
-            periodic_min_image(ray_pos_ckpc_h[0] - subhalo_pos_ckpc_h[0], box_size_ckpc_h),
-            redshift,
-            little_h,
-        ),
-        ckpc_h_to_physical_kpc(
-            periodic_min_image(ray_pos_ckpc_h[1] - subhalo_pos_ckpc_h[1], box_size_ckpc_h),
-            redshift,
-            little_h,
-        ),
-        ckpc_h_to_physical_kpc(
-            periodic_min_image(ray_pos_ckpc_h[2] - subhalo_pos_ckpc_h[2], box_size_ckpc_h),
-            redshift,
-            little_h,
-        ),
+    let periodic = box_size_ckpc_h > 0.0 && box_size_ckpc_h.is_finite();
+    let base = [
+        periodic_min_image(ray_pos_ckpc_h[0] - subhalo_pos_ckpc_h[0], box_size_ckpc_h),
+        periodic_min_image(ray_pos_ckpc_h[1] - subhalo_pos_ckpc_h[1], box_size_ckpc_h),
+        periodic_min_image(ray_pos_ckpc_h[2] - subhalo_pos_ckpc_h[2], box_size_ckpc_h),
     ];
-    let proj = dx_phys[0] * d_hat[0] + dx_phys[1] * d_hat[1] + dx_phys[2] * d_hat[2];
-    let perp = [
-        dx_phys[0] - proj * d_hat[0],
-        dx_phys[1] - proj * d_hat[1],
-        dx_phys[2] - proj * d_hat[2],
+    let perp_for = |v: [f64; 3]| -> ([f64; 3], f64) {
+        let proj = v[0] * d_hat[0] + v[1] * d_hat[1] + v[2] * d_hat[2];
+        let p = [
+            v[0] - proj * d_hat[0],
+            v[1] - proj * d_hat[1],
+            v[2] - proj * d_hat[2],
+        ];
+        let d2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+        (p, d2)
+    };
+
+    let (mut best_perp, mut best_d2) = perp_for(base);
+    let is_oblique = d_hat[0].abs().max(d_hat[1].abs()).max(d_hat[2].abs()) < 1.0 - 1e-12;
+    if periodic && is_oblique {
+        for sx in -1..=1 {
+            for sy in -1..=1 {
+                for sz in -1..=1 {
+                    if sx == 0 && sy == 0 && sz == 0 {
+                        continue;
+                    }
+                    let shifted = [
+                        base[0] + (sx as f64) * box_size_ckpc_h,
+                        base[1] + (sy as f64) * box_size_ckpc_h,
+                        base[2] + (sz as f64) * box_size_ckpc_h,
+                    ];
+                    let (p, d2) = perp_for(shifted);
+                    if d2 + 1e-12 * best_d2 < best_d2 {
+                        best_d2 = d2;
+                        best_perp = p;
+                    }
+                }
+            }
+        }
+    }
+
+    let perp_phys = [
+        ckpc_h_to_physical_kpc(best_perp[0], redshift, little_h),
+        ckpc_h_to_physical_kpc(best_perp[1], redshift, little_h),
+        ckpc_h_to_physical_kpc(best_perp[2], redshift, little_h),
     ];
-    let b_kpc = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt();
-    (b_kpc, perp)
+    let b_kpc = (perp_phys[0] * perp_phys[0]
+        + perp_phys[1] * perp_phys[1]
+        + perp_phys[2] * perp_phys[2])
+        .sqrt();
+    (b_kpc, perp_phys)
 }
 
 /// Cutout-centered 3D sightline geometry derived from a SALSA full-box or zoom-halo ray.
@@ -904,8 +975,13 @@ pub struct CutoutRayGeometry {
 /// Convert a SALSA sightline (`ray_pos`, `ray_dir`, `ray_total_dl` in `ckpc/h`) into a
 /// subhalo-centered physical-kpc [`CutoutRayGeometry`] and [`RaySpec`] (with `hubble_flow: true`).
 ///
-/// The ray is clipped to `[-cutout_half_extent_kpc, +cutout_half_extent_kpc]` around the point of
-/// closest approach to the subhalo center (or the full ray length if shorter).
+/// - When `0 < ray_total_dl < box_size` (or `ray_total_dl > 0` in a non-periodic box), treats the
+///   ray as a finite segment `[0, ray_total_dl]` along `ray_dir`, clamping the closest-approach
+///   parameter to the physical segment bounds (minimizing over adjacent periodic shifts
+///   `{-1, 0, +1}^3` when `box_size > 0`) and clipping `p0_kpc` / `p1_kpc` to the intersection of
+///   the cutout window with the actual segment.
+/// - Otherwise (full-box periodic ray), treats the ray as a periodic line (minimizing oblique
+///   distance over `{-1, 0, +1}^3`) and clips symmetrically around the closest approach.
 #[allow(clippy::too_many_arguments)]
 pub fn temet_ray_to_cutout_rayspec(
     ray_pos_ckpc_h: [f64; 3],
@@ -918,39 +994,135 @@ pub fn temet_ray_to_cutout_rayspec(
     cutout_half_extent_kpc: f64,
 ) -> CutoutRayGeometry {
     let d_hat = normalize_dir3(ray_dir);
-    let (b_kpc, perp) = periodic_impact_parameter_2d_kpc(
-        ray_pos_ckpc_h,
-        subhalo_pos_ckpc_h,
-        d_hat,
-        box_size_ckpc_h,
-        redshift,
-        little_h,
-    );
-    // Azimuth in (x, y) sky plane for axis-aligned z rays; falls back smoothly for general rays.
-    let azimuth_deg = perp[1].atan2(perp[0]).to_degrees().rem_euclid(360.0);
+    let periodic = box_size_ckpc_h > 0.0 && box_size_ckpc_h.is_finite();
+    let has_positive_dl = ray_total_dl_ckpc_h.is_finite() && ray_total_dl_ckpc_h > 0.0;
+    let is_finite_segment =
+        has_positive_dl && (!periodic || ray_total_dl_ckpc_h < box_size_ckpc_h - 1e-9 * box_size_ckpc_h);
 
-    let full_ray_length_kpc = ckpc_h_to_physical_kpc(ray_total_dl_ckpc_h, redshift, little_h).max(0.0);
-    let half_len = if cutout_half_extent_kpc > 0.0 && cutout_half_extent_kpc.is_finite() {
-        if full_ray_length_kpc > 0.0 {
-            cutout_half_extent_kpc.min(0.5 * full_ray_length_kpc)
-        } else {
-            cutout_half_extent_kpc
-        }
+    let full_ray_length_kpc = if has_positive_dl {
+        ckpc_h_to_physical_kpc(ray_total_dl_ckpc_h, redshift, little_h).max(0.0)
     } else {
-        0.5 * full_ray_length_kpc
+        0.0
     };
 
-    let p0_kpc = [
-        perp[0] - half_len * d_hat[0],
-        perp[1] - half_len * d_hat[1],
-        perp[2] - half_len * d_hat[2],
-    ];
-    let p1_kpc = [
-        perp[0] + half_len * d_hat[0],
-        perp[1] + half_len * d_hat[1],
-        perp[2] + half_len * d_hat[2],
-    ];
-    let length_kpc = 2.0 * half_len;
+    let (b_kpc, azimuth_deg, p0_kpc, p1_kpc, length_kpc) = if is_finite_segment {
+        let half_dl = 0.5 * ray_total_dl_ckpc_h;
+        let mid_ckpc_h = [
+            ray_pos_ckpc_h[0] + half_dl * d_hat[0],
+            ray_pos_ckpc_h[1] + half_dl * d_hat[1],
+            ray_pos_ckpc_h[2] + half_dl * d_hat[2],
+        ];
+        let base_mid = [
+            periodic_min_image(mid_ckpc_h[0] - subhalo_pos_ckpc_h[0], box_size_ckpc_h),
+            periodic_min_image(mid_ckpc_h[1] - subhalo_pos_ckpc_h[1], box_size_ckpc_h),
+            periodic_min_image(mid_ckpc_h[2] - subhalo_pos_ckpc_h[2], box_size_ckpc_h),
+        ];
+        let eval_seg = |m: [f64; 3]| -> (f64, [f64; 3], f64) {
+            let u_unclamped = -(m[0] * d_hat[0] + m[1] * d_hat[1] + m[2] * d_hat[2]);
+            let u = u_unclamped.clamp(-half_dl, half_dl);
+            let c = [
+                m[0] + u * d_hat[0],
+                m[1] + u * d_hat[1],
+                m[2] + u * d_hat[2],
+            ];
+            let d2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+            (u, c, d2)
+        };
+
+        let (mut best_u, mut best_closest, mut best_d2) = eval_seg(base_mid);
+        let mut best_mid = base_mid;
+        if periodic {
+            for sx in -1..=1 {
+                for sy in -1..=1 {
+                    for sz in -1..=1 {
+                        if sx == 0 && sy == 0 && sz == 0 {
+                            continue;
+                        }
+                        let shifted_mid = [
+                            base_mid[0] + (sx as f64) * box_size_ckpc_h,
+                            base_mid[1] + (sy as f64) * box_size_ckpc_h,
+                            base_mid[2] + (sz as f64) * box_size_ckpc_h,
+                        ];
+                        let (u, c, d2) = eval_seg(shifted_mid);
+                        if d2 + 1e-12 * best_d2 < best_d2 {
+                            best_d2 = d2;
+                            best_u = u;
+                            best_closest = c;
+                            best_mid = shifted_mid;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mid_phys = [
+            ckpc_h_to_physical_kpc(best_mid[0], redshift, little_h),
+            ckpc_h_to_physical_kpc(best_mid[1], redshift, little_h),
+            ckpc_h_to_physical_kpc(best_mid[2], redshift, little_h),
+        ];
+        let closest_phys = [
+            ckpc_h_to_physical_kpc(best_closest[0], redshift, little_h),
+            ckpc_h_to_physical_kpc(best_closest[1], redshift, little_h),
+            ckpc_h_to_physical_kpc(best_closest[2], redshift, little_h),
+        ];
+        let b = (closest_phys[0] * closest_phys[0]
+            + closest_phys[1] * closest_phys[1]
+            + closest_phys[2] * closest_phys[2])
+            .sqrt();
+        let az = sky_plane_azimuth_deg(closest_phys, d_hat);
+        let half_seg_kpc = 0.5 * full_ray_length_kpc;
+        let u_star_kpc = ckpc_h_to_physical_kpc(best_u, redshift, little_h);
+        let (u0_kpc, u1_kpc) = if cutout_half_extent_kpc > 0.0 && cutout_half_extent_kpc.is_finite() {
+            (
+                (u_star_kpc - cutout_half_extent_kpc).max(-half_seg_kpc),
+                (u_star_kpc + cutout_half_extent_kpc).min(half_seg_kpc),
+            )
+        } else {
+            (-half_seg_kpc, half_seg_kpc)
+        };
+        let p0 = [
+            mid_phys[0] + u0_kpc * d_hat[0],
+            mid_phys[1] + u0_kpc * d_hat[1],
+            mid_phys[2] + u0_kpc * d_hat[2],
+        ];
+        let p1 = [
+            mid_phys[0] + u1_kpc * d_hat[0],
+            mid_phys[1] + u1_kpc * d_hat[1],
+            mid_phys[2] + u1_kpc * d_hat[2],
+        ];
+        let len = (u1_kpc - u0_kpc).max(0.0);
+        (b, az, p0, p1, len)
+    } else {
+        let (b, perp) = periodic_impact_parameter_2d_kpc(
+            ray_pos_ckpc_h,
+            subhalo_pos_ckpc_h,
+            d_hat,
+            box_size_ckpc_h,
+            redshift,
+            little_h,
+        );
+        let az = sky_plane_azimuth_deg(perp, d_hat);
+        let half_len = if cutout_half_extent_kpc > 0.0 && cutout_half_extent_kpc.is_finite() {
+            if full_ray_length_kpc > 0.0 {
+                cutout_half_extent_kpc.min(0.5 * full_ray_length_kpc)
+            } else {
+                cutout_half_extent_kpc
+            }
+        } else {
+            0.5 * full_ray_length_kpc
+        };
+        let p0 = [
+            perp[0] - half_len * d_hat[0],
+            perp[1] - half_len * d_hat[1],
+            perp[2] - half_len * d_hat[2],
+        ];
+        let p1 = [
+            perp[0] + half_len * d_hat[0],
+            perp[1] + half_len * d_hat[1],
+            perp[2] + half_len * d_hat[2],
+        ];
+        (b, az, p0, p1, 2.0 * half_len)
+    };
 
     let ray_spec = RaySpec {
         origin_kpc: p0_kpc,
@@ -1837,9 +2009,9 @@ mod tests {
         let sub_pos = [10_000.0, 10_000.0, 10_000.0];
         let cutout_half = 250.0;
 
-        // Ray A: along +x, offset +20 ckpc/h in y, short ray_total_dl = 300 ckpc/h (< 2 * cutout_half)
+        // Ray A: along +x, starts at x=9850, dl=300 ckpc/h (centered on x=10000), offset +20 in y
         let geom_x = temet_ray_to_cutout_rayspec(
-            [0.0, 10_020.0, 10_000.0],
+            [9_850.0, 10_020.0, 10_000.0],
             [1.0, 0.0, 0.0],
             300.0,
             sub_pos,
@@ -1851,6 +2023,7 @@ mod tests {
         let expected_bx = 20.0 * scale;
         let expected_half_x = 0.5 * 300.0 * scale;
         assert!((geom_x.b_kpc - expected_bx).abs() < 1e-9);
+        assert!((geom_x.azimuth_deg - 0.0).abs() < 1e-9);
         assert!((geom_x.full_ray_length_kpc - 300.0 * scale).abs() < 1e-9);
         assert!((geom_x.ray_spec.length_kpc - 300.0 * scale).abs() < 1e-9);
         assert!((geom_x.ray_spec.direction[0] - 1.0).abs() < 1e-12);
@@ -1861,9 +2034,9 @@ mod tests {
         assert!((geom_x.p1_kpc[0] - expected_half_x).abs() < 1e-9);
         assert!((geom_x.p1_kpc[1] - expected_bx).abs() < 1e-9);
 
-        // Ray B: unnormalized +y direction [0, 3, 0], offset +40 ckpc/h in z, long dl = 10000 ckpc/h
+        // Ray B: unnormalized +y direction [0, 3, 0], starts at y=5000, dl=10000 (traverses y=10000)
         let geom_y = temet_ray_to_cutout_rayspec(
-            [10_000.0, 0.0, 10_040.0],
+            [10_000.0, 5_000.0, 10_040.0],
             [0.0, 3.0, 0.0],
             10_000.0,
             sub_pos,
@@ -1874,6 +2047,7 @@ mod tests {
         );
         let expected_by = 40.0 * scale;
         assert!((geom_y.b_kpc - expected_by).abs() < 1e-9);
+        assert!((geom_y.azimuth_deg - 270.0).abs() < 1e-9);
         assert!((geom_y.ray_spec.length_kpc - 2.0 * cutout_half).abs() < 1e-9);
         assert!(geom_y.ray_spec.direction[0].abs() < 1e-12);
         assert!((geom_y.ray_spec.direction[1] - 1.0).abs() < 1e-12);
@@ -1896,6 +2070,110 @@ mod tests {
         assert!(perp_diag[0].abs() < 1e-9);
         assert!(perp_diag[1].abs() < 1e-9);
         assert!((perp_diag[2] - 500.0 * scale).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_finite_segment_clamping_and_asymmetric_endpoint_clipping() {
+        let box_size = 35_000.0;
+        let z = 0.5;
+        let h = TNG_LITTLE_H;
+        let scale = 1.0 / ((1.0 + z) * h);
+        let sub_pos = [10_000.0, 10_000.0, 10_000.0];
+
+        // Short ray stopping far from subhalo: starts at x=0, dl=300 (ends at x=300, 9700 ckpc/h short)
+        let distant = temet_ray_to_cutout_rayspec(
+            [0.0, 10_020.0, 10_000.0],
+            [1.0, 0.0, 0.0],
+            300.0,
+            sub_pos,
+            box_size,
+            z,
+            h,
+            250.0,
+        );
+        let expected_distant_b = 9_700.0_f64.hypot(20.0) * scale;
+        assert!((distant.b_kpc - expected_distant_b).abs() < 1e-6);
+
+        // Asymmetric short ray: starts at x=9950, dl=500 (ends at x=10450), cutout_half=250
+        let asym = temet_ray_to_cutout_rayspec(
+            [9_950.0, 10_020.0, 10_000.0],
+            [1.0, 0.0, 0.0],
+            500.0,
+            sub_pos,
+            box_size,
+            z,
+            h,
+            250.0,
+        );
+        assert!((asym.b_kpc - 20.0 * scale).abs() < 1e-9);
+        assert!((asym.p0_kpc[0] - (-50.0 * scale)).abs() < 1e-9);
+        assert!((asym.p1_kpc[0] - 250.0).abs() < 1e-9);
+        assert!((asym.ray_spec.length_kpc - (250.0 + 50.0 * scale)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_sky_plane_azimuth_distinct_for_non_z_and_preserves_z() {
+        // +z preserves standard (x, y) convention
+        assert!((sky_plane_azimuth_deg([10.0, 0.0, 0.0], [0.0, 0.0, 1.0]) - 0.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, 10.0, 0.0], [0.0, 0.0, 1.0]) - 90.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([-10.0, 0.0, 0.0], [0.0, 0.0, 1.0]) - 180.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, -10.0, 0.0], [0.0, 0.0, 1.0]) - 270.0).abs() < 1e-9);
+
+        // +x separates all 4 quadrants in the (y, z) sky plane
+        assert!((sky_plane_azimuth_deg([0.0, 10.0, 0.0], [1.0, 0.0, 0.0]) - 0.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, 0.0, 10.0], [1.0, 0.0, 0.0]) - 90.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, -10.0, 0.0], [1.0, 0.0, 0.0]) - 180.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, 0.0, -10.0], [1.0, 0.0, 0.0]) - 270.0).abs() < 1e-9);
+
+        // +y separates all 4 quadrants in the (x, -z) sky plane
+        assert!((sky_plane_azimuth_deg([10.0, 0.0, 0.0], [0.0, 1.0, 0.0]) - 0.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, 0.0, -10.0], [0.0, 1.0, 0.0]) - 90.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([-10.0, 0.0, 0.0], [0.0, 1.0, 0.0]) - 180.0).abs() < 1e-9);
+        assert!((sky_plane_azimuth_deg([0.0, 0.0, 10.0], [0.0, 1.0, 0.0]) - 270.0).abs() < 1e-9);
+
+        // General oblique direction produces orthonormal right-handed basis
+        let d = normalize_dir3([1.0, 2.0, 3.0]);
+        let (e1, e2) = sky_plane_basis(d);
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        assert!((dot(e1, e1) - 1.0).abs() < 1e-12);
+        assert!((dot(e2, e2) - 1.0).abs() < 1e-12);
+        assert!(dot(e1, e2).abs() < 1e-12);
+        assert!(dot(e1, d).abs() < 1e-12);
+        assert!(dot(e2, d).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_oblique_fullbox_periodic_image_minimization() {
+        let box_size = 35_000.0;
+        let z = 0.0;
+        let h = TNG_LITTLE_H;
+        let scale = 1.0 / h;
+        let expected_b = 0.01 * std::f64::consts::SQRT_2 * box_size * scale;
+
+        // d = (1, 1, 0), sub = (0, 0, 0), ray_pos = (0.49*L, 0.51*L, 0)
+        // Component-wise min-image gives (+0.49*L, -0.49*L, 0) -> b ~ 0.693*L,
+        // while periodic image shift (0, +1, 0) gives b = 0.01*sqrt(2)*L*scale.
+        let (b_kpc, _perp) = periodic_impact_parameter_2d_kpc(
+            [0.49 * box_size, 0.51 * box_size, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            box_size,
+            z,
+            h,
+        );
+        assert!((b_kpc - expected_b).abs() < 1e-6, "b_kpc={b_kpc}, expected={expected_b}");
+
+        let geom = temet_ray_to_cutout_rayspec(
+            [0.49 * box_size, 0.51 * box_size, 0.0],
+            [1.0, 1.0, 0.0],
+            box_size,
+            [0.0, 0.0, 0.0],
+            box_size,
+            z,
+            h,
+            250.0,
+        );
+        assert!((geom.b_kpc - expected_b).abs() < 1e-6);
     }
 
     #[test]
