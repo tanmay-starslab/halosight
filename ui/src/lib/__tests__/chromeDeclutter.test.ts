@@ -89,4 +89,6 @@ test('tooltipSlots hides descriptions and physics unless enabled', () => {
   );
   // Body-only tooltips (no title) must not go silent.
   assert.equal(tooltipSlots(off, { ...payload, title: '' }).body, true);
+  // Bodies split out of native title= text are data (e.g. 'CGM — full object name').
+  assert.equal(tooltipSlots(off, { ...payload, native: true }).body, true);
 });

@@ -11,6 +11,7 @@ interface ParsedTooltipPayload {
   physics: string;
   shortcut: string;
   placement: 'top' | 'bottom' | 'left' | 'right' | 'auto';
+  native?: boolean;
 }
 
 function shouldStashTitle(el: Element): el is HTMLElement {
@@ -118,6 +119,7 @@ function parseTooltipPayload(el: HTMLElement): ParsedTooltipPayload | null {
         physics: explicitPhysics,
         shortcut,
         placement,
+        native: true,
       };
     }
 
@@ -128,6 +130,7 @@ function parseTooltipPayload(el: HTMLElement): ParsedTooltipPayload | null {
         physics: explicitPhysics,
         shortcut,
         placement,
+        native: true,
       };
     }
 
@@ -137,6 +140,7 @@ function parseTooltipPayload(el: HTMLElement): ParsedTooltipPayload | null {
       physics: explicitPhysics,
       shortcut,
       placement,
+      native: true,
     };
   }
 
@@ -147,6 +151,7 @@ function parseTooltipPayload(el: HTMLElement): ParsedTooltipPayload | null {
     physics: explicitPhysics,
     shortcut: headParsed.shortcut,
     placement,
+    native: true,
   };
 }
 

@@ -10,6 +10,8 @@ export interface TooltipSlotPayload {
   body: string;
   shortcut: string;
   physics: string;
+  /** Parsed from a native title= attribute; its body is data, not a description. */
+  native?: boolean;
 }
 
 export function tooltipSlots(settings: TooltipSlotSettings, payload: TooltipSlotPayload) {
@@ -17,8 +19,9 @@ export function tooltipSlots(settings: TooltipSlotSettings, payload: TooltipSlot
   return {
     title,
     shortcut: settings.tooltipShowShortcuts && payload.shortcut.length > 0,
-    // A tooltip with no title still shows its body, otherwise it would go silent.
-    body: (settings.tooltipShowDetails || !title) && payload.body.length > 0,
+    // Only explicit data-tip descriptions are optional; native titles carry values
+    // (object names, hosts, hashes), and a title-less tooltip must not go silent.
+    body: (settings.tooltipShowDetails || payload.native === true || !title) && payload.body.length > 0,
     physics: settings.tooltipShowPhysics && payload.physics.length > 0,
   };
 }
