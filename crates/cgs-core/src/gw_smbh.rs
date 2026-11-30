@@ -828,11 +828,18 @@ pub fn compute_hardening_evolution(
     let r_infl_m = G_SI * (mtot * MSUN_KG) / (sigma_ms * sigma_ms);
     let a_hard_m = (G_SI * (m2 * MSUN_KG) / (4.0 * sigma_ms * sigma_ms)).max(20.0 * r_isco_m);
 
-    // Local timescale functions t(a) = a / |da/dt| in seconds at separation a [m]
-    // 1. Dynamical friction (Chandrasekhar SIS, Binney & Tremaine 2008): t_DF(a) ~ 1.17 * a^2 * sigma / (G * M2 * lnLambda)
+    // Local hardening timescale functions t_local(a) = a / |da/dt| in seconds at separation a [m].
+    // Integrating dt = t_eff(a) d(ln a) requires local timescales a / |da/dt|, NOT total
+    // coalescence/inspiral times int_0^a da'/|da'/dt|.
+    //
+    // 1. Dynamical friction (Chandrasekhar 1943, ApJ 97, 255; Binney & Tremaine 2008, Eq. 8.12):
+    //    For a singular isothermal sphere, the total inspiral time from radius a to 0 is
+    //    t_DF,tot(a) = 1.17 * a^2 * sigma / (G * M2 * lnLambda) \propto a^2, so the local
+    //    hardening timescale is a / |da/dt|_DF = 2 * t_DF,tot(a).
     let ln_lambda = 5.0;
     let t_df_fn = |a_m: f64| -> f64 {
-        let base = 1.17 * a_m * a_m * sigma_ms / (G_SI * (m2 * MSUN_KG) * ln_lambda);
+        let t_df_tot = 1.17 * a_m * a_m * sigma_ms / (G_SI * (m2 * MSUN_KG) * ln_lambda);
+        let base = 2.0 * t_df_tot;
         // DF ceases to be coherent inside r_infl; smoothly ramp up inside a_hard
         if a_m < a_hard_m {
             base * (a_hard_m / a_m).powi(3)
@@ -842,7 +849,7 @@ pub fn compute_hardening_evolution(
     };
 
     // 2. Stellar loss-cone hardening (Quinlan 1996; Sesana & Khan 2015):
-    //    t_LC(a) = sigma / (G * rho_infl * H * a)
+    //    t_LC(a) = a / |da/dt|_LC = sigma / (G * rho_infl * H * a)
     //    with rho_infl ~ M_tot / (2 pi r_infl^3) * refill_efficiency
     let rho_infl = (mtot * MSUN_KG) / (2.0 * PI * r_infl_m.powi(3));
     let h_quinlan = 15.0;
@@ -877,11 +884,26 @@ pub fn compute_hardening_evolution(
         }
     };
 
-    // 4. GW inspiral timescale: Peters (1964)
-    let t_gw_fn = |a_m: f64| -> f64 { peters_coalescence_time_s(m1, m2, a_m, eccentricity) };
+    // 4. GW inspiral local hardening timescale: Peters (1964, Phys. Rev. 136, B1224, Eqs. 5.6 & 5.14).
+    //    Since the total Peters coalescence time t_GW,coal(a, e) = int_0^a da'/|da'/dt|_GW \propto a^4,
+    //    the local hardening timescale is a / |da/dt|_GW = 4 * t_GW,coal(a, e).
+    //    Precompute the a-independent eccentricity factor once for O(1) evaluation along the track.
+    let ecc_time_factor = {
+        let t_c_unit = peters_coalescence_time_circular_s(m1, m2, r_infl_m.max(1.0));
+        let t_e_unit = peters_coalescence_time_s(m1, m2, r_infl_m.max(1.0), eccentricity);
+        if t_c_unit > 0.0 && t_e_unit.is_finite() {
+            t_e_unit / t_c_unit
+        } else {
+            1.0
+        }
+    };
+    let t_gw_coal_fn =
+        |a_m: f64| -> f64 { ecc_time_factor * peters_coalescence_time_circular_s(m1, m2, a_m) };
+    let t_gw_fn = |a_m: f64| -> f64 { 4.0 * t_gw_coal_fn(a_m) };
 
-    // Determine GW-domination separation a_GW where t_GW(a) == min(t_LC(a), t_gas(a))
-    // Log-bisection between 2*r_isco and r_infl
+    // Determine GW-domination separation a_GW where local GW hardening rate equals the combined
+    // environmental hardening rate: t_GW,local(a_GW) == (1/t_LC + 1/t_gas)^{-1}.
+    // Log-bisection between 2*r_isco and r_infl.
     let mut lo = (2.0 * r_isco_m).ln();
     let mut hi = (r_infl_m.max(10.0 * r_isco_m)).ln();
     for _ in 0..48 {
@@ -905,7 +927,10 @@ pub fn compute_hardening_evolution(
     let t_gw_ecc_ref_s = peters_coalescence_time_s(m1, m2, a_ref_m, eccentricity);
     let ecc_speedup = (t_gw_circ_ref_s / t_gw_ecc_ref_s.max(1e-12)).max(1.0);
 
-    // Integrate separation a(t) from a_start down to r_isco in 120 log-spaced steps
+    // Integrate separation a(t) from a_start down to r_isco in 120 log-spaced steps using
+    // per-interval Simpson quadrature in ln(a):
+    //   dt = (dln_a / 6) * (t_eff(a_prev) + 4 * t_eff(a_mid) + t_eff(a_curr))
+    // which is 4th-order accurate for power-law timescales (t_GW \propto a^4, t_DF \propto a^2).
     let a_start_m = (30.0 * r_infl_m).clamp(10.0 * PC_M, 2.0 * KPC_M);
     let a_end_m = r_isco_m.max(1.0);
     let n_steps = 120usize;
@@ -913,15 +938,7 @@ pub fn compute_hardening_evolution(
     let ln_a_end = a_end_m.ln();
     let dln_a = (ln_a_start - ln_a_end) / ((n_steps - 1) as f64);
 
-    let mut track = Vec::with_capacity(n_steps);
-    let mut t_cum_s = 0.0;
-    let mut t_df_acc = 0.0;
-    let mut t_lc_acc = 0.0;
-    let mut t_gas_acc = 0.0;
-    let mut t_gw_acc = 0.0;
-
-    for i in 0..n_steps {
-        let a_m = (ln_a_start - (i as f64) * dln_a).exp();
+    let eval_rates = |a_m: f64| -> (f64, f64, f64, f64, f64, &'static str) {
         let t_df = t_df_fn(a_m);
         let t_lc = t_lc_fn(a_m);
         let t_gas = t_gas_fn(a_m);
@@ -931,8 +948,7 @@ pub fn compute_hardening_evolution(
         let rate_lc = 1.0 / t_lc;
         let rate_gas = 1.0 / t_gas;
         let rate_gw = 1.0 / t_gw;
-        let rate_tot = rate_df + rate_lc + rate_gas + rate_gw;
-        let t_eff = 1.0 / rate_tot;
+        let t_eff = 1.0 / (rate_df + rate_lc + rate_gas + rate_gw);
 
         let regime = if rate_gw >= rate_df && rate_gw >= rate_lc && rate_gw >= rate_gas {
             "GW Inspiral"
@@ -943,20 +959,38 @@ pub fn compute_hardening_evolution(
         } else {
             "Dynamical Friction"
         };
+        (t_df, t_lc, t_gas, t_gw, t_eff, regime)
+    };
+
+    let mut track = Vec::with_capacity(n_steps);
+    let mut t_cum_s = 0.0;
+    let mut t_df_acc = 0.0;
+    let mut t_lc_acc = 0.0;
+    let mut t_gas_acc = 0.0;
+    let mut t_gw_acc = 0.0;
+    let mut prev_t_eff = 0.0;
+
+    for i in 0..n_steps {
+        let ln_a = ln_a_start - (i as f64) * dln_a;
+        let a_m = ln_a.exp();
+        let (t_df, t_lc, t_gas, t_gw, t_eff, regime) = eval_rates(a_m);
 
         // Keplerian GW frequency f_GW = 2 * f_orb = (1/pi) * sqrt(G M / a^3)
         let f_gw = (1.0 / PI) * (G_SI * (mtot * MSUN_KG) / a_m.powi(3)).sqrt();
 
         if i > 0 {
-            let dt = t_eff * dln_a;
+            let a_mid = (ln_a + 0.5 * dln_a).exp();
+            let (_, _, _, _, t_eff_mid, regime_mid) = eval_rates(a_mid);
+            let dt = (dln_a / 6.0) * (prev_t_eff + 4.0 * t_eff_mid + t_eff);
             t_cum_s += dt;
-            match regime {
+            match regime_mid {
                 "Dynamical Friction" => t_df_acc += dt,
                 "Stellar Loss-Cone" => t_lc_acc += dt,
                 "Gas Disk" => t_gas_acc += dt,
                 _ => t_gw_acc += dt,
             }
         }
+        prev_t_eff = t_eff;
 
         track.push(HardeningTrackPoint {
             time_gyr: t_cum_s / GYR_S,
@@ -1001,7 +1035,7 @@ pub fn compute_hardening_evolution(
         t_df_gyr: t_df_acc / GYR_S,
         t_lc_gyr: t_lc_acc / GYR_S,
         t_gas_gyr: t_gas_acc / GYR_S,
-        t_gw_at_agw_gyr: t_gw_fn(a_gw_m) / GYR_S,
+        t_gw_at_agw_gyr: t_gw_coal_fn(a_gw_m) / GYR_S,
         t_gw_circular_ref_yr: t_gw_circ_ref_s / YR_S,
         t_gw_eccentric_ref_yr: t_gw_ecc_ref_s / YR_S,
         eccentric_speedup_factor: ecc_speedup,
@@ -1047,7 +1081,13 @@ pub fn compute_recoil_and_counterpart(
     let a1_perp = a1 * theta.sin();
     let a2_perp = -a2 * (theta * 0.85).sin();
 
-    // Campanelli et al. (2007) / Lousto et al. (2012) empirical NR coefficients [km/s]
+    // Campanelli et al. (2007, PRL 98, 231102) / Lousto et al. (2012, PRD 85, 084015)
+    // empirical NR recoil coefficients [km/s].
+    // Convention note: Campanelli+07 defined q = M1/M2 <= 1 (M2 primary), writing
+    // (a2 - q * a1) / (1 + q). Here M1 is primary and M2 is secondary (q = M2/M1 <= 1),
+    // matching a_eff = (a1_par + q * a2_par) / (1 + q), so the spin-difference vector
+    // Delta / M = (M1 * a1 - M2 * a2) / (M1 + M2) = (a1 - q * a2) / (1 + q) weights
+    // the primary spin a1 by 1 and the secondary spin a2 by q.
     const A_KICK: f64 = 1.2e4;
     const B_KICK: f64 = -0.93;
     const H_KICK: f64 = 6.9e3;
@@ -1055,21 +1095,21 @@ pub fn compute_recoil_and_counterpart(
     let xi_rad = 145.0_f64.to_radians();
 
     let v_m = A_KICK * eta2 * (1.0 - 4.0 * eta).max(0.0).sqrt() * (1.0 + B_KICK * eta);
-    let v_perp = (H_KICK * eta2 / (1.0 + q)) * (a2_par - q * a1_par);
+    let v_perp = (H_KICK * eta2 / (1.0 + q)) * (a1_par - q * a2_par);
     // RMS phase factor cos(Theta) = 1/sqrt(2) for representative superkick
-    let v_par = (K_SUPER * eta2 / (1.0 + q)) * (a2_perp - q * a1_perp).abs() * FRAC_1_SQRT_2;
+    let v_par = (K_SUPER * eta2 / (1.0 + q)) * (a1_perp - q * a2_perp).abs() * FRAC_1_SQRT_2;
 
     let v_plane_sq = (v_m * v_m + v_perp * v_perp + 2.0 * v_m * v_perp * xi_rad.cos()).max(0.0);
     let v_kick = (v_plane_sq + v_par * v_par).sqrt();
 
     // Wet-disk aligned (tilt ~ 10 deg) and maximum superkick (tilt = 90 deg, cos Theta = 1)
-    let v_perp_wet = (H_KICK * eta2 / (1.0 + q)) * (a2 * 0.985 - q * a1 * 0.985);
-    let v_par_wet = (K_SUPER * eta2 / (1.0 + q)) * (a2 * 0.174 + q * a1 * 0.174) * 0.5;
+    let v_perp_wet = (H_KICK * eta2 / (1.0 + q)) * (a1 * 0.985 - q * a2 * 0.985);
+    let v_par_wet = (K_SUPER * eta2 / (1.0 + q)) * (a1 * 0.174 + q * a2 * 0.174) * 0.5;
     let v_kick_wet = ((v_m * v_m + v_perp_wet * v_perp_wet + 2.0 * v_m * v_perp_wet * xi_rad.cos())
         .max(0.0)
         + v_par_wet * v_par_wet)
         .sqrt();
-    let v_par_max = (K_SUPER * eta2 / (1.0 + q)) * (a2 + q * a1);
+    let v_par_max = (K_SUPER * eta2 / (1.0 + q)) * (a1 + q * a2);
     let v_kick_max = (v_m * v_m + v_par_max * v_par_max).sqrt();
 
     // Host escape velocity from bulge + NFW halo potential: v_esc ~ 3.8 * sigma_*
@@ -1796,5 +1836,189 @@ mod tests {
         assert!(bib.contains("@article{Peters1964"));
         assert!(bib.contains("@article{Robson2019"));
         assert!(bib.contains("@article{Agazie2023"));
+    }
+
+    #[test]
+    fn test_recoil_kick_primary_spin_weighting_and_test_particle_limit() {
+        // Issue #466: With q = M2 / M1 <= 1 (M1 primary, M2 secondary), Campanelli et al. (2007)
+        // and Lousto et al. (2012) require Delta/M = (a1 - q * a2) / (1 + q) so the primary BH
+        // spin a1 dominates for unequal-mass binaries.
+        let m1 = 1.0e7_f64;
+        let q = 0.1_f64;
+        let m2 = m1 * q;
+        let tilt_deg = 60.0_f64;
+
+        let (prim, _) = compute_recoil_and_counterpart(m1, m2, 0.9, 0.0, tilt_deg, 200.0, 0.05);
+        let (sec, _) = compute_recoil_and_counterpart(m1, m2, 0.0, 0.9, tilt_deg, 200.0, 0.05);
+
+        // Spinning primary must produce a much larger recoil than spinning secondary at q = 0.1
+        assert!(
+            prim.v_kick_kms > 3.0 * sec.v_kick_kms,
+            "At q=0.1, spinning primary ({:.2} km/s) must greatly exceed spinning secondary ({:.2} km/s)",
+            prim.v_kick_kms,
+            sec.v_kick_kms
+        );
+        assert!(
+            prim.v_superkick_kms > 10.0 * sec.v_superkick_kms,
+            "At q=0.1, primary superkick ({:.2} km/s) must be >10x secondary ({:.2} km/s)",
+            prim.v_superkick_kms,
+            sec.v_superkick_kms
+        );
+        assert!(
+            prim.v_kick_max_superkick_kms > 3.0 * sec.v_kick_max_superkick_kms,
+            "Max superkick must be primary-dominated at q=0.1: prim={:.2}, sec={:.2}",
+            prim.v_kick_max_superkick_kms,
+            sec.v_kick_max_superkick_kms
+        );
+
+        // Verify exact analytical Campanelli+07 values at q = 0.1, tilt = 60 deg
+        let eta = q / ((1.0 + q) * (1.0 + q));
+        let eta2 = eta * eta;
+        let expected_v_par_prim =
+            (6.0e4 * eta2 / (1.0 + q)) * (0.9 * tilt_deg.to_radians().sin()) * FRAC_1_SQRT_2;
+        assert!(
+            ((prim.v_superkick_kms - expected_v_par_prim) / expected_v_par_prim).abs() < 1e-12,
+            "Primary superkick mismatch: got {}, expected {}",
+            prim.v_superkick_kms,
+            expected_v_par_prim
+        );
+        assert!(
+            (prim.v_kick_kms - 210.72).abs() < 0.1,
+            "Expected primary v_kick ~ 210.72 km/s, got {:.3}",
+            prim.v_kick_kms
+        );
+        assert!(
+            (sec.v_kick_kms - 66.51).abs() < 0.1,
+            "Expected secondary v_kick ~ 66.51 km/s, got {:.3}",
+            sec.v_kick_kms
+        );
+
+        // Test-particle limit q -> 0:
+        // Primary spin kick scales as eta^2 / (1 + q) ~ q^2,
+        // while secondary spin kick scales as q * eta^2 / (1 + q) ~ q^3.
+        let q_a = 1.0e-3_f64;
+        let q_b = 1.0e-4_f64;
+        let (prim_a, _) = compute_recoil_and_counterpart(m1, m1 * q_a, 0.9, 0.0, 90.0, 200.0, 0.05);
+        let (prim_b, _) = compute_recoil_and_counterpart(m1, m1 * q_b, 0.9, 0.0, 90.0, 200.0, 0.05);
+        let (sec_a, _) = compute_recoil_and_counterpart(m1, m1 * q_a, 0.0, 0.9, 90.0, 200.0, 0.05);
+        let (sec_b, _) = compute_recoil_and_counterpart(m1, m1 * q_b, 0.0, 0.9, 90.0, 200.0, 0.05);
+
+        let prim_ratio = prim_a.v_superkick_kms / prim_b.v_superkick_kms;
+        let sec_ratio = sec_a.v_superkick_kms / sec_b.v_superkick_kms;
+        assert!(
+            ((prim_ratio - 100.0) / 100.0).abs() < 0.01,
+            "Primary spin kick must scale as q^2 in q->0 limit: ratio={prim_ratio:.4} (expected ~100)"
+        );
+        assert!(
+            ((sec_ratio - 1000.0) / 1000.0).abs() < 0.01,
+            "Secondary spin kick must scale as q^3 in q->0 limit: ratio={sec_ratio:.4} (expected ~1000)"
+        );
+
+        // Equal-mass symmetry: at q = 1, max superkick is invariant under swapping (a1, a2)
+        let (eq_1, _) = compute_recoil_and_counterpart(m1, m1, 0.9, 0.2, 60.0, 200.0, 0.05);
+        let (eq_2, _) = compute_recoil_and_counterpart(m1, m1, 0.2, 0.9, 60.0, 200.0, 0.05);
+        assert!(
+            (eq_1.v_kick_max_superkick_kms - eq_2.v_kick_max_superkick_kms).abs() < 1e-10,
+            "Equal-mass max superkick must be symmetric under swapping spins"
+        );
+    }
+
+    #[test]
+    fn test_hardening_integrator_matches_peters_gw_and_chandrasekhar_df() {
+        // Issue #467: Hardening integrator must integrate local timescales a / |da/dt|_i
+        // (4 * t_GW for Peters 1964; 2 * t_DF for Chandrasekhar 1943 SIS) so that pure
+        // GW-dominated inspiral recovers exact Peters t_GW(a0) and pure DF recovers t_DF(a0).
+
+        // 1. Pure GW-dominated hardening (circular e = 0.0 and eccentric e = 0.6)
+        let m1 = 1.0e7_f64;
+        let m2 = 5.0e6_f64;
+        let sigma_kms = 200.0_f64;
+        let f_gas = 0.01_f64;
+
+        for &ecc in &[0.0_f64, 0.6_f64] {
+            let (summary, track) =
+                compute_hardening_evolution(m1, m2, ecc, sigma_kms, f_gas, None);
+            let last = track.last().expect("non-empty hardening track");
+
+            // Select an initial separation a0 deep in the GW-dominated regime
+            // (where environmental rates are < 0.1% of the GW hardening rate)
+            let gw_pt = track
+                .iter()
+                .find(|pt| {
+                    let t_env_min = pt.t_df_gyr.min(pt.t_lc_gyr).min(pt.t_gas_gyr);
+                    pt.regime == "GW Inspiral"
+                        && pt.t_gw_gyr < 1.0e-3 * t_env_min
+                        && pt.separation_pc > 10.0 * summary.r_isco_pc
+                })
+                .expect("expected GW-dominated track points well outside r_ISCO");
+
+            let a0_m = gw_pt.separation_pc * PC_M;
+            let a_end_m = last.separation_pc * PC_M;
+            let dt_integrated_s = (last.time_gyr - gw_pt.time_gyr) * GYR_S;
+            let t_peters_a0_s = peters_coalescence_time_s(m1, m2, a0_m, ecc);
+            let t_peters_exact_s =
+                t_peters_a0_s - peters_coalescence_time_s(m1, m2, a_end_m, ecc);
+
+            let rel_err_exact = ((dt_integrated_s - t_peters_exact_s) / t_peters_exact_s).abs();
+            let rel_err_a0 = ((dt_integrated_s - t_peters_a0_s) / t_peters_a0_s).abs();
+            assert!(
+                rel_err_exact < 0.02 && rel_err_a0 < 0.02,
+                "Pure GW hardening (e={ecc}) diverged from Peters (1964): dt_int={dt_integrated_s:.4e} s, \
+                 t_peters={t_peters_a0_s:.4e} s, rel_err_exact={rel_err_exact:.4e}, rel_err_a0={rel_err_a0:.4e}"
+            );
+        }
+
+        // 2. Pure DF-dominated hardening (Chandrasekhar 1943 / Binney & Tremaine 2008 SIS):
+        //    For a dry massive equal-mass binary (M1 = M2 = 5e8 Msun, f_gas = 1e-4),
+        //    dynamical friction dominates (>99.5% of total hardening rate) across the
+        //    zone between a_hard and ~0.35 * r_infl where t_DF ~ a^2 << t_LC ~ 1/a.
+        let m1_df = 5.0e8_f64;
+        let m2_df = 5.0e8_f64;
+        let sigma_df_kms = 200.0_f64;
+        let f_gas_df = 1.0e-4_f64;
+        let (summary_df, track_df) =
+            compute_hardening_evolution(m1_df, m2_df, 0.0, sigma_df_kms, f_gas_df, None);
+
+        let is_pure_df = |pt: &HardeningTrackPoint| {
+            let t_other_min = pt.t_lc_gyr.min(pt.t_gas_gyr).min(pt.t_gw_gyr);
+            pt.regime == "Dynamical Friction"
+                && pt.separation_pc >= summary_df.a_hard_pc
+                && pt.t_df_gyr < 5.0e-3 * t_other_min
+        };
+        let df_start_idx = track_df
+            .iter()
+            .position(is_pure_df)
+            .expect("expected DF-dominated start point");
+        let df_end_idx = track_df
+            .iter()
+            .rposition(is_pure_df)
+            .expect("expected DF-dominated end point");
+        assert!(
+            df_end_idx > df_start_idx + 2,
+            "DF-dominated segment should span multiple track steps: start={df_start_idx}, end={df_end_idx}"
+        );
+        assert!(
+            track_df[df_start_idx..=df_end_idx].iter().all(is_pure_df),
+            "Every point in DF test segment must be DF-dominated"
+        );
+
+        let df_start = &track_df[df_start_idx];
+        let df_end = &track_df[df_end_idx];
+
+        let sigma_ms = sigma_df_kms * 1e3;
+        let ln_lambda = 5.0_f64;
+        let t_df_analytic =
+            |a_m: f64| 1.17 * a_m * a_m * sigma_ms / (G_SI * (m2_df * MSUN_KG) * ln_lambda);
+
+        let a0_df_m = df_start.separation_pc * PC_M;
+        let a1_df_m = df_end.separation_pc * PC_M;
+        let dt_df_integrated_s = (df_end.time_gyr - df_start.time_gyr) * GYR_S;
+        let dt_df_exact_s = t_df_analytic(a0_df_m) - t_df_analytic(a1_df_m);
+        let rel_err_df = ((dt_df_integrated_s - dt_df_exact_s) / dt_df_exact_s).abs();
+        assert!(
+            rel_err_df < 0.02,
+            "Pure DF hardening diverged from Chandrasekhar (1943) SIS: dt_int={dt_df_integrated_s:.4e} s, \
+             dt_exact={dt_df_exact_s:.4e} s, rel_err={rel_err_df:.4e}"
+        );
     }
 }
