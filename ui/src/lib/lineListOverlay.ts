@@ -95,6 +95,8 @@ export const LINE_LIST_PRESETS: ReadonlyArray<LineListPreset> = [
       { id: 'MgII_2804', label: 'Mg II 2803.53', shortLabel: 'Mg II 2804', species: 'Mg II', lambda0A: 2803.5315, fOsc: 0.3058, kind: 'absorption', priority: 1 },
       { id: 'NeVIII_770', label: 'Ne VIII 770.41', shortLabel: 'Ne VIII 770', species: 'Ne VIII', lambda0A: 770.4090, fOsc: 0.1030, kind: 'absorption', priority: 2 },
       { id: 'NeVIII_780', label: 'Ne VIII 780.32', shortLabel: 'Ne VIII 780', species: 'Ne VIII', lambda0A: 780.3240, fOsc: 0.0505, kind: 'absorption', priority: 2 },
+      { id: 'MgX_610', label: 'Mg X 609.79', shortLabel: 'Mg X 610', species: 'Mg X', lambda0A: 609.7930, fOsc: 0.0842, kind: 'absorption', priority: 2 },
+      { id: 'MgX_625', label: 'Mg X 624.94', shortLabel: 'Mg X 625', species: 'Mg X', lambda0A: 624.9410, fOsc: 0.0410, kind: 'absorption', priority: 2 },
     ],
   },
   {
@@ -192,6 +194,24 @@ export function getLineListPreset(id: LineListPresetId): LineListPreset {
 
 export function recommendedPresetForBand(band: 'UV' | 'EUV' | 'X-ray'): LineListPresetId {
   return band === 'X-ray' ? 'xray-xrism' : 'cgm-uv';
+}
+
+/**
+ * Resolve the reference anchor redshift z_anchor for the active anchor mode:
+ *   - 'mw'     -> 0
+ *   - 'custom' -> customAnchorZ
+ *   - 'host'   -> hostZ
+ */
+export function resolveLineOverlayAnchorRedshift(
+  anchor: LineListAnchorMode,
+  hostZ: number,
+  customAnchorZ: number,
+): number {
+  if (anchor === 'mw') return 0;
+  if (anchor === 'custom') {
+    return Number.isFinite(customAnchorZ) ? Math.max(-0.99, customAnchorZ) : 0;
+  }
+  return Number.isFinite(hostZ) ? Math.max(-0.99, hostZ) : 0;
 }
 
 /**

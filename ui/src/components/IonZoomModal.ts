@@ -50,6 +50,7 @@ import {
   layoutLineTickLabels,
   projectPresetLinesInWindow,
   recommendedPresetForBand,
+  resolveLineOverlayAnchorRedshift,
   snapBackAccumulateRedshift,
   velocityOffsetFromRedshiftKms,
   type LineListAnchorMode,
@@ -1127,6 +1128,10 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-reset-btn:hover {
       background: var(--accent-soft);
+    }
+    .ion-zoom-canvas-wrap.has-line-overlay .ion-zoom-hud,
+    .ion-zoom-canvas-wrap.has-line-overlay .ion-zoom-reset-btn {
+      top: 62px;
     }
     .ion-zoom-table-section {
       flex: 0 0 auto;
@@ -2442,6 +2447,7 @@ export class IonZoomModal {
   private lineOverlayEnabled = false;
   private lineOverlayPresetId: LineListPresetId = 'cgm-uv';
   private lineOverlayAnchor: LineListAnchorMode = 'host';
+  private lineOverlayCustomAnchorZ = 0;
   private lineOverlayZList = 0;
   private lineOverlayScrubDvKms = 0;
   private lineOverlayCountInWindow = 0;
@@ -3171,8 +3177,10 @@ export class IonZoomModal {
     this.linesZInputEl.addEventListener('input', () => {
       const parsed = Number.parseFloat(this.linesZInputEl.value);
       if (!Number.isFinite(parsed)) return;
+      const clamped = Math.max(0, Math.min(15, parsed));
       this.lineOverlayAnchor = 'custom';
-      this.lineOverlayZList = Math.max(0, Math.min(15, parsed));
+      this.lineOverlayCustomAnchorZ = clamped;
+      this.lineOverlayZList = clamped;
       this.lineOverlayScrubDvKms = 0;
       this.linesSliderEl.value = '0';
       this.syncLineOverlayControls();
@@ -3868,6 +3876,14 @@ export class IonZoomModal {
     this.draw();
   }
 
+  private getLineOverlayAnchorRedshift(): number {
+    return resolveLineOverlayAnchorRedshift(
+      this.lineOverlayAnchor,
+      this.getHostRedshift(),
+      this.lineOverlayCustomAnchorZ,
+    );
+  }
+
   private setLineOverlayAnchor(anchor: LineListAnchorMode): void {
     this.lineOverlayAnchor = anchor;
     this.lineOverlayScrubDvKms = 0;
@@ -3877,6 +3893,12 @@ export class IonZoomModal {
     } else if (anchor === 'mw') {
       this.lineOverlayZList = 0;
     } else if (anchor === 'custom') {
+      const parsed = Number.parseFloat(this.linesZInputEl.value);
+      const customZ = Number.isFinite(parsed)
+        ? Math.max(0, Math.min(15, parsed))
+        : Math.max(0, Math.min(15, this.lineOverlayZList));
+      this.lineOverlayCustomAnchorZ = customZ;
+      this.lineOverlayZList = customZ;
       this.linesZInputEl.focus();
       this.linesZInputEl.select();
     }
@@ -3899,7 +3921,7 @@ export class IonZoomModal {
   private resetLineOverlayShift(): void {
     this.lineOverlayScrubDvKms = 0;
     this.linesSliderEl.value = '0';
-    this.lineOverlayZList = this.lineOverlayAnchor === 'mw' ? 0 : this.getHostRedshift();
+    this.lineOverlayZList = this.getLineOverlayAnchorRedshift();
     this.syncLineOverlayControls();
     this.draw();
   }
@@ -3909,6 +3931,7 @@ export class IonZoomModal {
     this.linesBtn.classList.toggle('active', this.lineOverlayEnabled);
     this.linesBtn.setAttribute('aria-pressed', String(this.lineOverlayEnabled));
     this.linesBarEl.hidden = !showBar;
+    this.canvasWrap.classList.toggle('has-line-overlay', showBar);
     this.linesPresetSelectEl.value = this.lineOverlayPresetId;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-lines-anchor]').forEach((btn) => {
@@ -3922,7 +3945,7 @@ export class IonZoomModal {
       this.linesZInputEl.value = zEff.toFixed(4);
     }
 
-    const anchorZ = this.lineOverlayAnchor === 'mw' ? 0 : this.getHostRedshift();
+    const anchorZ = this.getLineOverlayAnchorRedshift();
     const totalDv = velocityOffsetFromRedshiftKms(zEff, anchorZ);
     const dvText = formatDeltaVelocityKms(totalDv);
     const zText = formatRedshiftReadout(zEff);
@@ -7130,7 +7153,7 @@ export class IonZoomModal {
       if (rx1 > rx0) {
         ctx.save();
         ctx.fillStyle = pal.dv90Fill;
-        ctx.fillRect(rx0, topY, rx1 - rx0, topH);
+        ctx.fillRect(rx0, fluxTopY, rx1 - rx0, fluxH);
 
         ctx.strokeStyle = pal.dv90Stroke;
         ctx.lineWidth = 1.2;
@@ -7138,13 +7161,13 @@ export class IonZoomModal {
         ctx.beginPath();
         if (x05 >= plotX && x05 <= plotX + plotW) {
           const mx = Math.round(x05) + 0.5;
-          ctx.moveTo(mx, topY);
-          ctx.lineTo(mx, topY + topH);
+          ctx.moveTo(mx, fluxTopY);
+          ctx.lineTo(mx, fluxTopY + fluxH);
         }
         if (x95 >= plotX && x95 <= plotX + plotW) {
           const mx = Math.round(x95) + 0.5;
-          ctx.moveTo(mx, topY);
-          ctx.lineTo(mx, topY + topH);
+          ctx.moveTo(mx, fluxTopY);
+          ctx.lineTo(mx, fluxTopY + fluxH);
         }
         ctx.stroke();
         ctx.setLineDash([]);
@@ -7161,8 +7184,8 @@ export class IonZoomModal {
     ctx.lineTo(plotX + plotW, yCont);
     if (vMin <= 0 && vMax >= 0) {
       const xZero = Math.round(mapX(0)) + 0.5;
-      ctx.moveTo(xZero, topY);
-      ctx.lineTo(xZero, topY + topH);
+      ctx.moveTo(xZero, fluxTopY);
+      ctx.lineTo(xZero, fluxTopY + fluxH);
     }
     ctx.stroke();
     ctx.setLineDash([]);
@@ -7241,8 +7264,8 @@ export class IonZoomModal {
         isLight: pal.isLight,
         plotX,
         plotW,
-        topY,
-        topH,
+        topY: fluxTopY,
+        topH: fluxH,
         vToX: mapX,
         fToY: mapF,
       });
@@ -7378,7 +7401,7 @@ export class IonZoomModal {
       if (rx1 > rx0) {
         ctx.save();
         ctx.fillStyle = pal.caliperFill;
-        ctx.fillRect(rx0, topY, rx1 - rx0, topH);
+        ctx.fillRect(rx0, fluxTopY, rx1 - rx0, fluxH);
 
         ctx.strokeStyle = pal.caliperStroke;
         ctx.lineWidth = 1.75;
@@ -7386,13 +7409,13 @@ export class IonZoomModal {
           if (hx < plotX - 1 || hx > plotX + plotW + 1) return;
           const sx = Math.round(hx) + 0.5;
           ctx.beginPath();
-          ctx.moveTo(sx, topY);
-          ctx.lineTo(sx, topY + topH);
+          ctx.moveTo(sx, fluxTopY);
+          ctx.lineTo(sx, fluxTopY + fluxH);
           ctx.stroke();
 
           const hw = 6;
           const hh = 24;
-          const hy = topY + Math.round(topH * 0.44 - hh * 0.5);
+          const hy = fluxTopY + Math.round(fluxH * 0.44 - hh * 0.5);
           ctx.fillStyle = pal.caliperHandleFill;
           ctx.strokeStyle = pal.caliperHandleStroke;
           ctx.lineWidth = 1.25;
@@ -7444,10 +7467,10 @@ export class IonZoomModal {
       const bx0 = Math.min(this.dragStartX, this.dragCurX);
       const bx1 = Math.max(this.dragStartX, this.dragCurX);
       ctx.fillStyle = pal.zoomBrushFill;
-      ctx.fillRect(bx0, topY, bx1 - bx0, topH);
+      ctx.fillRect(bx0, fluxTopY, bx1 - bx0, fluxH);
       ctx.strokeStyle = pal.zoomBrushStroke;
       ctx.lineWidth = 1;
-      ctx.strokeRect(bx0 + 0.5, topY, Math.max(1, bx1 - bx0 - 1), topH);
+      ctx.strokeRect(bx0 + 0.5, fluxTopY, Math.max(1, bx1 - bx0 - 1), fluxH);
     }
 
     // Crosshair on top panel
@@ -7462,8 +7485,8 @@ export class IonZoomModal {
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      ctx.moveTo(hx, topY);
-      ctx.lineTo(hx, topY + topH);
+      ctx.moveTo(hx, fluxTopY);
+      ctx.lineTo(hx, fluxTopY + fluxH);
       ctx.moveTo(plotX, hy);
       ctx.lineTo(plotX + plotW, hy);
       ctx.stroke();

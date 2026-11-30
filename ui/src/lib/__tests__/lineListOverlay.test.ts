@@ -13,6 +13,7 @@ import {
   projectPresetLinesInWindow,
   recommendedPresetForBand,
   relativisticDopplerFactor,
+  resolveLineOverlayAnchorRedshift,
   snapBackAccumulateRedshift,
   velocityOffsetFromRedshiftKms,
 } from '../lineListOverlay';
@@ -42,6 +43,15 @@ describe('lineListOverlay curated vacuum catalogs', () => {
     assert.equal(byId.NV_1243, 1242.804);
     assert.equal(byId.MgII_2796, 2796.3543);
     assert.equal(byId.MgII_2804, 2803.5315);
+    assert.equal(byId.NeVIII_770, 770.409);
+    assert.equal(byId.NeVIII_780, 780.324);
+    assert.equal(byId.MgX_610, 609.793);
+    assert.equal(byId.MgX_625, 624.941);
+
+    const mgx610 = cgm.lines.find((l) => l.id === 'MgX_610');
+    const mgx625 = cgm.lines.find((l) => l.id === 'MgX_625');
+    assert.equal(mgx610?.fOsc, 0.0842);
+    assert.equal(mgx625?.fOsc, 0.041);
 
     const opt = getLineListPreset('optical-nebular');
     const optIds = new Set(opt.lines.map((l) => l.id));
@@ -74,10 +84,50 @@ describe('lineListOverlay curated vacuum catalogs', () => {
     assert.ok(!forbidden.test(formatRedshiftReadout(0.2145)));
   });
 
-  it('recommends X-ray preset for X-ray ions and CGM UV for UV/EUV ions', () => {
+  it('recommends X-ray preset for X-ray ions and CGM UV for UV/EUV ions including Mg X 610', () => {
     assert.equal(recommendedPresetForBand('X-ray'), 'xray-xrism');
     assert.equal(recommendedPresetForBand('UV'), 'cgm-uv');
-    assert.equal(recommendedPresetForBand('EUV'), 'cgm-uv');
+    const euvPreset = recommendedPresetForBand('EUV');
+    assert.equal(euvPreset, 'cgm-uv');
+
+    // Verify MgX_610 (609.79 A in IONS_16) is matched as active ion in the EUV recommended preset
+    const ticks = projectPresetLinesInWindow(euvPreset, {
+      activeIonLambda0A: 609.79,
+      zSys: 0.25,
+      zList: 0.25,
+      dvKms: 0,
+      vMin: -500,
+      vMax: 500,
+    });
+    const mgxTick = ticks.find((t) => t.entry.id === 'MgX_610');
+    assert.ok(mgxTick, 'Mg X 610 must appear in the EUV recommended cgm-uv preset');
+    assert.equal(mgxTick.isActiveIonMatch, true);
+    assert.ok(Math.abs(mgxTick.vRelKms) < 2.0, `expected near 0 km/s, got ${mgxTick.vRelKms}`);
+  });
+});
+
+describe('lineListOverlay anchor redshift resolution', () => {
+  it('anchors custom z at 0 km/s and snaps reset back to custom z instead of host z', () => {
+    const hostZ = 0.2;
+    const customZ = 0.5;
+
+    assert.equal(resolveLineOverlayAnchorRedshift('host', hostZ, customZ), hostZ);
+    assert.equal(resolveLineOverlayAnchorRedshift('mw', hostZ, customZ), 0);
+    assert.equal(resolveLineOverlayAnchorRedshift('custom', hostZ, customZ), customZ);
+
+    // Entering custom z = 0.5 on a z = 0.2 host starts at Δv = 0 km/s
+    const anchorZ = resolveLineOverlayAnchorRedshift('custom', hostZ, customZ);
+    assert.equal(formatDeltaVelocityKms(velocityOffsetFromRedshiftKms(customZ, anchorZ)), '0 km/s');
+
+    // Scrubbing +150 km/s shifts zList relative to custom anchor
+    const scrubbedZ = snapBackAccumulateRedshift(customZ, 150);
+    const dvAfterScrub = velocityOffsetFromRedshiftKms(scrubbedZ, anchorZ);
+    assert.ok(Math.abs(dvAfterScrub - 150) < 1e-6, `expected +150 km/s, got ${dvAfterScrub}`);
+
+    // Resetting snaps back to anchorZ = customZ (0.5), not hostZ (0.2)
+    const resetZ = resolveLineOverlayAnchorRedshift('custom', hostZ, customZ);
+    assert.equal(resetZ, customZ);
+    assert.equal(formatDeltaVelocityKms(velocityOffsetFromRedshiftKms(resetZ, anchorZ)), '0 km/s');
   });
 });
 
