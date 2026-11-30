@@ -1922,11 +1922,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs Sol /scratch data"]
     fn test_real_tng50_cutout_cgs1_v3_bridge_if_available() {
         let tng_path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-        if !tng_path.exists() {
-            return;
-        }
+        assert!(tng_path.exists(), "needs Sol /scratch data: {}", tng_path.display());
         let snap = GasSnapshot::load_hdf5_via_bridge(tng_path, Some(25_000))
             .expect("TNG50-1 cutout_590218.hdf5 should stream cleanly via CGS1 v3 bridge");
         assert!(snap.len() > 1_000 && snap.len() <= 25_000);
