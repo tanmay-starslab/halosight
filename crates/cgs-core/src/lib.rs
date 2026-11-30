@@ -767,7 +767,7 @@ pub use transients::{
     TRANSIENT_L_EDD_PER_MSUN_CGS,
 };
 pub use universal_import::{
-    apply_inferred_units_from_strings, convert_to_gas_snapshot, detect_dataset_format,
+    align_thermal_unit_to_mapping, apply_inferred_units_from_strings, convert_to_gas_snapshot, detect_dataset_format,
     generate_demo_fixture_bytes, import_formats_catalog, infer_cosmic_scale,
     inspect_parsed_dataset, internal_energy_to_temp_k, load_demo_raw_dataset, parse_astropy_ecsv,
     parse_dataset_bytes, parse_dataset_path, parse_delimited_table, parse_enzo_dataset,
