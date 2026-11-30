@@ -365,6 +365,7 @@ fn run_radial_stats_on_snapshot(
                 step_kpc: None,
                 num_samples: Some(256),
                 redshift: Some(snap.meta.redshift),
+                hubble_flow: false,
             };
             let rc = idx.cast_ray(snap, &ray);
             let col = rc.column_densities_cm2[ion_id.index()];
@@ -438,6 +439,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 step_kpc: None,
                 num_samples: Some(512),
                 redshift: Some(0.0),
+                hubble_flow: false,
             };
             let rc = idx.cast_ray(&snap, &ray);
 
@@ -610,6 +612,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 step_kpc,
                 num_samples: Some(512),
                 redshift: Some(snap.meta.redshift),
+                hubble_flow: false,
             };
             let rc = idx.cast_ray(&snap, &ray);
             let total_dl_kpc: f64 = rc.samples.iter().map(|s| s.dl_kpc).sum();

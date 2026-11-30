@@ -878,6 +878,7 @@ mod tests {
                 step_kpc: None,
                 num_samples: None,
                 redshift: Some(0.0),
+                hubble_flow: false,
             },
         );
 

@@ -4,6 +4,7 @@
 //! directly through 10^5--10^7 unstructured gas cells in < 30 ms, returning exact per-cell
 //! `(s_kpc, dl_kpc, v_los_kms, nH_cm3, T_K, Z_Zsun)` and all 16 ion number densities.
 
+use crate::cosmo_evolution::{cosmo_e_z, COSMO_H0_KMS_MPC};
 use crate::ionization::{all_16_ion_densities, NUM_IONS};
 use crate::snapshot::GasSnapshot;
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
@@ -215,6 +216,10 @@ pub struct RaySpec {
     pub num_samples: Option<usize>,
     /// Cosmological redshift for PIE UV background.
     pub redshift: Option<f64>,
+    /// Add the Hubble flow `H(z) (s - s_ref)` to `v_los_kms` (redshift space), with `s_ref` the
+    /// closest approach to the effective snapshot centre clamped onto the ray. Off by default.
+    #[serde(default)]
+    pub hubble_flow: bool,
 }
 
 /// Physical and ionic state of a single gas cell segment intersected by a ray.
@@ -468,7 +473,7 @@ impl SpatialIndex {
         };
 
         // Compute cell physical properties & all 16 ion densities in parallel
-        let samples: Vec<RayCellSample> = coalesced
+        let mut samples: Vec<RayCellSample> = coalesced
             .into_par_iter()
             .map(|(cell_idx, s_mid, dl_kpc)| {
                 let nh = snapshot.nh_cm3[cell_idx] as f64;
@@ -551,6 +556,15 @@ impl SpatialIndex {
         } else {
             0.5 * spec.length_kpc
         };
+        if spec.hubble_flow {
+            // After the kSZ sum on purpose: kSZ needs the peculiar velocity only.
+            // Coordinates are physical kpc, so v_H = H(z) [km/s/kpc] * (s - s_ref).
+            let h_kms_per_kpc = COSMO_H0_KMS_MPC * cosmo_e_z(z_red) * 1.0e-3;
+            let s_ref = s_ca_kpc.clamp(0.0, spec.length_kpc);
+            for sample in &mut samples {
+                sample.v_los_kms += h_kms_per_kpc * (sample.s_kpc - s_ref);
+            }
+        }
         let los_profile = build_los_profile(&samples, &cum_mm, s_ca_kpc, MAX_LOS_SAMPLES);
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -839,6 +853,7 @@ mod tests {
             step_kpc: None,
             num_samples: Some(512),
             redshift: Some(0.0),
+            hubble_flow: false,
         };
         let res = index.cast_ray(&snap, &ray);
         assert!(!res.samples.is_empty());
@@ -931,6 +946,7 @@ mod tests {
                 step_kpc,
                 num_samples: None,
                 redshift: Some(0.0),
+                hubble_flow: false,
             };
             let res = index.cast_ray(&snap, &ray);
             let rel = (res.total_nh_cm2 - expected).abs() / expected;
@@ -961,6 +977,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
         let res = index.cast_ray(&snap, &miss);
         assert_eq!(res.total_nh_cm2, 0.0);
@@ -986,6 +1003,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
         let covered = index.cast_ray(&snap, &ray).multi_messenger.covered_path_kpc;
         // Support edge is good to about one cell (h = 2 kpc).
@@ -1008,6 +1026,7 @@ mod tests {
             step_kpc: None,
             num_samples: Some(512),
             redshift: Some(0.0),
+            hubble_flow: false,
         };
         let res = index.cast_ray(&snap, &ray);
         assert!(!res.los_profile.is_empty());
@@ -1123,6 +1142,7 @@ mod tests {
             step_kpc: None, // Exact SALSA Voronoi bisector mode
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
 
         let res = index.cast_ray(&snap, &ray);
@@ -1174,6 +1194,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
         let res = index.cast_ray(&snap, &ray);
         assert!(
@@ -1299,6 +1320,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
 
         let res = index.cast_ray(&snap, &ray);
@@ -1404,6 +1426,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
 
         let res = index.cast_ray(&snap, &ray);
@@ -1444,6 +1467,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(0.0),
+            hubble_flow: false,
         };
         let diag_res = index.cast_ray(&snap, &diag_ray);
         assert!(!diag_res.los_profile.is_empty());
@@ -1468,6 +1492,121 @@ mod tests {
             },
         );
         assert!(empty_res.los_profile.is_empty());
+    }
+
+    #[test]
+    fn test_hubble_flow_adds_linear_redshift_space_velocity() {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+
+        // 21 cells every 50 kpc along z, uniform peculiar vz = 20 km/s, halo centre at origin.
+        let n = 21;
+        let z_kpc: Vec<f32> = (0..n).map(|i| -500.0 + 50.0 * i as f32).collect();
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "hubble-line".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: 1000.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 200.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: vec![0.0; n],
+            y_kpc: vec![0.0; n],
+            z_kpc,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![20.0; n],
+            nh_cm3: vec![1.0e-3; n],
+            temp_k: vec![1.0e5; n],
+            metallicity_zsun: vec![0.3; n],
+            hsml_kpc: vec![30.0; n],
+            mass_msun: vec![1.0e6; n],
+            x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        };
+        let index = SpatialIndex::build(&snap);
+        let off = RaySpec {
+            origin_kpc: [0.0, 0.0, -500.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 1000.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let on = RaySpec {
+            hubble_flow: true,
+            ..off.clone()
+        };
+        let res_off = index.cast_ray(&snap, &off);
+        let res_on = index.cast_ray(&snap, &on);
+        assert_eq!(res_off.samples.len(), res_on.samples.len());
+        assert!(res_on.samples.len() >= n);
+
+        // H0 = 67.36 km/s/Mpc (Planck 2018 VI, A&A 641, A6, Table 2) -> 0.06736 km/s per physical kpc.
+        let h_kms_per_kpc = 0.06736;
+        for (a, b) in res_off.samples.iter().zip(&res_on.samples) {
+            assert_eq!(
+                a.v_los_kms.to_bits(),
+                20.0_f64.to_bits(),
+                "flag off must stay byte-identical to peculiar-only velocity"
+            );
+            let expect = 20.0 + h_kms_per_kpc * (a.s_kpc - 500.0);
+            assert!(
+                (b.v_los_kms - expect).abs() < 1e-9,
+                "s = {}: v_los {} != {}",
+                a.s_kpc,
+                b.v_los_kms,
+                expect
+            );
+        }
+        let v_first = res_on.samples.first().unwrap().v_los_kms;
+        let v_last = res_on.samples.last().unwrap().v_los_kms;
+        assert!(v_last - v_first > 60.0, "1 Mpc ray spans ~67 km/s of Hubble flow");
+
+        // At z = 1.0, H(z) = H0 * sqrt(Omega_m * (1+z)^3 + Omega_L) (Planck 2018 VI, Table 2).
+        let res_z1 = index.cast_ray(
+            &snap,
+            &RaySpec {
+                redshift: Some(1.0),
+                ..on.clone()
+            },
+        );
+        let h_z1_kms_per_kpc =
+            0.06736 * (0.3153_f64 * 8.0 + (1.0 - 0.3153_f64)).sqrt();
+        for s in &res_z1.samples {
+            let expect = 20.0 + h_z1_kms_per_kpc * (s.s_kpc - 500.0);
+            assert!(
+                (s.v_los_kms - expect).abs() < 1e-6,
+                "z=1 s = {}: v_los {} != {}",
+                s.s_kpc,
+                s.v_los_kms,
+                expect
+            );
+        }
+
+        // kSZ is a peculiar-velocity observable and must not pick up the Hubble term.
+        assert_eq!(res_off.multi_messenger.ksz_b, res_on.multi_messenger.ksz_b);
+
+        // Serde default must keep hubble_flow = false for backwards compatibility.
+        let parsed: RaySpec = serde_json::from_str(
+            r#"{"origin_kpc":[0,0,0],"direction":[0,0,1],"length_kpc":100.0,"step_kpc":null,"num_samples":null,"redshift":null}"#,
+        )
+        .unwrap();
+        assert!(!parsed.hubble_flow);
     }
 
     #[test]
@@ -1534,6 +1673,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: None, // inherits snapshot.meta.redshift = 0.5
+            hubble_flow: false,
         };
         let res_pos = index.cast_ray(&snap, &ray_pos);
         let mm = res_pos.multi_messenger;
@@ -1592,6 +1732,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(z_red),
+            hubble_flow: false,
         };
         let res_neg = index.cast_ray(&snap, &ray_neg);
         let mm_neg = res_neg.multi_messenger;
@@ -1607,6 +1748,7 @@ mod tests {
             &snap,
             &RaySpec {
                 redshift: Some(0.0),
+                hubble_flow: false,
                 ..ray_pos
             },
         );

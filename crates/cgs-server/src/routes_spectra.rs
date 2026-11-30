@@ -1599,6 +1599,7 @@ fn build_ray_from_angles(
         num_samples: Some(num_samples.clamp(32, 2048)),
         step_kpc: None,
         redshift: None,
+        hubble_flow: false,
     }
 }
 

@@ -674,6 +674,7 @@ pub async fn xray_microcalorimeter_handler(
                 step_kpc: None,
                 num_samples: None,
                 redshift: Some(snap.meta.redshift.max(0.0)),
+                hubble_flow: false,
             },
         );
         let mm = ray_res.multi_messenger;

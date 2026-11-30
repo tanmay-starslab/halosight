@@ -2768,6 +2768,7 @@ pub fn synthesize_active_sightline_spectrum(
         step_kpc: None,
         num_samples: Some(256),
         redshift: Some(z),
+        hubble_flow: false,
     };
     let rc = index.cast_ray(snapshot, &ray);
     let syn_cfg = SynthesisConfig {

@@ -437,6 +437,7 @@ fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
         step_kpc: None,
         num_samples: Some(512),
         redshift: Some(snap.meta.redshift),
+        hubble_flow: false,
     };
     let ray = index.cast_ray(&snap, &ray_spec);
     let total_path_kpc: f64 = ray.samples.iter().map(|s| s.dl_kpc).sum();
