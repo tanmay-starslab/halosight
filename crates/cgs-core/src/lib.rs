@@ -32,6 +32,7 @@ pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
 pub mod cmb_spectra;
+pub mod column_stats;
 pub mod columnar_ipc;
 pub mod compare;
 pub mod cos_lsf;

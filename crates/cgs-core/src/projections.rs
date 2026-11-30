@@ -19,9 +19,12 @@
 //! 7. `FaradayRm` (Faraday Rotation Measure RM [rad m^-2], signed diverging)
 //! 8. `HiColumn` (Neutral Hydrogen $N_{\rm HI}$ [cm^-2])
 //! 9. `HiMoment1` (HI 21 cm Intensity-Weighted Velocity Moment-1 [km s^-1], signed diverging)
+//! 10. `IonColumn(ion)` (any tracked ion column $N_{\rm ion}$ [cm^-2], e.g. `n_ovi`, `n_mgii`)
 
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
+use crate::ionization::IonId;
 use crate::snapshot::GasSnapshot;
+use crate::volume::{evaluate_cell_linear_snapshot, VolumeField};
 use crate::xray::{
     cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC3_TO_CM3,
     KPC_TO_CM, K_B_ERG_K, K_B_KEV_K, TSL_T_MIN_K, XRAY_T_MIN_K,
@@ -53,16 +56,13 @@ pub enum ProjectionMapKind {
     FaradayRm,
     HiColumn,
     HiMoment1,
+    IonColumn(IonId),
 }
 
 impl ProjectionMapKind {
     pub fn from_name(raw: &str) -> Option<Self> {
-        match raw
-            .trim()
-            .to_ascii_lowercase()
-            .replace(['-', ' '], "_")
-            .as_str()
-        {
+        let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match key.as_str() {
             "xray_soft" | "xray_soft_sb" | "sx_soft" => Some(Self::XraySoftSb),
             "xray_hard" | "xray_hard_sb" | "sx_hard" => Some(Self::XrayHardSb),
             "t_sl" | "tsl" | "mazzotta_tsl" => Some(Self::Tsl),
@@ -72,11 +72,15 @@ impl ProjectionMapKind {
             "faraday_rm" | "rm" => Some(Self::FaradayRm),
             "hi_column" | "nhi" | "n_hi" | "hi" => Some(Self::HiColumn),
             "hi_moment1" | "hi_v1" | "v1_hi" | "moment1" => Some(Self::HiMoment1),
-            _ => None,
+            _ => key
+                .strip_prefix("ion_column_")
+                .or_else(|| key.strip_prefix("n_"))
+                .and_then(IonId::from_name)
+                .map(Self::IonColumn),
         }
     }
 
-    pub const fn id(self) -> &'static str {
+    pub fn id(self) -> String {
         match self {
             Self::XraySoftSb => "xray_soft",
             Self::XrayHardSb => "xray_hard",
@@ -87,10 +91,14 @@ impl ProjectionMapKind {
             Self::FaradayRm => "faraday_rm",
             Self::HiColumn => "hi_column",
             Self::HiMoment1 => "hi_moment1",
+            // `n_hi` already names HiColumn, so H I uses the long prefix to round-trip via from_name.
+            Self::IonColumn(IonId::HI) => "ion_column_hi",
+            Self::IonColumn(ion) => return format!("n_{}", ion.spec().name.to_ascii_lowercase()),
         }
+        .to_string()
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
             Self::XraySoftSb => "Soft X-Ray SB (0.5-2 keV)",
             Self::XrayHardSb => "Hard X-Ray SB (2-10 keV)",
@@ -101,7 +109,9 @@ impl ProjectionMapKind {
             Self::FaradayRm => "Faraday Rotation Measure",
             Self::HiColumn => "HI 21 cm Column N_HI",
             Self::HiMoment1 => "HI Velocity Moment-1",
+            Self::IonColumn(ion) => return format!("{} Column", ion.spec().name),
         }
+        .to_string()
     }
 
     pub const fn fits_bunit(self) -> &'static str {
@@ -112,7 +122,7 @@ impl ProjectionMapKind {
             Self::Ksz => "uK",
             Self::FrbDm => "pc cm^-3",
             Self::FaradayRm => "rad m^-2",
-            Self::HiColumn => "cm^-2",
+            Self::HiColumn | Self::IonColumn(_) => "cm^-2",
             Self::HiMoment1 => "km s^-1",
         }
     }
@@ -124,6 +134,33 @@ impl ProjectionMapKind {
     /// True if this map is a ratio of two weighted projections (`num / den`).
     const fn is_ratio(self) -> bool {
         matches!(self, Self::Tsl | Self::HiMoment1)
+    }
+}
+
+/// Most maps one projection call deposits (size of the per-cell value buffers).
+pub const MAX_PROJECTION_MAPS: usize = 12;
+
+/// Proper line-of-sight extent of the gas [kpc], each cell padded by half its cube-root volume.
+/// This is the path every map pixel integrates through. It differs from `meta.box_size_kpc` for
+/// cutouts, whose header `BoxSize` is the parent simulation box.
+pub fn gas_los_extent_kpc(snapshot: &GasSnapshot, los: [f64; 3]) -> f64 {
+    let (lo, hi) = (0..snapshot.len())
+        .into_par_iter()
+        .map(|i| {
+            let d = snapshot.x_kpc[i] as f64 * los[0]
+                + snapshot.y_kpc[i] as f64 * los[1]
+                + snapshot.z_kpc[i] as f64 * los[2];
+            let h = 0.5 * cell_volume_kpc3(snapshot, i).max(0.0).cbrt();
+            (d - h, d + h)
+        })
+        .reduce(
+            || (f64::INFINITY, f64::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        );
+    if hi > lo {
+        hi - lo
+    } else {
+        0.0
     }
 }
 
@@ -321,7 +358,14 @@ pub fn project_multi_messenger_maps(
             ProjectionMapKind::FaradayRm,
         ]
     } else {
-        cfg.maps.clone()
+        // Deduplicate and cap: the per-cell deposit buffers hold MAX_PROJECTION_MAPS slots.
+        let mut uniq: Vec<ProjectionMapKind> = Vec::with_capacity(MAX_PROJECTION_MAPS);
+        for &k in &cfg.maps {
+            if !uniq.contains(&k) && uniq.len() < MAX_PROJECTION_MAPS {
+                uniq.push(k);
+            }
+        }
+        uniq
     };
     let n_maps = maps_req.len();
 
@@ -468,9 +512,9 @@ pub fn project_multi_messenger_maps(
                 0.0
             };
 
-            let mut vals_num = [0.0_f64; 12];
-            let mut vals_den = [0.0_f64; 12];
-            for (m_idx, &kind) in maps_req.iter().enumerate().take(12) {
+            let mut vals_num = [0.0_f64; MAX_PROJECTION_MAPS];
+            let mut vals_den = [0.0_f64; MAX_PROJECTION_MAPS];
+            for (m_idx, &kind) in maps_req.iter().enumerate() {
                 match kind {
                     ProjectionMapKind::XraySoftSb => {
                         vals_num[m_idx] = eps_soft * (vol_kpc3 * KPC_TO_CM) * sb_prefactor;
@@ -503,6 +547,11 @@ pub fn project_multi_messenger_maps(
                     ProjectionMapKind::HiColumn => {
                         vals_num[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM);
                     }
+                    ProjectionMapKind::IonColumn(ion) => {
+                        let n_ion =
+                            evaluate_cell_linear_snapshot(VolumeField::Ion(ion), snapshot, i, z);
+                        vals_num[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM);
+                    }
                     ProjectionMapKind::HiMoment1 => {
                         let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM);
                         vals_num[m_idx] = w_hi * v_los;
@@ -531,10 +580,10 @@ pub fn project_multi_messenger_maps(
                     }
                     let coeff = w * inv_w_sum_area;
                     let p_idx = row_off + (ix as usize);
-                    for m_idx in 0..n_maps.min(12) {
+                    for m_idx in 0..n_maps {
                         a.num_grids[m_idx][p_idx] += vals_num[m_idx] * coeff;
                     }
-                    for r_idx in 0..n_ratios.min(12) {
+                    for r_idx in 0..n_ratios {
                         a.den_grids[r_idx][p_idx] += vals_den[r_idx] * coeff;
                     }
                 }
@@ -598,8 +647,8 @@ pub fn project_multi_messenger_maps(
         let (p5, p99) = scale_invariant_percentiles(&values, 5.0, 99.0);
 
         out_maps.push(ProjectedMap {
-            kind: kind.id().to_string(),
-            label: kind.label().to_string(),
+            kind: kind.id(),
+            label: kind.label(),
             unit: kind.fits_bunit().to_string(),
             diverging: kind.is_diverging(),
             width: size,
@@ -857,5 +906,76 @@ mod tests {
             (hi_v1_pix - vz_kms).abs() < 1e-3,
             "HI moment-1 mismatch: 2D={hi_v1_pix}, analytic={vz_kms}"
         );
+    }
+
+    #[test]
+    fn ion_column_map_matches_closed_form_slab_integral() {
+        assert_eq!(
+            ProjectionMapKind::from_name("n_ovi"),
+            Some(ProjectionMapKind::IonColumn(IonId::OVI))
+        );
+        assert_eq!(
+            ProjectionMapKind::from_name("ion_column_MgII"),
+            Some(ProjectionMapKind::IonColumn(IonId::MgII))
+        );
+        assert_eq!(ProjectionMapKind::IonColumn(IonId::OVI).id(), "n_ovi");
+        assert_eq!(
+            ProjectionMapKind::from_name("n_hi"),
+            Some(ProjectionMapKind::HiColumn)
+        );
+        assert_eq!(ProjectionMapKind::from_name("n_xx"), None);
+        for ion in [IonId::HI, IonId::OVI, IonId::MgII] {
+            let k = ProjectionMapKind::IonColumn(ion);
+            assert_eq!(ProjectionMapKind::from_name(&k.id()), Some(k), "{ion:?} id round-trip");
+        }
+
+        // Warm-hot slab (T = 3e5 K) where O VI is abundant: N = n_OVI * L_z.
+        let (half_xy, half_z, nh, temp_k) = (100.0, 50.0, 1.0e-4, 3.0e5);
+        let snap =
+            build_uniform_slab_snapshot(24, 24, 10, half_xy, half_z, nh, 1.2e-4, temp_k, 0.0, 0.0);
+        let cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::IonColumn(IonId::OVI),
+                ProjectionMapKind::IonColumn(IonId::CIV),
+            ],
+            size: 64,
+            half_extent_kpc: half_xy,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+        };
+        let bundle = project_multi_messenger_maps(&snap, &cfg);
+        let p_center = 32 * 64 + 32;
+        for (map, ion) in bundle.maps.iter().zip([IonId::OVI, IonId::CIV]) {
+            let n_ion = crate::ionization::ion_number_density(ion, nh, temp_k, 0.5, 0.0);
+            let expected = n_ion * 2.0 * half_z * KPC_TO_CM;
+            let got = map.values[p_center] as f64;
+            assert!(
+                expected > 1.0e10,
+                "{ion:?} column {expected} too small to test"
+            );
+            assert!(
+                ((got - expected) / expected).abs() < 0.02,
+                "{ion:?}: 2D={got}, analytic={expected}"
+            );
+            assert_eq!(map.unit, "cm^-2");
+        }
+
+        // Duplicate kinds are projected once.
+        let dup = ProjectionConfig {
+            maps: vec![ProjectionMapKind::IonColumn(IonId::OVI); 3],
+            ..cfg
+        };
+        assert_eq!(project_multi_messenger_maps(&snap, &dup).maps.len(), 1);
+    }
+
+    #[test]
+    fn gas_los_extent_ignores_parent_box_size() {
+        // A cutout whose header reports a 35 Mpc parent box: the path is the slab depth, 2 * 50 kpc.
+        let mut snap =
+            build_uniform_slab_snapshot(24, 24, 10, 100.0, 50.0, 1.0e-4, 1.2e-4, 3.0e5, 0.0, 0.0);
+        snap.meta.box_size_kpc = 35_000.0;
+        let depth = gas_los_extent_kpc(&snap, [0.0, 0.0, 1.0]);
+        assert!((depth / 100.0 - 1.0).abs() < 0.05, "z depth {depth}");
+        let width = gas_los_extent_kpc(&snap, [1.0, 0.0, 0.0]);
+        assert!((width / 200.0 - 1.0).abs() < 0.05, "x depth {width}");
     }
 }

@@ -2,6 +2,7 @@ import {
   API_BASE,
   computeAzimuthalProfileLocal,
   fetchAzimuthalProfile,
+  fetchColumnStats,
   foldAzimuthDeg,
   formatPhysicalLength,
   getPhysicalRayBounds,
@@ -11,6 +12,7 @@ import {
   unitToKpcFactor,
   type AzimuthalBin,
   type AzimuthalProfileResult,
+  type ColumnStatsResponse,
   type HostedCatalog,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
@@ -19,6 +21,7 @@ import {
   type ObsSurvey,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
+import { coveringCurveKpc } from '../lib/columnStats';
 import { lut } from '../engine/colormaps';
 import {
   clearPinnedRef,
@@ -2125,6 +2128,13 @@ export class AnalysisView {
   private cloudyRatioAbort: AbortController | null = null;
   private activeCloudyRatio: CloudyIonRatioBand | null = null;
   private activeCloudyRatioKey: string | null = null;
+  private showMapFc = false;
+  private mapFcToggleBtn!: HTMLButtonElement;
+  private mapFcStats: ColumnStatsResponse | null = null;
+  private mapFcStatsKey = '';
+  private mapFcRequestKey = '';
+  private mapFcAbort: AbortController | null = null;
+  private mapFcTimer: ReturnType<typeof setTimeout> | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private compareMode: ComparisonViewMode = getCompareMode();
   private blinkSide: BlinkFrameSide = getBlinkSide();
@@ -3172,6 +3182,19 @@ export class AnalysisView {
                 <span data-slot="cloudy-ratio-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
                 <span>CLOUDY Ratio</span>
               </button>
+
+              <button
+                type="button"
+                class="analysis-chip mono"
+                data-fc-map-toggle
+                aria-pressed="false"
+                aria-label="Covering fraction from the full-precision ion column map"
+                data-tip-title="Column Map f_c"
+                data-tip="Dotted curve: f_c(R) from every pixel of a full-precision ion column map of the loaded snapshot, one sightline per pixel."
+                data-tip-physics="Needs a snapshot loaded in the local server"
+              >
+                <span>Map</span>
+              </button>
             </div>
 
             <select
@@ -3261,6 +3284,7 @@ export class AnalysisView {
     this.cloudyContourDotEl = this.el.querySelector('[data-slot="cloudy-contour-dot"]')!;
     this.cloudyRatioToggleBtn = this.el.querySelector('[data-cloudy-ratio-toggle]')!;
     this.cloudyRatioDotEl = this.el.querySelector('[data-slot="cloudy-ratio-dot"]')!;
+    this.mapFcToggleBtn = this.el.querySelector('[data-fc-map-toggle]')!;
     this.cloudyModelSelect = this.el.querySelector('[data-cloudy-model]')!;
     this.fcThreshFieldEl = this.el.querySelector('[data-slot="fc-thresh-field"]')!;
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
@@ -3626,6 +3650,7 @@ export class AnalysisView {
         }
         this.ensureCloudyLocusLoaded();
         this.ensureCloudyRatioLoaded();
+        this.ensureMapFcLoaded();
         this.refreshObsCrossmatch();
         this.draw();
       }
@@ -3656,7 +3681,19 @@ export class AnalysisView {
       if (this.analysisMode === 'azimuthal') {
         this.refreshAzimuthalProfile();
       }
+      this.ensureMapFcLoaded();
       this.refreshObsCrossmatch();
+      this.draw();
+    });
+
+    this.mapFcToggleBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.showMapFc = !this.showMapFc;
+      // Re-enabling retries a request that failed or was dropped.
+      if (this.showMapFc && this.mapFcStatsKey !== this.currentMapFcKey()) this.mapFcRequestKey = '';
+      this.mapFcToggleBtn.classList.toggle('active', this.showMapFc);
+      this.mapFcToggleBtn.setAttribute('aria-pressed', this.showMapFc ? 'true' : 'false');
+      this.ensureMapFcLoaded();
       this.draw();
     });
 
@@ -3961,6 +3998,7 @@ export class AnalysisView {
     if (this.analysisMode === 'fc-ion') {
       this.ensureCloudyRatioLoaded();
     }
+    this.ensureMapFcLoaded();
 
     // For local HDF5 snapshots with live Rust server, fetch real Voronoi cell samples (nH, T, Z, v_los, s)
     const isLocal =
@@ -3975,6 +4013,55 @@ export class AnalysisView {
         this.losFromSalsa = false;
       }
     }
+  }
+
+  private currentMapFcKey(): string {
+    const objId = this.lastUpdate?.state.activeObject.id ?? '';
+    return `${objId}|${this.selectedIon}|${this.fcThreshold.toFixed(1)}`;
+  }
+
+  /** Debounced fetch of pixel f_c(R) from the server's full-precision ion column map. */
+  private ensureMapFcLoaded(): void {
+    const u = this.lastUpdate;
+    const obj = u?.state.activeObject;
+    const isLocal =
+      !!u &&
+      !!obj &&
+      (u.state.engineMode === 'rust-local' || Boolean(obj.hdf5Path) || obj.id.startsWith('native-'));
+    this.mapFcToggleBtn.disabled = !isLocal;
+    const key = this.currentMapFcKey();
+    if (!this.showMapFc || !isLocal || key === this.mapFcRequestKey) return;
+    this.mapFcRequestKey = key;
+    if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
+    this.mapFcTimer = setTimeout(() => {
+      this.mapFcTimer = null;
+      this.mapFcAbort?.abort();
+      const ctrl = new AbortController();
+      this.mapFcAbort = ctrl;
+      fetchColumnStats({ ion: this.selectedIon, thresholds: [this.fcThreshold], signal: ctrl.signal })
+        .then((res) => {
+          if (ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
+          // Only the loaded snapshot belongs on this object's plot, never a demo halo.
+          if (res.source !== 'active') {
+            this.mapFcStats = null;
+            return;
+          }
+          this.mapFcStats = res;
+          this.mapFcStatsKey = key;
+          this.draw();
+        })
+        .catch(() => {
+          // Keep the request key so a failing server is not polled on every update.
+          if (!ctrl.signal.aborted) this.mapFcStats = null;
+        });
+    }, 250);
+  }
+
+  /** Map f_c(R) points in kpc, only when they match the active object, ion and threshold. */
+  private getMapFcCurve(): Array<{ rKpc: number; fc: number | null }> | null {
+    const s = this.mapFcStats;
+    if (!this.showMapFc || !s || this.mapFcStatsKey !== this.currentMapFcKey()) return null;
+    return coveringCurveKpc(s);
   }
 
   private async fetchRustRaySamples(u: AnalysisViewUpdate): Promise<void> {
@@ -7063,6 +7150,42 @@ export class AnalysisView {
       }
     }
 
+    // Pixel f_c(R) from the full-precision ion column map (one sightline per map pixel)
+    const mapFc = toKpc > 0 ? this.getMapFcCurve() : null;
+    if (mapFc) {
+      ctx.save();
+      ctx.strokeStyle = pal.accentText;
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.setLineDash([0.5, 4]);
+      ctx.beginPath();
+      let penDown = false;
+      let firstPt: { x: number; y: number } | null = null;
+      for (const p of mapFc) {
+        if (p.fc === null) {
+          penDown = false;
+          continue;
+        }
+        const x = mapX(p.rKpc / toKpc);
+        const y = mapY(p.fc);
+        if (penDown) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+        penDown = true;
+        firstPt ??= { x, y };
+      }
+      ctx.stroke();
+      // Name the curve so it is not read as the dashed pinned-reference overlay.
+      if (firstPt) {
+        ctx.setLineDash([]);
+        ctx.font = `500 11px ${UI_SANS}`;
+        ctx.fillStyle = pal.accentText;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('Map pixels', firstPt.x + 6, Math.max(firstPt.y - 4, 12));
+      }
+      ctx.restore();
+    }
+
     // Active sightline vertical impact-parameter marker (diamond drawn on bottom spine after clip)
     const activePt = this.radialPoints.find((p) => p.isActive);
     if (activePt) {
@@ -7322,7 +7445,8 @@ export class AnalysisView {
       this.obsFcHits = [];
     }
 
-    if (!isExport && plot.w >= 280 && plot.h >= 95) {
+    // The map curve runs along f_c = 0 at large R, so the caption would sit under it.
+    if (!isExport && !mapFc && plot.w >= 280 && plot.h >= 95) {
       ctx.font = `500 11.5px ${UI_SANS}`;
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
@@ -10738,6 +10862,8 @@ export class AnalysisView {
     this.samplesAbort?.abort();
     this.cloudyAbort?.abort();
     this.cloudyRatioAbort?.abort();
+    this.mapFcAbort?.abort();
+    if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
     this.azimuthalAbort?.abort();
     this.profilesPanel.destroy();
     this.resizeObserver.disconnect();

@@ -5093,6 +5093,11 @@ input[type='range'].studio-range:focus-visible {
   box-shadow: var(--glass-specular);
 }
 
+.analysis-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .analysis-body,
 .analysis-grid,
 .analysis-canvas-wrap {
