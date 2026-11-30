@@ -5295,10 +5295,14 @@ const adaptiveLodState = {
   vramBudgetMb: 256,
   beerLambertStepRefKpc: 1.0,
   domainHalfSizeKpc: 200,
+  field: "nH",
+  maxDepth: 4,
+  brickSize: 16,
   bricks: [],
   focusHotspot: null,
 };
 let svoWireframeGroup = null;
+let syncWebGpuSvoBricksHook = null;
 
 function disposeSvoWireframe3D() {
   if (!svoWireframeGroup) return;
@@ -5407,9 +5411,15 @@ function applyAdaptiveLod3D(msg) {
   adaptiveLodState.vramBudgetMb = Number(msg.vramBudgetMb) || 256;
   adaptiveLodState.beerLambertStepRefKpc = Number(msg.beerLambertStepRefKpc) || 1.0;
   adaptiveLodState.domainHalfSizeKpc = Number(msg.domainHalfSizeKpc) || Number(app.halfKpc) || 200;
+  if (typeof msg.field === "string" && msg.field) adaptiveLodState.field = msg.field;
+  if (Number.isFinite(Number(msg.maxDepth))) adaptiveLodState.maxDepth = Number(msg.maxDepth);
+  if (Number.isFinite(Number(msg.brickSize))) adaptiveLodState.brickSize = Number(msg.brickSize);
   adaptiveLodState.bricks = Array.isArray(msg.bricks) ? msg.bricks : [];
   adaptiveLodState.focusHotspot = msg.focusHotspot || null;
   rebuildSvoWireframe3D();
+  if (typeof syncWebGpuSvoBricksHook === "function") {
+    void syncWebGpuSvoBricksHook();
+  }
 }
 
 function attachPartTypeControls() {
@@ -8452,6 +8462,24 @@ window.addEventListener("message", (ev) => {
   let webgpuEngine = null;
   let webgpuCanvas = null;
   let activeGpuMode = "webgl2";
+  let svoSyncSeq = 0;
+
+  const getWebGpuCameraState = () => {
+    const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
+    const cam = viewer?.camera;
+    if (cam && cam.position) {
+      const cx = (Number(cam.position.x) || 0) / domHalf;
+      const cy = (Number(cam.position.y) || 0) / domHalf;
+      const cz = (Number(cam.position.z) || domHalf * 2.7) / domHalf;
+      const tgt = viewer?.controls?.target;
+      const tx = tgt ? (Number(tgt.x) || 0) / domHalf : 0;
+      const ty = tgt ? (Number(tgt.y) || 0) / domHalf : 0;
+      const tz = tgt ? (Number(tgt.z) || 0) / domHalf : 0;
+      const fovDeg = Number(cam.fov) || 38;
+      return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], fovDeg };
+    }
+    return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], fovDeg: 38 };
+  };
 
   const drawHistogram = (bins) => {
     if (!histCanvas || !bins || bins.length === 0) return;
@@ -8476,7 +8504,9 @@ window.addEventListener("message", (ev) => {
   const syncButtons = (mode) => {
     activeGpuMode = mode;
     pill.dataset.gpuBackend = mode;
-    pill.textContent = mode === "webgpu" ? "WebGPU HDR" : "WebGL2";
+    const accel = mode === "webgpu" ? (webgpuEngine?.getStatus?.().accelMode || "dense") : "webgl2";
+    pill.dataset.gpuAccel = accel;
+    pill.textContent = mode === "webgpu" ? (accel === "svo" ? "WebGPU SVO" : "WebGPU HDR") : "WebGL2";
     toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
       const isAct = btn.dataset.v3dGpuMode === mode;
       btn.classList.toggle("active", isAct);
@@ -8489,7 +8519,98 @@ window.addEventListener("message", (ev) => {
     if (webgpuCanvas) webgpuCanvas.hidden = mode !== "webgpu";
   };
 
+  const syncSvoBricksToWebGpu = async () => {
+    if (!webgpuEngine || activeGpuMode !== "webgpu") return;
+    const seq = ++svoSyncSeq;
+    const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
+    const svoEnabled =
+      Boolean(adaptiveLodState.wireframeEnabled) ||
+      (Array.isArray(adaptiveLodState.bricks) && adaptiveLodState.bricks.length > 0);
+
+    if (!svoEnabled) {
+      webgpuEngine.clearSvoBricks();
+      webgpuEngine.render(getWebGpuCameraState());
+      syncButtons("webgpu");
+      return;
+    }
+
+    let payloadBricks = Array.isArray(adaptiveLodState.bricks)
+      ? adaptiveLodState.bricks.filter((b) => b && b.quantized_u8 && b.quantized_u8.length > 0)
+      : [];
+
+    if (payloadBricks.length === 0 && adaptiveLodState.progressiveStreaming !== false) {
+      try {
+        const camState = getWebGpuCameraState();
+        const camPosKpc = camState.cameraPos.map((c) => c * domHalf);
+        const fwdRaw = [
+          camState.cameraTarget[0] - camState.cameraPos[0],
+          camState.cameraTarget[1] - camState.cameraPos[1],
+          camState.cameraTarget[2] - camState.cameraPos[2],
+        ];
+        const fwdLen = Math.hypot(fwdRaw[0], fwdRaw[1], fwdRaw[2]) || 1;
+        const body = {
+          field: adaptiveLodState.field || "nH",
+          refinement_mode: adaptiveLodState.refinementMode || "simulation_driven",
+          max_depth: adaptiveLodState.maxDepth || 4,
+          brick_size: adaptiveLodState.brickSize || 16,
+          vram_budget_mb: adaptiveLodState.vramBudgetMb || 256,
+          max_bricks_returned: 32,
+          include_voxels_u8: true,
+          camera: {
+            position_kpc: camPosKpc,
+            forward: [fwdRaw[0] / fwdLen, fwdRaw[1] / fwdLen, fwdRaw[2] / fwdLen],
+            up: [0, 1, 0],
+            fov_y_deg: camState.fovDeg || 38,
+            aspect: Math.max(0.25, (webgpuCanvas?.width || 640) / Math.max(1, webgpuCanvas?.height || 480)),
+            near_kpc: 1.0,
+            far_kpc: domHalf * 6.0,
+          },
+        };
+        const objId = qs.get("object_id");
+        const scale = qs.get("scale");
+        const suite = qs.get("suite");
+        const boxSize = Number(qs.get("box_size"));
+        if (objId) body.object_id = objId;
+        if (scale) body.scale = scale;
+        if (suite) body.suite = suite;
+        if (Number.isFinite(boxSize) && boxSize > 0) body.box_size_kpc = boxSize;
+
+        const resp = await fetch("/api/volume/svo-bricks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (resp.ok && seq === svoSyncSeq) {
+          const data = await resp.json();
+          if (Array.isArray(data?.bricks)) {
+            payloadBricks = data.bricks.filter((b) => b && b.quantized_u8 && b.quantized_u8.length > 0);
+          }
+        }
+      } catch {
+        // Cleanly fall back to dense macrocell path when SVO brick endpoint is unreachable
+      }
+    }
+
+    if (seq !== svoSyncSeq || !webgpuEngine || activeGpuMode !== "webgpu") return;
+
+    if (payloadBricks.length > 0) {
+      const res = await webgpuEngine.uploadSvoBricks(payloadBricks, { domainHalfSizeKpc: domHalf });
+      if (seq !== svoSyncSeq || !webgpuEngine || activeGpuMode !== "webgpu") return;
+      if (res && res.histogram) {
+        drawHistogram(res.histogram);
+      }
+    } else {
+      webgpuEngine.clearSvoBricks();
+    }
+
+    webgpuEngine.render(getWebGpuCameraState());
+    syncButtons("webgpu");
+  };
+
+  syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
+
   const disableWebGpu = () => {
+    svoSyncSeq++;
     if (webgpuEngine) {
       webgpuEngine.destroy();
       webgpuEngine = null;
@@ -8521,7 +8642,7 @@ window.addEventListener("message", (ev) => {
       return;
     }
     webgpuEngine = engine;
-    // Seed 32^3 radial halo density field for live WebGPU HDR compute pass + 64-bin histogram
+    // Seed 32^3 radial halo density field as dense macrocell fallback + 64-bin histogram
     const n = 32;
     const vol = new Uint8Array(n * n * n);
     for (let z = 0; z < n; z++) {
@@ -8537,9 +8658,10 @@ window.addEventListener("message", (ev) => {
       }
     }
     const bins = await engine.uploadVolume(vol, n, n, n);
-    engine.render({ cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0] });
+    engine.render(getWebGpuCameraState());
     drawHistogram(bins);
     syncButtons("webgpu");
+    await syncSvoBricksToWebGpu();
   };
 
   toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
