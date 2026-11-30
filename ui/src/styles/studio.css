@@ -5093,6 +5093,11 @@ input[type='range'].studio-range:focus-visible {
   box-shadow: var(--glass-specular);
 }
 
+.analysis-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .analysis-body,
 .analysis-grid,
 .analysis-canvas-wrap {
@@ -8770,7 +8775,14 @@ input[type='range'].studio-range:focus-visible {
 .analysis-root .analysis-toolbar-row.is-secondary {
   flex-wrap: nowrap;
   gap: 5px 6px;
-  overflow: hidden;
+  /* Narrow panes: controls past the edge stay reachable by horizontal scroll, no scrollbar. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.analysis-root .analysis-toolbar-row.is-secondary::-webkit-scrollbar {
+  display: none;
 }
 
 .analysis-root .analysis-toolbar-row.is-secondary > .analysis-toolbar-group {

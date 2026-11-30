@@ -3012,6 +3012,42 @@ export async function fetchAzimuthalProfile(params: {
   return computeAzimuthalProfileLocal(params.az_deg, params.log_n, params.threshold, nBins);
 }
 
+/** Pixel statistics of a full-precision ion column map (`POST /api/projections/column-stats`). */
+export interface ColumnStatsResponse {
+  ion: string;
+  rvir_kpc: number;
+  redshift: number;
+  n_pixels: number;
+  dx_per_pixel: number;
+  cddf_log_n: number[];
+  cddf: Array<number | null>;
+  r_rvir_edges: number[];
+  pixels_per_bin: number[];
+  log_n_p16: Array<number | null>;
+  log_n_p50: Array<number | null>;
+  log_n_p84: Array<number | null>;
+  covering: Array<{
+    log_n_min: number;
+    f_c: Array<number | null>;
+    f_c_cumulative: Array<number | null>;
+  }>;
+}
+
+export async function fetchColumnStats(params: {
+  ion: string;
+  thresholds: number[];
+  signal?: AbortSignal;
+}): Promise<ColumnStatsResponse> {
+  const res = await fetch(`${API_BASE}/api/projections/column-stats`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ion: params.ion, thresholds: params.thresholds }),
+    signal: params.signal,
+  });
+  if (!res.ok) throw new Error(`column-stats HTTP ${res.status}`);
+  return (await res.json()) as ColumnStatsResponse;
+}
+
 /* ============================================================================
  * Wave 29A: Universal TNG Supplementary & Multi-Simulation Catalog Auto-Joiner
  * ============================================================================ */
