@@ -3584,7 +3584,7 @@ export class SpectraPane {
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Spectrograph</div>
                   <div class="obs-popover-row">
-                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" title="Tabulated STScI COS LSFs (lifetime position 4) include the non-Gaussian wings">
+                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" title="Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900-2150 A">
                       <option value="">Gaussian R</option>
                       <option value="cos_g130m_lp4">HST/COS G130M</option>
                       <option value="cos_g160m_lp4">HST/COS G160M</option>
@@ -6482,9 +6482,9 @@ export class SpectraPane {
 
     this.rUvInput.value = String(rToLogSlider(c.rUV));
     this.uvLsfSelect.value = c.uvLsf ?? '';
-    // A tabulated LSF fixes the UV resolution, so the R slider no longer applies.
-    const rUvLabel = this.rUvInput.closest<HTMLElement>('.slider-control');
-    if (rUvLabel) rUvLabel.style.display = c.uvLsf ? 'none' : '';
+    // The COS LSF only reaches FUV lines; R (UV) still sets NUV lines and the fits, so it stays visible.
+    const lsfRow = this.uvLsfSelect.closest<HTMLElement>('.obs-popover-row');
+    if (lsfRow) lsfRow.style.display = c.bandFilter === 'EUV' || c.bandFilter === 'X-ray' ? 'none' : '';
     this.rEuvInput.value = String(rToLogSlider(c.rEUV));
     this.rXrayInput.value = String(rToLogSlider(c.rXray));
     this.snrInput.value = String(c.snr);
