@@ -953,6 +953,9 @@ pub struct RayCastApiRequest {
     /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional optical-depth attribution of one ion over a velocity window.
+    #[serde(default)]
+    pub attribution: Option<AttributionRequest>,
 }
 
 fn default_true() -> bool {
@@ -1010,6 +1013,8 @@ pub struct RayCastApiResponse {
     pub anomalies: Vec<AnomalyFlag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_messenger: Option<MultiMessengerIntegrals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
 }
 
 pub(crate) async fn resolve_snapshot_for_request(
@@ -1100,6 +1105,15 @@ pub(crate) async fn ray_cast_handler(
             Some(&kin_refs),
             req.ray.redshift,
         );
+        let attribution = req.attribution.as_ref().map(|a| {
+            cgs_core::tau_attribution::attribute_tau(
+                a.ion,
+                &rc.samples,
+                &req.synthesis,
+                a.v_lo_kms,
+                a.v_hi_kms,
+            )
+        });
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -1128,6 +1142,7 @@ pub(crate) async fn ray_cast_handler(
             provenance: Some(diag.provenance),
             anomalies: diag.anomalies,
             multi_messenger: Some(rc.multi_messenger),
+            attribution,
         }
     })
     .await;
@@ -1446,6 +1461,17 @@ pub struct SpectrumPostRequest {
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional optical-depth attribution of one ion over a velocity window.
+    #[serde(default)]
+    pub attribution: Option<AttributionRequest>,
+}
+
+/// Which ion and velocity window to trace back to ray cells.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AttributionRequest {
+    pub ion: cgs_core::IonId,
+    pub v_lo_kms: f64,
+    pub v_hi_kms: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -1472,6 +1498,8 @@ pub struct SpectrumApiResponse {
     pub anomalies: Vec<AnomalyFlag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_messenger: Option<MultiMessengerIntegrals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
 }
 
 fn default_impact_b() -> f64 {
@@ -1593,6 +1621,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     synthesis.noise_seed = GasSnapshot::hash_object_seed(&oid, &scale_label, &suite_label);
 
     let include_samples = req.include_samples;
+    let attribution_req = req.attribution.clone();
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
@@ -1612,6 +1641,15 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             Some(&kin_refs),
             ray.redshift,
         );
+        let attribution = attribution_req.map(|a| {
+            cgs_core::tau_attribution::attribute_tau(
+                a.ion,
+                &rc.samples,
+                &synthesis,
+                a.v_lo_kms,
+                a.v_hi_kms,
+            )
+        });
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -1645,6 +1683,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             provenance: Some(diag.provenance),
             anomalies: diag.anomalies,
             multi_messenger: Some(rc.multi_messenger),
+            attribution,
         }
     })
     .await;
@@ -1700,6 +1739,7 @@ pub(crate) async fn spectrum_get_handler(
         include_samples: q.include_samples,
         remote_hf: q.remote_hf,
         model: q.model,
+        attribution: None,
     };
     execute_spectrum_request(state, req).await
 }
