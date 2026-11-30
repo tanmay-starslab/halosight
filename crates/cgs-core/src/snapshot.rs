@@ -386,7 +386,7 @@ impl GasSnapshot {
     #[inline]
     pub fn neutral_fraction(&self, i: usize) -> f64 {
         neutral_hydrogen_fraction(
-            self.x_hi[i] as f64,
+            self.x_hi.get(i).copied().unwrap_or(0.0) as f64,
             self.nh_cm3[i] as f64,
             self.temp_k[i] as f64,
             self.metallicity_zsun[i] as f64,
