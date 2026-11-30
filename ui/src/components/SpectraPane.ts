@@ -34,6 +34,7 @@ import {
   type ComparisonViewMode,
   type PinnedComparisonRef,
 } from '../state/comparison';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   computeKinematics,
   copyTextToClipboard,
@@ -2629,11 +2630,10 @@ export class SpectraPane {
     this.caliperDrag = null;
     this.suppressNextCanvasClick = false;
     this.cancelPendingStackClick();
-    this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
-      const isActive = btn.dataset.spectraView === next;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-pressed', String(isActive));
-    });
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]')),
+      (btn) => btn.dataset.spectraView === next,
+    );
     this.hoverIonIdx = null;
     this.hoverVel = null;
     this.hoverReadout?.classList.remove('visible');
@@ -3406,23 +3406,35 @@ export class SpectraPane {
     this.el.innerHTML = `
       <div class="spectra-toolbar">
         <div class="spectra-row-primary">
-          <div class="segmented spectra-view-tabs" role="group" aria-label="Spectra view mode">
+          <div class="segmented spectra-view-tabs" role="tablist" aria-label="Spectra view mode" data-slot="spectra-view-tablist">
             <button
+              type="button"
               class="segmented-btn pane-tab active"
+              role="tab"
+              aria-selected="true"
+              tabindex="0"
               data-view="spectra"
               data-tip-title="Synthetic Absorption Spectra"
               data-tip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise."
               data-tip-physics="τ(v) = N σ₀ f λ₀ H(a, u)  |  Click any ion for high-res zoom"
             >Spectra</button>
             <button
+              type="button"
               class="segmented-btn pane-tab"
+              role="tab"
+              aria-selected="false"
+              tabindex="-1"
               data-view="detectability"
               data-tip-title="Facility Detectability &amp; Sensitivity"
               data-tip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM."
               data-tip-physics="S/N_min(R) for 3σ &amp; 5σ detections across redshifted z_obs"
             >Detectability</button>
             <button
+              type="button"
               class="segmented-btn pane-tab"
+              role="tab"
+              aria-selected="false"
+              tabindex="-1"
               data-view="analysis"
               data-tip-title="CGM / ICM Statistical Analysis"
               data-tip="Radial N_ion(b), T–n_H phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
@@ -3670,12 +3682,14 @@ export class SpectraPane {
               >X-ray</button>
             </div>
 
-            <div class="segmented spectra-layout-toggle" role="group" aria-label="Spectra layout mode" data-slot="spectra-layout-group">
+            <div class="segmented spectra-layout-toggle" role="tablist" aria-label="Spectra layout mode" data-slot="spectra-layout-group">
               <button
                 type="button"
                 class="segmented-btn active"
+                role="tab"
+                aria-selected="true"
+                tabindex="0"
                 data-spectra-view="grid"
-                aria-pressed="true"
                 data-tip-title="Multi-Ion Spectra Grid"
                 data-tip="Display each ion transition in its own velocity panel with Voigt components and column density."
                 data-tip-shortcut="V"
@@ -3683,8 +3697,10 @@ export class SpectraPane {
               <button
                 type="button"
                 class="segmented-btn"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-spectra-view="stack"
-                aria-pressed="false"
                 data-tip-title="Aligned Velocity Stack &amp; Caliper"
                 data-tip="Stack ions by ionization energy on a shared velocity axis. Drag to measure windowed EW &amp; ion ratios."
                 data-tip-physics="Ordered low → high IP  |  Interactive [v_min, v_max] caliper"
@@ -5940,6 +5956,10 @@ export class SpectraPane {
     window.addEventListener('click', this.onWindowClickBound);
     window.addEventListener('keydown', this.onWindowKeyDownBound);
 
+    bindRovingTablist(
+      this.el.querySelector<HTMLElement>('[data-slot="spectra-layout-group"]'),
+      '[data-spectra-view]',
+    );
     this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextLayout = btn.dataset.spectraView === 'stack' ? 'stack' : 'grid';
@@ -5957,6 +5977,10 @@ export class SpectraPane {
       void this.copyCaliperLatexTable();
     });
 
+    bindRovingTablist(
+      this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]'),
+      '[data-view]',
+    );
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rawView = btn.dataset.view;
@@ -5972,9 +5996,10 @@ export class SpectraPane {
         this.hoverIonIdx = null;
         this.hoverDetectPt = null;
         this.hoverReadout.classList.remove('visible');
-        this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
-          b.classList.toggle('active', b.dataset.view === this.viewMode);
-        });
+        syncRovingTablistState(
+          Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-view]')),
+          (b) => b.dataset.view === this.viewMode,
+        );
         const isAnalysis = this.viewMode === 'analysis';
         const isDetectability = this.viewMode === 'detectability';
         const isSpectra = this.viewMode === 'spectra';
