@@ -26,11 +26,39 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Python for the HDF5 bridge
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install HDF5 bridge dependencies
+        run: python -m pip install numpy h5py
+
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run cargo test
+        env:
+          CGS_REQUIRE_H5: "1"
         run: cargo test --workspace
+
+  python:
+    name: Python Bridge & Client Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install numpy h5py pytest
+
+      - name: Run pytest
+        run: python -m pytest -q scripts/tests python/cgs_client/tests
 
   ui:
     name: Vite TypeScript Build
