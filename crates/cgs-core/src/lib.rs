@@ -44,6 +44,7 @@ pub mod emissivity;
 pub mod environment;
 pub mod exoplanet_spec;
 pub mod fits_export;
+pub mod frame;
 pub mod frb_tomography;
 pub mod galactic_dynamics;
 pub mod galaxy_props;

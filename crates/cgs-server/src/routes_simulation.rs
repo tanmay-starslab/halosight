@@ -1,7 +1,7 @@
 //! Simulation & snapshot inspection, generalized HDF5/FITS loading bridge,
 //! subvolume streaming, and Monte Carlo sightline survey handlers.
 
-use crate::{routes_spectra::resolve_ionization_model, AppState};
+use crate::{routes_spectra::resolve_ionization_model, AppState, LoadedSnapshot};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -20,14 +20,16 @@ use cgs_core::{
         schema::{FieldAliasTable, PartTypeCounts, SimCodeKind},
         SimulationManifest,
     },
+    frame::{solve_galaxy_frame, FrameOpts, FrameTracer, GalaxyFrame},
     ionization::ALL_IONS,
+    raycast::SpatialIndex,
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     survey::{cast_sightline_survey, SurveyConfig, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
@@ -1180,6 +1182,80 @@ pub(crate) async fn simulation_cast_survey_handler(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Survey ray-cast worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RecenterRequest {
+    #[serde(default)]
+    pub center: Option<[f64; 3]>,
+    #[serde(default)]
+    pub radius_kpc: Option<f64>,
+    #[serde(default, rename = "use")]
+    pub tracer: FrameTracer,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecenterResponse {
+    pub frame: GalaxyFrame,
+    pub meta: SnapshotMeta,
+}
+
+/// Upper bound on the starting shrinking-sphere radius [kpc] (larger than any zoom box).
+const MAX_RECENTER_RADIUS_KPC: f64 = 1.0e5;
+
+fn bad_request(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// Solve the galaxy centre, rest frame and face-on basis of the loaded snapshot and apply them.
+pub(crate) async fn simulation_recenter_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RecenterRequest>,
+) -> Response {
+    if req.center.is_some_and(|c| c.iter().any(|v| !v.is_finite())) {
+        return bad_request("center must be three finite numbers [kpc]");
+    }
+    if req
+        .radius_kpc
+        .is_some_and(|r| !(r.is_finite() && r > 0.0 && r <= MAX_RECENTER_RADIUS_KPC))
+    {
+        return bad_request("radius_kpc must be in (0, 1e5]");
+    }
+    let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({ "error": "No snapshot loaded." })),
+        )
+            .into_response();
+    };
+    let opts = FrameOpts { center_kpc: req.center, radius_kpc: req.radius_kpc, tracer: req.tracer };
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let frame = solve_galaxy_frame(&loaded.snapshot, &opts).ok_or(StatusCode::BAD_REQUEST)?;
+        let mut snapshot = loaded.snapshot.clone();
+        snapshot.apply_frame(&frame);
+        let meta = snapshot.meta.clone();
+        let index = SpatialIndex::build(&snapshot);
+        let entry = Arc::new(LoadedSnapshot { snapshot, index, source: loaded.source.clone() });
+        // A snapshot opened while we solved wins; never overwrite it with the stale re-frame.
+        state_clone.replace_loaded_snapshot_if(&loaded, entry).ok_or(StatusCode::CONFLICT)?;
+        Ok(RecenterResponse { frame, meta })
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(StatusCode::CONFLICT)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "Another snapshot was opened; recenter again." })),
+        )
+            .into_response(),
+        Ok(Err(_)) => bad_request("No massive tracers to centre on."),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Recenter worker failed: {e}") })),
         )
             .into_response(),
     }

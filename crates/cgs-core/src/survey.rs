@@ -164,7 +164,7 @@ fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
 
 /// Construct a right-handed orthonormal disk basis `(xhat, yhat, lhat)` from a spin axis `l_vec`
 /// and optional preferred major-axis hint `x_hint`.
-fn build_orthonormal_frame(l_vec: [f64; 3], x_hint: Option<[f64; 3]>) -> [[f64; 3]; 3] {
+pub(crate) fn build_orthonormal_frame(l_vec: [f64; 3], x_hint: Option<[f64; 3]>) -> [[f64; 3]; 3] {
     let lhat = normalize3(l_vec).unwrap_or([0.0, 0.0, 1.0]);
     let mut x_cand = x_hint.and_then(|xh| {
         let proj = dot3(xh, lhat);

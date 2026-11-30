@@ -5064,6 +5064,65 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_simulation_recenter_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state.clone());
+        let post = |body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/simulation/recenter")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let resp = app.clone().oneshot(post(serde_json::json!({}))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(20_000)).unwrap();
+        for x in snap.x_kpc.iter_mut() {
+            *x += 50.0;
+        }
+        state.load_snapshot_blocking(snap, "test".into());
+
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "radius_kpc": -1.0 })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "use": "sideways" })))
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error());
+
+        let resp = app.clone().oneshot(post(serde_json::json!({ "use": "all" }))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let c = j["frame"]["center_kpc"].as_array().unwrap();
+        assert!((c[0].as_f64().unwrap() - 50.0).abs() < 5.0, "{c:?}");
+        let loaded = state.loaded.read().unwrap().clone().unwrap();
+        assert_eq!(loaded.snapshot.meta.center_kpc, [0.0; 3]);
+        assert_eq!(serde_json::json!([0.0, 0.0, 0.0]), j["meta"]["center_kpc"]);
+
+        // A recenter that finishes after another snapshot was opened must not replace it.
+        let newer = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+        state.load_snapshot_blocking(newer, "newer".into());
+        let ver = state.current_snapshot_version();
+        let entry = Arc::new(LoadedSnapshot {
+            snapshot: loaded.snapshot.clone(),
+            index: SpatialIndex::build(&loaded.snapshot),
+            source: loaded.source.clone(),
+        });
+        assert!(state.replace_loaded_snapshot_if(&loaded, entry).is_none());
+        assert_eq!(state.loaded.read().unwrap().as_ref().unwrap().source, "newer");
+        assert_eq!(state.current_snapshot_version(), ver);
+    }
+
+    #[tokio::test]
     async fn test_analysis_radial_profiles_endpoint() {
         let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
         let app = build_router(state);
