@@ -53,6 +53,15 @@ fn parse_table(raw: &str, disp_a: f64) -> LsfTable {
 }
 
 impl CosLsf {
+    /// Rest wavelengths [A] the COS FUV channel covers (COS IHB Sect. 5.1: ~900-2150 A); the
+    /// tabulated kernel is only applied inside this window, other lines keep the Gaussian.
+    pub const FUV_RANGE_A: std::ops::RangeInclusive<f64> = 900.0..=2150.0;
+
+    /// Whether this LSF applies to a line at rest wavelength `lambda_a`.
+    pub fn covers(lambda_a: f64) -> bool {
+        Self::FUV_RANGE_A.contains(&lambda_a)
+    }
+
     fn table(self) -> &'static LsfTable {
         static G130M: OnceLock<LsfTable> = OnceLock::new();
         static G160M: OnceLock<LsfTable> = OnceLock::new();
@@ -223,6 +232,14 @@ mod tests {
     fn out_of_band_wavelength_uses_band_edge() {
         let edge = CosLsf::CosG130mLp4.kernel(1134.0, 2.0, 1 << 16);
         assert_eq!(CosLsf::CosG130mLp4.kernel(1031.9, 2.0, 1 << 16), edge);
+    }
+
+    #[test]
+    fn fuv_window_excludes_euv_xray_and_nuv_lines() {
+        assert!(CosLsf::covers(1031.9) && CosLsf::covers(1548.2));
+        for lam in [770.4, 21.6, 2796.4] {
+            assert!(!CosLsf::covers(lam), "{lam} A is outside COS FUV");
+        }
     }
 
     #[test]

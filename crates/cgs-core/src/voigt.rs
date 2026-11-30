@@ -499,10 +499,13 @@ fn synthesize_ion_spectrum_impl(
 
     let flux_true: Vec<f64> = tau.iter().map(|&t| (-t.min(500.0)).exp()).collect();
 
-    // LSF convolution: tabulated instrument kernel if chosen, otherwise Gaussian c/R
+    // LSF convolution: tabulated instrument kernel if chosen and the line is in COS FUV,
+    // otherwise Gaussian c/R
     let flux_lsf = match (cfg.lsf, cfg.resolving_power) {
-        (Some(lsf), _) => lsf.convolve(&flux_true, dv, spec.lambda_a),
-        (None, Some(r)) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
+        (Some(lsf), _) if crate::cos_lsf::CosLsf::covers(spec.lambda_a) => {
+            lsf.convolve(&flux_true, dv, spec.lambda_a)
+        }
+        (_, Some(r)) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
         _ => flux_true.clone(),
     };
 
@@ -1007,6 +1010,33 @@ mod tests {
         }
         assert!(max_abs_err < 1e-12);
         assert!(max_rel_err < 1e-12);
+    }
+
+    #[test]
+    fn test_cos_lsf_only_applies_to_fuv_lines() {
+        let snap = crate::snapshot::GasSnapshot::load_preset("demo-cgm", Some(12_000)).unwrap();
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let rc = idx.cast_ray(
+            &snap,
+            &crate::raycast::RaySpec {
+                origin_kpc: [25.0, 5.0, -200.0],
+                direction: [0.0, 0.0, 1.0],
+                length_kpc: 400.0,
+                step_kpc: None,
+                num_samples: Some(256),
+                redshift: Some(0.0),
+            },
+        );
+        let gauss = SynthesisConfig { snr: None, ..SynthesisConfig::default() };
+        let cos = SynthesisConfig { lsf: Some(crate::cos_lsf::CosLsf::CosG130mLp4), ..gauss.clone() };
+        for (g, c) in synthesize_all_16_ions(&rc.samples, &gauss)
+            .iter()
+            .zip(synthesize_all_16_ions(&rc.samples, &cos).iter())
+        {
+            if !crate::cos_lsf::CosLsf::covers(g.lambda_a) {
+                assert_eq!(g.flux_lsf, c.flux_lsf, "{} must keep the Gaussian LSF", g.name);
+            }
+        }
     }
 
     #[test]
