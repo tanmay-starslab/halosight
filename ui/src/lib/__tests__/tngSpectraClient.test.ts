@@ -710,4 +710,83 @@ describe('Phase 4 archive download polling and sightline export helpers', () => 
       /Provide either `sightlines`/,
     );
   });
+
+  it('exposes full 4-sim, 3-config, 14-z, 9-instrument, 22-ion, and DM/FRM catalog + 404 recovery', async () => {
+    const {
+      FALLBACK_SALSA_CATALOG,
+      TngSpectraNotFoundError,
+      preferredSimulationForConfig,
+      zTagForSalsaSnapshot,
+    } = await import('../tngSpectraClient');
+
+    assert.deepEqual(
+      FALLBACK_SALSA_CATALOG.simulations.map((s) => s.name),
+      ['TNG50-1', 'Eagle100-1', 'Simba100-1', 'TNG-Cluster'],
+    );
+    assert.deepEqual(
+      FALLBACK_SALSA_CATALOG.sightline_configs.map((c) => c.key),
+      ['n1000d2-fullbox', 'n2000d2-rndfullbox', 'n50d2-rndzoomhalos'],
+    );
+    assert.equal(FALLBACK_SALSA_CATALOG.redshifts.length, 14);
+    assert.equal(FALLBACK_SALSA_CATALOG.instruments.length, 9);
+    assert.equal(FALLBACK_SALSA_CATALOG.ions.length, 22);
+    assert.deepEqual(
+      FALLBACK_SALSA_CATALOG.integral_fields.map((f) => f.key),
+      ['dm', 'frm'],
+    );
+
+    assert.equal(preferredSimulationForConfig('n50d2-rndzoomhalos', 'TNG50-1'), 'TNG-Cluster');
+    assert.equal(preferredSimulationForConfig('n2000d2-rndfullbox', 'Eagle100-1'), 'TNG50-1');
+    assert.equal(preferredSimulationForConfig('n1000d2-fullbox', 'Simba100-1'), 'Simba100-1');
+
+    assert.equal(zTagForSalsaSnapshot(99), '0.0');
+    assert.equal(zTagForSalsaSnapshot(59), '0.7');
+    assert.equal(zTagForSalsaSnapshot(13), '6.0');
+
+    const mock404Fetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: 'SALSA file not hosted',
+          requested_filename: 'abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+          available_files: [
+            {
+              filename: 'abs_spectra_TNG50-1_z0.1_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+              sim: 'TNG50-1',
+              z_tag: '0.1',
+              redshift: 0.1,
+              snapshot: 91,
+              config: 'n1000d2-fullbox',
+              instrument: 'COS-G130M',
+              ion: 'OVI',
+              ext: 'hdf5',
+              is_integral: false,
+              url: null,
+              size_bytes: null,
+              cached_locally: false,
+              local_path: null,
+            },
+          ],
+        }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        fetchTngSpectrum(
+          { sim: 'TNG50-1', snap: 99, instrument: 'COS-G130M', ion: 'OVI', index: 0 },
+          'key',
+          { apiBase: 'http://127.0.0.1:19148', fetchImpl: mock404Fetch },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof TngSpectraNotFoundError);
+        assert.equal(
+          err.requestedFilename,
+          'abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+        );
+        assert.equal(err.availableFiles.length, 1);
+        assert.equal(err.availableFiles[0].z_tag, '0.1');
+        return true;
+      },
+    );
+  });
 });

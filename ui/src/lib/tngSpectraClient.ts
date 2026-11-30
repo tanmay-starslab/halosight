@@ -579,18 +579,50 @@ function resolveHeaders(apiKey?: string, includeJson = false): Record<string, st
   return headers;
 }
 
+export class TngSpectraNotFoundError extends Error {
+  readonly requestedFilename: string | null;
+  readonly availableFiles: TngSpectraFileEntry[];
+
+  constructor(
+    message: string,
+    requestedFilename: string | null = null,
+    availableFiles: TngSpectraFileEntry[] = [],
+  ) {
+    super(message);
+    this.name = 'TngSpectraNotFoundError';
+    this.requestedFilename = requestedFilename;
+    this.availableFiles = availableFiles;
+  }
+}
+
 async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promise<T> {
   if (!res.ok) {
     let detail = `${fallbackPrefix} (HTTP ${res.status})`;
+    let requestedFilename: string | null = null;
+    let availableFiles: TngSpectraFileEntry[] = [];
     try {
-      const body = (await res.json()) as { error?: string; message?: string };
+      const body = (await res.json()) as {
+        error?: string;
+        message?: string;
+        requested_filename?: string;
+        available_files?: TngSpectraFileEntry[];
+      };
       if (typeof body.error === 'string' && body.error.trim()) {
         detail = body.error.trim();
       } else if (typeof body.message === 'string' && body.message.trim()) {
         detail = body.message.trim();
       }
+      if (typeof body.requested_filename === 'string' && body.requested_filename.trim()) {
+        requestedFilename = body.requested_filename.trim();
+      }
+      if (Array.isArray(body.available_files)) {
+        availableFiles = body.available_files;
+      }
     } catch {
       // keep HTTP status message
+    }
+    if (res.status === 404 && (requestedFilename || availableFiles.length > 0)) {
+      throw new TngSpectraNotFoundError(detail, requestedFilename, availableFiles);
     }
     throw new Error(detail);
   }
@@ -1010,6 +1042,35 @@ export function filterConfigsForSimulation(
   const allowed = new Set(sim.sightline_configs);
   const filtered = configs.filter((c) => allowed.has(c.key));
   return filtered.length > 0 ? filtered : configs;
+}
+
+/**
+ * Given a sightline config key (e.g. `n50d2-rndzoomhalos`) and the current simulation,
+ * return the current simulation if it supports that config, otherwise the first active
+ * SALSA simulation that supports it (e.g. `TNG-Cluster` for `n50d2-rndzoomhalos`).
+ */
+export function preferredSimulationForConfig(
+  configKey: string,
+  currentSim: string,
+  sims: SalsaSimulationSpec[] = FALLBACK_SALSA_SIMULATIONS,
+): string {
+  const cur = sims.find((s) => s.name === currentSim);
+  if (cur && cur.sightline_configs.includes(configKey)) {
+    return currentSim;
+  }
+  const supporting = sims.find((s) => s.sightline_configs.includes(configKey));
+  return supporting ? supporting.name : currentSim;
+}
+
+/**
+ * Map a TNG snapshot number (e.g. `99`, `59`, `13`) to its canonical SALSA `z_tag` (`"0.0"`, `"0.7"`, `"6.0"`).
+ */
+export function zTagForSalsaSnapshot(
+  snap: number,
+  epochs: SalsaEpochSpec[] = FALLBACK_SALSA_REDSHIFTS,
+): string | undefined {
+  const found = epochs.find((e) => e.tng_snapshot === snap);
+  return found?.z_tag;
 }
 
 export interface SalsaPickValidationResult {
