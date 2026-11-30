@@ -1200,8 +1200,9 @@ pub fn project_snapshot_2d_fits_field(
                     FitsProjectionAxis::X => (dy, dz),
                 };
 
+                // `hsml_kpc` is the full kernel support radius, as in `projections` and the voxelizer.
                 let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_avg);
-                let r_max_kpc = (2.0 * h_kpc)
+                let r_max_kpc = h_kpc
                     .max(1.35 * pix_avg)
                     .min((MAX_FITS_2D_KERNEL_PIX as f64) * pix_avg);
 

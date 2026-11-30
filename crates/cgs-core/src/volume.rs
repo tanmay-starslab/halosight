@@ -448,6 +448,10 @@ pub fn evaluate_cell_linear_snapshot(
             (ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM).max(1e-30)
         }
         VolumeField::Ksz => snapshot.electron_density(cid) * vz_kms,
+        VolumeField::K => {
+            let ne = snapshot.electron_density(cid).max(1e-12);
+            ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12)
+        }
         VolumeField::H2 => crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0),
         VolumeField::Sfr => crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid).max(0.0),
         _ => evaluate_cell_linear(field, nh, t, z, vx_kms, vy_kms, vz_kms, x_hi, redshift),
@@ -523,11 +527,7 @@ fn evaluate_cell_linear(
             }
         }
         VolumeField::Ion(IonId::HI) => {
-            if x_hi > 0.0 && x_hi.is_finite() {
-                (nh * x_hi.clamp(0.0, 1.0)).max(1e-30)
-            } else {
-                ion_number_density(IonId::HI, nh, t, z, redshift).max(1e-30)
-            }
+            (nh * crate::snapshot::neutral_hydrogen_fraction(x_hi, nh, t, z, redshift)).max(1e-30)
         }
         VolumeField::Ion(ion) => ion_number_density(ion, nh, t, z, redshift).max(1e-30),
         VolumeField::SbLine(line_idx) => {
