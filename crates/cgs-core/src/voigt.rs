@@ -1331,6 +1331,8 @@ mod tests {
             num_pixels: 2401, // 0.5 km/s
             b_turb_kms: 5.0,
             resolving_power: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
             snr: None,
             noise_seed: 0,
             run_voigt_fit: false,
