@@ -827,7 +827,7 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
                 }
             }
         }
-        FileFormat::CgsSnap | FileFormat::Unknown => {}
+        FileFormat::CgsSnap | FileFormat::AmrYt | FileFormat::Unknown => {}
     }
 
     manifest.inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -951,7 +951,7 @@ fn open_simulation_blocking(
             };
             (snap, "fits".to_string(), Some(dims), Some(stats))
         }
-        FileFormat::Hdf5 => {
+        FileFormat::Hdf5 | FileFormat::AmrYt => {
             let (snap, stats) = load_hdf5_via_bridge_generalized(
                 &path,
                 shard_set.display_name.clone(),
@@ -959,7 +959,9 @@ fn open_simulation_blocking(
                 bbox,
                 shard_count,
             )?;
-            let fmt = if shard_set.is_multifile {
+            let fmt = if shard_set.format == FileFormat::AmrYt {
+                "amr-yt".to_string()
+            } else if shard_set.is_multifile {
                 "hdf5-multifile".to_string()
             } else {
                 "hdf5".to_string()

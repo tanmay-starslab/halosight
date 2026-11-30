@@ -293,7 +293,8 @@ pub fn inspect_path_fast(path: &Path) -> Result<SimulationManifest, IoError> {
             inspect_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }),
 
-        FileFormat::CgsSnap => Ok(SimulationManifest {
+        // AMR outputs carry their code in `format`; fields are only known once yt opens them.
+        FileFormat::CgsSnap | FileFormat::AmrYt => Ok(SimulationManifest {
             format: shard_set.format,
             sim_code: SimCodeKind::GenericHdf5,
             display_name: shard_set.display_name,
