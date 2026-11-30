@@ -72,7 +72,13 @@ import type {
 import { uisfx } from '../utils/uisfx';
 import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
-import { spacedIonName, spectrumIonKey, type SpiceAbsorber } from '../lib/spiceAbsorbers';
+import {
+  inVelocityWindow,
+  signedVelocityLabel,
+  spacedIonName,
+  spectrumIonKey,
+  type SpiceAbsorber,
+} from '../lib/spiceAbsorbers';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
@@ -6767,18 +6773,21 @@ export class SpectraPane {
   private syncAbsorberStrip(): void {
     if (!this.absorberStripEl) return;
     const visible = new Set(this.getVisibleSpectra().map((s) => spectrumIonKey(s.ionId)));
+    const velWindow = store.get().spectraControls.velWindow;
     const chips = this.lastAbsorbers
       .map((a, i) => ({ a, i }))
-      .filter(({ a }) => visible.has(a.ion))
+      .filter(({ a }) => visible.has(a.ion) && inVelocityWindow(a, velWindow))
       .slice(0, 60)
       .map(({ a, i }) => {
-        const v = `${a.vLosKms >= 0 ? '+' : '\u2212'}${Math.abs(a.vLosKms).toFixed(0)}`;
+        const v = signedVelocityLabel(a.vLosKms);
+        const name = spacedIonName(a.ion);
         const tip =
-          `s ${a.sStartKpc.toFixed(1)} to ${a.sEndKpc.toFixed(1)} kpc, sigma_v ${a.sigmaVKms.toFixed(1)} km/s, ` +
+          `s ${a.sStartKpc.toFixed(1)} to ${a.sEndKpc.toFixed(1)} kpc, \u03c3_v ${a.sigmaVKms.toFixed(1)} km/s, ` +
           `log T ${a.logT.toFixed(2)}, log n_H ${a.logNH.toFixed(2)}, log Z ${a.logZ.toFixed(2)}`;
+        const label = `${name} absorber, log N ${a.logN.toFixed(1)}, v ${v} km/s; ${tip}`;
         return (
-          `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}">` +
-          `<span class="spectra-mm-k">${escapeHtml(spacedIonName(a.ion))}</span>` +
+          `<button type="button" class="spectra-abs-chip" data-abs-idx="${i}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(label)}">` +
+          `<span class="spectra-mm-k">${escapeHtml(name)}</span>` +
           `<span class="spectra-mm-v">${a.logN.toFixed(1)}</span>` +
           `<span class="spectra-mm-k">${v}</span></button>`
         );

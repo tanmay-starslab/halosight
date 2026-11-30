@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseSpiceAbsorbers, spacedIonName, spectrumIonKey } from '../spiceAbsorbers';
+import {
+  inVelocityWindow,
+  parseSpiceAbsorbers,
+  signedVelocityLabel,
+  spacedIonName,
+  spectrumIonKey,
+} from '../spiceAbsorbers';
 
 const row = {
   ion: 'OVI',
@@ -49,5 +55,21 @@ describe('ion naming', () => {
     assert.equal(spacedIonName('OVI'), 'O VI');
     assert.equal(spacedIonName('NeVIII'), 'Ne VIII');
     assert.equal(spacedIonName('FeXVII'), 'Fe XVII');
+  });
+});
+
+describe('chip formatting', () => {
+  it('labels velocities with a sign and never shows minus zero', () => {
+    assert.equal(signedVelocityLabel(12.4), '+12');
+    assert.equal(signedVelocityLabel(-35.4), '\u221235');
+    assert.equal(signedVelocityLabel(-0.3), '0');
+    assert.equal(signedVelocityLabel(0), '0');
+  });
+
+  it('keeps only absorbers inside the plotted velocity window', () => {
+    const [a] = parseSpiceAbsorbers([row]);
+    assert.equal(inVelocityWindow(a, 600), true);
+    assert.equal(inVelocityWindow({ ...a, vLosKms: -700 }, 600), false);
+    assert.equal(inVelocityWindow({ ...a, vLosKms: 600 }, 600), true);
   });
 });

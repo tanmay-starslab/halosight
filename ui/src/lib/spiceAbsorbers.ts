@@ -46,3 +46,14 @@ export function spectrumIonKey(ionId: string): string {
 export function spacedIonName(ion: string): string {
   return ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
 }
+
+/** Rounded signed velocity label (`+12`, `−35`, `0`), never `−0`. */
+export function signedVelocityLabel(v: number): string {
+  const r = Math.round(v);
+  return `${r > 0 ? '+' : r < 0 ? '−' : ''}${Math.abs(r)}`;
+}
+
+/** True when the absorber velocity falls inside the plotted ±velWindow range. */
+export function inVelocityWindow(a: SpiceAbsorber, velWindow: number): boolean {
+  return Math.abs(a.vLosKms) <= velWindow;
+}
