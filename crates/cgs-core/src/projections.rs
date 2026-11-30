@@ -230,6 +230,55 @@ impl ProjectionCamera {
         }
     }
 
+    /// Construct an orthonormal orbit camera from spherical angles `(az_deg, el_deg)` and
+    /// in-plane roll `roll_deg`.
+    ///
+    /// Uses the same azimuth/elevation convention as `/ws/live` (`los` pointing from the
+    /// orbiting camera toward the origin) and applies `roll_deg` counter-clockwise in the
+    /// `(right, up)` image plane. Non-finite inputs fall back to `0.0`.
+    pub fn from_angles(az_deg: f64, el_deg: f64, roll_deg: f64) -> Self {
+        let az = if az_deg.is_finite() {
+            az_deg.to_radians()
+        } else {
+            0.0
+        };
+        let el = if el_deg.is_finite() {
+            el_deg.clamp(-89.999, 89.999).to_radians()
+        } else {
+            0.0
+        };
+        let roll = if roll_deg.is_finite() {
+            roll_deg.to_radians()
+        } else {
+            0.0
+        };
+
+        let los = vec_normalize(
+            [-el.cos() * az.cos(), -el.sin(), -el.cos() * az.sin()],
+            [0.0, 0.0, 1.0],
+        );
+        let world_up = if los[1].abs() > 0.98 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let r0 = vec_normalize(vec_cross(world_up, los), [1.0, 0.0, 0.0]);
+        let u0 = vec_normalize(vec_cross(los, r0), [0.0, 1.0, 0.0]);
+
+        let (sr, cr) = roll.sin_cos();
+        let right = [
+            r0[0] * cr + u0[0] * sr,
+            r0[1] * cr + u0[1] * sr,
+            r0[2] * cr + u0[2] * sr,
+        ];
+        let up = [
+            -r0[0] * sr + u0[0] * cr,
+            -r0[1] * sr + u0[1] * cr,
+            -r0[2] * sr + u0[2] * cr,
+        ];
+        Self::from_basis(right, up, los, "orbit")
+    }
+
     /// Resolve a standard named view (`"face"`, `"edge"`, `"xy"`, `"xz"`, `"yz"`) for a snapshot.
     pub fn from_view_name(snapshot: &GasSnapshot, view: &str) -> Self {
         let xh = snapshot.meta.xhat;
@@ -1126,5 +1175,41 @@ mod tests {
             "FITS log10 K {k_fits_mid} vs {}",
             k_expected.log10()
         );
+    }
+
+    #[test]
+    fn camera_from_angles_is_orthonormal_and_applies_roll() {
+        for (az, el, roll) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 35.0),
+            (38.0, 26.0, 0.0),
+            (45.0, 45.0, 22.5),
+            (135.0, -45.0, 33.0),
+            (0.0, 90.0, 15.0),
+            (0.0, -90.0, -70.0),
+            (f64::NAN, f64::INFINITY, f64::NEG_INFINITY),
+        ] {
+            let cam = ProjectionCamera::from_angles(az, el, roll);
+            assert_eq!(cam.view_label, "orbit");
+            assert!((vec_norm(cam.right) - 1.0).abs() < 1e-12);
+            assert!((vec_norm(cam.up) - 1.0).abs() < 1e-12);
+            assert!((vec_norm(cam.los) - 1.0).abs() < 1e-12);
+            assert!(vec_dot(cam.right, cam.up).abs() < 1e-12);
+            assert!(vec_dot(cam.right, cam.los).abs() < 1e-12);
+            assert!(vec_dot(cam.up, cam.los).abs() < 1e-12);
+            // Right-handed basis: (right x up) . los == +1.0
+            let handedness = vec_dot(vec_cross(cam.right, cam.up), cam.los);
+            assert!(
+                handedness > 0.999_999,
+                "expected right-handed basis for az={az}, el={el}, roll={roll}, got {handedness}"
+            );
+        }
+
+        let base = ProjectionCamera::from_angles(30.0, 20.0, 0.0);
+        let rolled = ProjectionCamera::from_angles(30.0, 20.0, 90.0);
+        // LOS stays invariant under roll; right rotates into base.up
+        assert!(vec_dot(base.los, rolled.los) > 1.0 - 1e-12);
+        assert!(vec_dot(rolled.right, base.up) > 1.0 - 1e-12);
+        assert!(vec_dot(rolled.up, base.right) < -1.0 + 1e-12);
     }
 }

@@ -8,6 +8,7 @@
 //!   or stale `get_frame` requests.
 //! - Live `float32` `(value, weight)` 2D projection summaries directly from `cgs-core` snapshots.
 
+use crate::xray_maps_api::{resolve_camera, resolve_target_snapshot};
 use crate::AppState;
 use axum::{
     extract::{
@@ -20,18 +21,39 @@ use axum::{
 };
 use cgs_core::{
     ionization::NUM_IONS,
+    maps::{
+        colorize_field_map_rgba, normalize_colormap_name, render_field_map, MapField, MapMethod,
+        MapRequest, MapWeight, MAX_MAP_PIX,
+    },
+    projections::ProjectionCamera,
     volume::VolumeField,
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, RwLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
 };
-use tokio::sync::broadcast;
+use std::time::Instant;
+use tokio::sync::{broadcast, mpsc, Semaphore};
 
 /// Maximum concurrent `/ws/live` WebSocket clients (matches/surpasses THOR's 10-client cap).
 pub const MAX_LIVE_CLIENTS: usize = 16;
+
+/// Minimum allowed live projection side length [pixels].
+pub const MIN_LIVE_PROJECTION_PIX: usize = 16;
+
+/// Maximum allowed live projection side length [pixels] (matches `MAX_MAP_PIX` to prevent DoS).
+pub const MAX_LIVE_PROJECTION_PIX: usize = MAX_MAP_PIX;
+
+/// Default interactive (dragging) live projection side length [pixels].
+pub const DEFAULT_INTERACTIVE_RES: usize = 128;
+
+/// Default settled (refined) live projection side length [pixels].
+pub const DEFAULT_SETTLED_RES: usize = 256;
+
+/// Maximum concurrent `spawn_blocking` live projection renders across all `/ws/live` clients.
+pub const MAX_CONCURRENT_LIVE_RENDERS: usize = 4;
 
 /// JSON-RPC 2.0 error codes.
 pub const RPC_ERR_PARSE: i32 = -32700;
@@ -89,6 +111,8 @@ impl Default for LiveCameraState {
 pub struct LiveCapabilities {
     pub projection_bounds_supported: bool,
     pub roi_bundle_supported: bool,
+    pub live_projection_stream_supported: bool,
+    pub max_live_projection_resolution: usize,
     pub ions_supported: usize,
     pub auth_enabled: bool,
     pub protocol: String,
@@ -101,6 +125,8 @@ impl LiveCapabilities {
         Self {
             projection_bounds_supported: true,
             roi_bundle_supported: true,
+            live_projection_stream_supported: true,
+            max_live_projection_resolution: MAX_LIVE_PROJECTION_PIX,
             ions_supported: NUM_IONS,
             auth_enabled,
             protocol: "jsonrpc-2.0".to_string(),
@@ -147,6 +173,8 @@ pub struct LiveRpcHub {
     state: Arc<RwLock<LiveSessionState>>,
     broadcast_tx: broadcast::Sender<String>,
     connected_clients: Arc<AtomicUsize>,
+    /// Global concurrency limiter for `spawn_blocking` live projection renders.
+    render_semaphore: Arc<Semaphore>,
     /// Optional explicit token override (primarily for deterministic unit tests).
     /// When `None`, reads `CGS_LIVE_TOKEN` from the process environment.
     token_override: Option<String>,
@@ -165,6 +193,7 @@ impl LiveRpcHub {
             state: Arc::new(RwLock::new(LiveSessionState::default())),
             broadcast_tx,
             connected_clients: Arc::new(AtomicUsize::new(0)),
+            render_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_RENDERS)),
             token_override: None,
         }
     }
@@ -324,6 +353,65 @@ impl Drop for ClientGuard {
     }
 }
 
+/// Per-connection live projection stream synchronization state.
+///
+/// Separates the internal monotonic server generation (`latest_gen`) from the client-echoed
+/// `seq` (`latest_client_seq`) and uses a dedicated `cancelled` flag so client `seq == u64::MAX`
+/// can never collide with disconnect cancellation or overflow `fetch_add`.
+struct LiveStreamControl {
+    latest_gen: AtomicU64,
+    latest_client_seq: AtomicU64,
+    has_client_seq: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl LiveStreamControl {
+    fn new() -> Self {
+        Self {
+            latest_gen: AtomicU64::new(0),
+            latest_client_seq: AtomicU64::new(0),
+            has_client_seq: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn is_superseded(&self, my_gen: u64) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.latest_gen.load(Ordering::Acquire) > my_gen
+    }
+
+    fn current_seq_for_error(&self) -> u64 {
+        if self.has_client_seq.load(Ordering::Acquire) {
+            self.latest_client_seq.load(Ordering::Acquire)
+        } else {
+            self.latest_gen.load(Ordering::Acquire)
+        }
+    }
+}
+
+struct ActiveLiveRender {
+    generation: u64,
+    id: serde_json::Value,
+    seq: u64,
+    is_notification: bool,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct StreamCancelGuard {
+    control: Arc<LiveStreamControl>,
+    active_handle: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+}
+
+impl Drop for StreamCancelGuard {
+    fn drop(&mut self) {
+        self.control.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.active_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
 async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
     state.live_rpc.connected_clients.fetch_add(1, Ordering::SeqCst);
     let _guard = ClientGuard {
@@ -331,6 +419,15 @@ async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
     };
 
     let mut rx = state.live_rpc.subscribe();
+    let control = Arc::new(LiveStreamControl::new());
+    let active_handle_slot: Arc<Mutex<Option<tokio::task::AbortHandle>>> =
+        Arc::new(Mutex::new(None));
+    let _cancel_guard = StreamCancelGuard {
+        control: Arc::clone(&control),
+        active_handle: Arc::clone(&active_handle_slot),
+    };
+    let (render_tx, mut render_rx) = mpsc::unbounded_channel::<(u64, Option<String>)>();
+    let mut active_render: Option<ActiveLiveRender> = None;
 
     // Send initial hello / state snapshot notification upon connect
     let initial = state.live_rpc.snapshot_state();
@@ -352,10 +449,61 @@ async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let reply = dispatch_jsonrpc_message(&state, text.as_str()).await;
-                        if let Some(reply_str) = reply {
-                            if socket.send(Message::Text(reply_str.into())).await.is_err() {
-                                break;
+                        if let Some(rpc_req) = try_parse_live_projection_rpc(text.as_str()) {
+                            match validate_live_projection_job(&state, rpc_req, &control) {
+                                Ok(job) => {
+                                    // Latest-wins: immediately abort any in-flight/parked render
+                                    // and notify its caller with Superseded (-32001).
+                                    if let Some(prev) = active_render.take() {
+                                        prev.handle.abort();
+                                        if let Ok(mut slot) = active_handle_slot.lock() {
+                                            slot.take();
+                                        }
+                                        if !prev.is_notification {
+                                            let msg = rpc_superseded_seq(
+                                                prev.id,
+                                                prev.seq,
+                                                job.seq,
+                                            );
+                                            if socket.send(Message::Text(msg.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let job_gen = job.generation;
+                                    let job_id = job.id.clone();
+                                    let job_seq = job.seq;
+                                    let job_is_notif = job.is_notification;
+                                    let handle = spawn_live_projection_job(
+                                        state.clone(),
+                                        job,
+                                        Arc::clone(&control),
+                                        render_tx.clone(),
+                                    );
+                                    if let Ok(mut slot) = active_handle_slot.lock() {
+                                        *slot = Some(handle.abort_handle());
+                                    }
+                                    active_render = Some(ActiveLiveRender {
+                                        generation: job_gen,
+                                        id: job_id,
+                                        seq: job_seq,
+                                        is_notification: job_is_notif,
+                                        handle,
+                                    });
+                                }
+                                Err(Some(err_reply)) => {
+                                    if socket.send(Message::Text(err_reply.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(None) => {}
+                            }
+                        } else {
+                            let reply = dispatch_jsonrpc_message(&state, text.as_str()).await;
+                            if let Some(reply_str) = reply {
+                                if socket.send(Message::Text(reply_str.into())).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -367,6 +515,21 @@ async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(_)) => {}
                     Some(Err(_)) => break,
+                }
+            }
+            render_done = render_rx.recv() => {
+                if let Some((done_gen, maybe_reply)) = render_done {
+                    if active_render.as_ref().is_some_and(|a| a.generation == done_gen) {
+                        active_render = None;
+                        if let Ok(mut slot) = active_handle_slot.lock() {
+                            slot.take();
+                        }
+                        if let Some(reply_str) = maybe_reply {
+                            if socket.send(Message::Text(reply_str.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             broadcast_msg = rx.recv() => {
@@ -1037,6 +1200,22 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             }
         }
 
+        "stream_projection" | "render_live_frame" => {
+            let control = Arc::new(LiveStreamControl::new());
+            let rpc_req = JsonRpcRequest {
+                jsonrpc: Some("2.0".to_string()),
+                id: if is_notification { None } else { Some(id.clone()) },
+                method: req.method,
+                params: req.params,
+            };
+            match validate_live_projection_job(state, rpc_req, &control) {
+                Ok(job) => {
+                    return execute_live_projection_job(state.clone(), job, control).await;
+                }
+                Err(reply) => return reply,
+            }
+        }
+
         other => rpc_err(
             id,
             RPC_ERR_METHOD_NOT_FOUND,
@@ -1049,6 +1228,603 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
         None
     } else {
         Some(response)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamProjectionParams {
+    #[serde(default, alias = "sequence")]
+    seq: Option<u64>,
+    #[serde(default, alias = "azimuth")]
+    az_deg: Option<f64>,
+    #[serde(default, alias = "elevation")]
+    el_deg: Option<f64>,
+    #[serde(default, alias = "roll")]
+    roll_deg: Option<f64>,
+    /// Camera zoom factor (> 0, default 1.0). `half_extent_kpc = base_half / zoom`.
+    #[serde(default)]
+    zoom: Option<f64>,
+    /// Explicit half-width [kpc]; overrides `zoom` and `width_rvir`.
+    #[serde(default)]
+    half_extent_kpc: Option<f64>,
+    /// Full image width in units of `r_vir` (default 2.0, matching `/api/maps/render`).
+    #[serde(default)]
+    width_rvir: Option<f64>,
+    /// Optional named view (`"face"`, `"edge"`, `"xy"`, `"xz"`, `"yz"`).
+    #[serde(default)]
+    view: Option<String>,
+    /// Optional explicit camera basis vectors.
+    #[serde(default)]
+    right: Option<[f64; 3]>,
+    #[serde(default)]
+    up: Option<[f64; 3]>,
+    #[serde(default)]
+    los: Option<[f64; 3]>,
+    /// Mapped physical field (e.g. `"nH"`, `"T"`, `"O VI"`, `"vel_los"`).
+    #[serde(default)]
+    field: Option<String>,
+    /// Cell weight (`"mass"`, `"volume"`, `"none"`, or a field name).
+    #[serde(default)]
+    weight: Option<String>,
+    /// Projection mode: `"projection"`, `"column"`, `"weighted"`, `"slice"`, `"max_ip"`, `"min_ip"`.
+    #[serde(default, alias = "method")]
+    mode: Option<String>,
+    /// Optional LOS depth (or slice thickness) in units of image width.
+    #[serde(default)]
+    depth_fac: Option<f64>,
+    /// Explicit square output resolution `[16..=512]`. When omitted, adaptive resolution is used.
+    #[serde(default, alias = "n_pix")]
+    resolution: Option<usize>,
+    /// Interactive camera-drag hint: defaults resolution to `128` while dragging, `256` on settle.
+    #[serde(default, alias = "dragging")]
+    interactive: bool,
+    /// Colormap for RGBA encoding (`"inferno"`, `"viridis"`, `"plasma"`, `"magma"`, `"cividis"`, `"coolwarm"`, `"gray"`).
+    #[serde(default)]
+    colormap: Option<String>,
+    /// Optional explicit color-scale lower bound.
+    #[serde(default)]
+    vmin: Option<f64>,
+    /// Optional explicit color-scale upper bound.
+    #[serde(default)]
+    vmax: Option<f64>,
+    /// Include base64-encoded packed `u8` RGBA pixels (default `true`).
+    #[serde(default = "default_true")]
+    include_rgba: bool,
+    /// Include base64-encoded little-endian `f32` physical values (default `false`).
+    #[serde(default)]
+    include_values: bool,
+    /// Optional demo snapshot override (`"cgm"` or `"icm"`).
+    #[serde(default)]
+    demo_scale: Option<String>,
+    /// Optional scale hint (`"CGM"`, `"ICM"`, etc.) when no snapshot is loaded.
+    #[serde(default)]
+    scale: Option<String>,
+}
+
+struct PendingLiveProjection {
+    id: serde_json::Value,
+    is_notification: bool,
+    /// Internal monotonic server generation used for supersede/cancellation checks.
+    generation: u64,
+    /// Client-echoed frame sequence ID.
+    seq: u64,
+    field: MapField,
+    weight: MapWeight,
+    method: MapMethod,
+    resolution: usize,
+    interactive: bool,
+    az_deg: f64,
+    el_deg: f64,
+    roll_deg: f64,
+    zoom: f64,
+    half_extent_kpc: Option<f64>,
+    width_rvir: f64,
+    depth_fac: Option<f64>,
+    view: Option<String>,
+    right: Option<[f64; 3]>,
+    up: Option<[f64; 3]>,
+    los: Option<[f64; 3]>,
+    use_angles: bool,
+    colormap: &'static str,
+    vmin: Option<f64>,
+    vmax: Option<f64>,
+    include_rgba: bool,
+    include_values: bool,
+    demo_scale: Option<String>,
+    scale: Option<String>,
+}
+
+fn rpc_superseded_seq(id: serde_json::Value, requested_seq: u64, current_seq: u64) -> String {
+    rpc_err(
+        id,
+        RPC_ERR_SUPERSEDED,
+        "Superseded",
+        Some(serde_json::json!({
+            "status": "Superseded",
+            "seq": requested_seq,
+            "requested_sequence": requested_seq,
+            "current_sequence": current_seq,
+        })),
+    )
+}
+
+fn try_parse_live_projection_rpc(raw: &str) -> Option<JsonRpcRequest> {
+    let req: JsonRpcRequest = serde_json::from_str(raw).ok()?;
+    if let Some(ref ver) = req.jsonrpc {
+        if ver != "2.0" {
+            return None;
+        }
+    }
+    if matches!(req.method.as_str(), "stream_projection" | "render_live_frame") {
+        Some(req)
+    } else {
+        None
+    }
+}
+
+fn validate_live_projection_job(
+    state: &AppState,
+    req: JsonRpcRequest,
+    control: &LiveStreamControl,
+) -> Result<PendingLiveProjection, Option<String>> {
+    let is_notification = req.id.is_none();
+    let id = req.id.unwrap_or(serde_json::Value::Null);
+    let err_out = |code: i32, msg: String, data: Option<serde_json::Value>| -> Option<String> {
+        if is_notification {
+            None
+        } else {
+            Some(rpc_err(id.clone(), code, msg, data))
+        }
+    };
+
+    let params: StreamProjectionParams = serde_json::from_value(req.params).map_err(|e| {
+        err_out(
+            RPC_ERR_INVALID_PARAMS,
+            format!("Invalid params for {}: {e}", req.method),
+            None,
+        )
+    })?;
+
+    // Adaptive resolution with strict DoS bounds [16, 512]
+    let resolution = match params.resolution {
+        Some(r) => {
+            if !(MIN_LIVE_PROJECTION_PIX..=MAX_LIVE_PROJECTION_PIX).contains(&r) {
+                return Err(err_out(
+                    RPC_ERR_INVALID_PARAMS,
+                    format!(
+                        "resolution must be between {MIN_LIVE_PROJECTION_PIX} and {MAX_LIVE_PROJECTION_PIX} (got {r})"
+                    ),
+                    None,
+                ));
+            }
+            r
+        }
+        None => {
+            if params.interactive {
+                DEFAULT_INTERACTIVE_RES
+            } else {
+                DEFAULT_SETTLED_RES
+            }
+        }
+    };
+
+    let snap_state = state.live_rpc.snapshot_state();
+    let field_name = params
+        .field
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("nH");
+    let field = MapField::from_name(field_name).ok_or_else(|| {
+        err_out(
+            RPC_ERR_INVALID_PARAMS,
+            format!("Unsupported map field '{field_name}'"),
+            None,
+        )
+    })?;
+
+    let weight_name = params
+        .weight
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mass");
+    let weight = MapWeight::from_name(weight_name).ok_or_else(|| {
+        err_out(
+            RPC_ERR_INVALID_PARAMS,
+            format!("Unsupported map weight '{weight_name}'"),
+            None,
+        )
+    })?;
+
+    let width_rvir = params.width_rvir.unwrap_or(2.0);
+    if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
+        return Err(err_out(
+            RPC_ERR_INVALID_PARAMS,
+            "width_rvir must be a finite number in [0.01, 20.0]".to_string(),
+            None,
+        ));
+    }
+
+    let zoom = params.zoom.unwrap_or(1.0);
+    if !(zoom.is_finite() && (0.05..=100.0).contains(&zoom)) {
+        return Err(err_out(
+            RPC_ERR_INVALID_PARAMS,
+            "zoom must be a finite number in [0.05, 100.0]".to_string(),
+            None,
+        ));
+    }
+
+    if let Some(h) = params.half_extent_kpc {
+        if !(h.is_finite() && h > 0.0) {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                "half_extent_kpc must be a positive finite number".to_string(),
+                None,
+            ));
+        }
+    }
+
+    if let Some(d) = params.depth_fac {
+        if !(d.is_finite() && d > 0.0) {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                "depth_fac must be a positive finite number".to_string(),
+                None,
+            ));
+        }
+    }
+
+    if let Some(v) = params.vmin {
+        if !v.is_finite() {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                "vmin must be finite".to_string(),
+                None,
+            ));
+        }
+    }
+    if let Some(v) = params.vmax {
+        if !v.is_finite() {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                "vmax must be finite".to_string(),
+                None,
+            ));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (params.vmin, params.vmax) {
+        if hi < lo {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                "vmax must be >= vmin".to_string(),
+                None,
+            ));
+        }
+    }
+
+    let az_deg = params.az_deg.unwrap_or(snap_state.camera.azimuth);
+    let el_deg = params.el_deg.unwrap_or(snap_state.camera.elevation);
+    let roll_deg = params.roll_deg.unwrap_or(0.0);
+    if !az_deg.is_finite() || !el_deg.is_finite() || !roll_deg.is_finite() {
+        return Err(err_out(
+            RPC_ERR_INVALID_PARAMS,
+            "az_deg, el_deg, and roll_deg must be finite numbers".to_string(),
+            None,
+        ));
+    }
+
+    let mode_raw = params
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("projection");
+    let mode_key = mode_raw.to_ascii_lowercase().replace('-', "_");
+    let method = if mode_key == "projection" || mode_key == "proj" {
+        if field.supports_column() {
+            MapMethod::Column
+        } else {
+            MapMethod::Weighted
+        }
+    } else {
+        MapMethod::from_name(mode_raw, Some(0.0)).ok_or_else(|| {
+            err_out(
+                RPC_ERR_INVALID_PARAMS,
+                format!("Unsupported projection mode '{mode_raw}'"),
+                None,
+            )
+        })?
+    };
+
+    if matches!(method, MapMethod::Column) && !field.supports_column() {
+        return Err(err_out(
+            RPC_ERR_INVALID_PARAMS,
+            format!(
+                "column mode needs a density field (nH, an ion, H2, SFR, Compton-y or SB_<line>), not '{}'",
+                field.name()
+            ),
+            None,
+        ));
+    }
+    if field == MapField::VelSigmaLos && matches!(method, MapMethod::MaxIp | MapMethod::MinIp) {
+        return Err(err_out(
+            RPC_ERR_INVALID_PARAMS,
+            "velocity dispersion needs the weighted or slice mode".to_string(),
+            None,
+        ));
+    }
+
+    // Sequence guard: reject out-of-order / stale client `seq` before scheduling any work.
+    // Internal `generation` is strictly monotonic and separate from client `seq`, so
+    // `seq == u64::MAX` never collides with cancellation or overflows `fetch_add`.
+    let seq = if let Some(req_seq) = params.seq {
+        if control.has_client_seq.load(Ordering::Acquire) {
+            let prev = control.latest_client_seq.load(Ordering::Acquire);
+            if req_seq <= prev {
+                return Err(if is_notification {
+                    None
+                } else {
+                    Some(rpc_superseded_seq(id, req_seq, prev))
+                });
+            }
+        }
+        control.latest_client_seq.store(req_seq, Ordering::Release);
+        control.has_client_seq.store(true, Ordering::Release);
+        req_seq
+    } else {
+        control.latest_gen.load(Ordering::Acquire).saturating_add(1)
+    };
+    let generation = control.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+
+    let has_explicit_basis =
+        params.right.is_some() && params.up.is_some() && params.los.is_some();
+    let use_angles = params.view.is_none() && !has_explicit_basis;
+
+    Ok(PendingLiveProjection {
+        id,
+        is_notification,
+        generation,
+        seq,
+        field,
+        weight,
+        method,
+        resolution,
+        interactive: params.interactive,
+        az_deg,
+        el_deg,
+        roll_deg,
+        zoom,
+        half_extent_kpc: params.half_extent_kpc,
+        width_rvir,
+        depth_fac: params.depth_fac,
+        view: params.view,
+        right: params.right,
+        up: params.up,
+        los: params.los,
+        use_angles,
+        colormap: normalize_colormap_name(params.colormap.as_deref().unwrap_or("inferno")),
+        vmin: params.vmin,
+        vmax: params.vmax,
+        include_rgba: params.include_rgba,
+        include_values: params.include_values,
+        demo_scale: params.demo_scale,
+        scale: params.scale.or(Some(snap_state.scale)),
+    })
+}
+
+fn spawn_live_projection_job(
+    state: AppState,
+    job: PendingLiveProjection,
+    control: Arc<LiveStreamControl>,
+    reply_tx: mpsc::UnboundedSender<(u64, Option<String>)>,
+) -> tokio::task::JoinHandle<()> {
+    let generation = job.generation;
+    tokio::spawn(async move {
+        let reply = execute_live_projection_job(state, job, control).await;
+        let _ = reply_tx.send((generation, reply));
+    })
+}
+
+async fn execute_live_projection_job(
+    state: AppState,
+    job: PendingLiveProjection,
+    control: Arc<LiveStreamControl>,
+) -> Option<String> {
+    let my_gen = job.generation;
+    let my_seq = job.seq;
+    let id = job.id.clone();
+    let is_notification = job.is_notification;
+
+    // Fast pre-semaphore supersede/cancel check
+    if control.is_superseded(my_gen) {
+        return if is_notification {
+            None
+        } else {
+            Some(rpc_superseded_seq(
+                id,
+                my_seq,
+                control.current_seq_for_error(),
+            ))
+        };
+    }
+
+    let permit = match state.live_rpc.render_semaphore.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return if is_notification {
+                None
+            } else {
+                Some(rpc_err(
+                    id,
+                    RPC_ERR_INTERNAL,
+                    "Live projection worker pool closed",
+                    None,
+                ))
+            };
+        }
+    };
+
+    // Re-check after waiting for a concurrency slot
+    if control.is_superseded(my_gen) {
+        return if is_notification {
+            None
+        } else {
+            Some(rpc_superseded_seq(
+                id,
+                my_seq,
+                control.current_seq_for_error(),
+            ))
+        };
+    }
+
+    let active = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded = match (job.demo_scale.as_deref(), active) {
+        (None, Some(active)) => active,
+        (Some(demo), _) => resolve_target_snapshot(&state, Some(demo)).0,
+        (None, None) => {
+            let icm = job
+                .scale
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("icm"));
+            resolve_target_snapshot(&state, Some(if icm { "icm" } else { "cgm" })).0
+        }
+    };
+
+    let control_for_worker = Arc::clone(&control);
+    let worker_res = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>, String> {
+        let _permit = permit;
+        let t0 = Instant::now();
+        if control_for_worker.is_superseded(my_gen) {
+            return Ok(None);
+        }
+
+        let snap = &loaded.snapshot;
+        let snap_rvir = snap.meta.rvir_kpc.max(1.0);
+        let half = job
+            .half_extent_kpc
+            .unwrap_or_else(|| (0.5 * job.width_rvir * snap_rvir) / job.zoom);
+        let depth_kpc = job.depth_fac.map(|f| f * 2.0 * half);
+        let method = match job.method {
+            MapMethod::Slice { .. } => MapMethod::Slice {
+                thickness_kpc: depth_kpc.unwrap_or(0.2 * half),
+            },
+            other => other,
+        };
+        let camera = if job.use_angles {
+            ProjectionCamera::from_angles(job.az_deg, job.el_deg, job.roll_deg)
+        } else {
+            resolve_camera(snap, job.view.as_deref(), job.right, job.up, job.los)
+        };
+        let map_req = MapRequest {
+            field: job.field,
+            weight: job.weight,
+            method,
+            camera,
+            half_extent_kpc: half,
+            box_rvir: None,
+            depth_kpc,
+            n_pix: job.resolution,
+        };
+
+        let map = render_field_map(snap, &map_req)?;
+
+        // Drop stale frame before RGBA colorization & base64 encoding
+        if control_for_worker.is_superseded(my_gen) {
+            return Ok(None);
+        }
+
+        let default_lo = if map.p99 > map.p5 { map.p5 } else { map.min };
+        let default_hi = if map.p99 > map.p5 { map.p99 } else { map.max };
+        let vmin = job.vmin.unwrap_or(default_lo);
+        let vmax = job.vmax.unwrap_or(default_hi);
+
+        let rgba_b64 = if job.include_rgba {
+            let rgba = colorize_field_map_rgba(&map.values, vmin, vmax, job.colormap);
+            Some(encode_base64(&rgba))
+        } else {
+            None
+        };
+        let values_b64 = if job.include_values {
+            Some(encode_f32_le_base64(&map.values))
+        } else {
+            None
+        };
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut payload = serde_json::json!({
+            "status": "ok",
+            "seq": my_seq,
+            "width": map.width,
+            "height": map.height,
+            "interactive": job.interactive,
+            "snapshot_name": map.snapshot_name,
+            "field": map.field,
+            "weight": map.weight,
+            "mode": map.method,
+            "unit": map.unit,
+            "log": map.log,
+            "view": map.view,
+            "colormap": job.colormap,
+            "vmin": vmin,
+            "vmax": vmax,
+            "min": map.min,
+            "max": map.max,
+            "p5": map.p5,
+            "p99": map.p99,
+            "half_extent_kpc": map.half_extent_kpc,
+            "pixel_scale_kpc": map.pixel_scale_kpc,
+            "cells_used": map.cells_used,
+            "elapsed_ms": elapsed_ms,
+            "camera": {
+                "az_deg": job.az_deg,
+                "el_deg": job.el_deg,
+                "roll_deg": job.roll_deg,
+                "zoom": job.zoom,
+                "half_extent_kpc": map.half_extent_kpc,
+                "right": camera.right,
+                "up": camera.up,
+                "los": camera.los,
+            },
+        });
+        if let Some(rgba) = rgba_b64 {
+            payload["rgba_u8_b64"] = serde_json::Value::String(rgba);
+        }
+        if let Some(vals) = values_b64 {
+            payload["values_f32_b64"] = serde_json::Value::String(vals);
+        }
+        Ok(Some(payload))
+    })
+    .await;
+
+    if is_notification {
+        return None;
+    }
+
+    match worker_res {
+        Ok(Ok(Some(payload))) => {
+            if control.is_superseded(my_gen) {
+                Some(rpc_superseded_seq(
+                    id,
+                    my_seq,
+                    control.current_seq_for_error(),
+                ))
+            } else {
+                Some(rpc_ok(id, payload))
+            }
+        }
+        Ok(Ok(None)) => Some(rpc_superseded_seq(
+            id,
+            my_seq,
+            control.current_seq_for_error(),
+        )),
+        Ok(Err(msg)) => Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None)),
+        Err(e) => Some(rpc_err(
+            id,
+            RPC_ERR_INTERNAL,
+            format!("Live projection worker failed: {e}"),
+            None,
+        )),
     }
 }
 
@@ -1316,4 +2092,590 @@ pub fn encode_f32_le_base64(values: &[f32]) -> String {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     encode_base64(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_router, AppState};
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tower::ServiceExt;
+
+    fn decode_base64(input: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf = 0u32;
+        let mut bits = 0u32;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => continue,
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+        out
+    }
+
+    fn decode_f32_le_b64(input: &str) -> Vec<f32> {
+        let bytes = decode_base64(input);
+        assert_eq!(bytes.len() % 4, 0);
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    /// Minimal RFC 6455 test WebSocket client over loopback TCP (zero external deps).
+    struct TestWsClient {
+        stream: TcpStream,
+        buf: Vec<u8>,
+    }
+
+    impl TestWsClient {
+        async fn connect(addr: std::net::SocketAddr, path: &str) -> Self {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF during WS handshake");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdr = std::str::from_utf8(&buf[..header_end]).unwrap();
+            assert!(
+                hdr.starts_with("HTTP/1.1 101"),
+                "expected 101 Switching Protocols, got: {hdr}"
+            );
+            let rest = buf.split_off(header_end);
+            Self { stream, buf: rest }
+        }
+
+        async fn send_text(&mut self, text: &str) {
+            let payload = text.as_bytes();
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut frame = Vec::with_capacity(payload.len() + 14);
+            frame.push(0x81); // FIN + Text
+            if payload.len() < 126 {
+                frame.push(0x80 | (payload.len() as u8));
+            } else if payload.len() <= u16::MAX as usize {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i & 3]);
+            }
+            self.stream.write_all(&frame).await.unwrap();
+        }
+
+        async fn read_exact_buffered(&mut self, n: usize) -> Vec<u8> {
+            let mut tmp = [0u8; 8192];
+            while self.buf.len() < n {
+                let got = self.stream.read(&mut tmp).await.unwrap();
+                assert!(got > 0, "unexpected EOF reading WS frame");
+                self.buf.extend_from_slice(&tmp[..got]);
+            }
+            let rest = self.buf.split_off(n);
+            std::mem::replace(&mut self.buf, rest)
+        }
+
+        async fn recv_json(&mut self) -> serde_json::Value {
+            loop {
+                let hdr = self.read_exact_buffered(2).await;
+                let opcode = hdr[0] & 0x0f;
+                let masked = (hdr[1] & 0x80) != 0;
+                let mut len = (hdr[1] & 0x7f) as usize;
+                if len == 126 {
+                    let ext = self.read_exact_buffered(2).await;
+                    len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                } else if len == 127 {
+                    let ext = self.read_exact_buffered(8).await;
+                    len = u64::from_be_bytes([
+                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                    ]) as usize;
+                }
+                let mask = if masked {
+                    let m = self.read_exact_buffered(4).await;
+                    Some([m[0], m[1], m[2], m[3]])
+                } else {
+                    None
+                };
+                let mut payload = self.read_exact_buffered(len).await;
+                if let Some(m) = mask {
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= m[i & 3];
+                    }
+                }
+                if opcode == 0x1 {
+                    return serde_json::from_slice(&payload).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn spawn_test_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join(format!("cgs-thor-ws-test-{}", std::process::id())),
+        );
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn ws_live_stream_projection_round_trip_and_adaptive_resolution() {
+        let (addr, server) = spawn_test_server().await;
+        let mut ws = TestWsClient::connect(addr, "/ws/live").await;
+
+        let hello = ws.recv_json().await;
+        assert_eq!(hello["method"], "connected");
+        assert_eq!(
+            hello["params"]["state"]["capabilities"]["live_projection_stream_supported"],
+            true
+        );
+        assert_eq!(
+            hello["params"]["state"]["capabilities"]["max_live_projection_resolution"],
+            MAX_LIVE_PROJECTION_PIX
+        );
+
+        // 1. Interactive drag frame -> defaults to 128x128
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "stream_projection",
+                "params": {
+                    "seq": 1,
+                    "az_deg": 45.0,
+                    "el_deg": 25.0,
+                    "roll_deg": 10.0,
+                    "zoom": 1.25,
+                    "field": "nH",
+                    "weight": "mass",
+                    "mode": "projection",
+                    "interactive": true,
+                    "colormap": "viridis",
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let resp = ws.recv_json().await;
+        assert_eq!(resp["id"], 101);
+        assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+        let res = &resp["result"];
+        assert_eq!(res["status"], "ok");
+        assert_eq!(res["seq"], 1);
+        assert_eq!(res["width"], DEFAULT_INTERACTIVE_RES);
+        assert_eq!(res["height"], DEFAULT_INTERACTIVE_RES);
+        assert_eq!(res["interactive"], true);
+        assert_eq!(res["mode"], "column");
+        assert_eq!(res["colormap"], "viridis");
+        assert!(res["elapsed_ms"].as_f64().unwrap() >= 0.0);
+        assert!(res["vmax"].as_f64().unwrap() >= res["vmin"].as_f64().unwrap());
+        let rgba = decode_base64(res["rgba_u8_b64"].as_str().unwrap());
+        assert_eq!(rgba.len(), DEFAULT_INTERACTIVE_RES * DEFAULT_INTERACTIVE_RES * 4);
+
+        // 2. Settled refinement via `render_live_frame` alias -> defaults to 256x256
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "render_live_frame",
+                "params": {
+                    "seq": 2,
+                    "az_deg": 60.0,
+                    "el_deg": 15.0,
+                    "roll_deg": 0.0,
+                    "field": "T",
+                    "weight": "mass",
+                    "mode": "slice",
+                    "interactive": false,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let resp2 = ws.recv_json().await;
+        assert_eq!(resp2["id"], 102);
+        assert!(resp2.get("error").is_none(), "unexpected error: {resp2}");
+        assert_eq!(resp2["result"]["seq"], 2);
+        assert_eq!(resp2["result"]["width"], DEFAULT_SETTLED_RES);
+        assert_eq!(resp2["result"]["height"], DEFAULT_SETTLED_RES);
+        assert_eq!(resp2["result"]["mode"], "slice");
+        let rgba2 = decode_base64(resp2["result"]["rgba_u8_b64"].as_str().unwrap());
+        assert_eq!(rgba2.len(), DEFAULT_SETTLED_RES * DEFAULT_SETTLED_RES * 4);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_live_latest_wins_coalescing_and_out_of_order_supersede() {
+        let (addr, server) = spawn_test_server().await;
+        let mut ws = TestWsClient::connect(addr, "/ws/live").await;
+        let _hello = ws.recv_json().await;
+
+        // Fire a rapid burst of 6 camera drag frames without awaiting replies
+        for seq in 10u64..=15 {
+            ws.send_text(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": seq,
+                    "method": "stream_projection",
+                    "params": {
+                        "seq": seq,
+                        "az_deg": (seq as f64) * 12.0,
+                        "el_deg": 20.0,
+                        "field": "nH",
+                        "mode": "max_ip",
+                        "resolution": 256,
+                        "demo_scale": "cgm"
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+        }
+
+        let mut replies = Vec::new();
+        for _ in 0..6 {
+            replies.push(ws.recv_json().await);
+        }
+
+        // The newest frame (seq=15) MUST succeed; stale intermediate frames get Superseded (-32001)
+        let final_reply = replies
+            .iter()
+            .find(|r| r["id"] == 15)
+            .expect("expected reply for seq=15");
+        assert!(
+            final_reply.get("error").is_none(),
+            "newest frame seq=15 should succeed: {final_reply}"
+        );
+        assert_eq!(final_reply["result"]["seq"], 15);
+        assert_eq!(final_reply["result"]["mode"], "maxip");
+
+        let superseded_count = replies
+            .iter()
+            .filter(|r| {
+                r.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_i64())
+                    == Some(RPC_ERR_SUPERSEDED as i64)
+            })
+            .count();
+        assert!(
+            superseded_count >= 1,
+            "expected at least one superseded frame in rapid burst, got replies: {replies:?}"
+        );
+
+        // Out-of-order stale request (seq=12 <= 15) MUST be rejected immediately with Superseded
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "stream_projection",
+                "params": {
+                    "seq": 12,
+                    "az_deg": 0.0,
+                    "el_deg": 0.0,
+                    "field": "nH",
+                    "resolution": 32,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let stale = ws.recv_json().await;
+        assert_eq!(stale["id"], 999);
+        assert_eq!(stale["error"]["code"], RPC_ERR_SUPERSEDED);
+        assert_eq!(stale["error"]["message"], "Superseded");
+        assert_eq!(stale["error"]["data"]["current_sequence"], 15);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_projection_rejects_bad_parameters_and_dos_resolutions() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-thor-bad-params-test"),
+        );
+
+        let bad_cases = [
+            // Resolution above MAX_LIVE_PROJECTION_PIX (512) -> DoS guard
+            serde_json::json!({ "resolution": 1024, "field": "nH", "demo_scale": "cgm" }),
+            // Resolution below MIN_LIVE_PROJECTION_PIX (16)
+            serde_json::json!({ "resolution": 8, "field": "nH", "demo_scale": "cgm" }),
+            // Unknown field
+            serde_json::json!({ "resolution": 32, "field": "unobtainium", "demo_scale": "cgm" }),
+            // Unknown weight
+            serde_json::json!({ "resolution": 32, "field": "T", "weight": "magic", "mode": "weighted", "demo_scale": "cgm" }),
+            // Column mode on intensive field T
+            serde_json::json!({ "resolution": 32, "field": "T", "mode": "column", "demo_scale": "cgm" }),
+            // Unknown mode
+            serde_json::json!({ "resolution": 32, "field": "nH", "mode": "raytrace_99", "demo_scale": "cgm" }),
+            // Negative zoom
+            serde_json::json!({ "resolution": 32, "field": "nH", "zoom": -2.0, "demo_scale": "cgm" }),
+            // Inverted vmin > vmax
+            serde_json::json!({ "resolution": 32, "field": "nH", "vmin": 22.0, "vmax": 18.0, "demo_scale": "cgm" }),
+        ];
+
+        for (idx, params) in bad_cases.into_iter().enumerate() {
+            let msg = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "stream_projection",
+                "params": params,
+            })
+            .to_string();
+            let raw = dispatch_jsonrpc_message(&state, &msg).await.unwrap();
+            let resp: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                resp["error"]["code"], RPC_ERR_INVALID_PARAMS,
+                "case {idx} should fail with INVALID_PARAMS, got: {resp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_projection_matches_http_maps_render_physically() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-thor-consistency-test"),
+        );
+
+        for (field, weight, method, view) in [
+            ("nH", "mass", "column", "edge"),
+            ("T", "mass", "weighted", "face"),
+        ] {
+            // 1. HTTP POST /api/maps/render
+            let http_body = serde_json::json!({
+                "field": field,
+                "weight": weight,
+                "method": method,
+                "view": view,
+                "n_pix": 64,
+                "demo_scale": "cgm",
+            });
+            let http_resp = build_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/maps/render")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(http_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(http_resp.status(), StatusCode::OK);
+            let http_bytes = http_resp.into_body().collect().await.unwrap().to_bytes();
+            let http_map: serde_json::Value = serde_json::from_slice(&http_bytes).unwrap();
+
+            // 2. Live RPC stream_projection with include_values=true
+            let rpc_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "stream_projection",
+                "params": {
+                    "field": field,
+                    "weight": weight,
+                    "mode": method,
+                    "view": view,
+                    "resolution": 64,
+                    "include_values": true,
+                    "demo_scale": "cgm",
+                }
+            })
+            .to_string();
+            let rpc_raw = dispatch_jsonrpc_message(&state, &rpc_req).await.unwrap();
+            let rpc_resp: serde_json::Value = serde_json::from_str(&rpc_raw).unwrap();
+            assert!(rpc_resp.get("error").is_none(), "rpc error: {rpc_resp}");
+            let live = &rpc_resp["result"];
+
+            assert_eq!(live["width"], http_map["width"]);
+            assert_eq!(live["height"], http_map["height"]);
+            assert_eq!(live["unit"], http_map["unit"]);
+            assert_eq!(live["log"], http_map["log"]);
+            assert!((live["min"].as_f64().unwrap() - http_map["min"].as_f64().unwrap()).abs() < 1e-6);
+            assert!((live["max"].as_f64().unwrap() - http_map["max"].as_f64().unwrap()).abs() < 1e-6);
+            assert!((live["p5"].as_f64().unwrap() - http_map["p5"].as_f64().unwrap()).abs() < 1e-6);
+            assert!((live["p99"].as_f64().unwrap() - http_map["p99"].as_f64().unwrap()).abs() < 1e-6);
+
+            let live_vals = decode_f32_le_b64(live["values_f32_b64"].as_str().unwrap());
+            let http_vals = http_map["values"].as_array().unwrap();
+            assert_eq!(live_vals.len(), http_vals.len());
+            for (i, (lv, hv)) in live_vals.iter().zip(http_vals.iter()).enumerate() {
+                match hv.as_f64() {
+                    None => assert!(lv.is_nan(), "pixel {i} expected NaN, got {lv}"),
+                    Some(h) => {
+                        assert!(
+                            (f64::from(*lv) - h).abs() < 1e-4,
+                            "pixel {i} mismatch for {field}/{method}: live={lv}, http={h}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_live_u64_max_seq_no_overflow_and_disconnect_aborts_parked_render() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join(format!("cgs-thor-maxseq-test-{}", std::process::id())),
+        );
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut ws = TestWsClient::connect(addr, "/ws/live").await;
+        let _hello = ws.recv_json().await;
+
+        // 1. Client sends seq == u64::MAX -> must NOT collide with disconnect cancellation
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "stream_projection",
+                "params": {
+                    "seq": u64::MAX,
+                    "az_deg": 20.0,
+                    "el_deg": 10.0,
+                    "field": "nH",
+                    "resolution": 32,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let resp_max = ws.recv_json().await;
+        assert_eq!(resp_max["id"], 1);
+        assert!(resp_max.get("error").is_none(), "u64::MAX failed: {resp_max}");
+        assert_eq!(resp_max["result"]["seq"].as_u64(), Some(u64::MAX));
+
+        // 2. Follow-up request with omitted seq -> must NOT overflow or false-supersede
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "stream_projection",
+                "params": {
+                    "az_deg": 35.0,
+                    "el_deg": 15.0,
+                    "field": "nH",
+                    "resolution": 32,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let resp_omitted = ws.recv_json().await;
+        assert_eq!(resp_omitted["id"], 2);
+        assert!(
+            resp_omitted.get("error").is_none(),
+            "omitted seq after u64::MAX failed: {resp_omitted}"
+        );
+        assert_eq!(resp_omitted["result"]["status"], "ok");
+        assert_eq!(resp_omitted["result"]["seq"].as_u64(), Some(2));
+
+        // 3. Saturate all render semaphore permits, send a request (parks on acquire_owned),
+        //    then disconnect the client and verify immediate cleanup & task abort.
+        let held_permits = state
+            .live_rpc
+            .render_semaphore
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_LIVE_RENDERS as u32)
+            .await
+            .unwrap();
+        assert_eq!(state.live_rpc.render_semaphore.available_permits(), 0);
+
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "stream_projection",
+                "params": {
+                    "az_deg": 50.0,
+                    "el_deg": 20.0,
+                    "field": "nH",
+                    "resolution": 64,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        // Let the server receive the message and park the spawned task on the semaphore
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(state.live_rpc.connected_count(), 1);
+
+        // Disconnect client while render task is parked on semaphore
+        drop(ws);
+
+        // Wait briefly for handle_ws_live to observe EOF, drop StreamCancelGuard, and abort the parked task
+        let mut disconnected = false;
+        for _ in 0..40 {
+            if state.live_rpc.connected_count() == 0 {
+                disconnected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(disconnected, "expected WS handler to exit on disconnect");
+
+        // Releasing held permits should restore all permits immediately (no leaked/running aborted task)
+        drop(held_permits);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            state.live_rpc.render_semaphore.available_permits(),
+            MAX_CONCURRENT_LIVE_RENDERS
+        );
+
+        server.abort();
+    }
 }
