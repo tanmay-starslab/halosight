@@ -2935,12 +2935,22 @@ export class TngApiTab {
         return;
       }
 
+      this.updateActiveArchiveStatus(job);
       this.scheduleArchivePoll(job.job_id, epoch);
     } catch (err) {
       if (epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
       this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
     }
+  }
+
+  private updateActiveArchiveStatus(job: TngArchiveDownloadJob): void {
+    this.setSalsaStatus(
+      job.status === 'pending'
+        ? 'Queued HDF5 archive download...'
+        : 'Downloading HDF5 archive...',
+      'loading',
+    );
   }
 
   private scheduleArchivePoll(jobId: string, epoch: number): void {
@@ -2966,6 +2976,7 @@ export class TngApiTab {
         return;
       }
 
+      this.updateActiveArchiveStatus(job);
       this.scheduleArchivePoll(jobId, epoch);
     } catch (err) {
       if (epoch !== this.archivePollEpoch) return;

@@ -740,15 +740,35 @@ export function parseContentDispositionFilename(
   fallback: string,
 ): string {
   if (!headerValue) return fallback;
-  const quoted = headerValue.match(/filename="([^"]+)"/i);
-  if (quoted && quoted[1]?.trim()) {
-    return quoted[1].trim();
+
+  let raw: string | undefined;
+  const quoted = headerValue.match(/filename="([^"]*)"/i);
+  if (quoted) {
+    raw = quoted[1];
+  } else {
+    const bare = headerValue.match(/filename=([^;\s]+)/i);
+    if (bare) {
+      raw = bare[1].replace(/^["']|["']$/g, '');
+    }
   }
-  const bare = headerValue.match(/filename=([^;\s]+)/i);
-  if (bare && bare[1]?.trim()) {
-    return bare[1].trim().replace(/^["']|["']$/g, '');
+  if (!raw) return fallback;
+
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+
+  // Strip directory prefixes (POSIX and Windows separators).
+  const basename = trimmed.split(/[/\\]/).pop() ?? '';
+  // Remove ASCII control characters, unsafe filesystem characters, `..` runs, and leading dots.
+  const sanitized = basename
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '');
+
+  if (!sanitized || sanitized === '.' || sanitized === '..') {
+    return fallback;
   }
-  return fallback;
+  return sanitized;
 }
 
 export async function exportTngSightlines(

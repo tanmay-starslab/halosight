@@ -574,6 +574,40 @@ describe('Phase 4 archive download polling and sightline export helpers', () => 
     assert.match(failed.summaryText, /Upstream 502/);
   });
 
+  it('sanitizes Content-Disposition filenames and falls back on empty or unsafe values', () => {
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="tng_salsa_sightlines_TNG50-1_z0.0.csv"', 'fallback.csv'),
+      'tng_salsa_sightlines_TNG50-1_z0.0.csv',
+    );
+    assert.equal(parseContentDispositionFilename(null, 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename=""', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="   "', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="../../etc/passwd"', 'fallback.csv'), 'passwd');
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="dir\\evil\r\n.csv"', 'fallback.csv'),
+      'evil.csv',
+    );
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename=".hidden.csv"', 'fallback.csv'),
+      'hidden.csv',
+    );
+    assert.equal(parseContentDispositionFilename('attachment; filename=".."', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="..."', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="dir/"', 'fallback.csv'), 'fallback.csv');
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="bad<>:|?*.csv"', 'fallback.csv'),
+      'bad.csv',
+    );
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="<>:|?*"', 'fallback.csv'),
+      'fallback.csv',
+    );
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="foo..bar.csv"', 'fallback.csv'),
+      'foo.bar.csv',
+    );
+  });
+
   it('exports sightlines as CSV and JSON with Content-Disposition filename parsing and error handling', async () => {
     assert.equal(
       parseContentDispositionFilename('attachment; filename="tng_salsa_sightlines_TNG50-1_z0.0.csv"', 'fallback.csv'),
