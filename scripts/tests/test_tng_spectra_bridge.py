@@ -30,6 +30,8 @@ def _write_synthetic_salsa_spectra_h5(
     path: Path,
     *,
     ray_pos: np.ndarray,
+    ray_dir: np.ndarray | None = None,
+    ray_total_dl: np.ndarray | float | None = None,
     redshift: float = 0.7,
     snapshot: int = 59,
     sim_name: str = "TNG50-1",
@@ -84,14 +86,26 @@ def _write_synthetic_salsa_spectra_h5(
             f.create_dataset("v90_MgII_2803", data=v90_2803)
 
         f.create_dataset("ray_pos", data=ray_pos.astype(np.float32))
-        f.create_dataset("ray_dir", data=np.array([0.0, 0.0, 1.0], dtype=np.float64))
-        f.create_dataset("ray_total_dl", data=np.float64(box_size))
+        dir_data = (
+            np.asarray(ray_dir, dtype=np.float64)
+            if ray_dir is not None
+            else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        )
+        dl_data = (
+            np.asarray(ray_total_dl, dtype=np.float64)
+            if ray_total_dl is not None
+            else np.float64(box_size)
+        )
+        f.create_dataset("ray_dir", data=dir_data)
+        f.create_dataset("ray_total_dl", data=dl_data)
 
 
 def _write_synthetic_integral_h5(
     path: Path,
     *,
     ray_pos: np.ndarray,
+    ray_dir: np.ndarray | None = None,
+    ray_total_dl: np.ndarray | float | None = None,
     field: str = "dm",
     redshift: float = 0.5,
     snapshot: int = 67,
@@ -109,8 +123,18 @@ def _write_synthetic_integral_h5(
             f.attrs["units"] = "rad m^-2"
         f.create_dataset("result", data=values)
         f.create_dataset("ray_pos", data=ray_pos.astype(np.float32))
-        f.create_dataset("ray_dir", data=np.array([0.0, 0.0, 1.0], dtype=np.float64))
-        f.create_dataset("ray_total_dl", data=np.float64(box_size))
+        dir_data = (
+            np.asarray(ray_dir, dtype=np.float64)
+            if ray_dir is not None
+            else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        )
+        dl_data = (
+            np.asarray(ray_total_dl, dtype=np.float64)
+            if ray_total_dl is not None
+            else np.float64(box_size)
+        )
+        f.create_dataset("ray_dir", data=dir_data)
+        f.create_dataset("ray_total_dl", data=dl_data)
 
 
 def test_inspect_and_extract_with_n_and_v90(tmp_path: Path) -> None:
@@ -360,4 +384,385 @@ def test_nan_and_inf_entries_are_sanitized_to_strict_json(tmp_path: Path) -> Non
     assert m_mg["ew_obs_a"] is None
     assert m_mg["n_cm2"] is None
     assert m_mg["v90_kms"] is None
+
+
+def test_non_parallel_per_ray_dir_and_total_dl_spectra(tmp_path: Path) -> None:
+    """Verify per-ray 2D ray_dir (N, 3) and 1D ray_total_dl (N,) for inspect, match_subhalo, and extract."""
+    h5_path = tmp_path / "abs_spectra_TNG50-1_z0.5_n2000d2-rndfullbox_DESI_MgII.hdf5"
+    redshift = 0.5
+    box_size = 35_000.0
+    scale = 1.0 / ((1.0 + redshift) * TNG_H)
+    cutout_half_kpc = 250.0
+
+    # Subhalo at (10000, 10000, 10000) ckpc/h:
+    # - Ray 0: along +z, offset +500 in x -> b = 500 * scale (~492 kpc) -> excluded (> 100 kpc)
+    # - Ray 1: along +x, starts at x=9850, dl=300 ckpc/h (traverses x=10000), offset +20 in y -> b = 20 * scale -> matched
+    # - Ray 2: along +y (unnormalized [0, 3, 0]), starts at y=5000, dl=10000 (traverses y=10000), offset +40 in z -> b = 40 * scale -> matched
+    # - Ray 3: along (1, 1, 0), starts at (9000, 9000, 10500), dl=5000 -> perp = (0, 0, 500) -> b = 500 * scale -> excluded!
+    #   (Would be a false positive if ray 0's +z direction were wrongly broadcast.)
+    ray_pos = np.array(
+        [
+            [10_500.0, 10_000.0, 0.0],
+            [9_850.0, 10_020.0, 10_000.0],
+            [10_000.0, 5_000.0, 10_040.0],
+            [9_000.0, 9_000.0, 10_500.0],
+        ],
+        dtype=np.float32,
+    )
+    ray_dir = np.array(
+        [
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    ray_total_dl = np.array([35_000.0, 300.0, 10_000.0, 5_000.0], dtype=np.float64)
+
+    _write_synthetic_salsa_spectra_h5(
+        h5_path,
+        ray_pos=ray_pos,
+        ray_dir=ray_dir,
+        ray_total_dl=ray_total_dl,
+        redshift=redshift,
+        snapshot=67,
+        box_size=box_size,
+    )
+
+    # --inspect must NOT collapse non-uniform per-ray metadata to ray 0
+    insp = json.loads(_run_bridge("--inspect", str(h5_path)).stdout)
+    assert insp["ray_dir"] is None
+    assert insp["ray_dir_per_ray"] is True
+    assert insp["ray_total_dl"] is None
+    assert insp["ray_total_dl_per_ray"] is True
+
+    matched = json.loads(
+        _run_bridge(
+            "--match-subhalo",
+            str(h5_path),
+            "--pos",
+            "10000,10000,10000",
+            "--box-size",
+            str(box_size),
+            "--max-b-kpc",
+            "100",
+            "--cutout-half-kpc",
+            str(cutout_half_kpc),
+        ).stdout
+    )
+    assert matched["total_candidates"] == 2
+    matches = matched["matches"]
+    assert [m["ray_index"] for m in matches] == [1, 2]
+
+    # Ray 1: +x direction, short dl=300 ckpc/h centered on subhalo -> half_len = 0.5 * 300 * scale < 250
+    m1 = matches[0]
+    expected_b1 = 20.0 * scale
+    expected_half1 = 0.5 * 300.0 * scale
+    assert math.isclose(m1["b_kpc"], expected_b1, rel_tol=1e-5)
+    assert math.isclose(m1["azimuth_deg"], 0.0, abs_tol=1e-6)
+    assert np.allclose(m1["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+    assert math.isclose(m1["ray_total_dl"], 300.0, rel_tol=1e-9)
+    assert np.allclose(m1["p0_kpc"], [-expected_half1, expected_b1, 0.0], atol=1e-4)
+    assert np.allclose(m1["p1_kpc"], [expected_half1, expected_b1, 0.0], atol=1e-4)
+
+    # Ray 2: normalized +y direction, dl=10000 -> half_len clipped to 250 kpc; +z offset -> 270 deg in sky plane
+    m2 = matches[1]
+    expected_b2 = 40.0 * scale
+    assert math.isclose(m2["b_kpc"], expected_b2, rel_tol=1e-5)
+    assert math.isclose(m2["azimuth_deg"], 270.0, abs_tol=1e-6)
+    assert np.allclose(m2["ray_dir"], [0.0, 1.0, 0.0], atol=1e-9)
+    assert math.isclose(m2["ray_total_dl"], 10_000.0, rel_tol=1e-9)
+    assert np.allclose(m2["p0_kpc"], [0.0, -cutout_half_kpc, expected_b2], atol=1e-4)
+    assert np.allclose(m2["p1_kpc"], [0.0, cutout_half_kpc, expected_b2], atol=1e-4)
+
+    # Single-ray extraction for index > 0 must return each ray's own direction & length
+    ext1 = json.loads(_run_bridge("--extract", str(h5_path), "--index", "1").stdout)
+    assert np.allclose(ext1["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+    assert math.isclose(ext1["ray_total_dl"], 300.0, rel_tol=1e-9)
+
+    ext2 = json.loads(_run_bridge("--extract", str(h5_path), "--index", "2").stdout)
+    assert np.allclose(ext2["ray_dir"], [0.0, 1.0, 0.0], atol=1e-9)
+    assert math.isclose(ext2["ray_total_dl"], 10_000.0, rel_tol=1e-9)
+
+    ext3 = json.loads(_run_bridge("--extract", str(h5_path), "--index", "3").stdout)
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    assert np.allclose(ext3["ray_dir"], [inv_sqrt2, inv_sqrt2, 0.0], atol=1e-9)
+    assert math.isclose(ext3["ray_total_dl"], 5_000.0, rel_tol=1e-9)
+
+
+def test_non_parallel_per_ray_dir_and_total_dl_los_integral(tmp_path: Path) -> None:
+    """Verify per-ray ray_dir and ray_total_dl work identically for LOS integral (dm/frm) files."""
+    h5_path = tmp_path / "integral_TNG50-1_z0.5_n2000d2-rndfullbox_dm.hdf5"
+    redshift = 0.5
+    scale = 1.0 / ((1.0 + redshift) * TNG_H)
+    ray_pos = np.array(
+        [
+            [10_500.0, 10_000.0, 0.0],
+            [9_900.0, 10_015.0, 10_000.0],
+        ],
+        dtype=np.float32,
+    )
+    ray_dir = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    ray_total_dl = np.array([35_000.0, 200.0], dtype=np.float64)
+
+    _write_synthetic_integral_h5(
+        h5_path,
+        ray_pos=ray_pos,
+        ray_dir=ray_dir,
+        ray_total_dl=ray_total_dl,
+        field="dm",
+        redshift=redshift,
+    )
+
+    insp = json.loads(_run_bridge("--inspect", str(h5_path)).stdout)
+    assert insp["ray_dir"] is None
+    assert insp["ray_dir_per_ray"] is True
+    assert insp["ray_total_dl"] is None
+    assert insp["ray_total_dl_per_ray"] is True
+
+    matched = json.loads(
+        _run_bridge(
+            "--match-subhalo",
+            str(h5_path),
+            "--pos",
+            "10000,10000,10000",
+            "--max-b-kpc",
+            "100",
+            "--cutout-half-kpc",
+            "250",
+        ).stdout
+    )
+    assert [m["ray_index"] for m in matched["matches"]] == [1]
+    m1 = matched["matches"][0]
+    assert math.isclose(m1["b_kpc"], 15.0 * scale, rel_tol=1e-5)
+    assert np.allclose(m1["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+    assert math.isclose(m1["ray_total_dl"], 200.0, rel_tol=1e-9)
+    half1 = 0.5 * 200.0 * scale
+    assert np.allclose(m1["p0_kpc"], [-half1, 15.0 * scale, 0.0], atol=1e-4)
+    assert np.allclose(m1["p1_kpc"], [half1, 15.0 * scale, 0.0], atol=1e-4)
+
+    ext1 = json.loads(_run_bridge("--extract", str(h5_path), "--index", "1").stdout)
+    assert np.allclose(ext1["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+    assert math.isclose(ext1["ray_total_dl"], 200.0, rel_tol=1e-9)
+
+
+def test_shared_single_row_ray_dir_and_1d_single_dl_broadcast(tmp_path: Path) -> None:
+    """Verify (1, 3) ray_dir and (1,) ray_total_dl broadcast gracefully across all N rays."""
+    h5_path = tmp_path / "shared_1row.hdf5"
+    ray_pos = np.array(
+        [
+            [4_000.0, 10_000.0, 10_000.0],
+            [4_000.0, 10_010.0, 10_000.0],
+            [4_000.0, 10_020.0, 10_000.0],
+        ],
+        dtype=np.float32,
+    )
+    _write_synthetic_salsa_spectra_h5(
+        h5_path,
+        ray_pos=ray_pos,
+        ray_dir=np.array([[2.0, 0.0, 0.0]], dtype=np.float64),
+        ray_total_dl=np.array([12_000.0], dtype=np.float64),
+        redshift=0.0,
+    )
+
+    insp = json.loads(_run_bridge("--inspect", str(h5_path)).stdout)
+    assert np.allclose(insp["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+    assert insp["ray_dir_per_ray"] is False
+    assert math.isclose(insp["ray_total_dl"], 12_000.0, rel_tol=1e-9)
+    assert insp["ray_total_dl_per_ray"] is False
+
+    matched = json.loads(
+        _run_bridge(
+            "--match-subhalo",
+            str(h5_path),
+            "--pos",
+            "10000,10000,10000",
+            "--max-b-kpc",
+            "100",
+        ).stdout
+    )
+    assert [m["ray_index"] for m in matched["matches"]] == [0, 1, 2]
+    for m in matched["matches"]:
+        assert np.allclose(m["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+        assert math.isclose(m["ray_total_dl"], 12_000.0, rel_tol=1e-9)
+
+    ext2 = json.loads(_run_bridge("--extract", str(h5_path), "--index", "2").stdout)
+    assert np.allclose(ext2["ray_dir"], [1.0, 0.0, 0.0], atol=1e-9)
+    assert math.isclose(ext2["ray_total_dl"], 12_000.0, rel_tol=1e-9)
+
+
+def test_finite_segment_excludes_distant_short_ray_and_clips_asymmetric_endpoints(
+    tmp_path: Path,
+) -> None:
+    """Short segments stopping far from subhalo must be excluded; matched segments clip to actual bounds."""
+    h5_path = tmp_path / "abs_spectra_TNG50-1_z0.5_n50d2-rndzoomhalos_DESI_MgII.hdf5"
+    redshift = 0.5
+    box_size = 35_000.0
+    scale = 1.0 / ((1.0 + redshift) * TNG_H)
+    cutout_half_kpc = 250.0
+
+    # Subhalo at (10000, 10000, 10000):
+    # - Ray 0: starts at x=0 along +x with dl=300 (ends at x=300, 9700 ckpc/h short of subhalo) -> EXCLUDED
+    # - Ray 1: starts at x=9950 along +x with dl=500 (ends at x=10450), offset +20 in y -> MATCHED,
+    #          with p0 clipped to actual ray start (-50*scale) and p1 clipped to +cutout_half_kpc (+250)
+    ray_pos = np.array(
+        [
+            [0.0, 10_020.0, 10_000.0],
+            [9_950.0, 10_020.0, 10_000.0],
+        ],
+        dtype=np.float32,
+    )
+    ray_dir = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    ray_total_dl = np.array([300.0, 500.0], dtype=np.float64)
+    _write_synthetic_salsa_spectra_h5(
+        h5_path,
+        ray_pos=ray_pos,
+        ray_dir=ray_dir,
+        ray_total_dl=ray_total_dl,
+        redshift=redshift,
+        snapshot=67,
+        box_size=box_size,
+    )
+
+    matched = json.loads(
+        _run_bridge(
+            "--match-subhalo",
+            str(h5_path),
+            "--pos",
+            "10000,10000,10000",
+            "--box-size",
+            str(box_size),
+            "--max-b-kpc",
+            "100",
+            "--cutout-half-kpc",
+            str(cutout_half_kpc),
+        ).stdout
+    )
+    assert matched["total_candidates"] == 1
+    assert [m["ray_index"] for m in matched["matches"]] == [1]
+    m = matched["matches"][0]
+    assert math.isclose(m["b_kpc"], 20.0 * scale, rel_tol=1e-5)
+    assert np.allclose(m["p0_kpc"], [-50.0 * scale, 20.0 * scale, 0.0], atol=1e-4)
+    assert np.allclose(m["p1_kpc"], [cutout_half_kpc, 20.0 * scale, 0.0], atol=1e-4)
+
+
+def test_sky_plane_azimuth_distinct_for_non_z_rays(tmp_path: Path) -> None:
+    """Azimuth must span [0, 360) in the sky plane perpendicular to d_hat for +x, +y, and +z rays."""
+    h5_path = tmp_path / "azimuth_non_z.hdf5"
+    box_size = 35_000.0
+    sub = [10_000.0, 10_000.0, 10_000.0]
+
+    # 4 +x rays around subhalo (+y, +z, -y, -z) -> 0, 90, 180, 270 deg
+    # 4 +y rays around subhalo (+x, -z, -x, +z) -> 0, 90, 180, 270 deg
+    # 2 +z rays around subhalo (+x, +y) -> 0, 90 deg (preserves +z convention)
+    ray_pos = np.array(
+        [
+            [0.0, 10_010.0, 10_000.0],
+            [0.0, 10_000.0, 10_011.0],
+            [0.0, 9_988.0, 10_000.0],
+            [0.0, 10_000.0, 9_987.0],
+            [10_014.0, 0.0, 10_000.0],
+            [10_000.0, 0.0, 9_985.0],
+            [9_984.0, 0.0, 10_000.0],
+            [10_000.0, 0.0, 10_017.0],
+            [10_018.0, 10_000.0, 0.0],
+            [10_000.0, 10_019.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    ray_dir = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    ray_total_dl = np.full(10, box_size, dtype=np.float64)
+    _write_synthetic_salsa_spectra_h5(
+        h5_path,
+        ray_pos=ray_pos,
+        ray_dir=ray_dir,
+        ray_total_dl=ray_total_dl,
+        redshift=0.0,
+        box_size=box_size,
+    )
+
+    matched = json.loads(
+        _run_bridge(
+            "--match-subhalo",
+            str(h5_path),
+            "--pos",
+            f"{sub[0]},{sub[1]},{sub[2]}",
+            "--box-size",
+            str(box_size),
+            "--max-b-kpc",
+            "100",
+            "--limit",
+            "20",
+        ).stdout
+    )
+    by_idx = {m["ray_index"]: m["azimuth_deg"] for m in matched["matches"]}
+    expected = {
+        0: 0.0,
+        1: 90.0,
+        2: 180.0,
+        3: 270.0,
+        4: 0.0,
+        5: 90.0,
+        6: 180.0,
+        7: 270.0,
+        8: 0.0,
+        9: 90.0,
+    }
+    assert set(by_idx.keys()) == set(expected.keys())
+    for idx, exp_deg in expected.items():
+        assert math.isclose(by_idx[idx], exp_deg, abs_tol=1e-5), (idx, by_idx[idx], exp_deg)
+
+
+def test_oblique_fullbox_ray_periodic_image_minimization(tmp_path: Path) -> None:
+    """Oblique full-box ray near periodic boundary must minimize distance across periodic images."""
+    h5_path = tmp_path / "oblique_periodic.hdf5"
+    box_size = 35_000.0
+    redshift = 0.0
+    scale = 1.0 / TNG_H
+
+    # d_hat = (1, 1, 0)/sqrt(2), subhalo at (0, 0, 0), ray_pos = (0.49*L, 0.51*L, 0).
+    # Component-wise min-image gives delta = (+0.49*L, -0.49*L, 0) -> b ~ 0.693*L (~35,800 kpc),
+    # whereas periodic image shift (0, +1, 0) gives (+0.49*L, +0.51*L, 0) -> b = 0.01*sqrt(2)*L*scale (~731 kpc).
+    ray_pos = np.array([[0.49 * box_size, 0.51 * box_size, 0.0]], dtype=np.float64)
+    ray_dir = np.array([[1.0, 1.0, 0.0]], dtype=np.float64)
+    ray_total_dl = np.array([box_size], dtype=np.float64)
+    _write_synthetic_salsa_spectra_h5(
+        h5_path,
+        ray_pos=ray_pos,
+        ray_dir=ray_dir,
+        ray_total_dl=ray_total_dl,
+        redshift=redshift,
+        box_size=box_size,
+    )
+
+    expected_b = 0.01 * math.sqrt(2.0) * box_size * scale
+    matched = json.loads(
+        _run_bridge(
+            "--match-subhalo",
+            str(h5_path),
+            "--pos",
+            "0,0,0",
+            "--box-size",
+            str(box_size),
+            "--max-b-kpc",
+            str(expected_b + 50.0),
+        ).stdout
+    )
+    assert matched["total_candidates"] == 1
+    assert math.isclose(matched["matches"][0]["b_kpc"], expected_b, rel_tol=1e-5)
 

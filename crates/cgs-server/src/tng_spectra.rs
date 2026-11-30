@@ -263,6 +263,10 @@ pub struct TngSightlineEntry {
     pub b_kpc: f64,
     pub azimuth_deg: f64,
     pub ray_pos_ckpc_h: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_dir: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_total_dl_ckpc_h: Option<f64>,
     pub cutout_geometry: CutoutRayGeometry,
     pub cached: bool,
     pub lines: BTreeMap<String, SightlineLineMetrics>,
@@ -1042,6 +1046,17 @@ fn validate_sightlines_response_finite(resp: &TngSpectraSightlinesResponse) -> R
             || !s.ray_pos_ckpc_h.iter().all(|v| v.is_finite())
         {
             return Err(format!("Non-finite float in sightline {}", s.ray_index));
+        }
+        if let Some(dir) = s.ray_dir {
+            check_slice_finite(&dir, "sightline.ray_dir")?;
+        }
+        if let Some(dl) = s.ray_total_dl_ckpc_h {
+            if !dl.is_finite() {
+                return Err(format!(
+                    "Non-finite `ray_total_dl_ckpc_h` in sightline {}",
+                    s.ray_index
+                ));
+            }
         }
         check_cutout_geom_finite(&s.cutout_geometry)?;
         for m in s.lines.values() {
@@ -2632,11 +2647,24 @@ async fn compute_tng_spectra_sightlines(
                         Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
                     })
                     .unwrap_or([0.0, 0.0, 0.0]);
+                let ray_dir = item
+                    .get("ray_dir")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 3)
+                    .and_then(|a| {
+                        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+                    })
+                    .filter(|d| d.iter().all(|x| x.is_finite()));
+                let ray_total_dl = item
+                    .get("ray_total_dl")
+                    .or_else(|| item.get("ray_total_dl_ckpc_h"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0);
 
                 let cutout_geometry = temet_ray_to_cutout_rayspec(
                     ray_pos,
-                    [0.0, 0.0, 1.0],
-                    resp_box,
+                    ray_dir.unwrap_or([0.0, 0.0, 1.0]),
+                    ray_total_dl.unwrap_or(resp_box),
                     sub_pos,
                     resp_box,
                     resp_redshift,
@@ -2665,6 +2693,8 @@ async fn compute_tng_spectra_sightlines(
                     b_kpc,
                     azimuth_deg,
                     ray_pos_ckpc_h: ray_pos,
+                    ray_dir: Some(cutout_geometry.ray_spec.direction),
+                    ray_total_dl_ckpc_h: ray_total_dl,
                     cutout_geometry,
                     cached: true,
                     lines,
@@ -2763,6 +2793,8 @@ async fn compute_tng_spectra_sightlines(
                         b_kpc: m.b_kpc,
                         azimuth_deg: m.azimuth_deg,
                         ray_pos_ckpc_h: m.ray_pos_ckpc_h,
+                        ray_dir: Some([0.0, 0.0, 1.0]),
+                        ray_total_dl_ckpc_h: Some(box_size),
                         cutout_geometry,
                         cached,
                         lines,
@@ -3346,6 +3378,17 @@ fn validate_sightline_entries_finite(sightlines: &[TngSightlineEntry]) -> Result
             || !s.ray_pos_ckpc_h.iter().all(|v| v.is_finite())
         {
             return Err(format!("Non-finite float in sightline {}", s.ray_index));
+        }
+        if let Some(dir) = s.ray_dir {
+            check_slice_finite(&dir, "sightline.ray_dir")?;
+        }
+        if let Some(dl) = s.ray_total_dl_ckpc_h {
+            if !dl.is_finite() {
+                return Err(format!(
+                    "Non-finite `ray_total_dl_ckpc_h` in sightline {}",
+                    s.ray_index
+                ));
+            }
         }
         check_cutout_geom_finite(&s.cutout_geometry)?;
         for (ln, m) in &s.lines {
@@ -4315,6 +4358,152 @@ with h5py.File({:?}, "w") as f:
         assert_eq!(be["lines"][0]["line_name"], "OVI_1031");
         assert!((be["lines"][0]["ew_rest_a"].as_f64().unwrap() - 0.4).abs() < 1e-4);
         assert!((be["lines"][0]["dv90_kms"].as_f64().unwrap() - 75.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn test_non_parallel_salsa_per_ray_geometry_sightlines_and_extract() {
+        let python = resolve_python_executable();
+        let has_h5py = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_h5py {
+            if std::env::var("CGS_REQUIRE_H5").ok().as_deref() == Some("1") {
+                panic!("CGS_REQUIRE_H5=1 but h5py/numpy not available in {python}");
+            }
+            return;
+        }
+
+        let (app, cache_dir) = make_test_app("http://127.0.0.1:1/api".to_string());
+        let h5_path = cache_dir
+            .join("abs_spectra_TNG50-1_z0.5_n2000d2-rndfullbox_DESI_MgII.hdf5");
+
+        let py_create = format!(
+            r#"
+import h5py, numpy as np
+with h5py.File({:?}, "w") as f:
+    f.attrs["simName"] = "TNG50-1"
+    f.attrs["redshift"] = 0.5
+    f.attrs["snapshot"] = 67
+    f.attrs["instrument"] = "DESI"
+    f.attrs["lineNames"] = np.array([b"MgII_2796"])
+    f.attrs["count"] = 5
+    f.create_dataset("wave", data=np.array([4194.0, 4194.53, 4195.0], dtype=np.float64))
+    f.create_dataset("flux", data=np.full((5, 3), 0.8, dtype=np.float32))
+    f.create_dataset("tau_MgII_2796", data=np.full((5, 3), 0.22, dtype=np.float32))
+    f.create_dataset("EW_MgII_2796", data=np.array([0.3, 0.45, 0.6, 0.15, 0.25], dtype=np.float32))
+    f.create_dataset("N_MgII_2796", data=np.array([1e13, 2e13, 3e13, 4e13, 5e13], dtype=np.float32))
+    f.create_dataset("v90_MgII_2796", data=np.array([50.0, 60.0, 70.0, 80.0, 90.0], dtype=np.float32))
+    f.create_dataset("ray_pos", data=np.array([
+        [10500.0, 10000.0, 0.0],
+        [9850.0, 10020.0, 10000.0],
+        [10000.0, 5000.0, 10040.0],
+        [9000.0, 9000.0, 10500.0],
+        [0.0, 10020.0, 10000.0],
+    ], dtype=np.float32))
+    f.create_dataset("ray_dir", data=np.array([
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 3.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ], dtype=np.float64))
+    f.create_dataset("ray_total_dl", data=np.array([35000.0, 300.0, 10000.0, 5000.0, 300.0], dtype=np.float64))
+"#,
+            h5_path.display().to_string()
+        );
+        let st = std::process::Command::new(&python)
+            .args(["-c", &py_create])
+            .status()
+            .expect("create non-parallel synthetic HDF5");
+        assert!(st.success());
+
+        let scale = 1.0 / (1.5 * TNG_LITTLE_H);
+
+        // 1. POST /api/tng/spectra/sightlines must preserve per-ray ray_dir and ray_total_dl
+        let sl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/sightlines")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "snap": 67,
+                            "config": "n2000d2-rndfullbox",
+                            "subhalo_pos_ckpc_h": [10000.0, 10000.0, 10000.0],
+                            "max_b_kpc": 100.0,
+                            "cutout_half_extent_kpc": 250.0,
+                            "local_path": h5_path.display().to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st_s, bs) = read_json_body(sl_resp).await;
+        assert_eq!(st_s, StatusCode::OK, "sightlines body: {bs}");
+        assert_eq!(bs["total_matched"], 2);
+
+        // Match 0 -> Ray 1 (+x direction, short dl=300 ckpc/h; Ray 4 starting at x=0 is excluded)
+        let s1 = &bs["sightlines"][0];
+        assert_eq!(s1["ray_index"], 1);
+        assert!((s1["b_kpc"].as_f64().unwrap() - 20.0 * scale).abs() < 1e-4);
+        assert!((s1["azimuth_deg"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert!((s1["cutout_geometry"]["azimuth_deg"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+        assert!((s1["ray_dir"][0].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(s1["ray_dir"][2].as_f64().unwrap().abs() < 1e-9);
+        assert!((s1["ray_total_dl_ckpc_h"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+        assert!((s1["cutout_geometry"]["ray_spec"]["direction"][0].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((s1["cutout_geometry"]["ray_spec"]["length_kpc"].as_f64().unwrap() - 300.0 * scale).abs() < 1e-4);
+
+        // Match 1 -> Ray 2 (normalized +y direction, dl=10000 ckpc/h -> clipped to 500 kpc)
+        let s2 = &bs["sightlines"][1];
+        assert_eq!(s2["ray_index"], 2);
+        assert!((s2["b_kpc"].as_f64().unwrap() - 40.0 * scale).abs() < 1e-4);
+        assert!((s2["azimuth_deg"].as_f64().unwrap() - 270.0).abs() < 1e-4);
+        assert!((s2["cutout_geometry"]["azimuth_deg"].as_f64().unwrap() - 270.0).abs() < 1e-4);
+        assert!((s2["ray_dir"][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((s2["ray_total_dl_ckpc_h"].as_f64().unwrap() - 10000.0).abs() < 1e-9);
+        assert!((s2["cutout_geometry"]["ray_spec"]["direction"][1].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((s2["cutout_geometry"]["ray_spec"]["length_kpc"].as_f64().unwrap() - 500.0).abs() < 1e-4);
+
+        // 2. POST /api/tng/spectra/load-local (action = "extract", index = 1) must preserve ray 1's geometry
+        let ex_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/load-local")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path": h5_path.display().to_string(),
+                            "action": "extract",
+                            "index": 1,
+                            "subhalo_pos_ckpc_h": [10000.0, 10000.0, 10000.0],
+                            "cutout_half_extent_kpc": 250.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st_e, be) = read_json_body(ex_resp).await;
+        assert_eq!(st_e, StatusCode::OK, "extract body: {be}");
+        assert_eq!(be["ray_index"], 1);
+        assert!((be["ray_dir"][0].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!(be["ray_dir"][2].as_f64().unwrap().abs() < 1e-9);
+        assert!((be["ray_total_dl_ckpc_h"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+        assert!((be["cutout_geometry"]["b_kpc"].as_f64().unwrap() - 20.0 * scale).abs() < 1e-4);
+        assert!((be["cutout_geometry"]["ray_spec"]["direction"][0].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        assert!((be["cutout_geometry"]["ray_spec"]["length_kpc"].as_f64().unwrap() - 300.0 * scale).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

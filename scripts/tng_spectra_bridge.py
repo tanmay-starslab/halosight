@@ -96,7 +96,7 @@ def _normalize_dir3(raw_dir: np.ndarray | None) -> np.ndarray:
     if raw_dir is None:
         return np.array([0.0, 0.0, 1.0], dtype=np.float64)
     vec = np.asarray(raw_dir, dtype=np.float64).ravel()
-    if vec.size != 3:
+    if vec.size != 3 or not np.all(np.isfinite(vec)):
         return np.array([0.0, 0.0, 1.0], dtype=np.float64)
     norm = float(np.linalg.norm(vec))
     if not math.isfinite(norm) or norm <= 1e-15:
@@ -104,26 +104,193 @@ def _normalize_dir3(raw_dir: np.ndarray | None) -> np.ndarray:
     return vec / norm
 
 
-def _read_ray_dir(f: h5py.File) -> np.ndarray | None:
+def _read_ray_dir_at(f: h5py.File, index: int) -> np.ndarray | None:
     if "ray_dir" not in f:
         return None
     ds = f["ray_dir"]
     if ds.ndim == 1 and ds.shape[0] == 3:
         return _normalize_dir3(ds[...])
-    if ds.ndim == 2 and ds.shape[0] > 0 and ds.shape[1] == 3:
-        return _normalize_dir3(ds[0, :])
+    if ds.ndim == 2 and ds.shape[1] == 3:
+        if ds.shape[0] == 0:
+            return None
+        if ds.shape[0] == 1:
+            return _normalize_dir3(ds[0, :])
+        if 0 <= index < ds.shape[0]:
+            return _normalize_dir3(ds[index, :])
     return None
 
 
-def _read_ray_total_dl(f: h5py.File) -> float | None:
+def _read_ray_dirs(f: h5py.File, n_rays: int) -> np.ndarray:
+    default = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if n_rays <= 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    if "ray_dir" not in f:
+        return np.broadcast_to(default, (n_rays, 3)).copy()
+    ds = f["ray_dir"]
+    if ds.ndim == 1 and ds.shape[0] == 3:
+        d = _normalize_dir3(ds[...])
+        return np.broadcast_to(d, (n_rays, 3)).copy()
+    if ds.ndim == 2 and ds.shape[1] == 3:
+        if ds.shape[0] == 0:
+            return np.broadcast_to(default, (n_rays, 3)).copy()
+        if ds.shape[0] == 1:
+            d = _normalize_dir3(ds[0, :])
+            return np.broadcast_to(d, (n_rays, 3)).copy()
+        if ds.shape[0] < n_rays:
+            raise ValueError(
+                f"Expected `ray_dir` length {n_rays} (or 1), got {ds.shape[0]}"
+            )
+        raw = np.asarray(ds[:n_rays, :], dtype=np.float64)
+        norms = np.linalg.norm(raw, axis=1)
+        valid = np.all(np.isfinite(raw), axis=1) & np.isfinite(norms) & (norms > 1e-15)
+        out = np.broadcast_to(default, (n_rays, 3)).copy()
+        out[valid] = raw[valid] / norms[valid, None]
+        return out
+    return np.broadcast_to(default, (n_rays, 3)).copy()
+
+
+def _read_ray_dir(f: h5py.File) -> np.ndarray | None:
+    return _read_ray_dir_at(f, 0)
+
+
+def _inspect_ray_dir_summary(f: h5py.File) -> tuple[np.ndarray | None, bool]:
+    """Return `(shared_or_uniform_dir, is_per_ray)` without collapsing non-uniform `(N, 3)` datasets."""
+    if "ray_dir" not in f:
+        return None, False
+    ds = f["ray_dir"]
+    if ds.ndim == 1 and ds.shape[0] == 3:
+        return _normalize_dir3(ds[...]), False
+    if ds.ndim == 2 and ds.shape[1] == 3:
+        if ds.shape[0] == 0:
+            return None, False
+        if ds.shape[0] == 1:
+            return _normalize_dir3(ds[0, :]), False
+        # Multi-row (N, 3) dataset: per-ray metadata.
+        first = _normalize_dir3(ds[0, :])
+        last = _normalize_dir3(ds[-1, :])
+        if not np.allclose(first, last, atol=1e-9, rtol=0.0):
+            return None, True
+        raw = np.asarray(ds[...], dtype=np.float64)
+        norms = np.linalg.norm(raw, axis=1)
+        valid = np.all(np.isfinite(raw), axis=1) & np.isfinite(norms) & (norms > 1e-15)
+        if not np.all(valid):
+            return None, True
+        normed = raw / norms[:, None]
+        if np.allclose(normed, first[None, :], atol=1e-9, rtol=0.0):
+            return first, True
+        return None, True
+    return None, False
+
+
+def _sky_plane_basis(d_hat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Construct a deterministic right-handed orthonormal basis `(e1, e2)` perpendicular to `d_hat`.
+
+    Reduces to `e1 = (+1, 0, 0)`, `e2 = (0, +1, 0)` when `d_hat = (0, 0, +1)` so existing `+z`
+    azimuth conventions are preserved.
+    """
+    d = _normalize_dir3(d_hat)
+    ref = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(d[0])) < 0.9
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    e1 = ref - float(np.dot(ref, d)) * d
+    e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(d, e1)
+    return e1, e2
+
+
+def _sky_plane_azimuth_deg(offset: np.ndarray, d_hat: np.ndarray) -> float:
+    e1, e2 = _sky_plane_basis(d_hat)
+    c1 = float(np.dot(offset, e1))
+    c2 = float(np.dot(offset, e2))
+    deg = float(math.degrees(math.atan2(c2, c1)) % 360.0)
+    if not math.isfinite(deg) or deg >= 360.0:
+        return 0.0
+    return deg
+
+
+def _read_ray_total_dl_at(f: h5py.File, index: int) -> float | None:
+    if "ray_total_dl" not in f:
+        return None
+    ds = f["ray_total_dl"]
+    if ds.ndim == 0:
+        val = float(ds[()])
+        return val if math.isfinite(val) else None
+    if ds.size == 0:
+        return None
+    if ds.size == 1:
+        val = float(np.asarray(ds[...], dtype=np.float64).ravel()[0])
+        return val if math.isfinite(val) else None
+    if ds.ndim == 1:
+        if 0 <= index < ds.shape[0]:
+            val = float(ds[index])
+            return val if math.isfinite(val) else None
+        return None
+    if ds.ndim == 2 and ds.shape[1] == 1:
+        if 0 <= index < ds.shape[0]:
+            val = float(ds[index, 0])
+            return val if math.isfinite(val) else None
+        return None
+    arr = np.asarray(ds[...], dtype=np.float64).ravel()
+    if 0 <= index < arr.size:
+        val = float(arr[index])
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _read_ray_total_dls(f: h5py.File, n_rays: int) -> np.ndarray | None:
     if "ray_total_dl" not in f:
         return None
     ds = f["ray_total_dl"]
     arr = np.asarray(ds[...], dtype=np.float64).ravel()
     if arr.size == 0:
         return None
-    val = float(arr[0])
-    return val if math.isfinite(val) else None
+    if n_rays <= 0:
+        return np.zeros((0,), dtype=np.float64)
+    if arr.size == 1:
+        val = float(arr[0])
+        return np.full(
+            n_rays, val if math.isfinite(val) else np.nan, dtype=np.float64
+        )
+    if arr.size < n_rays:
+        raise ValueError(
+            f"Expected `ray_total_dl` length {n_rays} (or 1), got {arr.size}"
+        )
+    out = arr[:n_rays].astype(np.float64, copy=True)
+    out[~np.isfinite(out)] = np.nan
+    return out
+
+
+def _read_ray_total_dl(f: h5py.File) -> float | None:
+    return _read_ray_total_dl_at(f, 0)
+
+
+def _inspect_ray_total_dl_summary(f: h5py.File) -> tuple[float | None, bool]:
+    """Return `(shared_or_uniform_dl, is_per_ray)` without collapsing non-uniform `(N,)` datasets."""
+    if "ray_total_dl" not in f:
+        return None, False
+    ds = f["ray_total_dl"]
+    if ds.ndim == 0:
+        val = float(ds[()])
+        return (val if math.isfinite(val) else None), False
+    if ds.size == 0:
+        return None, False
+    if ds.size == 1:
+        val = float(np.asarray(ds[...], dtype=np.float64).ravel()[0])
+        return (val if math.isfinite(val) else None), False
+    # Multi-element dataset: per-ray metadata.
+    first = _read_ray_total_dl_at(f, 0)
+    last_idx = int(ds.shape[0] - 1) if ds.ndim >= 1 else int(ds.size - 1)
+    last = _read_ray_total_dl_at(f, last_idx)
+    if first is None or last is None or not math.isclose(first, last, rel_tol=1e-9, abs_tol=1e-12):
+        return None, True
+    arr = np.asarray(ds[...], dtype=np.float64).ravel()
+    if not np.all(np.isfinite(arr)):
+        return None, True
+    if np.allclose(arr, first, rtol=1e-9, atol=1e-12):
+        return first, True
+    return None, True
 
 
 def _detect_file_kind(f: h5py.File) -> str:
@@ -184,7 +351,7 @@ def _infer_box_and_h(
         elif default_box > 0.0:
             L = default_box
         else:
-            dl = _read_ray_total_dl(f)
+            dl, _ = _inspect_ray_total_dl_summary(f)
             L = dl if (dl is not None and dl > 0.0) else 0.0
     return float(L), float(h)
 
@@ -195,8 +362,8 @@ def inspect_file(path: Path) -> dict[str, Any]:
         sim_name = _attr_str(f.attrs, "simName", "")
         redshift = _attr_float(f.attrs, "redshift", 0.0)
         snapshot = _attr_int(f.attrs, "snapshot")
-        ray_dir = _read_ray_dir(f)
-        ray_total_dl = _read_ray_total_dl(f)
+        ray_dir, ray_dir_per_ray = _inspect_ray_dir_summary(f)
+        ray_total_dl, ray_total_dl_per_ray = _inspect_ray_total_dl_summary(f)
         has_ray_geom = "ray_pos" in f
 
         if kind == "los_integral":
@@ -219,7 +386,9 @@ def inspect_file(path: Path) -> dict[str, Any]:
                 "count": count,
                 "has_ray_geometry": has_ray_geom,
                 "ray_dir": ray_dir.tolist() if ray_dir is not None else None,
+                "ray_dir_per_ray": ray_dir_per_ray,
                 "ray_total_dl": ray_total_dl,
+                "ray_total_dl_per_ray": ray_total_dl_per_ray,
             }
 
         wave_ds = f["wave"]
@@ -254,7 +423,9 @@ def inspect_file(path: Path) -> dict[str, Any]:
             "has_v90": len(v90_lines) > 0,
             "has_ray_geometry": has_ray_geom,
             "ray_dir": ray_dir.tolist() if ray_dir is not None else None,
+            "ray_dir_per_ray": ray_dir_per_ray,
             "ray_total_dl": ray_total_dl,
+            "ray_total_dl_per_ray": ray_total_dl_per_ray,
         }
 
 
@@ -262,6 +433,15 @@ def _periodic_min_image_vec(delta: np.ndarray, box_size: float) -> np.ndarray:
     if box_size <= 0.0 or not math.isfinite(box_size):
         return delta
     return np.mod(delta + 0.5 * box_size, box_size) - 0.5 * box_size
+
+
+_NONZERO_PERIODIC_SHIFTS = tuple(
+    (sx, sy, sz)
+    for sx in (-1, 0, 1)
+    for sy in (-1, 0, 1)
+    for sz in (-1, 0, 1)
+    if not (sx == 0 and sy == 0 and sz == 0)
+)
 
 
 def match_subhalo(
@@ -283,24 +463,98 @@ def match_subhalo(
         snapshot = _attr_int(f.attrs, "snapshot")
         L, h = _infer_box_and_h(f, box_size, little_h)
         scale_phys = 1.0 / ((1.0 + redshift) * h)
-
-        d_hat = _normalize_dir3(_read_ray_dir(f))
-        ray_total_dl = _read_ray_total_dl(f)
-        full_len_kpc = (ray_total_dl * scale_phys) if (ray_total_dl is not None and ray_total_dl > 0.0) else 0.0
-        half_len = min(cutout_half_kpc, 0.5 * full_len_kpc) if full_len_kpc > 0.0 else cutout_half_kpc
+        periodic = L > 0.0 and math.isfinite(L)
 
         # Vectorized 2D/3D periodic impact parameter calculation (never reads 2D flux/tau!)
         ray_pos = np.asarray(f["ray_pos"][...], dtype=np.float64)
         if ray_pos.ndim != 2 or ray_pos.shape[1] != 3:
             raise ValueError(f"Expected `ray_pos` shape (N, 3), got {ray_pos.shape}")
+        n_rays = int(ray_pos.shape[0])
+
+        d_hats = _read_ray_dirs(f, n_rays)
+        ray_total_dls = _read_ray_total_dls(f, n_rays)
 
         sub = np.array(pos_ckpc_h, dtype=np.float64)
-        delta_ckpc_h = _periodic_min_image_vec(ray_pos - sub[None, :], L)
-        delta_phys = delta_ckpc_h * scale_phys
 
-        proj = delta_phys @ d_hat
-        perp = delta_phys - proj[:, None] * d_hat[None, :]
-        b_kpc = np.sqrt(np.sum(perp * perp, axis=1))
+        if ray_total_dls is None:
+            finite_mask = np.zeros(n_rays, dtype=bool)
+        else:
+            has_pos_dl = np.isfinite(ray_total_dls) & (ray_total_dls > 0.0)
+            if periodic:
+                finite_mask = has_pos_dl & (ray_total_dls < L - 1e-9 * L)
+            else:
+                finite_mask = has_pos_dl
+
+        b_kpc = np.empty(n_rays, dtype=np.float64)
+        closest_phys = np.empty((n_rays, 3), dtype=np.float64)
+
+        # 1. Finite ray segments (0 < ray_total_dl < box_size, or non-periodic positive dl):
+        #    clamp along-ray closest approach to [0, ray_total_dl] via segment midpoint.
+        finite_idx = np.flatnonzero(finite_mask)
+        finite_best_mid: np.ndarray | None = None
+        finite_best_u: np.ndarray | None = None
+        finite_pos_map: dict[int, int] = {}
+        if finite_idx.size > 0:
+            assert ray_total_dls is not None
+            d_f = d_hats[finite_idx]
+            half_dl = 0.5 * ray_total_dls[finite_idx]
+            mid_ckpc_h = ray_pos[finite_idx] + half_dl[:, None] * d_f
+            base_mid = _periodic_min_image_vec(mid_ckpc_h - sub[None, :], L)
+
+            best_u = np.clip(-np.sum(base_mid * d_f, axis=1), -half_dl, half_dl)
+            best_closest = base_mid + best_u[:, None] * d_f
+            best_d2 = np.sum(best_closest * best_closest, axis=1)
+            best_mid = base_mid.copy()
+
+            if periodic:
+                for sx, sy, sz in _NONZERO_PERIODIC_SHIFTS:
+                    shift_vec = np.array([sx * L, sy * L, sz * L], dtype=np.float64)
+                    shifted_mid = base_mid + shift_vec[None, :]
+                    u_s = np.clip(-np.sum(shifted_mid * d_f, axis=1), -half_dl, half_dl)
+                    c_s = shifted_mid + u_s[:, None] * d_f
+                    d2_s = np.sum(c_s * c_s, axis=1)
+                    better = (d2_s + 1e-12 * best_d2) < best_d2
+                    if np.any(better):
+                        best_d2[better] = d2_s[better]
+                        best_u[better] = u_s[better]
+                        best_closest[better] = c_s[better]
+                        best_mid[better] = shifted_mid[better]
+
+            closest_phys[finite_idx] = best_closest * scale_phys
+            b_kpc[finite_idx] = np.sqrt(best_d2) * scale_phys
+            finite_best_mid = best_mid
+            finite_best_u = best_u
+
+        # 2. Full-box / infinite periodic lines: minimize oblique distance across {-1, 0, +1}^3.
+        line_idx = np.flatnonzero(~finite_mask)
+        if line_idx.size > 0:
+            d_l = d_hats[line_idx]
+            base_delta = _periodic_min_image_vec(ray_pos[line_idx] - sub[None, :], L)
+            proj = np.sum(base_delta * d_l, axis=1)
+            best_perp = base_delta - proj[:, None] * d_l
+            best_d2 = np.sum(best_perp * best_perp, axis=1)
+
+            if periodic:
+                oblique = np.max(np.abs(d_l), axis=1) < (1.0 - 1e-12)
+                if np.any(oblique):
+                    ob_base = base_delta[oblique]
+                    ob_d = d_l[oblique]
+                    ob_best_perp = best_perp[oblique].copy()
+                    ob_best_d2 = best_d2[oblique].copy()
+                    for sx, sy, sz in _NONZERO_PERIODIC_SHIFTS:
+                        shift_vec = np.array([sx * L, sy * L, sz * L], dtype=np.float64)
+                        shifted = ob_base + shift_vec[None, :]
+                        p_s = shifted - np.sum(shifted * ob_d, axis=1)[:, None] * ob_d
+                        d2_s = np.sum(p_s * p_s, axis=1)
+                        better = (d2_s + 1e-12 * ob_best_d2) < ob_best_d2
+                        if np.any(better):
+                            ob_best_d2[better] = d2_s[better]
+                            ob_best_perp[better] = p_s[better]
+                    best_perp[oblique] = ob_best_perp
+                    best_d2[oblique] = ob_best_d2
+
+            closest_phys[line_idx] = best_perp * scale_phys
+            b_kpc[line_idx] = np.sqrt(best_d2) * scale_phys
 
         mask = b_kpc <= (max_b_kpc + 1e-12)
         cand_indices = np.flatnonzero(mask)
@@ -313,6 +567,46 @@ def match_subhalo(
         else:
             sel_indices = np.array([], dtype=np.int64)
 
+        if finite_idx.size > 0 and sel_indices.size > 0:
+            # Map only selected finite-segment indices to their slot in finite_best_mid/finite_best_u.
+            sel_finite = sel_indices[finite_mask[sel_indices]]
+            if sel_finite.size > 0:
+                positions = np.searchsorted(finite_idx, sel_finite)
+                for idx_val, pos_val in zip(sel_finite.tolist(), positions.tolist()):
+                    finite_pos_map[int(idx_val)] = int(pos_val)
+
+        def _ray_endpoints(idx: int) -> tuple[np.ndarray, float | None, list[float], list[float], float]:
+            d_hat = d_hats[idx]
+            ray_dl: float | None = None
+            if ray_total_dls is not None:
+                v = float(ray_total_dls[idx])
+                if math.isfinite(v):
+                    ray_dl = v
+            p = closest_phys[idx]
+            az = _sky_plane_azimuth_deg(p, d_hat)
+            if finite_mask[idx] and finite_best_mid is not None and finite_best_u is not None:
+                slot = finite_pos_map[idx]
+                mid_p = finite_best_mid[slot] * scale_phys
+                u_star = float(finite_best_u[slot] * scale_phys)
+                half_seg = 0.5 * (ray_dl if ray_dl is not None else 0.0) * scale_phys
+                if cutout_half_kpc > 0.0 and math.isfinite(cutout_half_kpc):
+                    u0 = max(-half_seg, u_star - cutout_half_kpc)
+                    u1 = min(half_seg, u_star + cutout_half_kpc)
+                else:
+                    u0 = -half_seg
+                    u1 = half_seg
+                p0 = (mid_p + u0 * d_hat).tolist()
+                p1 = (mid_p + u1 * d_hat).tolist()
+            else:
+                full_len_kpc = (ray_dl * scale_phys) if (ray_dl is not None and ray_dl > 0.0) else 0.0
+                if cutout_half_kpc > 0.0 and math.isfinite(cutout_half_kpc):
+                    half_len = min(cutout_half_kpc, 0.5 * full_len_kpc) if full_len_kpc > 0.0 else cutout_half_kpc
+                else:
+                    half_len = 0.5 * full_len_kpc
+                p0 = (p - half_len * d_hat).tolist()
+                p1 = (p + half_len * d_hat).tolist()
+            return d_hat, ray_dl, p0, p1, az
+
         matches: list[dict[str, Any]] = []
         if kind == "los_integral":
             res_ds = f["result"]
@@ -324,16 +618,15 @@ def match_subhalo(
             )
             for idx_np in sel_indices:
                 idx = int(idx_np)
-                p = perp[idx]
-                p0 = (p - half_len * d_hat).tolist()
-                p1 = (p + half_len * d_hat).tolist()
-                az = float(math.degrees(math.atan2(p[1], p[0])) % 360.0)
+                d_hat, ray_dl, p0, p1, az = _ray_endpoints(idx)
                 matches.append(
                     {
                         "ray_index": idx,
                         "b_kpc": float(b_kpc[idx]),
                         "azimuth_deg": az,
                         "ray_pos_ckpc_h": ray_pos[idx].tolist(),
+                        "ray_dir": d_hat.tolist(),
+                        "ray_total_dl": ray_dl,
                         "p0_kpc": p0,
                         "p1_kpc": p1,
                         "value": float(res_ds[idx]),
@@ -362,10 +655,7 @@ def match_subhalo(
 
         for idx_np in sel_indices:
             idx = int(idx_np)
-            p = perp[idx]
-            p0 = (p - half_len * d_hat).tolist()
-            p1 = (p + half_len * d_hat).tolist()
-            az = float(math.degrees(math.atan2(p[1], p[0])) % 360.0)
+            d_hat, ray_dl, p0, p1, az = _ray_endpoints(idx)
 
             line_metrics: dict[str, dict[str, float | None]] = {}
             for ln in line_names:
@@ -393,6 +683,8 @@ def match_subhalo(
                     "b_kpc": float(b_kpc[idx]),
                     "azimuth_deg": az,
                     "ray_pos_ckpc_h": ray_pos[idx].tolist(),
+                    "ray_dir": d_hat.tolist(),
+                    "ray_total_dl": ray_dl,
                     "p0_kpc": p0,
                     "p1_kpc": p1,
                     "lines": line_metrics,
@@ -423,14 +715,14 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
         sim_name = _attr_str(f.attrs, "simName", "")
         redshift = float(_attr_float(f.attrs, "redshift", 0.0) or 0.0)
         snapshot = _attr_int(f.attrs, "snapshot")
-        ray_dir = _read_ray_dir(f)
-        ray_total_dl = _read_ray_total_dl(f)
 
         if kind == "los_integral":
             res_ds = f["result"]
             n_spec = int(res_ds.shape[0])
             if index < 0 or index >= n_spec:
                 raise IndexError(f"ray index {index} out of bounds for count={n_spec}")
+            ray_dir = _read_ray_dir_at(f, index)
+            ray_total_dl = _read_ray_total_dl_at(f, index)
             field = _attr_str(f.attrs, "field", "")
             units = _attr_str(
                 f.attrs,
@@ -461,6 +753,9 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
         n_spec = int(flux_ds.shape[0]) if flux_ds.ndim >= 2 else 1
         if index < 0 or index >= n_spec:
             raise IndexError(f"ray index {index} out of bounds for count={n_spec}")
+
+        ray_dir = _read_ray_dir_at(f, index)
+        ray_total_dl = _read_ray_total_dl_at(f, index)
 
         wave = np.asarray(f["wave"][...], dtype=np.float64).tolist()
         flux_row = (
