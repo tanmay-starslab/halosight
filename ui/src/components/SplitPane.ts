@@ -3,9 +3,9 @@ import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 
 export const SPLIT_RATIO_STORAGE_KEY = 'cgs_split_ratio_v1';
-const MIN_SPLIT_RATIO = 0.30;
+export const MIN_SPLIT_RATIO = 0.22;
 const MAX_SPLIT_RATIO = 0.72;
-const DEFAULT_SPLIT_RATIO = 0.50;
+export const DEFAULT_SPLIT_RATIO = 0.42;
 
 function clampSplitRatio(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_SPLIT_RATIO;

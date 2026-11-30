@@ -944,16 +944,7 @@ function bootstrap(): void {
   let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
 
-  const rail = new ScaleRail({
-    onOpenScalingExplorer: () => openScalingExplorer(),
-    onOpenMergerHistory: () => openMergerHistory(),
-    onOpenIfuViewer: () => openIfuViewer(),
-    onOpenMorphEnv: () => openMorphEnv(),
-    onOpenMultiMessenger: () => openMultiMessenger(),
-    onOpenShocksCavities: () => openShocksCavities(),
-    onOpenRadioObservatory: () => openRadioObservatory(),
-    onOpenJwstAlma: () => openJwstAlma(),
-  });
+  const rail = new ScaleRail();
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
 
@@ -1437,13 +1428,15 @@ function bootstrap(): void {
       new m.RemoteComputeModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onStatusChange: (st) => {
+          const remoteHost = st.remote_node || st.profile?.ssh_host || null;
           header.setComputeTarget({
             mode: st.mode,
-            host: st.remote_node || st.profile?.ssh_host || null,
+            host: remoteHost,
             cpus: st.allocated_cpus,
             ramGb: st.allocated_ram_gb,
             jobId: st.job_id,
           });
+          statusBar.setRemoteHost(st.mode === 'remote' ? remoteHost : null);
         },
       }),
     lazyModalBase,
@@ -4443,6 +4436,10 @@ function bootstrap(): void {
   };
 
   perfHud.updateMemoryMb(store.get().telemetry.memoryMb);
+  perfHud.updateServerLatencies(
+    store.get().telemetry.rayLatencyMs,
+    store.get().telemetry.voxelizeLatencyMs,
+  );
   perfHud.onVisibilityChange((visible) => {
     viewport.setTelemetrySubscribed(visible);
     if (perfToggleBtn) {
@@ -4502,13 +4499,15 @@ function bootstrap(): void {
         } | null,
       ) => {
         if (!st || !st.mode) return;
+        const remoteHost = st.remote_node || st.profile?.ssh_host || null;
         header.setComputeTarget({
           mode: st.mode,
-          host: st.remote_node || st.profile?.ssh_host || null,
+          host: remoteHost,
           cpus: st.allocated_cpus,
           ramGb: st.allocated_ram_gb,
           jobId: st.job_id,
         });
+        statusBar.setRemoteHost(st.mode === 'remote' ? remoteHost : null);
       },
     )
     .catch(() => {
@@ -4657,6 +4656,10 @@ function bootstrap(): void {
     }
     if (changed.has('telemetry')) {
       perfHud.updateMemoryMb(state.telemetry.memoryMb);
+      perfHud.updateServerLatencies(
+        state.telemetry.rayLatencyMs,
+        state.telemetry.voxelizeLatencyMs,
+      );
     }
     if (state.hdf5ModalOpen) {
       void hdf5Modal.ensureLoaded();
