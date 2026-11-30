@@ -288,6 +288,7 @@ pub struct AppState {
     pub chat: chat::ChatState,
     pub ai_workspace: ai_workspace::AiWorkspaceState,
     pub tng_api: tng_api::TngApiConfig,
+    pub tng_archive_downloads: tng_spectra::TngArchiveDownloadStore,
     pub remote_ssh: remote_ssh::RemoteSshManager,
     pub notebook: jupyter_bridge::NotebookBridgeState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
@@ -350,6 +351,7 @@ impl AppState {
             chat: chat::ChatState::from_env(),
             ai_workspace: ai_workspace::AiWorkspaceState::default(),
             tng_api: tng_api::TngApiConfig::from_env(),
+            tng_archive_downloads: tng_spectra::TngArchiveDownloadStore::new(),
             remote_ssh,
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
