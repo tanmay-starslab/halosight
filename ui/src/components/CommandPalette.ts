@@ -171,6 +171,7 @@ export interface CommandPaletteActions {
   onOpenWorkflowWorkbench?: () => void;
   onOpenScaleLadder?: () => void;
   onOpenProjectBundler?: () => void;
+  onOpenLabsHub?: () => void;
   onLaunchWorkflow?: (workflowId: string) => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -839,6 +840,15 @@ export class CommandPalette {
       'scale ladder cosmic ruler orders of magnitude powers of ten exoplanet protodisk gmc ism smbh cgm icm cosmic web navigator',
       34,
       () => this.extraActions.onOpenScaleLadder?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Labs & Tools Hub',
+      'Browse all science, spectroscopy, astrophysics, data, and compute labs (⌘⇧L)',
+      'labs hub all labs tools window browser launcher catalog',
+      38,
+      () => this.extraActions.onOpenLabsHub?.(),
     );
     this.pushItem(
       items,

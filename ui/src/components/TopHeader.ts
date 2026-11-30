@@ -99,14 +99,15 @@ export interface TopHeaderActions {
   onOpenWorkflowWorkbench?: () => void;
   onOpenScaleLadder?: () => void;
   onOpenProjectBundler?: () => void;
+  onOpenLabsHub?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
   onResetSplitRatio?: () => void;
 }
 
-type MenuName = 'file' | 'view' | 'window' | 'help' | null;
+type MenuName = 'file' | 'view' | 'help' | null;
 type OpenMenuName = Exclude<MenuName, null>;
 
-const MENU_ORDER: readonly OpenMenuName[] = ['file', 'view', 'window', 'help'];
+const MENU_ORDER: readonly OpenMenuName[] = ['file', 'view', 'help'];
 
 let topHeaderStylesInjected = false;
 function ensureTopHeaderStyles(): void {
@@ -391,74 +392,15 @@ export class TopHeader {
             </div>
           </div>
 
-          <div class="menu-item-wrap">
-            <button
-              class="menu-trigger"
-              data-menu="window"
-              data-tip-title="Labs"
-              data-tip="Analysis tools, data import and remote compute."
-              aria-label="Labs and Window Menu"
-              aria-haspopup="menu"
-              aria-expanded="false"
-            >Labs</button>
-            <div class="menu-dropdown menu-dropdown-labs" data-dropdown="window" role="menu">
-              <div class="menu-labs-list">
-                <div class="menu-cat-group" role="group" aria-label="Analysis">
-                  <div class="menu-cat-head">Analysis</div>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blind-finder">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Blind Line Finder</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom</span></span>
-                    <span class="menu-kbd">↵</span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Lyα Radiative Transfer</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multisim-compare">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('compare', 13)}</span><span>Multi-Sim Compare</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-scaling-explorer">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Scaling Relations</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>IFU Viewer</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography</span></span>
-                  </button>
-                </div>
-                <div class="menu-cat-group" role="group" aria-label="Data and compute">
-                  <div class="menu-cat-head">Data &amp; Compute</div>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Import Simulation</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote Compute</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-project-bundler">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Project Bundle</span></span>
-                  </button>
-                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-figure-composer">
-                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Figure Composer</span></span>
-                  </button>
-                </div>
-                <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-palette">
-                  <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>More labs…</span></span>
-                  <span class="menu-kbd">⌘K</span>
-                </button>
-              </div>
-            </div>
-          </div>
+          <button
+            type="button"
+            class="menu-trigger"
+            data-cmd="open-labs-hub"
+            data-tip-title="Labs"
+            data-tip="Browse all analysis, astrophysics, and compute labs."
+            data-tip-shortcut="⌘⇧L"
+            aria-label="Open Labs Hub"
+          >Labs</button>
 
           <div class="menu-item-wrap">
             <button
@@ -964,6 +906,9 @@ export class TopHeader {
         uisfx.play('popover-open');
         store.closeAllModals();
         store.patch({ paletteOpen: true });
+        break;
+      case 'open-labs-hub':
+        this.actions.onOpenLabsHub?.();
         break;
       case 'toggle-ask':
         this.actions.onToggleAsk?.();

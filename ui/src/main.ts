@@ -16,6 +16,7 @@ import { ExplorerHud } from './components/ExplorerHud';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import { mountIconSprite } from './components/IconSprite';
+import { LabsHubModal } from './components/LabsHubModal';
 import type { MacroPreviewTabId } from './components/MacroRecorderModal';
 import { PerfHud } from './components/PerfHud';
 import type { CgsProjectBundle, ProjectBundleTabId } from './components/ProjectBundleModal';
@@ -942,9 +943,34 @@ function bootstrap(): void {
   let openWorkflowWorkbench = (): void => {};
   let openScaleLadder = (_initialRungId?: string): void => {};
   let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
+  let openLabsHub = (): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
 
-  const rail = new ScaleRail();
+  const openIonZoomFromHub = (): void => {
+    const st = store.get();
+    if (st.layoutMode === '3d') {
+      store.patch({ layoutMode: 'split' });
+    }
+    const spectraTab = document.querySelector<HTMLButtonElement>('.pane-tab[data-tab="spectra"]');
+    if (spectraTab && !spectraTab.classList.contains('active')) {
+      spectraTab.click();
+    }
+    window.requestAnimationFrame(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('.spectra-canvas');
+      canvas?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+      );
+    });
+  };
+
+  const rail = new ScaleRail({
+    onOpenLabsHub: () => openLabsHub(),
+    onOpenVoigtLab: () => openVoigtLab(),
+    onOpenIonZoom: () => openIonZoomFromHub(),
+    onOpenBlindFinder: () => openBlindFinder(),
+    onOpenMultiSimCompare: () => openMultiSimCompare(),
+    onOpenRemoteCompute: () => openRemoteCompute(),
+  });
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
 
@@ -1031,6 +1057,8 @@ function bootstrap(): void {
     onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenProjectBundler: () => openProjectBundler(),
+    onOpenLabsHub: () => openLabsHub(),
+    onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
   });
@@ -4155,6 +4183,7 @@ function bootstrap(): void {
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenBlindFinder: () => openBlindFinder(),
+      onOpenBayesianLab: () => openBayesianLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
@@ -4195,6 +4224,7 @@ function bootstrap(): void {
       onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
       onOpenScaleLadder: () => openScaleLadder(),
       onOpenProjectBundler: () => openProjectBundler(),
+      onOpenLabsHub: () => openLabsHub(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
       onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
@@ -4246,6 +4276,83 @@ function bootstrap(): void {
       store.patch({ paletteOpen: false });
     },
   });
+
+  const labsHubModal = new LabsHubModal({
+    onOpenVoigtLab: () => openVoigtLab(),
+    onOpenBlindFinder: () => openBlindFinder(),
+    onOpenBayesianLab: () => openBayesianLab(),
+    onOpenIonZoom: () => openIonZoomFromHub(),
+    onOpenLyaMcrt: () => openLyaMcrt(),
+    onOpenMultiSimCompare: () => openMultiSimCompare(),
+    onOpenScalingExplorer: () => openScalingExplorer(),
+    onOpenIfuViewer: () => openIfuViewer(),
+    onOpenFrbTomography: () => openFrbTomography(),
+    onOpenJwstAlma: () => openJwstAlma(),
+    onOpenExplainer: () => openSpectrumExplainer(),
+    onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenDiskIsm: () => openDiskIsmLab(),
+    onOpenStarforgeGmc: () => openStarforgeGmc(),
+    onOpenChemEvo: () => openChemEvo(),
+    onOpenPdrAstrochem: () => openPdrAstrochem(),
+    onOpenGalacticDynamics: () => openGalacticDynamics(),
+    onOpenMockSps: () => openMockSps(),
+    onOpenTimeSeries: () => openTimeSeries(),
+    onOpenScaleLadder: () => openScaleLadder(),
+    onOpenMergerHistory: () => openMergerHistory(),
+    onOpenMorphEnv: () => openMorphEnv(),
+    onOpenMhdTopology: () => openMhdTopology(),
+    onOpenDustPolarization: () => openDustPolarization(),
+    onOpenProtoDisk: () => openProtoDisk(),
+    onOpenStellarWind: () => openStellarWind(),
+    onOpenXrismSz: () => openXrismSz(),
+    onOpenGwSmbh: () => openGwSmbh(),
+    onOpenAgnSmbh: () => openAgnSmbh(),
+    onOpenXrayBinary: () => openXrayBinary(),
+    onOpenNeutronStar: () => openNeutronStar(),
+    onOpenBlazarNeutrino: () => openBlazarNeutrino(),
+    onOpenGrbAfterglow: () => openGrbAfterglow(),
+    onOpenCosmicRays: () => openCosmicRays(),
+    onOpenTransients: () => openTransients(),
+    onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenShocksCavities: () => openShocksCavities(),
+    onOpenMultiMessenger: () => openMultiMessenger(),
+    onOpenLssBao: () => openLssBao(),
+    onOpenCmbSpectra: () => openCmbSpectra(),
+    onOpenReionization: () => openReionization(),
+    onOpenIgmEor: () => openIgmEor(),
+    onOpenCosmoEvolution: () => openCosmoEvolution(),
+    onOpenDmHaloLab: () => openDmHaloLab(),
+    onOpenSubstructureLab: () => openSubstructureLab(),
+    onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
+    onOpenExoplanetSpec: () => openExoplanetSpec(),
+    onOpenHabitabilityEbm: () => openHabitabilityEbm(),
+    onOpenStellarEvo: () => openStellarEvo(),
+    onOpenUniversalImporter: () => openUniversalImporter(),
+    onOpenHdf5: () => modalManager.open('hdf5', () => store.patch({ hdf5ModalOpen: true })),
+    onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenProjectBundler: () => openProjectBundler(),
+    onOpenFigureComposer: () => openFigureComposer(),
+    onOpenExport: () => openExportStudio('figure'),
+    onOpenMlPhaseSpace: () => openMlPhaseSpace(),
+    onOpenVoInterop: () => openVoInterop('votable'),
+    onOpenArchiveCollector: () => openArchiveCollector(),
+    onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+    onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
+    onOpenAdaptiveLod: () => openAdaptiveLod(),
+    onOpenPerfProfiler: () => openPerfProfiler(),
+    onToggleNotebookConsole: () => toggleNotebookConsole(),
+  });
+
+  modalManager.register({
+    id: 'labsHub',
+    el: labsHubModal.el,
+    isOpen: () => labsHubModal.isOpen(),
+    close: (opts) => labsHubModal.close(opts),
+  });
+
+  openLabsHub = () => {
+    modalManager.open('labsHub', () => labsHubModal.open());
+  };
 
   window.addEventListener('cgs:local-survey-ready', (ev) => {
     const detail = (
@@ -4488,6 +4595,7 @@ function bootstrap(): void {
   root.append(
     shell,
     palette.el,
+    labsHubModal.el,
     shortcutsModal.el,
     workflowStepper.el,
     perfHud.el,
@@ -4832,6 +4940,16 @@ function bootstrap(): void {
         modalManager.close('palette');
       } else {
         modalManager.open('palette', () => store.patch({ paletteOpen: true }));
+      }
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'l') {
+      e.preventDefault();
+      if (labsHubModal.isOpen()) {
+        modalManager.close('labsHub');
+      } else {
+        openLabsHub();
       }
       return;
     }
