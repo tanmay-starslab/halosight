@@ -257,20 +257,74 @@ fn sum_file_bytes(paths: &[PathBuf]) -> Result<u64, IoError> {
     Ok(total)
 }
 
+fn is_ramses_info_file(p: &Path) -> bool {
+    // info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
+    p.is_file()
+        && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+            n.strip_prefix("info_")
+                .and_then(|r| r.strip_suffix(".txt"))
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn parse_enzo_initial_time(path: &Path) -> Option<f64> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.by_ref().take(65_536).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("InitialTime") {
+            let rest = rest.trim_start();
+            if let Some(val_str) = rest.strip_prefix('=') {
+                let token = val_str.split_whitespace().next()?;
+                if let Ok(t) = token.parse::<f64>() {
+                    if t.is_finite() {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic ordering key for flat Enzo run directories:
+/// prefer primary data dumps (`DD<N>`, rank 2) over redshift dumps (`RD<N>`, rank 1)
+/// over other prefixes (rank 0), and sort numerically by trailing digits so `DD10000 > DD9999`.
+fn enzo_output_sort_key(path: &Path) -> (u8, u64, String) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(digits) = name.strip_prefix("DD") {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return (2, digits.parse::<u64>().unwrap_or(0), name);
+        }
+    }
+    if let Some(digits) = name.strip_prefix("RD") {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return (1, digits.parse::<u64>().unwrap_or(0), name);
+        }
+    }
+    let digit_start = name
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    let num = if digit_start < name.len() {
+        name[digit_start..].parse::<u64>().unwrap_or(0)
+    } else {
+        0
+    };
+    (0, num, name)
+}
+
 /// Return the file `yt.load` needs for a native AMR output: the RAMSES `info_XXXXX.txt` of an
 /// `output_XXXXX/` directory, or the Enzo parameter file next to its `.hierarchy`. Mirrors
 /// `_find_amr_output` in `scripts/hdf5_mmap_bridge.py`.
 pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
-    let name_of = |p: &Path| p.file_name().and_then(|s| s.to_str()).map(str::to_owned);
-    // info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
-    let is_ramses_info = |p: &Path| {
-        p.is_file()
-            && name_of(p).is_some_and(|n| {
-                n.strip_prefix("info_")
-                    .and_then(|r| r.strip_suffix(".txt"))
-                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-            })
-    };
     let enzo_param = |p: &Path| -> Option<PathBuf> {
         if p.extension().is_some_and(|e| e == "hierarchy") {
             let param = p.with_extension("");
@@ -288,13 +342,42 @@ pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
             .map(|e| e.path())
             .collect();
         entries.sort();
-        entries
+        if let Some(info) = entries.iter().find(|p| is_ramses_info_file(p)) {
+            return Some(info.clone());
+        }
+        // Collect unique Enzo parameter files (exclude `.hierarchy` duplicates).
+        let mut enzo_candidates: Vec<PathBuf> = entries
             .iter()
-            .find(|p| is_ramses_info(p))
-            .cloned()
-            // A run directory with flat DD0000, DD0001, ... outputs opens the latest one.
-            .or_else(|| entries.iter().rev().find_map(|p| enzo_param(p)))
-    } else if is_ramses_info(path) {
+            .filter(|p| p.extension().is_none_or(|e| e != "hierarchy"))
+            .filter_map(|p| enzo_param(p))
+            .collect();
+        if enzo_candidates.is_empty() {
+            return None;
+        }
+        if enzo_candidates.len() == 1 {
+            return enzo_candidates.pop();
+        }
+        // If all candidates carry a finite `InitialTime`, open the latest simulation time;
+        // otherwise prefer `DD*` data dumps over `RD*` redshift dumps in numeric index order.
+        let times: Vec<Option<f64>> = enzo_candidates
+            .iter()
+            .map(|p| parse_enzo_initial_time(p))
+            .collect();
+        if times.iter().all(Option::is_some) {
+            enzo_candidates
+                .into_iter()
+                .zip(times.into_iter().map(Option::unwrap))
+                .max_by(|(pa, ta), (pb, tb)| {
+                    ta.total_cmp(tb)
+                        .then_with(|| enzo_output_sort_key(pa).cmp(&enzo_output_sort_key(pb)))
+                })
+                .map(|(p, _)| p)
+        } else {
+            enzo_candidates
+                .into_iter()
+                .max_by_key(|p| enzo_output_sort_key(p))
+        }
+    } else if is_ramses_info_file(path) {
         Some(path.to_path_buf())
     } else {
         enzo_param(path)
@@ -310,16 +393,44 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
 
     if let Some(amr_file) = detect_amr_output(path) {
         let dir = amr_file.parent().unwrap_or(Path::new("."));
+        let is_ramses = is_ramses_info_file(&amr_file);
+        let enzo_stem = (!is_ramses)
+            .then(|| {
+                amr_file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .flatten();
         let files: Vec<PathBuf> = fs::read_dir(dir)?
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file())
+            .filter(|p| {
+                if !p.is_file() {
+                    return false;
+                }
+                if let Some(stem) = enzo_stem.as_deref() {
+                    // Only count files belonging to the selected Enzo output (`<stem>` and `<stem>.*`)
+                    // so a flat run directory does not sum every output in the directory.
+                    p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        n == stem
+                            || (n.len() > stem.len()
+                                && n.starts_with(stem)
+                                && n.as_bytes()[stem.len()] == b'.')
+                    })
+                } else {
+                    true
+                }
+            })
             .collect();
-        let display_name = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("amr_output")
-            .to_string();
+        let display_name = if let Some(stem) = enzo_stem {
+            stem
+        } else {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("amr_output")
+                .to_string()
+        };
         return Ok(SnapshotShardSet {
             format: FileFormat::AmrYt,
             display_name,
@@ -1597,18 +1708,52 @@ mod tests {
         write_dummy(&snapdir.join("snap_099.0.hdf5"), 8);
         assert_eq!(detect_amr_output(&snapdir), None);
 
-        // A flat Enzo run directory opens its latest output.
+        // A flat Enzo run directory opens its latest output without arbitrarily preferring RD*
+        // over DD*, and size-estimates only the chosen output's files.
         let run = root.join("run");
         fs::create_dir_all(&run).unwrap();
-        for name in ["DD0000", "DD0001", "DD0002"] {
-            write_dummy(&run.join(name), 4);
-            write_dummy(&run.join(format!("{name}.hierarchy")), 4);
+        for (name, cpu_bytes) in [
+            ("DD0000", 100usize),
+            ("DD0001", 200),
+            ("DD0002", 300),
+            ("RD0000", 400),
+            ("RD0001", 500),
+        ] {
+            write_dummy(&run.join(name), 10);
+            write_dummy(&run.join(format!("{name}.hierarchy")), 20);
+            write_dummy(&run.join(format!("{name}.cpu0000")), cpu_bytes);
         }
         assert_eq!(detect_amr_output(&run), Some(run.join("DD0002")));
+        let shard_set = resolve_snapshot_shards(&run).unwrap();
+        assert_eq!(shard_set.format, FileFormat::AmrYt);
+        assert_eq!(shard_set.display_name, "DD0002");
+        assert_eq!(
+            shard_set.total_bytes,
+            10 + 20 + 300,
+            "total_bytes must sum only the chosen DD0002 output, not every output in run/"
+        );
         assert_eq!(
             crate::io::inspect_path_fast(&run).unwrap().sim_code,
             crate::io::SimCodeKind::EnzoGrid
         );
+
+        // Numeric index ordering handles variable digit widths (DD10000 > DD9999).
+        let wide = root.join("run_wide");
+        fs::create_dir_all(&wide).unwrap();
+        for name in ["DD9999", "DD10000"] {
+            write_dummy(&wide.join(name), 4);
+            write_dummy(&wide.join(format!("{name}.hierarchy")), 4);
+        }
+        assert_eq!(detect_amr_output(&wide), Some(wide.join("DD10000")));
+
+        // When parameter files contain InitialTime, pick the latest simulation time even across DD/RD.
+        let timed = root.join("run_timed");
+        fs::create_dir_all(&timed).unwrap();
+        fs::write(timed.join("DD0002"), b"InitialTime = 1.5\n").unwrap();
+        write_dummy(&timed.join("DD0002.hierarchy"), 4);
+        fs::write(timed.join("RD0005"), b"InitialTime = 4.25\n").unwrap();
+        write_dummy(&timed.join("RD0005.hierarchy"), 4);
+        assert_eq!(detect_amr_output(&timed), Some(timed.join("RD0005")));
 
         let ramses = root.join("output_00001");
         fs::create_dir_all(&ramses).unwrap();

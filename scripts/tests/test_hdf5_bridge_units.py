@@ -193,6 +193,33 @@ def test_resolve_units_and_cosmology_called_once_per_load():
         assert calls == 1
 
 
+def test_swift_negative_sfr_clamped_to_zero():
+    # SWIFT stores -a_last_sf (< 0) in PartType0/StarFormationRates for gas that previously
+    # formed stars; negative and non-finite entries must become exact 0.0 while active SFR > 0
+    # is preserved.
+    a = 0.8
+    raw_sfr = np.array([-0.75, -0.30, 0.0, 0.25, np.nan], dtype=np.float64)
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "swift_neg_sfr.hdf5")
+        pt0 = {k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas(n=5).items()}
+        pt0["InternalEnergies"] = np.full(5, 100.0)
+        pt0["StarFormationRates"] = raw_sfr
+        _write(
+            p,
+            {"BoxSize": 1.0, "Redshift": 1.0 / a - 1.0, "Time": a},
+            units={
+                "Unit length in cgs (U_L)": MPC_CM,
+                "Unit mass in cgs (U_M)": 1.989e43,
+                "Unit time in cgs (U_t)": MPC_CM / 1e5,
+            },
+            cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 1.0 / a - 1.0},
+            pt0=pt0,
+        )
+        _, arr, _ = _load(p)
+        assert "sfr_msun_yr" in arr
+        np.testing.assert_allclose(arr["sfr_msun_yr"], [0.0, 0.0, 0.0, 0.25, 0.0], rtol=1e-6, atol=0.0)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

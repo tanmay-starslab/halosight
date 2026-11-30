@@ -50,10 +50,25 @@ class FindAmrOutputTest(unittest.TestCase):
 
     def test_flat_enzo_run_opens_latest_output(self):
         with tempfile.TemporaryDirectory() as run:
-            for name in ("DD0000", "DD0001", "DD0002"):
+            for name in ("DD0000", "DD0001", "DD0002", "RD0000", "RD0001"):
                 _touch(os.path.join(run, name))
                 _touch(os.path.join(run, name + ".hierarchy"))
             self.assertEqual(bridge._find_amr_output(run), os.path.join(run, "DD0002"))
+
+        with tempfile.TemporaryDirectory() as wide:
+            for name in ("DD9999", "DD10000"):
+                _touch(os.path.join(wide, name))
+                _touch(os.path.join(wide, name + ".hierarchy"))
+            self.assertEqual(bridge._find_amr_output(wide), os.path.join(wide, "DD10000"))
+
+        with tempfile.TemporaryDirectory() as timed:
+            with open(os.path.join(timed, "DD0002"), "w", encoding="utf-8") as f:
+                f.write("InitialTime = 1.5\n")
+            _touch(os.path.join(timed, "DD0002.hierarchy"))
+            with open(os.path.join(timed, "RD0005"), "w", encoding="utf-8") as f:
+                f.write("InitialTime = 4.25\n")
+            _touch(os.path.join(timed, "RD0005.hierarchy"))
+            self.assertEqual(bridge._find_amr_output(timed), os.path.join(timed, "RD0005"))
 
     def test_main_dispatches_amr_targets_to_yt(self):
         with tempfile.TemporaryDirectory() as ram:
@@ -98,8 +113,12 @@ class FindAmrOutputTest(unittest.TestCase):
         self.assertEqual(meta["code_type"], 10)
 
     def test_detect_sim_code_identifies_enzo_grid_hdf5(self):
-        fake_enzo = {"Grid00000001": {}}
-        self.assertEqual(bridge.detect_sim_code(fake_enzo), ("Enzo", 10))
+        self.assertEqual(bridge.detect_sim_code({"Grid00000001": {}}), ("Enzo", 10))
+        self.assertEqual(bridge.detect_sim_code({"Grid00010000": {}}), ("Enzo", 10))
+        self.assertEqual(bridge.detect_sim_code({"Grid12345678": {}}), ("Enzo", 10))
+        self.assertNotEqual(bridge.detect_sim_code({"Grid": {}})[0], "Enzo")
+        self.assertNotEqual(bridge.detect_sim_code({"GridData": {}})[0], "Enzo")
+        self.assertNotEqual(bridge.detect_sim_code({"Grid0001_meta": {}})[0], "Enzo")
         fake_athena = {"prim": {}}
         self.assertEqual(bridge.detect_sim_code(fake_athena), ("Athena++", 5))
         fake_ramses = {"hydro": {}}

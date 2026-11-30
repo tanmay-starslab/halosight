@@ -137,8 +137,8 @@ impl SimCodeKind {
             return Self::AthenaGrid;
         }
 
-        // Enzo AMR grid hierarchy (Grid00000001, ...)
-        if top_groups.iter().any(|g| g.starts_with("Grid0000")) {
+        // Enzo AMR grid hierarchy (Grid00000001, Grid00010000, ...)
+        if top_groups.iter().any(|g| is_enzo_grid_group(g)) {
             return Self::EnzoGrid;
         }
 
@@ -701,6 +701,12 @@ impl FieldAliasTable {
 }
 
 #[inline]
+fn is_enzo_grid_group(name: &str) -> bool {
+    name.strip_prefix("Grid")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[inline]
 fn strip_path_and_npy(name: &str) -> &str {
     let leaf = name.rsplit('/').next().unwrap_or(name);
     leaf.strip_suffix(".npy").unwrap_or(leaf)
@@ -801,6 +807,25 @@ mod tests {
                 &[],
             ),
             SimCodeKind::Gadget4
+        );
+
+        // Large Enzo snapshots with Grid00010000+ must be detected via ^Grid\d+$,
+        // while non-numeric Grid* group names must not false-positive.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&[], &["Grid00000001"], &[]),
+            SimCodeKind::EnzoGrid
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&[], &["Grid00010000"], &[]),
+            SimCodeKind::EnzoGrid
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&[], &["Grid12345678"], &[]),
+            SimCodeKind::EnzoGrid
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&[], &["Grid", "GridData", "Grid0001_meta"], &[]),
+            SimCodeKind::GenericHdf5
         );
     }
 

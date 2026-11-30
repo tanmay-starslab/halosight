@@ -771,6 +771,10 @@ pub struct SchemaMapping {
     /// Electron abundance `x_e = n_e / n_H` (AREPO/TNG `ElectronAbundance`); sets a per-cell mu.
     #[serde(default)]
     pub electron_abundance: Option<String>,
+    /// Star formation rate (`PartType0/StarFormationRate`, `StarFormationRates`, `SFR`).
+    /// Negative SWIFT values encode `-a_last_sf` (last SF scale factor) and map cleanly to `0.0`.
+    #[serde(default)]
+    pub star_formation_rate: Option<String>,
 }
 
 /// 1D log-space histogram used for live pre-load sanity diagnostics.
@@ -1099,6 +1103,34 @@ impl SplitMix64 {
     }
 }
 
+/// Returns `true` if `text` contains a standalone `Grid<digits>` token (e.g. `Grid00000001`,
+/// `Grid00010000`), bounded on both sides by non-alphanumeric / non-underscore characters.
+fn contains_enzo_grid_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find("Grid") {
+        let start = offset + rel;
+        let prev_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let mut idx = start + 4;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let has_digits = idx > start + 4;
+        let next_ok = idx == bytes.len() || {
+            let b = bytes[idx];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if prev_ok && has_digits && next_ok {
+            return true;
+        }
+        offset = start + 4;
+    }
+    false
+}
+
 /// Detect the simulation or catalog format by inspecting filename, magic bytes,
 /// binary headers (HDF5, Tipsy BE/LE, Gadget Fortran blocks), and text headers
 /// (Astropy ECSV, RAMSES `info_*.txt`, Enzo parameter files, IPAC/CSV/TSV).
@@ -1127,8 +1159,8 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
                 delimiter: None,
             };
         }
-        if ascii.contains("Grid0000") || fname_lower.contains("enzo") {
-            evidence.push("Enzo AMR Grid0000 group or filename match".into());
+        if contains_enzo_grid_token(&ascii) || fname_lower.contains("enzo") {
+            evidence.push("Enzo AMR Grid<N> group or filename match".into());
             return FormatDetectionResult {
                 format: DatasetFormat::EnzoAmr,
                 format_id: DatasetFormat::EnzoAmr.id().into(),
@@ -3195,6 +3227,15 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
             "bz",
         ]),
         electron_abundance: pick(&["PartType0/ElectronAbundance", "ElectronAbundance"]),
+        star_formation_rate: pick(&[
+            "PartType0/StarFormationRates",
+            "PartType0/StarFormationRate",
+            "StarFormationRates",
+            "StarFormationRate",
+            "sfr_msun_yr",
+            "SFR",
+            "sfr",
+        ]),
     }
 }
 
@@ -3267,6 +3308,7 @@ fn target_for_column(mapping: &SchemaMapping, col: &str) -> Option<String> {
         (&mapping.by, "by"),
         (&mapping.bz, "bz"),
         (&mapping.electron_abundance, "electron_abundance"),
+        (&mapping.star_formation_rate, "star_formation_rate"),
     ];
     for (opt, label) in pairs {
         if opt.as_deref() == Some(col) {
@@ -3408,6 +3450,7 @@ pub fn convert_to_gas_snapshot(
     let col_hsml = get_col(&mapping.hsml);
     let col_xhi = get_col(&mapping.x_hi);
     let col_xe = get_col(&mapping.electron_abundance);
+    let col_sfr = get_col(&mapping.star_formation_rate);
     let col_bx = get_col(&mapping.bx);
     let col_by = get_col(&mapping.by);
     let col_bz = get_col(&mapping.bz);
@@ -3445,6 +3488,7 @@ pub fn convert_to_gas_snapshot(
     let mut mass_msun = Vec::with_capacity(n);
     let mut x_hi = Vec::with_capacity(n);
     let mut ne_cm3 = if col_xe.is_some() { Vec::with_capacity(n) } else { Vec::new() };
+    let mut sfr_msun_yr = if col_sfr.is_some() { Vec::with_capacity(n) } else { Vec::new() };
     let mut bx_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut by_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut bz_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
@@ -3568,6 +3612,17 @@ pub fn convert_to_gas_snapshot(
                 None => nh * (1.0 - xhi).max(1.0e-4) * 1.16,
             };
             ne_cm3.push(ne as f32);
+        }
+
+        if let Some(sfr_col) = col_sfr {
+            // SWIFT encodes non-SF gas that previously formed stars as -a_last_sf (< 0);
+            // treat negative and non-finite entries cleanly as 0.0 Msun/yr.
+            let sfr = sfr_col
+                .get(i)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0);
+            sfr_msun_yr.push(sfr as f32);
         }
 
         if has_bfield {
@@ -3699,7 +3754,7 @@ pub fn convert_to_gas_snapshot(
         by_ug,
         bz_ug,
         ne_cm3,
-        sfr_msun_yr: Vec::new(),
+        sfr_msun_yr,
         dust_msun: Vec::new(),
         stars: raw.stars.clone(),
         black_holes: None,
@@ -5158,5 +5213,48 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
             1e-5,
             "ionized x_e n_e",
         );
+    }
+
+    #[test]
+    fn test_swift_negative_sfr_treated_as_zero_and_not_eeos() {
+        // SWIFT encodes -a_last_sf (< 0) in PartType0/StarFormationRates for gas that previously
+        // formed stars. Universal import must map StarFormationRates, clamp negatives to 0.0,
+        // and prevent eEOS from clamping those non-star-forming dense cells.
+        let payload = serde_json::json!({
+            "Header": { "BoxSize": 1.0, "Redshift": 0.0 },
+            "Cosmology": { "ScaleFactor": 1.0, "Redshift": 0.0, "HubbleParam": 0.6777 },
+            "Units": {
+                "UnitLength_in_cm": MPC_CM,
+                "UnitMass_in_g": 1.0e10 * MSUN_G,
+                "UnitVelocity_in_cm_per_s": 1.0e5
+            },
+            "PartType0": {
+                "Coordinates": [[0.1, 0.1, 0.1], [0.2, 0.1, 0.1], [0.3, 0.1, 0.1], [0.4, 0.1, 0.1]],
+                "Densities": [1.0e6, 1.0e6, 1.0e6, 1.0e6],
+                "Temperatures": [2.5e4, 3.0e4, 1.5e4, 2.0e4],
+                "SmoothedMetalMassFractions": [0.0127, 0.0127, 0.0127, 0.0127],
+                "StarFormationRates": [-0.85, -0.42, 0.0, 0.25]
+            }
+        })
+        .to_string();
+        let raw = parse_gadget_swift_json(&payload, "swift_neg_sfr.swift.json").unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        assert_eq!(
+            rep.suggested_mapping.star_formation_rate.as_deref(),
+            Some("PartType0/StarFormationRates")
+        );
+        let (mut snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+        assert!(snap.has_sfr());
+        assert_eq!(snap.sfr_msun_yr, vec![0.0, 0.0, 0.0, 0.25]);
+        // Force dense n_H > 0.1 cm^-3 so only the genuinely active SF cell (index 3) clamps.
+        snap.nh_cm3.copy_from_slice(&[0.5, 0.5, 0.5, 0.5]);
+        let clamped = snap.apply_eeos_cold_phase();
+        assert_eq!(clamped, 1);
+        assert_eq!(snap.temp_k[0], 2.5e4);
+        assert_eq!(snap.temp_k[1], 3.0e4);
+        assert_eq!(snap.temp_k[2], 1.5e4);
+        assert_eq!(snap.temp_k[3], crate::snapshot::EEOS_TCOLD_K);
     }
 }
