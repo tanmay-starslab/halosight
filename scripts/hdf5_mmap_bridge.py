@@ -6,7 +6,8 @@ Supports native astrophysical snapshots & archives from:
   - AREPO / IllustrisTNG / TNG-Cluster
   - GIZMO-MFM / FIRE-2 (single-file & multi-file snapdir_* shards)
   - SIMBA / MUFASA (including 31+ GB 127M-cell snapshots via strided/bbox slab streaming)
-  - EAGLE / SWIFT / Gadget-4 / Athena++ / RAMSES / Generic HDF5
+  - EAGLE / SWIFT / Gadget-4 / Athena++ / Generic HDF5
+  - Native RAMSES `output_XXXXX/` and Enzo `DDxxxx` AMR outputs (leaf cells via yt)
   - NumPy `.npz` and `.npy` archives (`--inspect` fast header-only inspection)
 
 Modes:
@@ -1951,6 +1952,177 @@ def load_parttype0_multifile(
     return meta, arrays, stars, stats
 
 
+def _find_amr_output(path: str) -> Optional[str]:
+    """yt-loadable file of a native RAMSES or Enzo output, else None.
+
+    Mirrors `detect_amr_output` in crates/cgs-core/src/io/multifile.rs.
+    """
+
+    def is_ramses_info(p: str) -> bool:
+        # info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
+        return os.path.isfile(p) and re.fullmatch(r"info_\d+\.txt", os.path.basename(p)) is not None
+
+    def enzo_param(p: str) -> Optional[str]:
+        if p.endswith(".hierarchy"):
+            param = p[: -len(".hierarchy")]
+            return param if os.path.isfile(param) else None
+        return p if os.path.isfile(p) and os.path.isfile(p + ".hierarchy") else None
+
+    if os.path.isdir(path):
+        entries = sorted(os.path.join(path, name) for name in os.listdir(path))
+        for p in entries:
+            if is_ramses_info(p):
+                return p
+        # A run directory with flat DD0000, DD0001, ... outputs opens the latest one.
+        for p in reversed(entries):
+            found = enzo_param(p)
+            if found:
+                return found
+        return None
+    if is_ramses_info(path):
+        return path
+    return enzo_param(path)
+
+
+def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
+    """Open a native RAMSES or Enzo output with yt and return its leaf cells as CGS1."""
+    try:
+        import yt
+    except ImportError as exc:
+        raise RuntimeError("RAMSES/Enzo import requires yt (pip install yt)") from exc
+    yt.set_log_level(40)
+    ds = yt.load(path)
+    code_type = 6 if str(ds.dataset_type).lower().startswith("ramses") else 5
+    return amr_cells_from_yt(ds, code_type, **kwargs)
+
+
+def amr_cells_from_yt(
+    ds,
+    code_type: int,
+    max_cells: Optional[int] = None,
+    bbox: Optional[tuple[float, float, float, float, float, float]] = None,
+    center_kpc: Optional[tuple[float, float, float]] = None,
+    radius_kpc: Optional[float] = None,
+) -> tuple[dict, dict, None, dict]:
+    """Leaf cells of a yt AMR dataset in the same units and conventions as the HDF5 path."""
+    import numpy as np
+
+    t0 = time.perf_counter()
+    domain_kpc = ds.domain_width.to("kpc").d
+    if center_kpc is not None:
+        center = np.asarray(center_kpc, dtype=np.float64)
+    elif bbox is not None:
+        center = 0.5 * (np.asarray(bbox[:3]) + np.asarray(bbox[3:]))
+    else:
+        center = ds.domain_center.to("kpc").d.astype(np.float64)
+
+    # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
+    # halo guess; add a density-peak pass if users crop AMR runs without a center.
+    if radius_kpc is not None and radius_kpc > 0.0:
+        region = ds.sphere(ds.arr(center, "kpc"), ds.quan(radius_kpc, "kpc"))
+        if bbox is not None:
+            region = ds.intersection([region, ds.box(ds.arr(bbox[:3], "kpc"), ds.arr(bbox[3:], "kpc"))])
+        box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
+    elif bbox is not None:
+        region = ds.box(ds.arr(bbox[:3], "kpc"), ds.arr(bbox[3:], "kpc"))
+        box_size_kpc = max(bbox[3] - bbox[0], bbox[4] - bbox[1], bbox[5] - bbox[2], 1.0)
+    else:
+        region = ds.all_data()
+        box_size_kpc = float(np.max(domain_kpc))
+
+    # Bounded RAM: count cells from the index, then read each io chunk once and keep only every
+    # step-th cell. yt drops a chunk's field data (and derived-field inputs) when the chunk ends.
+    n_raw = sum(int(chunk["index", "ones"].size) for chunk in region.chunks([], "io"))
+    if n_raw == 0:
+        raise ValueError("yt dataset has no gas cells in the requested region")
+    step = max(1, -(-n_raw // max_cells)) if max_cells else 1
+
+    specs = {
+        "density": ("g/cm**3", None),
+        "x": ("kpc", None),
+        "y": ("kpc", None),
+        "z": ("kpc", None),
+        "velocity_x": ("km/s", 0.0),
+        "velocity_y": ("km/s", 0.0),
+        "velocity_z": ("km/s", 0.0),
+        "temperature": ("K", 1e5),
+        # Same solar scale and 0.3 Zsun default as the HDF5 path.
+        "metallicity": ("dimensionless", 0.3 * Z_SOLAR),
+        "cell_volume": ("kpc**3", None),
+        "mass": ("Msun", None),
+    }
+    present = {k for k, (_, d) in specs.items() if d is None or ("gas", k) in ds.derived_field_list}
+    parts: dict[str, list] = {k: [] for k in specs}
+    seen = 0
+    for chunk in region.chunks([], "io"):
+        m = int(chunk["index", "ones"].size)
+        sel = slice((-seen) % step, m, step)  # global stride across chunks
+        seen += m
+        k_sel = len(range(m)[sel])
+        for name, (units, default) in specs.items():
+            if name in present:
+                parts[name].append(np.asarray(chunk["gas", name].to(units).d[sel], dtype=np.float64))
+            else:
+                parts[name].append(np.full(k_sel, default, dtype=np.float64))
+    cols = {k: np.concatenate(v) if v else np.zeros(0) for k, v in parts.items()}
+
+    rho = cols["density"]
+    coords = np.stack([cols[ax] for ax in "xyz"], axis=1)
+    vels = np.stack([cols[f"velocity_{ax}"] for ax in "xyz"], axis=1)
+    nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
+    temp_k = np.clip(cols["temperature"], 10.0, 1e10)
+    z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
+    vol_kpc3 = cols["cell_volume"]
+    # Same volume-equivalent smoothing length as the HDF5 path's no-SmoothingLength fallback.
+    hsml_kpc = np.maximum(2.0 * (3.0 * vol_kpc3 / (4.0 * np.pi)) ** (1.0 / 3.0), 1e-3)
+    masses_msun = cols["mass"]
+
+    # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
+    coords = coords - center
+    per = np.asarray(ds.periodicity, dtype=bool)
+    coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
+    n = coords.shape[0]
+    r_p90 = float(np.percentile(np.linalg.norm(coords, axis=1), 90.0)) if n else 1.0
+
+    f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
+    arrays = {
+        "x_kpc": f4(coords[:, 0]),
+        "y_kpc": f4(coords[:, 1]),
+        "z_kpc": f4(coords[:, 2]),
+        "vx_kms": f4(vels[:, 0]),
+        "vy_kms": f4(vels[:, 1]),
+        "vz_kms": f4(vels[:, 2]),
+        "nh_cm3": f4(nh_cm3),
+        "temp_k": f4(temp_k),
+        "z_zsun": f4(z_zsun),
+        "hsml_kpc": f4(hsml_kpc),
+        "mass_msun": f4(masses_msun),
+        "x_hi": f4(np.zeros(n)),
+    }
+    meta = {
+        "num_cells": n,
+        "redshift": float(getattr(ds, "current_redshift", 0.0) or 0.0),
+        "box_size_kpc": box_size_kpc,
+        "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
+        "rvir_kpc": max(min(r_p90, 0.5 * box_size_kpc), 1.0),
+        "code_type": code_type,
+        "xhat": (1.0, 0.0, 0.0),
+        "yhat": (0.0, 1.0, 0.0),
+        "lhat": (0.0, 0.0, 1.0),
+    }
+    stats = {
+        "shards_total": 1,
+        "shards_read": 1,
+        "shards_skipped": 0,
+        "raw_cells_scanned": int(n_raw),
+        "cells_loaded": int(n),
+        "cropped_by_radius": bool(radius_kpc),
+        "strided_by_budget": step > 1,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+    return meta, arrays, None, stats
+
+
 def write_cgs1(
     stream,
     meta: dict,
@@ -2203,16 +2375,26 @@ def main() -> int:
         center_kpc = _parse_center(args.center)
         selected_shards = _parse_shards(args.shards)
         brick_ranges = _parse_brick_ranges(args.brick_ranges)
-        meta, arrays, stars, stats = load_parttype0_multifile(
-            target,
-            max_cells=args.max_cells,
-            bbox=bbox,
-            center_kpc=center_kpc,
-            radius_kpc=args.radius,
-            selected_shards=selected_shards,
-            brick_ranges=brick_ranges,
-            chunk_rows=args.chunk_rows,
-        )
+        amr_target = _find_amr_output(target)
+        if amr_target:
+            meta, arrays, stars, stats = load_amr_via_yt(
+                amr_target,
+                max_cells=args.max_cells,
+                bbox=bbox,
+                center_kpc=center_kpc,
+                radius_kpc=args.radius,
+            )
+        else:
+            meta, arrays, stars, stats = load_parttype0_multifile(
+                target,
+                max_cells=args.max_cells,
+                bbox=bbox,
+                center_kpc=center_kpc,
+                radius_kpc=args.radius,
+                selected_shards=selected_shards,
+                brick_ranges=brick_ranges,
+                chunk_rows=args.chunk_rows,
+            )
     except Exception as exc:
         sys.stderr.write(f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}\n")
         return 1

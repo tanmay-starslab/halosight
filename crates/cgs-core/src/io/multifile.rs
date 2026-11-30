@@ -124,6 +124,8 @@ pub enum FileFormat {
     Npz,
     Npy,
     CgsSnap,
+    /// Native RAMSES `output_XXXXX/` or Enzo `DDxxxx` AMR output, read through yt by the bridge.
+    AmrYt,
     Unknown,
 }
 
@@ -255,11 +257,79 @@ fn sum_file_bytes(paths: &[PathBuf]) -> Result<u64, IoError> {
     Ok(total)
 }
 
+/// Return the file `yt.load` needs for a native AMR output: the RAMSES `info_XXXXX.txt` of an
+/// `output_XXXXX/` directory, or the Enzo parameter file next to its `.hierarchy`. Mirrors
+/// `_find_amr_output` in `scripts/hdf5_mmap_bridge.py`.
+pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
+    let name_of = |p: &Path| p.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+    // info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
+    let is_ramses_info = |p: &Path| {
+        p.is_file()
+            && name_of(p).is_some_and(|n| {
+                n.strip_prefix("info_")
+                    .and_then(|r| r.strip_suffix(".txt"))
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
+    let enzo_param = |p: &Path| -> Option<PathBuf> {
+        if p.extension().is_some_and(|e| e == "hierarchy") {
+            let param = p.with_extension("");
+            return param.is_file().then_some(param);
+        }
+        let mut hierarchy = p.as_os_str().to_owned();
+        hierarchy.push(".hierarchy");
+        (p.is_file() && Path::new(&hierarchy).is_file()).then(|| p.to_path_buf())
+    };
+
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        entries
+            .iter()
+            .find(|p| is_ramses_info(p))
+            .cloned()
+            // A run directory with flat DD0000, DD0001, ... outputs opens the latest one.
+            .or_else(|| entries.iter().rev().find_map(|p| enzo_param(p)))
+    } else if is_ramses_info(path) {
+        Some(path.to_path_buf())
+    } else {
+        enzo_param(path)
+    }
+}
+
 /// Deterministically resolve a single dataset file, multi-file shard, or multi-file directory
 /// (`snapdir_XXX/`) into a numerically ordered `SnapshotShardSet`.
 pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError> {
     if !path.exists() {
         return Err(IoError::PathNotFound(path.to_path_buf()));
+    }
+
+    if let Some(amr_file) = detect_amr_output(path) {
+        let dir = amr_file.parent().unwrap_or(Path::new("."));
+        let files: Vec<PathBuf> = fs::read_dir(dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        let display_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("amr_output")
+            .to_string();
+        return Ok(SnapshotShardSet {
+            format: FileFormat::AmrYt,
+            display_name,
+            root_path: amr_file.clone(),
+            shards: vec![amr_file],
+            shard_indices: vec![0],
+            total_bytes: sum_file_bytes(&files)?,
+            is_multifile: false,
+            is_contiguous_from_zero: true,
+        });
     }
 
     if path.is_dir() {
@@ -1174,7 +1244,7 @@ pub fn load_hdf5_subvolume(
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
-    if shard_set.format != FileFormat::Hdf5 {
+    if !matches!(shard_set.format, FileFormat::Hdf5 | FileFormat::AmrYt) {
         return Err(SnapshotError::UnsupportedExtension(format!(
             "{:?}",
             shard_set.format
@@ -1262,7 +1332,7 @@ pub fn load_hdf5_subvolume(
 
     let mut snap =
         GasSnapshot::read_cgs1(Cursor::new(output.stdout), shard_set.display_name.clone())?;
-    snap.apply_eeos_cold_phase();
+    apply_eeos_unless_grid_code(&mut snap);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut stats = parse_bridge_streaming_stats(&stderr_text).unwrap_or_else(|| {
@@ -1289,6 +1359,15 @@ pub fn load_hdf5_subvolume(
     Ok((snap, stats))
 }
 
+/// Applies the eEOS cold-phase clamp to particle (SPH/moving-mesh) snapshots only.
+/// Springel & Hernquist (2003) is an AREPO/Gadget sub-grid model; on RAMSES/Enzo/Athena++ cells it
+/// would wrongly cool dense, feedback-heated gas.
+pub fn apply_eeos_unless_grid_code(snap: &mut GasSnapshot) {
+    if !matches!(snap.meta.format, SimFormat::Ramses | SimFormat::AthenaPP) {
+        snap.apply_eeos_cold_phase();
+    }
+}
+
 /// Generalized multi-file / single-file subvolume loader supporting HDF5 (single & `snapdir_*`),
 /// `.cgs-snap` (`CGS1`), and `.npz` archives with `.cgs-idx` culling and bounded-RAM filtering.
 pub fn load_multifile_subvolume(
@@ -1300,7 +1379,7 @@ pub fn load_multifile_subvolume(
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
 
     match shard_set.format {
-        FileFormat::Hdf5 => load_hdf5_subvolume(path, filter),
+        FileFormat::Hdf5 | FileFormat::AmrYt => load_hdf5_subvolume(path, filter),
         FileFormat::CgsSnap => {
             let clean = filter.sanitized();
             if let Some(plan) = plan_brick_index_culling(&shard_set, &clean, None) {
@@ -1344,6 +1423,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn eeos_clamp_skips_grid_codes() {
+        for (format, expect_clamp) in [
+            (SimFormat::ArepoTng, true),
+            (SimFormat::Ramses, false),
+            (SimFormat::AthenaPP, false),
+        ] {
+            let mut snap = GasSnapshot::generate_synthetic_cgm(100, 7);
+            snap.meta.format = format;
+            snap.nh_cm3[0] = 1.0;
+            snap.temp_k[0] = 1e6;
+            apply_eeos_unless_grid_code(&mut snap);
+            assert_eq!(snap.temp_k[0] < 1e6, expect_clamp, "{format:?}");
+        }
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1392,6 +1487,89 @@ mod tests {
         assert_eq!(from_dir.shards, from_3.shards);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_native_ramses_output_dir_resolves_to_yt_amr() {
+        let root = make_temp_dir("ramses");
+        let dir = root.join("output_00080");
+        fs::create_dir_all(&dir).unwrap();
+        write_dummy(&dir.join("info_00080.txt"), 10);
+        write_dummy(&dir.join("amr_00080.out00001"), 100);
+        write_dummy(&dir.join("hydro_00080.out00001"), 200);
+
+        let info = dir.join("info_00080.txt");
+        for target in [&dir, &info] {
+            let set = resolve_snapshot_shards(target).unwrap();
+            assert_eq!(set.format, FileFormat::AmrYt);
+            assert_eq!(set.shards, vec![info.clone()]);
+            assert_eq!(set.display_name, "output_00080");
+            assert_eq!(set.total_bytes, 310);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_native_enzo_output_resolves_to_parameter_file() {
+        let root = make_temp_dir("enzo");
+        let dir = root.join("DD0046");
+        fs::create_dir_all(&dir).unwrap();
+        let param = dir.join("DD0046");
+        write_dummy(&param, 10);
+        write_dummy(&dir.join("DD0046.hierarchy"), 20);
+        write_dummy(&dir.join("DD0046.cpu0000"), 300);
+
+        for target in [dir.clone(), param.clone(), dir.join("DD0046.hierarchy")] {
+            assert_eq!(
+                detect_amr_output(&target),
+                Some(param.clone()),
+                "{target:?}"
+            );
+            assert_eq!(
+                resolve_snapshot_shards(&target).unwrap().format,
+                FileFormat::AmrYt
+            );
+        }
+        // A plain HDF5 file or a parameter file without its hierarchy is not an AMR output.
+        write_dummy(&root.join("snap_099.hdf5"), 8);
+        write_dummy(&root.join("RD0001"), 8);
+        assert_eq!(detect_amr_output(&root.join("snap_099.hdf5")), None);
+        assert_eq!(detect_amr_output(&root.join("RD0001")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_amr_detection_edge_cases() {
+        let root = make_temp_dir("amr_edges");
+        // An HDF5 snapdir with stray info_*.txt files is not a RAMSES output.
+        let snapdir = root.join("snapdir_099");
+        fs::create_dir_all(&snapdir).unwrap();
+        write_dummy(&snapdir.join("info_notes.txt"), 4);
+        write_dummy(&snapdir.join("info_rt_00080.txt"), 4);
+        write_dummy(&snapdir.join("snap_099.0.hdf5"), 8);
+        assert_eq!(detect_amr_output(&snapdir), None);
+
+        // A flat Enzo run directory opens its latest output.
+        let run = root.join("run");
+        fs::create_dir_all(&run).unwrap();
+        for name in ["DD0000", "DD0001", "DD0002"] {
+            write_dummy(&run.join(name), 4);
+            write_dummy(&run.join(format!("{name}.hierarchy")), 4);
+        }
+        assert_eq!(detect_amr_output(&run), Some(run.join("DD0002")));
+        assert_eq!(
+            crate::io::inspect_path_fast(&run).unwrap().sim_code,
+            crate::io::SimCodeKind::EnzoGrid
+        );
+
+        let ramses = root.join("output_00001");
+        fs::create_dir_all(&ramses).unwrap();
+        write_dummy(&ramses.join("info_00001.txt"), 4);
+        assert_eq!(
+            crate::io::inspect_path_fast(&ramses).unwrap().sim_code,
+            crate::io::SimCodeKind::RamsesAmr
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

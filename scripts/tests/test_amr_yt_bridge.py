@@ -1,0 +1,212 @@
+"""Tests for the RAMSES/Enzo yt path of hdf5_mmap_bridge.py.
+
+Run: python3 -m pytest -q scripts/tests/test_amr_yt_bridge.py
+"""
+
+import io
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import hdf5_mmap_bridge as bridge  # noqa: E402
+
+
+def _touch(path: str) -> None:
+    with open(path, "wb") as f:
+        f.write(b"x")
+
+
+class FindAmrOutputTest(unittest.TestCase):
+    def test_ramses_and_enzo_targets(self):
+        with tempfile.TemporaryDirectory() as root:
+            ram = os.path.join(root, "output_00080")
+            os.mkdir(ram)
+            info = os.path.join(ram, "info_00080.txt")
+            _touch(info)
+            _touch(os.path.join(ram, "amr_00080.out00001"))
+            self.assertEqual(bridge._find_amr_output(ram), info)
+            self.assertEqual(bridge._find_amr_output(info), info)
+
+            enzo = os.path.join(root, "DD0046")
+            os.mkdir(enzo)
+            param = os.path.join(enzo, "DD0046")
+            _touch(param)
+            _touch(param + ".hierarchy")
+            for target in (enzo, param, param + ".hierarchy"):
+                self.assertEqual(bridge._find_amr_output(target), param)
+
+            snap = os.path.join(root, "snap_099.hdf5")
+            notes = os.path.join(root, "snapdir_099")
+            os.mkdir(notes)
+            _touch(os.path.join(notes, "info_notes.txt"))
+            _touch(os.path.join(notes, "info_rt_00080.txt"))
+            self.assertIsNone(bridge._find_amr_output(notes))
+            _touch(snap)
+            self.assertIsNone(bridge._find_amr_output(snap))
+
+    def test_flat_enzo_run_opens_latest_output(self):
+        with tempfile.TemporaryDirectory() as run:
+            for name in ("DD0000", "DD0001", "DD0002"):
+                _touch(os.path.join(run, name))
+                _touch(os.path.join(run, name + ".hierarchy"))
+            self.assertEqual(bridge._find_amr_output(run), os.path.join(run, "DD0002"))
+
+    def test_main_dispatches_amr_targets_to_yt(self):
+        with tempfile.TemporaryDirectory() as ram:
+            info = os.path.join(ram, "info_00080.txt")
+            _touch(info)
+            argv = ["hdf5_mmap_bridge.py", ram, "--max-cells", "1000", "--radius", "50"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                bridge, "load_amr_via_yt", return_value=({}, {}, None, {})
+            ) as load, mock.patch.object(bridge, "load_parttype0_multifile") as hdf5, mock.patch.object(
+                bridge, "write_cgs1"
+            ):
+                self.assertEqual(bridge.main(), 0)
+            hdf5.assert_not_called()
+            load.assert_called_once()
+            self.assertEqual(load.call_args.args, (info,))
+            self.assertEqual(load.call_args.kwargs["max_cells"], 1000)
+            self.assertEqual(load.call_args.kwargs["radius_kpc"], 50.0)
+
+    def test_missing_yt_message(self):
+        with mock.patch.dict(sys.modules, {"yt": None}):
+            with self.assertRaisesRegex(RuntimeError, r"pip install yt"):
+                bridge.load_amr_via_yt("/nonexistent/info_00001.txt")
+
+
+try:
+    import numpy as np
+    import yt
+except ImportError:  # pragma: no cover - yt is optional
+    yt = None
+
+
+@unittest.skipIf(yt is None, "yt not installed")
+class AmrCellsFromYtTest(unittest.TestCase):
+    def _uniform_ds(self, nprocs=1):
+        n = 8
+        shape = (n, n, n)
+        rho = 1e-26  # g/cm^3
+        data = {
+            "density": (np.full(shape, rho), "g/cm**3"),
+            "temperature": (np.full(shape, 2e5), "K"),
+            "metallicity": (np.full(shape, 0.5 * bridge.Z_SOLAR), "dimensionless"),
+            "velocity_x": (np.full(shape, 120.0), "km/s"),
+            "velocity_y": (np.zeros(shape), "km/s"),
+            "velocity_z": (np.zeros(shape), "km/s"),
+        }
+        bbox = np.array([[0.0, 80.0], [0.0, 80.0], [0.0, 80.0]])
+        return yt.load_uniform_grid(data, shape, length_unit="kpc", bbox=bbox, nprocs=nprocs), rho
+
+    def test_units_and_conventions(self):
+        ds, rho = self._uniform_ds()
+        meta, arrays, stars, stats = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertIsNone(stars)
+        self.assertEqual(meta["num_cells"], 512)
+        self.assertEqual(meta["code_type"], 6)
+        self.assertAlmostEqual(meta["box_size_kpc"], 80.0, places=4)
+        self.assertEqual(meta["center_kpc"], (40.0, 40.0, 40.0))
+        nh = rho * bridge.XH_DEFAULT / bridge.PROTON_MASS_G
+        np.testing.assert_allclose(arrays["nh_cm3"], nh, rtol=1e-5)
+        np.testing.assert_allclose(arrays["temp_k"], 2e5, rtol=1e-6)
+        np.testing.assert_allclose(arrays["z_zsun"], 0.5, rtol=1e-5)
+        np.testing.assert_allclose(arrays["vx_kms"], 120.0, rtol=1e-5)
+        # 10 kpc cells: mass = rho * V, hsml = 2 * volume-equivalent radius
+        dx_kpc = 10.0
+        np.testing.assert_allclose(
+            arrays["hsml_kpc"], 2.0 * (3.0 / (4.0 * np.pi)) ** (1.0 / 3.0) * dx_kpc, rtol=1e-5
+        )
+        kpc_cm = 3.0856775814913673e21
+        msun_g = 1.988409870698051e33
+        np.testing.assert_allclose(
+            arrays["mass_msun"], rho * (dx_kpc * kpc_cm) ** 3 / msun_g, rtol=1e-4
+        )
+        # Coordinates are recentred on the domain centre.
+        self.assertLess(float(np.max(np.abs(arrays["x_kpc"]))), 40.0)
+        self.assertEqual(stats["cells_loaded"], 512)
+        self.assertFalse(stats["strided_by_budget"])
+
+    def test_sphere_crop_stride_and_cgs1_roundtrip(self):
+        ds, _ = self._uniform_ds()
+        meta, arrays, _, stats = bridge.amr_cells_from_yt(
+            ds, code_type=5, max_cells=50, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0
+        )
+        self.assertTrue(stats["cropped_by_radius"])
+        self.assertTrue(stats["strided_by_budget"])
+        self.assertLessEqual(meta["num_cells"], 50)
+        r = np.sqrt(arrays["x_kpc"] ** 2 + arrays["y_kpc"] ** 2 + arrays["z_kpc"] ** 2)
+        self.assertLessEqual(float(r.max()), 25.0 + 1e-3)
+
+        buf = io.BytesIO()
+        bridge.write_cgs1(buf, meta, arrays)
+        magic, version, n = struct.unpack_from("<4sIQ", buf.getvalue())
+        self.assertEqual((magic, n), (b"CGS1", meta["num_cells"]))
+
+    def test_field_data_not_retained(self):
+        """Peak RAM must follow --max-cells: no full-resolution field may stay cached on the region."""
+        ds, _ = self._uniform_ds()
+        regions = []
+        all_data = ds.all_data
+
+        def capture():
+            regions.append(all_data())
+            return regions[-1]
+
+        with mock.patch.object(ds, "all_data", capture):
+            meta, _, _, stats = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=64)
+        self.assertEqual(stats["raw_cells_scanned"], 512)
+        self.assertEqual(meta["num_cells"], 64)
+        self.assertEqual(len(regions[0].field_data), 0)
+
+    def test_radius_and_bbox_intersect(self):
+        ds, _ = self._uniform_ds()
+        meta, arrays, _, _ = bridge.amr_cells_from_yt(
+            ds, code_type=6, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0,
+            bbox=(40.0, 0.0, 0.0, 80.0, 80.0, 80.0),
+        )
+        self.assertGreater(meta["num_cells"], 0)
+        self.assertGreaterEqual(float(arrays["x_kpc"].min()), 0.0)  # only the x > 40 half of the sphere
+
+    def test_stride_is_global_across_chunks(self):
+        ds, _ = self._uniform_ds(nprocs=8)  # 8 grids of 64 cells, read as separate io chunks
+        meta, _, _, _ = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=50)
+        # step = ceil(512 / 50) = 11 -> ceil(512 / 11) = 47 cells; a per-chunk restart gives 48.
+        self.assertEqual(meta["num_cells"], 47)
+
+    def test_multilevel_reads_leaf_cells_only(self):
+        """Parent cells under a refined patch must not be counted twice."""
+        rho = 1e-26
+        n = 8
+
+        def fields(shape):
+            return {
+                "density": (np.full(shape, rho), "g/cm**3"),
+                "temperature": (np.full(shape, 2e5), "K"),
+                "metallicity": (np.full(shape, 0.5 * bridge.Z_SOLAR), "dimensionless"),
+                "velocity_x": (np.zeros(shape), "km/s"),
+                "velocity_y": (np.zeros(shape), "km/s"),
+                "velocity_z": (np.zeros(shape), "km/s"),
+            }
+
+        grids = [
+            dict(left_edge=[0.0] * 3, right_edge=[80.0] * 3, level=0, dimensions=[n] * 3, **fields((n,) * 3)),
+            # Refines the [0, 40]^3 octant: 64 root cells become 512 cells of 5 kpc.
+            dict(left_edge=[0.0] * 3, right_edge=[40.0] * 3, level=1, dimensions=[n] * 3, **fields((n,) * 3)),
+        ]
+        bbox = np.array([[0.0, 80.0]] * 3)
+        ds = yt.load_amr_grids(grids, [2 * n] * 3, length_unit="kpc", bbox=bbox)
+        meta, arrays, _, _ = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertEqual(meta["num_cells"], n**3 - 64 + n**3)
+        kpc_cm = 3.0856775814913673e21
+        msun_g = 1.988409870698051e33
+        np.testing.assert_allclose(
+            float(np.sum(arrays["mass_msun"], dtype=np.float64)), rho * (80.0 * kpc_cm) ** 3 / msun_g, rtol=1e-4
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

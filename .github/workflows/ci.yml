@@ -59,7 +59,7 @@ jobs:
           cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install dependencies
-        run: python -m pip install numpy h5py pytest
+        run: python -m pip install numpy h5py pytest "yt>=4.3,<5"
 
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests

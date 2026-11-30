@@ -910,14 +910,14 @@ pub fn import_formats_catalog() -> ImportFormatsCatalog {
             display_name: DatasetFormat::RamsesAmr.display_name().to_string(),
             extensions: vec!["info_XXXXX.txt".into(), ".ramses".into(), ".hydro".into()],
             default_unit_preset: UnitPreset::Ramses,
-            description: "RAMSES AMR info_XXXXX.txt cosmological unit header (unit_l, unit_d, unit_t, aexp, H0) + hydro cell tables.".into(),
+            description: "Native RAMSES output_XXXXX/ directories open as simulations through yt (pip install yt); this importer reads info_XXXXX.txt with an inline # HYDRO_TABLE or a sibling hydro cell CSV.".into(),
         },
         SupportedFormatInfo {
             id: DatasetFormat::EnzoAmr.id().to_string(),
             display_name: DatasetFormat::EnzoAmr.display_name().to_string(),
             extensions: vec![".enzo".into(), "RD00XX".into(), "DD00XX".into(), ".hierarchy".into()],
             default_unit_preset: UnitPreset::Enzo,
-            description: "Enzo / yt AMR parameter files (CosmologyCurrentRedshift, LengthUnits, DensityUnits, TimeUnits) + grid flattening.".into(),
+            description: "Native Enzo DDxxxx/RDxxxx outputs (parameter file + .hierarchy) open as simulations through yt (pip install yt); this importer reads parameter files with an inline # ENZO_GRIDS cell table.".into(),
         },
         SupportedFormatInfo {
             id: DatasetFormat::TipsyBinary.id().to_string(),

@@ -21,6 +21,7 @@ pub enum SimCodeKind {
     Swift,
     AthenaGrid,
     EnzoGrid,
+    RamsesAmr,
     FitsCube,
     NumpyNpz,
     GenericHdf5,
@@ -39,6 +40,7 @@ impl SimCodeKind {
             Self::Swift => "SWIFT",
             Self::AthenaGrid => "Athena++ Grid",
             Self::EnzoGrid => "Enzo AMR Grid",
+            Self::RamsesAmr => "RAMSES AMR",
             Self::FitsCube => "FITS Data Cube",
             Self::NumpyNpz => "NumPy Archive (NPZ/NPY)",
             Self::GenericHdf5 => "Generic HDF5",
@@ -48,7 +50,10 @@ impl SimCodeKind {
     /// Returns `true` if this format represents a uniform or AMR grid rather than
     /// unstructured Voronoi/SPH particles.
     pub fn is_grid(self) -> bool {
-        matches!(self, Self::AthenaGrid | Self::EnzoGrid | Self::FitsCube)
+        matches!(
+            self,
+            Self::AthenaGrid | Self::EnzoGrid | Self::RamsesAmr | Self::FitsCube
+        )
     }
 
     /// Infer simulation code from discovered HDF5 gas dataset names, top-level group names,
