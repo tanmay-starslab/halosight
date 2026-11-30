@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Write a tiny synthetic TNG (Arepo) or FIRE (GIZMO) gas cutout for bridge tests.
+
+Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire]
+
+Cell i (0..63) sits on a 4x4x4 grid. Every field is a closed-form function of i so the Python
+and Rust tests can recompute the expected physical values by hand:
+
+  Coordinates      = 500 + 10 * (i % 4, i // 4 % 4, i // 16)   [ckpc/h]
+  Density          = 1e-6 * (1 + i)                            [1e10 Msun/h / (ckpc/h)^3]
+  InternalEnergy   = 100 * (1 + i)                             [(km/s)^2]
+  ElectronAbundance= 1.0 + 0.01 * i
+  Metallicity      = 0.0127 * (1 + i) / 64                     [mass fraction]
+  Masses           = 1e-5                                      [1e10 Msun/h]
+
+Header: Redshift = 1, HubbleParam = 0.7, BoxSize = 1000 ckpc/h, Gadget code units.
+No Velocities, so the bridge's disk-frame rotation is the identity.
+"""
+
+from __future__ import annotations
+
+import sys
+
+N_CELLS = 64
+REDSHIFT = 1.0
+HUBBLE = 0.7
+BOX_CKPC_H = 1000.0
+UNIT_LENGTH_CM = 3.085678e21
+UNIT_MASS_G = 1.989e43
+UNIT_VEL_CMS = 1.0e5
+
+
+def fixture_fields():
+    import numpy as np
+
+    i = np.arange(N_CELLS, dtype=np.float64)
+    coords = 500.0 + 10.0 * np.stack([i % 4, (i // 4) % 4, i // 16], axis=1)
+    return {
+        "Coordinates": coords,
+        "Density": 1e-6 * (1.0 + i),
+        "InternalEnergy": 100.0 * (1.0 + i),
+        "ElectronAbundance": 1.0 + 0.01 * i,
+        "Metallicity": 0.0127 * (1.0 + i) / N_CELLS,
+        "Masses": np.full(N_CELLS, 1e-5),
+    }
+
+
+def write_fixture(path: str, flavor: str = "tng") -> None:
+    import h5py
+    import numpy as np
+
+    if flavor not in ("tng", "fire"):
+        raise ValueError(f"unknown flavor {flavor!r}")
+    fields = fixture_fields()
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = REDSHIFT
+        hdr.attrs["Time"] = 1.0 / (1.0 + REDSHIFT)
+        hdr.attrs["HubbleParam"] = HUBBLE
+        hdr.attrs["BoxSize"] = BOX_CKPC_H
+        hdr.attrs["Omega0"] = 0.3089
+        hdr.attrs["OmegaLambda"] = 0.6911
+        hdr.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
+        hdr.attrs["UnitMass_in_g"] = UNIT_MASS_G
+        hdr.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
+        hdr.attrs["NumPart_ThisFile"] = np.array([N_CELLS, 0, 0, 0, 0, 0], dtype=np.int32)
+        hdr.attrs["NumPart_Total"] = np.array([N_CELLS, 0, 0, 0, 0, 0], dtype=np.uint32)
+        hdr.attrs["MassTable"] = np.zeros(6)
+        if flavor == "fire":
+            hdr.attrs["Compactify_Version"] = 1
+        pt0 = f.create_group("PartType0")
+        for key in ("Coordinates", "Density", "InternalEnergy", "ElectronAbundance", "Masses"):
+            pt0.create_dataset(key, data=fields[key].astype(np.float32))
+        if flavor == "tng":
+            pt0.create_dataset("GFM_Metallicity", data=fields["Metallicity"].astype(np.float32))
+        else:
+            # GIZMO stores 11 species; column 0 is the total metal mass fraction.
+            met = np.zeros((N_CELLS, 11), dtype=np.float32)
+            met[:, 0] = fields["Metallicity"]
+            pt0.create_dataset("Metallicity", data=met)
+            pt0.create_dataset("SmoothingLength", data=np.full(N_CELLS, 5.0, dtype=np.float32))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__)
+    write_fixture(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else "tng")

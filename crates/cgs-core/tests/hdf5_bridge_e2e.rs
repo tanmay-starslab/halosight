@@ -1,0 +1,104 @@
+//! End-to-end HDF5 import through `scripts/hdf5_mmap_bridge.py` on a synthetic TNG/FIRE cutout.
+//!
+//! The fixture is written at test time by `scripts/tests/hdf5_fixture.py` (needs python3 + h5py).
+//! Without them the test prints a skip notice and returns, unless `CGS_REQUIRE_H5` is set (CI),
+//! in which case the missing toolchain is a failure.
+
+use cgs_core::{load_hdf5_subvolume, SimFormat, SubvolumeFilter};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+// CODATA 2018 proton mass and exact SI-2019 Boltzmann constant, in CGS.
+const M_P: f64 = 1.672_621_923_69e-24;
+const K_B: f64 = 1.380_649e-16;
+const X_H: f64 = 0.76;
+/// TNG solar metallicity (Asplund et al. 2009, as adopted by Pillepich et al. 2018).
+const Z_SUN: f64 = 0.0127;
+const UNIT_LENGTH_CM: f64 = 3.085_678e21;
+const UNIT_MASS_G: f64 = 1.989e43;
+const A: f64 = 0.5; // Redshift = 1
+const H: f64 = 0.7;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Write the fixture, or return `None` (skip) when python3/h5py is unavailable.
+fn write_fixture(flavor: &str) -> Option<PathBuf> {
+    let out = std::env::temp_dir().join(format!(
+        "cgs_bridge_e2e_{}_{flavor}.hdf5",
+        std::process::id()
+    ));
+    let script = repo_root().join("scripts/tests/hdf5_fixture.py");
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let status = Command::new(&python).arg(&script).arg(&out).arg(flavor).output();
+    match status {
+        Ok(o) if o.status.success() => Some(out),
+        other => {
+            let why = match other {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                "CGS_REQUIRE_H5 is set but the HDF5 fixture could not be written: {why}"
+            );
+            eprintln!("skipping HDF5 bridge e2e test (needs {python} with numpy + h5py): {why}");
+            None
+        }
+    }
+}
+
+fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
+    let Some(path) = write_fixture(flavor) else {
+        return;
+    };
+    let result = load_hdf5_subvolume(&path, &SubvolumeFilter::default());
+    let _ = std::fs::remove_file(&path);
+    let (snap, stats) = result.expect("bridge should load the synthetic cutout");
+
+    assert_eq!(snap.len(), 64);
+    assert_eq!(stats.cells_loaded, 64);
+    assert!(format_ok(&snap.meta.format), "{flavor}: got {:?}", snap.meta.format);
+    assert!((snap.meta.redshift - 1.0).abs() < 1e-9);
+
+    let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
+    for i in 0..64 {
+        let fi = i as f64;
+        let ix = (i % 4) as f64;
+        let iy = ((i / 4) % 4) as f64;
+        let iz = (i / 16) as f64;
+
+        // Displacement from cell 0 is rotation/recentre invariant: 10 ckpc/h steps * a / h.
+        let dx = snap.x_kpc[i] - snap.x_kpc[0];
+        let dy = snap.y_kpc[i] - snap.y_kpc[0];
+        let dz = snap.z_kpc[i] - snap.z_kpc[0];
+        let got_d = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
+        let want_d = 10.0 * (ix * ix + iy * iy + iz * iz).sqrt() * A / H;
+        assert!((got_d - want_d).abs() < 1e-4, "{flavor} cell {i}: d={got_d} want {want_d}");
+
+        let rho_cgs = 1e-6 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
+        let nh = rho_cgs * X_H / M_P;
+        assert!(rel(snap.nh_cm3[i], nh) < 1e-5, "{flavor} cell {i}: nH={} want {nh}", snap.nh_cm3[i]);
+
+        let xe = 1.0 + 0.01 * fi;
+        let mu = 4.0 / (1.0 + 3.0 * X_H + 4.0 * X_H * xe);
+        let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * 1e10 * mu * M_P / K_B;
+        assert!(rel(snap.temp_k[i], temp) < 1e-5, "{flavor} cell {i}: T={} want {temp}", snap.temp_k[i]);
+
+        let zsun = 0.0127 * (1.0 + fi) / 64.0 / Z_SUN;
+        assert!(rel(snap.metallicity_zsun[i], zsun) < 1e-5, "{flavor} cell {i}: Z={}", snap.metallicity_zsun[i]);
+
+        assert!(rel(snap.ne_cm3[i], nh * xe) < 1e-5, "{flavor} cell {i}: ne={}", snap.ne_cm3[i]);
+    }
+}
+
+#[test]
+fn hdf5_bridge_tng_cutout_units_end_to_end() {
+    check_flavor("tng", |f| matches!(f, SimFormat::ArepoTng));
+}
+
+#[test]
+fn hdf5_bridge_fire_cutout_units_end_to_end() {
+    check_flavor("fire", |f| matches!(f, SimFormat::GizmoFire));
+}
