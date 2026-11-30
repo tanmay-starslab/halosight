@@ -973,17 +973,17 @@ pub struct RayCastApiRequest {
     /// If true, add SPICE absorbers for all ions to the response.
     #[serde(default)]
     pub include_absorbers: bool,
-    /// SPICE parameters (SALSA defaults when omitted).
+    /// SPICE parameters (SALSA defaults when omitted); sending them implies `include_absorbers`.
     #[serde(default)]
     pub spice: Option<SpiceConfig>,
 }
 
-/// Validated SPICE extraction for the `include_absorbers` request flag.
+/// Validated SPICE extraction for the `include_absorbers` flag; sending `spice` also opts in.
 fn absorbers_for(
     include: bool,
     spice: Option<SpiceConfig>,
 ) -> Result<Option<SpiceConfig>, Box<Response>> {
-    if !include {
+    if !include && spice.is_none() {
         return Ok(None);
     }
     let cfg = spice.unwrap_or_default();
