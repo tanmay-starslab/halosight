@@ -226,8 +226,8 @@ pub struct LiveWsQuery {
     pub token: Option<String>,
 }
 
-/// Constant-time string comparison for bearer/query tokens.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Constant-time string comparison for bearer/query/cookie tokens.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

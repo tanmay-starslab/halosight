@@ -58,6 +58,7 @@ pub const REDACTED_ENV_VARS: &[&str] = &[
     "HF_TOKEN",
     "GITHUB_TOKEN",
     "OPENAI_API_KEY",
+    "CGS_AUTH_TOKEN",
     "CGS_LIVE_TOKEN",
     "JUPYTER_TOKEN",
     "AWS_ACCESS_KEY_ID",
@@ -91,6 +92,7 @@ pub struct NotebookBridgeState {
     bind_addr: Arc<RwLock<String>>,
     scripts_dir: PathBuf,
     allow_override: Option<bool>,
+    token_protected: bool,
     probe_cache: Arc<RwLock<Option<PythonEnvProbe>>>,
 }
 
@@ -106,6 +108,7 @@ impl NotebookBridgeState {
             bind_addr: Arc::new(RwLock::new("127.0.0.1:8790".to_string())),
             scripts_dir: discover_scripts_dir(),
             allow_override: None,
+            token_protected: false,
             probe_cache: Arc::new(RwLock::new(None)),
         }
     }
@@ -127,6 +130,14 @@ impl NotebookBridgeState {
     /// Override execution permission explicitly (primarily for deterministic security tests).
     pub fn with_allow_override(mut self, allow: bool) -> Self {
         self.allow_override = Some(allow);
+        self
+    }
+
+    /// Mark this server as a token-protected remote worker (`CGS_AUTH_TOKEN`): Python cells are
+    /// then refused unless `CGS_ALLOW_LOCAL_PYTHON=1`, since loopback on a shared login node is
+    /// reachable by every user on that host.
+    pub fn with_token_protected(mut self, protected: bool) -> Self {
+        self.token_protected = protected;
         self
     }
 
@@ -154,6 +165,16 @@ impl NotebookBridgeState {
 
         if env_flag_enabled("CGS_ALLOW_LOCAL_PYTHON") {
             return (true, "CGS_ALLOW_LOCAL_PYTHON=1".to_string());
+        }
+
+        let auth_token_env_set = std::env::var("CGS_AUTH_TOKEN")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if self.token_protected || auth_token_env_set {
+            return (
+                false,
+                "Refused: remote workers (CGS_AUTH_TOKEN set) do not run Python unless CGS_ALLOW_LOCAL_PYTHON=1.".to_string(),
+            );
         }
 
         let addr = self.bind_addr();
@@ -1277,6 +1298,25 @@ mod tests {
         assert!(validate_loopback_jupyter_url("https://evil.example.org:8888").is_err());
         assert!(validate_loopback_jupyter_url("file:///etc/passwd").is_err());
         assert!(validate_loopback_jupyter_url("http://user:pass@127.0.0.1:8888").is_err());
+    }
+
+    #[test]
+    fn test_token_protected_worker_refuses_python_on_loopback() {
+        let st = NotebookBridgeState::new().with_token_protected(true);
+        st.set_bind_addr("127.0.0.1:18890");
+        if !env_flag_enabled("CGS_ALLOW_LOCAL_PYTHON") {
+            let (allowed, reason) = st.execution_policy();
+            assert!(!allowed);
+            assert!(reason.contains("CGS_AUTH_TOKEN"));
+        }
+        let open = NotebookBridgeState::new();
+        open.set_bind_addr("127.0.0.1:18890");
+        if std::env::var("CGS_AUTH_TOKEN")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            assert!(open.is_execution_allowed());
+        }
     }
 
     #[test]

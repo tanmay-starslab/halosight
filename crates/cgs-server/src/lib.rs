@@ -284,6 +284,8 @@ pub struct AppState {
     pub tng_api: tng_api::TngApiConfig,
     pub remote_ssh: remote_ssh::RemoteSshManager,
     pub notebook: jupyter_bridge::NotebookBridgeState,
+    /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
+    pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -298,6 +300,10 @@ impl AppState {
             .unwrap_or_else(|_| reqwest::Client::new());
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
+        let auth_token = std::env::var("CGS_AUTH_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
 
         Self {
             loaded: Arc::new(RwLock::new(None)),
@@ -332,7 +338,9 @@ impl AppState {
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),
             remote_ssh,
-            notebook: jupyter_bridge::NotebookBridgeState::new(),
+            notebook: jupyter_bridge::NotebookBridgeState::new()
+                .with_token_protected(auth_token.is_some()),
+            auth_token,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -384,6 +392,15 @@ impl AppState {
     /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
     pub fn with_live_token(mut self, token: impl Into<String>) -> Self {
         self.live_rpc = self.live_rpc.with_token(token);
+        self
+    }
+
+    /// Require `token` on every API/WS/portal route (as `CGS_AUTH_TOKEN` does); also disables
+    /// local Python execution unless `CGS_ALLOW_LOCAL_PYTHON=1`.
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        let t = token.into().trim().to_string();
+        self.auth_token = (!t.is_empty()).then_some(t);
+        self.notebook = self.notebook.with_token_protected(self.auth_token.is_some());
         self
     }
 
@@ -924,6 +941,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             state.clone(),
             perf_api::latency_tracking_middleware,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_token_middleware,
+        ))
         .with_state(state);
 
     let router = if ui_dir.exists() {
@@ -952,6 +973,69 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         ))
         .layer(CompressionLayer::new())
         .layer(cors)
+}
+
+#[derive(serde::Deserialize)]
+struct AuthTokenQuery {
+    token: Option<String>,
+}
+
+/// Check `CGS_AUTH_TOKEN` via `Authorization: Bearer`, `?token=` (for WebSockets), or
+/// `cgs_token` cookie using constant-time comparison. Unset/empty token keeps local dev open.
+fn verify_auth_token(
+    expected_token: Option<&str>,
+    query_token: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let Some(expected) = expected_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+
+    if live_rpc::verify_live_token(Some(expected), query_token, headers) {
+        return true;
+    }
+
+    for cookie_hdr in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(raw) = cookie_hdr.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
+                let val = val.trim();
+                if !val.is_empty()
+                    && live_rpc::constant_time_eq(val.as_bytes(), expected.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Reject API/WS/portal requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
+/// or `?token=` for WebSockets). The static UI fallback is mounted after this layer and stays
+/// unauthenticated.
+async fn auth_token_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+        .ok()
+        .and_then(|q| q.0.token);
+    if verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers()) {
+        return next.run(req).await;
+    }
+    (
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::Json(
+            serde_json::json!({ "error": "Unauthorized: this server requires CGS_AUTH_TOKEN" }),
+        ),
+    )
+        .into_response()
 }
 
 /// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,

@@ -5552,3 +5552,99 @@ use std::io::Read;
             assert_eq!(nosniff.unwrap(), "nosniff");
         }
     }
+
+    /// Remote workers (`CGS_AUTH_TOKEN`) must reject every API/WS request without the token,
+    /// including `/api/health` (so the launcher's readiness probe proves it reached its own worker),
+    /// accept `Authorization: Bearer`, `cgs_token` cookie, or `?token=`, keep local dev open when
+    /// unset, and disable Python execution by default.
+    #[tokio::test]
+    async fn test_auth_token_gates_api_routes_and_disables_python() {
+        let tmp = std::env::temp_dir().join("cgs-auth-token-test");
+        let open = build_router(AppState::new(&tmp, &tmp));
+        let gated_state = AppState::new(&tmp, &tmp).with_auth_token("s3cret-token");
+        assert!(
+            !gated_state.notebook.is_execution_allowed(),
+            "Python execution must be disabled when auth_token is set"
+        );
+        let gated = build_router(gated_state);
+
+        let get = |uri: &str, auth: Option<&str>, cookie: Option<&str>| {
+            let mut b = Request::builder().uri(uri);
+            if let Some(a) = auth {
+                b = b.header(header::AUTHORIZATION, a);
+            }
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+
+        for uri in ["/api/health", "/api/fs/list?dir=/tmp", "/api/notebook/status"] {
+            let resp = gated.clone().oneshot(get(uri, None, None)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} without token");
+            let resp = gated
+                .clone()
+                .oneshot(get(uri, Some("Bearer wrong"), None))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} wrong bearer");
+            let resp = gated
+                .clone()
+                .oneshot(get(uri, None, Some("cgs_token=wrong")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} wrong cookie");
+        }
+
+        // Right Bearer token returns 200 on both /api/health and /api/fs/list.
+        for uri in ["/api/health", "/api/fs/list?dir=/tmp"] {
+            let resp = gated
+                .clone()
+                .oneshot(get(uri, Some("Bearer s3cret-token"), None))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} with valid bearer");
+        }
+
+        // `cgs_token` cookie is accepted (even alongside other cookies).
+        let resp = gated
+            .clone()
+            .oneshot(get(
+                "/api/health",
+                None,
+                Some("theme=dark; cgs_token=s3cret-token; lang=en"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // WebSocket clients cannot set headers, so `?token=` is accepted too.
+        let resp = gated
+            .clone()
+            .oneshot(get("/api/health?token=s3cret-token", None, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Authenticated remote worker still refuses Python cell execution with 403.
+        let exec_resp = gated
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header(header::AUTHORIZATION, "Bearer s3cret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"code":"print(1)"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::FORBIDDEN);
+
+        // Unset token keeps local development open.
+        for uri in ["/api/health", "/api/fs/list?dir=/tmp"] {
+            let resp = open.clone().oneshot(get(uri, None, None)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} when unset");
+        }
+    }
