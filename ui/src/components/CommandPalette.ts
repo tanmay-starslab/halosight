@@ -1353,7 +1353,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle 3D Viewport',
-      'Alt+2 — Show or hide the 3D viewport pane',
+      'Show or hide the 3D viewport pane',
       'toggle 3d viewport pane hide show workspace',
       21,
       () => {
@@ -1365,7 +1365,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Spectra Pane',
-      'Alt+3 — Show or hide the spectra pane',
+      'Show or hide the spectra pane',
       'toggle spectra pane hide show workspace',
       21,
       () => {

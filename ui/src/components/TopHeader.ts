@@ -306,17 +306,11 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-3d-pane">
                 <span>3D Viewport</span>
-                <span class="menu-meta">
-                  <span class="menu-check" data-check="pane3d"></span>
-                  <span class="menu-kbd">Alt+2</span>
-                </span>
+                <span class="menu-check" data-check="pane3d"></span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-spectra-pane">
                 <span>Spectra Pane</span>
-                <span class="menu-meta">
-                  <span class="menu-check" data-check="paneSpectra"></span>
-                  <span class="menu-kbd">Alt+3</span>
-                </span>
+                <span class="menu-check" data-check="paneSpectra"></span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-status-bar">
                 <span>Status Bar</span>
