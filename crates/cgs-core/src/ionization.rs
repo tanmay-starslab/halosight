@@ -276,7 +276,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "OI 1302",
         lambda_a: 1302.1685,
         f_osc: 0.0480,
-        gamma_s: 5.65e8, // total upper-level decay rate (Morton 2003), not the single-branch A
+        gamma_s: 5.65e8, // Morton (2003) Table 2 Gamma column (damping constant), not the single-branch A
         mass_amu: 15.9994,
         solar_abundance: 4.90e-4,
         scales_with_z: true,
@@ -523,6 +523,8 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "OVIII 18.97",
         // Blended Ly-alpha doublet (18.9671 + 18.9725, f = 0.277 + 0.139; Verner et al. 1996),
         // the same convention the fitter (LINE_ID_CATALOG) and UI use.
+        // shortcut: the components are 85 km/s apart, so the blend is exact only for optically
+        // thin lines at R <~ 1000; split into two lines for saturated or high-R O VIII.
         lambda_a: 18.9689,
         f_osc: 0.416,
         gamma_s: 2.57e12,
@@ -1574,9 +1576,21 @@ mod tests {
             );
             assert!((0..3).all(|k| close(s[k], l[k])), "{id}: {s:?} vs {l:?}");
         }
-        // Morton (2003) Table 2 wavelengths that the synthesis previously had at 1991 values.
+        // Literal pins for every value this table was moved to, so both tables cannot drift
+        // together. Morton (2003, ApJS 149, 205) Table 2:
         assert_eq!(IonId::CIV.spec().lambda_a, 1548.2040);
+        assert_eq!(IonId::CIV.spec().gamma_s, 2.643e8);
         assert_eq!(IonId::SiIV.spec().lambda_a, 1393.7602);
+        assert_eq!(IonId::CIII.spec().lambda_a, 977.0201);
+        assert_eq!(IonId::OVI.spec().gamma_s, 4.149e8);
+        assert_eq!(IonId::SiII.spec().f_osc, 1.18);
+        assert_eq!(IonId::SiIII.spec().f_osc, 1.63);
+        assert_eq!(IonId::OI.spec().f_osc, 0.0480);
+        assert_eq!(IonId::OI.spec().gamma_s, 5.65e8);
+        // O VIII Ly-alpha doublet blend, Verner, Verner & Ferland (1996, ADNDT 64, 1):
+        // 18.9671 A (f = 0.277) + 18.9725 A (f = 0.139); f-weighted centroid, summed f.
+        assert_eq!(IonId::OVIII.spec().lambda_a, 18.9689);
+        assert_eq!(IonId::OVIII.spec().f_osc, 0.416);
     }
 
     #[test]
