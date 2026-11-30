@@ -1684,12 +1684,14 @@ button {
 }
 
 .studio-shell .spectra-row-context .segmented-btn {
-  height: 22px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 6px;
   font-size: 11px;
 }
 
 .studio-shell .spectra-row-context .spectra-telemetry-pill {
+  min-height: 24px;
   height: 24px;
   padding: 0 6px;
   font-size: 11px;
@@ -1697,6 +1699,7 @@ button {
 }
 
 .studio-shell .spectra-row-context .mini-pill-btn {
+  min-height: 24px;
   height: 24px;
   padding: 0 6px;
   font-size: 11px;
@@ -1709,14 +1712,18 @@ button {
 
 @media (max-width: 1360px) {
   .studio-shell .spectra-row-context .segmented-btn {
+    min-height: 24px;
+    height: 24px;
     padding: 0 5px;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   .studio-shell .spectra-row-context .spectra-telemetry-pill,
   .studio-shell .spectra-row-context .mini-pill-btn {
+    min-height: 24px;
+    height: 24px;
     padding: 0 5px;
-    font-size: 10.5px;
+    font-size: 11px;
     gap: 3px;
   }
 }
@@ -1729,11 +1736,12 @@ button {
 
   .studio-shell .spectra-row-primary {
     gap: 4px 6px;
-    min-height: 24px;
+    min-height: 26px;
   }
 
   .studio-shell .spectra-view-tabs .segmented-btn {
-    height: 22px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 6px;
     font-size: 11.5px;
   }
@@ -1749,16 +1757,18 @@ button {
   }
 
   .studio-shell .spectra-row-context .segmented-btn {
-    height: 21px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 5px;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   .studio-shell .spectra-row-context .spectra-telemetry-pill,
   .studio-shell .spectra-row-context .mini-pill-btn {
-    height: 21px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 6px;
-    font-size: 10.5px;
+    font-size: 11px;
     gap: 4px;
   }
 }
@@ -5889,11 +5899,12 @@ input[type='range'].studio-range:focus-visible {
   .studio-shell .spectra-row-primary {
     flex-wrap: nowrap;
     gap: 4px 6px;
-    min-height: 24px;
+    min-height: 26px;
   }
 
   .studio-shell .spectra-view-tabs .segmented-btn {
-    height: 22px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 6px;
     font-size: 11.5px;
   }
@@ -5911,16 +5922,18 @@ input[type='range'].studio-range:focus-visible {
 
   .spectra-toolbar .segmented-btn,
   .studio-shell .spectra-row-context .segmented-btn {
-    height: 21px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 5px;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   .spectra-telemetry-pill,
   .studio-shell .spectra-row-context .spectra-telemetry-pill {
-    height: 21px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 6px;
-    font-size: 10.5px;
+    font-size: 11px;
     gap: 4px;
   }
 
@@ -5942,7 +5955,8 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .spectra-toolbar .toggle-chip {
-    height: 22px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 6px;
     font-size: 11px;
     gap: 3px;
@@ -5950,26 +5964,29 @@ input[type='range'].studio-range:focus-visible {
 
   .spectra-toolbar .mini-pill-btn,
   .studio-shell .spectra-row-context .mini-pill-btn {
-    height: 21px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 6px;
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   .studio-shell .sightline-scrubber {
-    height: 22px;
+    min-height: 26px;
+    height: 26px;
     padding: 1px 4px 1px 2px;
     gap: 2px;
   }
 
   .studio-shell .sightline-scrubber button {
-    min-width: 16px;
-    height: 18px;
-    padding: 0 2px;
+    min-width: 24px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 3px;
     font-size: 11px;
   }
 
   .studio-shell .sightline-scrubber-index {
-    font-size: 10px;
+    font-size: 11px;
     padding: 0 2px;
   }
 
@@ -7153,33 +7170,36 @@ input[type='range'].studio-range:focus-visible {
   .studio-shell .spectra-row-primary {
     flex-wrap: nowrap;
     gap: 4px;
-    min-height: 24px;
+    min-height: 26px;
   }
 
   .studio-shell .spectra-view-tabs .segmented-btn {
-    height: 22px;
-    padding: 0 4.5px;
-    font-size: 10.5px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
   }
 
   .studio-shell .sightline-scrubber {
-    height: 24px;
+    min-height: 26px;
+    height: 26px;
     padding: 1px 4px 1px 2px;
     gap: 1px;
-    font-size: 10px;
+    font-size: 11px;
   }
 
   .studio-shell .sightline-scrubber button {
-    min-width: 15px;
-    height: 18px;
-    padding: 0 2px;
-    font-size: 10.5px;
+    min-width: 24px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 3px;
+    font-size: 11px;
   }
 
   .studio-shell .sightline-scrubber > span:not(.v-sep),
   .studio-shell .sightline-scrubber-index,
   .studio-shell .sightline-scrubber-b {
-    font-size: 10px;
+    font-size: 11px;
     padding: 0 2px;
   }
 
@@ -7195,12 +7215,14 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .studio-shell .spectra-row-context .segmented-btn {
-    height: 22px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 5.5px;
     font-size: 11px;
   }
 
   .studio-shell .spectra-row-context .spectra-telemetry-pill {
+    min-height: 24px;
     height: 24px;
     padding: 0 6px;
     font-size: 11px;
@@ -7208,6 +7230,7 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .studio-shell .spectra-row-context .mini-pill-btn {
+    min-height: 24px;
     height: 24px;
     padding: 0 6px;
     font-size: 11px;
@@ -8016,20 +8039,23 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .spectra-context-right .segmented {
-    height: 24px;
-    padding: 1.5px;
+    min-height: 26px;
+    height: auto;
+    padding: 1px;
   }
 
   .spectra-context-right .segmented-btn,
   .spectra-view-toggle [data-spectra-view] {
-    height: 19px;
-    padding: 0 5.5px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 6px;
     font-size: 11px;
   }
 
   .spectra-context-right .toggle-chip {
-    height: 23px;
-    padding: 0 5.5px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 6px;
     font-size: 11px;
     gap: 3px;
   }
@@ -8041,52 +8067,57 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .spectra-context-row {
-    padding: 3px 3px;
+    padding: 3px 4px;
     min-height: 30px;
-    gap: 2px;
+    gap: 3px;
   }
 
   .spectra-context-left,
   .spectra-context-right {
-    gap: 2px;
+    gap: 3px;
   }
 
   .spectra-context-left .sightline-scrubber {
-    height: 21px;
-    padding: 0 1px;
-    gap: 0;
+    min-height: 26px;
+    height: 26px;
+    padding: 1px 3px;
+    gap: 1px;
   }
 
   .spectra-context-left .sightline-scrubber button {
-    min-width: 11px;
-    height: 16px;
-    padding: 0 1px;
-    font-size: 9px;
+    min-width: 24px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 3px;
+    font-size: 11px;
   }
 
   .spectra-context-left .sightline-scrubber-index {
-    font-size: 9px;
-    letter-spacing: -0.04em;
-    padding: 0;
+    font-size: 11px;
+    letter-spacing: 0;
+    padding: 0 2px;
   }
 
   .spectra-context-right .segmented {
-    height: 21px;
+    min-height: 26px;
+    height: auto;
     padding: 1px;
   }
 
   .spectra-context-right .segmented-btn,
   .spectra-view-toggle [data-spectra-view] {
-    height: 17px;
-    padding: 0 2.5px;
-    font-size: 9px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
   }
 
   .spectra-context-right .toggle-chip {
-    height: 20px;
-    padding: 0 3px;
-    font-size: 9px;
-    gap: 1.5px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
   }
 }
 
@@ -8456,59 +8487,19 @@ input[type='range'].studio-range:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .scale-rail,
-  .rail-collapse-btn svg,
-  .split-pane,
-  .split-pane.pane-enter,
-  .menu-dropdown,
-  .dock-popover,
-  .dock-popover.open,
-  .spectra-controls-popover,
-  .sightline-finder-popover,
-  .spectra-inspector-bar,
-  .rail-object-list.scale-enter,
-  .help-content.help-tab-enter,
-  .modal-backdrop.open,
-  .modal-backdrop.open .palette-card,
-  .modal-backdrop.open .help-card,
-  .modal-backdrop.open .settings-card,
-  .modal-backdrop.open .export-card,
-  .modal-backdrop.open .shortcuts-card,
-  .nb-drawer,
-  .palette-backdrop.open,
-  .ion-zoom-backdrop,
-  .ion-zoom-card,
-  .rail-fav-btn,
-  .analysis-tooltip,
-  .cgs-toast,
-  .cgs-dnd-overlay,
-  .cgs-dnd-card,
-  .perf-hud,
-  .cgs-cam-preset-pill,
-  .cgs-cam-preset-btn,
-  .cgs-superres-pill,
-  .obs-ion-row,
-  #roi-bundle-panel,
-  #roi-bundle-panel .roi-tab-btn,
-  #roi-bundle-panel .roi-pill-btn,
-  #roi-bundle-panel .roi-action-btn,
-  [data-cloudy-contour-toggle],
-  [data-cloudy-ratio-toggle],
-  [data-cloudy-model],
-  [data-cache-clear],
-  [data-export-catalog-csv],
-  [data-spectra-view],
-  [data-caliper-readout],
-  [data-caliper-latex],
-  .spectra-caliper-clear,
-  .header-ask-btn,
-  .spectra-explainer-link,
-  #ask-chat-drawer,
-  #spectrum-explainer-modal,
-  #spectrum-explainer-modal .explainer-card,
-  [data-emission-sb-strip] .emission-sb-chip {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .tng-progress-fill,
+  .header-macro-pill.is-recording .header-macro-dot,
+  .mrm-btn-rec.recording .mrm-rec-dot {
     animation: none !important;
-    transition-duration: 1ms !important;
   }
 }
 
@@ -10417,13 +10408,14 @@ input[type='range'].studio-range:focus-visible {
 
 @media (max-width: 1180px) {
   .studio-shell .sightline-scrubber button.sightline-finder-trigger {
-    height: 18px;
-    padding: 0 4px;
-    font-size: 10px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
   }
 
   .sightline-filtered-tag {
-    font-size: 9.5px;
+    font-size: 11px;
   }
 
   .sightline-finder-popover {
@@ -10463,9 +10455,10 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .local-survey-btn {
+  min-height: 24px;
   height: 24px;
   padding: 0 7px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   border-radius: 6px 0 0 6px;
   border-right: 0;
@@ -10486,10 +10479,12 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .local-survey-caret {
+  min-height: 24px;
   height: 24px;
-  width: 18px;
+  min-width: 24px;
+  width: 24px;
   padding: 0;
-  font-size: 10px;
+  font-size: 11px;
   border-radius: 0 6px 6px 0;
   background: var(--accent-soft);
   border-color: var(--accent-border);
@@ -21473,9 +21468,9 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .uimp-req-tag {
-  padding: 1px 4px;
+  padding: 1px 5px;
   border-radius: 4px;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   background: var(--accent-soft);
   color: var(--accent-text);

@@ -252,3 +252,35 @@ describe('WCAG 2.2 SC 2.5.7 non-drag 3D keyboard camera controls', () => {
     assert.ok(!/[\u00b7\u2022]/.test(u3dSrc));
   });
 });
+
+describe('WCAG 2.2 SC 2.5.8 target size and global prefers-reduced-motion (Issue #424)', () => {
+  it('enforces >= 24px target height and >= 11px font-size in Spectra compact toolbar rules', () => {
+    const css = uiSrc('styles/studio.css');
+    assert.ok(!/\.spectra-context-left\s+\.sightline-scrubber\s+button\s*\{[^}]*height:\s*16px/s.test(css));
+    assert.ok(!/\.spectra-context-right\s+\.segmented-btn[\s\S]{0,120}height:\s*17px/.test(css));
+    assert.ok(!/\.spectra-context-right\s+\.toggle-chip\s*\{[^}]*font-size:\s*9px/s.test(css));
+    assert.ok(!/\.uimp-req-tag\s*\{[^}]*font-size:\s*9px/s.test(css));
+
+    const spectraSrc = uiSrc('components/SpectraPane.ts');
+    assert.ok(!/\.spectra-root\s+\.sightline-scrubber\s+button\s*\{[^}]*min-width:\s*16px/s.test(spectraSrc));
+    assert.ok(!/\.spectra-compare-mode-btn\s*\{[^}]*height:\s*18px/s.test(spectraSrc));
+  });
+
+  it('applies global prefers-reduced-motion: reduce rules in studio.css, TopHeader.ts, and MacroRecorderModal.ts', () => {
+    const css = uiSrc('styles/studio.css');
+    assert.ok(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\*,\s*\*::before,\s*\*::after\s*\{[^}]*animation-duration:\s*0\.01ms\s*!important;[^}]*animation-iteration-count:\s*1\s*!important;[^}]*transition-duration:\s*0\.01ms\s*!important;/s.test(
+        css,
+      ),
+      'studio.css must globally clamp animation/transition durations under prefers-reduced-motion: reduce',
+    );
+    assert.ok(css.includes('.tng-progress-fill,'));
+
+    const topHeaderSrc = uiSrc('components/TopHeader.ts');
+    assert.ok(topHeaderSrc.includes('@media (prefers-reduced-motion: reduce)'));
+    assert.ok(topHeaderSrc.includes('.header-macro-pill.is-recording .header-macro-dot'));
+
+    const macroSrc = uiSrc('components/MacroRecorderModal.ts');
+    assert.ok(macroSrc.includes('@media (prefers-reduced-motion: reduce)'));
+  });
+});

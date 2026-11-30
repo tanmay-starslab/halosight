@@ -430,6 +430,13 @@ function ensureMacroRecorderStyles(): void {
       0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.32); }
       50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0.06); }
     }
+    @media (prefers-reduced-motion: reduce) {
+      .mrm-btn-rec.recording .mrm-rec-dot {
+        animation: none !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+      }
+    }
     .mrm-left-scroll {
       flex: 1 1 auto;
       min-height: 0;
