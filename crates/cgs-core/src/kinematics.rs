@@ -75,8 +75,17 @@ const SATURATION_FLUX_THRESHOLD: f64 = 0.05;
 pub struct SpectrumKinematics {
     /// Rest-frame equivalent width $W_r$ [mÅ].
     pub ew_ma: f64,
-    /// $1\sigma$ uncertainty on rest-frame equivalent width $\sigma(W_r)$ [mÅ].
+    /// Total $1\sigma$ uncertainty on rest-frame equivalent width $\sigma(W_r)$ [mÅ]
+    /// (photon-noise $\sigma_W^{\mathrm{stat}}$ combined in quadrature with Sembach & Savage 1992
+    /// continuum-placement error $\sigma_W^{\mathrm{cont}}$ when supplied).
     pub ew_err_ma: f64,
+    /// $1\sigma$ statistical (photon-noise) equivalent width uncertainty $\sigma_W^{\mathrm{stat}}$ [mÅ].
+    #[serde(default)]
+    pub ew_err_stat_ma: f64,
+    /// $1\sigma$ Sembach & Savage (1992) continuum-placement equivalent width uncertainty
+    /// $\sigma_W^{\mathrm{cont}}$ [mÅ].
+    #[serde(default)]
+    pub ew_err_cont_ma: f64,
     /// Velocity width $\Delta v_{90} = v_{95} - v_{05}$ containing 90% of integrated $\tau_a(v)$ [km/s].
     pub dv90_kms: f64,
     /// 5th-percentile velocity of cumulative integrated apparent optical depth [km/s].
@@ -87,6 +96,16 @@ pub struct SpectrumKinematics {
     pub v_centroid_kms: f64,
     /// $\log_{10}(N_{\mathrm{AOD}} / \mathrm{cm}^{-2})$ from integrated apparent optical depth (`0.0` if no absorption).
     pub log_n_aod: f64,
+    /// Total $1\sigma$ uncertainty on $\log_{10} N_{\mathrm{AOD}}$ [dex]
+    /// ($\sigma_{\log N_a}^{\mathrm{stat}} \oplus \sigma_{\log N_a}^{\mathrm{cont}}$).
+    #[serde(default)]
+    pub log_n_aod_err: f64,
+    /// $1\sigma$ statistical (photon-noise) uncertainty on $\log_{10} N_{\mathrm{AOD}}$ [dex].
+    #[serde(default)]
+    pub log_n_aod_err_stat: f64,
+    /// $1\sigma$ Sembach & Savage (1992) continuum-placement uncertainty on $\log_{10} N_{\mathrm{AOD}}$ [dex].
+    #[serde(default)]
+    pub log_n_aod_err_cont: f64,
     /// `true` if any pixel in the spectrum drops below normalized flux `0.05`.
     pub saturated: bool,
 }
@@ -96,11 +115,16 @@ impl Default for SpectrumKinematics {
         Self {
             ew_ma: 0.0,
             ew_err_ma: 0.0,
+            ew_err_stat_ma: 0.0,
+            ew_err_cont_ma: 0.0,
             dv90_kms: 0.0,
             v05_kms: 0.0,
             v95_kms: 0.0,
             v_centroid_kms: 0.0,
             log_n_aod: 0.0,
+            log_n_aod_err: 0.0,
+            log_n_aod_err_stat: 0.0,
+            log_n_aod_err_cont: 0.0,
             saturated: false,
         }
     }
@@ -123,6 +147,28 @@ pub fn compute_kinematics(
     f_osc: f64,
     snr: f64,
 ) -> SpectrumKinematics {
+    compute_kinematics_with_continuum_err(v_kms, flux, lambda0_a, f_osc, snr, None)
+}
+
+/// Compute observational absorption-line kinematics with exact Sembach & Savage (1992, ApJS, 83, 147)
+/// continuum-placement error propagation into $\sigma(W_r)$ and $\sigma(\log_{10} N_{\mathrm{AOD}})$.
+///
+/// When `continuum_err` is supplied, each element is the per-pixel fractional continuum placement
+/// uncertainty $\sigma_C(v_i) / C(v_i)$ (dimensionless; identical to $\sigma_C(v_i)$ when $C(v) = 1$).
+/// Following Sembach & Savage (1992, Eq. 6–8), continuum placement errors are coherent across the
+/// line profile:
+/// - $\sigma_W^{\mathrm{cont}} = 1000\,(\lambda_0 / c)\,\sum_i (\sigma_{C,i}/C_i)\,F_i\,w_i$
+/// - $\sigma_{N_a}^{\mathrm{cont}} = (K)\,\sum_i (\sigma_{C,i}/C_i)\,w_i$, where $K = \mathrm{AOD\_CONST} / (f_{\mathrm{osc}} \lambda_0)$
+///
+/// Combined in quadrature with uncorrelated per-pixel photon noise $\sigma^{\mathrm{stat}}$.
+pub fn compute_kinematics_with_continuum_err(
+    v_kms: &[f64],
+    flux: &[f64],
+    lambda0_a: f64,
+    f_osc: f64,
+    snr: f64,
+    continuum_err: Option<&[f64]>,
+) -> SpectrumKinematics {
     let n = v_kms.len().min(flux.len());
     if n < 2 || !lambda0_a.is_finite() || lambda0_a <= 0.0 {
         return SpectrumKinematics::default();
@@ -137,10 +183,19 @@ pub fn compute_kinematics(
         weights[i] = 0.5 * ((v_kms[i + 1] - v_kms[i]).abs() + (v_kms[i] - v_kms[i - 1]).abs());
     }
 
-    // Saturation check, rest-frame EW integral, and EW uncertainty quadrature
+    let sigma_f = if snr.is_finite() && snr > 0.0 {
+        1.0 / snr
+    } else {
+        0.0
+    };
+
+    // Saturation check, rest-frame EW integral, and statistical + Sembach-Savage continuum error terms
     let mut saturated = false;
     let mut ew_dv_integral = 0.0_f64;
     let mut sum_w2 = 0.0_f64;
+    let mut ew_cont_dv = 0.0_f64;
+    let mut tau_stat_var = 0.0_f64;
+    let mut tau_cont_dv = 0.0_f64;
     let mut tau_a = Vec::with_capacity(n);
 
     for i in 0..n {
@@ -152,6 +207,25 @@ pub fn compute_kinematics(
         let w = weights[i];
         ew_dv_integral += (1.0 - f) * w;
         sum_w2 += w * w;
+
+        // Per-pixel fractional continuum placement error sigma_C(v) / C(v)
+        let c_err = continuum_err
+            .and_then(|ce| ce.get(i).copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+
+        if c_err > 0.0 {
+            // Sembach & Savage (1992) Eq. 7: coherent continuum shift weights by F_norm(v)
+            ew_cont_dv += c_err * f.max(0.0) * w;
+            // Sembach & Savage (1992) Eq. 8: d(tau_a)/dC = 1/C => delta(tau_a) = sigma_C / C
+            tau_cont_dv += c_err * w;
+        }
+
+        if sigma_f > 0.0 {
+            let f_eff = f.max(SATURATION_FLUX_THRESHOLD);
+            let d_tau = (sigma_f / f_eff) * w;
+            tau_stat_var += d_tau * d_tau;
+        }
 
         // Apparent optical depth tau_a(v) = -ln(F(v)), non-negative for continuum F >= 1
         let t = if f >= 1.0 {
@@ -166,12 +240,14 @@ pub fn compute_kinematics(
     let vel_to_ma = 1000.0 * (lambda0_a / C_KMS);
     let ew_ma = (ew_dv_integral * vel_to_ma).max(0.0);
 
-    // 1-sigma equivalent width error [mÅ] assuming per-pixel continuum noise sigma_F = 1 / SNR
-    let ew_err_ma = if snr.is_finite() && snr > 0.0 {
-        vel_to_ma * sum_w2.sqrt() / snr
+    // 1-sigma equivalent width error [mÅ]: statistical + Sembach & Savage (1992) continuum in quadrature
+    let ew_err_stat_ma = if sigma_f > 0.0 {
+        vel_to_ma * sum_w2.sqrt() * sigma_f
     } else {
         0.0
     };
+    let ew_err_cont_ma = vel_to_ma * ew_cont_dv;
+    let ew_err_ma = ew_err_stat_ma.hypot(ew_err_cont_ma);
 
     // Integrated apparent optical depth and optical-depth-weighted velocity centroid
     let mut total_tau_dv = 0.0_f64;
@@ -186,28 +262,40 @@ pub fn compute_kinematics(
         return SpectrumKinematics {
             ew_ma,
             ew_err_ma,
+            ew_err_stat_ma,
+            ew_err_cont_ma,
             dv90_kms: 0.0,
             v05_kms: 0.0,
             v95_kms: 0.0,
             v_centroid_kms: 0.0,
             log_n_aod: 0.0,
+            log_n_aod_err: 0.0,
+            log_n_aod_err_stat: 0.0,
+            log_n_aod_err_cont: 0.0,
             saturated,
         };
     }
 
     let v_centroid_kms = weighted_v_sum / total_tau_dv;
 
-    // Apparent optical depth column density N_AOD [cm^-2]
-    let log_n_aod = if f_osc.is_finite() && f_osc > 0.0 {
-        let n_aod = (AOD_CONST / (f_osc * lambda0_a)) * total_tau_dv;
-        if n_aod > 0.0 && n_aod.is_finite() {
-            n_aod.log10()
+    // Apparent optical depth column density N_AOD [cm^-2] and Sembach & Savage (1992) dex errors
+    let (log_n_aod, log_n_aod_err, log_n_aod_err_stat, log_n_aod_err_cont) =
+        if f_osc.is_finite() && f_osc > 0.0 {
+            let k_aod = AOD_CONST / (f_osc * lambda0_a);
+            let n_aod = k_aod * total_tau_dv;
+            if n_aod > 0.0 && n_aod.is_finite() {
+                let ln10 = std::f64::consts::LN_10;
+                // sigma(log10 N_a) = sigma(N_a) / (N_a * ln 10) = sigma(int tau dv) / (int tau dv * ln 10)
+                let err_stat = tau_stat_var.sqrt() / (total_tau_dv * ln10);
+                let err_cont = tau_cont_dv / (total_tau_dv * ln10);
+                let err_tot = err_stat.hypot(err_cont);
+                (n_aod.log10(), err_tot, err_stat, err_cont)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            }
         } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
+            (0.0, 0.0, 0.0, 0.0)
+        };
 
     // Cumulative trapezoidal distribution of tau_a(v) with linear sub-pixel interpolation for v05 & v95
     let mut cum = 0.0_f64;
@@ -246,11 +334,16 @@ pub fn compute_kinematics(
     SpectrumKinematics {
         ew_ma,
         ew_err_ma,
+        ew_err_stat_ma,
+        ew_err_cont_ma,
         dv90_kms,
         v05_kms,
         v95_kms,
         v_centroid_kms,
         log_n_aod,
+        log_n_aod_err,
+        log_n_aod_err_stat,
+        log_n_aod_err_cont,
         saturated,
     }
 }
@@ -262,9 +355,12 @@ pub fn compute_kinematics(
 /// Reversed bounds (`v_min_kms > v_max_kms`) are normalized gracefully. Non-finite,
 /// degenerate (`v_min == v_max`), empty, or non-overlapping windows safely return
 /// [`SpectrumKinematics::default()`]. When either window edge falls between discrete
-/// velocity pixels, the normalized flux is linearly interpolated at the exact boundary
-/// velocity so trapezoidal quadrature spans $[v_{\min}, v_{\max}]$ with zero
-/// out-of-window contamination.
+/// velocity pixels, the normalized flux (and optional `continuum_err`) is linearly
+/// interpolated at the exact boundary velocity so trapezoidal quadrature spans
+/// $[v_{\min}, v_{\max}]$ with zero out-of-window contamination.
+///
+/// When `continuum_err` is supplied, adds the Sembach & Savage (1992, ApJS, 83, 147, Eq. 6–8)
+/// continuum-placement variance in quadrature to $\sigma(W_r)$ and $\sigma(\log_{10} N_{\mathrm{AOD}})$.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_windowed_kinematics(
     v_kms: &[f64],
@@ -274,6 +370,7 @@ pub fn compute_windowed_kinematics(
     lambda0_a: f64,
     f_osc: f64,
     snr: f64,
+    continuum_err: Option<&[f64]>,
 ) -> SpectrumKinematics {
     let n = v_kms.len().min(flux.len());
     if n < 2
@@ -294,8 +391,10 @@ pub fn compute_windowed_kinematics(
         return SpectrumKinematics::default();
     }
 
-    // Collect finite (v, F) samples in ascending velocity order.
-    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let has_cont_err = continuum_err.is_some();
+
+    // Collect finite (v, F, sigma_C/C) samples in ascending velocity order.
+    let mut pairs: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
     for i in 0..n {
         let v = v_kms[i];
         if !v.is_finite() {
@@ -303,7 +402,11 @@ pub fn compute_windowed_kinematics(
         }
         let f_raw = flux[i];
         let f = if f_raw.is_finite() { f_raw } else { 1.0 };
-        pairs.push((v, f));
+        let ce = continuum_err
+            .and_then(|arr| arr.get(i).copied())
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .unwrap_or(0.0);
+        pairs.push((v, f, ce));
     }
     if pairs.len() < 2 {
         return SpectrumKinematics::default();
@@ -321,28 +424,39 @@ pub fn compute_windowed_kinematics(
     const EPS: f64 = 1e-12;
     let mut sub_v: Vec<f64> = Vec::with_capacity(pairs.len() + 2);
     let mut sub_f: Vec<f64> = Vec::with_capacity(pairs.len() + 2);
+    let mut sub_ce: Vec<f64> = Vec::with_capacity(if has_cont_err { pairs.len() + 2 } else { 0 });
 
-    let push_point = |sv: &mut Vec<f64>, sf: &mut Vec<f64>, v: f64, f: f64| {
+    let push_point = |sv: &mut Vec<f64>, sf: &mut Vec<f64>, sce: &mut Vec<f64>, v: f64, f: f64, ce: f64| {
         if sv.last().is_some_and(|&last_v| (v - last_v).abs() <= EPS) {
             return;
         }
         sv.push(v);
         sf.push(f);
+        if has_cont_err {
+            sce.push(ce);
+        }
     };
 
     // Exact linear boundary interpolation when `lo` lies strictly inside the velocity grid.
     if lo > grid_min + EPS {
         for w in pairs.windows(2) {
-            let (v0, f0) = w[0];
-            let (v1, f1) = w[1];
+            let (v0, f0, c0) = w[0];
+            let (v1, f1, c1) = w[1];
             if lo >= v0 - EPS && lo <= v1 + EPS {
                 if (lo - v0).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, v0, f0);
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v0, f0, c0);
                 } else if (lo - v1).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, v1, f1);
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v1, f1, c1);
                 } else if (v1 - v0).abs() > EPS {
                     let t = ((lo - v0) / (v1 - v0)).clamp(0.0, 1.0);
-                    push_point(&mut sub_v, &mut sub_f, lo, f0 + t * (f1 - f0));
+                    push_point(
+                        &mut sub_v,
+                        &mut sub_f,
+                        &mut sub_ce,
+                        lo,
+                        f0 + t * (f1 - f0),
+                        c0 + t * (c1 - c0),
+                    );
                 }
                 break;
             }
@@ -350,25 +464,32 @@ pub fn compute_windowed_kinematics(
     }
 
     // Interior grid samples strictly inside [lo, hi].
-    for &(v, f) in &pairs {
+    for &(v, f, ce) in &pairs {
         if v >= lo - EPS && v <= hi + EPS {
-            push_point(&mut sub_v, &mut sub_f, v, f);
+            push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v, f, ce);
         }
     }
 
     // Exact linear boundary interpolation when `hi` lies strictly inside the velocity grid.
     if hi < grid_max - EPS {
         for w in pairs.windows(2) {
-            let (v0, f0) = w[0];
-            let (v1, f1) = w[1];
+            let (v0, f0, c0) = w[0];
+            let (v1, f1, c1) = w[1];
             if hi >= v0 - EPS && hi <= v1 + EPS {
                 if (hi - v0).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, v0, f0);
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v0, f0, c0);
                 } else if (hi - v1).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, v1, f1);
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v1, f1, c1);
                 } else if (v1 - v0).abs() > EPS {
                     let t = ((hi - v0) / (v1 - v0)).clamp(0.0, 1.0);
-                    push_point(&mut sub_v, &mut sub_f, hi, f0 + t * (f1 - f0));
+                    push_point(
+                        &mut sub_v,
+                        &mut sub_f,
+                        &mut sub_ce,
+                        hi,
+                        f0 + t * (f1 - f0),
+                        c0 + t * (c1 - c0),
+                    );
                 }
                 break;
             }
@@ -379,7 +500,543 @@ pub fn compute_windowed_kinematics(
         return SpectrumKinematics::default();
     }
 
-    compute_kinematics(&sub_v, &sub_f, lambda0_a, f_osc, snr)
+    let ce_opt = if has_cont_err {
+        Some(sub_ce.as_slice())
+    } else {
+        None
+    };
+    compute_kinematics_with_continuum_err(&sub_v, &sub_f, lambda0_a, f_osc, snr, ce_opt)
+}
+
+/// Result of weighted orthonormal Legendre polynomial continuum fitting with
+/// iterative $\sigma$-clipping and exact covariance propagation
+/// (Sembach & Savage 1992, ApJS, 83, 147).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinuumFitResult {
+    /// Polynomial degree used (clamped to `0..=4`).
+    pub degree: usize,
+    /// Fitted orthonormal Legendre basis coefficients $c_0 \dots c_d$ on $u \in [-1, 1]$.
+    pub coeffs: Vec<f64>,
+    /// Fitted continuum curve $C(v)$ evaluated at every input velocity pixel.
+    pub continuum_curve: Vec<f64>,
+    /// Per-pixel $1\sigma$ continuum placement uncertainty $\sigma_C(v) = \sqrt{\mathbf{p}(u)^T \mathbf{\Sigma} \mathbf{p}(u)}$.
+    pub continuum_err: Vec<f64>,
+    /// Per-pixel fractional continuum uncertainty $\sigma_C(v) / |C(v)|$ for Sembach & Savage (1992) propagation.
+    pub continuum_rel_err: Vec<f64>,
+    /// Continuum-normalized flux $F_{\mathrm{norm}}(v) = F(v) / C(v)$.
+    pub normalized_flux: Vec<f64>,
+    /// Normalized statistical flux uncertainty $\sigma_{F,\mathrm{norm}}(v) = \sigma_F(v) / |C(v)|$.
+    pub normalized_err: Vec<f64>,
+    /// Reduced chi-squared $\chi^2_\nu$ on the final unclipped continuum anchor pixels.
+    pub reduced_chi2: f64,
+    /// Number of unclipped pixels used in the final continuum fit.
+    pub n_anchor_pixels: usize,
+    /// Number of anchor pixels rejected by iterative $\sigma$-clipping.
+    pub n_clipped_pixels: usize,
+    /// Number of $\sigma$-clipping iterations performed.
+    pub iterations: usize,
+    /// Boolean mask indicating which input pixels were retained as continuum anchors.
+    pub used_mask: Vec<bool>,
+}
+
+/// Evaluate orthonormal Legendre basis $\tilde{P}_k(u) = \sqrt{k + 1/2}\,P_k(u)$ for $k = 0 \dots d \le 4$.
+#[inline]
+fn eval_orthonormal_legendre(u: f64, degree: usize) -> [f64; 5] {
+    let mut p = [0.0_f64; 5];
+    let p0 = 1.0;
+    p[0] = (0.5_f64).sqrt() * p0;
+    if degree >= 1 {
+        let p1 = u;
+        p[1] = (1.5_f64).sqrt() * p1;
+    }
+    if degree >= 2 {
+        let p2 = 0.5 * (3.0 * u * u - 1.0);
+        p[2] = (2.5_f64).sqrt() * p2;
+    }
+    if degree >= 3 {
+        let u2 = u * u;
+        let p3 = 0.5 * u * (5.0 * u2 - 3.0);
+        p[3] = (3.5_f64).sqrt() * p3;
+    }
+    if degree >= 4 {
+        let u2 = u * u;
+        let p4 = 0.125 * (35.0 * u2 * u2 - 30.0 * u2 + 3.0);
+        p[4] = (4.5_f64).sqrt() * p4;
+    }
+    p
+}
+
+/// Solve symmetric positive-definite linear system $A c = b$ of dimension `m <= 5`
+/// and simultaneously compute $A^{-1}$ via Gauss-Jordan elimination with partial pivoting.
+fn solve_and_invert_spd(
+    a_in: &[[f64; 5]; 5],
+    b_in: &[f64; 5],
+    m: usize,
+) -> Option<([f64; 5], [[f64; 5]; 5])> {
+    if m == 0 || m > 5 {
+        return None;
+    }
+    let mut mat = [[0.0_f64; 5]; 5];
+    let mut inv = [[0.0_f64; 5]; 5];
+    let mut rhs = [0.0_f64; 5];
+
+    let mut diag_scale = 0.0_f64;
+    for i in 0..m {
+        diag_scale = diag_scale.max(a_in[i][i].abs());
+        for j in 0..m {
+            mat[i][j] = a_in[i][j];
+        }
+        inv[i][i] = 1.0;
+        rhs[i] = b_in[i];
+    }
+    if !diag_scale.is_finite() || diag_scale <= 0.0 {
+        return None;
+    }
+
+    let pivot_floor = 1e-14 * diag_scale;
+    for col in 0..m {
+        // Partial pivoting
+        let mut piv_row = col;
+        let mut piv_val = mat[col][col].abs();
+        for (r, row) in mat.iter().enumerate().take(m).skip(col + 1) {
+            let v = row[col].abs();
+            if v > piv_val {
+                piv_val = v;
+                piv_row = r;
+            }
+        }
+        if piv_val <= pivot_floor || !piv_val.is_finite() {
+            return None;
+        }
+        if piv_row != col {
+            mat.swap(col, piv_row);
+            inv.swap(col, piv_row);
+            rhs.swap(col, piv_row);
+        }
+
+        let inv_piv = 1.0 / mat[col][col];
+        for j in 0..m {
+            mat[col][j] *= inv_piv;
+            inv[col][j] *= inv_piv;
+        }
+        rhs[col] *= inv_piv;
+
+        for r in 0..m {
+            if r == col {
+                continue;
+            }
+            let factor = mat[r][col];
+            if factor == 0.0 {
+                continue;
+            }
+            for j in 0..m {
+                mat[r][j] -= factor * mat[col][j];
+                inv[r][j] -= factor * inv[col][j];
+            }
+            rhs[r] -= factor * rhs[col];
+        }
+    }
+
+    // Symmetrize inverse covariance numerically
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let avg = 0.5 * (inv[i][j] + inv[j][i]);
+            inv[i][j] = avg;
+            inv[j][i] = avg;
+        }
+    }
+
+    Some((rhs, inv))
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+/// Fit an interactive local continuum $C(v)$ using orthonormal Legendre polynomials
+/// $P_0 \dots P_d$ ($0 \le d \le 4$) via weighted least squares with iterative $\sigma$-clipping
+/// and exact parameter covariance propagation $\sigma_C(v) = \sqrt{\mathbf{p}(u)^T \mathbf{\Sigma} \mathbf{p}(u)}$.
+///
+/// # Arguments
+/// * `vel_kms` - Velocity grid [km/s].
+/// * `flux` - Observed (unnormalized or tilted) flux array $F(v)$.
+/// * `flux_err` - Per-pixel $1\sigma$ flux uncertainties $\sigma_F(v)$ (may be empty for uniform-weight fit).
+/// * `windows` - Continuum anchor velocity windows `[(v_lo, v_hi), ...]`; if empty, all finite pixels
+///   are considered and iterative $\sigma$-clipping rejects absorption troughs.
+/// * `degree` - Polynomial degree, clamped to `0..=4`.
+/// * `sigma_clip` - Rejection threshold in $\sigma$ (disabled if `<= 0.0` or non-finite).
+/// * `max_iter` - Maximum number of $\sigma$-clipping iterations.
+pub fn fit_legendre_continuum(
+    vel_kms: &[f64],
+    flux: &[f64],
+    flux_err: &[f64],
+    windows: &[(f64, f64)],
+    degree: usize,
+    sigma_clip: f64,
+    max_iter: usize,
+) -> ContinuumFitResult {
+    let n = vel_kms.len().min(flux.len());
+    let req_degree = degree.min(4);
+    if n == 0 {
+        return ContinuumFitResult {
+            degree: req_degree,
+            coeffs: vec![0.0; req_degree + 1],
+            continuum_curve: Vec::new(),
+            continuum_err: Vec::new(),
+            continuum_rel_err: Vec::new(),
+            normalized_flux: Vec::new(),
+            normalized_err: Vec::new(),
+            reduced_chi2: 0.0,
+            n_anchor_pixels: 0,
+            n_clipped_pixels: 0,
+            iterations: 0,
+            used_mask: Vec::new(),
+        };
+    }
+
+    // Domain mapping v -> u in [-1, 1]
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for &v in vel_kms.iter().take(n) {
+        if v.is_finite() {
+            if v < v_min {
+                v_min = v;
+            }
+            if v > v_max {
+                v_max = v;
+            }
+        }
+    }
+    let v_span = if v_min.is_finite() && v_max.is_finite() && (v_max - v_min).abs() > 1e-12 {
+        v_max - v_min
+    } else {
+        0.0
+    };
+    let u_grid: Vec<f64> = vel_kms
+        .iter()
+        .take(n)
+        .map(|&v| {
+            if v.is_finite() && v_span > 0.0 {
+                2.0 * (v - v_min) / v_span - 1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    // Determine formal per-pixel flux uncertainties (or uniform fallback when omitted)
+    let mut pos_errs: Vec<f64> = flux_err
+        .iter()
+        .take(n)
+        .copied()
+        .filter(|e| e.is_finite() && *e > 0.0)
+        .collect();
+    let has_formal_err = !pos_errs.is_empty();
+    let fallback_err = if has_formal_err {
+        median_f64(&mut pos_errs)
+    } else {
+        1.0
+    };
+    let sigmas: Vec<f64> = (0..n)
+        .map(|i| {
+            flux_err
+                .get(i)
+                .copied()
+                .filter(|e| e.is_finite() && *e > 0.0)
+                .unwrap_or(fallback_err)
+        })
+        .collect();
+
+    // Normalize anchor windows
+    let norm_windows: Vec<(f64, f64)> = windows
+        .iter()
+        .filter_map(|&(a, b)| {
+            if a.is_finite() && b.is_finite() {
+                Some(if a <= b { (a, b) } else { (b, a) })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Initial anchor mask
+    let mut mask = vec![false; n];
+    for i in 0..n {
+        if !vel_kms[i].is_finite() || !flux[i].is_finite() {
+            continue;
+        }
+        if norm_windows.is_empty() {
+            mask[i] = true;
+        } else {
+            let v = vel_kms[i];
+            if norm_windows.iter().any(|&(lo, hi)| v >= lo && v <= hi) {
+                mask[i] = true;
+            }
+        }
+    }
+    let initial_anchors = mask.iter().filter(|&&b| b).count();
+    if initial_anchors == 0 {
+        // Fallback to all finite pixels if user windows missed the velocity grid entirely
+        for i in 0..n {
+            if vel_kms[i].is_finite() && flux[i].is_finite() {
+                mask[i] = true;
+            }
+        }
+    }
+    let start_anchor_count = mask.iter().filter(|&&b| b).count();
+    if start_anchor_count == 0 {
+        return ContinuumFitResult {
+            degree: req_degree,
+            coeffs: vec![0.0; req_degree + 1],
+            continuum_curve: vec![1.0; n],
+            continuum_err: vec![0.0; n],
+            continuum_rel_err: vec![0.0; n],
+            normalized_flux: vec![1.0; n],
+            normalized_err: sigmas,
+            reduced_chi2: 0.0,
+            n_anchor_pixels: 0,
+            n_clipped_pixels: 0,
+            iterations: 0,
+            used_mask: mask,
+        };
+    }
+
+    let eff_degree = req_degree.min(start_anchor_count.saturating_sub(1));
+    let m = eff_degree + 1;
+
+    // Precompute Legendre basis vectors at all pixels
+    let basis: Vec<[f64; 5]> = u_grid
+        .iter()
+        .map(|&u| eval_orthonormal_legendre(u, eff_degree))
+        .collect();
+
+    let fit_once = |active_mask: &[bool]| -> Option<([f64; 5], [[f64; 5]; 5])> {
+        let mut a = [[0.0_f64; 5]; 5];
+        let mut b = [0.0_f64; 5];
+        for i in 0..n {
+            if !active_mask[i] {
+                continue;
+            }
+            let w = 1.0 / (sigmas[i] * sigmas[i]);
+            let p = &basis[i];
+            let wf = w * flux[i];
+            for r in 0..m {
+                b[r] += wf * p[r];
+                let wp = w * p[r];
+                for c in 0..m {
+                    a[r][c] += wp * p[c];
+                }
+            }
+        }
+        solve_and_invert_spd(&a, &b, m)
+    };
+
+    let (mut coeffs, mut cov) = match fit_once(&mask) {
+        Some(res) => res,
+        None => {
+            // Degenerate geometry fallback (e.g. single velocity point): constant weighted mean
+            let mut sum_w = 0.0_f64;
+            let mut sum_wf = 0.0_f64;
+            for i in 0..n {
+                if mask[i] {
+                    let w = 1.0 / (sigmas[i] * sigmas[i]);
+                    sum_w += w;
+                    sum_wf += w * flux[i];
+                }
+            }
+            let mean_f = if sum_w > 0.0 { sum_wf / sum_w } else { 1.0 };
+            let mut c = [0.0_f64; 5];
+            c[0] = mean_f / (0.5_f64).sqrt();
+            let mut inv = [[0.0_f64; 5]; 5];
+            inv[0][0] = if sum_w > 0.0 { 2.0 / sum_w } else { 0.0 };
+            (c, inv)
+        }
+    };
+
+    let mut iterations = 0usize;
+    let do_clip = sigma_clip.is_finite() && sigma_clip > 0.0 && max_iter > 0;
+    if do_clip {
+        for _iter in 0..max_iter {
+            // Compute residuals on currently active anchor pixels
+            let mut active_res: Vec<f64> = Vec::new();
+            for i in 0..n {
+                if !mask[i] {
+                    continue;
+                }
+                let mut c_val = 0.0;
+                for k in 0..m {
+                    c_val += coeffs[k] * basis[i][k];
+                }
+                active_res.push(flux[i] - c_val);
+            }
+
+            // Robust scatter scale when formal errors are absent
+            let robust_sigma = if !has_formal_err && !active_res.is_empty() {
+                let mut tmp = active_res.clone();
+                let med = median_f64(&mut tmp);
+                let mut abs_dev: Vec<f64> = active_res.iter().map(|&r| (r - med).abs()).collect();
+                let mad = median_f64(&mut abs_dev);
+                let s = 1.4826 * mad;
+                if s > 1e-12 {
+                    s
+                } else {
+                    let rms = (active_res.iter().map(|r| r * r).sum::<f64>()
+                        / (active_res.len() as f64))
+                        .sqrt();
+                    rms.max(1e-12)
+                }
+            } else {
+                0.0
+            };
+
+            let mut next_mask = mask.clone();
+            let mut neg_outliers: Vec<usize> = Vec::new();
+            let mut pos_outliers: Vec<usize> = Vec::new();
+            for i in 0..n {
+                if !mask[i] {
+                    continue;
+                }
+                let mut c_val = 0.0;
+                for k in 0..m {
+                    c_val += coeffs[k] * basis[i][k];
+                }
+                let r = flux[i] - c_val;
+                let scale = if has_formal_err {
+                    sigmas[i]
+                } else {
+                    robust_sigma
+                };
+                if r < -sigma_clip * scale {
+                    neg_outliers.push(i);
+                } else if r > sigma_clip * scale {
+                    pos_outliers.push(i);
+                }
+            }
+
+            // Reject absorption troughs (negative residuals) first so a pulled-down initial fit
+            // never mistakenly clips true continuum wings; clip positive spikes once troughs are gone.
+            let to_clip = if !neg_outliers.is_empty() {
+                &neg_outliers
+            } else {
+                &pos_outliers
+            };
+            let newly_clipped = to_clip.len();
+            for &idx in to_clip {
+                next_mask[idx] = false;
+            }
+
+            let remaining = next_mask.iter().filter(|&&b| b).count();
+            if newly_clipped == 0 || remaining < m {
+                break;
+            }
+            if let Some((next_c, next_cov)) = fit_once(&next_mask) {
+                mask = next_mask;
+                coeffs = next_c;
+                cov = next_cov;
+                iterations += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let n_anchor_pixels = mask.iter().filter(|&&b| b).count();
+    let n_clipped_pixels = start_anchor_count.saturating_sub(n_anchor_pixels);
+    let dof = n_anchor_pixels.saturating_sub(m).max(1) as f64;
+
+    // Chi-squared on final unclipped continuum anchors
+    let mut chi2 = 0.0_f64;
+    let mut rss = 0.0_f64;
+    for i in 0..n {
+        if !mask[i] {
+            continue;
+        }
+        let mut c_val = 0.0;
+        for k in 0..m {
+            c_val += coeffs[k] * basis[i][k];
+        }
+        let r = flux[i] - c_val;
+        rss += r * r;
+        chi2 += (r / sigmas[i]).powi(2);
+    }
+    let reduced_chi2 = chi2 / dof;
+
+    // If no formal flux_err was supplied, scale covariance by empirical residual variance s^2 = RSS / dof
+    if !has_formal_err {
+        let s2 = rss / dof;
+        for row in cov.iter_mut().take(m) {
+            for val in row.iter_mut().take(m) {
+                *val *= s2;
+            }
+        }
+    }
+
+    // Evaluate continuum curve, exact covariance uncertainty sigma_C(v), and normalized flux
+    let mut continuum_curve = Vec::with_capacity(n);
+    let mut continuum_err = Vec::with_capacity(n);
+    let mut continuum_rel_err = Vec::with_capacity(n);
+    let mut normalized_flux = Vec::with_capacity(n);
+    let mut normalized_err = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let p = &basis[i];
+        let mut c_val = 0.0;
+        for k in 0..m {
+            c_val += coeffs[k] * p[k];
+        }
+        let mut var_c = 0.0;
+        for r in 0..m {
+            let mut cov_p = 0.0;
+            for c in 0..m {
+                cov_p += cov[r][c] * p[c];
+            }
+            var_c += p[r] * cov_p;
+        }
+        let sig_c = var_c.max(0.0).sqrt();
+
+        continuum_curve.push(c_val);
+        continuum_err.push(sig_c);
+
+        if c_val.is_finite() && c_val.abs() > 1e-12 {
+            let abs_c = c_val.abs();
+            let f_norm = if flux[i].is_finite() {
+                flux[i] / c_val
+            } else {
+                1.0
+            };
+            normalized_flux.push(f_norm);
+            normalized_err.push(sigmas[i] / abs_c);
+            continuum_rel_err.push(sig_c / abs_c);
+        } else {
+            normalized_flux.push(1.0);
+            normalized_err.push(sigmas[i]);
+            continuum_rel_err.push(0.0);
+        }
+    }
+
+    ContinuumFitResult {
+        degree: eff_degree,
+        coeffs: coeffs[..m].to_vec(),
+        continuum_curve,
+        continuum_err,
+        continuum_rel_err,
+        normalized_flux,
+        normalized_err,
+        reduced_chi2,
+        n_anchor_pixels,
+        n_clipped_pixels,
+        iterations,
+        used_mask: mask,
+    }
 }
 
 /// Single Doppler-parameter Curve of Growth ($W_r$ and $\log_{10} W_r$ vs. $\log_{10} N$).
@@ -2452,9 +3109,18 @@ mod tests {
         assert!(kin_full.v_centroid_kms > 100.0);
 
         // Window [-220, -20] km/s must cleanly isolate component 1 with zero contamination from component 2
-        let kin_w1 = compute_windowed_kinematics(&v, &flux_both, -220.0, -20.0, lambda0_a, f_osc, 30.0);
-        let kin_comp1_ref =
-            compute_windowed_kinematics(&v, &flux_comp1_only, -220.0, -20.0, lambda0_a, f_osc, 30.0);
+        let kin_w1 =
+            compute_windowed_kinematics(&v, &flux_both, -220.0, -20.0, lambda0_a, f_osc, 30.0, None);
+        let kin_comp1_ref = compute_windowed_kinematics(
+            &v,
+            &flux_comp1_only,
+            -220.0,
+            -20.0,
+            lambda0_a,
+            f_osc,
+            30.0,
+            None,
+        );
 
         // Exact zero contamination relative to the single-component spectrum
         assert!(
@@ -2520,7 +3186,8 @@ mod tests {
         );
 
         // Window [+80, +280] km/s cleanly isolates saturated component 2
-        let kin_w2 = compute_windowed_kinematics(&v, &flux_both, 80.0, 280.0, lambda0_a, f_osc, 30.0);
+        let kin_w2 =
+            compute_windowed_kinematics(&v, &flux_both, 80.0, 280.0, lambda0_a, f_osc, 30.0, None);
         assert!(kin_w2.saturated);
         assert!(
             (kin_w2.v_centroid_kms - v2).abs() < 0.2,
@@ -2545,14 +3212,16 @@ mod tests {
             .collect();
 
         // Reversed bounds [v_max, v_min] must match [v_min, v_max] exactly
-        let k_fwd = compute_windowed_kinematics(&v, &flux, -160.0, 0.0, lambda0_a, f_osc, 25.0);
-        let k_rev = compute_windowed_kinematics(&v, &flux, 0.0, -160.0, lambda0_a, f_osc, 25.0);
+        let k_fwd =
+            compute_windowed_kinematics(&v, &flux, -160.0, 0.0, lambda0_a, f_osc, 25.0, None);
+        let k_rev =
+            compute_windowed_kinematics(&v, &flux, 0.0, -160.0, lambda0_a, f_osc, 25.0, None);
         assert_eq!(k_fwd, k_rev);
 
         // Full-span window must equal full compute_kinematics exactly
         let k_full_direct = compute_kinematics(&v, &flux, lambda0_a, f_osc, 25.0);
         let k_full_window =
-            compute_windowed_kinematics(&v, &flux, -1000.0, 1000.0, lambda0_a, f_osc, 25.0);
+            compute_windowed_kinematics(&v, &flux, -1000.0, 1000.0, lambda0_a, f_osc, 25.0, None);
         assert_eq!(k_full_direct, k_full_window);
 
         // Descending monotonic velocity array produces identical observables
@@ -2560,7 +3229,9 @@ mod tests {
         let mut f_desc = flux.clone();
         v_desc.reverse();
         f_desc.reverse();
-        let k_desc = compute_windowed_kinematics(&v_desc, &f_desc, -160.0, 0.0, lambda0_a, f_osc, 25.0);
+        let k_desc = compute_windowed_kinematics(
+            &v_desc, &f_desc, -160.0, 0.0, lambda0_a, f_osc, 25.0, None,
+        );
         assert_eq!(k_fwd, k_desc);
     }
 
@@ -2580,42 +3251,52 @@ mod tests {
 
         // Empty slices and single-point slice
         assert_eq!(
-            compute_windowed_kinematics(&[], &[], -100.0, 100.0, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(&[], &[], -100.0, 100.0, lambda0_a, f_osc, 30.0, None),
             SpectrumKinematics::default()
         );
         assert_eq!(
-            compute_windowed_kinematics(&[0.0], &[0.5], -100.0, 100.0, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(&[0.0], &[0.5], -100.0, 100.0, lambda0_a, f_osc, 30.0, None),
             SpectrumKinematics::default()
         );
 
         // Zero-width window (v_min == v_max)
         assert_eq!(
-            compute_windowed_kinematics(&v, &flux, -120.0, -120.0, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(&v, &flux, -120.0, -120.0, lambda0_a, f_osc, 30.0, None),
             SpectrumKinematics::default()
         );
 
         // Completely out-of-range windows (below and above velocity grid)
         assert_eq!(
-            compute_windowed_kinematics(&v, &flux, -600.0, -300.0, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(&v, &flux, -600.0, -300.0, lambda0_a, f_osc, 30.0, None),
             SpectrumKinematics::default()
         );
         assert_eq!(
-            compute_windowed_kinematics(&v, &flux, 300.0, 600.0, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(&v, &flux, 300.0, 600.0, lambda0_a, f_osc, 30.0, None),
             SpectrumKinematics::default()
         );
 
         // Non-finite bounds
         assert_eq!(
-            compute_windowed_kinematics(&v, &flux, f64::NAN, 100.0, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(&v, &flux, f64::NAN, 100.0, lambda0_a, f_osc, 30.0, None),
             SpectrumKinematics::default()
         );
         assert_eq!(
-            compute_windowed_kinematics(&v, &flux, -100.0, f64::INFINITY, lambda0_a, f_osc, 30.0),
+            compute_windowed_kinematics(
+                &v,
+                &flux,
+                -100.0,
+                f64::INFINITY,
+                lambda0_a,
+                f_osc,
+                30.0,
+                None
+            ),
             SpectrumKinematics::default()
         );
 
         // Pure continuum window between two well-separated components
-        let k_cont = compute_windowed_kinematics(&v, &flux, 10.0, 60.0, lambda0_a, f_osc, 30.0);
+        let k_cont =
+            compute_windowed_kinematics(&v, &flux, 10.0, 60.0, lambda0_a, f_osc, 30.0, None);
         assert!(k_cont.ew_ma < 1e-6);
         assert_eq!(k_cont.log_n_aod, 0.0);
         assert_eq!(k_cont.dv90_kms, 0.0);
@@ -2635,9 +3316,12 @@ mod tests {
 
         // Split strictly between grid pixels at v_split = 12.37 km/s
         let v_split = 12.37;
-        let k_full = compute_windowed_kinematics(&v, &flux, -180.0, 180.0, lambda0_a, f_osc, 40.0);
-        let k_left = compute_windowed_kinematics(&v, &flux, -180.0, v_split, lambda0_a, f_osc, 40.0);
-        let k_right = compute_windowed_kinematics(&v, &flux, v_split, 180.0, lambda0_a, f_osc, 40.0);
+        let k_full =
+            compute_windowed_kinematics(&v, &flux, -180.0, 180.0, lambda0_a, f_osc, 40.0, None);
+        let k_left =
+            compute_windowed_kinematics(&v, &flux, -180.0, v_split, lambda0_a, f_osc, 40.0, None);
+        let k_right =
+            compute_windowed_kinematics(&v, &flux, v_split, 180.0, lambda0_a, f_osc, 40.0, None);
 
         // Exact piecewise-linear additivity of rest-frame equivalent width across sub-pixel split
         let ew_sum = k_left.ew_ma + k_right.ew_ma;
@@ -2661,7 +3345,8 @@ mod tests {
         );
 
         // Sub-pixel window contained entirely within a single 2 km/s pixel interval [14.25, 15.75]
-        let k_narrow = compute_windowed_kinematics(&v, &flux, 14.25, 15.75, lambda0_a, f_osc, 40.0);
+        let k_narrow =
+            compute_windowed_kinematics(&v, &flux, 14.25, 15.75, lambda0_a, f_osc, 40.0, None);
         assert!(k_narrow.ew_ma > 0.0 && k_narrow.ew_ma.is_finite());
         assert!(k_narrow.log_n_aod > 0.0 && k_narrow.log_n_aod.is_finite());
         assert!(
@@ -3331,5 +4016,207 @@ mod tests {
             res.err_b_nt_kms.unwrap(),
             fd_err_b_nt
         );
+    }
+
+    #[test]
+    fn test_legendre_continuum_exact_recovery_constant_linear_quadratic() {
+        let v = uniform_grid(-300.0, 300.0, 2.0);
+        let flux_err = vec![0.02_f64; v.len()];
+        let windows = [(-300.0, -100.0), (100.0, 300.0)];
+
+        // Inject a deep absorption line inside [-80, 80] km/s so sideband anchors must recover the true continuum
+        let abs_profile: Vec<f64> = v
+            .iter()
+            .map(|&vi| (-1.2 * (-(vi / 22.0).powi(2)).exp()).exp())
+            .collect();
+
+        // 1. Constant continuum (degree 0): C(v) = 2.75
+        let c0: Vec<f64> = vec![2.75; v.len()];
+        let f0: Vec<f64> = c0.iter().zip(&abs_profile).map(|(c, a)| c * a).collect();
+        let fit0 = fit_legendre_continuum(&v, &f0, &flux_err, &windows, 0, 3.0, 5);
+        assert_eq!(fit0.degree, 0);
+        for (got, exact) in fit0.continuum_curve.iter().zip(&c0) {
+            assert!((got - exact).abs() < 1e-9, "deg 0 mismatch: {got} vs {exact}");
+        }
+        // Analytical degree-0 error: sigma_C = sigma_F / sqrt(N_anchor)
+        let expected_sig0 = 0.02 / (fit0.n_anchor_pixels as f64).sqrt();
+        for &se in &fit0.continuum_err {
+            assert!(
+                (se - expected_sig0).abs() < 1e-10,
+                "deg 0 sigma_C mismatch: {se} vs {expected_sig0}"
+            );
+        }
+
+        // 2. Linear tilted continuum (degree 1): C(v) = 1.4 + 0.0018 * v
+        let c1: Vec<f64> = v.iter().map(|&vi| 1.4 + 0.0018 * vi).collect();
+        let f1: Vec<f64> = c1.iter().zip(&abs_profile).map(|(c, a)| c * a).collect();
+        let fit1 = fit_legendre_continuum(&v, &f1, &flux_err, &windows, 1, 3.0, 5);
+        assert_eq!(fit1.degree, 1);
+        for (i, (got, exact)) in fit1.continuum_curve.iter().zip(&c1).enumerate() {
+            assert!(
+                (got - exact).abs() < 1e-9,
+                "deg 1 mismatch at i={i}: {got} vs {exact}"
+            );
+            assert!(
+                (fit1.normalized_flux[i] - abs_profile[i]).abs() < 1e-9,
+                "deg 1 normalized flux mismatch at i={i}"
+            );
+        }
+
+        // 3. Quadratic curved continuum (degree 2): C(v) = 1.8 - 0.0009 * v + 4.5e-6 * v^2
+        let c2: Vec<f64> = v
+            .iter()
+            .map(|&vi| 1.8 - 0.0009 * vi + 4.5e-6 * vi * vi)
+            .collect();
+        let f2: Vec<f64> = c2.iter().zip(&abs_profile).map(|(c, a)| c * a).collect();
+        let fit2 = fit_legendre_continuum(&v, &f2, &flux_err, &windows, 2, 3.0, 5);
+        assert_eq!(fit2.degree, 2);
+        for (i, (got, exact)) in fit2.continuum_curve.iter().zip(&c2).enumerate() {
+            assert!(
+                (got - exact).abs() < 1e-8,
+                "deg 2 mismatch at i={i}: {got} vs {exact}"
+            );
+            assert!(
+                (fit2.normalized_flux[i] - abs_profile[i]).abs() < 1e-8,
+                "deg 2 normalized flux mismatch at i={i}"
+            );
+        }
+
+        // 4. Sigma-clipping rejects an unmasked absorption trough when windows are empty
+        let fit_auto = fit_legendre_continuum(&v, &f1, &flux_err, &[], 1, 3.0, 8);
+        assert!(fit_auto.n_clipped_pixels > 20, "expected absorption pixels to be clipped");
+        for (got, exact) in fit_auto.continuum_curve.iter().zip(&c1) {
+            // Unclipped Gaussian wings below 3*sigma_F = 0.06 can bias by < 0.01
+            assert!(
+                (got - exact).abs() < 0.01,
+                "auto sigma-clip deg 1 mismatch: {got} vs {exact}"
+            );
+        }
+        // Compact boxcar trough (> 3 sigma everywhere inside trough) recovers true linear continuum to < 1e-8
+        let f1_box: Vec<f64> = v
+            .iter()
+            .zip(&c1)
+            .map(|(&vi, &c)| if vi.abs() <= 40.0 { c * 0.4 } else { c })
+            .collect();
+        let fit_box = fit_legendre_continuum(&v, &f1_box, &flux_err, &[], 1, 3.0, 8);
+        assert!(fit_box.n_clipped_pixels >= 40);
+        for (got, exact) in fit_box.continuum_curve.iter().zip(&c1) {
+            assert!(
+                (got - exact).abs() < 1e-8,
+                "boxcar sigma-clip deg 1 mismatch: {got} vs {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_legendre_continuum_high_snr_limit_and_sembach_savage_error_propagation() {
+        let lambda0_a = 1031.9261;
+        let f_osc = 0.1325;
+        let v = uniform_grid(-200.0, 200.0, 2.0);
+        let windows = [(-200.0, -80.0), (80.0, 200.0)];
+
+        // Optically thin Gaussian absorption line at v = 0 km/s
+        let flux_norm: Vec<f64> = v
+            .iter()
+            .map(|&vi| (-0.35 * (-(vi / 24.0).powi(2)).exp()).exp())
+            .collect();
+
+        // High-S/N limit: sigma_C -> 0 linearly with sigma_F
+        let fit_hi_snr = fit_legendre_continuum(&v, &flux_norm, &vec![1e-6; v.len()], &windows, 2, 3.0, 5);
+        let fit_lo_snr = fit_legendre_continuum(&v, &flux_norm, &vec![0.08; v.len()], &windows, 2, 3.0, 5);
+        let max_sig_hi = fit_hi_snr.continuum_err.iter().copied().fold(0.0_f64, f64::max);
+        let max_sig_lo = fit_lo_snr.continuum_err.iter().copied().fold(0.0_f64, f64::max);
+        assert!(max_sig_hi < 1e-6, "high S/N sigma_C should vanish, got {max_sig_hi}");
+        assert!(
+            max_sig_lo > 1000.0 * max_sig_hi,
+            "low S/N sigma_C must scale proportionally with flux_err"
+        );
+
+        // Analytical Sembach & Savage (1992, ApJS 83, 147, Eq. 6-8) check for constant eps_c = 0.03
+        let eps_c = 0.03_f64;
+        let const_cont_err = vec![eps_c; v.len()];
+        let snr = 25.0;
+        let kin_no_cont =
+            compute_windowed_kinematics(&v, &flux_norm, -60.0, 60.0, lambda0_a, f_osc, snr, None);
+        let kin_with_cont = compute_windowed_kinematics(
+            &v,
+            &flux_norm,
+            -60.0,
+            60.0,
+            lambda0_a,
+            f_osc,
+            snr,
+            Some(&const_cont_err),
+        );
+
+        // 1. Exact quadrature identity: sigma_tot^2 = sigma_stat^2 + sigma_cont^2
+        assert!((kin_no_cont.ew_err_cont_ma).abs() < 1e-12);
+        assert!((kin_no_cont.log_n_aod_err_cont).abs() < 1e-12);
+        assert!(
+            (kin_with_cont.ew_err_stat_ma - kin_no_cont.ew_err_stat_ma).abs() < 1e-12,
+            "stat EW error must remain invariant"
+        );
+        assert!(
+            (kin_with_cont.ew_err_ma
+                - kin_with_cont.ew_err_stat_ma.hypot(kin_with_cont.ew_err_cont_ma))
+            .abs()
+                < 1e-12
+        );
+        assert!(
+            (kin_with_cont.log_n_aod_err
+                - kin_with_cont
+                    .log_n_aod_err_stat
+                    .hypot(kin_with_cont.log_n_aod_err_cont))
+            .abs()
+                < 1e-12
+        );
+
+        // 2. Exact Sembach & Savage Eq. 7: sigma_W^cont = eps_c * (1000 * lambda0 / c * Delta_v - W_r)
+        // since integral F dv = integral (1 - (1 - F)) dv = Delta_v - integral (1 - F) dv
+        let vel_to_ma = 1000.0 * (lambda0_a / C_KMS);
+        let expected_ew_cont = eps_c * (vel_to_ma * 120.0 - kin_with_cont.ew_ma);
+        assert!(
+            (kin_with_cont.ew_err_cont_ma - expected_ew_cont).abs() < 1e-6,
+            "Sembach-Savage EW cont error mismatch: got {:.6}, expected {:.6}",
+            kin_with_cont.ew_err_cont_ma,
+            expected_ew_cont
+        );
+
+        // 3. Exact Sembach & Savage Eq. 8: sigma_logN^cont = (K * eps_c * Delta_v) / (N_a * ln 10)
+        let n_aod = 10.0_f64.powf(kin_with_cont.log_n_aod);
+        let k_aod = AOD_CONST / (f_osc * lambda0_a);
+        let expected_logn_cont = (k_aod * eps_c * 120.0) / (n_aod * std::f64::consts::LN_10);
+        assert!(
+            (kin_with_cont.log_n_aod_err_cont - expected_logn_cont).abs() < 1e-6,
+            "Sembach-Savage logN cont error mismatch: got {:.6}, expected {:.6}",
+            kin_with_cont.log_n_aod_err_cont,
+            expected_logn_cont
+        );
+
+        // 4. Quadrature growth as continuum S/N degrades
+        let kin_hi_cont = compute_windowed_kinematics(
+            &v,
+            &fit_hi_snr.normalized_flux,
+            -60.0,
+            60.0,
+            lambda0_a,
+            f_osc,
+            snr,
+            Some(&fit_hi_snr.continuum_rel_err),
+        );
+        let kin_lo_cont = compute_windowed_kinematics(
+            &v,
+            &fit_lo_snr.normalized_flux,
+            -60.0,
+            60.0,
+            lambda0_a,
+            f_osc,
+            snr,
+            Some(&fit_lo_snr.continuum_rel_err),
+        );
+        assert!(kin_lo_cont.ew_err_cont_ma > kin_hi_cont.ew_err_cont_ma);
+        assert!(kin_lo_cont.ew_err_ma > kin_hi_cont.ew_err_ma);
+        assert!(kin_lo_cont.log_n_aod_err_cont > kin_hi_cont.log_n_aod_err_cont);
+        assert!(kin_lo_cont.log_n_aod_err > kin_hi_cont.log_n_aod_err);
     }
 }

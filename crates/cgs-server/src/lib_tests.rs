@@ -5889,3 +5889,89 @@ use std::io::Read;
             assert_eq!(resp.status(), StatusCode::OK, "{uri} when unset");
         }
     }
+
+    #[tokio::test]
+    async fn test_spectra_continuum_fit_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // Build synthetic tilted quadratic continuum with a centered absorption trough
+        let vel_kms: Vec<f64> = (-200..=200).step_by(4).map(|v| v as f64).collect();
+        let true_cont: Vec<f64> = vel_kms
+            .iter()
+            .map(|&v| 1.5 + 0.0012 * v - 3.0e-6 * v * v)
+            .collect();
+        let flux: Vec<f64> = vel_kms
+            .iter()
+            .zip(&true_cont)
+            .map(|(&v, &c)| c * (-0.45 * (-(v / 22.0).powi(2)).exp()).exp())
+            .collect();
+        let flux_err = vec![0.03_f64; vel_kms.len()];
+
+        // 1. Valid quadratic continuum fit + Sembach & Savage (1992) kinematics
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/continuum-fit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel_kms,
+                            "flux": flux,
+                            "flux_err": flux_err,
+                            "windows": [[-200.0, -80.0], [80.0, 200.0]],
+                            "degree": 2,
+                            "sigma_clip": 3.0,
+                            "max_iter": 5,
+                            "lambda0_a": 1031.9261,
+                            "f_osc": 0.1325,
+                            "snr": 30.0,
+                            "measure_window": [-70.0, 70.0]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["degree"], 2);
+        let curve = j["continuum_curve"].as_array().unwrap();
+        assert_eq!(curve.len(), vel_kms.len());
+        for (got, exact) in curve.iter().zip(&true_cont) {
+            assert!((got.as_f64().unwrap() - exact).abs() < 1e-6);
+        }
+        let kin = &j["kinematics"];
+        assert!(kin["ew_ma"].as_f64().unwrap() > 10.0);
+        assert!(kin["ew_err_cont_ma"].as_f64().unwrap() > 0.0);
+        assert!(kin["ew_err_ma"].as_f64().unwrap() > kin["ew_err_stat_ma"].as_f64().unwrap());
+        assert!(kin["log_n_aod_err_cont"].as_f64().unwrap() > 0.0);
+        assert!(kin["log_n_aod_err"].as_f64().unwrap() > kin["log_n_aod_err_stat"].as_f64().unwrap());
+
+        // 2. Reject invalid degree > 4
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/continuum-fit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel_kms,
+                            "flux": flux,
+                            "degree": 5
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }

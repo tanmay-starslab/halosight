@@ -425,10 +425,11 @@ pub use ionization::{
 };
 pub use kinematics::{
     compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
-    compute_radial_ensemble_stats, compute_velocity_xcorr, compute_windowed_kinematics,
-    curve_of_growth_ew_ma, decompose_thermal_turbulent, fold_azimuth_deg,
-    format_radial_ensemble_csv, format_radial_ensemble_latex, ion_atomic_mass_amu, wilson_ci68,
-    AzimuthalBin, AzimuthalProfileResult, CogCurve, CogResponse, EnsembleSightlineSample,
+    compute_kinematics_with_continuum_err, compute_radial_ensemble_stats, compute_velocity_xcorr,
+    compute_windowed_kinematics, curve_of_growth_ew_ma, decompose_thermal_turbulent,
+    fit_legendre_continuum, fold_azimuth_deg, format_radial_ensemble_csv,
+    format_radial_ensemble_latex, ion_atomic_mass_amu, wilson_ci68, AzimuthalBin,
+    AzimuthalProfileResult, CogCurve, CogResponse, ContinuumFitResult, EnsembleSightlineSample,
     RadialEnsembleBin, RadialEnsembleStats, SpectrumKinematics, ThermalDecompResult,
     ThermalRegime, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN,
     C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS, TWO_KB_OVER_MP_KMS2_PER_K,

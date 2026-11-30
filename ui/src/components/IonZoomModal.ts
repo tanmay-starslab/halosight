@@ -9,6 +9,15 @@ import {
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import {
+  computeSembachSavageKinematics,
+  drawContinuumOverlay,
+  fitLegendreContinuum,
+  suggestContinuumWindows,
+  type ContinuumFitResult,
+  type ContinuumWindow,
+  type SembachSavageKinematics,
+} from '../lib/continuumFit';
+import {
   computeKinematics,
   copyTextToClipboard,
   formatLatexTable,
@@ -1333,6 +1342,104 @@ function ensureZoomStyles(): void {
       border-color: rgba(21, 128, 61, 0.48);
       color: #14532d;
     }
+    .ion-zoom-continuum-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px 10px;
+      padding: 5px 14px;
+      border-bottom: 1px solid rgba(45, 212, 191, 0.34);
+      background: rgba(20, 184, 166, 0.10);
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .ion-zoom-continuum-bar[hidden] {
+      display: none !important;
+    }
+    [data-theme='light'] .ion-zoom-continuum-bar {
+      background: rgba(204, 251, 241, 0.72);
+      border-bottom-color: rgba(15, 118, 110, 0.32);
+      color: #134e4a;
+    }
+    .ion-zoom-continuum-left {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 8px;
+    }
+    .ion-zoom-continuum-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      background: rgba(20, 184, 166, 0.22);
+      border: 1px solid rgba(45, 212, 191, 0.54);
+      color: #99f6e4;
+    }
+    [data-theme='light'] .ion-zoom-continuum-tag {
+      background: rgba(15, 118, 110, 0.14);
+      border-color: rgba(15, 118, 110, 0.45);
+      color: #115e59;
+    }
+    .ion-zoom-continuum-deg-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 1px;
+      border-radius: 6px;
+      border: 1px solid rgba(45, 212, 191, 0.32);
+      background: rgba(15, 23, 42, 0.35);
+    }
+    [data-theme='light'] .ion-zoom-continuum-deg-group {
+      border-color: rgba(15, 118, 110, 0.32);
+      background: rgba(255, 255, 255, 0.72);
+    }
+    .ion-zoom-continuum-deg-btn {
+      min-width: 22px;
+      height: 20px;
+      padding: 0 5px;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ion-zoom-continuum-deg-btn.active {
+      background: rgba(45, 212, 191, 0.28);
+      color: #f0fdfa;
+    }
+    [data-theme='light'] .ion-zoom-continuum-deg-btn.active {
+      background: #0f766e;
+      color: #ffffff;
+    }
+    .ion-zoom-continuum-metrics {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
+    .ion-zoom-continuum-metrics strong {
+      color: #ccfbf1;
+      font-weight: 650;
+    }
+    [data-theme='light'] .ion-zoom-continuum-metrics strong {
+      color: #115e59;
+    }
+    .ion-zoom-continuum-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
     .ion-zoom-canvas.is-measuring {
       cursor: col-resize;
     }
@@ -2058,6 +2165,10 @@ export class IonZoomModal {
   private copyCaliperBtn!: HTMLButtonElement;
   private clearCaliperBtn!: HTMLButtonElement;
   private measureBtn!: HTMLButtonElement;
+  private continuumBtn!: HTMLButtonElement;
+  private continuumBarEl!: HTMLElement;
+  private continuumMetricsEl!: HTMLElement;
+  private continuumNormBtn!: HTMLButtonElement;
   private statusPillEl!: HTMLElement;
   private refitBtn!: HTMLButtonElement;
   private copyLatexBtn!: HTMLButtonElement;
@@ -2084,9 +2195,17 @@ export class IonZoomModal {
   private residualsNorm: Float32Array = new Float32Array(0);
   private decomposed: DecomposedComponent[] = [];
   private activeKinematics: KinematicsResult | null = null;
+  private activeKinematicsSS: SembachSavageKinematics | null = null;
   private caliperWindow: [number, number] | null = null;
   private caliperKinematics: KinematicsResult | null = null;
+  private caliperKinematicsSS: SembachSavageKinematics | null = null;
   private measureMode = false;
+  private continuumMode = false;
+  private continuumDegree = 1;
+  private continuumWindows: ContinuumWindow[] = [];
+  private continuumFit: ContinuumFitResult | null = null;
+  private continuumShowNormalized = false;
+  private continuumApplied = false;
   private preserveViewUntil = 0;
   private globalChi2Red = 0;
   private activeLogNTotal = 0;
@@ -2114,7 +2233,7 @@ export class IonZoomModal {
   private hoveredCompIdx: number | null = null;
   private dragStartX: number | null = null;
   private dragCurX: number | null = null;
-  private dragMode: 'zoom' | 'caliper' | null = null;
+  private dragMode: 'zoom' | 'caliper' | 'continuum' | null = null;
   private dragAnchorVel: number | null = null;
   private lastLayout: CanvasLayout | null = null;
   private lastHighlightSentAt = 0;
@@ -2409,6 +2528,14 @@ export class IonZoomModal {
               aria-pressed="false"
               title="Drag across flux plot to measure EW/AOD velocity window (or hold Shift+Drag anytime)"
             >Measure</button>
+            <button
+              type="button"
+              class="toggle-chip"
+              data-zoom-continuum
+              data-voigt-only
+              aria-pressed="false"
+              title="Fit local Legendre continuum (order 0-4) with Sembach &amp; Savage (1992) error propagation"
+            >Continuum</button>
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
               <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
               <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
@@ -2485,6 +2612,48 @@ export class IonZoomModal {
           </div>
         </div>
 
+        <div class="ion-zoom-continuum-bar mono" data-zoom-continuum-bar hidden>
+          <div class="ion-zoom-continuum-left">
+            <span class="ion-zoom-continuum-tag">CONTINUUM</span>
+            <span>Order</span>
+            <span class="ion-zoom-continuum-deg-group" role="group" aria-label="Legendre polynomial degree">
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="0" aria-pressed="false">0</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn active" data-cont-deg="1" aria-pressed="true">1</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="2" aria-pressed="false">2</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="3" aria-pressed="false">3</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="4" aria-pressed="false">4</button>
+            </span>
+            <div class="ion-zoom-continuum-metrics" data-slot="continuum-metrics"></div>
+          </div>
+          <div class="ion-zoom-continuum-actions">
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-cont-norm
+              aria-pressed="false"
+              title="Toggle normalized flux F/C view"
+            >Norm F/C</button>
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-cont-auto
+              title="Reset continuum anchor windows to automatic sidebands"
+            >Auto</button>
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-cont-apply
+              title="Apply continuum normalization and refit Voigt components"
+            >Apply &amp; Refit</button>
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-cont-clear
+              title="Clear continuum fit and restore original flux"
+            >Clear ×</button>
+          </div>
+        </div>
+
         <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
           <canvas
             class="ion-zoom-canvas"
@@ -2554,6 +2723,10 @@ export class IonZoomModal {
     this.copyCaliperBtn = this.el.querySelector('[data-zoom-copy-caliper]')!;
     this.clearCaliperBtn = this.el.querySelector('[data-zoom-clear-caliper]')!;
     this.measureBtn = this.el.querySelector('[data-zoom-measure]')!;
+    this.continuumBtn = this.el.querySelector('[data-zoom-continuum]')!;
+    this.continuumBarEl = this.el.querySelector('[data-zoom-continuum-bar]')!;
+    this.continuumMetricsEl = this.el.querySelector('[data-slot="continuum-metrics"]')!;
+    this.continuumNormBtn = this.el.querySelector('[data-cont-norm]')!;
     this.statusPillEl = this.el.querySelector('[data-slot="status-pill"]')!;
     this.refitBtn = this.el.querySelector('[data-action="refit-voigt"]')!;
     this.copyLatexBtn = this.el.querySelector('[data-zoom-copy-latex]')!;
@@ -2605,8 +2778,80 @@ export class IonZoomModal {
     });
 
     this.measureBtn.addEventListener('click', () => {
+      if (!this.measureMode && this.continuumMode) {
+        this.setContinuumMode(false);
+      }
       this.setMeasureMode(!this.measureMode);
       uisfx.play(this.measureMode ? 'toggle-on' : 'toggle-off');
+    });
+
+    this.continuumBtn.addEventListener('click', () => {
+      if (!this.continuumMode && this.measureMode) {
+        this.setMeasureMode(false);
+      }
+      this.setContinuumMode(!this.continuumMode);
+      uisfx.play(this.continuumMode ? 'toggle-on' : 'toggle-off');
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-cont-deg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const deg = Number(btn.dataset.contDeg);
+        if (!Number.isFinite(deg)) return;
+        this.continuumDegree = Math.max(0, Math.min(4, Math.floor(deg)));
+        this.el.querySelectorAll<HTMLButtonElement>('[data-cont-deg]').forEach((b) => {
+          const active = Number(b.dataset.contDeg) === this.continuumDegree;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
+        uisfx.play('select');
+        this.recomputeContinuumFit();
+        this.recomputeActiveKinematics();
+        this.recomputeCaliperKinematics();
+        this.syncHeaderAndTable();
+        this.draw();
+      });
+    });
+
+    this.continuumNormBtn.addEventListener('click', () => {
+      this.continuumShowNormalized = !this.continuumShowNormalized;
+      this.continuumNormBtn.classList.toggle('active', this.continuumShowNormalized);
+      this.continuumNormBtn.setAttribute('aria-pressed', String(this.continuumShowNormalized));
+      uisfx.play(this.continuumShowNormalized ? 'toggle-on' : 'toggle-off');
+      this.recomputeActiveKinematics();
+      this.recomputeCaliperKinematics();
+      this.syncHeaderAndTable();
+      this.draw();
+    });
+
+    this.el.querySelector('[data-cont-auto]')?.addEventListener('click', () => {
+      if (!this.context) return;
+      const spec = this.context.spec;
+      const obs = spec.noisy.length === spec.velocity.length ? spec.noisy : spec.intrinsic;
+      this.continuumWindows = suggestContinuumWindows(spec.velocity, obs);
+      uisfx.play('click');
+      this.recomputeContinuumFit();
+      this.recomputeActiveKinematics();
+      this.recomputeCaliperKinematics();
+      this.syncHeaderAndTable();
+      this.draw();
+    });
+
+    this.el.querySelector('[data-cont-apply]')?.addEventListener('click', () => {
+      if (!this.context) return;
+      if (!this.continuumFit) this.recomputeContinuumFit();
+      this.continuumApplied = true;
+      this.continuumShowNormalized = true;
+      this.continuumNormBtn.classList.toggle('active', true);
+      this.continuumNormBtn.setAttribute('aria-pressed', 'true');
+      this.recomputeActiveKinematics();
+      this.recomputeCaliperKinematics();
+      this.syncHeaderAndTable();
+      this.triggerVoigtRefit();
+    });
+
+    this.el.querySelector('[data-cont-clear]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.clearContinuum();
     });
 
     this.copyCaliperBtn.addEventListener('click', () => {
@@ -2746,7 +2991,8 @@ export class IonZoomModal {
       const l = this.lastLayout;
       if (x >= l.plotX && x <= l.plotX + l.plotW && y >= l.topY && y <= l.botY + l.botH) {
         const useCaliper = e.shiftKey || this.measureMode;
-        this.dragMode = useCaliper ? 'caliper' : 'zoom';
+        const useContinuum = !useCaliper && this.continuumMode && y <= l.topY + l.topH;
+        this.dragMode = useCaliper ? 'caliper' : useContinuum ? 'continuum' : 'zoom';
         this.dragStartX = x;
         this.dragCurX = x;
         if (useCaliper) {
@@ -2865,7 +3111,21 @@ export class IonZoomModal {
           this.caliperWindow = [v0, v1];
           this.recomputeCaliperKinematics();
           this.syncCaliperReadout();
-    this.syncCompareLsfReadout();
+          this.syncCompareLsfReadout();
+          uisfx.play('select');
+        }
+      } else if (mode === 'continuum') {
+        const v0 = pixelToVel(l, x0);
+        const v1 = pixelToVel(l, x1);
+        if (x1 - x0 >= 6 && v1 - v0 >= 4) {
+          const nextWins = this.continuumWindows.length >= 4
+            ? [...this.continuumWindows.slice(1), [v0, v1] as ContinuumWindow]
+            : [...this.continuumWindows, [v0, v1] as ContinuumWindow];
+          this.continuumWindows = nextWins;
+          this.recomputeContinuumFit();
+          this.recomputeActiveKinematics();
+          this.recomputeCaliperKinematics();
+          this.syncHeaderAndTable();
           uisfx.play('select');
         }
       } else if (x1 - x0 >= 14) {
@@ -3049,6 +3309,16 @@ export class IonZoomModal {
       this.zoomRange = null;
       this.caliperWindow = null;
       this.caliperKinematics = null;
+      this.caliperKinematicsSS = null;
+      this.continuumMode = false;
+      this.continuumWindows = [];
+      this.continuumFit = null;
+      this.continuumShowNormalized = false;
+      this.continuumApplied = false;
+      this.continuumBtn.classList.remove('active');
+      this.continuumBtn.setAttribute('aria-pressed', 'false');
+      this.continuumNormBtn.classList.remove('active');
+      this.continuumNormBtn.setAttribute('aria-pressed', 'false');
     }
     this.cogHover = null;
     this.lastCogLayout = null;
@@ -3115,6 +3385,12 @@ export class IonZoomModal {
       this.cogDataset = null;
       this.thermalHoverIdx = null;
       this.thermalPartnerIonId = null;
+      this.continuumWindows = [];
+      this.continuumFit = null;
+      this.continuumApplied = false;
+      if (this.continuumMode) {
+        this.recomputeContinuumFit();
+      }
     }
     this.partnerFitCache.clear();
     this.resetZoomBtn.hidden = this.viewMode !== 'voigt' || this.zoomRange === null;
@@ -3517,6 +3793,9 @@ export class IonZoomModal {
 
   private getActiveFluxSource(spec: IonSpectrum): ArrayLike<number> {
     const n = spec.velocity.length;
+    if (this.continuumFit && (this.continuumShowNormalized || this.continuumApplied) && this.continuumFit.normalizedFlux.length === n) {
+      return this.continuumFit.normalizedFlux;
+    }
     return spec.intrinsic.length === n
       ? spec.intrinsic
       : this.activeModelFlux.length === n
@@ -3526,27 +3805,129 @@ export class IonZoomModal {
           : spec.noisy;
   }
 
+  private setContinuumMode(active: boolean): void {
+    this.continuumMode = active;
+    this.continuumBtn.classList.toggle('active', active);
+    this.continuumBtn.setAttribute('aria-pressed', String(active));
+    this.canvas.classList.toggle('is-measuring', this.measureMode || this.continuumMode);
+    if (active && this.context) {
+      if (this.continuumWindows.length === 0) {
+        const spec = this.context.spec;
+        const obs = spec.noisy.length === spec.velocity.length ? spec.noisy : spec.intrinsic;
+        this.continuumWindows = suggestContinuumWindows(spec.velocity, obs);
+      }
+      this.recomputeContinuumFit();
+    }
+    this.recomputeActiveKinematics();
+    this.recomputeCaliperKinematics();
+    this.syncHeaderAndTable();
+    this.draw();
+  }
+
+  private recomputeContinuumFit(): void {
+    if (!this.context) {
+      this.continuumFit = null;
+      return;
+    }
+    const { spec, state } = this.context;
+    const obs = spec.noisy.length === spec.velocity.length ? spec.noisy : spec.intrinsic;
+    const snr = Number.isFinite(state.spectraControls.snr) && state.spectraControls.snr > 0
+      ? state.spectraControls.snr
+      : 25;
+    const sigma = 1.0 / snr;
+    const fluxErr = new Float64Array(obs.length).fill(sigma);
+    this.continuumFit = fitLegendreContinuum(
+      spec.velocity,
+      obs,
+      fluxErr,
+      this.continuumWindows,
+      this.continuumDegree,
+      3.0,
+      5,
+    );
+  }
+
+  private clearContinuum(): void {
+    this.continuumMode = false;
+    this.continuumApplied = false;
+    this.continuumShowNormalized = false;
+    this.continuumWindows = [];
+    this.continuumFit = null;
+    this.continuumBtn.classList.remove('active');
+    this.continuumBtn.setAttribute('aria-pressed', 'false');
+    this.continuumNormBtn.classList.remove('active');
+    this.continuumNormBtn.setAttribute('aria-pressed', 'false');
+    this.canvas.classList.toggle('is-measuring', this.measureMode);
+    this.recomputeActiveKinematics();
+    this.recomputeCaliperKinematics();
+    this.syncHeaderAndTable();
+    this.draw();
+  }
+
+  private syncContinuumReadout(): void {
+    const showBar = this.viewMode === 'voigt' && (this.continuumMode || this.continuumApplied);
+    this.continuumBarEl.hidden = !showBar;
+    if (!showBar || !this.continuumFit) {
+      if (!showBar) this.continuumMetricsEl.textContent = '';
+      return;
+    }
+    const fit = this.continuumFit;
+    const kin = this.caliperKinematicsSS ?? this.activeKinematicsSS;
+    const chiStr = Number.isFinite(fit.reducedChi2) ? fit.reducedChi2.toFixed(2) : '0.00';
+    const winCount = this.continuumWindows.length;
+    const ewErrPart = kin
+      ? `<span>σ<sub>W</sub> <strong>${kin.ewErrMa.toFixed(1)}</strong> mÅ (${kin.ewErrStatMa.toFixed(1)} stat, ${kin.ewErrContMa.toFixed(1)} cont)</span>`
+      : '';
+    const logNErrPart = kin && kin.logNAod > 0
+      ? `<span>σ<sub>logN</sub> <strong>${kin.logNAodErr.toFixed(3)}</strong> (${kin.logNAodErrStat.toFixed(3)} stat, ${kin.logNAodErrCont.toFixed(3)} cont)</span>`
+      : '';
+    this.continuumMetricsEl.innerHTML = `
+      <span>χ²<sub>ν</sub> <strong>${chiStr}</strong></span>
+      <span><strong>${fit.nAnchorPixels}</strong> px (${winCount}w)</span>
+      ${ewErrPart}
+      ${logNErrPart}
+    `;
+  }
+
   private recomputeActiveKinematics(): void {
     if (!this.context) {
       this.activeKinematics = null;
+      this.activeKinematicsSS = null;
       return;
     }
     const { spec, state } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
     const fluxSource = this.getActiveFluxSource(spec);
-    this.activeKinematics = computeKinematics(
+    const contRelErr =
+      this.continuumFit && (this.continuumMode || this.continuumApplied)
+        ? this.continuumFit.continuumRelErr
+        : null;
+    const ss = computeSembachSavageKinematics(
       spec.velocity,
       fluxSource,
       atomLine.lambda0A,
       atomLine.fOsc,
       state.spectraControls.snr,
+      contRelErr,
+      null,
     );
+    this.activeKinematicsSS = ss;
+    this.activeKinematics = contRelErr
+      ? ss
+      : computeKinematics(
+          spec.velocity,
+          fluxSource,
+          atomLine.lambda0A,
+          atomLine.fOsc,
+          state.spectraControls.snr,
+        );
   }
 
   private recomputeCaliperKinematics(): void {
     if (!this.context || !this.caliperWindow) {
       this.caliperKinematics = null;
+      this.caliperKinematicsSS = null;
       return;
     }
     const { spec, state } = this.context;
@@ -3554,14 +3935,32 @@ export class IonZoomModal {
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
     const fluxSource = this.getActiveFluxSource(spec);
     const [vMin, vMax] = this.caliperWindow;
-    const { vSlice, fSlice } = sliceSpectrumWindow(spec.velocity, fluxSource, vMin, vMax);
-    this.caliperKinematics = computeKinematics(
-      vSlice,
-      fSlice,
+    const contRelErr =
+      this.continuumFit && (this.continuumMode || this.continuumApplied)
+        ? this.continuumFit.continuumRelErr
+        : null;
+    const ss = computeSembachSavageKinematics(
+      spec.velocity,
+      fluxSource,
       atomLine.lambda0A,
       atomLine.fOsc,
       state.spectraControls.snr,
+      contRelErr,
+      [vMin, vMax],
     );
+    this.caliperKinematicsSS = ss;
+    if (contRelErr) {
+      this.caliperKinematics = ss;
+    } else {
+      const { vSlice, fSlice } = sliceSpectrumWindow(spec.velocity, fluxSource, vMin, vMax);
+      this.caliperKinematics = computeKinematics(
+        vSlice,
+        fSlice,
+        atomLine.lambda0A,
+        atomLine.fOsc,
+        state.spectraControls.snr,
+      );
+    }
   }
 
   private syncCaliperReadout(): void {
@@ -3783,7 +4182,14 @@ export class IonZoomModal {
         const t0 = performance.now();
         const { spec, state } = this.context;
         const atom = getAtomicParams(spec);
-        const obs = spec.noisy.length === spec.velocity.length ? spec.noisy : spec.intrinsic;
+        const obs =
+          this.continuumApplied &&
+          this.continuumFit &&
+          this.continuumFit.normalizedFlux.length === spec.velocity.length
+            ? Float32Array.from(this.continuumFit.normalizedFlux)
+            : spec.noisy.length === spec.velocity.length
+              ? spec.noisy
+              : spec.intrinsic;
         const fit = runLiveVoigtFitter(spec.velocity, obs, this.activeSigma, atom, this.activeR, 7);
         const elapsedMs = performance.now() - t0;
 
@@ -3924,12 +4330,19 @@ export class IonZoomModal {
 
     const kin = this.activeKinematics;
     if (kin) {
+      const ss = this.activeKinematicsSS;
+      const hasContErr = Boolean(this.continuumFit && (this.continuumMode || this.continuumApplied) && ss);
       const ewDec = kin.ewMa >= 10 || kin.ewErrMa >= 1 ? 1 : 2;
       const ewFmt = `${kin.ewMa.toFixed(ewDec)} ± ${kin.ewErrMa.toFixed(ewDec)}`;
       const dv90Fmt = kin.dv90Kms > 0 ? kin.dv90Kms.toFixed(1) : '0.0';
       const vcFmt = `${kin.vCentroidKms >= 0 ? '+' : ''}${kin.vCentroidKms.toFixed(1)}`;
       const aodOp = kin.saturated ? '&gt; ' : '= ';
-      const aodVal = kin.logNAod > 0 ? kin.logNAod.toFixed(2) : '—';
+      const aodVal =
+        kin.logNAod > 0
+          ? hasContErr && ss
+            ? `${kin.logNAod.toFixed(2)} ± ${ss.logNAodErr.toFixed(2)}`
+            : kin.logNAod.toFixed(2)
+          : '—';
       const satTag = kin.saturated ? '<span class="ion-sat-tag">SAT</span>' : '';
       const rangeTxt =
         kin.dv90Kms > 0
@@ -3950,6 +4363,7 @@ export class IonZoomModal {
     }
 
     this.syncCaliperReadout();
+    this.syncContinuumReadout();
     this.syncCompareLsfReadout();
 
     if (this.viewMode === 'thermal') {
@@ -6301,11 +6715,34 @@ export class IonZoomModal {
 
     // 3) Noisy observation rendered as true `steps-mid` histogram
     if (this.showObs && spec.noisy.length === n) {
+      const obsArr =
+        this.continuumFit &&
+        (this.continuumShowNormalized || this.continuumApplied) &&
+        this.continuumFit.normalizedFlux.length === n
+          ? this.continuumFit.normalizedFlux
+          : spec.noisy;
       const ysObs = new Float64Array(n);
-      for (let i = 0; i < n; i++) ysObs[i] = mapF(spec.noisy[i]);
+      for (let i = 0; i < n; i++) ysObs[i] = mapF(obsArr[i]);
       ctx.strokeStyle = pal.obsStepStroke;
       ctx.lineWidth = 1.25;
       drawStepsMid(ctx, xs, ysObs, n, plotX - 4, plotX + plotW + 4);
+    }
+
+    // 3b) Specviz-style Legendre continuum C(v), +-1-sigma_C band, and anchor windows
+    if (this.continuumFit && (this.continuumMode || this.continuumApplied)) {
+      drawContinuumOverlay(ctx, {
+        vGrid: v,
+        fit: this.continuumFit,
+        windows: this.continuumWindows,
+        showNormalized: this.continuumShowNormalized || this.continuumApplied,
+        isLight: pal.isLight,
+        plotX,
+        plotW,
+        topY,
+        topH,
+        vToX: mapX,
+        fToY: mapF,
+      });
     }
 
     // 4) Individual dashed Voigt component decompositions + numbered ticks
