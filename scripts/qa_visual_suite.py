@@ -54,7 +54,7 @@ Chromium:
   - Wave 21A Authentic Offline "How an Absorption Spectrum Is Made" Story Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, local `[data-explainer-frame]` Full Story default + 5 original cases, Full Screen mode, Dark Obsidian & Light Alabaster contrast)
   - Analysis Phase Diagram CLOUDY f_ion Color Mode (`analysis_fion_color_mode`: CGM Analysis Radial & Phase -> `[data-phase-color='fion']` -> non-blank Phase canvas with 0 middle dots & 0 overlaps in Dark Obsidian `analysis_fion_color_dark.png` and Light Alabaster `analysis_fion_color_light.png` with WCAG contrast, then restore Dark Obsidian)
   - Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export (`cloudy_ion_fractions_api_and_export`: `GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0` HTTP 200 JSON with 16 ions in `[0, 1]`, open Export Studio `[data-open-export]` on Analysis view -> toggle `[data-export-theme='light']` Light Journal Paper -> non-blank composite 3D + Analysis preview `export_analysis_paper.png` -> close modal cleanly)
-  - Wave 19B CLOUDY c17.03 FG11 / c23.01 FG20 Ionization Grid Switcher (`GET /api/cloudy/models`, `[data-cloudy-model]`, Phase Diagram & Covering/Ratios CIE/PIE live updates, 0 overlaps, 0 errors)
+  - Wave 19B CLOUDY c17.03 FG11 / FG20 approx. Ionization Grid Switcher (`GET /api/cloudy/models`, `[data-cloudy-model]`, Phase Diagram & Covering/Ratios CIE/PIE live updates, 0 overlaps, 0 errors)
   - Wave 19B All-PartType 3D Overlays (`[data-v3d-layer='dm']` NFW DM Halo shells + `[data-v3d-layer='smbh']` central SMBH marker & readout inside left 3D Controls drawer, 0 overlaps, 0 errors)
   - Wave 22A CLOUDY c17.03 12-Line Emission Emissivities & Surface Brightness API (`cloudy_emissivities_api`: `GET /api/cloudy/emissivities?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc=15.0` HTTP 200 JSON with 12 lines, finite `log_emissivity` & `log_sb`, and `path_kpc=30.0` increasing `log_sb` by `~0.301 dex`)
   - Wave 22A Detectability CLOUDY c17.03 Emission SB Strip (`detectability_emission_sb_strip`: Detectability tab `[data-emission-sb-strip]` visible with 5 emission chips, 0 middle dots & 0 overlaps in Dark Obsidian `detectability_emission_sb_dark.png` and Light Alabaster WCAG contrast `detectability_emission_sb_light.png`, clean restore to Dark Obsidian + Spectra)
@@ -64,7 +64,7 @@ Chromium:
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (68 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & CLOUDY c23.01 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
+Asserts (68 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & FG20 approx. + Wave 22A CLOUDY Emission SB API & Detectability Strip):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -9858,7 +9858,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         except Exception:  # noqa: BLE001
                             pass
 
-                    # Step 65 (Wave 19B): CLOUDY c17.03 FG11 / c23.01 FG20 Ionization Grid Switcher
+                    # Step 65 (Wave 19B): CLOUDY c17.03 FG11 / FG20 approx. Ionization Grid Switcher
                     def _restore_cloudy_c17_model() -> dict[str, Any]:
                         try:
                             sel = page.locator("[data-cloudy-model]").first
@@ -9947,7 +9947,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 if (!c) return false;
                                 const mdl = c.getAttribute('data-active-cloudy-model') || '';
                                 const lbl = c.getAttribute('data-cloudy-badge-label') || '';
-                                return mdl === 'c23-fg20' && lbl.includes('CLOUDY c23.01');
+                                return mdl === 'c23-fg20' && lbl.includes('FG20 approx.');
                             }""",
                             timeout=15000,
                         )
@@ -9967,9 +9967,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 };
                             }"""
                         )
-                        if "CLOUDY c23.01" not in phase_badge["badgeLabel"]:
+                        if "FG20 approx." not in phase_badge["badgeLabel"]:
                             raise AssertionError(
-                                f"Expected Phase Diagram badge to contain 'CLOUDY c23.01', got {phase_badge}"
+                                f"Expected Phase Diagram badge to contain 'FG20 approx.', got {phase_badge}"
                             )
                         if phase_badge["middleDots"] > 0:
                             raise AssertionError(
@@ -10008,7 +10008,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const lbl = c.getAttribute('data-cloudy-badge-label') || '';
                                 return c.getAttribute('data-chart') === 'ion-ion-diagnostic'
                                     && mdl === 'c23-fg20'
-                                    && lbl.includes('CLOUDY c23.01');
+                                    && lbl.includes('FG20 approx.');
                             }""",
                             timeout=15000,
                         )
@@ -10032,9 +10032,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 };
                             }"""
                         )
-                        if "CLOUDY c23.01" not in ratio_badge["badgeLabel"]:
+                        if "FG20 approx." not in ratio_badge["badgeLabel"]:
                             raise AssertionError(
-                                f"Expected Ion-Ion ratio badge to contain 'CLOUDY c23.01', got {ratio_badge}"
+                                f"Expected Ion-Ion ratio badge to contain 'FG20 approx.', got {ratio_badge}"
                             )
                         if ratio_badge["middleDots"] > 0:
                             raise AssertionError(

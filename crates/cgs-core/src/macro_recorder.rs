@@ -2634,7 +2634,7 @@ pub fn build_demo_cgm_pipeline() -> MacroPipeline {
             },
             MacroStep {
                 id: "step-3".into(),
-                label: "Configure O VI Volume Transfer & CLOUDY c23-fg20".into(),
+                label: "Configure O VI Volume Transfer & FG20 approx. (c23-fg20)".into(),
                 enabled: true,
                 timestamp_iso: Some("2026-04-19T00:00:08Z".into()),
                 kind: MacroStepKind::SetRendering {

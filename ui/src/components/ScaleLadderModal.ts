@@ -321,7 +321,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
       'Every galaxy swims inside a vast, invisible atmosphere of gas extending ten times wider than its visible stars. Astronomers pierce these halos with distant quasar sightlines to trace inflowing fuel and supernova winds.',
     explorerAnalogy: 'A million light-years wide — spanning almost half the distance from the Milky Way to Andromeda.',
     researchSummary:
-      'Multiphase 10⁴–10⁶ K circumgalactic gas halos probed via SALSA Voronoi QSO sightlines, CLOUDY c17.03/c23.01 16-ion Voigt absorption (H I, Mg II, C IV, O VI, O VII), cosmic-ray pressure support, and Bayesian MCMC inference.',
+      'Multiphase 10⁴–10⁶ K circumgalactic gas halos probed via SALSA Voronoi QSO sightlines, CLOUDY c17.03 (+ FG20 approx.) 16-ion Voigt absorption (H I, Mg II, C IV, O VI, O VII), cosmic-ray pressure support, and Bayesian MCMC inference.',
     regimeMetrics: [
       { label: 'Halo Temperature', value: '10⁴ – 3 × 10⁶ K' },
       { label: 'Virial Radius R200c', value: '100 – 350 kpc' },
