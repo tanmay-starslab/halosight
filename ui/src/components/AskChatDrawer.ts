@@ -118,13 +118,65 @@ const STYLE_ELEMENT_ID = 'cgs-ask-chat-drawer-styles';
 const MAX_QUESTION_CHARS = 2000;
 const REMOTE_TIMEOUT_MS = 28000;
 const MAX_TOOL_ROUNDS = 4;
+export const MAX_COMPOSER_HEIGHT_PX = 120;
 
 export const ASK_STARTER_PROMPTS = [
-  'Explain this sightline across UV, EUV, and X-ray ions',
-  'Why is O VI detected here (CIE vs PIE)?',
-  'Open the JWST/ALMA Nebular BPT & SED Observatory',
-  'Compare TNG50, FIRE-2, and SIMBA CGM halos',
+  'Explain the current O VI profile',
+  'Compare cool vs hot halo gas',
+  'Check detectability at R = 18000',
 ] as const;
+
+export const ASK_LOADING_PHASES = [
+  'Thinking…',
+  'Inspecting spectra…',
+  'Synthesizing response…',
+] as const;
+
+export function computeComposerHeightPx(
+  scrollHeight: number,
+  maxHeight = MAX_COMPOSER_HEIGHT_PX,
+): number {
+  if (!Number.isFinite(scrollHeight) || scrollHeight <= 0) return 22;
+  return Math.min(Math.max(22, Math.ceil(scrollHeight)), maxHeight);
+}
+
+function formatIonDisplayName(raw: string): string {
+  const norm = raw.replace(/[\s_-]+/g, '').toUpperCase();
+  const match = ION_CORPUS.find((entry) => entry.key.toUpperCase() === norm);
+  if (match) return match.display;
+  return raw.trim() || 'O VI';
+}
+
+export function buildContextStarterPrompts(ctx: AskStudioContext): [string, string, string] {
+  const topIons = sortedTopIons(ctx);
+  const preferredIon =
+    topIons.find((ion) => normIonKey(ion.name) === 'OVI') ??
+    topIons[0];
+  const ionLabel = preferredIon ? formatIonDisplayName(preferredIon.name) : 'O VI';
+
+  const scale = (ctx.scale || 'CGM').toUpperCase();
+  const comparePrompt =
+    scale === 'ISM'
+      ? 'Compare cold vs warm ISM phases'
+      : scale === 'ICM'
+        ? 'Compare cool core vs hot ICM gas'
+        : scale === 'IGM'
+          ? 'Compare filament vs WHIM absorption'
+          : 'Compare cool vs hot halo gas';
+
+  const activeR =
+    scale === 'ICM' && typeof ctx.rXray === 'number' && Number.isFinite(ctx.rXray)
+      ? Math.round(ctx.rXray)
+      : typeof ctx.rUV === 'number' && Number.isFinite(ctx.rUV)
+        ? Math.round(ctx.rUV)
+        : 18000;
+
+  return [
+    `Explain the current ${ionLabel} profile`,
+    comparePrompt,
+    `Check detectability at R = ${activeR}`,
+  ];
+}
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -368,7 +420,8 @@ const SVG_ICONS = {
   close: '<path d="M4 4l8 8M12 4l-8 8"/>',
   clear: '<path d="M3 8a5 5 0 1 0 1.55-3.65"/><path d="M3 2.5v3h3"/>',
   send: '<path d="M8 12.75V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
-  busy: '<path d="M8 2.5a5.5 5.5 0 1 1-5.5 5.5"/>',
+  copy: '<rect x="5.2" y="5.2" width="7.6" height="8.2" rx="1.5"/><path d="M3.2 10.6V3.9a1.4 1.4 0 0 1 1.4-1.4h5.6"/>',
+  reask: '<path d="M3.2 8a4.8 4.8 0 1 0 1.45-3.45"/><path d="M3.2 2.8v2.8H6"/>',
 } as const;
 
 function createSvgIcon(name: keyof typeof SVG_ICONS, size = 14): SVGSVGElement {
@@ -929,6 +982,13 @@ function ensureAskDrawerStyles(): void {
       scroll-behavior: smooth;
     }
 
+    .ask-log button,
+    .ask-log a,
+    .ask-log [tabindex] {
+      scroll-margin-top: 14px;
+      scroll-margin-bottom: 14px;
+    }
+
     .ask-empty {
       margin: auto 0;
       display: flex;
@@ -1214,41 +1274,131 @@ function ensureAskDrawerStyles(): void {
       line-height: 1.3;
     }
 
-    .ask-typing {
-      align-self: flex-start;
+    .ask-msg-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      margin-top: 2px;
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .ask-draft-tag {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 10px 13px;
-      border-radius: 12px;
+      padding: 1px 6px;
+      border-radius: 5px;
       border: 1px solid var(--border-hairline);
-      background: color-mix(in srgb, var(--bg-surface) 68%, transparent);
+      background: color-mix(in srgb, var(--bg-surface-2) 55%, transparent);
+      color: var(--text-muted);
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: 0.01em;
+      user-select: none;
     }
 
-    .ask-typing i {
-      width: 5px;
-      height: 5px;
-      border-radius: 999px;
-      background: var(--text-muted);
-      animation: ask-typing-pulse 1.1s infinite ease-in-out;
+    .ask-msg-tools {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
     }
 
-    .ask-typing i:nth-child(2) {
-      animation-delay: 0.14s;
+    .ask-meta-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
 
-    .ask-typing i:nth-child(3) {
-      animation-delay: 0.28s;
+    .ask-meta-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-hairline);
+      color: var(--text-primary);
     }
 
-    @keyframes ask-typing-pulse {
-      0%, 80%, 100% {
-        opacity: 0.3;
-        transform: translateY(0);
+    .ask-meta-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+
+    .ask-meta-btn.is-copied {
+      color: var(--emerald);
+      border-color: color-mix(in srgb, var(--emerald) 35%, var(--border-hairline));
+    }
+
+    .ask-skeleton-card {
+      align-self: flex-start;
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 13px;
+      border-bottom-left-radius: 4px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    [data-theme='light'] .ask-skeleton-card {
+      background: color-mix(in srgb, var(--bg-canvas) 35%, #ffffff);
+    }
+
+    .ask-skeleton-phase {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      letter-spacing: 0.01em;
+    }
+
+    .ask-skeleton-lines {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .ask-skeleton-line {
+      height: 9px;
+      border-radius: 5px;
+      background: linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--text-muted) 16%, transparent) 0%,
+        color-mix(in srgb, var(--text-muted) 30%, transparent) 50%,
+        color-mix(in srgb, var(--text-muted) 16%, transparent) 100%
+      );
+      background-size: 220% 100%;
+      animation: ask-shimmer 1.4s ease-in-out infinite;
+    }
+
+    .ask-skeleton-line:nth-child(1) {
+      width: 88%;
+    }
+
+    .ask-skeleton-line:nth-child(2) {
+      width: 96%;
+      animation-delay: 0.12s;
+    }
+
+    .ask-skeleton-line:nth-child(3) {
+      width: 62%;
+      animation-delay: 0.24s;
+    }
+
+    @keyframes ask-shimmer {
+      0% {
+        background-position: 200% 0;
       }
-      40% {
-        opacity: 1;
-        transform: translateY(-2px);
+      100% {
+        background-position: -200% 0;
       }
     }
 
@@ -1287,7 +1437,8 @@ function ensureAskDrawerStyles(): void {
       flex: 1;
       min-width: 0;
       min-height: 22px;
-      max-height: 124px;
+      max-height: 120px;
+      overflow-y: hidden;
       padding: 4px 0;
       border: 0;
       outline: none;
@@ -1333,16 +1484,6 @@ function ensureAskDrawerStyles(): void {
       cursor: not-allowed;
     }
 
-    .ask-send-btn[aria-busy='true'] svg {
-      animation: ask-spin 0.9s linear infinite;
-    }
-
-    @keyframes ask-spin {
-      to {
-        transform: rotate(360deg);
-      }
-    }
-
     .ask-footer-hint {
       margin: 6px 2px 0;
       font-size: 11px;
@@ -1380,15 +1521,27 @@ function ensureAskDrawerStyles(): void {
 
     @media (prefers-reduced-motion: reduce) {
       .ask-drawer.open,
-      .ask-typing i,
-      .ask-send-btn[aria-busy='true'] svg {
+      .ask-skeleton-line {
         animation: none;
       }
       .ask-chip,
       .ask-action-btn,
-      .ask-hdr-btn {
+      .ask-hdr-btn,
+      .ask-meta-btn {
         transition: none;
       }
+    }
+
+    [data-reduced-motion='true'] .ask-drawer.open,
+    [data-reduced-motion='true'] .ask-skeleton-line {
+      animation: none;
+    }
+
+    [data-reduced-motion='true'] .ask-chip,
+    [data-reduced-motion='true'] .ask-action-btn,
+    [data-reduced-motion='true'] .ask-hdr-btn,
+    [data-reduced-motion='true'] .ask-meta-btn {
+      transition: none;
     }
 
     @media (prefers-reduced-transparency: reduce) {
@@ -1806,23 +1959,46 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     };
   }
 
-  // 9. T-nH Phase Diagram & TEMET Thermodynamics
-  if (/\b(phase diagram|t[-–]nh|temperature[- ]density|temet|entropy|pressure|cooling time|tcool|mach|emission measure)\b/i.test(q)) {
+  // 9. T-nH Phase Diagram, Multiphase Cool vs Hot Gas & TEMET Thermodynamics
+  if (
+    /\b(phase diagram|t[-–]nh|temperature[- ]density|temet|entropy|pressure|cooling time|tcool|mach|emission measure|cool\s+(vs\.?|versus|and)\s+hot|cold\s+(vs\.?|versus)\s+warm|filament\s+(vs\.?|versus)\s+whim|multiphase|halo gas)\b/i.test(
+      q,
+    )
+  ) {
+    const hiIon = findContextIon(ctx, 'HI');
+    const mgiiIon = findContextIon(ctx, 'MgII');
+    const oviIon = findContextIon(ctx, 'OVI');
+    const oviiIon = findContextIon(ctx, 'OVII');
+    const livePhaseSummary = [
+      hiIon ? `H I (${formatLogN(hiIon.logN)})` : null,
+      mgiiIon ? `Mg II (${formatLogN(mgiiIon.logN)})` : null,
+      oviIon ? `O VI (${formatLogN(oviIon.logN)})` : null,
+      oviiIon ? `O VII (${formatLogN(oviiIon.logN)})` : null,
+    ]
+      .filter(Boolean)
+      .join(', ');
     return {
-      heading: 'T–nH Phase Diagram & TEMET Thermodynamics',
+      heading: 'Cool vs Hot Multiphase Gas & T–nH Phase Structure',
       paragraphs: [
-        'The Analysis tab plots gas parcels along your active sightline in log T versus log nH space, color-coded by metallicity log Z or thermodynamic gas phase.',
+        livePhaseSummary
+          ? `Along ${ctx.galaxyName} (${bStr}, ${scale}), active columns span ${livePhaseSummary}. The Analysis tab maps each gas parcel in log T versus log nH space.`
+          : 'The Analysis tab plots gas parcels along your active sightline in log T versus log nH space, separating cool photoionized clouds from warm-hot transition and hot virialized plasma.',
       ],
       points: [
         {
-          label: 'Multiphase Loci',
+          label: 'Cool Phase (T ~ 10^4 K, H I / Mg II / Si II)',
           detail:
-            'Cold/cool photoionized clouds cluster near T ~ 10^4 K at higher nH; thermally unstable warm-hot transition gas bridges 10^4.8 to 10^6 K; virialized halo and ICM plasma occupies the hot, diffuse upper-left locus (T > 10^6 K).',
+            'Dense, photoionized clouds with narrow thermal widths (b ~ 5 to 15 km/s) and high inner-halo covering fractions in outflows, streams, and recycled fountains.',
         },
         {
-          label: 'TEMET Derived 3D Fields',
+          label: 'Warm-Hot Transition (T ~ 10^5 to 10^6 K, C IV / O VI / Ne VIII)',
           detail:
-            'Explore thermal pressure P_th, entropy K = k_B T n_e^(-2/3), X-ray emission measure EM, radiative cooling time t_cool, and shock Mach number M directly in the 3D volume viewport.',
+            'Radiative cooling and turbulent mixing layers bridging cool clouds and the diffuse corona, with broader Doppler widths (b ~ 20 to 45 km/s).',
+        },
+        {
+          label: 'Hot Virialized Corona / ICM (T > 10^6 K, O VII / O VIII / Fe XVII)',
+          detail:
+            'Volume-filling, diffuse X-ray plasma dominating the thermal pressure and baryon budget at large impact parameter and in massive halos/clusters.',
         },
       ],
       actions: [
@@ -1969,13 +2145,16 @@ export class AskChatDrawer {
   private quotaBadgeEl!: HTMLElement;
   private logEl!: HTMLElement;
   private emptyEl!: HTMLElement;
+  private chipListEl!: HTMLElement;
   private inputEl!: HTMLTextAreaElement;
   private sendBtnEl!: HTMLButtonElement;
   private clearBtnEl!: HTMLButtonElement;
   private closeBtnEl!: HTMLButtonElement;
   private formEl!: HTMLFormElement;
-  private typingEl!: HTMLElement;
+  private skeletonEl!: HTMLElement;
+  private skeletonPhaseEl!: HTMLElement;
   private chipButtons: HTMLButtonElement[] = [];
+  private phaseTimers: number[] = [];
 
   private opened = false;
   private busy = false;
@@ -2136,48 +2315,39 @@ export class AskChatDrawer {
 
     const lead = document.createElement('p');
     lead.className = 'ask-empty-lead';
-    lead.textContent =
-      'Full-observatory assistant across all 11 simulation suites (TNG50/100/300, TNG-Cluster, FIRE-2, SIMBA, EAGLE, Auriga, CAMELS, TIGRESS, STARFORGE), 3D MHD/SZ/emission fields, Voigt spectra, and all 17 science labs.';
+    lead.textContent = 'Ask about the active sightline, ions, or detectability.';
 
     const chipHeading = document.createElement('h3');
     chipHeading.className = 'ask-empty-heading';
-    chipHeading.textContent = 'Starter Questions';
+    chipHeading.textContent = 'Suggested';
 
-    const chipList = document.createElement('div');
-    chipList.className = 'ask-chips';
+    this.chipListEl = document.createElement('div');
+    this.chipListEl.className = 'ask-chips';
 
-    this.chipButtons = ASK_STARTER_PROMPTS.map((promptText) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ask-chip';
-      btn.setAttribute('data-ask-chip', '');
-      const labelSpan = document.createElement('span');
-      labelSpan.textContent = promptText;
-      const arrowSpan = document.createElement('span');
-      arrowSpan.className = 'ask-chip-arrow';
-      arrowSpan.setAttribute('aria-hidden', 'true');
-      arrowSpan.textContent = '→';
-      btn.append(labelSpan, arrowSpan);
-      btn.addEventListener('click', () => {
-        uisfx.play('select');
-        void this.askQuestion(promptText);
-      });
-      chipList.appendChild(btn);
-      return btn;
-    });
-
-    this.emptyEl.append(lead, chipHeading, chipList);
+    this.emptyEl.append(lead, chipHeading, this.chipListEl);
     this.logEl.appendChild(this.emptyEl);
 
-    // Typing indicator
-    this.typingEl = document.createElement('div');
-    this.typingEl.className = 'ask-typing';
-    this.typingEl.setAttribute('aria-label', 'Analyzing sightline');
-    this.typingEl.append(
-      document.createElement('i'),
-      document.createElement('i'),
-      document.createElement('i'),
-    );
+    // Animated skeleton loader with phase progress
+    this.skeletonEl = document.createElement('div');
+    this.skeletonEl.className = 'ask-skeleton-card';
+    this.skeletonEl.setAttribute('data-ask-skeleton', '');
+    this.skeletonEl.setAttribute('role', 'status');
+    this.skeletonEl.setAttribute('aria-live', 'polite');
+
+    this.skeletonPhaseEl = document.createElement('div');
+    this.skeletonPhaseEl.className = 'ask-skeleton-phase';
+    this.skeletonPhaseEl.setAttribute('data-ask-phase', '');
+    this.skeletonPhaseEl.textContent = ASK_LOADING_PHASES[0];
+
+    const skLines = document.createElement('div');
+    skLines.className = 'ask-skeleton-lines';
+    skLines.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 3; i++) {
+      const line = document.createElement('div');
+      line.className = 'ask-skeleton-line';
+      skLines.appendChild(line);
+    }
+    this.skeletonEl.append(this.skeletonPhaseEl, skLines);
 
     // Composer form
     const composerWrap = document.createElement('div');
@@ -2196,7 +2366,7 @@ export class AskChatDrawer {
     this.inputEl.className = 'ask-input';
     this.inputEl.rows = 1;
     this.inputEl.setAttribute('data-ask-input', '');
-    this.inputEl.placeholder = 'Ask about sightlines, 3D fields, or open any lab…';
+    this.inputEl.placeholder = 'Ask about sightlines, ions, or detectability…';
 
     this.sendBtnEl = document.createElement('button');
     this.sendBtnEl.type = 'submit';
@@ -2211,7 +2381,7 @@ export class AskChatDrawer {
     const footerHint = document.createElement('div');
     footerHint.className = 'ask-footer-hint';
     const leftHint = document.createElement('span');
-    leftHint.textContent = 'Grounded in live halo context and portal physics corpus';
+    leftHint.textContent = 'Shift+Enter for newline';
     const rightHint = document.createElement('span');
     rightHint.textContent = 'Esc to close';
     footerHint.append(leftHint, rightHint);
@@ -2222,10 +2392,38 @@ export class AskChatDrawer {
     this.bindEvents();
   }
 
+  private refreshStarterPrompts(ctx: AskStudioContext): void {
+    const prompts = buildContextStarterPrompts(ctx);
+    this.chipListEl.replaceChildren();
+    this.chipButtons = prompts.map((promptText) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ask-chip';
+      btn.setAttribute('data-ask-chip', '');
+      btn.disabled = this.busy;
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = promptText;
+      const arrowSpan = document.createElement('span');
+      arrowSpan.className = 'ask-chip-arrow';
+      arrowSpan.setAttribute('aria-hidden', 'true');
+      arrowSpan.textContent = '→';
+      btn.append(labelSpan, arrowSpan);
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        void this.askQuestion(promptText);
+      });
+      this.chipListEl.appendChild(btn);
+      return btn;
+    });
+  }
+
   private bindEvents(): void {
     const autoGrow = () => {
       this.inputEl.style.height = 'auto';
-      this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 124)}px`;
+      const nextH = computeComposerHeightPx(this.inputEl.scrollHeight, MAX_COMPOSER_HEIGHT_PX);
+      this.inputEl.style.height = `${nextH}px`;
+      this.inputEl.style.overflowY =
+        this.inputEl.scrollHeight > MAX_COMPOSER_HEIGHT_PX ? 'auto' : 'hidden';
     };
 
     this.inputEl.addEventListener('input', autoGrow);
@@ -2338,6 +2536,10 @@ export class AskChatDrawer {
       );
     }
 
+    if (this.history.length === 0) {
+      this.refreshStarterPrompts(ctx);
+    }
+
     return ctx;
   }
 
@@ -2368,6 +2570,34 @@ export class AskChatDrawer {
     }
   }
 
+  private setLoadingPhase(label: string): void {
+    this.skeletonPhaseEl.textContent = label;
+  }
+
+  private clearPhaseTimers(): void {
+    for (const id of this.phaseTimers) {
+      window.clearTimeout(id);
+    }
+    this.phaseTimers = [];
+  }
+
+  private startLoadingPhases(): void {
+    this.clearPhaseTimers();
+    this.setLoadingPhase(ASK_LOADING_PHASES[0]);
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      this.phaseTimers.push(
+        window.setTimeout(() => {
+          if (this.busy) this.setLoadingPhase(ASK_LOADING_PHASES[1]);
+        }, 900),
+      );
+      this.phaseTimers.push(
+        window.setTimeout(() => {
+          if (this.busy) this.setLoadingPhase(ASK_LOADING_PHASES[2]);
+        }, 2200),
+      );
+    }
+  }
+
   private setBusy(next: boolean): void {
     this.busy = next;
     this.inputEl.disabled = next;
@@ -2377,14 +2607,15 @@ export class AskChatDrawer {
       chip.disabled = next;
     }
     this.sendBtnEl.setAttribute('aria-busy', String(next));
-    this.sendBtnEl.replaceChildren(createSvgIcon(next ? 'busy' : 'send', 14));
     if (next) {
-      if (!this.typingEl.isConnected) {
-        this.logEl.appendChild(this.typingEl);
+      this.startLoadingPhases();
+      if (!this.skeletonEl.isConnected) {
+        this.logEl.appendChild(this.skeletonEl);
       }
       this.logEl.scrollTop = this.logEl.scrollHeight;
     } else {
-      this.typingEl.remove();
+      this.clearPhaseTimers();
+      this.skeletonEl.remove();
     }
   }
 
@@ -2394,11 +2625,24 @@ export class AskChatDrawer {
     bubble.className = 'ask-msg ask-msg-user';
     bubble.setAttribute('data-ask-msg', 'user');
     bubble.textContent = text;
-    this.logEl.insertBefore(bubble, this.typingEl.isConnected ? this.typingEl : null);
+    this.logEl.insertBefore(bubble, this.skeletonEl.isConnected ? this.skeletonEl : null);
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
-  private appendBotMessage(reply: AskReplyBlock): void {
+  private formatReplyPlainText(reply: AskReplyBlock): string {
+    const sections: string[] = [];
+    if (reply.heading) sections.push(reply.heading);
+    for (const p of reply.paragraphs) {
+      if (p.trim()) sections.push(p.trim());
+    }
+    if (reply.points && reply.points.length > 0) {
+      sections.push(reply.points.map((pt) => `${pt.label}: ${pt.detail}`).join('\n'));
+    }
+    if (reply.note) sections.push(reply.note);
+    return sections.join('\n\n');
+  }
+
+  private appendBotMessage(reply: AskReplyBlock, sourceQuestion?: string): void {
     this.emptyEl.remove();
     const bubble = document.createElement('div');
     bubble.className = 'ask-msg ask-msg-bot';
@@ -2493,7 +2737,62 @@ export class AskChatDrawer {
       bubble.appendChild(noteEl);
     }
 
-    this.logEl.insertBefore(bubble, this.typingEl.isConnected ? this.typingEl : null);
+    const metaRow = document.createElement('div');
+    metaRow.className = 'ask-msg-meta';
+
+    const draftTag = document.createElement('span');
+    draftTag.className = 'ask-draft-tag';
+    draftTag.setAttribute('data-ask-draft', '');
+    draftTag.textContent = 'AI draft';
+
+    const tools = document.createElement('div');
+    tools.className = 'ask-msg-tools';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'ask-meta-btn';
+    copyBtn.setAttribute('data-ask-copy', '');
+    copyBtn.setAttribute('aria-label', 'Copy response');
+    const copyLabel = document.createElement('span');
+    copyLabel.textContent = 'Copy';
+    copyBtn.append(createSvgIcon('copy', 12), copyLabel);
+    copyBtn.addEventListener('click', () => {
+      const plain = this.formatReplyPlainText(reply);
+      const nav = typeof navigator !== 'undefined' ? navigator : undefined;
+      if (nav?.clipboard?.writeText) {
+        void nav.clipboard.writeText(plain).catch(() => {});
+      }
+      uisfx.play('click');
+      copyBtn.classList.add('is-copied');
+      copyLabel.textContent = 'Copied';
+      window.setTimeout(() => {
+        copyBtn.classList.remove('is-copied');
+        copyLabel.textContent = 'Copy';
+      }, 1500);
+    });
+    tools.appendChild(copyBtn);
+
+    if (sourceQuestion && sourceQuestion.trim()) {
+      const reaskBtn = document.createElement('button');
+      reaskBtn.type = 'button';
+      reaskBtn.className = 'ask-meta-btn';
+      reaskBtn.setAttribute('data-ask-reask', '');
+      reaskBtn.setAttribute('aria-label', 'Re-ask question');
+      const reaskLabel = document.createElement('span');
+      reaskLabel.textContent = 'Re-ask';
+      reaskBtn.append(createSvgIcon('reask', 12), reaskLabel);
+      reaskBtn.addEventListener('click', () => {
+        if (this.busy) return;
+        uisfx.play('select');
+        void this.askQuestion(sourceQuestion);
+      });
+      tools.appendChild(reaskBtn);
+    }
+
+    metaRow.append(draftTag, tools);
+    bubble.appendChild(metaRow);
+
+    this.logEl.insertBefore(bubble, this.skeletonEl.isConnected ? this.skeletonEl : null);
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
@@ -2681,6 +2980,7 @@ export class AskChatDrawer {
         );
 
         if (payload.stop_reason === 'tool_use' && toolUseBlocks.length > 0 && round < MAX_TOOL_ROUNDS) {
+          this.setLoadingPhase('Inspecting spectra…');
           working.push({ role: 'assistant', content: blocks });
           const toolResults: RemoteContentBlock[] = [];
           for (const tu of toolUseBlocks) {
@@ -2872,7 +3172,7 @@ export class AskChatDrawer {
       this.history.splice(0, this.history.length - 24);
     }
 
-    this.appendBotMessage(reply);
+    this.appendBotMessage(reply, clean);
     uisfx.play('select');
     if (this.opened) {
       this.inputEl.focus({ preventScroll: true });
