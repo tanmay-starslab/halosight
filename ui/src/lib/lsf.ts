@@ -36,13 +36,6 @@ export function bandResolvingPower(band: IonSpectrum['band'], controls: SpectraC
   return controls.rUV;
 }
 
-/** Resolving power the server applies to every ion for the current band filter. */
-export function activeResolvingPower(controls: SpectraControls): number {
-  if (controls.bandFilter === 'EUV') return controls.rEUV;
-  if (controls.bandFilter === 'X-ray') return controls.rXray;
-  return controls.rUV;
-}
-
 /** Exact port of `convolve_lsf`: Gaussian kernel, radius ceil(4 sigma), edge clamping. */
 export function convolveLsf(flux: ArrayLike<number>, dvKms: number, resolvingPower: number): Float64Array {
   const n = flux.length;

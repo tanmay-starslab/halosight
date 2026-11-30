@@ -3,7 +3,6 @@ import { describe, it } from 'node:test';
 import { mapRustSpectraPayload } from '../../api/client';
 import type { IonSpectrum } from '../../types';
 import {
-  activeResolvingPower,
   bandResolvingPower,
   reconvolveServerSpectrum,
   serverIonIndex,
@@ -49,12 +48,9 @@ describe('client-side re-convolution', () => {
     });
   }
 
-  it('picks the resolving power the cast request sends', () => {
+  it('picks the resolving power per band', () => {
     const base = { rUV: 20000, rEUV: 5000, rXray: 800, snr: 10, velWindow: 500 };
     const ui = { showIntrinsic: true, showNoise: true, showVoigtFit: true };
-    assert.equal(activeResolvingPower({ ...base, ...ui, bandFilter: 'ALL' }), 20000);
-    assert.equal(activeResolvingPower({ ...base, ...ui, bandFilter: 'EUV' }), 5000);
-    assert.equal(activeResolvingPower({ ...base, ...ui, bandFilter: 'X-ray' }), 800);
     assert.equal(bandResolvingPower('UV', { ...base, ...ui, bandFilter: 'ALL' }), 20000);
     assert.equal(bandResolvingPower('EUV', { ...base, ...ui, bandFilter: 'ALL' }), 5000);
     assert.equal(bandResolvingPower('X-ray', { ...base, ...ui, bandFilter: 'ALL' }), 800);
