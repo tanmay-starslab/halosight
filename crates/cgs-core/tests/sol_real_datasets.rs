@@ -341,12 +341,15 @@ fn synthetic_schema_alias_detection_all_major_codes() {
 // ============================================================================
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
     let snapdir = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
     let chunk0 = snapdir.join("snapshot_600.0.hdf5");
-    if !snapdir.exists() || !chunk0.exists() {
-        return;
-    }
+    assert!(
+        snapdir.exists() && chunk0.exists(),
+        "needs Sol /scratch data: {}",
+        chunk0.display()
+    );
 
     let t0 = Instant::now();
     let from_dir = resolve_snapshot_shards(snapdir).expect("resolve FIRE-2 snapdir_600");
@@ -378,11 +381,10 @@ fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_tng50_cutout_590218_fast_inspect() {
     let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    if !path.exists() {
-        return;
-    }
+    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
 
     let manifest = inspect_path_fast(path).expect("inspect TNG50-1 cutout_590218.hdf5");
     assert_eq!(manifest.format, FileFormat::Hdf5);
@@ -399,11 +401,10 @@ fn sol_tng50_cutout_590218_fast_inspect() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_simba_31gb_fullbox_fast_inspect() {
     let path = Path::new("/scratch/tsingh65/SIMBA_143_normal/snap_m50n512_143.hdf5");
-    if !path.exists() {
-        return;
-    }
+    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
 
     let manifest = inspect_path_fast(path).expect("inspect SIMBA 31 GB full box");
     assert_eq!(manifest.format, FileFormat::Hdf5);
@@ -424,13 +425,12 @@ fn sol_simba_31gb_fullbox_fast_inspect() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
     let path = Path::new(
         "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
     );
-    if !path.exists() {
-        return;
-    }
+    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
 
     // 1) Header-only fast inspection
     let t0 = Instant::now();
@@ -468,11 +468,10 @@ fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_tng50_cutout_590218_bounded_subvolume_crop_150kpc() {
     let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    if !path.exists() {
-        return;
-    }
+    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
 
     let filter = SubvolumeFilter {
         center_kpc: None,
@@ -512,9 +511,7 @@ fn sol_tng50_cutout_590218_bounded_subvolume_crop_150kpc() {
 #[ignore = "Heavy 8.4 GB 8-shard FIRE-2 streaming benchmark; run explicitly on Sol with --ignored"]
 fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
     let snapdir = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
-    if !snapdir.exists() {
-        return;
-    }
+    assert!(snapdir.exists(), "needs Sol /scratch data: {}", snapdir.display());
 
     // 1) Fast bounded-RAM budget load across all 8 shards (58.6M gas cells -> 200k cells)
     let budget_filter = SubvolumeFilter {
@@ -670,11 +667,10 @@ fn synthetic_morton_bvh_ray_parity_and_adaptive_svo() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_tng50_cutout_590218_morton_bvh_ray_parity_and_adaptive_svo() {
     let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    if !path.exists() {
-        return;
-    }
+    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
 
     // Load a bounded 120 kpc / 25,000-cell real TNG50-1 subvolume so parity runs quickly in debug builds
     let filter = SubvolumeFilter {
@@ -699,6 +695,7 @@ fn sol_tng50_cutout_590218_morton_bvh_ray_parity_and_adaptive_svo() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
     let tng_path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
     let fire2_path = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
@@ -711,10 +708,7 @@ fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
         .iter()
         .filter(|p| p.exists())
         .count();
-    if present_count == 0 {
-        // Gracefully skip on GitHub Actions CI when /scratch/tsingh65 is not mounted.
-        return;
-    }
+    assert!(present_count > 0, "needs Sol /scratch data");
 
     // 1. TNG50-1 cutout inspect + streaming plan
     if tng_path.exists() {

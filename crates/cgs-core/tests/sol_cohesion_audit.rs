@@ -7,8 +7,8 @@
 //!    - Radial thermodynamic profile finiteness & monotonicity
 //!    - Multi-sim comparison invariants (self-symmetry SSIM=1 / RMSE=0 / EMD=0, cross-suite divergence)
 //!    - Adaptive 16-NN `StellarHsml` & `PartType4` sanity invariants
-//! 2. **Guarded Real ASU Sol Dataset Stress Audit** (gracefully skipped on GitHub Actions CI when
-//!    `/scratch/tsingh65/...` datasets are absent):
+//! 2. **Real ASU Sol Dataset Stress Audit** (`#[ignore]`d; run on Sol with `--ignored`, where the
+//!    `/scratch/tsingh65/...` datasets exist):
 //!    - Real TNG50-1 cutout (`/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5`):
 //!      gas + star particle counts, `StellarHsml` bounds, radial profiles finiteness,
 //!      SALSA Voronoi raycast -> 16-ion Voigt synthesis -> LM Voigt + AOD convergence,
@@ -376,12 +376,10 @@ fn ci_cohesion_radial_profiles_nebular_sed_and_multisim_invariants() {
 // ============================================================================
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
     let path = Path::new(SOL_TNG50_590218);
-    if !path.exists() {
-        eprintln!("[sol_cohesion_audit] skipping TNG50-1 590218 audit (dataset absent on CI)");
-        return;
-    }
+    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
 
     let t0 = Instant::now();
     // Bounded 150 kpc crop keeps the end-to-end audit fast while loading >250k real gas cells + stars
@@ -522,15 +520,16 @@ fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
 }
 
 #[test]
+#[ignore = "needs Sol /scratch data"]
 fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
     let p_tng = Path::new(SOL_TNG50_488530);
     let p_fire = Path::new(SOL_FIRE2_M12I);
     let p_simba = Path::new(SOL_SIMBA_G825);
 
-    if !p_tng.exists() && !p_fire.exists() && !p_simba.exists() {
-        eprintln!("[sol_cohesion_audit] skipping multi-sim Sol audit (datasets absent on CI)");
-        return;
-    }
+    assert!(
+        p_tng.exists() || p_fire.exists() || p_simba.exists(),
+        "needs Sol /scratch data"
+    );
 
     let t0 = Instant::now();
     // Bounded-RAM 60k-cell subvolume loads keep multi-code real-HDF5 audit fast (~2-5 s total)
