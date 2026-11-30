@@ -2199,7 +2199,11 @@
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
-import { isWebGpuAvailable, WebGpuRaymarchEngine } from "/portals/cgm/js/webgpu_engine.js";
+import {
+  isWebGpuAvailable,
+  WebGpuRaymarchEngine,
+  createWebGpuOverlayController,
+} from "/portals/cgm/js/webgpu_engine.js";
 
 const qs = new URLSearchParams(location.search);
 const loadId = Number(qs.get("load_id") || 0) || 0;
@@ -5313,6 +5317,10 @@ const adaptiveLodState = {
 };
 let svoWireframeGroup = null;
 let syncWebGpuSvoBricksHook = null;
+let disposeWebGpuHook = null;
+let resizeWebGpuOverlayHook = null;
+let attachWebGpuViewerHook = null;
+let scheduleWebGpuRenderHook = null;
 
 function disposeSvoWireframe3D() {
   if (!svoWireframeGroup) return;
@@ -8009,6 +8017,11 @@ function disposeStage() {
   disposePartType3DLayer();
   disposeDopplerRay3DLayer();
   try {
+    disposeWebGpuHook?.();
+  } catch {
+    // ignore WebGPU disposal error during navigation
+  }
+  try {
     viewer?.dispose?.();
   } catch {
     // ignore disposal error during navigation
@@ -8058,6 +8071,7 @@ app.loadHostedCatalog().finally(() => {
     }
     populateCompareFieldOptions(v);
     attachSuperresCameraHooks(v);
+    attachWebGpuViewerHook?.(v);
     if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
       scheduleSuperresRender(0);
     }
@@ -8079,6 +8093,7 @@ app.loadHostedCatalog().finally(() => {
         if (cmp3dMode !== "off") {
           scheduleCompareCapture(CMP_SETTLE_MS);
         }
+        scheduleWebGpuRenderHook?.();
         postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
       };
       v.hooks.onColorbarAutoRangeChanged = (info) => {
@@ -8469,8 +8484,6 @@ window.addEventListener("message", (ev) => {
     toggleRow.style.display = "";
   }
 
-  let webgpuEngine = null;
-  let webgpuCanvas = null;
   let activeGpuMode = "webgl2";
   let svoSyncSeq = 0;
 
@@ -8485,10 +8498,14 @@ window.addEventListener("message", (ev) => {
       const tx = tgt ? (Number(tgt.x) || 0) / domHalf : 0;
       const ty = tgt ? (Number(tgt.y) || 0) / domHalf : 0;
       const tz = tgt ? (Number(tgt.z) || 0) / domHalf : 0;
+      const up = cam.up;
+      const cameraUp = up
+        ? [Number(up.x) || 0, Number(up.y) || 1, Number(up.z) || 0]
+        : [0, 1, 0];
       const fovDeg = Number(cam.fov) || 38;
-      return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], fovDeg };
+      return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], cameraUp, fovDeg };
     }
-    return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], fovDeg: 38 };
+    return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], cameraUp: [0, 1, 0], fovDeg: 38 };
   };
 
   const drawHistogram = (bins) => {
@@ -8511,10 +8528,14 @@ window.addEventListener("message", (ev) => {
     }
   };
 
+  let webgpuCtrl = null;
+
   const syncButtons = (mode) => {
     activeGpuMode = mode;
+    const engine = webgpuCtrl?.getEngine?.() || null;
+    const canvas = webgpuCtrl?.getCanvas?.() || null;
     pill.dataset.gpuBackend = mode;
-    const accel = mode === "webgpu" ? (webgpuEngine?.getStatus?.().accelMode || "dense") : "webgl2";
+    const accel = mode === "webgpu" ? (engine?.getStatus?.().accelMode || "dense") : "webgl2";
     pill.dataset.gpuAccel = accel;
     pill.textContent = mode === "webgpu" ? (accel === "svo" ? "WebGPU SVO" : "WebGPU HDR") : "WebGL2";
     toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
@@ -8526,20 +8547,31 @@ window.addEventListener("message", (ev) => {
       histCanvas.hidden = mode !== "webgpu";
       histCanvas.style.display = mode === "webgpu" ? "block" : "none";
     }
-    if (webgpuCanvas) webgpuCanvas.hidden = mode !== "webgpu";
+    if (canvas) canvas.hidden = mode !== "webgpu";
   };
 
   const syncSvoBricksToWebGpu = async () => {
-    if (!webgpuEngine || activeGpuMode !== "webgpu") return;
+    if (!webgpuCtrl || cancelled) return;
+    const engine = webgpuCtrl.getEngine();
+    const gen = webgpuCtrl.getGeneration();
+    if (!engine || engine.destroyed || webgpuCtrl.getMode() !== "webgpu") return;
     const seq = ++svoSyncSeq;
+    const isStillValid = () =>
+      !cancelled &&
+      seq === svoSyncSeq &&
+      gen === webgpuCtrl.getGeneration() &&
+      webgpuCtrl.getEngine() === engine &&
+      !engine.destroyed &&
+      webgpuCtrl.getMode() === "webgpu";
+
     const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
     const svoEnabled =
       Boolean(adaptiveLodState.wireframeEnabled) ||
       (Array.isArray(adaptiveLodState.bricks) && adaptiveLodState.bricks.length > 0);
 
     if (!svoEnabled) {
-      webgpuEngine.clearSvoBricks();
-      webgpuEngine.render(getWebGpuCameraState());
+      engine.clearSvoBricks();
+      webgpuCtrl.renderNow();
       syncButtons("webgpu");
       return;
     }
@@ -8558,6 +8590,7 @@ window.addEventListener("message", (ev) => {
           camState.cameraTarget[2] - camState.cameraPos[2],
         ];
         const fwdLen = Math.hypot(fwdRaw[0], fwdRaw[1], fwdRaw[2]) || 1;
+        const activeCanvas = webgpuCtrl.getCanvas();
         const body = {
           field: adaptiveLodState.field || "nH",
           refinement_mode: adaptiveLodState.refinementMode || "simulation_driven",
@@ -8569,9 +8602,9 @@ window.addEventListener("message", (ev) => {
           camera: {
             position_kpc: camPosKpc,
             forward: [fwdRaw[0] / fwdLen, fwdRaw[1] / fwdLen, fwdRaw[2] / fwdLen],
-            up: [0, 1, 0],
+            up: camState.cameraUp || [0, 1, 0],
             fov_y_deg: camState.fovDeg || 38,
-            aspect: Math.max(0.25, (webgpuCanvas?.width || 640) / Math.max(1, webgpuCanvas?.height || 480)),
+            aspect: Math.max(0.25, (activeCanvas?.width || 640) / Math.max(1, activeCanvas?.height || 480)),
             near_kpc: 1.0,
             far_kpc: domHalf * 6.0,
           },
@@ -8590,7 +8623,7 @@ window.addEventListener("message", (ev) => {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        if (resp.ok && seq === svoSyncSeq) {
+        if (resp.ok && isStillValid()) {
           const data = await resp.json();
           if (Array.isArray(data?.bricks)) {
             payloadBricks = data.bricks.filter((b) => b && b.quantized_u8 && b.quantized_u8.length > 0);
@@ -8601,84 +8634,83 @@ window.addEventListener("message", (ev) => {
       }
     }
 
-    if (seq !== svoSyncSeq || !webgpuEngine || activeGpuMode !== "webgpu") return;
+    if (!isStillValid()) return;
 
     if (payloadBricks.length > 0) {
-      const res = await webgpuEngine.uploadSvoBricks(payloadBricks, { domainHalfSizeKpc: domHalf });
-      if (seq !== svoSyncSeq || !webgpuEngine || activeGpuMode !== "webgpu") return;
+      const res = await engine.uploadSvoBricks(payloadBricks, { domainHalfSizeKpc: domHalf });
+      if (!isStillValid()) return;
       if (res && res.histogram) {
         drawHistogram(res.histogram);
       }
     } else {
-      webgpuEngine.clearSvoBricks();
+      engine.clearSvoBricks();
     }
 
-    webgpuEngine.render(getWebGpuCameraState());
+    webgpuCtrl.renderNow();
     syncButtons("webgpu");
   };
 
-  syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
+  webgpuCtrl = createWebGpuOverlayController({
+    getStageHost: () => document.getElementById("v3d-stage"),
+    getControls: () => viewer?.controls || null,
+    getCameraState: getWebGpuCameraState,
+    createEngine: (canvas, opts) => WebGpuRaymarchEngine.create(canvas, opts),
+    seedVolume: async (engine) => {
+      // Seed 32^3 radial halo density field as dense macrocell fallback + 64-bin histogram
+      const n = 32;
+      const vol = new Uint8Array(n * n * n);
+      for (let z = 0; z < n; z++) {
+        const dz = (z + 0.5) / n - 0.5;
+        for (let y = 0; y < n; y++) {
+          const dy = (y + 0.5) / n - 0.5;
+          for (let x = 0; x < n; x++) {
+            const dx = (x + 0.5) / n - 0.5;
+            const r = Math.hypot(dx, dy, dz);
+            const v = Math.max(0, Math.min(255, Math.round(255 * Math.exp(-r * r * 14.0))));
+            vol[x + n * (y + n * z)] = v;
+          }
+        }
+      }
+      return engine.uploadVolume(vol, n, n, n);
+    },
+    onHistogram: drawHistogram,
+    onModeChange: (mode) => {
+      if (mode !== "webgpu") {
+        svoSyncSeq++;
+      }
+      syncButtons(mode);
+    },
+    onUnsupported: () => {
+      pill.textContent = "WebGL2";
+      if (toggleRow) toggleRow.hidden = true;
+    },
+    onDeviceLost: () => {
+      pill.title = "WebGPU device lost; fell back to WebGL2";
+    },
+    onAfterEnable: () => syncSvoBricksToWebGpu(),
+  });
 
   const disableWebGpu = () => {
     svoSyncSeq++;
-    if (webgpuEngine) {
-      webgpuEngine.destroy();
-      webgpuEngine = null;
-    }
-    if (webgpuCanvas) {
-      webgpuCanvas.remove();
-      webgpuCanvas = null;
-    }
-    syncButtons("webgl2");
+    webgpuCtrl.disable();
   };
 
-  const enableWebGpu = async () => {
-    const stageHost = document.getElementById("v3d-stage");
-    if (!stageHost) return;
-    if (!webgpuCanvas) {
-      webgpuCanvas = document.createElement("canvas");
-      webgpuCanvas.id = "v3d-webgpu-canvas";
-      webgpuCanvas.width = Math.max(320, stageHost.clientWidth || 640);
-      webgpuCanvas.height = Math.max(240, stageHost.clientHeight || 480);
-      webgpuCanvas.style.cssText =
-        "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:4;mix-blend-mode:screen;opacity:0.42;";
-      stageHost.appendChild(webgpuCanvas);
-    }
-    const engine = await WebGpuRaymarchEngine.create(webgpuCanvas);
-    if (!engine) {
-      disableWebGpu();
-      pill.textContent = "WebGL2";
-      if (toggleRow) toggleRow.hidden = true;
-      return;
-    }
-    webgpuEngine = engine;
-    // Seed 32^3 radial halo density field as dense macrocell fallback + 64-bin histogram
-    const n = 32;
-    const vol = new Uint8Array(n * n * n);
-    for (let z = 0; z < n; z++) {
-      const dz = (z + 0.5) / n - 0.5;
-      for (let y = 0; y < n; y++) {
-        const dy = (y + 0.5) / n - 0.5;
-        for (let x = 0; x < n; x++) {
-          const dx = (x + 0.5) / n - 0.5;
-          const r = Math.hypot(dx, dy, dz);
-          const v = Math.max(0, Math.min(255, Math.round(255 * Math.exp(-r * r * 14.0))));
-          vol[x + n * (y + n * z)] = v;
-        }
-      }
-    }
-    const bins = await engine.uploadVolume(vol, n, n, n);
-    engine.render(getWebGpuCameraState());
-    drawHistogram(bins);
-    syncButtons("webgpu");
-    await syncSvoBricksToWebGpu();
+  const enableWebGpu = () => webgpuCtrl.enable();
+
+  syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
+  disposeWebGpuHook = () => {
+    svoSyncSeq++;
+    webgpuCtrl.dispose();
   };
+  resizeWebGpuOverlayHook = () => webgpuCtrl.handleResize();
+  attachWebGpuViewerHook = (v) => webgpuCtrl.attachControls(v?.controls || null);
+  scheduleWebGpuRenderHook = () => webgpuCtrl.scheduleRender();
 
   toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.v3dGpuMode;
-      if (target === activeGpuMode) return;
       if (target === "webgpu") {
+        if (activeGpuMode === "webgpu") return;
         void enableWebGpu();
       } else {
         disableWebGpu();
@@ -8689,6 +8721,7 @@ window.addEventListener("message", (ev) => {
 
 window.addEventListener("resize", () => {
   viewer?.resize?.();
+  resizeWebGpuOverlayHook?.();
   if (currentRenderMode !== "clipmap") {
     scheduleSuperresRender(SUPERRES_SETTLE_MS);
   }
