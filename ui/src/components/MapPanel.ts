@@ -338,12 +338,13 @@ export class MapPanel {
     const [lo, hi] = this.range(this.data);
     const fmt = (v: number) => (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(1) : v.toFixed(Math.abs(v) >= 100 ? 0 : 1));
     ctx.fillStyle = text;
+    ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(fmt(hi), cbX + cbW + 4, y0);
+    ctx.fillText(fmt(hi), cbX + cbW + 6, y0);
     ctx.textBaseline = 'bottom';
-    ctx.fillText(fmt(lo), cbX + cbW + 4, y0 + side);
+    ctx.fillText(fmt(lo), cbX + cbW + 6, y0 + side);
     ctx.save();
-    ctx.translate(cbX + cbW + 10, y0 + side / 2);
+    ctx.translate(cbX + cbW + 22, y0 + side / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
