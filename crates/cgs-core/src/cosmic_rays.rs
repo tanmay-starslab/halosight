@@ -1153,17 +1153,29 @@ pub fn solve_spherical_cr_profile(
             (g, f_adv)
         };
 
-        // Conservative enthalpy flux F_CR = gamma_CR * v * e_CR - kappa * de_CR/dr
-        // with upwinded Alfvén wave-heating / adiabatic work sink:
-        //   W_i = (gamma_CR - 1) * f_adv_left * (e_{i-1} - e_i)  (W_0 = 0 at inner boundary).
-        // Substituting into F_{i+1/2} - F_{i-1/2} + W_i + cool_coeff * e_i = rhs_i yields:
-        //   sub[i]  = -(g_left + f_adv_left)
-        //   diag[i] = g_left + g_right + GAMMA_CR * f_adv_right - (GAMMA_CR - 1.0) * f_adv_left + cool_coeff
-        //   sup[i]  = -g_right
-        // At shell 0 (f_adv_left = 0), diag[0] carries the full gamma_CR = 4/3 enthalpy flux,
-        // so summing all shells telescopes identically to:
+        // Conservative cell-centered finite-volume balance for CR energy density e_CR:
+        //   (f_adv_right * e_i - f_adv_left * e_{i-1})
+        //   + (gamma_CR - 1) * max(f_adv_right - f_adv_left, 0) * e_i
+        //   + g_left * (e_i - e_{i-1}) + g_right * (e_i - e_{i+1}) + cool_coeff * e_i = rhs_i
+        // where f_{i+1/2} = 4*pi*r_{i+1/2}^2 * v_{i+1/2} >= 0 (f_{-1/2} = 0 at shell 0).
+        // Equivalently, in enthalpy-flux form F_CR = gamma_CR * v * e_CR - kappa * de_CR/dr:
+        //   (F_{i+1/2} - F_{i-1/2}) + W_i + cool_coeff * e_i = rhs_i
+        // with signed discrete work:
+        //   W_i = (gamma_CR - 1) * (f_adv_left * e_{i-1} - f_adv_left.min(f_adv_right) * e_i)
+        //       = (gamma_CR - 1) * f_adv_left * (e_{i-1} - e_i)               if f_adv_right >= f_adv_left (expansive)
+        //       = (gamma_CR - 1) * (f_adv_left * e_{i-1} - f_adv_right * e_i) if f_adv_right <  f_adv_left (compressive)
+        // Because df_expansive = (f_adv_right - f_adv_left).max(0.0) >= 0:
+        //   sub[i]  = -(g_left + f_adv_left) <= 0
+        //   sup[i]  = -g_right <= 0
+        //   diag[i] = g_left + g_right + f_adv_right + (GAMMA_CR - 1.0) * df_expansive + cool_coeff
+        //           >= f_adv_right + cool_coeff >= 0
+        // Column sums satisfy A_{j,j} + A_{j-1,j} + A_{j+1,j} = (gamma_CR - 1) * df_expansive_j + cool_j >= 0
+        // (strictly > 0 at the outer Robin boundary j = n - 1), so the tridiagonal system is ALWAYS a
+        // strictly (irreducibly) diagonally dominant M-matrix for arbitrary non-monotonic v_tot(r) >= 0,
+        // guaranteeing e_CR >= 0 and exact telescoping global energy conservation:
         //   E_dot_CR = F_out(r_max) + sum_i W_i + E_dot_had + E_dot_Coul.
-        let enthalpy_work_diag = GAMMA_CR * f_adv_right - (GAMMA_CR - 1.0) * f_adv_left;
+        let df_expansive = (f_adv_right - f_adv_left).max(0.0);
+        let enthalpy_work_diag = f_adv_right + (GAMMA_CR - 1.0) * df_expansive;
 
         // Hadronic + Coulomb radiative/collisional cooling sink
         let cool_coeff = if include_cooling {
@@ -1742,6 +1754,11 @@ pub fn analyze_cosmic_rays(
         CrTransportMode::Diffusion => &e_diff,
         CrTransportMode::Streaming => &e_stream,
     };
+    let v_active: &[f64] = match mode {
+        CrTransportMode::Combined => &v_combined,
+        CrTransportMode::Diffusion => &v_zero,
+        CrTransportMode::Streaming => &v_stream_rad,
+    };
 
     // Compute shell volumes for global loss/heating luminosity integrals
     let r_cm: Vec<f64> = bg.r_kpc.iter().map(|&r| r * KPC_CM).collect();
@@ -1790,29 +1807,47 @@ pub fn analyze_cosmic_rays(
 
         let vol_i = (4.0 * PI / 3.0) * (r_face[i + 1].powi(3) - r_face[i].powi(3));
 
-        // Conservative finite-volume Alfvén wave heating Gamma_A = |v_stream,rad * dP_CR / dr|
-        // (zero in pure diffusion mode). Uses the radially projected streaming speed
-        // v_stream_rad = v_A / sqrt(3) and splits each interior face's discrete work
-        // 4*pi*r_face^2 * v_stream,face * |P_L - P_R| equally between its two adjacent shells,
-        // so sum_i (vol_i * gamma_alfven_i) matches the exact discrete work term in
-        // solve_spherical_cr_profile to machine precision.
+        // Conservative finite-volume Alfvén wave-heating work term matching the exact signed
+        // discrete work in solve_spherical_cr_profile (zero in pure diffusion mode and at shell 0):
+        //   W_i^stream = (gamma_CR - 1) * f_stream_left * (e_{i-1} - e_i)                 if f_tot_right >= f_tot_left
+        //              = (gamma_CR - 1) * (f_stream_left * e_{i-1} - f_stream_right * e_i) if f_tot_right <  f_tot_left
+        // Because f_tot = f_stream + f_adv on every face, W_i^stream + W_i^adv == W_i^tot identically
+        // in every shell (both expansive and compressive), so sum_i (vol_i * gamma_alfven_i) satisfies
+        // the exact global energy conservation identity to machine precision without sign flips.
         let gamma_alfven = match mode {
             CrTransportMode::Diffusion => 0.0,
             CrTransportMode::Streaming | CrTransportMode::Combined => {
-                let mut w_shell = 0.0_f64;
-                if i > 0 {
-                    let v_left = 0.5 * (v_stream_rad[i - 1].max(0.0) + v_stream_rad[i].max(0.0)) * 1.0e5;
-                    let f_left = 4.0 * PI * r_face[i] * r_face[i] * v_left;
-                    let dp_left = ((GAMMA_CR - 1.0) * (e_active[i - 1] - e_active[i])).abs();
-                    w_shell += 0.5 * f_left * dp_left;
+                if i == 0 {
+                    0.0
+                } else {
+                    let v_tot_left =
+                        0.5 * (v_active[i - 1].max(0.0) + v_active[i].max(0.0)) * 1.0e5;
+                    let f_tot_left = 4.0 * PI * r_face[i] * r_face[i] * v_tot_left;
+                    let v_tot_right = if i + 1 == n_shells {
+                        v_active[i].max(0.0) * 1.0e5
+                    } else {
+                        0.5 * (v_active[i].max(0.0) + v_active[i + 1].max(0.0)) * 1.0e5
+                    };
+                    let f_tot_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_tot_right;
+
+                    let v_stream_left =
+                        0.5 * (v_stream_rad[i - 1].max(0.0) + v_stream_rad[i].max(0.0)) * 1.0e5;
+                    let f_stream_left = 4.0 * PI * r_face[i] * r_face[i] * v_stream_left;
+                    let v_stream_right = if i + 1 == n_shells {
+                        v_stream_rad[i].max(0.0) * 1.0e5
+                    } else {
+                        0.5 * (v_stream_rad[i].max(0.0) + v_stream_rad[i + 1].max(0.0)) * 1.0e5
+                    };
+                    let f_stream_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_stream_right;
+
+                    let w_shell = if f_tot_right >= f_tot_left {
+                        (GAMMA_CR - 1.0) * f_stream_left * (e_active[i - 1] - e_active[i])
+                    } else {
+                        (GAMMA_CR - 1.0)
+                            * (f_stream_left * e_active[i - 1] - f_stream_right * e_active[i])
+                    };
+                    w_shell / vol_i.max(1.0)
                 }
-                if i + 1 < n_shells {
-                    let v_right = 0.5 * (v_stream_rad[i].max(0.0) + v_stream_rad[i + 1].max(0.0)) * 1.0e5;
-                    let f_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_right;
-                    let dp_right = ((GAMMA_CR - 1.0) * (e_active[i] - e_active[i + 1])).abs();
-                    w_shell += 0.5 * f_right * dp_right;
-                }
-                w_shell / vol_i.max(1.0)
             }
         };
 
@@ -1832,7 +1867,7 @@ pub fn analyze_cosmic_rays(
 
         // CR-modified thermal instability ratio (Butsky+20; Kempski & Quataert 2020; Ji+20)
         let pressure_stabilization = 1.0 + (GAMMA_CR / GAMMA_TH) * ratio;
-        let alfven_heat_factor = 1.0 + (gamma_alfven / q_cool).min(4.0);
+        let alfven_heat_factor = 1.0 + (gamma_alfven.max(0.0) / q_cool).min(4.0);
         let tc_tff_cr = (tc_tff_th * pressure_stabilization * alfven_heat_factor).clamp(0.05, 1.0e4);
 
         if r >= 5.0 && r <= bg.r200c_kpc {
@@ -2348,6 +2383,226 @@ mod tests {
                     "[{mode:?}, adv={include_advection}] (total_losses + outer_flux) / e_dot_cr = {balance_ratio:.12} deviated from 1.0"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn non_monotonic_alfven_speed_drop_preserves_positivity_and_energy_conservation() {
+        // Part A: Direct solve_spherical_cr_profile test with a >10x drop in v_tot(r) at mid-halo
+        // (100 km/s -> 8 km/s, a 12.5x drop across a dense cold CGM shell) in both pure Streaming
+        // (kappa = 0) and Combined (kappa > 0) regimes with low cooling.
+        let n = DEFAULT_N_SHELLS;
+        let r_min = 0.5_f64;
+        let r_max = 300.0_f64;
+        let r_kpc: Vec<f64> = (0..n)
+            .map(|i| r_min * (r_max / r_min).powf(i as f64 / (n - 1) as f64))
+            .collect();
+        let nh_cm3: Vec<f64> = (0..n)
+            .map(|i| if (28..=36).contains(&i) { 1.0e-2 } else { 1.0e-4 })
+            .collect();
+        let ne_cm3: Vec<f64> = nh_cm3.iter().map(|&nh| nh * XE_FULLY_IONIZED).collect();
+        let v_tot_kms: Vec<f64> = (0..n)
+            .map(|i| if (28..=36).contains(&i) { 8.0 } else { 100.0 })
+            .collect();
+        let e_dot_cr = 1.0e41_f64;
+
+        let r_cm: Vec<f64> = r_kpc.iter().map(|&r| r * KPC_CM).collect();
+        let mut r_face = vec![0.0_f64; n + 1];
+        let ratio0 = (r_cm[1] / r_cm[0]).sqrt();
+        r_face[0] = r_cm[0] / ratio0;
+        for i in 0..(n - 1) {
+            r_face[i + 1] = (r_cm[i] * r_cm[i + 1]).sqrt();
+        }
+        let ratio_last = (r_cm[n - 1] / r_cm[n - 2]).sqrt();
+        r_face[n] = r_cm[n - 1] * ratio_last;
+
+        for kappa in [0.0_f64, 1.0e29_f64] {
+            let e_cr = solve_spherical_cr_profile(
+                &r_kpc, &nh_cm3, &ne_cm3, &v_tot_kms, kappa, e_dot_cr, true,
+            );
+            assert_eq!(e_cr.len(), n);
+            assert!(
+                e_cr[0].is_finite() && e_cr[0] > 0.0,
+                "[kappa={kappa:.1e}] inner shell e_cr[0] = {} must be finite positive",
+                e_cr[0]
+            );
+            for (i, &val) in e_cr.iter().enumerate() {
+                assert!(
+                    val.is_finite() && val >= 0.0 && val < 1.0e6 * e_cr[0],
+                    "[kappa={kappa:.1e}] shell {i} e_cr = {val:.4e} blew up or went negative (e_cr[0] = {:.4e})",
+                    e_cr[0]
+                );
+            }
+
+            let mut total_cool = 0.0_f64;
+            let mut total_work = 0.0_f64;
+            for i in 0..n {
+                let vol_i = (4.0 * PI / 3.0) * (r_face[i + 1].powi(3) - r_face[i].powi(3));
+                total_cool += vol_i
+                    * (hadronic_loss_rate_cgs(nh_cm3[i], e_cr[i])
+                        + coulomb_loss_rate_cgs(ne_cm3[i], e_cr[i]));
+                if i > 0 {
+                    let v_left = 0.5 * (v_tot_kms[i - 1] + v_tot_kms[i]) * 1.0e5;
+                    let f_left = 4.0 * PI * r_face[i] * r_face[i] * v_left;
+                    let v_right = if i + 1 == n {
+                        v_tot_kms[i] * 1.0e5
+                    } else {
+                        0.5 * (v_tot_kms[i] + v_tot_kms[i + 1]) * 1.0e5
+                    };
+                    let f_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_right;
+                    total_work += if f_right >= f_left {
+                        (GAMMA_CR - 1.0) * f_left * (e_cr[i - 1] - e_cr[i])
+                    } else {
+                        (GAMMA_CR - 1.0) * (f_left * e_cr[i - 1] - f_right * e_cr[i])
+                    };
+                }
+            }
+            let outer_flux = 4.0 * PI * kappa * r_cm[n - 1] * e_cr[n - 1]
+                + GAMMA_CR * 4.0 * PI * r_face[n] * r_face[n] * (v_tot_kms[n - 1] * 1.0e5) * e_cr[n - 1];
+            let balance_ratio = (total_cool + total_work + outer_flux) / e_dot_cr;
+            assert!(
+                (balance_ratio - 1.0).abs() < 1.0e-10,
+                "[kappa={kappa:.1e}] direct solver energy balance ratio = {balance_ratio:.12} deviated from 1.0"
+            );
+        }
+
+        // Part B: End-to-end analyze_cosmic_rays on an active snapshot with a dense cold mid-halo
+        // CGM shell producing a >10x drop in v_A(r), testing Streaming and Combined modes.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(2_048, 468);
+        let n_part = snap.len();
+        snap.bx_ug = vec![2.0_f32; n_part];
+        snap.by_ug = vec![0.0_f32; n_part];
+        snap.bz_ug = vec![0.0_f32; n_part];
+        let [cx, cy, cz] = snap.effective_center_kpc();
+        for i in 0..n_part {
+            let dx = snap.x_kpc[i] as f64 - cx;
+            let dy = snap.y_kpc[i] as f64 - cy;
+            let dz = snap.z_kpc[i] as f64 - cz;
+            let r = (dx * dx + dy * dy + dz * dz).sqrt();
+            if (30.0..=55.0).contains(&r) {
+                snap.nh_cm3[i] = 2.0e-1_f32;
+                snap.temp_k[i] = 1.0e4_f32;
+                snap.bx_ug[i] = 0.5_f32;
+            } else {
+                snap.nh_cm3[i] = 2.0e-4_f32;
+                snap.temp_k[i] = 1.5e6_f32;
+                snap.bx_ug[i] = 2.5_f32;
+            }
+        }
+
+        let f_radial_stream = (1.0 / 3.0_f64).sqrt();
+        for (mode, include_advection) in [
+            (CrTransportMode::Streaming, false),
+            (CrTransportMode::Combined, false),
+            (CrTransportMode::Combined, true),
+        ] {
+            let req = CosmicRayTransportRequest {
+                preset: Some("active".to_string()),
+                transport_mode: Some(mode),
+                include_advection,
+                include_cooling: true,
+                ..Default::default()
+            };
+            let res = analyze_cosmic_rays(&req, Some((&snap, "cold-shell-test")));
+            let ns = res.shells.len();
+            assert!(ns >= 16);
+
+            // Confirm the active snapshot actually produced a >10x drop in v_A across adjacent/mid-halo shells
+            let mut max_va_before_drop = 0.0_f64;
+            let mut max_drop_factor = 1.0_f64;
+            for s in &res.shells {
+                if s.v_alfven_kms > max_va_before_drop {
+                    max_va_before_drop = s.v_alfven_kms;
+                }
+                if s.v_alfven_kms > 0.0 {
+                    max_drop_factor = max_drop_factor.max(max_va_before_drop / s.v_alfven_kms);
+                }
+            }
+            assert!(
+                max_drop_factor > 10.0,
+                "expected >10x drop in v_A across cold mid-halo shell, got {max_drop_factor:.2}x"
+            );
+
+            let e0 = res.shells[0].e_cr_cgs;
+            assert!(e0.is_finite() && e0 > 0.0);
+            for (i, s) in res.shells.iter().enumerate() {
+                assert!(
+                    s.e_cr_cgs.is_finite() && s.e_cr_cgs >= 0.0 && s.e_cr_cgs < 1.0e6 * e0,
+                    "[{mode:?}, adv={include_advection}] shell {i} e_cr_cgs = {:.4e} blew up or went negative (e0 = {e0:.4e})",
+                    s.e_cr_cgs
+                );
+            }
+
+            let e_dot_cr = res.summary.e_dot_cr_erg_s;
+            let total_losses = res.summary.total_hadronic_loss_erg_s
+                + res.summary.total_coulomb_loss_erg_s
+                + res.summary.total_alfven_heating_erg_s;
+
+            let r_cm_s: Vec<f64> = res.shells.iter().map(|s| s.r_kpc * KPC_CM).collect();
+            let mut r_face_s = vec![0.0_f64; ns + 1];
+            let r0 = (r_cm_s[1] / r_cm_s[0]).sqrt();
+            r_face_s[0] = r_cm_s[0] / r0;
+            for i in 0..(ns - 1) {
+                r_face_s[i + 1] = (r_cm_s[i] * r_cm_s[i + 1]).sqrt();
+            }
+            let r_last = (r_cm_s[ns - 1] / r_cm_s[ns - 2]).sqrt();
+            r_face_s[ns] = r_cm_s[ns - 1] * r_last;
+
+            let s_last = &res.shells[ns - 1];
+            let (kappa_out, v_out_cm_s) = match mode {
+                CrTransportMode::Diffusion => (res.summary.kappa_eff_cm2_s, 0.0),
+                CrTransportMode::Streaming => (0.0, s_last.v_alfven_kms * f_radial_stream * 1.0e5),
+                CrTransportMode::Combined => (
+                    res.summary.kappa_eff_cm2_s,
+                    (s_last.v_adv_kms + s_last.v_alfven_kms * f_radial_stream) * 1.0e5,
+                ),
+            };
+            let outer_flux = 4.0 * PI * kappa_out * r_cm_s[ns - 1] * s_last.e_cr_cgs
+                + GAMMA_CR * 4.0 * PI * r_face_s[ns] * r_face_s[ns] * v_out_cm_s * s_last.e_cr_cgs;
+
+            let mut adv_work_erg_s = 0.0_f64;
+            if mode == CrTransportMode::Combined && include_advection {
+                for i in 1..ns {
+                    let v_tot_prev =
+                        res.shells[i - 1].v_adv_kms.max(0.0) + res.shells[i - 1].v_alfven_kms.max(0.0) * f_radial_stream;
+                    let v_tot_curr =
+                        res.shells[i].v_adv_kms.max(0.0) + res.shells[i].v_alfven_kms.max(0.0) * f_radial_stream;
+                    let v_tot_left = 0.5 * (v_tot_prev + v_tot_curr) * 1.0e5;
+                    let f_tot_left = 4.0 * PI * r_face_s[i] * r_face_s[i] * v_tot_left;
+
+                    let v_tot_right = if i + 1 == ns {
+                        v_tot_curr * 1.0e5
+                    } else {
+                        let v_tot_next = res.shells[i + 1].v_adv_kms.max(0.0)
+                            + res.shells[i + 1].v_alfven_kms.max(0.0) * f_radial_stream;
+                        0.5 * (v_tot_curr + v_tot_next) * 1.0e5
+                    };
+                    let f_tot_right = 4.0 * PI * r_face_s[i + 1] * r_face_s[i + 1] * v_tot_right;
+
+                    let v_adv_left =
+                        0.5 * (res.shells[i - 1].v_adv_kms.max(0.0) + res.shells[i].v_adv_kms.max(0.0)) * 1.0e5;
+                    let f_adv_left = 4.0 * PI * r_face_s[i] * r_face_s[i] * v_adv_left;
+                    let v_adv_right = if i + 1 == ns {
+                        res.shells[i].v_adv_kms.max(0.0) * 1.0e5
+                    } else {
+                        0.5 * (res.shells[i].v_adv_kms.max(0.0) + res.shells[i + 1].v_adv_kms.max(0.0)) * 1.0e5
+                    };
+                    let f_adv_right = 4.0 * PI * r_face_s[i + 1] * r_face_s[i + 1] * v_adv_right;
+
+                    adv_work_erg_s += if f_tot_right >= f_tot_left {
+                        (GAMMA_CR - 1.0) * f_adv_left * (res.shells[i - 1].e_cr_cgs - res.shells[i].e_cr_cgs)
+                    } else {
+                        (GAMMA_CR - 1.0)
+                            * (f_adv_left * res.shells[i - 1].e_cr_cgs - f_adv_right * res.shells[i].e_cr_cgs)
+                    };
+                }
+            }
+
+            let balance_ratio = (total_losses + adv_work_erg_s + outer_flux) / e_dot_cr;
+            assert!(
+                (balance_ratio - 1.0).abs() < 1.0e-6,
+                "[{mode:?}, adv={include_advection}] non-monotonic energy balance ratio = {balance_ratio:.12} deviated from 1.0"
+            );
         }
     }
 
