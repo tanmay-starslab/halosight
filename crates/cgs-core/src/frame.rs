@@ -48,6 +48,7 @@ const MIN_RADIUS_KPC: f64 = 1.0;
 const SHRINK: f64 = 0.975;
 /// Aperture for systemic velocity and angular momentum [kpc].
 const KIN_RADIUS_KPC: f64 = 10.0;
+const KIN_MAX_RADIUS_KPC: f64 = 30.0;
 const COLD_NH_CM3: f32 = 0.1;
 
 struct Tracers {
@@ -56,11 +57,24 @@ struct Tracers {
     mass: Vec<f64>,
 }
 
+// shortcut: f64 tracer copies plus the index list peak at ~2x the tracer arrays on top of the
+// snapshot (and the server clones the snapshot once); stream over f32 if 1e8-cell imports OOM.
 fn gather(snap: &GasSnapshot, tracer: FrameTracer) -> (Tracers, FrameTracer) {
     if tracer == FrameTracer::Stars {
         if let Some(s) = snap.stars.as_ref() {
             let n = s.len();
-            if n > 0 && s.mass_msun.len() == n && s.vx_kms.len() == n {
+            if n > 0
+                && [
+                    &s.y_kpc,
+                    &s.z_kpc,
+                    &s.mass_msun,
+                    &s.vx_kms,
+                    &s.vy_kms,
+                    &s.vz_kms,
+                ]
+                .iter()
+                .all(|v| v.len() == n)
+            {
                 let t = Tracers {
                     pos: (0..n)
                         .map(|i| [s.x_kpc[i] as f64, s.y_kpc[i] as f64, s.z_kpc[i] as f64])
@@ -198,7 +212,8 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
         members = within(&members, &t.pos, c, r);
     }
 
-    let kin = within(&all, &t.pos, c, KIN_RADIUS_KPC.max(r));
+    // Cap the aperture so an early stop (sparse tracers) does not average over the whole box.
+    let kin = within(&all, &t.pos, c, r.clamp(KIN_RADIUS_KPC, KIN_MAX_RADIUS_KPC));
     let vsys = weighted_mean(&kin, &t.vel, &t.mass).unwrap_or([0.0; 3]);
     let l = kin
         .par_iter()
@@ -232,30 +247,36 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
         lhat,
         inclination_deg: lhat[2].clamp(-1.0, 1.0).acos().to_degrees(),
         tracer: used,
-        n_tracer: t.pos.len(),
+        n_tracer: members.len(),
     })
 }
 
 impl GasSnapshot {
-    /// Write the frame into the metadata and move gas, star and black-hole velocities to the
-    /// galaxy rest frame. Positions are untouched (centre lives in `meta.center_kpc`).
+    /// Move gas, star and black-hole positions so the galaxy centre is the origin, move their
+    /// velocities to the galaxy rest frame and write the disk basis into the metadata.
+    /// shortcut: no periodic wrap, so a galaxy straddling the box edge is split; wrap first if
+    /// native imports of full periodic boxes need it.
     pub fn apply_frame(&mut self, f: &GalaxyFrame) {
-        self.meta.center_kpc = f.center_kpc;
+        self.meta.center_kpc = [0.0; 3];
         self.meta.xhat = f.xhat;
         self.meta.yhat = f.yhat;
         self.meta.lhat = f.lhat;
-        let v = f.vsys_kms.map(|x| x as f32);
-        let shift = |vx: &mut [f32], vy: &mut [f32], vz: &mut [f32]| {
-            vx.par_iter_mut().for_each(|x| *x -= v[0]);
-            vy.par_iter_mut().for_each(|x| *x -= v[1]);
-            vz.par_iter_mut().for_each(|x| *x -= v[2]);
+        // Subtract in f64 so a ~1e4 kpc box coordinate keeps its f32 precision near the origin.
+        let shift = |by: [f64; 3], x: &mut [f32], y: &mut [f32], z: &mut [f32]| {
+            for (a, o) in [(x, by[0]), (y, by[1]), (z, by[2])] {
+                a.par_iter_mut().for_each(|v| *v = (*v as f64 - o) as f32);
+            }
         };
-        shift(&mut self.vx_kms, &mut self.vy_kms, &mut self.vz_kms);
+        let (c, v) = (f.center_kpc, f.vsys_kms);
+        shift(c, &mut self.x_kpc, &mut self.y_kpc, &mut self.z_kpc);
+        shift(v, &mut self.vx_kms, &mut self.vy_kms, &mut self.vz_kms);
         if let Some(s) = self.stars.as_mut() {
-            shift(&mut s.vx_kms, &mut s.vy_kms, &mut s.vz_kms);
+            shift(c, &mut s.x_kpc, &mut s.y_kpc, &mut s.z_kpc);
+            shift(v, &mut s.vx_kms, &mut s.vy_kms, &mut s.vz_kms);
         }
         if let Some(b) = self.black_holes.as_mut() {
-            shift(&mut b.vx_kms, &mut b.vy_kms, &mut b.vz_kms);
+            shift(c, &mut b.x_kpc, &mut b.y_kpc, &mut b.z_kpc);
+            shift(v, &mut b.vx_kms, &mut b.vy_kms, &mut b.vz_kms);
         }
     }
 }
@@ -354,9 +375,14 @@ mod tests {
         let f = solve_galaxy_frame(&s, &FrameOpts::default()).unwrap();
         assert_eq!(f.tracer, FrameTracer::ColdGas);
         s.apply_frame(&f);
-        assert_eq!(s.meta.center_kpc, f.center_kpc);
+        assert_eq!(s.meta.center_kpc, [0.0; 3]);
         assert_eq!(s.meta.lhat, f.lhat);
         let again = solve_galaxy_frame(&s, &FrameOpts::default()).unwrap();
+        assert!(
+            again.center_kpc.iter().all(|c| c.abs() < 0.05),
+            "solved centre not at origin: {:?}",
+            again.center_kpc
+        );
         assert!(
             again.vsys_kms.iter().all(|v| v.abs() < 1.0),
             "{:?}",
@@ -365,6 +391,56 @@ mod tests {
         assert!(
             (again.xhat[0] * f.xhat[0] + again.xhat[1] * f.xhat[1] + again.xhat[2] * f.xhat[2])
                 > 0.999
+        );
+    }
+
+    #[test]
+    fn stars_tracer_and_cold_gas_fallback() {
+        let c0 = [-20.0, 40.0, 10.0];
+        let v0 = [0.0, 50.0, -30.0];
+        let mut s = tilted_disk(c0, [0.0, 0.0, 1.0], v0);
+        // Disk becomes the stellar component; gas keeps only the diffuse (non-cold) halo.
+        let n = 20_000;
+        let take = |v: &[f32]| v[..n].to_vec();
+        s.stars = Some(crate::snapshot::StarParticles {
+            x_kpc: take(&s.x_kpc),
+            y_kpc: take(&s.y_kpc),
+            z_kpc: take(&s.z_kpc),
+            vx_kms: take(&s.vx_kms),
+            vy_kms: take(&s.vy_kms),
+            vz_kms: take(&s.vz_kms),
+            mass_msun: take(&s.mass_msun),
+            ..Default::default()
+        });
+        s.nh_cm3.iter_mut().for_each(|v| *v = 1.0e-4);
+        let opts = |tracer| FrameOpts {
+            tracer,
+            ..Default::default()
+        };
+        let f = solve_galaxy_frame(&s, &opts(FrameTracer::Stars)).unwrap();
+        assert_eq!(f.tracer, FrameTracer::Stars);
+        let dc = ((0..3)
+            .map(|k| (f.center_kpc[k] - c0[k]).powi(2))
+            .sum::<f64>())
+        .sqrt();
+        assert!(dc < 0.1, "stars: centre off by {dc} kpc");
+        assert!(f.lhat[2].abs() > 0.999, "{:?}", f.lhat);
+
+        // Fewer than MIN_TRACERS cold cells: ColdGas falls back to all gas.
+        assert_eq!(
+            solve_galaxy_frame(&s, &opts(FrameTracer::ColdGas))
+                .unwrap()
+                .tracer,
+            FrameTracer::All
+        );
+
+        // A truncated stellar velocity column must fall back to gas, not panic.
+        s.stars.as_mut().unwrap().vz_kms.truncate(10);
+        assert_eq!(
+            solve_galaxy_frame(&s, &opts(FrameTracer::Stars))
+                .unwrap()
+                .tracer,
+            FrameTracer::All
         );
     }
 }
