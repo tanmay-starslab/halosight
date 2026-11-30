@@ -1909,9 +1909,12 @@ export class Hdf5Modal {
     const warnings = Array.isArray(info.raw.warnings)
       ? info.raw.warnings.filter((w): w is string => typeof w === 'string')
       : [];
-    const warningsHtml = warnings
-      .map((w) => `<div class="sim-inspect-warning" role="alert" data-sim-warning>${escapeHtml(w)}</div>`)
-      .join('');
+    // One alert region so screen readers announce the set once.
+    const warningsHtml = warnings.length
+      ? `<div role="alert">${warnings
+          .map((w) => `<div class="sim-inspect-warning" data-sim-warning>${escapeHtml(w)}</div>`)
+          .join('')}</div>`
+      : '';
 
     const boxTitle = info.isFitsCube && info.dimensionsLabel ? 'Cube' : 'Box Size';
     const boxDisplay =
