@@ -602,14 +602,14 @@ export async function fetchTngSpectraCache(
 // ============================================================================
 
 function formatSpacedIon(ionKey: string): string {
-  const match = FALLBACK_SALSA_IONS.find((i) => i.key.toLowerCase() === ionKey.toLowerCase());
+  const match = FALLBACK_SALSA_IONS.find((i) => i.key === ionKey);
   if (match) return match.label;
   return ionKey.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
 }
 
 export function resolveSpectralBand(lambda0A: number, ionKey?: string): SpectralBand {
   if (ionKey) {
-    const spec = FALLBACK_SALSA_IONS.find((i) => i.key.toLowerCase() === ionKey.toLowerCase());
+    const spec = FALLBACK_SALSA_IONS.find((i) => i.key === ionKey);
     if (spec?.band === 'X-ray') return 'X-ray';
     if (spec?.band === 'EUV') return 'EUV';
   }
@@ -776,6 +776,151 @@ export function filterConfigsForSimulation(
   const allowed = new Set(sim.sightline_configs);
   const filtered = configs.filter((c) => allowed.has(c.key));
   return filtered.length > 0 ? filtered : configs;
+}
+
+export interface SalsaPickValidationResult {
+  ok: boolean;
+  index?: number | 'random' | 'nearest';
+  subhaloPos?: [number, number, number];
+  error?: string;
+}
+
+/**
+ * Validate and resolve the sightline picker selection before calling `/api/tng/spectra/fetch`.
+ * Prevents sending `index: 'nearest'` without `subhalo_pos_ckpc_h` (which the server rejects with HTTP 400).
+ */
+export function resolveSalsaPickRequest(params: {
+  loadMode: TngLoadMode;
+  pickMode: TngSightlinePickMode;
+  rayIndexInput: string;
+  activeCutoutPosCkpcH: [number, number, number] | null;
+}): SalsaPickValidationResult {
+  if (params.pickMode === 'index') {
+    const parsed = Number(params.rayIndexInput.trim());
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      return { ok: false, error: 'Enter a valid non-negative sightline index.' };
+    }
+    return { ok: true, index: parsed };
+  }
+  if (params.pickMode === 'nearest') {
+    if (params.loadMode === 'spectra_only') {
+      return {
+        ok: false,
+        error:
+          'Nearest to Cutout is unavailable in Spectra Only mode. Switch Sightline Picker to Ray Index or Random.',
+      };
+    }
+    if (!params.activeCutoutPosCkpcH) {
+      return {
+        ok: false,
+        error: 'Load a cutout first or switch Sightline Picker to Ray Index / Random.',
+      };
+    }
+    return {
+      ok: true,
+      index: 'nearest',
+      subhaloPos: params.activeCutoutPosCkpcH,
+    };
+  }
+  return { ok: true, index: 'random' };
+}
+
+/**
+ * Normalize an ion string (e.g. "O VI 1032", "OVI", "Si II 1260", "S III 1190")
+ * into a canonical `"<element> <roman>"` lowercase key so distinct elements/ionization states
+ * never collide (`O I` != `O VI`, `N II` != `N V`, `Si II` != `S III`).
+ */
+function normalizeExactIonToken(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const spaced = trimmed.match(/^([A-Za-z]{1,2})\s+([IVX]+)(?:\b|\s|$)/);
+  if (spaced) {
+    return `${spaced[1].toLowerCase()} ${spaced[2].toLowerCase()}`;
+  }
+  const compact = trimmed.match(/^([A-Z][a-z]?)([IVX]+)(?:[_-\s]|$)/);
+  if (compact) {
+    return `${compact[1].toLowerCase()} ${compact[2].toLowerCase()}`;
+  }
+  return null;
+}
+
+/**
+ * Find the exact matching CGS `IonSpectrum` for a SALSA line.
+ * Strictly requires exact ion identity (`cgs_ion` / `ion_key` or exact `Element RomanNumeral` token);
+ * never matches on element-only prefix (`O I` != `O VI`, `N II` != `N V`, `C I` != `C IV`).
+ */
+export function findMatchingCgsSpectrum(
+  spectra: readonly IonSpectrum[],
+  line: TemetConvertedLine,
+): IonSpectrum | undefined {
+  const targetRaw = (line.cgs_ion ?? line.ion_key).trim();
+  const summary = formatSalsaLineSummary(line);
+  const labelTokens = summary.ionLabel.trim().split(/\s+/);
+  const exactElementRoman =
+    labelTokens.length >= 2 ? `${labelTokens[0]} ${labelTokens[1]}`.toLowerCase() : null;
+  const targetNorm =
+    normalizeExactIonToken(line.cgs_ion) ??
+    normalizeExactIonToken(line.ion_key) ??
+    normalizeExactIonToken(summary.ionLabel);
+
+  return spectra.find((sp) => {
+    const spId = sp.ionId.trim();
+    if (targetRaw && spId === targetRaw) return true;
+
+    const spLabelLower = sp.label.trim().toLowerCase();
+    if (exactElementRoman) {
+      if (
+        spLabelLower === exactElementRoman ||
+        spLabelLower.startsWith(`${exactElementRoman} `)
+      ) {
+        return true;
+      }
+    }
+
+    if (targetNorm) {
+      const spIdNorm = normalizeExactIonToken(sp.ionId);
+      if (spIdNorm && spIdNorm === targetNorm) return true;
+      const spLabelNorm = normalizeExactIonToken(sp.label);
+      if (spLabelNorm && spLabelNorm === targetNorm) return true;
+    }
+
+    return false;
+  });
+}
+
+export interface SalsaSpectraOnlyProvenance {
+  badgeText: string;
+  segments: string[];
+  title: string;
+}
+
+/**
+ * Build structured footer provenance for standalone `Spectra Only` mode.
+ * Displays `IllustrisTNG SALSA` and the SALSA ray provenance while omitting
+ * any unrelated active Atlas impact parameter `b_kpc`.
+ */
+export function buildSalsaSpectraOnlyProvenance(
+  payload: TngSpectrumPayload,
+): SalsaSpectraOnlyProvenance {
+  const rayPart =
+    typeof payload.ray_index === 'number' && Number.isFinite(payload.ray_index)
+      ? `Ray #${payload.ray_index}`
+      : 'SALSA Ray';
+  const sourcePart = payload.cache_hit
+    ? 'SSD Cache'
+    : payload.source === 'local_hdf5'
+      ? 'Local HDF5'
+      : 'TNG Web API';
+  return {
+    badgeText: 'IllustrisTNG SALSA',
+    segments: [
+      `${payload.sim} z=${payload.z_tag}`,
+      payload.instrument,
+      `${rayPart} (${sourcePart})`,
+    ],
+    title: buildSalsaProvenanceLabel(payload),
+  };
 }
 
 /**

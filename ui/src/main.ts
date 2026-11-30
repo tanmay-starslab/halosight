@@ -979,6 +979,7 @@ function bootstrap(): void {
       spectra.getAnalysisView().setSelectedIon(ionId);
     },
     onOpenExplainer: () => openSpectrumExplainer(),
+    onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
   });
 
   let openSettingsModal: () => void = () => {};

@@ -88,6 +88,8 @@ import { iconSvg } from './IconSprite';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
 import {
   buildSalsaProvenanceLabel,
+  buildSalsaSpectraOnlyProvenance,
+  findMatchingCgsSpectrum,
   formatSalsaLineSummary,
   salsaPayloadToIonSpectra,
   salsaPayloadToPinnedRef,
@@ -541,6 +543,7 @@ export function writeSpectraControlsCollapsed(collapsed: boolean): void {
 export interface SpectraPaneOptions {
   onIonFocusChange?: (ionId: string) => void;
   onOpenExplainer?: () => void;
+  onClearSalsaSightlines?: () => void;
 }
 
 interface GridLayout {
@@ -2316,6 +2319,7 @@ export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
   onOpenExplainer?: () => void;
+  onClearSalsaSightlines?: () => void;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private canvasWrap!: HTMLElement;
@@ -2511,6 +2515,7 @@ export class SpectraPane {
     ensureObservatoryStyles();
     this.onIonFocusChange = opts?.onIonFocusChange;
     this.onOpenExplainer = opts?.onOpenExplainer;
+    this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.analysisView = new AnalysisView({
@@ -2528,6 +2533,10 @@ export class SpectraPane {
       if (this.xcorrPinned) {
         this.xcorrPinned = false;
         this.syncXcorrPopoverVisibility();
+      }
+      if (this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
+        this.salsaInfoPopoverEl.hidden = true;
+        this.salsaInfoBtn?.setAttribute('aria-expanded', 'false');
       }
     };
     this.onWindowKeyDownBound = (e: KeyboardEvent) => this.handleWindowKeyDown(e);
@@ -2757,6 +2766,14 @@ export class SpectraPane {
 
   private handleWindowKeyDown(e: KeyboardEvent): void {
     if (this.zoomModal?.isOpen()) return;
+    if (e.key === 'Escape' && this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.salsaInfoPopoverEl.hidden = true;
+      this.salsaInfoBtn?.setAttribute('aria-expanded', 'false');
+      this.salsaInfoBtn?.focus();
+      return;
+    }
     if (this.sightlineFinderOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -2999,6 +3016,10 @@ export class SpectraPane {
     this.syncSalsaBanner();
     if (prevMode === 'cutout_and_spectra') {
       clearPinnedRef();
+      this.localSurveyEntries = [];
+      this.localSurveyObjectId = null;
+      this.onClearSalsaSightlines?.();
+      this.syncProvenance(store.get());
     } else if (prevMode === 'spectra_only') {
       void this.castRay();
     }
@@ -3031,11 +3052,7 @@ export class SpectraPane {
     }
     const summary = formatSalsaLineSummary(firstLine);
     if (this.externalSalsaMode === 'cutout_and_spectra') {
-      const cgsMatch = this.spectra.find(
-        (sp) =>
-          sp.ionId.toLowerCase() === (firstLine.cgs_ion ?? firstLine.ion_key).toLowerCase() ||
-          sp.label.toLowerCase().startsWith(summary.ionLabel.split(' ')[0].toLowerCase()),
-      );
+      const cgsMatch = findMatchingCgsSpectrum(this.spectra, firstLine);
       if (cgsMatch && Number.isFinite(cgsMatch.logNTotal) && Number.isFinite(firstLine.log10_n_cm2)) {
         const delta = cgsMatch.logNTotal - firstLine.log10_n_cm2;
         const sign = delta >= 0 ? '+' : '';
@@ -4454,11 +4471,16 @@ export class SpectraPane {
     this.salsaInfoPopoverEl = this.el.querySelector('[data-slot="spectra-salsa-popover"]')!;
     this.salsaClearBtn = this.el.querySelector('[data-action="spectra-salsa-clear"]')!;
 
-    this.salsaInfoBtn.addEventListener('click', () => {
+    this.salsaInfoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
       uisfx.play('click');
       const nextHidden = !this.salsaInfoPopoverEl.hidden;
       this.salsaInfoPopoverEl.hidden = nextHidden;
       this.salsaInfoBtn.setAttribute('aria-expanded', String(!nextHidden));
+    });
+
+    this.salsaInfoPopoverEl.addEventListener('click', (e) => {
+      e.stopPropagation();
     });
 
     this.salsaClearBtn.addEventListener('click', () => {
@@ -6854,33 +6876,54 @@ export class SpectraPane {
       state.activeObject.id.startsWith('native-');
     const bounds = getPhysicalRayBounds(state.activeObject);
     const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
+    const isExternalSalsaOnly =
+      this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null;
     const hasLocalSurvey =
+      !isExternalSalsaOnly &&
       isLocal &&
       this.localSurveyObjectId === state.activeObject.id &&
       this.localSurveyEntries.length > 1 &&
       this.activeHosted !== null;
-    const isHostedActive = !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
-    const isSynthetic = this.lastSource === 'synthetic';
+    const isHostedActive =
+      !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+    const isSynthetic = !isExternalSalsaOnly && this.lastSource === 'synthetic';
 
     const cleanProvenance = sanitizeDots(this.lastProvenance || '');
-    const badgeText = isSynthetic
-      ? 'Offline preview'
-      : isHostedActive
-        ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
-        : 'Live Rust SALSA + CLOUDY';
+    const salsaProv =
+      isExternalSalsaOnly && this.externalSalsaPayload
+        ? buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
+        : null;
+    const badgeText = salsaProv
+      ? salsaProv.badgeText
+      : isSynthetic
+        ? 'Offline preview'
+        : isHostedActive
+          ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
+          : 'Live Rust SALSA + CLOUDY';
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
-      this.provenanceBadgeEl.title = isSynthetic ? cleanProvenance : '';
-      this.provenanceBadgeEl.style.color = isSynthetic
-        ? 'var(--gold)'
-        : isHostedActive
-          ? 'var(--text-secondary)'
-          : 'var(--emerald)';
+      this.provenanceBadgeEl.title = salsaProv
+        ? salsaProv.title
+        : isSynthetic
+          ? cleanProvenance
+          : '';
+      this.provenanceBadgeEl.style.color = salsaProv
+        ? 'var(--accent-text)'
+        : isSynthetic
+          ? 'var(--gold)'
+          : isHostedActive
+            ? 'var(--text-secondary)'
+            : 'var(--emerald)';
     }
 
     if (this.provenanceDetailEl) {
-      if (isSynthetic) {
+      if (salsaProv) {
+        this.provenanceDetailEl.innerHTML = salsaProv.segments
+          .map((seg) => `<span>${escapeHtml(seg)}</span>`)
+          .join('<span class="v-sep" aria-hidden="true"></span>');
+        this.provenanceDetailEl.title = salsaProv.title;
+      } else if (isSynthetic) {
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
         this.provenanceDetailEl.innerHTML = `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
         this.provenanceDetailEl.title = 'No server reached: procedural spectra, not simulation data';

@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSalsaProvenanceLabel,
+  buildSalsaSpectraOnlyProvenance,
   FALLBACK_SALSA_CONFIGS,
   FALLBACK_SALSA_INSTRUMENTS,
   FALLBACK_SALSA_IONS,
@@ -12,15 +13,19 @@ import {
   fetchTngSpectraCatalog,
   fetchTngSpectrum,
   filterConfigsForSimulation,
+  findMatchingCgsSpectrum,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
+  resolveSalsaPickRequest,
   salsaPayloadToIonSpectra,
   salsaPayloadToPinnedRef,
   salsaSightlinesToHostedEntries,
   snapForSalsaRedshift,
+  type TemetConvertedLine,
   type TngSightlineEntry,
   type TngSpectrumPayload,
 } from '../tngSpectraClient';
+import type { IonSpectrum } from '../../types';
 
 function makeSamplePayload(overrides?: Partial<TngSpectrumPayload>): TngSpectrumPayload {
   return {
@@ -277,5 +282,147 @@ describe('tngSpectraClient HTTP route wrappers', () => {
         ),
       /TNG API key required/,
     );
+  });
+});
+
+function makeCgsIonSpectrum(ionId: string, label: string, logNTotal = 14.1): IonSpectrum {
+  return {
+    ionId,
+    label,
+    band: 'UV',
+    wavelengthA: 1031.93,
+    velocity: new Float32Array([-100, 0, 100]),
+    intrinsic: new Float32Array([1, 0.5, 1]),
+    noisy: new Float32Array([1, 0.52, 1]),
+    voigtFit: new Float32Array([1, 0.5, 1]),
+    logNTotal,
+    ewMilliA: 120,
+    components: [],
+  };
+}
+
+function makeLine(overrides: Partial<TemetConvertedLine>): TemetConvertedLine {
+  return {
+    line_name: 'OI_1302',
+    ion_key: 'OI',
+    cgs_ion: null,
+    lambda0_a: 1302.1685,
+    velocity_kms: [-100, 0, 100],
+    tau: [0, 0.5, 0],
+    flux_true: [1, 0.6, 1],
+    flux_lsf: [1, 0.65, 1],
+    ew_rest_a: 0.08,
+    log10_n_cm2: 14.0,
+    has_native_n: true,
+    dv90_kms: 45,
+    has_native_v90: true,
+    v_centroid_kms: 0,
+    ...overrides,
+  };
+}
+
+describe('PR #428 must-fix guards and helpers', () => {
+  it('matches SALSA ions strictly by exact ion identity (O I != O VI, N II != N V, C I != C IV, S III != Si II)', () => {
+    const cgsSpectra: IonSpectrum[] = [
+      makeCgsIonSpectrum('OVI', 'O VI 1032', 14.4),
+      makeCgsIonSpectrum('NV', 'N V 1239', 13.8),
+      makeCgsIonSpectrum('NeVIII', 'Ne VIII 770', 13.6),
+      makeCgsIonSpectrum('CIV', 'C IV 1548', 14.2),
+      makeCgsIonSpectrum('CII', 'C II 1335', 14.5),
+      makeCgsIonSpectrum('SiII', 'Si II 1260', 13.9),
+      makeCgsIonSpectrum('SiIV', 'Si IV 1394', 13.7),
+    ];
+
+    // Absent ions must NEVER match another ionization state or element sharing a prefix
+    assert.equal(
+      findMatchingCgsSpectrum(cgsSpectra, makeLine({ line_name: 'OI_1302', ion_key: 'OI', cgs_ion: null })),
+      undefined,
+    );
+    assert.equal(
+      findMatchingCgsSpectrum(cgsSpectra, makeLine({ line_name: 'NII_1084', ion_key: 'NII', cgs_ion: null })),
+      undefined,
+    );
+    assert.equal(
+      findMatchingCgsSpectrum(cgsSpectra, makeLine({ line_name: 'CI_1657', ion_key: 'CI', cgs_ion: null })),
+      undefined,
+    );
+    assert.equal(
+      findMatchingCgsSpectrum(cgsSpectra, makeLine({ line_name: 'SIII_1190', ion_key: 'SIII', cgs_ion: null })),
+      undefined,
+    );
+
+    // Exact matches MUST succeed via cgs_ion, ion_key, or exact Element RomanNumeral label
+    const oviMatch = findMatchingCgsSpectrum(
+      cgsSpectra,
+      makeLine({ line_name: 'OVI_1031', ion_key: 'OVI', cgs_ion: 'OVI' }),
+    );
+    assert.equal(oviMatch?.ionId, 'OVI');
+
+    const siivMatch = findMatchingCgsSpectrum(
+      cgsSpectra,
+      makeLine({ line_name: 'SiIV_1393', ion_key: 'SiIV', cgs_ion: null }),
+    );
+    assert.equal(siivMatch?.ionId, 'SiIV');
+  });
+
+  it('guards nearest sightline picker in spectra_only and when no active cutout position exists', () => {
+    const inSpectraOnly = resolveSalsaPickRequest({
+      loadMode: 'spectra_only',
+      pickMode: 'nearest',
+      rayIndexInput: '0',
+      activeCutoutPosCkpcH: [12000, 18000, 24000],
+    });
+    assert.equal(inSpectraOnly.ok, false);
+    assert.match(inSpectraOnly.error ?? '', /Spectra Only/i);
+
+    const noCutoutPos = resolveSalsaPickRequest({
+      loadMode: 'cutout_and_spectra',
+      pickMode: 'nearest',
+      rayIndexInput: '0',
+      activeCutoutPosCkpcH: null,
+    });
+    assert.equal(noCutoutPos.ok, false);
+    assert.match(noCutoutPos.error ?? '', /Load a cutout first/i);
+
+    const withCutoutPos = resolveSalsaPickRequest({
+      loadMode: 'cutout_and_spectra',
+      pickMode: 'nearest',
+      rayIndexInput: '0',
+      activeCutoutPosCkpcH: [12000, 18000, 24000],
+    });
+    assert.equal(withCutoutPos.ok, true);
+    assert.equal(withCutoutPos.index, 'nearest');
+    assert.deepEqual(withCutoutPos.subhaloPos, [12000, 18000, 24000]);
+
+    const byIndex = resolveSalsaPickRequest({
+      loadMode: 'spectra_only',
+      pickMode: 'index',
+      rayIndexInput: '42',
+      activeCutoutPosCkpcH: null,
+    });
+    assert.equal(byIndex.ok, true);
+    assert.equal(byIndex.index, 42);
+  });
+
+  it('builds spectra_only provenance with IllustrisTNG SALSA and omits unrelated Atlas b_kpc', () => {
+    const payload = makeSamplePayload({
+      sim: 'TNG50-1',
+      z_tag: '0.0',
+      instrument: 'COS-G130M',
+      ray_index: 0,
+      cache_hit: false,
+      source: 'local_hdf5',
+    });
+    const prov = buildSalsaSpectraOnlyProvenance(payload);
+    assert.equal(prov.badgeText, 'IllustrisTNG SALSA');
+    const joined = prov.segments.join(' | ');
+    assert.ok(joined.includes('TNG50-1 z=0.0'));
+    assert.ok(joined.includes('COS-G130M'));
+    assert.ok(joined.includes('Ray #0'));
+    assert.ok(joined.includes('Local HDF5'));
+    assert.ok(!joined.includes('b ='));
+    assert.ok(!joined.includes('kpc'));
+    assert.ok(!joined.includes('\u00b7'));
+    assert.ok(!joined.includes('\u2022'));
   });
 });

@@ -3761,8 +3761,10 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 }
 
 .tng-info-btn {
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
   background: transparent;
@@ -3783,7 +3785,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 
 .tng-info-popover {
   position: absolute;
-  top: 24px;
+  top: 28px;
   left: 0;
   z-index: 40;
   width: 300px;

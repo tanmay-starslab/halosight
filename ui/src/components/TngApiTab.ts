@@ -36,6 +36,7 @@ import {
   filterConfigsForSimulation,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
+  resolveSalsaPickRequest,
   type CachedTngSpectrumEntry,
   type TngLoadedSalsaEvent,
   type TngLoadMode,
@@ -438,6 +439,7 @@ export class TngApiTab {
   private salsaStatusTextEl!: HTMLElement;
   private salsaCachedCountEl!: HTMLElement;
   private salsaCachedStripEl!: HTMLElement;
+  private activeCutoutPosCkpcH: [number, number, number] | null = null;
 
   private simSelect!: HTMLSelectElement;
   private snapPresetSelect!: HTMLSelectElement;
@@ -1079,15 +1081,67 @@ export class TngApiTab {
       });
     });
 
+    this.modeBarEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
+        return;
+      }
+      const tabs = Array.from(
+        this.modeBarEl.querySelectorAll<HTMLButtonElement>('[data-tng-mode]'),
+      );
+      if (tabs.length === 0) return;
+      const currentIdx = tabs.findIndex(
+        (t) => t === document.activeElement || t.dataset.tngMode === this.loadMode,
+      );
+      let nextIdx = currentIdx >= 0 ? currentIdx : 0;
+      if (e.key === 'ArrowRight') nextIdx = (nextIdx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (nextIdx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      e.preventDefault();
+      const nextTab = tabs[nextIdx];
+      const nextMode = nextTab?.dataset.tngMode as TngLoadMode | undefined;
+      if (nextTab && nextMode) {
+        uisfx.play('click');
+        this.setLoadMode(nextMode);
+        nextTab.focus();
+      }
+    });
+
     this.simSelect.addEventListener('change', () => {
       this.populateSalsaConfigsForSelectedSim();
     });
 
-    this.salsaInfoBtn.addEventListener('click', () => {
+    this.salsaInfoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
       uisfx.play('click');
       const nextHidden = !this.salsaInfoPopoverEl.hidden;
       this.salsaInfoPopoverEl.hidden = nextHidden;
       this.salsaInfoBtn.setAttribute('aria-expanded', String(!nextHidden));
+    });
+
+    this.salsaInfoPopoverEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (this.salsaInfoPopoverEl.hidden) return;
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (this.salsaInfoPopoverEl.contains(target) || this.salsaInfoBtn.contains(target))
+      ) {
+        return;
+      }
+      this.closeSalsaInfoPopover();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !this.salsaInfoPopoverEl.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeSalsaInfoPopover();
+        this.salsaInfoBtn.focus();
+      }
     });
 
     this.salsaPickModeSelect.addEventListener('change', () => {
@@ -2226,6 +2280,7 @@ export class TngApiTab {
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
+      this.activeCutoutPosCkpcH = res.meta?.pos_ckpc_h ?? null;
       await this.onOpenCutout({
         path: res.cutout_path,
         sim: res.sim,
@@ -2375,6 +2430,7 @@ export class TngApiTab {
             `Opening cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} from SSD...`,
             'loading',
           );
+          this.activeCutoutPosCkpcH = item.meta?.pos_ckpc_h ?? null;
           void this.onOpenCutout({
             path: item.path,
             sim: item.sim,
@@ -2384,9 +2440,19 @@ export class TngApiTab {
             cached: true,
             bytes: item.size_bytes,
             elapsedMs: 1.0,
-          }).catch((err) => {
-            this.setStatus(err instanceof Error ? err.message : String(err), 'error');
-          });
+          })
+            .then(async () => {
+              if (this.loadMode === 'cutout_and_spectra') {
+                await this.fetchSalsaForSubhalo(
+                  item.sim,
+                  item.snap,
+                  item.meta?.pos_ckpc_h ?? null,
+                );
+              }
+            })
+            .catch((err) => {
+              this.setStatus(err instanceof Error ? err.message : String(err), 'error');
+            });
         },
       );
 
@@ -2417,14 +2483,36 @@ export class TngApiTab {
     return this.loadMode;
   }
 
+  private closeSalsaInfoPopover(): void {
+    if (!this.salsaInfoPopoverEl.hidden) {
+      this.salsaInfoPopoverEl.hidden = true;
+      this.salsaInfoBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
   private applyLoadMode(): void {
     this.modeBarEl.querySelectorAll<HTMLButtonElement>('[data-tng-mode]').forEach((btn) => {
       const active = btn.dataset.tngMode === this.loadMode;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
     });
 
-    const showCutout = this.loadMode !== 'spectra_only';
+    const isSpectraOnly = this.loadMode === 'spectra_only';
+    const nearestOpt = this.salsaPickModeSelect.querySelector<HTMLOptionElement>(
+      'option[value="nearest"]',
+    );
+    if (nearestOpt) {
+      nearestOpt.disabled = isSpectraOnly;
+      nearestOpt.hidden = isSpectraOnly;
+    }
+    if (isSpectraOnly && this.salsaPickModeSelect.value === 'nearest') {
+      this.salsaPickMode = 'index';
+      this.salsaPickModeSelect.value = 'index';
+      this.salsaRayIndexWrapEl.hidden = false;
+    }
+
+    const showCutout = !isSpectraOnly;
     const showSalsa = this.loadMode !== 'cutout_only';
 
     this.salsaCardEl.hidden = !showSalsa;
@@ -2497,17 +2585,17 @@ export class TngApiTab {
     const pickMode = (this.salsaPickModeSelect.value || 'index') as TngSightlinePickMode;
     const localPath = this.salsaLocalPathInput.value.trim();
 
-    let indexVal: number | 'random' | 'nearest' = 'random';
-    if (pickMode === 'index') {
-      const parsed = Number(this.salsaRayIndexInput.value.trim());
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        this.setSalsaStatus('Enter a valid non-negative sightline index.', 'error');
-        return;
-      }
-      indexVal = parsed;
-    } else if (pickMode === 'nearest') {
-      indexVal = 'nearest';
+    const resolved = resolveSalsaPickRequest({
+      loadMode: this.loadMode,
+      pickMode,
+      rayIndexInput: this.salsaRayIndexInput.value,
+      activeCutoutPosCkpcH: this.activeCutoutPosCkpcH,
+    });
+    if (!resolved.ok || resolved.index === undefined) {
+      this.setSalsaStatus(resolved.error ?? 'Invalid sightline selection.', 'error');
+      return;
     }
+    const indexVal = resolved.index;
 
     this.setBusy(true);
     this.setSalsaStatus(
@@ -2523,6 +2611,7 @@ export class TngApiTab {
           instrument,
           ion,
           index: indexVal,
+          subhalo_pos_ckpc_h: resolved.subhaloPos,
           local_path: localPath.length > 0 ? localPath : undefined,
         },
         this.getSessionApiKey(),
