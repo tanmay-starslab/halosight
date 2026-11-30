@@ -12,6 +12,11 @@ use axum::{
     Json,
 };
 use cgs_core::{
+    column_stats::{
+        column_statistics, default_thresholds, ColumnStats, ColumnStatsConfig, MAX_RADIAL_BINS,
+        MAX_THRESHOLDS,
+    },
+    ionization::IonId,
     projections::{
         export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionCamera,
         ProjectionConfig, ProjectionMapKind,
@@ -402,6 +407,142 @@ pub async fn projections_fits_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ColumnStatsRequest {
+    pub ion: String,
+    /// `log10 N` covering-fraction thresholds; defaults per ion (COS-Halos limits).
+    #[serde(default)]
+    pub thresholds: Option<Vec<f64>>,
+    #[serde(default)]
+    pub size: Option<usize>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    /// Proper projection depth for `dX`; defaults to the snapshot box size.
+    #[serde(default)]
+    pub depth_kpc: Option<f64>,
+    #[serde(default)]
+    pub n_radial_bins: Option<usize>,
+    #[serde(default)]
+    pub demo_scale: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ColumnStatsResponse {
+    pub snapshot_name: String,
+    pub source: String,
+    pub ion: String,
+    pub size: usize,
+    pub view: String,
+    pub half_extent_kpc: f64,
+    pub pixel_scale_kpc: f64,
+    pub depth_kpc: f64,
+    pub redshift: f64,
+    pub rvir_kpc: f64,
+    #[serde(flatten)]
+    pub stats: ColumnStats,
+    pub elapsed_ms: f64,
+}
+
+/// `POST /api/projections/column-stats` — CDDF `f(N, X)`, covering fractions `f_c(R)`,
+/// `f_c(<R)` and `log N(R)` percentiles from a full-precision ion column map.
+pub async fn projections_column_stats_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ColumnStatsRequest>,
+) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+    let Some(ion) = IonId::from_name(&req.ion) else {
+        return bad(format!("Unknown ion '{}'", req.ion));
+    };
+    let thresholds = req.thresholds.unwrap_or_else(|| default_thresholds(ion));
+    if thresholds.len() > MAX_THRESHOLDS
+        || thresholds
+            .iter()
+            .any(|t| !(t.is_finite() && (0.0..=25.0).contains(t)))
+    {
+        return bad(format!(
+            "thresholds: at most {MAX_THRESHOLDS} values of log10 N in [0, 25]"
+        ));
+    }
+    for (name, v) in [
+        ("depth_kpc", req.depth_kpc),
+        ("half_extent_kpc", req.half_extent_kpc),
+    ] {
+        if v.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
+            return bad(format!("{name} must be a positive number"));
+        }
+    }
+    let size = req.size.unwrap_or(256).clamp(32, 512);
+    let n_radial_bins = req.n_radial_bins.unwrap_or(20).clamp(1, MAX_RADIAL_BINS);
+    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let (view, half_req, depth_req) = (req.view, req.half_extent_kpc, req.depth_kpc);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        let snap = &loaded.snapshot;
+        let camera = resolve_camera(snap, view.as_deref(), None, None, None);
+        let cfg = ProjectionConfig {
+            maps: vec![ProjectionMapKind::IonColumn(ion)],
+            size,
+            half_extent_kpc: resolve_half_extent(snap, half_req),
+            camera,
+        };
+        let bundle = project_multi_messenger_maps(snap, &cfg);
+        let map = &bundle.maps[0];
+        // The projection sums every cell along the line of sight, so the depth is the box.
+        let depth_kpc = depth_req.unwrap_or(if snap.meta.box_size_kpc > 0.0 {
+            snap.meta.box_size_kpc
+        } else {
+            2.0 * bundle.half_extent_kpc
+        });
+        let stats = column_statistics(
+            &map.values,
+            map.width,
+            map.height,
+            &ColumnStatsConfig {
+                pix_kpc: bundle.pixel_scale_kpc,
+                rvir_kpc: bundle.rvir_kpc,
+                depth_kpc,
+                redshift: bundle.redshift,
+                thresholds,
+                n_radial_bins,
+                r_max_rvir: 0.0,
+            },
+        );
+        ColumnStatsResponse {
+            snapshot_name: bundle.snapshot_name,
+            source,
+            ion: ion.spec().name.to_string(),
+            size: bundle.size,
+            view: bundle.view,
+            half_extent_kpc: bundle.half_extent_kpc,
+            pixel_scale_kpc: bundle.pixel_scale_kpc,
+            depth_kpc,
+            redshift: bundle.redshift,
+            rvir_kpc: bundle.rvir_kpc,
+            stats,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(out) => Json(out).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Column statistics task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// `POST /api/xray/microcalorimeter` — Extract sky beam and synthesize XRISM / Athena X-IFU /
 /// LEM / eROSITA / Chandra ACIS spectrum + exact SALSA beam multi-messenger readouts.
 pub async fn xray_microcalorimeter_handler(
@@ -550,6 +691,61 @@ mod tests {
     fn test_router() -> axum::Router {
         let state = AppState::new("nonexistent-ui-dir", std::env::temp_dir().join("cgs-w31b-test"));
         build_router(state)
+    }
+
+    async fn post_column_stats(body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let resp = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projections/column-stats")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_api_column_stats_ovi_cgm() {
+        let (status, json) = post_column_stats(
+            serde_json::json!({ "ion": "O VI", "size": 64, "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["ion"], "OVI");
+        assert_eq!(json["n_pixels"], 64 * 64);
+        // Default O VI thresholds: log N = 13.5 and 14.0.
+        let cov = json["covering"].as_array().unwrap();
+        assert_eq!(cov.len(), 2);
+        assert_eq!(cov[0]["log_n_min"], 13.5);
+        assert_eq!(cov[0]["f_c"].as_array().unwrap().len(), 20);
+        assert_eq!(json["r_rvir_edges"].as_array().unwrap().len(), 21);
+        let counts: u64 = json["cddf_count"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_u64().unwrap())
+            .sum();
+        assert!(counts > 0 && counts <= 64 * 64);
+        assert!(json["dx_per_pixel"].as_f64().unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_api_column_stats_rejects_bad_input() {
+        for body in [
+            serde_json::json!({ "ion": "XX" }),
+            serde_json::json!({ "ion": "OVI", "thresholds": [13.0, 99.0] }),
+            serde_json::json!({ "ion": "OVI", "thresholds": vec![13.0; 9] }),
+            serde_json::json!({ "ion": "OVI", "depth_kpc": -5.0 }),
+        ] {
+            let (status, json) = post_column_stats(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        }
     }
 
     #[tokio::test]

@@ -169,6 +169,10 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             post(xray_maps_api::projections_fits_handler),
         )
         .route(
+            "/api/projections/column-stats",
+            post(xray_maps_api::projections_column_stats_handler),
+        )
+        .route(
             "/api/xray/microcalorimeter",
             post(xray_maps_api::xray_microcalorimeter_handler),
         )
