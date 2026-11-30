@@ -13,6 +13,16 @@
 export const C_KMS = 299792.458;
 
 /**
+ * Per-pixel S/N for pixels of width dvKms, given S/N per resolution element (FWHM = c/R):
+ * S/N_pix = S/N_res * sqrt(dv / FWHM). Pixels wider than the FWHM, or no LSF, keep S/N_res.
+ * Mirrors `snr_per_pixel` in crates/cgs-core/src/voigt.rs.
+ */
+export function snrPerPixel(snrRes: number, dvKms: number, R: number): number {
+  if (!(R > 10) || !(dvKms > 0)) return snrRes;
+  return snrRes * Math.sqrt(Math.min(1, (dvKms * R) / C_KMS));
+}
+
+/**
  * Savage & Sembach (1991, ApJ 379, 245) Apparent Optical Depth constant:
  *   m_e c / (pi e^2) in cm^-2 / ((km/s) * Angstrom)
  * so that:

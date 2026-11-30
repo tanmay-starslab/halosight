@@ -27,6 +27,7 @@ import {
   getIonAtomicMassAmu,
   matchAndDecomposeComponents,
   restWavelengthToVelocity,
+  snrPerPixel,
   TWO_KB_OVER_MP_KMS2_PER_K,
   velocityToRestWavelength,
   type KinematicsResult,
@@ -3651,6 +3652,13 @@ export class IonZoomModal {
     this.el.remove();
   }
 
+  /** Per-pixel S/N on the spectrum's grid; the S/N control is per resolution element at R. */
+  private pixelSnr(R: number): number {
+    const v = this.context?.spec.velocity;
+    const dv = v && v.length > 1 ? Math.abs(v[1] - v[0]) : 0;
+    return snrPerPixel(Math.max(2, this.context?.state.spectraControls.snr ?? 25), dv, R);
+  }
+
   private getFullVelocityBounds(): [number, number] {
     if (!this.context) return [-600, 600];
     const v = this.context.spec.velocity;
@@ -3666,7 +3674,7 @@ export class IonZoomModal {
     const { spec, detailComponents, state } = this.context;
     const c = state.spectraControls;
     this.activeR = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
-    this.activeSigma = 1 / Math.max(2, c.snr);
+    this.activeSigma = 1 / this.pixelSnr(this.activeR);
 
     const atom = getAtomicParams(spec);
     const comps: VoigtComponent[] =
@@ -3718,7 +3726,7 @@ export class IonZoomModal {
       this.compareLsfStats = null;
       return;
     }
-    const { spec, state } = this.context;
+    const { spec } = this.context;
     const n = spec.velocity.length;
     if (n < 3) {
       this.compareLsfFlux = new Float32Array(0);
@@ -3736,9 +3744,10 @@ export class IonZoomModal {
 
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
-    const snr = state.spectraControls.snr;
-    const cmpKin = computeKinematics(spec.velocity, cmpFlux, atomLine.lambda0A, atomLine.fOsc, snr);
-    const actKin = computeKinematics(spec.velocity, activeLsfFlux, atomLine.lambda0A, atomLine.fOsc, snr);
+    const cmpSnr = this.pixelSnr(preset.resolvingPower);
+    const actSnr = this.pixelSnr(this.activeR);
+    const cmpKin = computeKinematics(spec.velocity, cmpFlux, atomLine.lambda0A, atomLine.fOsc, cmpSnr);
+    const actKin = computeKinematics(spec.velocity, activeLsfFlux, atomLine.lambda0A, atomLine.fOsc, actSnr);
 
     const fwhmKms = C_KMS / preset.resolvingPower;
     const activeFwhmKms = C_KMS / Math.max(1, this.activeR);
@@ -3895,7 +3904,7 @@ export class IonZoomModal {
       this.activeKinematicsSS = null;
       return;
     }
-    const { spec, state } = this.context;
+    const { spec } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
     const fluxSource = this.getActiveFluxSource(spec);
@@ -3903,12 +3912,13 @@ export class IonZoomModal {
       this.continuumFit && (this.continuumMode || this.continuumApplied)
         ? this.continuumFit.continuumRelErr
         : null;
+    const pixSnr = this.pixelSnr(this.activeR);
     const ss = computeSembachSavageKinematics(
       spec.velocity,
       fluxSource,
       atomLine.lambda0A,
       atomLine.fOsc,
-      state.spectraControls.snr,
+      pixSnr,
       contRelErr,
       null,
     );
@@ -3920,7 +3930,7 @@ export class IonZoomModal {
           fluxSource,
           atomLine.lambda0A,
           atomLine.fOsc,
-          state.spectraControls.snr,
+          pixSnr,
         );
   }
 
@@ -3930,7 +3940,7 @@ export class IonZoomModal {
       this.caliperKinematicsSS = null;
       return;
     }
-    const { spec, state } = this.context;
+    const { spec } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
     const fluxSource = this.getActiveFluxSource(spec);
@@ -3939,12 +3949,13 @@ export class IonZoomModal {
       this.continuumFit && (this.continuumMode || this.continuumApplied)
         ? this.continuumFit.continuumRelErr
         : null;
+    const pixSnr = this.pixelSnr(this.activeR);
     const ss = computeSembachSavageKinematics(
       spec.velocity,
       fluxSource,
       atomLine.lambda0A,
       atomLine.fOsc,
-      state.spectraControls.snr,
+      pixSnr,
       contRelErr,
       [vMin, vMax],
     );
@@ -3958,7 +3969,7 @@ export class IonZoomModal {
         fSlice,
         atomLine.lambda0A,
         atomLine.fOsc,
-        state.spectraControls.snr,
+        pixSnr,
       );
     }
   }

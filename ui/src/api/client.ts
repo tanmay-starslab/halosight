@@ -9,6 +9,7 @@ import {
   setTngSessionApiKey,
   subscribeTngSessionApiKey,
 } from '../state/tngKey';
+import { snrPerPixel } from '../lib/kinematics';
 
 export {
   cleanTngApiKey,
@@ -1855,9 +1856,9 @@ function buildHostedIonSpectra(
       voigtFit = sampleLineWithLsf(velocity, fineModel.flux, fineModel.u0, fineModel.du, 0, R, 0);
     }
 
-    // Deterministic Gaussian photon noise scaled by S/N on top of the LSF-convolved real spectrum
+    // Deterministic Gaussian photon noise on the LSF-convolved spectrum; controls.snr is per resolution element
     const noisy = new Float32Array(nPix);
-    const sigmaNoise = 1 / Math.max(2, controls.snr);
+    const sigmaNoise = 1 / snrPerPixel(Math.max(2, controls.snr), dv, R);
     const rng = mulberry32(hashSeed(`${entry.id}|${ionKey}|${R}|${controls.snr}`));
     let ewKmS = 0;
     for (let i = 0; i < nPix; i++) {
@@ -2405,8 +2406,9 @@ function synthesize16IonSpectra(
     let ewKmS = 0;
     for (let i = 0; i < fine.flux.length; i++) ewKmS += (1 - fine.flux[i]) * fine.du;
 
+    // Gaussian noise; controls.snr is per resolution element
     const noisy = new Float32Array(nPix);
-    const sigmaNoise = 1 / Math.max(2, controls.snr);
+    const sigmaNoise = 1 / snrPerPixel(Math.max(2, controls.snr), dv, Math.max(300, R));
     for (let i = 0; i < nPix; i++) {
       // Box-Muller
       const u1 = Math.max(1e-6, rng());
