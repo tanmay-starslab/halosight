@@ -379,22 +379,14 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 MapField::VelLos | MapField::VelSigmaLos => v_los,
             };
             let w = match req.weight {
-                MapWeight::Mass => {
-                    let m = snap.mass_msun[i] as f64;
-                    if m > 0.0 {
-                        m
-                    } else {
-                        vol
-                    }
-                }
+                MapWeight::Mass => snap.mass_msun[i] as f64,
                 MapWeight::Volume => vol,
                 MapWeight::None => 1.0,
                 MapWeight::Field(f) => evaluate_cell_linear_snapshot(f, snap, i, z) * vol,
             };
-            if !val.is_finite()
-                || !w.is_finite()
-                || (acc == Acc::Sum && column.is_none() && w <= 0.0)
-            {
+            // column and max/min maps never use the weight
+            let weighted = acc == Acc::Sum && column.is_none();
+            if !val.is_finite() || (weighted && !(w.is_finite() && w > 0.0)) {
                 return g;
             }
 
