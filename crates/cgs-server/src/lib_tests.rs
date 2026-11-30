@@ -4556,7 +4556,7 @@ use std::io::Read;
         assert_eq!(catalog.models[0].id, "c17-fg11");
         assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
         assert_eq!(catalog.models[1].id, "c23-fg20");
-        assert_eq!(catalog.models[1].label, "CLOUDY c23.01 / FG20");
+        assert_eq!(catalog.models[1].label, "FG20 approx. (c17.03 + offsets)");
 
         // 2. GET /api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20
         let resp_locus_c17 = app
@@ -4593,7 +4593,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(locus_c23["model"], "c23-fg20");
-        assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(locus_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
         assert!(
             locus_c23["pie_peak_log_nh"].as_f64().unwrap()
                 < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
@@ -4617,7 +4617,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(ratio_c23["model"], "c23-fg20");
-        assert_eq!(ratio_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(ratio_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
         assert_eq!(ratio_c23["ion_num"], "OVI");
         assert_eq!(ratio_c23["ion_den"], "HI");
 
@@ -4693,7 +4693,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(json_c23["model"], "c23-fg20");
-        assert_eq!(json_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(json_c23["model_label"], "FG20 approx. (c17.03 + offsets)");
 
         let cols_c17 = json_c17["column_densities_cm2"].as_array().unwrap();
         let cols_c23 = json_c23["column_densities_cm2"].as_array().unwrap();
@@ -4727,7 +4727,7 @@ use std::io::Read;
         )
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
-        assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(json_alias["model_label"], "FG20 approx. (c17.03 + offsets)");
     }
 
     #[tokio::test]

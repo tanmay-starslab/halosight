@@ -73,7 +73,7 @@
       "measured_value": "6720 evals, f_HI=1.000, f_OVI=0.221",
       "metric_label": "Grid evals in [0,1], f_HI(cold), f_OVI(3e5 K)",
       "module": "cgs_core::ionization",
-      "name": "CLOUDY c17.03/FG11 & c23.01/FG20 16-Ion 4D LUT",
+      "name": "CLOUDY c17.03/FG11 16-Ion 4D LUT (+ approximate FG20)",
       "status": "PASS",
       "tolerance": "0 <= f <= 1, f_HI > 0.5, f_OVI > 0.05"
     },

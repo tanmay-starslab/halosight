@@ -286,7 +286,7 @@ fn bench_03_cloudy_ionization_grid_bounds() {
     emit_benchmark(BenchmarkRecord {
         id: "cloudy_ionization_bounds",
         module: "cgs_core::ionization",
-        name: "CLOUDY c17.03/FG11 & c23.01/FG20 16-Ion 4D LUT",
+        name: "CLOUDY c17.03/FG11 16-Ion 4D LUT (+ approximate FG20)",
         metric_label: "Grid evals in [0,1], f_HI(cold), f_OVI(3e5 K)",
         measured_value: format!(
             "{} evals, f_HI={:.3}, f_OVI={:.3}",
