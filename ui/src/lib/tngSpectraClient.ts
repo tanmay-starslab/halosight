@@ -302,6 +302,103 @@ export interface TngSpectraCacheResponse {
   hdf5_files: CachedTngHdf5Entry[];
 }
 
+export type TngArchiveDownloadStatus = 'pending' | 'downloading' | 'completed' | 'failed';
+
+export interface TngArchiveDownloadJob {
+  job_id: string;
+  filename: string;
+  sim: string;
+  snapshot: number | null;
+  redshift: number;
+  z_tag: string;
+  config: string;
+  instrument: string | null;
+  ion: string | null;
+  integral_field: string | null;
+  status: TngArchiveDownloadStatus;
+  bytes_downloaded: number;
+  total_bytes: number | null;
+  max_bytes: number;
+  cache_hit: boolean;
+  local_path: string | null;
+  error: string | null;
+  created_unix_s: number;
+  updated_unix_s: number;
+}
+
+export interface TngSpectraDownloadArchiveRequest {
+  sim: string;
+  snap?: number;
+  redshift?: number;
+  z_tag?: string;
+  config?: string;
+  instrument?: string;
+  ion?: string;
+  integral_field?: string;
+  max_bytes?: number;
+  overwrite?: boolean;
+}
+
+export type TngSightlineExportFormat = 'csv' | 'json';
+
+export interface TngSpectraExportSightlinesRequest {
+  format?: TngSightlineExportFormat;
+  line_name?: string;
+  sightlines?: TngSightlineEntry[];
+  sim?: string;
+  snap?: number;
+  redshift?: number;
+  z_tag?: string;
+  config?: string;
+  instrument?: string;
+  ion?: string;
+  subhalo_pos_ckpc_h?: [number, number, number];
+  box_size_ckpc_h?: number;
+  little_h?: number;
+  max_b_kpc?: number;
+  limit?: number;
+  cutout_half_extent_kpc?: number;
+  local_path?: string;
+}
+
+export interface SightlineLineSummaryStats {
+  line_name: string;
+  n_sightlines_with_line: number;
+  ew_rest_a_median: number | null;
+  ew_rest_a_mean: number | null;
+  log10_n_cm2_median: number | null;
+  log10_n_cm2_mean: number | null;
+  v90_kms_median: number | null;
+  v90_kms_mean: number | null;
+}
+
+export interface TngSightlinesExportSummary {
+  total_sightlines: number;
+  min_b_kpc: number | null;
+  median_b_kpc: number | null;
+  max_b_kpc: number | null;
+  per_line: SightlineLineSummaryStats[];
+}
+
+export interface TngSightlinesExportJson {
+  sim: string;
+  snapshot: number | null;
+  redshift: number;
+  z_tag: string;
+  config: string;
+  matching_mode: string;
+  summary: TngSightlinesExportSummary;
+  sightlines: TngSightlineEntry[];
+}
+
+export interface TngSightlinesExportResult {
+  format: TngSightlineExportFormat;
+  filename: string;
+  contentType: string;
+  text: string;
+  json: TngSightlinesExportJson | null;
+}
+
 export interface TngLoadedSalsaEvent {
   mode: 'spectra_only' | 'cutout_and_spectra';
   payload: TngSpectrumPayload;
@@ -597,6 +694,141 @@ export async function fetchTngSpectraCache(
     headers: { Accept: 'application/json' },
   });
   return parseJsonOrThrow<TngSpectraCacheResponse>(res, 'Failed to read TNG SALSA cache');
+}
+
+export async function startTngArchiveDownload(
+  req: TngSpectraDownloadArchiveRequest,
+  apiKey?: string,
+  opts?: TngSpectraClientOptions,
+): Promise<TngArchiveDownloadJob> {
+  const base = opts?.apiBase ?? API_BASE;
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const res = await doFetch(`${base}/api/tng/spectra/download-archive`, {
+    method: 'POST',
+    headers: resolveHeaders(apiKey, true),
+    body: JSON.stringify(req),
+  });
+  return parseJsonOrThrow<TngArchiveDownloadJob>(
+    res,
+    'Failed to start TNG SALSA HDF5 archive download',
+  );
+}
+
+export async function pollTngArchiveDownload(
+  jobId: string,
+  opts?: TngSpectraClientOptions,
+): Promise<TngArchiveDownloadJob> {
+  const trimmed = jobId.trim();
+  if (!trimmed) {
+    throw new Error('Archive download job ID is required');
+  }
+  const base = opts?.apiBase ?? API_BASE;
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const res = await doFetch(
+    `${base}/api/tng/spectra/download-archive/${encodeURIComponent(trimmed)}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+  );
+  return parseJsonOrThrow<TngArchiveDownloadJob>(
+    res,
+    'Failed to poll TNG SALSA HDF5 archive download',
+  );
+}
+
+export function parseContentDispositionFilename(
+  headerValue: string | null | undefined,
+  fallback: string,
+): string {
+  if (!headerValue) return fallback;
+
+  let raw: string | undefined;
+  const quoted = headerValue.match(/filename="([^"]*)"/i);
+  if (quoted) {
+    raw = quoted[1];
+  } else {
+    const bare = headerValue.match(/filename=([^;\s]+)/i);
+    if (bare) {
+      raw = bare[1].replace(/^["']|["']$/g, '');
+    }
+  }
+  if (!raw) return fallback;
+
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+
+  // Strip directory prefixes (POSIX and Windows separators).
+  const basename = trimmed.split(/[/\\]/).pop() ?? '';
+  // Remove ASCII control characters, unsafe filesystem characters, `..` runs, and leading dots.
+  const sanitized = basename
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '');
+
+  if (!sanitized || sanitized === '.' || sanitized === '..') {
+    return fallback;
+  }
+  return sanitized;
+}
+
+export async function exportTngSightlines(
+  req: TngSpectraExportSightlinesRequest,
+  apiKey?: string,
+  opts?: TngSpectraClientOptions,
+): Promise<TngSightlinesExportResult> {
+  const format: TngSightlineExportFormat = req.format === 'json' ? 'json' : 'csv';
+  const base = opts?.apiBase ?? API_BASE;
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const res = await doFetch(`${base}/api/tng/spectra/export-sightlines`, {
+    method: 'POST',
+    headers: resolveHeaders(apiKey, true),
+    body: JSON.stringify({ ...req, format }),
+  });
+
+  if (!res.ok) {
+    let detail = `Failed to export TNG SALSA sightlines (HTTP ${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string; message?: string };
+      if (typeof body.error === 'string' && body.error.trim()) {
+        detail = body.error.trim();
+      } else if (typeof body.message === 'string' && body.message.trim()) {
+        detail = body.message.trim();
+      }
+    } catch {
+      // keep HTTP status message
+    }
+    throw new Error(detail);
+  }
+
+  const text = await res.text();
+  const simTag = (req.sim ?? 'TNG50-1').replace(/[^A-Za-z0-9_-]/g, '_');
+  const fallbackName = `tng_salsa_sightlines_${simTag}.${format}`;
+  const filename = parseContentDispositionFilename(
+    res.headers.get('content-disposition'),
+    fallbackName,
+  );
+  const contentType =
+    res.headers.get('content-type') ??
+    (format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8');
+
+  let parsedJson: TngSightlinesExportJson | null = null;
+  if (format === 'json') {
+    try {
+      parsedJson = JSON.parse(text) as TngSightlinesExportJson;
+    } catch {
+      throw new Error('Server returned invalid JSON for sightline export');
+    }
+  }
+
+  return {
+    format,
+    filename,
+    contentType,
+    text,
+    json: parsedJson,
+  };
 }
 
 // ============================================================================
@@ -952,4 +1184,63 @@ export function formatSalsaLineSummary(line: TemetConvertedLine): {
   const dv90Text = Number.isFinite(line.dv90_kms) ? `${line.dv90_kms.toFixed(0)} km/s` : 'N/A';
   const nSource = line.has_native_n ? 'SALSA native N' : 'AOD integral';
   return { ionLabel, logNText, ewText, dv90Text, nSource };
+}
+
+function formatArchiveBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export interface ArchiveProgressDisplay {
+  statusLabel: string;
+  bytesText: string;
+  percent: number | null;
+  summaryText: string;
+  isTerminal: boolean;
+}
+
+/**
+ * Format a `TngArchiveDownloadJob` snapshot into concise, dot-free UI progress text.
+ */
+export function formatArchiveProgress(job: TngArchiveDownloadJob): ArchiveProgressDisplay {
+  const statusMap: Record<TngArchiveDownloadStatus, string> = {
+    pending: 'Pending',
+    downloading: 'Downloading',
+    completed: job.cache_hit ? 'Cached' : 'Completed',
+    failed: 'Failed',
+  };
+  const statusLabel = statusMap[job.status] ?? job.status;
+  const downloaded = Math.max(0, Number.isFinite(job.bytes_downloaded) ? job.bytes_downloaded : 0);
+  const total =
+    typeof job.total_bytes === 'number' && Number.isFinite(job.total_bytes) && job.total_bytes > 0
+      ? job.total_bytes
+      : null;
+
+  let percent: number | null = null;
+  if (job.status === 'completed') {
+    percent = 100;
+  } else if (total !== null) {
+    percent = Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)));
+  }
+
+  const bytesText =
+    total !== null
+      ? `${formatArchiveBytes(downloaded)} / ${formatArchiveBytes(total)}${percent !== null ? ` (${percent}%)` : ''}`
+      : `${formatArchiveBytes(downloaded)} downloaded`;
+
+  const summaryText =
+    job.status === 'failed'
+      ? `${statusLabel}: ${job.error?.trim() || 'Archive download failed'}`
+      : `${statusLabel} | ${bytesText}`;
+
+  return {
+    statusLabel,
+    bytesText,
+    percent,
+    summaryText,
+    isTerminal: job.status === 'completed' || job.status === 'failed',
+  };
 }

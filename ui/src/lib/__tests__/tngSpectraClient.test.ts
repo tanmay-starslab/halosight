@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildSalsaProvenanceLabel,
   buildSalsaSpectraOnlyProvenance,
+  exportTngSightlines,
   FALLBACK_SALSA_CONFIGS,
   FALLBACK_SALSA_INSTRUMENTS,
   FALLBACK_SALSA_IONS,
@@ -14,14 +15,19 @@ import {
   fetchTngSpectrum,
   filterConfigsForSimulation,
   findMatchingCgsSpectrum,
+  formatArchiveProgress,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
+  parseContentDispositionFilename,
+  pollTngArchiveDownload,
   resolveSalsaPickRequest,
   salsaPayloadToIonSpectra,
   salsaPayloadToPinnedRef,
   salsaSightlinesToHostedEntries,
   snapForSalsaRedshift,
+  startTngArchiveDownload,
   type TemetConvertedLine,
+  type TngArchiveDownloadJob,
   type TngSightlineEntry,
   type TngSpectrumPayload,
 } from '../tngSpectraClient';
@@ -424,5 +430,284 @@ describe('PR #428 must-fix guards and helpers', () => {
     assert.ok(!joined.includes('kpc'));
     assert.ok(!joined.includes('\u00b7'));
     assert.ok(!joined.includes('\u2022'));
+  });
+});
+
+function makeArchiveJob(overrides?: Partial<TngArchiveDownloadJob>): TngArchiveDownloadJob {
+  return {
+    job_id: 'tng-archive-1',
+    filename: 'abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+    sim: 'TNG50-1',
+    snapshot: 99,
+    redshift: 0.0,
+    z_tag: '0.0',
+    config: 'n1000d2-fullbox',
+    instrument: 'COS-G130M',
+    ion: 'OVI',
+    integral_field: null,
+    status: 'downloading',
+    bytes_downloaded: 12 * 1024 * 1024,
+    total_bytes: 48 * 1024 * 1024,
+    max_bytes: 2 * 1024 * 1024 * 1024,
+    cache_hit: false,
+    local_path: null,
+    error: null,
+    created_unix_s: 1700000000,
+    updated_unix_s: 1700000005,
+    ...overrides,
+  };
+}
+
+describe('Phase 4 archive download polling and sightline export helpers', () => {
+  it('starts archive download with x-tng-api-key header and polls status until completion', async () => {
+    const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
+    const responses: TngArchiveDownloadJob[] = [
+      makeArchiveJob({ status: 'pending', bytes_downloaded: 0 }),
+      makeArchiveJob({ status: 'downloading', bytes_downloaded: 24 * 1024 * 1024 }),
+      makeArchiveJob({
+        status: 'completed',
+        bytes_downloaded: 48 * 1024 * 1024,
+        local_path: '/tmp/cache/tng-spectra/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+      }),
+    ];
+    let idx = 0;
+
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ url, method, headers, body: typeof init?.body === 'string' ? init.body : undefined });
+      const payload = responses[idx++];
+      return new Response(JSON.stringify(payload), {
+        status: idx === 1 ? 202 : 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const started = await startTngArchiveDownload(
+      { sim: 'TNG50-1', snap: 99, config: 'n1000d2-fullbox', instrument: 'COS-G130M', ion: 'OVI' },
+      'phase4-secret-key',
+      { apiBase: 'http://127.0.0.1:19148', fetchImpl: mockFetch },
+    );
+    assert.equal(started.job_id, 'tng-archive-1');
+    assert.equal(started.status, 'pending');
+
+    const mid = await pollTngArchiveDownload(started.job_id, {
+      apiBase: 'http://127.0.0.1:19148',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(mid.status, 'downloading');
+    assert.equal(mid.bytes_downloaded, 24 * 1024 * 1024);
+
+    const done = await pollTngArchiveDownload(started.job_id, {
+      apiBase: 'http://127.0.0.1:19148',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(done.status, 'completed');
+    assert.ok(done.local_path?.endsWith('.hdf5'));
+
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].url, 'http://127.0.0.1:19148/api/tng/spectra/download-archive');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].headers['x-tng-api-key'], 'phase4-secret-key');
+    assert.equal(calls[1].url, 'http://127.0.0.1:19148/api/tng/spectra/download-archive/tng-archive-1');
+    assert.equal(calls[1].method, 'GET');
+    assert.equal(calls[1].headers['x-tng-api-key'], undefined);
+  });
+
+  it('surfaces archive download capacity / not-found errors and rejects blank job IDs', async () => {
+    const mock429: typeof fetch = (async () =>
+      new Response(JSON.stringify({ error: 'Too many concurrent TNG archive downloads in flight (2/2).' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        startTngArchiveDownload(
+          { sim: 'TNG50-1', snap: 99, ion: 'OVI' },
+          'k',
+          { apiBase: 'http://127.0.0.1:19148', fetchImpl: mock429 },
+        ),
+      /Too many concurrent TNG archive downloads/,
+    );
+
+    const mock404: typeof fetch = (async () =>
+      new Response(JSON.stringify({ error: 'Archive download job `missing` not found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        pollTngArchiveDownload('missing', {
+          apiBase: 'http://127.0.0.1:19148',
+          fetchImpl: mock404,
+        }),
+      /not found/,
+    );
+
+    await assert.rejects(() => pollTngArchiveDownload('   '), /job ID is required/i);
+  });
+
+  it('formats archive progress cleanly across states without dot separators', () => {
+    const dl = formatArchiveProgress(makeArchiveJob({ status: 'downloading', bytes_downloaded: 12 * 1024 * 1024, total_bytes: 48 * 1024 * 1024 }));
+    assert.equal(dl.statusLabel, 'Downloading');
+    assert.equal(dl.percent, 25);
+    assert.equal(dl.isTerminal, false);
+    assert.equal(dl.bytesText, '12.0 MB / 48.0 MB (25%)');
+    assert.ok(!dl.summaryText.includes('\u00b7'));
+    assert.ok(!dl.summaryText.includes('\u2022'));
+
+    const unknownTotal = formatArchiveProgress(makeArchiveJob({ status: 'downloading', bytes_downloaded: 5 * 1024 * 1024, total_bytes: null }));
+    assert.equal(unknownTotal.percent, null);
+    assert.equal(unknownTotal.bytesText, '5.0 MB downloaded');
+
+    const cached = formatArchiveProgress(makeArchiveJob({ status: 'completed', cache_hit: true, bytes_downloaded: 48 * 1024 * 1024 }));
+    assert.equal(cached.statusLabel, 'Cached');
+    assert.equal(cached.percent, 100);
+    assert.equal(cached.isTerminal, true);
+
+    const failed = formatArchiveProgress(makeArchiveJob({ status: 'failed', error: 'Upstream 502' }));
+    assert.equal(failed.statusLabel, 'Failed');
+    assert.equal(failed.isTerminal, true);
+    assert.match(failed.summaryText, /Upstream 502/);
+  });
+
+  it('sanitizes Content-Disposition filenames and falls back on empty or unsafe values', () => {
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="tng_salsa_sightlines_TNG50-1_z0.0.csv"', 'fallback.csv'),
+      'tng_salsa_sightlines_TNG50-1_z0.0.csv',
+    );
+    assert.equal(parseContentDispositionFilename(null, 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename=""', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="   "', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="../../etc/passwd"', 'fallback.csv'), 'passwd');
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="dir\\evil\r\n.csv"', 'fallback.csv'),
+      'evil.csv',
+    );
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename=".hidden.csv"', 'fallback.csv'),
+      'hidden.csv',
+    );
+    assert.equal(parseContentDispositionFilename('attachment; filename=".."', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="..."', 'fallback.csv'), 'fallback.csv');
+    assert.equal(parseContentDispositionFilename('attachment; filename="dir/"', 'fallback.csv'), 'fallback.csv');
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="bad<>:|?*.csv"', 'fallback.csv'),
+      'bad.csv',
+    );
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="<>:|?*"', 'fallback.csv'),
+      'fallback.csv',
+    );
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="foo..bar.csv"', 'fallback.csv'),
+      'foo.bar.csv',
+    );
+  });
+
+  it('exports sightlines as CSV and JSON with Content-Disposition filename parsing and error handling', async () => {
+    assert.equal(
+      parseContentDispositionFilename('attachment; filename="tng_salsa_sightlines_TNG50-1_z0.0.csv"', 'fallback.csv'),
+      'tng_salsa_sightlines_TNG50-1_z0.0.csv',
+    );
+    assert.equal(parseContentDispositionFilename(null, 'fallback.csv'), 'fallback.csv');
+
+    const sightlines = makeSampleSightlines();
+    const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
+
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'POST';
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const bodyStr = typeof init?.body === 'string' ? init.body : undefined;
+      calls.push({ url, method, headers, body: bodyStr });
+      const parsed = bodyStr ? (JSON.parse(bodyStr) as { format?: string }) : {};
+      if (parsed.format === 'json') {
+        const jsonDoc = {
+          sim: 'TNG50-1',
+          snapshot: 99,
+          redshift: 0.0,
+          z_tag: '0.0',
+          config: 'n1000d2-fullbox',
+          matching_mode: 'provided',
+          summary: {
+            total_sightlines: 1,
+            min_b_kpc: 48.2,
+            median_b_kpc: 48.2,
+            max_b_kpc: 48.2,
+            per_line: [
+              {
+                line_name: 'OVI_1031',
+                n_sightlines_with_line: 1,
+                ew_rest_a_median: 0.145,
+                ew_rest_a_mean: 0.145,
+                log10_n_cm2_median: 14.32,
+                log10_n_cm2_mean: 14.32,
+                v90_kms_median: 84.5,
+                v90_kms_mean: 84.5,
+              },
+            ],
+          },
+          sightlines,
+        };
+        return new Response(JSON.stringify(jsonDoc), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="tng_salsa_sightlines_TNG50-1_z0.0.json"',
+          },
+        });
+      }
+      return new Response('ray_index,b_kpc,azimuth_deg\n42,48.2,132.5\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="tng_salsa_sightlines_TNG50-1_z0.0.csv"',
+        },
+      });
+    }) as typeof fetch;
+
+    const csvRes = await exportTngSightlines(
+      { format: 'csv', sim: 'TNG50-1', snap: 99, sightlines },
+      'export-secret-key',
+      { apiBase: 'http://127.0.0.1:19148', fetchImpl: mockFetch },
+    );
+    assert.equal(csvRes.format, 'csv');
+    assert.equal(csvRes.filename, 'tng_salsa_sightlines_TNG50-1_z0.0.csv');
+    assert.equal(csvRes.json, null);
+    assert.ok(csvRes.text.includes('ray_index,b_kpc,azimuth_deg'));
+
+    const jsonRes = await exportTngSightlines(
+      { format: 'json', sim: 'TNG50-1', snap: 99, sightlines },
+      'export-secret-key',
+      { apiBase: 'http://127.0.0.1:19148', fetchImpl: mockFetch },
+    );
+    assert.equal(jsonRes.format, 'json');
+    assert.equal(jsonRes.filename, 'tng_salsa_sightlines_TNG50-1_z0.0.json');
+    assert.equal(jsonRes.json?.summary.total_sightlines, 1);
+    assert.equal(jsonRes.json?.sightlines[0].ray_index, 42);
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, 'http://127.0.0.1:19148/api/tng/spectra/export-sightlines');
+    assert.equal(calls[0].headers['x-tng-api-key'], 'export-secret-key');
+
+    const mockErr: typeof fetch = (async () =>
+      new Response(JSON.stringify({ error: 'Provide either `sightlines` or (`sim` and `subhalo_pos_ckpc_h`) to export' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        exportTngSightlines(
+          { format: 'csv', sim: 'TNG50-1' },
+          '',
+          { apiBase: 'http://127.0.0.1:19148', fetchImpl: mockErr },
+        ),
+      /Provide either `sightlines`/,
+    );
   });
 });
