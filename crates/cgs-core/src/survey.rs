@@ -265,60 +265,11 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
     }
 
     let n = snapshot.len();
-    let mut min_c = [f64::INFINITY; 3];
-    let mut max_c = [f64::NEG_INFINITY; 3];
-    let mut w_sum = 0.0_f64;
-    let mut centroid = [0.0_f64; 3];
     let stride = (n / 65_536).max(1);
-
-    let mut i = 0;
-    while i < n {
-        let x = snapshot.x_kpc[i] as f64;
-        let y = snapshot.y_kpc[i] as f64;
-        let z = snapshot.z_kpc[i] as f64;
-        if x.is_finite() && y.is_finite() && z.is_finite() {
-            min_c[0] = min_c[0].min(x);
-            min_c[1] = min_c[1].min(y);
-            min_c[2] = min_c[2].min(z);
-            max_c[0] = max_c[0].max(x);
-            max_c[1] = max_c[1].max(y);
-            max_c[2] = max_c[2].max(z);
-            let w = (snapshot.mass_msun[i] as f64).max(1.0e-6);
-            centroid[0] += w * x;
-            centroid[1] += w * y;
-            centroid[2] += w * z;
-            w_sum += w;
-        }
-        i += stride;
-    }
-
-    if w_sum > 0.0 {
-        centroid[0] /= w_sum;
-        centroid[1] /= w_sum;
-        centroid[2] /= w_sum;
-    }
-
-    let in_bbox = |p: [f64; 3]| -> bool {
-        p.iter().all(|v| v.is_finite())
-            && (0..3).all(|k| {
-                let pad = ((max_c[k] - min_c[k]).abs() * 0.05).max(1.0);
-                p[k] >= min_c[k] - pad && p[k] <= max_c[k] + pad
-            })
-    };
-
-    // HDF5 bridge snapshots center coordinates around [0, 0, 0] while keeping the cosmological
-    // box center in `meta.center_kpc`; honor `meta.center_kpc` only when it lies inside the
-    // snapshot's actual coordinate bounding box.
-    let center = if in_bbox(snapshot.meta.center_kpc) {
-        snapshot.meta.center_kpc
-    } else if in_bbox([0.0, 0.0, 0.0]) {
-        [0.0, 0.0, 0.0]
-    } else {
-        centroid
-    };
+    let center = snapshot.effective_center_kpc();
 
     let mut r_max = 0.0_f64;
-    i = 0;
+    let mut i = 0;
     while i < n {
         let dx = snapshot.x_kpc[i] as f64 - center[0];
         let dy = snapshot.y_kpc[i] as f64 - center[1];

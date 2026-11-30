@@ -369,7 +369,7 @@ pub fn project_multi_messenger_maps(
     };
     let n_maps = maps_req.len();
 
-    let center = snapshot.meta.center_kpc;
+    let center = snapshot.effective_center_kpc();
     let right = cfg.camera.right;
     let up = cfg.camera.up;
     let los = cfg.camera.los;
@@ -793,6 +793,24 @@ mod tests {
             stars: None,
             black_holes: None,
         }
+    }
+
+    #[test]
+    fn test_projection_maps_ignore_bridge_meta_center() {
+        // HDF5 bridge (CGS1) snapshots: cells centred on [0, 0, 0], meta.center_kpc in box coords.
+        let mut snap =
+            build_uniform_slab_snapshot(12, 12, 6, 100.0, 50.0, 1e-3, 1.16e-3, 3.5e7, 4.2, 150.0);
+        let cfg = ProjectionConfig {
+            maps: vec![ProjectionMapKind::FrbDm],
+            size: 32,
+            half_extent_kpc: 100.0,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+        };
+        let local = project_multi_messenger_maps(&snap, &cfg);
+        snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
+        let bridged = project_multi_messenger_maps(&snap, &cfg);
+        assert!(local.maps[0].values.iter().any(|v| *v > 0.0));
+        assert_eq!(local.maps[0].values, bridged.maps[0].values);
     }
 
     #[test]

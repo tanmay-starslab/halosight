@@ -50,6 +50,8 @@ pub struct SpatialIndex {
     pub max_hsml_kpc: f32,
     pub num_cells: usize,
     pub build_ms: f64,
+    /// `GasSnapshot::effective_center_kpc()` resolved once at build, reused by every ray.
+    pub center_kpc: [f64; 3],
     /// Data support: cell AABB padded by each cell's `hsml_kpc` ...
     support_min: [f64; 3],
     support_max: [f64; 3],
@@ -114,6 +116,7 @@ impl SpatialIndex {
             support_max,
             support_center,
             support_radius,
+            center_kpc: snapshot.effective_center_kpc(),
         }
     }
 
@@ -539,7 +542,7 @@ impl SpatialIndex {
         };
 
         // Closest approach along the ray to the snapshot halo center
-        let center = snapshot.meta.center_kpc;
+        let center = self.center_kpc;
         let s_ca_raw = (center[0] - spec.origin_kpc[0]) * dir[0]
             + (center[1] - spec.origin_kpc[1]) * dir[1]
             + (center[2] - spec.origin_kpc[2]) * dir[2];
@@ -989,6 +992,41 @@ mod tests {
         assert!(
             (20.0..=28.0).contains(&covered),
             "covered path {covered} kpc, expected ~24"
+        );
+    }
+
+    #[test]
+    fn test_los_profile_closest_approach_with_bridge_meta_center() {
+        // HDF5 bridge (CGS1) snapshots: cells centred on [0, 0, 0], meta.center_kpc in box coords.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(20_000, 11);
+        snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
+        let index = SpatialIndex::build(&snap);
+        let ray = RaySpec {
+            origin_kpc: [0.0, 0.0, -220.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 440.0,
+            step_kpc: None,
+            num_samples: Some(512),
+            redshift: Some(0.0),
+        };
+        let res = index.cast_ray(&snap, &ray);
+        assert!(!res.los_profile.is_empty());
+        // s = 0 is the closest approach to the halo centre, i.e. z = 0 on this ray.
+        for s in &res.los_profile {
+            assert!(
+                s.s_kpc.abs() <= 221.0,
+                "LOS s_kpc {} outside the ray",
+                s.s_kpc
+            );
+        }
+        let s_min = res
+            .los_profile
+            .iter()
+            .map(|s| s.s_kpc.abs())
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            s_min < 20.0,
+            "no LOS sample near closest approach, min |s| = {s_min}"
         );
     }
 

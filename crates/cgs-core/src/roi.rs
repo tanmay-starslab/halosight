@@ -514,7 +514,7 @@ pub fn compute_bundle_summary(
     }
 }
 
-/// Extract all 3D gas cells inside `roi` from a [`GasSnapshot`] (relative to `meta.center_kpc`)
+/// Extract all 3D gas cells inside `roi` from a [`GasSnapshot`] (relative to its effective centre)
 /// and compute log-binned distributions for `log n_H`, `log T`, and `log Z/Z_sun`.
 pub fn extract_roi_3d_histogram_from_snapshot(
     snapshot: &GasSnapshot,
@@ -523,9 +523,7 @@ pub fn extract_roi_3d_histogram_from_snapshot(
 ) -> RoiHistogramResult {
     let b = roi.normalized();
     let half = 0.5 * snapshot.meta.box_size_kpc.max(1e-3);
-    let cx = snapshot.meta.center_kpc[0];
-    let cy = snapshot.meta.center_kpc[1];
-    let cz = snapshot.meta.center_kpc[2];
+    let [cx, cy, cz] = snapshot.effective_center_kpc();
 
     let z_lo = cz - half + b.depth_start_frac * (2.0 * half);
     let z_hi = cz - half + b.depth_end_frac * (2.0 * half);
@@ -583,9 +581,7 @@ pub fn cast_ion_bundle_from_snapshot(
 
     let box_size = snapshot.meta.box_size_kpc.max(1e-3);
     let half = 0.5 * box_size;
-    let cx = snapshot.meta.center_kpc[0];
-    let cy = snapshot.meta.center_kpc[1];
-    let cz = snapshot.meta.center_kpc[2];
+    let [cx, cy, cz] = snapshot.effective_center_kpc();
 
     let z_start = cz - half + b.depth_start_frac * box_size;
     let z_len = ((b.depth_end_frac - b.depth_start_frac) * box_size).max(1e-3);
@@ -962,5 +958,21 @@ mod tests {
             v_trough < -40.0 && v_trough > -120.0,
             "expected CIV trough near -80 km/s (toward observer), got {v_trough} km/s"
         );
+
+        // HDF5 bridge (CGS1) snapshots keep cells near the origin but store the cosmological
+        // box coordinate in meta.center_kpc; ROI and bundle must still land on the cells.
+        let mut bridged = snapshot.clone();
+        bridged.meta.center_kpc = [31395.65, 39069.73, 35321.87];
+        let hist_b = extract_roi_3d_histogram_from_snapshot(&bridged, &roi, 16);
+        assert_eq!(hist_b.sample_count, 64);
+        let bundle_b =
+            cast_ion_bundle_from_snapshot(&bridged, &index, &roi, 3, IonId::CIV, 13.0, &cfg);
+        assert_eq!(bundle_b.ray_log_ns.len(), bundle.ray_log_ns.len());
+        for (a, b) in bundle.ray_log_ns.iter().zip(&bundle_b.ray_log_ns) {
+            assert!(
+                (a - b).abs() < 1e-9,
+                "bridged bundle log N {b} != recentred {a}"
+            );
+        }
     }
 }

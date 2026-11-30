@@ -43,7 +43,7 @@ fn calibrate_synthetic_cell_volumes(snap: &mut GasSnapshot) {
     if n == 0 {
         return;
     }
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let mut radii = Vec::with_capacity(n);
     let mut r_max = 0.0_f64;
     for i in 0..n {
@@ -659,7 +659,7 @@ pub async fn xray_microcalorimeter_handler(
         let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
 
         // Exact SALSA Voronoi sightline through the beam center for multi-messenger readouts
-        let center = snap.meta.center_kpc;
+        let center = snap.effective_center_kpc();
         let ray_origin = [
             center[0] + x_kpc * camera.right[0] + y_kpc * camera.up[0] - half_extent * camera.los[0],
             center[1] + x_kpc * camera.right[1] + y_kpc * camera.up[1] - half_extent * camera.los[1],

@@ -1354,66 +1354,6 @@ struct ProjectedBundle {
     valid_mask: Vec<bool>,
 }
 
-/// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
-/// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
-/// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
-/// only when it lies inside the cell bounding box.
-fn resolve_snapshot_center(snap: &GasSnapshot) -> [f64; 3] {
-    let n = snap.len();
-    if n == 0 {
-        return snap.meta.center_kpc;
-    }
-    let stride = (n / 4096).max(1);
-    let mut min_c = [f64::INFINITY; 3];
-    let mut max_c = [f64::NEG_INFINITY; 3];
-    let mut sum_c = [0.0_f64; 3];
-    let mut count = 0usize;
-
-    let mut i = 0usize;
-    while i < n {
-        let p = [
-            snap.x_kpc[i] as f64,
-            snap.y_kpc[i] as f64,
-            snap.z_kpc[i] as f64,
-        ];
-        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-            for k in 0..3 {
-                if p[k] < min_c[k] {
-                    min_c[k] = p[k];
-                }
-                if p[k] > max_c[k] {
-                    max_c[k] = p[k];
-                }
-                sum_c[k] += p[k];
-            }
-            count += 1;
-        }
-        i += stride;
-    }
-    if count == 0 {
-        return [0.0, 0.0, 0.0];
-    }
-
-    let in_bbox = |p: [f64; 3]| -> bool {
-        p.iter().all(|v| v.is_finite())
-            && (0..3).all(|k| {
-                let pad = ((max_c[k] - min_c[k]).abs() * 0.05).max(1.0);
-                p[k] >= min_c[k] - pad && p[k] <= max_c[k] + pad
-            })
-    };
-
-    let c_meta = snap.meta.center_kpc;
-    let is_zero = c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
-    if is_zero || in_bbox(c_meta) {
-        c_meta
-    } else if in_bbox([0.0, 0.0, 0.0]) {
-        [0.0, 0.0, 0.0]
-    } else {
-        let inv = 1.0 / (count as f64);
-        [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv]
-    }
-}
-
 /// Project a `GasSnapshot` onto a matched `grid_size × grid_size` grid in identical
 /// `r / R_200c` (virial) or `kpc` (physical) coordinates, computing both the requested
 /// physical field map AND the 4 ion column-density maps (`H I`, `Mg II`, `C IV`, `O VI`)
@@ -1429,7 +1369,7 @@ fn project_snapshot_matched(
 ) -> ProjectedBundle {
     let n_pix = grid_size * grid_size;
     let n_cells = snap.len();
-    let center = resolve_snapshot_center(snap);
+    let center = snap.effective_center_kpc();
     let xhat = normalize3(snap.meta.xhat);
     let yhat = normalize3(snap.meta.yhat);
     let lhat = normalize3(snap.meta.lhat);
@@ -2087,7 +2027,7 @@ fn compute_ion_covering_comparison(
 /// Compute CGM halo gas mass (`0.1 < r/R_200c < 1.0`), central entropy `K_0`, and
 /// Cold/Warm/Hot phase mass fractions directly from 3D gas cells.
 fn compute_cgm_budget(snap: &GasSnapshot, r200c_kpc: f64) -> (f64, f64, f64, f64, f64) {
-    let c = resolve_snapshot_center(snap);
+    let c = snap.effective_center_kpc();
     let r200 = r200c_kpc.max(1.0);
     let mut m_cgm = 0.0_f64;
     let mut m_cool = 0.0_f64;
