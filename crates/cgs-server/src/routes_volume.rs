@@ -1088,9 +1088,15 @@ pub struct LocalVizSuperresResponse {
 /// executes all KD-tree / raytracing work on `tokio::task::spawn_blocking`.
 pub(crate) async fn local_viz_superres_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Json(req): Json<LocalVizSuperresRequest>,
 ) -> Response {
     let t_req = Instant::now();
+    // clients that accept raw bytes get the f32 plane without the 4/3 base64 inflation and JSON wrapping
+    let want_binary = req_headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/octet-stream"));
 
     let Some(mut voronoi_field) = VoronoiField::from_name(&req.field) else {
         return (
@@ -1214,7 +1220,7 @@ pub(crate) async fn local_viz_superres_handler(
     };
     let index_cache = Arc::clone(&state.voronoi_index_cache);
     let cancel_for_worker = Arc::clone(&cancel_token);
-    let render_res = tokio::task::spawn_blocking(move || -> Option<LocalVizSuperresResponse> {
+    let render_res = tokio::task::spawn_blocking(move || {
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
         }
@@ -1278,7 +1284,11 @@ pub(crate) async fn local_viz_superres_handler(
         )?;
 
         let raw_bytes = frame.to_f32_le_bytes();
-        let values_b64 = encode_base64(&raw_bytes);
+        let values_b64 = if want_binary {
+            String::new()
+        } else {
+            encode_base64(&raw_bytes)
+        };
         let vmin = if frame.vmin.is_finite() {
             frame.vmin
         } else {
@@ -1300,7 +1310,7 @@ pub(crate) async fn local_viz_superres_handler(
             vmax
         };
 
-        Some(LocalVizSuperresResponse {
+        let payload = LocalVizSuperresResponse {
             width: frame.width,
             height: frame.height,
             stride: frame.stride,
@@ -1313,12 +1323,13 @@ pub(crate) async fn local_viz_superres_handler(
             seq,
             field: frame.field.canonical_name().to_string(),
             values_b64,
-        })
+        };
+        Some((payload, raw_bytes))
     })
     .await;
 
     match render_res {
-        Ok(Some(payload)) => {
+        Ok(Some((payload, raw_bytes))) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             let _ = HeaderValue::from_str(&payload.width.to_string())
@@ -1335,6 +1346,19 @@ pub(crate) async fn local_viz_superres_handler(
                 .map(|v| headers.insert("x-cgs-max", v));
             let _ = HeaderValue::from_str(&payload.seq.to_string())
                 .map(|v| headers.insert("x-cgs-seq", v));
+            if want_binary {
+                let _ = HeaderValue::from_str(&payload.sigma_clip_vmin.to_string())
+                    .map(|v| headers.insert("x-cgs-sigma-min", v));
+                let _ = HeaderValue::from_str(&payload.sigma_clip_vmax.to_string())
+                    .map(|v| headers.insert("x-cgs-sigma-max", v));
+                let _ =
+                    HeaderValue::from_str(&payload.field).map(|v| headers.insert("x-cgs-field", v));
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                return (StatusCode::OK, headers, raw_bytes).into_response();
+            }
             (StatusCode::OK, headers, Json(payload)).into_response()
         }
         Ok(None) => (
