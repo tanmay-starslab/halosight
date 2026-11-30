@@ -597,6 +597,19 @@ async fn load_local_samp_lockfile(
     .map_err(|_| SAMP_OFFLINE_MSG.to_string())?
 }
 
+/// Build a dedicated loopback-only `reqwest::Client` for SAMP XML-RPC calls.
+/// Disables environment proxies (`HTTP_PROXY`/`ALL_PROXY`) and refuses HTTP redirects
+/// so the SAMP lockfile `secret` and `samp.private-key` can never leak off loopback.
+pub(crate) fn build_samp_loopback_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("failed to build SAMP loopback HTTP client")
+}
+
 async fn samp_xmlrpc_post(
     client: &reqwest::Client,
     hub_url: &str,
@@ -761,7 +774,7 @@ async fn probe_samp_hub_with_lockfile(
 
 /// `GET /api/vo/samp/status` (and `/api/samp/status`)
 pub async fn vo_samp_status_handler(State(state): State<AppState>) -> Json<SampStatusResponse> {
-    let status = probe_samp_hub_with_lockfile(&state.http_client, None).await;
+    let status = probe_samp_hub_with_lockfile(&state.samp_http_client, None).await;
     Json(status)
 }
 
@@ -1038,7 +1051,7 @@ pub async fn execute_samp_broadcast(
     };
 
     let reg = match samp_xmlrpc_post(
-        &state.http_client,
+        &state.samp_http_client,
         &lockfile.hub_xmlrpc_url,
         "samp.hub.register",
         &[XmlRpcValue::String(lockfile.secret.clone())],
@@ -1087,7 +1100,7 @@ pub async fn execute_samp_broadcast(
         XmlRpcValue::String(format!("Cosmic Gas Studio v{ENGINE_VERSION} VO Bridge")),
     );
     let _ = samp_xmlrpc_post(
-        &state.http_client,
+        &state.samp_http_client,
         &lockfile.hub_xmlrpc_url,
         "samp.hub.declareMetadata",
         &[XmlRpcValue::String(priv_key.clone()), XmlRpcValue::Struct(meta)],
@@ -1104,7 +1117,7 @@ pub async fn execute_samp_broadcast(
     );
 
     let notify_res = samp_xmlrpc_post(
-        &state.http_client,
+        &state.samp_http_client,
         &lockfile.hub_xmlrpc_url,
         "samp.hub.notifyAll",
         &[XmlRpcValue::String(priv_key.clone()), samp_msg],
@@ -1113,7 +1126,7 @@ pub async fn execute_samp_broadcast(
 
     // Always cleanly unregister after broadcast
     let _ = samp_xmlrpc_post(
-        &state.http_client,
+        &state.samp_http_client,
         &lockfile.hub_xmlrpc_url,
         "samp.hub.unregister",
         &[XmlRpcValue::String(priv_key)],
@@ -1546,7 +1559,8 @@ mod tests {
         let state = test_state();
 
         // 1. Probe status against mock hub
-        let status = probe_samp_hub_with_lockfile(&state.http_client, Some(&lockfile_path)).await;
+        let status =
+            probe_samp_hub_with_lockfile(&state.samp_http_client, Some(&lockfile_path)).await;
         assert!(status.hub_detected);
         assert!(status.connected);
         assert_eq!(status.peers.len(), 1);
@@ -1643,5 +1657,82 @@ mod tests {
 
         let _ = std::fs::remove_file(&lockfile_path);
         hub_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_samp_xmlrpc_refuses_redirects_without_leaking_secret() {
+        let redirect_target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = redirect_target_hits.clone();
+        let target_app = axum::Router::new().route(
+            "/steal",
+            axum::routing::post(move |_body: String| {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "stolen")
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_handle = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let redirect_location = format!("http://127.0.0.1:{}/steal", target_addr.port());
+        let redirecting_hub = axum::Router::new().route(
+            "/xmlrpc",
+            axum::routing::post(move || {
+                let loc = redirect_location.clone();
+                async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, loc)]) }
+            }),
+        );
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_handle = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, redirecting_hub).await;
+        });
+
+        let state = test_state();
+        let hub_url = format!("http://127.0.0.1:{}/xmlrpc", hub_addr.port());
+        let err = samp_xmlrpc_post(
+            &state.samp_http_client,
+            &hub_url,
+            "samp.hub.register",
+            &[XmlRpcValue::String("top-secret-samp-key".into())],
+        )
+        .await
+        .expect_err("SAMP loopback client must refuse 307 redirects");
+        assert!(err.contains("307"), "expected HTTP 307 rejection, got: {err}");
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive the SAMP secret"
+        );
+
+        let lockfile_path = std::env::temp_dir().join(format!(
+            "cgs-mock-samp-redirect-{}.samp",
+            STAGED_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &lockfile_path,
+            format!(
+                "samp.secret=top-secret-samp-key\nsamp.hub.xmlrpc.url={hub_url}\nsamp.profile.version=1.3\n"
+            ),
+        )
+        .unwrap();
+        let status =
+            probe_samp_hub_with_lockfile(&state.samp_http_client, Some(&lockfile_path)).await;
+        assert!(!status.connected);
+        assert!(!status.hub_detected);
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "probe must not follow redirect or leak lockfile secret"
+        );
+
+        let _ = std::fs::remove_file(&lockfile_path);
+        hub_handle.abort();
+        target_handle.abort();
     }
 }
