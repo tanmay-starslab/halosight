@@ -3466,114 +3466,120 @@ pub async fn tng_search_handler(
         .filter_map(|f| lookup_search_field(f.field.trim()).map(|s| s.key))
         .collect();
 
-    let cache_root = state.cache.root();
-    let mut rows = Vec::with_capacity(raw_results.len());
-    for item in raw_results {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = json_u64(obj, "id") else {
-            continue;
-        };
-        let dir = subhalo_cache_dir(cache_root, sim_info.name, snap, id);
-        let cutout = dir.join("cutout.hdf5");
-        let cached = cutout.is_file()
-            && std::fs::metadata(&cutout)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-
-        let cached_meta: Option<TngSubhaloMeta> = if cached {
-            std::fs::read(dir.join("meta.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-        } else {
-            None
-        };
-        let cached_preset = if cached {
-            infer_cached_preset(
-                sim_info.name,
-                cached_meta.as_ref(),
-                inspect_hdf5_part_types(&cutout),
-            )
-            .0
-        } else {
-            None
-        };
-
-        let log_mstar = json_f64(obj, "log_mstar")
-            .or_else(|| json_f64(obj, "mass_stars").and_then(tng_mass_to_log_msun))
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mstar));
-        let mass_log_msun = json_f64(obj, "mass_log_msun")
-            .or_else(|| json_f64(obj, "mass").and_then(tng_mass_to_log_msun))
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mtot));
-        let sfr = json_f64(obj, "sfr").or_else(|| cached_meta.as_ref().and_then(|m| m.sfr));
-        let log_mbh = json_f64(obj, "log_mbh")
-            .or_else(|| json_f64(obj, "mass_bhs").and_then(tng_mass_to_log_msun))
-            .or_else(|| json_f64(obj, "bhmass").and_then(tng_mass_to_log_msun))
-            .or_else(|| json_f64(obj, "mass_bh").and_then(tng_mass_to_log_msun))
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mbh));
-        let mass_gas_tng = json_f64(obj, "mass_gas");
-        let mass_gas = mass_gas_tng.and_then(tng_mass_to_msun);
-        let log_mgas = json_f64(obj, "log_mgas")
-            .or_else(|| mass_gas_tng.and_then(tng_mass_to_log_msun))
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mgas));
-        let halfmassrad_stars = json_f64(obj, "halfmassrad_stars")
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.halfmassrad_stars_ckpc_h));
-        let vmax = json_f64(obj, "vmax");
-        let veldisp = json_f64(obj, "veldisp");
-        let gasmetallicity = json_f64(obj, "gasmetallicity");
-        let starmetallicity = json_f64(obj, "starmetallicity");
-        let len_gas = json_u64(obj, "len_gas")
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.len_gas));
-        let len_stars = json_u64(obj, "len_stars")
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.len_stars));
-        let primary_flag = json_bool(obj, "primary_flag")
-            .or_else(|| cached_meta.as_ref().and_then(|m| m.primary_flag));
-        let grnr = json_u64(obj, "grnr");
-
-        // Collect values for any filtered fields (or extra allowlisted fields present in the row)
-        let mut extra_fields = BTreeMap::<String, Value>::new();
-        for spec in TNG_SEARCH_FIELDS {
-            let is_requested = requested_filter_keys.contains(&spec.key);
-            if !obj.contains_key(spec.key) && !is_requested {
+    let cache_root = state.cache.root().to_path_buf();
+    let sim_name = sim_info.name;
+    let rows = tokio::task::spawn_blocking(move || {
+        let mut rows = Vec::with_capacity(raw_results.len());
+        for item in raw_results {
+            let Some(obj) = item.as_object() else {
                 continue;
-            }
-            if let Some(raw_val) = obj.get(spec.key) {
-                if spec.value_kind == "log_mass" {
-                    if let Some(log_v) = raw_val.as_f64().and_then(tng_mass_to_log_msun) {
-                        extra_fields.insert(spec.key.to_string(), serde_json::json!(log_v));
+            };
+            let Some(id) = json_u64(obj, "id") else {
+                continue;
+            };
+            let dir = subhalo_cache_dir(&cache_root, sim_name, snap, id);
+            let cutout = dir.join("cutout.hdf5");
+            let cached = cutout.is_file()
+                && std::fs::metadata(&cutout)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+
+            let cached_meta: Option<TngSubhaloMeta> = if cached {
+                std::fs::read(dir.join("meta.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+            } else {
+                None
+            };
+            let cached_preset = if cached {
+                infer_cached_preset(
+                    sim_name,
+                    cached_meta.as_ref(),
+                    inspect_hdf5_part_types(&cutout),
+                )
+                .0
+            } else {
+                None
+            };
+
+            let log_mstar = json_f64(obj, "log_mstar")
+                .or_else(|| json_f64(obj, "mass_stars").and_then(tng_mass_to_log_msun))
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mstar));
+            let mass_log_msun = json_f64(obj, "mass_log_msun")
+                .or_else(|| json_f64(obj, "mass").and_then(tng_mass_to_log_msun))
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mtot));
+            let sfr = json_f64(obj, "sfr").or_else(|| cached_meta.as_ref().and_then(|m| m.sfr));
+            let log_mbh = json_f64(obj, "log_mbh")
+                .or_else(|| json_f64(obj, "mass_bhs").and_then(tng_mass_to_log_msun))
+                .or_else(|| json_f64(obj, "bhmass").and_then(tng_mass_to_log_msun))
+                .or_else(|| json_f64(obj, "mass_bh").and_then(tng_mass_to_log_msun))
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mbh));
+            let mass_gas_tng = json_f64(obj, "mass_gas");
+            let mass_gas = mass_gas_tng.and_then(tng_mass_to_msun);
+            let log_mgas = json_f64(obj, "log_mgas")
+                .or_else(|| mass_gas_tng.and_then(tng_mass_to_log_msun))
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mgas));
+            let halfmassrad_stars = json_f64(obj, "halfmassrad_stars")
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.halfmassrad_stars_ckpc_h));
+            let vmax = json_f64(obj, "vmax");
+            let veldisp = json_f64(obj, "veldisp");
+            let gasmetallicity = json_f64(obj, "gasmetallicity");
+            let starmetallicity = json_f64(obj, "starmetallicity");
+            let len_gas = json_u64(obj, "len_gas")
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.len_gas));
+            let len_stars = json_u64(obj, "len_stars")
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.len_stars));
+            let primary_flag = json_bool(obj, "primary_flag")
+                .or_else(|| cached_meta.as_ref().and_then(|m| m.primary_flag));
+            let grnr = json_u64(obj, "grnr");
+
+            // Collect values for any filtered fields (or extra allowlisted fields present in the row)
+            let mut extra_fields = BTreeMap::<String, Value>::new();
+            for spec in TNG_SEARCH_FIELDS {
+                let is_requested = requested_filter_keys.contains(&spec.key);
+                if !obj.contains_key(spec.key) && !is_requested {
+                    continue;
+                }
+                if let Some(raw_val) = obj.get(spec.key) {
+                    if spec.value_kind == "log_mass" {
+                        if let Some(log_v) = raw_val.as_f64().and_then(tng_mass_to_log_msun) {
+                            extra_fields.insert(spec.key.to_string(), serde_json::json!(log_v));
+                        }
+                    } else if !raw_val.is_null() {
+                        extra_fields.insert(spec.key.to_string(), raw_val.clone());
                     }
-                } else if !raw_val.is_null() {
-                    extra_fields.insert(spec.key.to_string(), raw_val.clone());
                 }
             }
-        }
 
-        rows.push(TngSearchRow {
-            id,
-            sim: sim_info.name.to_string(),
-            snap,
-            log_mstar,
-            log_mtot: mass_log_msun,
-            mass_log_msun,
-            sfr,
-            log_mbh,
-            mass_gas,
-            log_mgas,
-            halfmassrad_stars,
-            vmax,
-            veldisp,
-            gasmetallicity,
-            starmetallicity,
-            len_gas,
-            len_stars,
-            primary_flag,
-            grnr,
-            extra_fields,
-            cached,
-            cached_preset,
-        });
-    }
+            rows.push(TngSearchRow {
+                id,
+                sim: sim_name.to_string(),
+                snap,
+                log_mstar,
+                log_mtot: mass_log_msun,
+                mass_log_msun,
+                sfr,
+                log_mbh,
+                mass_gas,
+                log_mgas,
+                halfmassrad_stars,
+                vmax,
+                veldisp,
+                gasmetallicity,
+                starmetallicity,
+                len_gas,
+                len_stars,
+                primary_flag,
+                grnr,
+                extra_fields,
+                cached,
+                cached_preset,
+            });
+        }
+        rows
+    })
+    .await
+    .unwrap_or_default();
 
     let total_count = count.max(rows.len() as u64);
     let has_prev = offset > 0;
@@ -3751,10 +3757,10 @@ async fn fetch_single_cutout_inner(
     let cutout_path = dir.join("cutout.hdf5");
     let meta_path = dir.join("meta.json");
     let mpb_path = dir.join("mpb.hdf5");
-    let has_mpb = mpb_path.is_file()
-        && std::fs::metadata(&mpb_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
+    let has_mpb = tokio::fs::metadata(&mpb_path)
+        .await
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
 
     // 1. Instant preset-aware SSD cache hit (< 5 ms offline)
     if !force_refresh {

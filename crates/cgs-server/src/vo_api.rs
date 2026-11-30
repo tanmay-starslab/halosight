@@ -581,14 +581,20 @@ fn discover_samp_lockfile_path() -> Option<PathBuf> {
     None
 }
 
-fn load_local_samp_lockfile(override_path: Option<&PathBuf>) -> Result<(PathBuf, SampLockfile), String> {
+async fn load_local_samp_lockfile(
+    override_path: Option<&PathBuf>,
+) -> Result<(PathBuf, SampLockfile), String> {
     let path = override_path
         .cloned()
         .or_else(discover_samp_lockfile_path)
         .ok_or_else(|| SAMP_OFFLINE_MSG.to_string())?;
-    let content = std::fs::read_to_string(&path).map_err(|_| SAMP_OFFLINE_MSG.to_string())?;
-    let lockfile = parse_samp_lockfile(&content)?;
-    Ok((path, lockfile))
+    tokio::task::spawn_blocking(move || {
+        let content = std::fs::read_to_string(&path).map_err(|_| SAMP_OFFLINE_MSG.to_string())?;
+        let lockfile = parse_samp_lockfile(&content)?;
+        Ok((path, lockfile))
+    })
+    .await
+    .map_err(|_| SAMP_OFFLINE_MSG.to_string())?
 }
 
 async fn samp_xmlrpc_post(
@@ -621,7 +627,7 @@ async fn probe_samp_hub_with_lockfile(
     client: &reqwest::Client,
     lockfile_override: Option<&PathBuf>,
 ) -> SampStatusResponse {
-    let (path, lockfile) = match load_local_samp_lockfile(lockfile_override) {
+    let (path, lockfile) = match load_local_samp_lockfile(lockfile_override).await {
         Ok(v) => v,
         Err(msg) => {
             return SampStatusResponse {
@@ -1015,7 +1021,7 @@ pub async fn execute_samp_broadcast(
     };
 
     // Connect to local SAMP hub, register, declareMetadata, notifyAll, and unregister cleanly
-    let (_path, lockfile) = match load_local_samp_lockfile(lockfile_override) {
+    let (_path, lockfile) = match load_local_samp_lockfile(lockfile_override).await {
         Ok(v) => v,
         Err(msg) => {
             return Ok(SampBroadcastResponse {
