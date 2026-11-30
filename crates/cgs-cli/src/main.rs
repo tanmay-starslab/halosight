@@ -80,7 +80,7 @@ enum Commands {
         /// Resolving power R (e.g. 20000 for COS/FUV, 45000 for HIRES).
         #[arg(short = 'r', long, default_value_t = 20_000.0)]
         resolving_power: f64,
-        /// Signal-to-noise ratio per pixel.
+        /// Continuum signal-to-noise ratio per resolution element (FWHM = c/R).
         #[arg(long, default_value_t = 30.0)]
         snr: f64,
         /// Run multi-component Voigt fitting.
@@ -628,7 +628,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|sp| {
                     let spec = sp.ion.spec();
                     let v = &sp.velocity_kms;
-                    let snr_pix = snr_per_pixel(snr, v[1] - v[0], cfg.resolving_power);
+                    let dv = if v.len() > 1 { (v[1] - v[0]).abs() } else { 0.0 };
+                    let snr_pix = snr_per_pixel(snr, dv, cfg.resolving_power);
                     compute_kinematics(v, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr_pix)
                 })
                 .collect();
