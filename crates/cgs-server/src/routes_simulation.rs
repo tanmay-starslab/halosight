@@ -3,12 +3,13 @@
 
 use crate::{routes_spectra::resolve_ionization_model, AppState, LoadedSnapshot};
 use axum::{
-    extract::State,
-    http::StatusCode,
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::{
+    absorbers::SpiceConfig,
     io::{
         filter_snapshot_subvolume,
         fits_loader::{load_fits_cube, FitsCube3D},
@@ -21,10 +22,14 @@ use cgs_core::{
         SimulationManifest,
     },
     frame::{solve_galaxy_frame, FrameOpts, FrameTracer, GalaxyFrame},
-    ionization::ALL_IONS,
+    ionization::{IonId, ALL_IONS},
     raycast::SpatialIndex,
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
-    survey::{cast_sightline_survey, SurveyConfig, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED},
+    survey::{
+        cast_sightline_survey, cast_survey_absorber_catalog, format_absorber_catalog_csv,
+        SurveyAbsorberCatalogConfig, SurveyConfig, DEFAULT_ABSORBER_RADIAL_BINS,
+        DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED, MAX_ABSORBER_RADIAL_BINS, MAX_SURVEY_RAYS,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -1184,6 +1189,192 @@ pub(crate) async fn simulation_cast_survey_handler(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Survey ray-cast worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct SurveyAbsorberCatalogQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SurveyAbsorberCatalogRequest {
+    #[serde(default, alias = "n_rays")]
+    pub num_rays: Option<usize>,
+    #[serde(default)]
+    pub b_min_kpc: Option<f64>,
+    #[serde(default)]
+    pub b_max_kpc: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub spice: Option<SpiceConfig>,
+    #[serde(default)]
+    pub ions: Option<Vec<String>>,
+    #[serde(default)]
+    pub radial_bins: Option<usize>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+pub(crate) async fn survey_absorber_catalog_handler(
+    State(state): State<AppState>,
+    Query(query): Query<SurveyAbsorberCatalogQuery>,
+    Json(req): Json<SurveyAbsorberCatalogRequest>,
+) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    let num_rays = req.num_rays.unwrap_or(DEFAULT_SURVEY_RAYS);
+    if num_rays == 0 || num_rays > MAX_SURVEY_RAYS {
+        return bad(format!(
+            "num_rays must be in 1..={MAX_SURVEY_RAYS}, got {num_rays}"
+        ));
+    }
+
+    let spice = req.spice.unwrap_or_default();
+    if let Err(msg) = spice.validate() {
+        return bad(msg);
+    }
+
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+
+    if let Some(v) = req.b_min_kpc {
+        if !v.is_finite() || v < 0.0 {
+            return bad(format!("b_min_kpc must be a finite non-negative number, got {v}"));
+        }
+    }
+    if let Some(v) = req.b_max_kpc {
+        if !v.is_finite() || v < 0.0 {
+            return bad(format!("b_max_kpc must be a finite non-negative number, got {v}"));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (req.b_min_kpc, req.b_max_kpc) {
+        if lo > 0.0 && hi > 0.0 && hi < lo {
+            return bad(format!(
+                "b_max_kpc ({hi}) must be >= b_min_kpc ({lo})"
+            ));
+        }
+    }
+
+    let radial_bins = req.radial_bins.unwrap_or(DEFAULT_ABSORBER_RADIAL_BINS);
+    if radial_bins == 0 || radial_bins > MAX_ABSORBER_RADIAL_BINS {
+        return bad(format!(
+            "radial_bins must be in 1..={MAX_ABSORBER_RADIAL_BINS}, got {radial_bins}"
+        ));
+    }
+
+    let ions: Vec<IonId> = match req.ions {
+        None => Vec::new(),
+        Some(raw) => {
+            if raw.is_empty() {
+                return bad("ions must not be empty when provided".to_string());
+            }
+            let mut parsed = Vec::with_capacity(raw.len());
+            for name in raw {
+                match IonId::from_name(name.trim()) {
+                    Some(ion) => {
+                        if !parsed.contains(&ion) {
+                            parsed.push(ion);
+                        }
+                    }
+                    None => return bad(format!("Unknown ion '{name}'")),
+                }
+            }
+            parsed
+        }
+    };
+
+    let fmt_raw = query
+        .format
+        .as_deref()
+        .or(req.format.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("json");
+    let as_csv = if fmt_raw.eq_ignore_ascii_case("json") {
+        false
+    } else if fmt_raw.eq_ignore_ascii_case("csv") {
+        true
+    } else {
+        return bad(format!(
+            "Unsupported format '{fmt_raw}'. Supported formats: json, csv"
+        ));
+    };
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let Some(loaded) = loaded_opt else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({
+                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
+            })),
+        )
+            .into_response();
+    };
+
+    let cfg = SurveyAbsorberCatalogConfig {
+        survey: SurveyConfig {
+            n_rays: num_rays,
+            b_min_kpc: req.b_min_kpc.unwrap_or(0.0),
+            b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
+            seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
+            ionization_model: model,
+        },
+        spice,
+        ions,
+        radial_bins,
+    };
+
+    let counters = state.counters.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let result = cast_survey_absorber_catalog(&loaded.snapshot, &loaded.index, &cfg);
+        if let Ok(mut c) = counters.write() {
+            c.total_raycasts = c.total_raycasts.saturating_add(result.n_rays as u64);
+            if result.n_rays > 0 {
+                c.last_raycast_ms = Some(result.elapsed_ms / (result.n_rays as f64));
+            }
+        }
+        if as_csv {
+            Err(format_absorber_catalog_csv(&result.catalog))
+        } else {
+            Ok(result)
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(csv)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            );
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"salsa_absorber_catalog.csv\""),
+            );
+            (StatusCode::OK, headers, csv).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Survey absorber catalog worker failed: {e}")
+            })),
         )
             .into_response(),
     }

@@ -5277,6 +5277,133 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_survey_absorber_catalog_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-salsa-cat");
+        let app = build_router(state);
+
+        let post = |uri: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // 1. Before opening a snapshot -> 412 PRECONDITION_FAILED
+        let resp_empty = app
+            .clone()
+            .oneshot(post(
+                "/api/survey/absorber-catalog",
+                serde_json::json!({ "num_rays": 16 }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 2. Open built-in synthetic CGM snapshot
+        let resp_open = app
+            .clone()
+            .oneshot(post(
+                "/api/simulation/open",
+                serde_json::json!({ "path": "demo-cgm", "max_cells": 24000 }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        // 3. Invalid num_rays (0 and > 256) and invalid spice -> 400 BAD_REQUEST
+        for bad_body in [
+            serde_json::json!({ "num_rays": 0 }),
+            serde_json::json!({ "num_rays": 257 }),
+            serde_json::json!({ "num_rays": 16, "spice": { "frac": 0.05 } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "frac": 1.5 } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "velocity_res_kms": -5.0 } }),
+            serde_json::json!({ "num_rays": 16, "spice": { "log_n_min": 30.0 } }),
+            serde_json::json!({ "num_rays": 16, "ions": [] }),
+            serde_json::json!({ "num_rays": 16, "ions": ["NotAnIon"] }),
+            serde_json::json!({ "num_rays": 16, "radial_bins": 0 }),
+            serde_json::json!({ "num_rays": 16, "radial_bins": 64 }),
+            serde_json::json!({ "num_rays": 16, "format": "xml" }),
+            serde_json::json!({ "num_rays": 16, "model": "bad-model" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(post("/api/survey/absorber-catalog", bad_body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 4. Valid JSON multi-ray survey absorber catalog
+        let req_body = serde_json::json!({
+            "num_rays": 32,
+            "b_min_kpc": 10.0,
+            "b_max_kpc": 190.0,
+            "seed": 4242,
+            "ions": ["HI", "MgII", "OVI"],
+            "radial_bins": 4,
+            "spice": { "frac": 0.8, "velocity_res_kms": 10.0 }
+        });
+        let resp_json = app
+            .clone()
+            .oneshot(post("/api/survey/absorber-catalog", req_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp_json.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp_json.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["n_rays"].as_u64().unwrap(), 32);
+        let rays = j["rays"].as_array().unwrap();
+        let catalog = j["catalog"].as_array().unwrap();
+        let summaries = j["ion_summaries"].as_array().unwrap();
+        assert_eq!(rays.len(), 32);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(catalog.len() as u64, j["n_absorbers"].as_u64().unwrap());
+        assert!(!catalog.is_empty(), "CGM survey should yield SPICE absorbers");
+
+        let row0 = &catalog[0];
+        for key in [
+            "ray_id",
+            "b_kpc",
+            "azimuth_deg",
+            "ion",
+            "log10_n_cm2",
+            "v_los_kms",
+            "sigma_v_kms",
+            "temp_k",
+            "nh_cm3",
+            "metallicity_zsun",
+            "n_cells",
+        ] {
+            assert!(row0.get(key).is_some(), "missing catalog key {key}");
+        }
+
+        // 5. Same request with ?format=csv returns valid CSV with exact header & row count
+        let resp_csv = app
+            .oneshot(post("/api/survey/absorber-catalog?format=csv", req_body))
+            .await
+            .unwrap();
+        assert_eq!(resp_csv.status(), StatusCode::OK);
+        let ct = resp_csv
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/csv"), "expected text/csv, got {ct}");
+        let csv_bytes = resp_csv.into_body().collect().await.unwrap().to_bytes();
+        let csv_text = std::str::from_utf8(&csv_bytes).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc"
+        );
+        assert_eq!(lines.len(), 1 + catalog.len());
+    }
+
+    #[tokio::test]
     async fn test_simulation_recenter_endpoint() {
         let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
         let app = build_router(state.clone());

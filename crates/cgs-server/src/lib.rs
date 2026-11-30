@@ -833,6 +833,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(routes_simulation::simulation_cast_survey_handler),
         )
         .route(
+            "/api/survey/absorber-catalog",
+            post(routes_simulation::survey_absorber_catalog_handler),
+        )
+        .route(
             "/api/simulation/recenter",
             post(routes_simulation::simulation_recenter_handler),
         )
