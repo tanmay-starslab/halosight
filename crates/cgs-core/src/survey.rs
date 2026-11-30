@@ -15,7 +15,7 @@ use crate::ionization::{
 };
 use crate::kinematics::wilson_ci68;
 use crate::raycast::{
-    absorption_path_length_dx, advance_redshift_comoving, RayCellSample, SpatialIndex,
+    absorption_path_length_dx, advance_redshift_proper, RayCellSample, SpatialIndex,
 };
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
@@ -1400,17 +1400,20 @@ pub fn cast_survey_absorber_catalog(
     }
 
     // Compute total Planck 2018 absorption path length Delta X across all survey sightlines
+    // (Bahcall & Peebles 1969, ApJ, 156, L7; Planck 2018).
+    // `covered_path_kpc` is physical (proper) path length, so redshift advances via
+    // dz / dl_prop = (1 + z) H(z) / c, giving dX / dl_prop = (H0 / c) (1 + z)^3.
+    // Sightlines that miss the gas domain (covered_path_kpc <= 0) contribute 0.0 path length.
     let z0 = z_red.max(0.0);
     let delta_x_total: f64 = rays
         .iter()
         .map(|r| {
-            let l_kpc = if r.covered_path_kpc > 0.0 {
-                r.covered_path_kpc
+            if r.covered_path_kpc.is_finite() && r.covered_path_kpc > 0.0 {
+                let z_end = advance_redshift_proper(z0, r.covered_path_kpc);
+                absorption_path_length_dx(z0, z_end)
             } else {
-                length_kpc
-            };
-            let z_end = advance_redshift_comoving(z0, l_kpc);
-            absorption_path_length_dx(z0, z_end)
+                0.0
+            }
         })
         .sum();
 
@@ -2126,5 +2129,170 @@ mod tests {
         assert!((a.p75_abs_dv_kms - 25.0).abs() < 1e-12);
         assert!((a.iqr_abs_dv_kms - 10.0).abs() < 1e-12);
         assert!((a.median_signed_dv_kms - (-10.0)).abs() < 1e-12); // median([-30, +10]) = -10
+    }
+
+    #[test]
+    fn test_survey_delta_x_and_cddf_unbiased_at_z0_z1_z2_and_missed_rays() {
+        use crate::cosmo_evolution::COSMO_H0_KMS_MPC;
+
+        const C_LIGHT_KMS: f64 = 299_792.458;
+        let h0_over_c_per_kpc = (COSMO_H0_KMS_MPC * 1.0e-3) / C_LIGHT_KMS;
+
+        let mut base_snap = GasSnapshot::generate_synthetic_cgm(16_000, 101);
+        base_snap.apply_eeos_cold_phase();
+        let index = SpatialIndex::build(&base_snap);
+
+        let cfg = SurveyAbsorberCatalogConfig {
+            survey: SurveyConfig {
+                n_rays: 24,
+                b_min_kpc: 10.0,
+                b_max_kpc: 160.0,
+                seed: DEFAULT_SURVEY_SEED,
+                ionization_model: IonizationModel::Cloudy17Fg11,
+            },
+            spice: SpiceConfig::default(),
+            ions: vec![IonId::HI],
+            radial_bins: 3,
+        };
+
+        let mut dx_per_kpc_by_z = [0.0_f64; 3];
+        let mut res_z2_opt = None;
+
+        for (idx, &z0) in [0.0_f64, 1.0, 2.0].iter().enumerate() {
+            let mut snap = base_snap.clone();
+            snap.meta.redshift = z0;
+            let res = cast_survey_absorber_catalog(&snap, &index, &cfg);
+
+            let total_covered_kpc: f64 = res
+                .rays
+                .iter()
+                .filter(|r| r.covered_path_kpc > 0.0)
+                .map(|r| r.covered_path_kpc)
+                .sum();
+            assert!(total_covered_kpc > 0.0);
+
+            // Exact midpoint analytical check: each ray has dX = (H0/c) (1 + z_mid)^3 * dl_prop
+            // to < 1e-6 relative error (Bahcall & Peebles 1969, ApJ, 156, L7; Planck 2018).
+            let expected_dx_exact_mid: f64 = res
+                .rays
+                .iter()
+                .filter(|r| r.covered_path_kpc > 0.0)
+                .map(|r| {
+                    let z_end = advance_redshift_proper(z0, r.covered_path_kpc);
+                    let z_mid = 0.5 * (z0 + z_end);
+                    h0_over_c_per_kpc * (1.0 + z_mid).powi(3) * r.covered_path_kpc
+                })
+                .sum();
+            let rel_mid = (res.delta_x_total - expected_dx_exact_mid).abs() / expected_dx_exact_mid;
+            assert!(
+                rel_mid < 1e-6,
+                "z={z0}: survey delta_x_total={:.12e} vs midpoint analytical {:.12e}, rel={rel_mid:.3e}",
+                res.delta_x_total,
+                expected_dx_exact_mid
+            );
+
+            // Leading-order (1 + z0)^3 check across finite ~400 kpc sightlines (< 1e-3)
+            let dx_per_kpc = res.delta_x_total / total_covered_kpc;
+            let expected_leading = h0_over_c_per_kpc * (1.0 + z0).powi(3);
+            let rel_lead = (dx_per_kpc - expected_leading).abs() / expected_leading;
+            assert!(
+                rel_lead < 1e-3,
+                "z={z0}: survey dX/dl_prop={dx_per_kpc:.12e} vs (H0/c)(1+z)^3={expected_leading:.12e}, rel={rel_lead:.3e}"
+            );
+
+            dx_per_kpc_by_z[idx] = dx_per_kpc;
+            if idx == 2 {
+                res_z2_opt = Some((res, total_covered_kpc));
+            }
+        }
+
+        // Verify (1 + z)^3 scaling across redshifts (8x at z=1, 27x at z=2, NOT 4x / 9x)
+        let ratio_z1 = dx_per_kpc_by_z[1] / dx_per_kpc_by_z[0];
+        let ratio_z2 = dx_per_kpc_by_z[2] / dx_per_kpc_by_z[0];
+        assert!(
+            ((ratio_z1 - 8.0) / 8.0).abs() < 1e-3,
+            "Survey dX/dl_prop z=1/z=0 ratio must be ~8.0, got {ratio_z1:.6}"
+        );
+        assert!(
+            ((ratio_z2 - 27.0) / 27.0).abs() < 1e-3,
+            "Survey dX/dl_prop z=2/z=0 ratio must be ~27.0, got {ratio_z2:.6}"
+        );
+
+        // Verify CDDF f(N, X) at z = 2.0 is unbiased and exactly normalized with proper Delta X
+        let (res_z2, l_cov_z2) = res_z2_opt.expect("z=2 survey result");
+        let hi_z2 = &res_z2.ion_summaries[0];
+        assert!(hi_z2.n_absorbers > 0, "z=2 survey must detect HI absorbers");
+        assert!(!hi_z2.cddf.is_empty());
+
+        let expected_dx_z2_approx = h0_over_c_per_kpc * 27.0 * l_cov_z2;
+        assert!(
+            ((hi_z2.delta_x_total - expected_dx_z2_approx) / expected_dx_z2_approx).abs() < 1e-3
+        );
+        let mut recovered_n = 0.0_f64;
+        for bin in &hi_z2.cddf {
+            assert!((bin.delta_x - res_z2.delta_x_total).abs() < 1e-15);
+            if bin.count > 0 {
+                let expected_f = (bin.count as f64) / (bin.delta_n_cm2 * res_z2.delta_x_total);
+                let rel_f = (bin.f_nx - expected_f).abs() / expected_f;
+                assert!(
+                    rel_f < 1e-12,
+                    "CDDF f(N, X) mismatch at z=2: got {:.6e}, expected {:.6e}",
+                    bin.f_nx,
+                    expected_f
+                );
+            }
+            recovered_n += bin.f_nx * bin.delta_n_cm2 * bin.delta_x;
+        }
+        assert!(
+            (recovered_n - hi_z2.n_absorbers as f64).abs() < 1e-10,
+            "CDDF normalization at z=2 failed: {recovered_n} vs {}",
+            hi_z2.n_absorbers
+        );
+
+        // Secondary bug regression: rays that miss the gas domain (covered_path_kpc == 0.0)
+        // must contribute 0.0 to delta_x_total (never fallback to unprobed length_kpc).
+        let mut snap_z2 = base_snap;
+        snap_z2.meta.redshift = 2.0;
+        let wide_cfg = SurveyAbsorberCatalogConfig {
+            survey: SurveyConfig {
+                n_rays: 32,
+                b_min_kpc: 50.0,
+                b_max_kpc: 2000.0, // far outside ~200 kpc CGM sphere so outer rays miss completely
+                seed: DEFAULT_SURVEY_SEED,
+                ionization_model: IonizationModel::Cloudy17Fg11,
+            },
+            spice: SpiceConfig::default(),
+            ions: vec![IonId::HI],
+            radial_bins: 3,
+        };
+        let wide_res = cast_survey_absorber_catalog(&snap_z2, &index, &wide_cfg);
+        let n_missed = wide_res
+            .rays
+            .iter()
+            .filter(|r| r.covered_path_kpc <= 0.0)
+            .count();
+        let n_hit = wide_res
+            .rays
+            .iter()
+            .filter(|r| r.covered_path_kpc > 0.0)
+            .count();
+        assert!(n_missed > 0, "wide survey must include missed rays");
+        assert!(n_hit > 0, "wide survey must include hitting rays");
+
+        let expected_hit_only_dx: f64 = wide_res
+            .rays
+            .iter()
+            .filter(|r| r.covered_path_kpc > 0.0)
+            .map(|r| {
+                let z_end = advance_redshift_proper(2.0, r.covered_path_kpc);
+                absorption_path_length_dx(2.0, z_end)
+            })
+            .sum();
+        assert!(
+            (wide_res.delta_x_total - expected_hit_only_dx).abs() < 1e-14,
+            "Missed rays polluted delta_x_total: got {:.12e}, expected hit-only {:.12e}",
+            wide_res.delta_x_total,
+            expected_hit_only_dx
+        );
     }
 }
