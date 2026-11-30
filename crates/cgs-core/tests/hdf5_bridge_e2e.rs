@@ -31,7 +31,11 @@ fn write_fixture(flavor: &str) -> Option<PathBuf> {
     ));
     let script = repo_root().join("scripts/tests/hdf5_fixture.py");
     let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
-    let status = Command::new(&python).arg(&script).arg(&out).arg(flavor).output();
+    let status = Command::new(&python)
+        .arg(&script)
+        .arg(&out)
+        .arg(flavor)
+        .output();
     match status {
         Ok(o) if o.status.success() => Some(out),
         other => {
@@ -59,7 +63,11 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
 
     assert_eq!(snap.len(), 64);
     assert_eq!(stats.cells_loaded, 64);
-    assert!(format_ok(&snap.meta.format), "{flavor}: got {:?}", snap.meta.format);
+    assert!(
+        format_ok(&snap.meta.format),
+        "{flavor}: got {:?}",
+        snap.meta.format
+    );
     assert!((snap.meta.redshift - 1.0).abs() < 1e-9);
 
     let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
@@ -75,21 +83,40 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
         let dz = snap.z_kpc[i] - snap.z_kpc[0];
         let got_d = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
         let want_d = 10.0 * (ix * ix + iy * iy + iz * iz).sqrt() * A / H;
-        assert!((got_d - want_d).abs() < 1e-4, "{flavor} cell {i}: d={got_d} want {want_d}");
+        assert!(
+            (got_d - want_d).abs() < 1e-4,
+            "{flavor} cell {i}: d={got_d} want {want_d}"
+        );
 
         let rho_cgs = 1e-6 * (1.0 + fi) * UNIT_MASS_G / UNIT_LENGTH_CM.powi(3) * H * H / A.powi(3);
         let nh = rho_cgs * X_H / M_P;
-        assert!(rel(snap.nh_cm3[i], nh) < 1e-5, "{flavor} cell {i}: nH={} want {nh}", snap.nh_cm3[i]);
+        assert!(
+            rel(snap.nh_cm3[i], nh) < 1e-5,
+            "{flavor} cell {i}: nH={} want {nh}",
+            snap.nh_cm3[i]
+        );
 
         let xe = 1.0 + 0.01 * fi;
         let mu = 4.0 / (1.0 + 3.0 * X_H + 4.0 * X_H * xe);
         let temp = (2.0 / 3.0) * 100.0 * (1.0 + fi) * 1e10 * mu * M_P / K_B;
-        assert!(rel(snap.temp_k[i], temp) < 1e-5, "{flavor} cell {i}: T={} want {temp}", snap.temp_k[i]);
+        assert!(
+            rel(snap.temp_k[i], temp) < 1e-5,
+            "{flavor} cell {i}: T={} want {temp}",
+            snap.temp_k[i]
+        );
 
         let zsun = 0.0127 * (1.0 + fi) / 64.0 / Z_SUN;
-        assert!(rel(snap.metallicity_zsun[i], zsun) < 1e-5, "{flavor} cell {i}: Z={}", snap.metallicity_zsun[i]);
+        assert!(
+            rel(snap.metallicity_zsun[i], zsun) < 1e-5,
+            "{flavor} cell {i}: Z={}",
+            snap.metallicity_zsun[i]
+        );
 
-        assert!(rel(snap.ne_cm3[i], nh * xe) < 1e-5, "{flavor} cell {i}: ne={}", snap.ne_cm3[i]);
+        assert!(
+            rel(snap.ne_cm3[i], nh * xe) < 1e-5,
+            "{flavor} cell {i}: ne={}",
+            snap.ne_cm3[i]
+        );
     }
 }
 
