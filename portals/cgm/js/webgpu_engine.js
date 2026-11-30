@@ -2,17 +2,21 @@
  * Optional WebGPU Compute-Shader 3D Volume Raymarcher & Transfer-Function Histogram Engine.
  *
  * Progressive enhancement for browsers exposing `navigator.gpu`:
- * - WGSL compute shader (`@compute @workgroup_size(8, 8)`) raymarching a 3D `r8unorm` volume
- *   texture into an `rgba16float` HDR accumulation storage texture with a 256-entry transfer-function
- *   LUT and full-screen ACES-filmic tone-mapped display blit.
+ * - WGSL compute shader (`@compute @workgroup_size(8, 8)`) raymarching either:
+ *   1. A 2-level Sparse Voxel Octree (SVO) brick-map atlas (`svoPageTable` + `svoBrickMeta` +
+ *      packed `(B+2)^3` ghost-apron `svoAtlasTex`) with O(1) empty page-table cell skipping, or
+ *   2. A dense 3D `r8unorm` volume texture with 1-level 8^3 `macroTex` empty-space skipping
+ *      (clean fallback when SVO bricks are unavailable or disabled).
  * - Live 64-bin transfer-function histogram compute pass (`@compute @workgroup_size(64)`)
- *   using workgroup/global atomics for interactive opacity-window sculpting.
+ *   using workgroup-shared `var<workgroup> localHist: array<atomic<u32>, 64>` two-stage
+ *   reduction with reusable GPU staging buffers (zero per-upload buffer allocation).
  * - Zero console errors and transparent WebGL2 fallback when `navigator.gpu` is unavailable.
  */
 
 import { macroMax } from "./raymarch.js";
 
 export const WEBGPU_HISTOGRAM_BINS = 64;
+export const SVO_EMPTY_SLOT = 0xffffffff;
 
 /**
  * Non-throwing feature probe for WebGPU availability.
@@ -25,15 +29,23 @@ export function isWebGpuAvailable() {
   }
 }
 
-const RAYMARCH_COMPUTE_WGSL = /* wgsl */ `
+export const RAYMARCH_COMPUTE_WGSL = /* wgsl */ `
 struct RayUniforms {
   camPos      : vec4<f32>,   // xyz = camera position in [-1, 1]^3 box coords, w = fovRad
   camForward  : vec4<f32>,   // xyz = forward unit vector, w = aspect
   camRight    : vec4<f32>,   // xyz = right unit vector, w = densityGain
   camUp       : vec4<f32>,   // xyz = up unit vector, w = floorVal
   tfParams    : vec4<f32>,   // x = gamma, y = steps, z = exposure, w = bgLuma
-  outSize     : vec4<u32>,   // x = width, y = height, z = volN, w = 1 when macroTex holds macroMax cells (empty-space skipping)
+  outSize     : vec4<u32>,   // x = width, y = height, z = volN, w = accelMode (0=dense, 1=macro, 2=svo)
+  svoParams   : vec4<u32>,   // x = pageTableDim, y = logicalBrickDim (B), z = paddedBrickDim (B+2), w = brickCount
 };
+
+struct SvoBrickMeta {
+  domainMinExtent  : vec4<f32>, // xyz = min corner in [0, 1]^3 domain UVW, w = extent (half_size / domain_half)
+  atlasOriginScale : vec4<f32>, // xyz = atlas slot origin in texels, w = beerLambertStepScale
+};
+
+const SVO_EMPTY_SLOT : u32 = 0xffffffffu;
 
 @group(0) @binding(0) var<uniform> u : RayUniforms;
 @group(0) @binding(1) var volTex : texture_3d<f32>;
@@ -41,6 +53,9 @@ struct RayUniforms {
 @group(0) @binding(3) var<storage, read> lutBuf : array<vec4<f32>, 256>;
 @group(0) @binding(4) var hdrOut : texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var macroTex : texture_3d<f32>;
+@group(0) @binding(6) var svoAtlasTex : texture_3d<f32>;
+@group(0) @binding(7) var<storage, read> svoPageTable : array<u32>;
+@group(0) @binding(8) var<storage, read> svoBrickMeta : array<SvoBrickMeta>;
 
 fn intersectBox(ro : vec3<f32>, rd : vec3<f32>) -> vec2<f32> {
   let invD = 1.0 / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
@@ -51,6 +66,13 @@ fn intersectBox(ro : vec3<f32>, rd : vec3<f32>) -> vec2<f32> {
   let tNear = max(max(tmin.x, tmin.y), tmin.z);
   let tFar  = min(min(tmax.x, tmax.y), tmax.z);
   return vec2<f32>(max(tNear, 0.0), tFar);
+}
+
+fn cellExitT(ro : vec3<f32>, rd : vec3<f32>, lo : vec3<f32>, hi : vec3<f32>) -> f32 {
+  let invD = 1.0 / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
+  let ta = (lo - ro) * invD;
+  let tb = (hi - ro) * invD;
+  return min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
 }
 
 fn sampleLut(v : f32) -> vec4<f32> {
@@ -91,7 +113,15 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let rawMin = max(0.002, floorVal + 0.001 * max(0.02, 1.0 - floorVal));
     let volDims = vec3<f32>(textureDimensions(volTex));
     let macDims = vec3<i32>(textureDimensions(macroTex));
+    let atlasDims = vec3<f32>(textureDimensions(svoAtlasTex));
+    let ptDim = max(1u, u.svoParams.x);
+    let ptDimF = f32(ptDim);
+    let ptDimI = i32(ptDim);
+    let logicalBrickF = f32(max(1u, u.svoParams.y));
+    let brickCount = u.svoParams.w;
+    let accelMode = u.outSize.w;
     let maxSteps = u32(steps);
+
     for (var s : u32 = 0u; s < maxSteps; s = s + 1u) {
       if (trans < 0.008) {
         break;
@@ -99,23 +129,44 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
       let t = hit.x + (f32(s) + 0.5) * dt;
       let p = ro + rd * t;
       let uvw = p * 0.5 + 0.5;
-      if (u.outSize.w == 1u) {
-        // empty-space skipping: the 8^3-texel macrocell around p holds the dilated max (macroMax); if even that, rounded up
-        // one code, adds no light, jump to the last sample before the ray leaves the cell (same sample grid)
-        let c = clamp(vec3<i32>(floor(uvw * volDims / 8.0)), vec3<i32>(0), macDims - vec3<i32>(1));
-        let mMax = textureLoad(macroTex, c, 0).r;
-        if (mMax == 0.0 || mMax + 1.0 / 255.0 <= rawMin) {   // a max of 0 never passes raw > 0.002
-          let lo = vec3<f32>(c) * 16.0 / volDims - 1.0;
-          let hi = lo + 16.0 / volDims;
-          let invD = 1.0 / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
-          let ta = (lo - ro) * invD;
-          let tb = (hi - ro) * invD;
-          let tExit = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+      var raw = 0.0;
+
+      if (accelMode == 2u) {
+        // 2-level SVO brick-map traversal: page-table lookup -> empty-cell skip or (B+2)^3 ghost-apron atlas sample
+        let cell = clamp(vec3<i32>(floor(uvw * ptDimF)), vec3<i32>(0), vec3<i32>(ptDimI - 1));
+        let ptIdx = u32(cell.z) * ptDim * ptDim + u32(cell.y) * ptDim + u32(cell.x);
+        let slot = svoPageTable[ptIdx];
+        if (slot == SVO_EMPTY_SLOT || slot >= brickCount) {
+          let cellWidth = 2.0 / ptDimF;
+          let lo = vec3<f32>(cell) * cellWidth - 1.0;
+          let hi = lo + vec3<f32>(cellWidth);
+          let tExit = cellExitT(ro, rd, lo, hi);
           s = max(s, u32(max(floor((tExit - hit.x) / dt - 0.5), 0.0)));
           continue;
         }
+        let meta = svoBrickMeta[slot];
+        let localUvw = clamp((uvw - meta.domainMinExtent.xyz) / max(meta.domainMinExtent.w, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Ghost-apron offset: texel 0 and B+1 are 1-voxel aprons, so logical [0, 1] maps to [1.0, 1.0 + B]
+        let atlasTexel = meta.atlasOriginScale.xyz + vec3<f32>(1.0) + localUvw * logicalBrickF;
+        let atlasUvw = atlasTexel / atlasDims;
+        raw = textureSampleLevel(svoAtlasTex, volSampler, atlasUvw, 0.0).r;
+      } else {
+        if (accelMode == 1u) {
+          // empty-space skipping: the 8^3-texel macrocell around p holds the dilated max (macroMax); if even that, rounded up
+          // one code, adds no light, jump to the last sample before the ray leaves the cell (same sample grid)
+          let c = clamp(vec3<i32>(floor(uvw * volDims / 8.0)), vec3<i32>(0), macDims - vec3<i32>(1));
+          let mMax = textureLoad(macroTex, c, 0).r;
+          if (mMax == 0.0 || mMax + 1.0 / 255.0 <= rawMin) {   // a max of 0 never passes raw > 0.002
+            let lo = vec3<f32>(c) * 16.0 / volDims - 1.0;
+            let hi = lo + 16.0 / volDims;
+            let tExit = cellExitT(ro, rd, lo, hi);
+            s = max(s, u32(max(floor((tExit - hit.x) / dt - 0.5), 0.0)));
+            continue;
+          }
+        }
+        raw = textureSampleLevel(volTex, volSampler, uvw, 0.0).r;
       }
-      let raw = textureSampleLevel(volTex, volSampler, uvw, 0.0).r;
+
       if (raw > 0.002) {
         let normV = clamp((raw - floorVal) / max(0.02, 1.0 - floorVal), 0.0, 1.0);
         if (normV > 0.001) {
@@ -135,31 +186,48 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 }
 `;
 
-const HISTOGRAM_COMPUTE_WGSL = /* wgsl */ `
+export const HISTOGRAM_COMPUTE_WGSL = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> volumePacked : array<u32>;
 @group(0) @binding(1) var<storage, read_write> histBins : array<atomic<u32>, 64>;
 
+var<workgroup> localHist : array<atomic<u32>, 64>;
+
 @compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+fn main(
+  @builtin(global_invocation_id) gid : vec3<u32>,
+  @builtin(local_invocation_index) lid : u32,
+) {
+  // Stage 1: cooperatively clear 64-bin workgroup-shared histogram
+  atomicStore(&localHist[lid], 0u);
+  workgroupBarrier();
+
+  // Stage 2: accumulate 4 packed u8 voxels per invocation into workgroup-shared memory
   let idx = gid.x;
   let nWords = arrayLength(&volumePacked);
-  if (idx >= nWords) {
-    return;
-  }
-  let word = volumePacked[idx];
-  let b0 =  word         & 0xffu;
-  let b1 = (word >>  8u) & 0xffu;
-  let b2 = (word >> 16u) & 0xffu;
-  let b3 = (word >> 24u) & 0xffu;
+  if (idx < nWords) {
+    let word = volumePacked[idx];
+    let b0 =  word         & 0xffu;
+    let b1 = (word >>  8u) & 0xffu;
+    let b2 = (word >> 16u) & 0xffu;
+    let b3 = (word >> 24u) & 0xffu;
 
-  if (b0 > 0u) { atomicAdd(&histBins[b0 >> 2u], 1u); }
-  if (b1 > 0u) { atomicAdd(&histBins[b1 >> 2u], 1u); }
-  if (b2 > 0u) { atomicAdd(&histBins[b2 >> 2u], 1u); }
-  if (b3 > 0u) { atomicAdd(&histBins[b3 >> 2u], 1u); }
+    if (b0 > 0u) { atomicAdd(&localHist[b0 >> 2u], 1u); }
+    if (b1 > 0u) { atomicAdd(&localHist[b1 >> 2u], 1u); }
+    if (b2 > 0u) { atomicAdd(&localHist[b2 >> 2u], 1u); }
+    if (b3 > 0u) { atomicAdd(&localHist[b3 >> 2u], 1u); }
+  }
+
+  workgroupBarrier();
+
+  // Stage 3: 64-thread global merge (at most 1 global atomic per non-zero bin per workgroup)
+  let localCount = atomicLoad(&localHist[lid]);
+  if (localCount > 0u) {
+    atomicAdd(&histBins[lid], localCount);
+  }
 }
 `;
 
-const BLIT_RENDER_WGSL = /* wgsl */ `
+export const BLIT_RENDER_WGSL = /* wgsl */ `
 @group(0) @binding(0) var hdrTex : texture_2d<f32>;
 @group(0) @binding(1) var hdrSampler : sampler;
 
@@ -198,6 +266,314 @@ fn fsMain(in : VSOut) -> @location(0) vec4<f32> {
   return vec4<f32>(ldr, 1.0);
 }
 `;
+
+/**
+ * Exact CPU reference for the 64-bin non-empty voxel transfer-function histogram
+ * (`HISTOGRAM_COMPUTE_WGSL`).
+ */
+export function computeHistogramCpu(u8Data) {
+  const bins = new Uint32Array(WEBGPU_HISTOGRAM_BINS);
+  if (!u8Data || u8Data.length === 0) return bins;
+  for (let i = 0; i < u8Data.length; i++) {
+    const v = u8Data[i] & 0xff;
+    if (v > 0) bins[v >> 2] += 1;
+  }
+  return bins;
+}
+
+/**
+ * Pack frustum-culled SVO `(B+2)^3` ghost-apron bricks into a 2-level GPU brick-map atlas:
+ * - `pageTable`: `Uint32Array(pageTableDim^3)` mapping coarse domain cells to atlas brick index
+ *   or `SVO_EMPTY_SLOT` (`0xffffffff`). Sorted coarse-to-fine so fine leaf bricks override coarse
+ *   ancestor fallback bricks.
+ * - `brickMetaF32`: `Float32Array(brickCount * 8)` storing `SvoBrickMeta` (`domainMinExtent`,
+ *   `atlasOriginScale`) for each brick.
+ * - `atlasData`: `Uint8Array(atlasW * atlasH * atlasD)` packed 3D brick atlas (x-fastest).
+ * - `interiorVoxels`: `Uint8Array(brickCount * B^3)` of logical interior voxels (excluding 1-voxel
+ *   ghost aprons) for unbiased histogram calculation.
+ *
+ * Returns `null` when no valid brick payloads with `quantized_u8` are provided.
+ */
+export function buildSvoBrickAtlas(bricks, opts = {}) {
+  if (!Array.isArray(bricks) || bricks.length === 0) return null;
+
+  const maxTexDim3d = Math.max(32, Math.floor(opts.maxTexDim3d || 256));
+  const valid = [];
+  let inferredDomainHalf = 0;
+  let maxDepth = 0;
+  let logicalDim = 0;
+  let paddedDim = 0;
+
+  for (const b of bricks) {
+    if (!b || !Array.isArray(b.center_kpc) || b.center_kpc.length !== 3) continue;
+    const rawVox = b.quantized_u8;
+    if (!rawVox || typeof rawVox.length !== "number" || rawVox.length === 0) continue;
+    const pDim = Math.max(3, Number(b.padded_dim) || Math.round(Math.cbrt(rawVox.length)));
+    const lDim = Math.max(1, Number(b.logical_dim) || (pDim - 2));
+    if (pDim !== lDim + 2 || rawVox.length < pDim * pDim * pDim) continue;
+    if (paddedDim === 0) {
+      paddedDim = pDim;
+      logicalDim = lDim;
+    } else if (pDim !== paddedDim || lDim !== logicalDim) {
+      // Keep uniform brick dimensions within a single 3D atlas
+      continue;
+    }
+    const halfSize = Number(b.half_size_kpc);
+    if (!Number.isFinite(halfSize) || halfSize <= 0) continue;
+    const cx = Number(b.center_kpc[0]) || 0;
+    const cy = Number(b.center_kpc[1]) || 0;
+    const cz = Number(b.center_kpc[2]) || 0;
+    inferredDomainHalf = Math.max(
+      inferredDomainHalf,
+      Math.abs(cx) + halfSize,
+      Math.abs(cy) + halfSize,
+      Math.abs(cz) + halfSize,
+    );
+    const depth = Math.max(0, Math.min(5, Math.floor(Number(b.depth) || 0)));
+    if (depth > maxDepth) maxDepth = depth;
+    valid.push({
+      depth,
+      cx,
+      cy,
+      cz,
+      halfSize,
+      stepScale: Number.isFinite(Number(b.beer_lambert_step_scale))
+        ? Math.max(0.25, Math.min(4.0, Number(b.beer_lambert_step_scale)))
+        : 1.0,
+      voxels: rawVox,
+    });
+  }
+
+  if (valid.length === 0) return null;
+
+  // Sort coarse-to-fine so fine leaf bricks override coarse ancestor fallback bricks in the page table
+  valid.sort((a, b) => a.depth - b.depth);
+
+  const maxSlotsPerAxis = Math.max(1, Math.floor(maxTexDim3d / paddedDim));
+  const maxAtlasBricks = maxSlotsPerAxis * maxSlotsPerAxis * maxSlotsPerAxis;
+  const selected = valid.length > maxAtlasBricks ? valid.slice(valid.length - maxAtlasBricks) : valid;
+  const brickCount = selected.length;
+
+  const domainHalfSizeKpc =
+    Number.isFinite(Number(opts.domainHalfSizeKpc)) && Number(opts.domainHalfSizeKpc) > 0
+      ? Number(opts.domainHalfSizeKpc)
+      : Math.max(1e-3, inferredDomainHalf);
+
+  const requestedPtDim = Number(opts.pageTableDim);
+  const pageTableDim =
+    Number.isFinite(requestedPtDim) && requestedPtDim >= 1
+      ? Math.min(32, Math.max(1, Math.floor(requestedPtDim)))
+      : Math.min(32, Math.max(1, 1 << maxDepth));
+
+  const slotsX = Math.min(maxSlotsPerAxis, Math.max(1, Math.ceil(Math.cbrt(brickCount))));
+  const slotsY = Math.min(maxSlotsPerAxis, Math.max(1, Math.ceil(Math.sqrt(brickCount / slotsX))));
+  const slotsZ = Math.min(maxSlotsPerAxis, Math.max(1, Math.ceil(brickCount / (slotsX * slotsY))));
+
+  const atlasW = slotsX * paddedDim;
+  const atlasH = slotsY * paddedDim;
+  const atlasD = slotsZ * paddedDim;
+  const atlasData = new Uint8Array(atlasW * atlasH * atlasD);
+  const brickMetaF32 = new Float32Array(brickCount * 8);
+  const pageTable = new Uint32Array(pageTableDim * pageTableDim * pageTableDim);
+  pageTable.fill(SVO_EMPTY_SLOT);
+
+  const interiorVoxels = new Uint8Array(brickCount * logicalDim * logicalDim * logicalDim);
+  let interiorCursor = 0;
+
+  const invDomainSpan = 1.0 / (2.0 * domainHalfSizeKpc);
+
+  for (let i = 0; i < brickCount; i++) {
+    const b = selected[i];
+    const sx = i % slotsX;
+    const sy = Math.floor(i / slotsX) % slotsY;
+    const sz = Math.floor(i / (slotsX * slotsY));
+    const ox = sx * paddedDim;
+    const oy = sy * paddedDim;
+    const oz = sz * paddedDim;
+
+    const minU = (b.cx - b.halfSize) * invDomainSpan + 0.5;
+    const minV = (b.cy - b.halfSize) * invDomainSpan + 0.5;
+    const minW = (b.cz - b.halfSize) * invDomainSpan + 0.5;
+    const extent = b.halfSize / domainHalfSizeKpc;
+
+    const mOff = i * 8;
+    brickMetaF32[mOff + 0] = minU;
+    brickMetaF32[mOff + 1] = minV;
+    brickMetaF32[mOff + 2] = minW;
+    brickMetaF32[mOff + 3] = extent;
+    brickMetaF32[mOff + 4] = ox;
+    brickMetaF32[mOff + 5] = oy;
+    brickMetaF32[mOff + 6] = oz;
+    brickMetaF32[mOff + 7] = b.stepScale;
+
+    // Copy (B+2)^3 ghost-apron brick into 3D atlas slot (x-fastest)
+    const src = b.voxels;
+    for (let z = 0; z < paddedDim; z++) {
+      const dstZ = (oz + z) * atlasH;
+      const srcZ = z * paddedDim;
+      for (let y = 0; y < paddedDim; y++) {
+        const dstRow = (dstZ + oy + y) * atlasW + ox;
+        const srcRow = (srcZ + y) * paddedDim;
+        for (let x = 0; x < paddedDim; x++) {
+          const val = src[srcRow + x] & 0xff;
+          atlasData[dstRow + x] = val;
+          if (
+            x >= 1 && x <= logicalDim &&
+            y >= 1 && y <= logicalDim &&
+            z >= 1 && z <= logicalDim
+          ) {
+            interiorVoxels[interiorCursor++] = val;
+          }
+        }
+      }
+    }
+
+    // Stamp covered page-table cells with this brick slot
+    const x0 = Math.max(0, Math.min(pageTableDim - 1, Math.floor(minU * pageTableDim + 1e-5)));
+    const y0 = Math.max(0, Math.min(pageTableDim - 1, Math.floor(minV * pageTableDim + 1e-5)));
+    const z0 = Math.max(0, Math.min(pageTableDim - 1, Math.floor(minW * pageTableDim + 1e-5)));
+    const x1 = Math.max(x0, Math.min(pageTableDim - 1, Math.ceil((minU + extent) * pageTableDim - 1e-5) - 1));
+    const y1 = Math.max(y0, Math.min(pageTableDim - 1, Math.ceil((minV + extent) * pageTableDim - 1e-5) - 1));
+    const z1 = Math.max(z0, Math.min(pageTableDim - 1, Math.ceil((minW + extent) * pageTableDim - 1e-5) - 1));
+
+    for (let cz = z0; cz <= z1; cz++) {
+      const zOff = cz * pageTableDim * pageTableDim;
+      for (let cy = y0; cy <= y1; cy++) {
+        const rowOff = zOff + cy * pageTableDim;
+        for (let cx = x0; cx <= x1; cx++) {
+          pageTable[rowOff + cx] = i;
+        }
+      }
+    }
+  }
+
+  let occupiedCells = 0;
+  for (let i = 0; i < pageTable.length; i++) {
+    if (pageTable[i] !== SVO_EMPTY_SLOT) occupiedCells++;
+  }
+
+  return {
+    pageTable,
+    pageTableDim,
+    brickMetaF32,
+    atlasData,
+    atlasDim: [atlasW, atlasH, atlasD],
+    slotsDim: [slotsX, slotsY, slotsZ],
+    logicalDim,
+    paddedDim,
+    brickCount,
+    domainHalfSizeKpc,
+    occupiedCellCount: occupiedCells,
+    emptyCellCount: pageTable.length - occupiedCells,
+    occupancyFraction: pageTable.length > 0 ? occupiedCells / pageTable.length : 0,
+    interiorVoxels,
+  };
+}
+
+/**
+ * Exact CPU mirror of the WGSL 2-level SVO page-table + `(B+2)^3` ghost-apron trilinear
+ * lookup for unit testing and verification.
+ */
+export function sampleSvoBrickAtlasCpu(atlas, uvw) {
+  if (!atlas || !atlas.pageTable || atlas.brickCount === 0) return 0;
+  const ptDim = atlas.pageTableDim;
+  const cx = Math.max(0, Math.min(ptDim - 1, Math.floor(uvw[0] * ptDim)));
+  const cy = Math.max(0, Math.min(ptDim - 1, Math.floor(uvw[1] * ptDim)));
+  const cz = Math.max(0, Math.min(ptDim - 1, Math.floor(uvw[2] * ptDim)));
+  const slot = atlas.pageTable[(cz * ptDim + cy) * ptDim + cx];
+  if (slot === SVO_EMPTY_SLOT || slot >= atlas.brickCount) return 0;
+
+  const mOff = slot * 8;
+  const minU = atlas.brickMetaF32[mOff + 0];
+  const minV = atlas.brickMetaF32[mOff + 1];
+  const minW = atlas.brickMetaF32[mOff + 2];
+  const extent = Math.max(atlas.brickMetaF32[mOff + 3], 1e-6);
+  const ox = atlas.brickMetaF32[mOff + 4];
+  const oy = atlas.brickMetaF32[mOff + 5];
+  const oz = atlas.brickMetaF32[mOff + 6];
+
+  const lu = Math.max(0, Math.min(1, (uvw[0] - minU) / extent));
+  const lv = Math.max(0, Math.min(1, (uvw[1] - minV) / extent));
+  const lw = Math.max(0, Math.min(1, (uvw[2] - minW) / extent));
+
+  // Ghost-apron texel coordinates (center of texel k is at k + 0.5)
+  const tx = ox + 1.0 + lu * atlas.logicalDim - 0.5;
+  const ty = oy + 1.0 + lv * atlas.logicalDim - 0.5;
+  const tz = oz + 1.0 + lw * atlas.logicalDim - 0.5;
+
+  const [aw, ah, ad] = atlas.atlasDim;
+  const x0 = Math.max(0, Math.min(aw - 1, Math.floor(tx)));
+  const y0 = Math.max(0, Math.min(ah - 1, Math.floor(ty)));
+  const z0 = Math.max(0, Math.min(ad - 1, Math.floor(tz)));
+  const x1 = Math.max(0, Math.min(aw - 1, x0 + 1));
+  const y1 = Math.max(0, Math.min(ah - 1, y0 + 1));
+  const z1 = Math.max(0, Math.min(ad - 1, z0 + 1));
+
+  const fx = Math.max(0, Math.min(1, tx - Math.floor(tx)));
+  const fy = Math.max(0, Math.min(1, ty - Math.floor(ty)));
+  const fz = Math.max(0, Math.min(1, tz - Math.floor(tz)));
+
+  const at = (x, y, z) => atlas.atlasData[(z * ah + y) * aw + x] / 255.0;
+  const c00 = at(x0, y0, z0) * (1 - fx) + at(x1, y0, z0) * fx;
+  const c10 = at(x0, y1, z0) * (1 - fx) + at(x1, y1, z0) * fx;
+  const c01 = at(x0, y0, z1) * (1 - fx) + at(x1, y0, z1) * fx;
+  const c11 = at(x0, y1, z1) * (1 - fx) + at(x1, y1, z1) * fx;
+  const c0 = c00 * (1 - fy) + c10 * fy;
+  const c1 = c01 * (1 - fy) + c11 * fy;
+  return c0 * (1 - fz) + c1 * fz;
+}
+
+/**
+ * CPU mirror of the WGSL SVO empty-space skipping raymarch loop for benchmarking
+ * step-skip savings on sparse CGM volumes.
+ */
+export function simulateSvoRaymarchStepsCpu(atlas, ro, rd, steps = 112) {
+  const safeInv = (d) => 1.0 / (Math.abs(d) < 1e-6 ? 1e-6 : d);
+  const invD = [safeInv(rd[0]), safeInv(rd[1]), safeInv(rd[2])];
+  const t0 = [(-1 - ro[0]) * invD[0], (-1 - ro[1]) * invD[1], (-1 - ro[2]) * invD[2]];
+  const t1 = [(1 - ro[0]) * invD[0], (1 - ro[1]) * invD[1], (1 - ro[2]) * invD[2]];
+  const tNear = Math.max(0, Math.max(Math.min(t0[0], t1[0]), Math.min(t0[1], t1[1]), Math.min(t0[2], t1[2])));
+  const tFar = Math.min(Math.max(t0[0], t1[0]), Math.max(t0[1], t1[1]), Math.max(t0[2], t1[2]));
+  if (tFar <= tNear) return { totalSteps: 0, sampledSteps: 0, skippedSteps: 0, iterations: 0 };
+
+  const maxSteps = Math.max(16, Math.floor(steps));
+  const dt = (tFar - tNear) / maxSteps;
+  const ptDim = atlas.pageTableDim;
+  const cellWidth = 2.0 / ptDim;
+  let sampledSteps = 0;
+  let iterations = 0;
+
+  for (let s = 0; s < maxSteps; s++) {
+    iterations++;
+    const t = tNear + (s + 0.5) * dt;
+    const uvw0 = (ro[0] + rd[0] * t) * 0.5 + 0.5;
+    const uvw1 = (ro[1] + rd[1] * t) * 0.5 + 0.5;
+    const uvw2 = (ro[2] + rd[2] * t) * 0.5 + 0.5;
+    const cx = Math.max(0, Math.min(ptDim - 1, Math.floor(uvw0 * ptDim)));
+    const cy = Math.max(0, Math.min(ptDim - 1, Math.floor(uvw1 * ptDim)));
+    const cz = Math.max(0, Math.min(ptDim - 1, Math.floor(uvw2 * ptDim)));
+    const slot = atlas.pageTable[(cz * ptDim + cy) * ptDim + cx];
+    if (slot === SVO_EMPTY_SLOT || slot >= atlas.brickCount) {
+      const lox = cx * cellWidth - 1.0;
+      const loy = cy * cellWidth - 1.0;
+      const loz = cz * cellWidth - 1.0;
+      const tax = (lox - ro[0]) * invD[0], tbx = (lox + cellWidth - ro[0]) * invD[0];
+      const tay = (loy - ro[1]) * invD[1], tby = (loy + cellWidth - ro[1]) * invD[1];
+      const taz = (loz - ro[2]) * invD[2], tbz = (loz + cellWidth - ro[2]) * invD[2];
+      const tExit = Math.min(Math.max(tax, tbx), Math.max(tay, tby), Math.max(taz, tbz));
+      s = Math.max(s, Math.floor(Math.max(Math.floor((tExit - tNear) / dt - 0.5), 0)));
+      continue;
+    }
+    sampledSteps++;
+  }
+
+  return {
+    totalSteps: maxSteps,
+    sampledSteps,
+    skippedSteps: maxSteps - sampledSteps,
+    iterations,
+  };
+}
 
 function buildDefaultInfernoLut() {
   const lut = new Float32Array(256 * 4);
@@ -291,6 +667,12 @@ export class WebGpuRaymarchEngine {
     this.height = Math.max(1, canvas.height || 480);
     this.volDim = [4, 4, 4];
     this.histogram = new Uint32Array(WEBGPU_HISTOGRAM_BINS);
+    this.histZeroBins = new Uint32Array(WEBGPU_HISTOGRAM_BINS);
+    this.histStagingBuffer = null;
+    this.histStagingCapacity = 0;
+    this.histBoundSize = 0;
+    this.histBindGroup = null;
+    this.histPadScratch = null;
 
     this.tfParams = {
       densityGain: 1.55,
@@ -301,8 +683,9 @@ export class WebGpuRaymarchEngine {
       bgLuma: 0.02,
     };
 
+    // 7 x vec4 (112 bytes) matching RayUniforms in RAYMARCH_COMPUTE_WGSL
     this.uniformBuffer = device.createBuffer({
-      size: 6 * 16,
+      size: 7 * 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -369,6 +752,42 @@ export class WebGpuRaymarchEngine {
     this.rayBindGroup = null;
     this.blitBindGroup = null;
 
+    // 2-level SVO brick-map GPU resources (seeded with minimal dummy bindings for dense fallback)
+    this.svoActive = false;
+    this.svoParams = {
+      pageTableDim: 1,
+      logicalDim: 16,
+      paddedDim: 18,
+      brickCount: 0,
+      occupancyFraction: 0,
+    };
+    this.svoAtlasDim = [1, 1, 1];
+    this.svoAtlasTexture = device.createTexture({
+      size: [1, 1, 1],
+      dimension: "3d",
+      format: "r8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: this.svoAtlasTexture },
+      new Uint8Array([0]),
+      { bytesPerRow: 1, rowsPerImage: 1 },
+      { width: 1, height: 1, depthOrArrayLayers: 1 },
+    );
+    this.svoPageTableCapacity = 4;
+    this.svoPageTableBuffer = device.createBuffer({
+      size: this.svoPageTableCapacity,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.svoPageTableBuffer, 0, new Uint32Array([SVO_EMPTY_SLOT]));
+
+    this.svoBrickMetaCapacity = 32;
+    this.svoBrickMetaBuffer = device.createBuffer({
+      size: this.svoBrickMetaCapacity,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.svoBrickMetaBuffer, 0, new Float32Array(8));
+
     this._ensureHdrTexture(this.width, this.height);
     this._createVolumeTexture(new Uint8Array(4 * 4 * 4), 4, 4, 4);
   }
@@ -433,7 +852,7 @@ export class WebGpuRaymarchEngine {
   }
 
   _rebuildRayBindGroup() {
-    if (!this.volTexture || !this.hdrTexture) return;
+    if (!this.volTexture || !this.hdrTexture || !this.svoAtlasTexture) return;
     this.rayBindGroup = this.device.createBindGroup({
       layout: this.rayPipeline.getBindGroupLayout(0),
       entries: [
@@ -443,8 +862,104 @@ export class WebGpuRaymarchEngine {
         { binding: 3, resource: { buffer: this.lutBuffer } },
         { binding: 4, resource: this.hdrTexture.createView() },
         { binding: 5, resource: this.macroTexture.createView() },
+        { binding: 6, resource: this.svoAtlasTexture.createView() },
+        { binding: 7, resource: { buffer: this.svoPageTableBuffer } },
+        { binding: 8, resource: { buffer: this.svoBrickMetaBuffer } },
       ],
     });
+  }
+
+  /**
+   * Upload frustum-culled SVO `(B+2)^3` ghost-apron bricks into the 2-level brick-map atlas
+   * and switch the compute raymarcher to SVO brick-map traversal (`accelMode = 2`).
+   * Falls back cleanly to the dense `volTex` + `macroTex` path when no valid brick voxels exist.
+   */
+  async uploadSvoBricks(bricks, opts = {}) {
+    if (this.destroyed) return null;
+    const maxTexDim3d = this.device.limits?.maxTextureDimension3D || 256;
+    const atlas = buildSvoBrickAtlas(bricks, { ...opts, maxTexDim3d });
+    if (!atlas) {
+      this.clearSvoBricks();
+      return null;
+    }
+
+    let needsBindGroupRebuild = false;
+    const [aw, ah, ad] = atlas.atlasDim;
+    if (
+      !this.svoAtlasTexture ||
+      this.svoAtlasDim[0] !== aw ||
+      this.svoAtlasDim[1] !== ah ||
+      this.svoAtlasDim[2] !== ad
+    ) {
+      if (this.svoAtlasTexture) this.svoAtlasTexture.destroy();
+      this.svoAtlasTexture = this.device.createTexture({
+        size: [aw, ah, ad],
+        dimension: "3d",
+        format: "r8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.svoAtlasDim = [aw, ah, ad];
+      needsBindGroupRebuild = true;
+    }
+    this.device.queue.writeTexture(
+      { texture: this.svoAtlasTexture },
+      atlas.atlasData,
+      { bytesPerRow: aw, rowsPerImage: ah },
+      { width: aw, height: ah, depthOrArrayLayers: ad },
+    );
+
+    const ptBytes = Math.max(4, atlas.pageTable.byteLength);
+    if (!this.svoPageTableBuffer || ptBytes > this.svoPageTableCapacity) {
+      if (this.svoPageTableBuffer) this.svoPageTableBuffer.destroy();
+      this.svoPageTableCapacity = ptBytes;
+      this.svoPageTableBuffer = this.device.createBuffer({
+        size: ptBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      needsBindGroupRebuild = true;
+    }
+    this.device.queue.writeBuffer(this.svoPageTableBuffer, 0, atlas.pageTable);
+
+    const metaBytes = Math.max(32, atlas.brickMetaF32.byteLength);
+    if (!this.svoBrickMetaBuffer || metaBytes > this.svoBrickMetaCapacity) {
+      if (this.svoBrickMetaBuffer) this.svoBrickMetaBuffer.destroy();
+      this.svoBrickMetaCapacity = metaBytes;
+      this.svoBrickMetaBuffer = this.device.createBuffer({
+        size: metaBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      needsBindGroupRebuild = true;
+    }
+    this.device.queue.writeBuffer(this.svoBrickMetaBuffer, 0, atlas.brickMetaF32);
+
+    this.svoParams = {
+      pageTableDim: atlas.pageTableDim,
+      logicalDim: atlas.logicalDim,
+      paddedDim: atlas.paddedDim,
+      brickCount: atlas.brickCount,
+      occupancyFraction: atlas.occupancyFraction,
+    };
+    this.svoActive = true;
+    if (needsBindGroupRebuild) {
+      this._rebuildRayBindGroup();
+    }
+
+    const histogram = await this.computeHistogram(atlas.interiorVoxels);
+    return {
+      histogram,
+      brickCount: atlas.brickCount,
+      pageTableDim: atlas.pageTableDim,
+      atlasDim: atlas.atlasDim,
+      occupancyFraction: atlas.occupancyFraction,
+    };
+  }
+
+  /**
+   * Disable SVO brick-map traversal and revert cleanly to the dense `volTex` + `macroTex` path.
+   */
+  clearSvoBricks() {
+    this.svoActive = false;
+    this.svoParams.brickCount = 0;
   }
 
   /**
@@ -457,36 +972,52 @@ export class WebGpuRaymarchEngine {
   }
 
   /**
-   * Compute a 64-bin non-empty voxel transfer-function histogram via WGSL compute shader.
+   * Compute a 64-bin non-empty voxel transfer-function histogram via workgroup-shared WGSL
+   * two-stage reduction, reusing the GPU staging buffer across same-size or smaller uploads.
    */
   async computeHistogram(u8Data) {
     if (this.destroyed || !u8Data || u8Data.length === 0) return this.histogram;
     const paddedLen = Math.ceil(u8Data.length / 4) * 4;
     let packed = u8Data;
     if (paddedLen !== u8Data.length) {
-      packed = new Uint8Array(paddedLen);
+      if (!this.histPadScratch || this.histPadScratch.length < paddedLen) {
+        this.histPadScratch = new Uint8Array(paddedLen);
+      }
+      packed = this.histPadScratch.subarray(0, paddedLen);
+      packed.fill(0, u8Data.length, paddedLen);
       packed.set(u8Data);
     }
     const wordCount = paddedLen / 4;
-    const volBuf = this.device.createBuffer({
-      size: paddedLen,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(volBuf, 0, packed);
-    this.device.queue.writeBuffer(this.histBuffer, 0, new Uint32Array(WEBGPU_HISTOGRAM_BINS));
 
-    const bindGroup = this.device.createBindGroup({
-      layout: this.histPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: volBuf } },
-        { binding: 1, resource: { buffer: this.histBuffer } },
-      ],
-    });
+    let stagingRebuilt = false;
+    if (!this.histStagingBuffer || paddedLen > this.histStagingCapacity) {
+      if (this.histStagingBuffer) this.histStagingBuffer.destroy();
+      this.histStagingCapacity = paddedLen;
+      this.histStagingBuffer = this.device.createBuffer({
+        size: paddedLen,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      stagingRebuilt = true;
+    }
+
+    if (stagingRebuilt || !this.histBindGroup || this.histBoundSize !== paddedLen) {
+      this.histBoundSize = paddedLen;
+      this.histBindGroup = this.device.createBindGroup({
+        layout: this.histPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.histStagingBuffer, offset: 0, size: paddedLen } },
+          { binding: 1, resource: { buffer: this.histBuffer } },
+        ],
+      });
+    }
+
+    this.device.queue.writeBuffer(this.histStagingBuffer, 0, packed);
+    this.device.queue.writeBuffer(this.histBuffer, 0, this.histZeroBins);
 
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.histPipeline);
-    pass.setBindGroup(0, bindGroup);
+    pass.setBindGroup(0, this.histBindGroup);
     pass.dispatchWorkgroups(Math.ceil(wordCount / 64));
     pass.end();
     encoder.copyBufferToBuffer(this.histBuffer, 0, this.histReadbackBuffer, 0, WEBGPU_HISTOGRAM_BINS * 4);
@@ -499,14 +1030,7 @@ export class WebGpuRaymarchEngine {
       this.histogram = copy;
     } catch {
       // Fall back to CPU histogram if device lost during readback
-      const bins = new Uint32Array(WEBGPU_HISTOGRAM_BINS);
-      for (let i = 0; i < u8Data.length; i++) {
-        const v = u8Data[i];
-        if (v > 0) bins[v >> 2] += 1;
-      }
-      this.histogram = bins;
-    } finally {
-      volBuf.destroy();
+      this.histogram = computeHistogramCpu(u8Data);
     }
     return this.histogram;
   }
@@ -551,9 +1075,11 @@ export class WebGpuRaymarchEngine {
     const right = normalize3(cross3(fwd, camUpHint));
     const up = normalize3(cross3(right, fwd));
 
-    const uBuf = new ArrayBuffer(6 * 16);
+    const uBuf = new ArrayBuffer(7 * 16);
     const f32 = new Float32Array(uBuf);
     const u32 = new Uint32Array(uBuf);
+
+    const accelMode = this.svoActive && this.svoParams.brickCount > 0 ? 2 : (this.macroOn ? 1 : 0);
 
     f32[0] = camPos[0]; f32[1] = camPos[1]; f32[2] = camPos[2]; f32[3] = fovRad;
     f32[4] = fwd[0];    f32[5] = fwd[1];    f32[6] = fwd[2];    f32[7] = aspect;
@@ -566,7 +1092,11 @@ export class WebGpuRaymarchEngine {
     u32[20] = w;
     u32[21] = h;
     u32[22] = this.volDim[0];
-    u32[23] = this.macroOn ? 1 : 0;
+    u32[23] = accelMode;
+    u32[24] = this.svoParams.pageTableDim;
+    u32[25] = this.svoParams.logicalDim;
+    u32[26] = this.svoParams.paddedDim;
+    u32[27] = this.svoParams.brickCount;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uBuf);
 
@@ -601,12 +1131,17 @@ export class WebGpuRaymarchEngine {
   }
 
   getStatus() {
+    const accelMode = this.svoActive && this.svoParams.brickCount > 0 ? "svo" : (this.macroOn ? "macro" : "dense");
     return {
       backend: "webgpu",
       adapterName: this.adapterName,
       hdrFormat: "rgba16float",
       histogramBins: WEBGPU_HISTOGRAM_BINS,
       dimensions: [...this.volDim],
+      accelMode,
+      svoBrickCount: this.svoActive ? this.svoParams.brickCount : 0,
+      svoPageTableDim: this.svoActive ? this.svoParams.pageTableDim : 0,
+      svoOccupancy: this.svoActive ? this.svoParams.occupancyFraction : 0,
     };
   }
 
@@ -615,11 +1150,15 @@ export class WebGpuRaymarchEngine {
     this.destroyed = true;
     try { this.volTexture?.destroy(); } catch {}
     try { this.macroTexture?.destroy(); } catch {}
+    try { this.svoAtlasTexture?.destroy(); } catch {}
+    try { this.svoPageTableBuffer?.destroy(); } catch {}
+    try { this.svoBrickMetaBuffer?.destroy(); } catch {}
     try { this.hdrTexture?.destroy(); } catch {}
     try { this.uniformBuffer?.destroy(); } catch {}
     try { this.lutBuffer?.destroy(); } catch {}
     try { this.histBuffer?.destroy(); } catch {}
     try { this.histReadbackBuffer?.destroy(); } catch {}
+    try { this.histStagingBuffer?.destroy(); } catch {}
     try { this.device?.destroy(); } catch {}
   }
 }
