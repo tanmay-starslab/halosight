@@ -73,7 +73,9 @@ impl CosLsf {
     /// that velocity bin, so the kernel is area-preserving for any `dv_kms`.
     /// shortcut: wavelengths outside the grating band use the nearest band edge (LSF and
     /// pixel scale), since synthetic lines carry no redshift; add z to place lines properly.
-    pub fn kernel(self, lambda_a: f64, dv_kms: f64) -> Vec<f64> {
+    /// The radius is capped at `max_radius` grid pixels (the wings beyond are truncated and the
+    /// kernel renormalised), so a tiny `dv_kms` cannot request an unbounded allocation.
+    pub fn kernel(self, lambda_a: f64, dv_kms: f64, max_radius: usize) -> Vec<f64> {
         let t = self.table();
         let wl = &t.wavelengths;
         let lam = lambda_a.clamp(wl[0], wl[wl.len() - 1]);
@@ -105,7 +107,9 @@ impl CosLsf {
             cdf[i] + (x - i as f64) * prof[i]
         };
 
-        let radius = ((HALF_PIX as f64 + 0.5) * pix_kms / dv_kms).ceil() as isize;
+        let radius = ((HALF_PIX as f64 + 0.5) * pix_kms / dv_kms)
+            .ceil()
+            .clamp(1.0, max_radius.max(1) as f64) as isize;
         let mut kernel: Vec<f64> = (-radius..=radius)
             .map(|j| {
                 let v = j as f64 * dv_kms;
@@ -123,10 +127,11 @@ impl CosLsf {
     /// Edges are padded with the boundary value, as in the Gaussian convolver.
     pub fn convolve(self, flux: &[f64], dv_kms: f64, lambda_a: f64) -> Vec<f64> {
         let n = flux.len();
-        if n < 3 || dv_kms <= 0.0 || !lambda_a.is_finite() {
+        if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !lambda_a.is_finite() {
             return flux.to_vec();
         }
-        let kernel = self.kernel(lambda_a, dv_kms);
+        // Edge padding makes offsets beyond n pixels redundant, so n bounds the kernel.
+        let kernel = self.kernel(lambda_a, dv_kms, n);
         let radius = (kernel.len() / 2) as isize;
         let last = n as isize - 1;
         (0..n as isize)
@@ -143,7 +148,7 @@ impl CosLsf {
     /// FWHM of the tabulated core [km/s] at `lambda_a` (wings excluded).
     pub fn fwhm_kms(self, lambda_a: f64) -> f64 {
         let dv = 0.05;
-        let k = self.kernel(lambda_a, dv);
+        let k = self.kernel(lambda_a, dv, 1 << 16);
         let peak = k.iter().cloned().fold(0.0, f64::max);
         k.iter().filter(|&&w| w >= 0.5 * peak).count() as f64 * dv
     }
@@ -166,7 +171,7 @@ mod tests {
     #[test]
     fn kernel_is_normalised_and_centred() {
         for dv in [0.5, 2.0, 7.5] {
-            let k = CosLsf::CosG130mLp4.kernel(1260.4, dv);
+            let k = CosLsf::CosG130mLp4.kernel(1260.4, dv, 1 << 16);
             assert_eq!(k.len() % 2, 1);
             assert!((k.iter().sum::<f64>() - 1.0).abs() < 1e-12);
             let peak = k.iter().cloned().fold(0.0, f64::max);
@@ -176,13 +181,16 @@ mod tests {
 
     #[test]
     fn core_matches_published_resolution_and_wings_carry_power() {
-        // COS IHB Table 5.1: G130M and G160M R ~ 12,000-20,000, i.e. core FWHM ~ 15-25 km/s.
-        for (lsf, lam) in [(CosLsf::CosG130mLp4, 1300.0), (CosLsf::CosG160mLp4, 1550.0)] {
+        // Core FWHM of the STScI LP4 tables (COS IHB Table 5.1 quotes R ~ 12,000-20,000):
+        // 20.2 km/s for G130M at 1300 A and 19.5 km/s for G160M at 1550 A.
+        for (lsf, lam, want) in
+            [(CosLsf::CosG130mLp4, 1300.0, 20.2), (CosLsf::CosG160mLp4, 1550.0, 19.5)]
+        {
             let fwhm = lsf.fwhm_kms(lam);
-            assert!((12.0..=30.0).contains(&fwhm), "{lsf:?} FWHM {fwhm} km/s");
+            assert!((fwhm - want).abs() < 1.0, "{lsf:?} FWHM {fwhm} km/s, want {want}");
             // Power beyond +-1 FWHM: a Gaussian keeps ~2%; the raw COS tables give ~20%.
             let dv = 0.25;
-            let k = lsf.kernel(lam, dv);
+            let k = lsf.kernel(lam, dv, 1 << 16);
             let mid = (k.len() / 2) as f64;
             let outside: f64 = k
                 .iter()
@@ -213,8 +221,21 @@ mod tests {
 
     #[test]
     fn out_of_band_wavelength_uses_band_edge() {
-        let edge = CosLsf::CosG130mLp4.kernel(1134.0, 2.0);
-        assert_eq!(CosLsf::CosG130mLp4.kernel(1031.9, 2.0), edge);
+        let edge = CosLsf::CosG130mLp4.kernel(1134.0, 2.0, 1 << 16);
+        assert_eq!(CosLsf::CosG130mLp4.kernel(1031.9, 2.0, 1 << 16), edge);
+    }
+
+    #[test]
+    fn tiny_dv_kernel_stays_bounded() {
+        // A near-zero velocity step would ask for ~1e11 taps without the cap.
+        let k = CosLsf::CosG130mLp4.kernel(1300.0, 1e-9, 601);
+        assert_eq!(k.len(), 2 * 601 + 1);
+        assert!((k.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        let flux = vec![1.0; 601];
+        let out = CosLsf::CosG130mLp4.convolve(&flux, 1e-9, 1300.0);
+        assert_eq!(out.len(), 601);
+        assert!(out.iter().all(|f| (f - 1.0).abs() < 1e-12));
+        assert_eq!(CosLsf::CosG130mLp4.convolve(&flux, f64::NAN, 1300.0), flux);
     }
 
     #[test]
