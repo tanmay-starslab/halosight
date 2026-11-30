@@ -313,7 +313,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "FeII 2600",
         lambda_a: 2600.1729,
         f_osc: 0.2394,
-        gamma_s: 2.35e8,
+        gamma_s: 2.70e8, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_2600 + A_2626)
         mass_amu: 55.845,
         solar_abundance: 3.16e-5,
         scales_with_z: true,
@@ -1603,6 +1603,7 @@ mod tests {
         assert_eq!(IonId::SiIII.spec().gamma_s, 2.48e9);
         assert_eq!(IonId::OI.spec().f_osc, 0.0480);
         assert_eq!(IonId::OI.spec().gamma_s, 5.65e8);
+        assert_eq!(IonId::FeII.spec().gamma_s, 2.70e8);
         // O VIII Ly-alpha doublet blend, Verner, Verner & Ferland (1996, ADNDT 64, 1):
         // 18.9671 A (f = 0.277) + 18.9725 A (f = 0.139); f-weighted centroid, summed f.
         assert_eq!(IonId::OVIII.spec().lambda_a, 18.9689);
@@ -1622,6 +1623,55 @@ mod tests {
             assert_eq!(d.f_osc_blue, spec.f_osc, "{} f_osc", spec.name);
             assert_eq!(d.gamma_blue_s, spec.gamma_s, "{} gamma_s", spec.name);
         }
+
+        // Cross-check ALL DtbIonId blue and red doublet lines against voigt_fit::LINE_ID_CATALOG
+        // so vacuum wavelengths, oscillator strengths, and damping constants cannot drift.
+        let dtb_catalog_pairs: [(crate::outflows::DtbIonId, &str, Option<&str>); 5] = [
+            (crate::outflows::DtbIonId::MgII, "MgII_2796", Some("MgII_2803")),
+            (crate::outflows::DtbIonId::SiII, "SiII_1260", None), // Si II* 1264.7377 is excited fine-structure
+            (crate::outflows::DtbIonId::CIV, "CIV_1548", Some("CIV_1551")),
+            (crate::outflows::DtbIonId::OVI, "OVI_1032", Some("OVI_1038")),
+            (crate::outflows::DtbIonId::NaID, "NaI_5892", Some("NaI_5898")),
+        ];
+        assert_eq!(dtb_catalog_pairs.len(), crate::outflows::ALL_DTB_IONS.len());
+        for (dtb, blue_id, red_id) in dtb_catalog_pairs {
+            let d = dtb.spec();
+            let blue = crate::voigt_fit::lookup_line(blue_id).expect(blue_id);
+            assert_eq!(d.lambda_blue_ang, blue.lambda_rest_a, "{blue_id} lambda");
+            assert_eq!(d.f_osc_blue, blue.f_osc, "{blue_id} f_osc");
+            assert_eq!(d.gamma_blue_s, blue.gamma_s, "{blue_id} gamma_s");
+            if let Some(rid) = red_id {
+                let red = crate::voigt_fit::lookup_line(rid).expect(rid);
+                assert_eq!(d.lambda_red_ang, red.lambda_rest_a, "{rid} lambda");
+                assert_eq!(d.f_osc_red, red.f_osc, "{rid} f_osc");
+                assert_eq!(d.gamma_red_s, red.gamma_s, "{rid} gamma_s");
+            }
+            let expected_sep_kms =
+                299_792.458 * (d.lambda_red_ang - d.lambda_blue_ang) / d.lambda_blue_ang;
+            assert!(
+                (d.doublet_sep_kms - expected_sep_kms).abs() < 0.05,
+                "{} doublet_sep_kms: {} vs expected {:.4}",
+                d.code,
+                d.doublet_sep_kms,
+                expected_sep_kms
+            );
+        }
+
+        // Literal pins for DtbIonId::NaID vacuum wavelengths (Morton 2003 Table 2) and
+        // DtbIonId::SiII excited fine-structure Si II* 1264.7377 damping constant:
+        let na = crate::outflows::DtbIonId::NaID.spec();
+        assert_eq!(na.lambda_blue_ang, 5891.5833);
+        assert_eq!(na.lambda_red_ang, 5897.5581);
+        assert_eq!(na.f_osc_blue, 0.6405);
+        assert_eq!(na.f_osc_red, 0.3199);
+        assert_eq!(na.gamma_blue_s, 6.16e7);
+        assert_eq!(na.gamma_red_s, 6.14e7);
+        assert_eq!(na.doublet_sep_kms, 304.03);
+
+        let si2 = crate::outflows::DtbIonId::SiII.spec();
+        assert_eq!(si2.lambda_red_ang, 1264.7377);
+        assert_eq!(si2.f_osc_red, 1.09);
+        assert_eq!(si2.gamma_red_s, 3.04e9);
     }
 
     #[test]
