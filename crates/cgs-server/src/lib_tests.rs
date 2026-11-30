@@ -2759,6 +2759,7 @@ use std::io::Read;
         assert!(hdr("x-cgs-sigma-max").parse::<f32>().unwrap().is_finite());
         let body_bin = resp_bin.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body_bin.len(), 16 * 12 * 4);
+        assert_eq!(&body_bin[..], &raw_coarse[..], "binary plane must match the base64 JSON plane byte for byte");
         let finite_coarse = raw_coarse
             .as_chunks::<4>()
             .0

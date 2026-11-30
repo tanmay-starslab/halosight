@@ -232,7 +232,9 @@ void main() {
     if (s == 0 || s == 4) { if (mk.y <= ta || mk.x >= ta + tl) continue;
       k0 = max(0, int(floor((mk.x - ta) / h - jit))); n = min(n, int(ceil((mk.y - ta) / h - jit)) + 1); }
     int lm = lg >= 0 ? lg : ls; float lfloor = tfMode ? uTFWin.x : uWin.x;
-    bool skipOk = uMacN > 0 && uMode == 1 && !velMode && lm >= 0 && cg < 0 && cs < 0 && (lg < 0 || hv(gHave, lg) >= 0.999)
+    /* macroExit decodes the max code as the highest value, so bound gas needs an increasing code-to-value map */
+    bool skipOk = uMacN > 0 && uMode == 1 && !velMode && lm >= 0 && cg < 0 && cs < 0
+      && (lg < 0 || (hv(gHave, lg) >= 0.999 && uGasRange.y > uGasRange.x))
       && (ls < 0 || (ls == lm && hv(uStarHave, ls) >= 0.999));
     for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096) break; it++;
@@ -336,11 +338,12 @@ void main() {
    or 255 where any star texel has colour or real dust (c = 4: rgb > 0 or 0 < a < 255; a = 255 is the no-dust sentinel,
    handled in the shader), then dilated by one block, since a sample's trilinear corners reach one texel past its block */
 export function macroMax(d, n, c = 1, B = 8) {
-  const M = Math.ceil(n / B), raw = new Uint8Array(M * M * M), out = new Uint8Array(M * M * M);
+  if (B & (B - 1)) throw new Error("macroMax: B must be a power of two");
+  const sh = 31 - Math.clz32(B), M = Math.ceil(n / B), raw = new Uint8Array(M * M * M), out = new Uint8Array(M * M * M);
   for (let z = 0, i = 0; z < n; z++) for (let y = 0; y < n; y++) {
-    const row = ((z / B | 0) * M + (y / B | 0)) * M;
-    if (c === 1) for (let x = 0; x < n; x++, i++) { const v = d[i], k = row + (x / B | 0); if (v > raw[k]) raw[k] = v; }
-    else for (let x = 0; x < n; x++, i += 4) if (d[i] | d[i + 1] | d[i + 2] || (d[i + 3] > 0 && d[i + 3] < 255)) raw[row + (x / B | 0)] = 255;
+    const row = ((z >> sh) * M + (y >> sh)) * M;
+    if (c === 1) for (let x = 0; x < n; x++, i++) { const v = d[i], k = row + (x >> sh); if (v > raw[k]) raw[k] = v; }
+    else for (let x = 0; x < n; x++, i += 4) if (d[i] | d[i + 1] | d[i + 2] || (d[i + 3] > 0 && d[i + 3] < 255)) raw[row + (x >> sh)] = 255;
   }
   for (let z = 0; z < M; z++) for (let y = 0; y < M; y++) for (let x = 0; x < M; x++) {
     let m = 0;

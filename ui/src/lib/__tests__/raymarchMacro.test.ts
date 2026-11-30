@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { macroMax, packMacro } from '../../../../portals/cgm/js/raymarch.js';
+import { FRAG, macroMax, packMacro } from '../../../../portals/cgm/js/raymarch.js';
 
 const B = 8;
 
 // The raymarcher skips a macrocell only if every texel a sample inside it can read (its 8 trilinear corners, clamped to the
 // cube) is at or below the cell's value, so check exactly that for random sample positions.
-test('macroMax bounds every trilinear corner of samples inside each macrocell', () => {
-  const n = 40; // not a multiple of 8: the last cell is partial
+for (const B of [4, 8, 16]) test(`macroMax bounds every trilinear corner of samples inside each macrocell (B = ${B})`, () => {
+  const n = 40; // not a multiple of B: the last cell is partial
   const d = new Uint8Array(n * n * n);
   let seed = 7;
   const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32);
@@ -64,4 +64,13 @@ test('packMacro interleaves gas and star slots and marks missing slots as non-em
   assert.deepEqual([out[0], out[1]], [3, 255]); // slot 0: gas 3, stars unknown
   assert.deepEqual([out[16], out[17]], [255, 255]); // slot 1: both unknown
   assert.deepEqual([out[32], out[33]], [255, 9]); // slot 2
+});
+
+test('macroMax rejects a block size that is not a power of two', () => {
+  assert.throws(() => macroMax(new Uint8Array(27), 3, 1, 6), /power of two/);
+});
+
+// viewer3d.js patches this line for the analytic dust disk and throws at runtime if it is missing
+test('raymarch FRAG still holds the dust slab patch target', () => {
+  assert.ok(FRAG.includes('bool starEmpty = !starsOn || m.g < 0.5;'));
 });
