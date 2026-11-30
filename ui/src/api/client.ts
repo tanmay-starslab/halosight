@@ -1,3 +1,4 @@
+import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { activeResolvingPower } from '../lib/lsf';
@@ -997,6 +998,7 @@ export interface CastSightlineResult {
   multiMessenger?: MultiMessengerIntegrals | null;
   /** Server base noise seed (decimal u64), for client-side re-convolution. */
   noiseSeed?: string;
+  absorbers?: SpiceAbsorber[];
 }
 
 interface AtomicLineData {
@@ -2221,6 +2223,7 @@ export async function castSightlineRay(params: {
           run_voigt_fit: false,
         },
         include_samples: false,
+        include_absorbers: true,
         ...(!isLocalSnapshot
           ? {
               object_id: object.id,
@@ -2309,6 +2312,7 @@ export async function castSightlineRay(params: {
           anomalies: parsedAnomalies,
           multiMessenger: parsedMultiMessenger,
           ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
+          absorbers: parseSpiceAbsorbers(json.absorbers),
         };
       }
     }
