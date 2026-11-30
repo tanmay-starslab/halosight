@@ -845,7 +845,7 @@ function ensureZoomStyles(): void {
       animation: modal-scrim-in 170ms var(--ease-flow) both;
     }
     .ion-zoom-card {
-      width: min(980px, calc(100vw - 32px));
+      width: min(1040px, calc(100vw - 32px));
       height: min(760px, calc(100vh - 32px));
       max-height: calc(100vh - 32px);
       display: flex;
@@ -864,9 +864,10 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-head {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 8px 12px;
       padding: 11px 15px;
       border-bottom: 1px solid var(--border-hairline);
       background: var(--bg-glass);
@@ -874,22 +875,24 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-head-left {
       display: flex;
-      align-items: center;
-      gap: 6px 10px;
-      flex: 1 1 auto;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 5px;
+      flex: 1 1 380px;
       min-width: 0;
-      flex-wrap: wrap;
+      max-width: 100%;
     }
     .ion-zoom-title {
-      display: inline-flex;
+      display: flex;
       align-items: center;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 6px;
+      max-width: 100%;
       font-family: ${UI_SANS};
       font-size: 15px;
       font-weight: 650;
       letter-spacing: -0.01em;
       color: var(--text-primary);
-      white-space: nowrap;
     }
     .ion-zoom-dot {
       width: 8px;
@@ -954,21 +957,25 @@ function ensureZoomStyles(): void {
       opacity: 0.78;
     }
     .ion-zoom-sub {
-      display: inline-flex;
+      display: flex;
       align-items: center;
-      gap: 10px;
+      flex-wrap: wrap;
+      gap: 3px 10px;
+      max-width: 100%;
       font-family: ${UI_MONO};
       font-size: 12px;
+      line-height: 1.3;
       color: var(--text-secondary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      white-space: normal;
+      overflow: visible;
     }
     .ion-zoom-actions {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 5px;
       flex-shrink: 0;
+      margin-left: auto;
     }
     .ion-zoom-subbar {
       display: flex;

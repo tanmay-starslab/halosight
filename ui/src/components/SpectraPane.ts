@@ -8344,10 +8344,14 @@ export class SpectraPane {
       }
 
       const maxLeftW = Math.max(24, rightEdge - leftX - reservedRightW);
-      ctx.font = `600 ${leftFontSize}px ${UI_FONT}`;
+      let actualLeftFontSize = leftFontSize;
+      ctx.font = `600 ${actualLeftFontSize}px ${UI_FONT}`;
       if (ctx.measureText(leftLabel).width > maxLeftW) {
-        const strippedDec = leftLabel.replace(/\.\d+$/, '');
-        leftLabel = ctx.measureText(strippedDec).width <= maxLeftW ? strippedDec : compactLeftLabel;
+        actualLeftFontSize = Math.max(10.5, leftFontSize - 1);
+        ctx.font = `600 ${actualLeftFontSize}px ${UI_FONT}`;
+        if (ctx.measureText(leftLabel).width > maxLeftW) {
+          leftLabel = compactLeftLabel;
+        }
       }
       ctx.save();
       ctx.beginPath();

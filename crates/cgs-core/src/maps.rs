@@ -298,7 +298,7 @@ struct Grids {
 /// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside).
 /// Loaders keep box-frame velocities, so kinematic maps subtract this to work in the halo frame.
 pub fn gas_bulk_velocity(snap: &GasSnapshot) -> [f64; 3] {
-    let c = snap.meta.center_kpc;
+    let c = snap.effective_center_kpc();
     let r2_max = if snap.meta.rvir_kpc > 0.0 {
         snap.meta.rvir_kpc.powi(2)
     } else {
@@ -387,7 +387,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let inv_pix = 1.0 / pix;
     let inv_area = inv_pix * inv_pix;
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let z = snap.meta.redshift.max(0.0);
     let ksz = field == MapField::Cell(VolumeField::Ksz);
     let bulk = if ksz || matches!(field, MapField::Vrad | MapField::VelLos) {
@@ -863,7 +863,7 @@ pub fn render_stellar_composite(
     };
 
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
-    let center = snap.meta.center_kpc;
+    let center = snap.effective_center_kpc();
     let min_len = (stars.len() / (2 * rayon::current_num_threads().max(1))).max(2048);
 
     struct StarAcc {
