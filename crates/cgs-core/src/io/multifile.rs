@@ -164,12 +164,45 @@ pub struct SnapshotShardSet {
 }
 
 impl SnapshotShardSet {
-    /// Shard indices absent from `0..=max(shard_indices)`; empty for complete sets.
+    /// First (at most 16) shard indices absent from `0..=max(shard_indices)`; empty for complete
+    /// sets. Capped because the max index comes from a file name and can be ~4e9.
     pub fn missing_shard_indices(&self) -> Vec<u32> {
-        let max = self.shard_indices.iter().copied().max().unwrap_or(0);
-        (0..=max)
-            .filter(|i| self.shard_indices.binary_search(i).is_err())
-            .collect()
+        const CAP: usize = 16;
+        let mut sorted = self.shard_indices.clone();
+        sorted.sort_unstable();
+        let mut missing = Vec::new();
+        let mut next = 0u32;
+        for i in sorted {
+            while next < i && missing.len() < CAP {
+                missing.push(next);
+                next += 1;
+            }
+            if missing.len() >= CAP {
+                break;
+            }
+            next = next.max(i.saturating_add(1));
+        }
+        missing
+    }
+
+    /// Why this shard set cannot be loaded as one volume (repeated or interior-missing shard
+    /// indices), or `None`. Trailing shards past the largest present index cannot be seen here.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        let mut sorted = self.shard_indices.clone();
+        sorted.sort_unstable();
+        if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
+            return Some(format!(
+                "multi-file snapshot '{}' has two files for shard {} (e.g. .1 and .01); keep one",
+                self.display_name, w[0]
+            ));
+        }
+        let missing = self.missing_shard_indices();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "multi-file snapshot '{}' is missing shard(s) {missing:?}; loading it would leave holes in the volume",
+                self.display_name
+            )
+        })
     }
 }
 
@@ -1147,12 +1180,8 @@ pub fn load_hdf5_subvolume(
             shard_set.format
         )));
     }
-    let missing = shard_set.missing_shard_indices();
-    if !missing.is_empty() {
-        return Err(SnapshotError::InvalidFormat(format!(
-            "multi-file snapshot '{}' is missing shard(s) {missing:?}; loading it would leave holes in the volume",
-            shard_set.display_name
-        )));
+    if let Some(reason) = shard_set.incomplete_reason() {
+        return Err(SnapshotError::InvalidFormat(reason));
     }
 
     let clean = filter.sanitized();
@@ -1416,6 +1445,31 @@ mod tests {
         let err = load_hdf5_subvolume(&dir, &SubvolumeFilter::default()).unwrap_err();
         assert!(err.to_string().contains("missing shard(s) [2]"), "{err}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_shards_with_huge_index_are_capped() {
+        let dir = make_temp_dir("huge_gap");
+        for idx in [0u32, 4_000_000_000] {
+            write_dummy(&dir.join(format!("x.{idx}.hdf5")), 64);
+        }
+        let set = resolve_snapshot_shards(&dir).unwrap();
+        assert_eq!(set.missing_shard_indices(), (1..=16).collect::<Vec<u32>>());
+        assert!(set.incomplete_reason().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_duplicate_shard_index_is_rejected() {
+        let dir = make_temp_dir("dup_shard");
+        for name in ["snap.0.hdf5", "snap.1.hdf5", "snap.01.hdf5"] {
+            write_dummy(&dir.join(name), 64);
+        }
+        let set = resolve_snapshot_shards(&dir).unwrap();
+        assert!(set.missing_shard_indices().is_empty());
+        let err = load_hdf5_subvolume(&dir, &SubvolumeFilter::default()).unwrap_err();
+        assert!(err.to_string().contains("two files for shard 1"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
