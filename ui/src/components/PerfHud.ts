@@ -89,12 +89,16 @@ export class PerfHud {
   private frameMsEl!: HTMLElement;
   private rendererEl!: HTMLElement;
   private memEl!: HTMLElement;
+  private rayEl!: HTMLElement;
+  private voxEl!: HTMLElement;
 
   private visible = false;
   private fps = 60;
   private frameMs = 16.7;
   private rawRenderer = '';
   private memoryMb = 0;
+  private rayMs = 0;
+  private voxMs = 0;
 
   private lastIframeUpdateMs = 0;
   private hostRendererProbed = false;
@@ -130,6 +134,10 @@ export class PerfHud {
       <div class="perf-hud-item perf-hud-renderer mono" data-slot="perf-renderer" title="Active WebGL2 Renderer">WebGL2</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
       <div class="perf-hud-item mono" data-slot="perf-mem" title="Embedded Rust server RSS memory">-- MB</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item mono" data-slot="perf-ray" title="Last sightline ray time">Ray -- ms</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item mono" data-slot="perf-vox" title="Last voxelize time">Vox -- ms</div>
       <button
         type="button"
         class="perf-hud-close"
@@ -143,6 +151,8 @@ export class PerfHud {
     this.frameMsEl = this.el.querySelector('[data-slot="perf-framems"]')!;
     this.rendererEl = this.el.querySelector('[data-slot="perf-renderer"]')!;
     this.memEl = this.el.querySelector('[data-slot="perf-mem"]')!;
+    this.rayEl = this.el.querySelector('[data-slot="perf-ray"]')!;
+    this.voxEl = this.el.querySelector('[data-slot="perf-vox"]')!;
 
     this.el.querySelector('[data-action="close-perf-hud"]')?.addEventListener('click', () => {
       this.setVisible(false);
@@ -213,6 +223,14 @@ export class PerfHud {
   updateMemoryMb(mb: number): void {
     if (!Number.isFinite(mb) || mb < 0) return;
     this.memoryMb = mb;
+    if (this.visible) {
+      this.syncDisplay();
+    }
+  }
+
+  updateLatencies(rayMs: number, voxMs: number): void {
+    this.rayMs = Number.isFinite(rayMs) && rayMs > 0 ? rayMs : 0;
+    this.voxMs = Number.isFinite(voxMs) && voxMs > 0 ? voxMs : 0;
     if (this.visible) {
       this.syncDisplay();
     }
@@ -308,5 +326,7 @@ export class PerfHud {
     this.rendererEl.title = `WebGL2 Renderer: ${fullRenderer}`;
 
     this.memEl.textContent = this.memoryMb > 0 ? `${Math.round(this.memoryMb)} MB` : '-- MB';
+    this.rayEl.textContent = this.rayMs > 0 ? `Ray ${this.rayMs.toFixed(1)} ms` : 'Ray -- ms';
+    this.voxEl.textContent = this.voxMs > 0 ? `Vox ${this.voxMs.toFixed(1)} ms` : 'Vox -- ms';
   }
 }

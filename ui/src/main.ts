@@ -4657,6 +4657,7 @@ function bootstrap(): void {
     }
     if (changed.has('telemetry')) {
       perfHud.updateMemoryMb(state.telemetry.memoryMb);
+      perfHud.updateLatencies(state.telemetry.rayLatencyMs, state.telemetry.voxelizeLatencyMs);
     }
     if (state.hdf5ModalOpen) {
       void hdf5Modal.ensureLoaded();
