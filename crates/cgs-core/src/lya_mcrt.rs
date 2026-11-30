@@ -26,6 +26,7 @@
 
 use crate::snapshot::{GasSnapshot, SplitMix64};
 use crate::voigt::{faddeeva_voigt_h, SQRT_PI_E2_OVER_MEC};
+use crate::xray::cell_volume_kpc3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
@@ -1339,11 +1340,15 @@ pub fn run_lya_snapshot_mcrt(
     let r_max = (snapshot.meta.rvir_kpc.max(snapshot.meta.box_size_kpc * 0.45)).clamp(15.0, 120.0);
     let dr = r_max / (n_shells as f64);
 
-    let mut sum_nhi = vec![0.0_f64; n_shells];
+    let mut sum_nhi_vol = vec![0.0_f64; n_shells];
+    let mut sum_vol = vec![0.0_f64; n_shells];
     let mut sum_t_w = vec![0.0_f64; n_shells];
     let mut sum_vr_w = vec![0.0_f64; n_shells];
     let mut sum_z_w = vec![0.0_f64; n_shells];
     let mut sum_w = vec![0.0_f64; n_shells];
+    let mut sum_t_vol = vec![0.0_f64; n_shells];
+    let mut sum_vr_vol = vec![0.0_f64; n_shells];
+    let mut sum_z_vol = vec![0.0_f64; n_shells];
     let mut counts = vec![0usize; n_shells];
 
     let [cx, cy, cz] = snapshot.effective_center_kpc();
@@ -1354,6 +1359,10 @@ pub fn run_lya_snapshot_mcrt(
         let dz = f64::from(snapshot.z_kpc[i]) - cz;
         let rad = (dx * dx + dy * dy + dz * dz).sqrt();
         if rad >= r_max {
+            continue;
+        }
+        let vol_i = cell_volume_kpc3(snapshot, i);
+        if !vol_i.is_finite() || vol_i <= 0.0 {
             continue;
         }
         let bi = ((rad / dr) as usize).min(n_shells - 1);
@@ -1370,50 +1379,64 @@ pub fn run_lya_snapshot_mcrt(
         } else {
             0.0
         };
-        let w = (nhi + 1.0e-8).max(1.0e-8);
-        sum_nhi[bi] += nhi;
+        // Volume-weighted radial n_HI and M_HI-weighted (n_HI * V_i) gas properties
+        // so Lagrangian moving-mesh/SPH cells (V_i = m_i / rho_i) do not bias toward tiny dense clumps.
+        let w = nhi * vol_i;
+        sum_nhi_vol[bi] += w;
+        sum_vol[bi] += vol_i;
         sum_t_w[bi] += t * w;
         sum_vr_w[bi] += vr * w;
         sum_z_w[bi] += z_sol * w;
         sum_w[bi] += w;
+        sum_t_vol[bi] += t * vol_i;
+        sum_vr_vol[bi] += vr * vol_i;
+        sum_z_vol[bi] += z_sol * vol_i;
         counts[bi] += 1;
     }
 
     let mut shells = Vec::with_capacity(n_shells);
+    let mut shell_z = Vec::with_capacity(n_shells);
     let mut total_nhi_col = 0.0_f64;
-    let mut total_tau_dust = 0.0_f64;
     let mut nhi_weighted_t = 0.0_f64;
     let mut nhi_weighted_vr = 0.0_f64;
 
     for bi in 0..n_shells {
         let r_in = bi as f64 * dr;
         let r_out = (bi + 1) as f64 * dr;
-        let (n_hi, t_shell, vr_shell, z_shell) = if counts[bi] > 0 && sum_w[bi] > 0.0 {
-            let n_mean = (sum_nhi[bi] / (counts[bi] as f64)).max(1.0e-7);
-            let t_mean = (sum_t_w[bi] / sum_w[bi]).clamp(2.0e3, 1.0e5);
-            let vr_mean = (sum_vr_w[bi] / sum_w[bi]).clamp(-300.0, 400.0);
-            let z_mean = (sum_z_w[bi] / sum_w[bi]).clamp(0.01, 3.0);
+        let (n_hi, t_shell, vr_shell, z_shell) = if counts[bi] > 0 && sum_vol[bi] > 0.0 {
+            let n_mean = (sum_nhi_vol[bi] / sum_vol[bi]).max(1.0e-7);
+            let (t_mean, vr_mean, z_mean) = if sum_w[bi] > 0.0 {
+                (
+                    (sum_t_w[bi] / sum_w[bi]).clamp(2.0e3, 1.0e5),
+                    (sum_vr_w[bi] / sum_w[bi]).clamp(-300.0, 400.0),
+                    (sum_z_w[bi] / sum_w[bi]).clamp(0.01, 3.0),
+                )
+            } else {
+                (
+                    (sum_t_vol[bi] / sum_vol[bi]).clamp(2.0e3, 1.0e5),
+                    (sum_vr_vol[bi] / sum_vol[bi]).clamp(-300.0, 400.0),
+                    (sum_z_vol[bi] / sum_vol[bi]).clamp(0.01, 3.0),
+                )
+            };
             (n_mean, t_mean, vr_mean, z_mean)
         } else {
             // Smooth CGM fallback if a shell is empty in a sparse cutout
             (1.0e-5, 1.5e4, 45.0, 0.25)
         };
         let shell_nhi = n_hi * dr * KPC_TO_CM;
-        // Laursen, Sommer-Larsen & Andersen (2009) dust cross-section per H atom ~ 1.5e-21 (Z/Zsun) cm^2
-        let shell_tau_dust = (shell_nhi * 1.2e-21 * z_shell * dust_scale).clamp(0.0, 0.35);
 
         total_nhi_col += shell_nhi;
-        total_tau_dust += shell_tau_dust;
         nhi_weighted_t += t_shell * shell_nhi;
         nhi_weighted_vr += vr_shell * shell_nhi;
 
+        shell_z.push(z_shell);
         shells.push(RadialGasShell {
             r_in_kpc: r_in,
             r_out_kpc: r_out,
             n_hi_cm3: n_hi,
             temp_k: t_shell,
             v_radial_kms: vr_shell,
-            tau_dust: shell_tau_dust,
+            tau_dust: 0.0,
         });
     }
 
@@ -1425,10 +1448,23 @@ pub fn run_lya_snapshot_mcrt(
             sh.n_hi_cm3 *= rescale;
         }
     }
-    // Keep total CGM dust optical depth physically realistic for resonant transfer
-    let target_total_tau_dust = total_tau_dust.clamp(0.0, 0.85 * dust_scale.max(0.0));
-    if total_tau_dust > 1.0e-9 && target_total_tau_dust < total_tau_dust {
-        let d_rescale = target_total_tau_dust / total_tau_dust;
+
+    // Compute dust optical depth AFTER column clamping so tau_dust remains physically coupled
+    // to the actual (or clamped) shell N_HI and metallicity:
+    // Laursen, Sommer-Larsen & Andersen (2009) dust cross-section per H atom ~ 1.2e-21 (Z/Zsun) cm^2
+    let mut total_tau_dust = 0.0_f64;
+    for (sh, &z_shell) in shells.iter_mut().zip(shell_z.iter()) {
+        let shell_nhi = sh.n_hi_cm3 * dr * KPC_TO_CM;
+        let shell_tau_dust = (shell_nhi * 1.2e-21 * z_shell * dust_scale).max(0.0);
+        sh.tau_dust = shell_tau_dust;
+        total_tau_dust += shell_tau_dust;
+    }
+
+    // Keep total CGM dust optical depth within the solver ceiling [0, 2.5] while preserving
+    // per-shell dust ratios and keeping res.tau_dust consistent with sum(sh.tau_dust).
+    let max_tau_dust = 2.5_f64;
+    if total_tau_dust > max_tau_dust {
+        let d_rescale = max_tau_dust / total_tau_dust;
         for sh in &mut shells {
             sh.tau_dust *= d_rescale;
         }
@@ -1874,10 +1910,365 @@ mod tests {
 
         assert_eq!(res.mode, "snapshot");
         assert_eq!(res.radial_shells.len(), 12);
-        assert!(res.f_esc_lya.is_finite() && res.f_esc_lya > 0.0 && res.f_esc_lya <= 1.0);
+        assert!(
+            res.f_esc_lya.is_finite() && (0.0..=1.0).contains(&res.f_esc_lya),
+            "expected finite f_esc_lya in [0, 1], got {}",
+            res.f_esc_lya
+        );
         assert!(res.delta_v_peak_kms.is_finite());
         assert!(res.halo_scale_length_kpc.is_finite() && res.halo_scale_length_kpc > 0.0);
         assert!(res.flux_norm.iter().all(|v| v.is_finite()));
         assert!(!res.sb_profile.is_empty());
+
+        // Dust-free snapshot run must strictly conserve photons (f_esc_lya == 1.0).
+        let res_no_dust = run_lya_snapshot_mcrt(
+            &snap,
+            &LyaSnapshotRequest {
+                n_shells: 12,
+                dust_scale: 0.0,
+                n_photons: 500,
+                seed: 404,
+                ..LyaSnapshotRequest::default()
+            },
+        )
+        .expect("dust-free snapshot MCRT should succeed");
+        assert!(
+            (res_no_dust.f_esc_lya - 1.0).abs() < 1.0e-12 && res_no_dust.n_absorbed_dust == 0,
+            "dust-free snapshot MCRT must conserve photons: f_esc_lya={}",
+            res_no_dust.f_esc_lya
+        );
+    }
+
+    fn make_test_snapshot_meta(name: &str, rvir_kpc: f64, num_cells: usize) -> crate::snapshot::SnapshotMeta {
+        crate::snapshot::SnapshotMeta {
+            name: name.into(),
+            format: crate::snapshot::SimFormat::ArepoTng,
+            num_cells,
+            redshift: 0.0,
+            box_size_kpc: 2.0 * rvir_kpc,
+            center_kpc: [0.0, 0.0, 0.0],
+            rvir_kpc,
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        }
+    }
+
+    #[test]
+    fn snapshot_volume_weighted_nhi_and_mhi_weighted_shell_properties() {
+        // Multi-resolution equal-mass Lagrangian shells (AREPO/SPH):
+        // In each of 6 radial shells (dr = 10 kpc, r_max = 60 kpc), place:
+        //   - 9 tiny dense clump cells:  m = 1e5 Msun, n_H = 1.0 cm^-3,    x_HI = 1.0  (V_dense / V0 = 1)
+        //   - 1 large diffuse halo cell: m = 1e5 Msun, n_H = 1e-4 cm^-3,   x_HI = 0.1  (V_diff  / V0 = 1e4)
+        //
+        // Exact volume-weighted <n_HI>_V = (9*1.0*1 + 1*1e-5*1e4) / (9*1 + 1e4) = 9.1 / 10009.0 cm^-3
+        // (whereas an unweighted cell mean would give ~0.90 cm^-3, ~1000x too high!).
+        // Exact M_HI-weighted (n_HI * V_i) weights: w_dense_tot = 9.0, w_diff = 0.1, w_tot = 9.1.
+        let r_max = 60.0_f64;
+        let n_shells = 6usize;
+        let dr = r_max / (n_shells as f64);
+
+        let mut x_kpc = Vec::new();
+        let mut y_kpc = Vec::new();
+        let mut z_kpc = Vec::new();
+        let mut vx_kms = Vec::new();
+        let mut vy_kms = Vec::new();
+        let mut vz_kms = Vec::new();
+        let mut nh_cm3 = Vec::new();
+        let mut temp_k = Vec::new();
+        let mut metallicity_zsun = Vec::new();
+        let mut hsml_kpc = Vec::new();
+        let mut mass_msun = Vec::new();
+        let mut x_hi = Vec::new();
+
+        // Unit directions spanning +/- x, y, z so [0, 0, 0] is strictly inside the cell bounding box.
+        let dirs: [[f64; 3]; 10] = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.577_350_269_2, 0.577_350_269_2, 0.577_350_269_2],
+            [-0.577_350_269_2, 0.577_350_269_2, 0.577_350_269_2],
+            [0.577_350_269_2, -0.577_350_269_2, 0.577_350_269_2],
+            [0.577_350_269_2, 0.577_350_269_2, -0.577_350_269_2],
+        ];
+
+        for bi in 0..n_shells {
+            let r_mid = (bi as f64 + 0.5) * dr;
+            // 9 tiny dense clump cells
+            for d in &dirs[0..9] {
+                x_kpc.push((r_mid * d[0]) as f32);
+                y_kpc.push((r_mid * d[1]) as f32);
+                z_kpc.push((r_mid * d[2]) as f32);
+                let vr = 20.0_f64;
+                vx_kms.push((vr * d[0]) as f32);
+                vy_kms.push((vr * d[1]) as f32);
+                vz_kms.push((vr * d[2]) as f32);
+                nh_cm3.push(1.0_f32);
+                temp_k.push(5.0e3_f32);
+                metallicity_zsun.push(1.0_f32);
+                hsml_kpc.push(0.05_f32);
+                mass_msun.push(1.0e5_f32);
+                x_hi.push(1.0_f32);
+            }
+            // 1 large diffuse halo cell (same mass, 1e4x larger volume)
+            let d = dirs[9];
+            x_kpc.push((r_mid * d[0]) as f32);
+            y_kpc.push((r_mid * d[1]) as f32);
+            z_kpc.push((r_mid * d[2]) as f32);
+            let vr = 200.0_f64;
+            vx_kms.push((vr * d[0]) as f32);
+            vy_kms.push((vr * d[1]) as f32);
+            vz_kms.push((vr * d[2]) as f32);
+            nh_cm3.push(1.0e-4_f32);
+            temp_k.push(5.0e4_f32);
+            metallicity_zsun.push(0.2_f32);
+            hsml_kpc.push(2.0_f32);
+            mass_msun.push(1.0e5_f32);
+            x_hi.push(0.1_f32);
+        }
+
+        let n_cells = x_kpc.len();
+        let snap = GasSnapshot {
+            meta: make_test_snapshot_meta("multires-volume-weight-test", r_max, n_cells),
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms,
+            vy_kms,
+            vz_kms,
+            nh_cm3,
+            temp_k,
+            metallicity_zsun,
+            hsml_kpc,
+            mass_msun,
+            x_hi,
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        };
+
+        let dust_scale = 1.0;
+        let res = run_lya_snapshot_mcrt(
+            &snap,
+            &LyaSnapshotRequest {
+                n_shells,
+                dust_scale,
+                n_photons: 500,
+                seed: 455,
+                ..LyaSnapshotRequest::default()
+            },
+        )
+        .expect("multi-resolution snapshot MCRT should succeed");
+
+        let expected_nhi_v = 9.1_f64 / 10_009.0_f64;
+        let expected_total_col = expected_nhi_v * r_max * KPC_TO_CM;
+        let expected_t = (9.0 * 5.0e3 + 0.1 * 5.0e4) / 9.1;
+        let expected_vr = (9.0 * 20.0 + 0.1 * 200.0) / 9.1;
+        let expected_z = (9.0 * 1.0 + 0.1 * 0.2) / 9.1;
+        let expected_tau_dust = expected_total_col * 1.2e-21 * expected_z * dust_scale;
+
+        assert_eq!(res.radial_shells.len(), n_shells);
+        for (bi, sh) in res.radial_shells.iter().enumerate() {
+            let rel_n = (sh.n_hi_cm3 - expected_nhi_v).abs() / expected_nhi_v;
+            assert!(
+                rel_n < 1.0e-5,
+                "shell {bi}: expected volume-weighted <n_HI>_V = {expected_nhi_v:.8e}, got {:.8e} (rel err {rel_n:.2e})",
+                sh.n_hi_cm3
+            );
+            let rel_t = (sh.temp_k - expected_t).abs() / expected_t;
+            assert!(
+                rel_t < 1.0e-4,
+                "shell {bi}: expected M_HI-weighted T = {expected_t:.2}, got {:.2}",
+                sh.temp_k
+            );
+            let rel_vr = (sh.v_radial_kms - expected_vr).abs() / expected_vr;
+            assert!(
+                rel_vr < 1.0e-4,
+                "shell {bi}: expected M_HI-weighted vr = {expected_vr:.3}, got {:.3}",
+                sh.v_radial_kms
+            );
+        }
+
+        let got_col = 10.0_f64.powf(res.log_nhi);
+        let rel_col = (got_col - expected_total_col).abs() / expected_total_col;
+        assert!(
+            rel_col < 1.0e-5,
+            "expected exact integrated N_HI = {expected_total_col:.6e}, got {got_col:.6e} (rel err {rel_col:.2e})"
+        );
+        let rel_tau = (res.tau_dust - expected_tau_dust).abs() / expected_tau_dust;
+        assert!(
+            rel_tau < 1.0e-5,
+            "expected coupled tau_dust = {expected_tau_dust:.6e}, got {:.6e} (rel err {rel_tau:.2e})",
+            res.tau_dust
+        );
+    }
+
+    #[test]
+    fn snapshot_tau_dust_stays_coupled_to_nhi_when_column_clamp_engages() {
+        let r_max = 60.0_f64;
+        let n_shells = 6usize;
+        let dr = r_max / (n_shells as f64);
+
+        let build_uniform_snap = |name: &str, nh: f32, xhi: f32, z_sol: f32| -> GasSnapshot {
+            let dirs: [[f64; 3]; 6] = [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+            ];
+            let mut x_kpc = Vec::new();
+            let mut y_kpc = Vec::new();
+            let mut z_kpc = Vec::new();
+            let mut vx_kms = Vec::new();
+            let mut vy_kms = Vec::new();
+            let mut vz_kms = Vec::new();
+            let mut nh_cm3 = Vec::new();
+            let mut temp_k = Vec::new();
+            let mut metallicity_zsun = Vec::new();
+            let mut hsml_kpc = Vec::new();
+            let mut mass_msun = Vec::new();
+            let mut x_hi = Vec::new();
+
+            for bi in 0..n_shells {
+                let r_mid = (bi as f64 + 0.5) * dr;
+                for d in &dirs {
+                    x_kpc.push((r_mid * d[0]) as f32);
+                    y_kpc.push((r_mid * d[1]) as f32);
+                    z_kpc.push((r_mid * d[2]) as f32);
+                    vx_kms.push((80.0 * d[0]) as f32);
+                    vy_kms.push((80.0 * d[1]) as f32);
+                    vz_kms.push((80.0 * d[2]) as f32);
+                    nh_cm3.push(nh);
+                    temp_k.push(1.0e4_f32);
+                    metallicity_zsun.push(z_sol);
+                    hsml_kpc.push(0.5_f32);
+                    mass_msun.push(1.0e5_f32);
+                    x_hi.push(xhi);
+                }
+            }
+            let n_cells = x_kpc.len();
+            GasSnapshot {
+                meta: make_test_snapshot_meta(name, r_max, n_cells),
+                x_kpc,
+                y_kpc,
+                z_kpc,
+                vx_kms,
+                vy_kms,
+                vz_kms,
+                nh_cm3,
+                temp_k,
+                metallicity_zsun,
+                hsml_kpc,
+                mass_msun,
+                x_hi,
+                bx_ug: Vec::new(),
+                by_ug: Vec::new(),
+                bz_ug: Vec::new(),
+                ne_cm3: Vec::new(),
+                sfr_msun_yr: Vec::new(),
+                dust_msun: Vec::new(),
+                stars: None,
+                black_holes: None,
+            }
+        };
+
+        // 1) Upper column clamp: raw N_HI ~ 0.2 * 60 * 3.086e21 ~ 3.7e22 cm^-2 >> 1e21 cm^-2
+        let dust_scale = 1.0_f64;
+        let z_hi = 0.30_f64;
+        let snap_hi = build_uniform_snap("upper-clamp-z030", 0.2_f32, 1.0_f32, z_hi as f32);
+        let res_hi = run_lya_snapshot_mcrt(
+            &snap_hi,
+            &LyaSnapshotRequest {
+                n_shells,
+                dust_scale,
+                n_photons: 500,
+                seed: 456,
+                ..LyaSnapshotRequest::default()
+            },
+        )
+        .expect("upper-clamped snapshot MCRT should succeed");
+
+        assert!(
+            (res_hi.log_nhi - 21.0).abs() < 1.0e-6,
+            "expected upper column clamp at log10(N_HI)=21.0, got {:.6}",
+            res_hi.log_nhi
+        );
+        let expected_sigma_hi = 1.2e-21 * z_hi * dust_scale;
+        let total_nhi_hi = 10.0_f64.powf(res_hi.log_nhi);
+        let got_sigma_hi = res_hi.tau_dust / total_nhi_hi;
+        assert!(
+            (got_sigma_hi - expected_sigma_hi).abs() / expected_sigma_hi < 1.0e-5,
+            "upper-clamped tau_dust/N_HI must stay coupled to metallicity: expected {expected_sigma_hi:.6e}, got {got_sigma_hi:.6e} (tau_dust={:.4})",
+            res_hi.tau_dust
+        );
+        for (bi, sh) in res_hi.radial_shells.iter().enumerate() {
+            let sh_nhi = sh.n_hi_cm3 * (sh.r_out_kpc - sh.r_in_kpc) * KPC_TO_CM;
+            let sh_sigma = sh.tau_dust / sh_nhi;
+            assert!(
+                (sh_sigma - expected_sigma_hi).abs() / expected_sigma_hi < 1.0e-5,
+                "shell {bi}: tau_dust/N_HI decoupled on upper clamp: expected {expected_sigma_hi:.6e}, got {sh_sigma:.6e}"
+            );
+        }
+        let sum_shell_tau: f64 = res_hi.radial_shells.iter().map(|s| s.tau_dust).sum();
+        assert!((res_hi.tau_dust - sum_shell_tau).abs() < 1.0e-12);
+
+        // Linear metallicity scaling under identical upper column clamp (Z = 0.05 vs Z = 0.30)
+        let z_lo = 0.05_f64;
+        let snap_lo_z = build_uniform_snap("upper-clamp-z005", 0.2_f32, 1.0_f32, z_lo as f32);
+        let res_lo_z = run_lya_snapshot_mcrt(
+            &snap_lo_z,
+            &LyaSnapshotRequest {
+                n_shells,
+                dust_scale,
+                n_photons: 500,
+                seed: 456,
+                ..LyaSnapshotRequest::default()
+            },
+        )
+        .expect("low-Z upper-clamped snapshot MCRT should succeed");
+        let z_ratio = res_hi.tau_dust / res_lo_z.tau_dust;
+        assert!(
+            (z_ratio - (z_hi / z_lo)).abs() / (z_hi / z_lo) < 1.0e-5,
+            "expected tau_dust to scale linearly with Z even when N_HI is clamped: expected ratio {:.3}, got {:.3}",
+            z_hi / z_lo,
+            z_ratio
+        );
+
+        // 2) Lower column clamp: raw N_HI ~ 1e-7 * 60 * 3.086e21 ~ 1.85e16 cm^-2 << 10^17.2 cm^-2
+        let snap_floor = build_uniform_snap("lower-clamp-z050", 1.0e-4_f32, 1.0e-3_f32, 0.50_f32);
+        let res_floor = run_lya_snapshot_mcrt(
+            &snap_floor,
+            &LyaSnapshotRequest {
+                n_shells,
+                dust_scale,
+                n_photons: 500,
+                seed: 457,
+                ..LyaSnapshotRequest::default()
+            },
+        )
+        .expect("lower-clamped snapshot MCRT should succeed");
+        assert!(
+            (res_floor.log_nhi - 17.2).abs() < 1.0e-6,
+            "expected lower column clamp at log10(N_HI)=17.2, got {:.6}",
+            res_floor.log_nhi
+        );
+        let expected_sigma_floor = 1.2e-21 * 0.50 * dust_scale;
+        let got_sigma_floor = res_floor.tau_dust / 10.0_f64.powf(res_floor.log_nhi);
+        assert!(
+            (got_sigma_floor - expected_sigma_floor).abs() / expected_sigma_floor < 1.0e-5,
+            "lower-clamped tau_dust/N_HI must stay coupled: expected {expected_sigma_floor:.6e}, got {got_sigma_floor:.6e}"
+        );
     }
 }
