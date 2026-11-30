@@ -155,12 +155,13 @@ const FACILITIES: FacilitySpec[] = [
   { id: 'eelt', label: 'E-ELT', band: 'UV', r: 100000, snr: 85, shape: 'square', labelDx: -6, labelDy: -18 },
 ];
 
-interface EmissionScaleConditions {
+export interface EmissionScaleConditions {
   scale: ScaleId;
   logNh: number;
   logT: number;
   logZ: number;
   pathKpc: number;
+  redshift?: number;
 }
 
 const EMISSION_SCALE_CONDITIONS: Record<ScaleId, EmissionScaleConditions> = {
@@ -197,19 +198,36 @@ interface CloudyEmissionLineResult {
   detectable?: boolean;
 }
 
-interface CloudyEmissivitiesResult {
+export interface CloudyEmissivitiesResult {
   logNh: number;
   logT: number;
   logZ: number;
   pathKpc: number;
+  redshift: number;
   linesById: Map<string, CloudyEmissionLineResult>;
   linesByShort: Map<string, CloudyEmissionLineResult>;
+}
+
+export function normalizeEmissionRedshift(z?: number): number {
+  if (typeof z !== 'number' || !Number.isFinite(z) || z <= 0) return 0;
+  return Math.round(z * 10000) / 10000;
+}
+
+export function resolveEmissionRedshift(objectRedshift?: number, obsRedshift?: number): number {
+  const zObs = normalizeEmissionRedshift(obsRedshift);
+  if (zObs > 0) return zObs;
+  return normalizeEmissionRedshift(objectRedshift);
+}
+
+/** Exact cosmological (1 + z)^-4 Tolman surface-brightness dimming in dex (Tolman 1930, PNAS 16, 511). */
+export function tolmanDimmingDex(z: number): number {
+  return 4 * Math.log10(1 + normalizeEmissionRedshift(z));
 }
 
 const cloudyEmissivitiesCache = new Map<string, CloudyEmissivitiesResult>();
 const cloudyEmissivitiesInFlight = new Map<string, Promise<CloudyEmissivitiesResult | null>>();
 
-function parseCloudyEmissivitiesPayload(
+export function parseCloudyEmissivitiesPayload(
   raw: unknown,
   cond: EmissionScaleConditions,
 ): CloudyEmissivitiesResult | null {
@@ -258,18 +276,36 @@ function parseCloudyEmissivitiesPayload(
   if (linesById.size === 0) return null;
 
   const parsedLogZ = Number(obj.log_z_sun ?? obj.log_z);
+  const parsedRedshift = Number(obj.redshift ?? obj.z);
   return {
     logNh: Number.isFinite(Number(obj.log_nh)) ? Number(obj.log_nh) : cond.logNh,
     logT: Number.isFinite(Number(obj.log_t)) ? Number(obj.log_t) : cond.logT,
     logZ: Number.isFinite(parsedLogZ) ? parsedLogZ : cond.logZ,
     pathKpc: Number.isFinite(Number(obj.path_kpc)) ? Number(obj.path_kpc) : cond.pathKpc,
+    redshift:
+      Number.isFinite(parsedRedshift) && parsedRedshift >= 0
+        ? parsedRedshift
+        : normalizeEmissionRedshift(cond.redshift),
     linesById,
     linesByShort,
   };
 }
 
-function getEmissionConditionsCacheKey(cond: EmissionScaleConditions): string {
-  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}`;
+export function getEmissionConditionsCacheKey(cond: EmissionScaleConditions): string {
+  const z = normalizeEmissionRedshift(cond.redshift);
+  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}|${z}`;
+}
+
+export function buildCloudyEmissivitiesUrl(cond: EmissionScaleConditions): string {
+  const z = normalizeEmissionRedshift(cond.redshift);
+  const qs = new URLSearchParams({
+    log_nh: String(cond.logNh),
+    log_t: String(cond.logT),
+    log_z: String(cond.logZ),
+    path_kpc: String(cond.pathKpc),
+    z: String(z),
+  });
+  return `${API_BASE}/api/cloudy/emissivities?${qs.toString()}`;
 }
 
 async function fetchCloudyEmissivitiesCached(
@@ -282,13 +318,7 @@ async function fetchCloudyEmissivitiesCached(
   const inflight = cloudyEmissivitiesInFlight.get(key);
   if (inflight) return inflight;
 
-  const qs = new URLSearchParams({
-    log_nh: String(cond.logNh),
-    log_t: String(cond.logT),
-    log_z: String(cond.logZ),
-    path_kpc: String(cond.pathKpc),
-  });
-  const url = `${API_BASE}/api/cloudy/emissivities?${qs.toString()}`;
+  const url = buildCloudyEmissivitiesUrl(cond);
   const task = (async (): Promise<CloudyEmissivitiesResult | null> => {
     try {
       const res = await fetch(url);
@@ -2525,6 +2555,7 @@ export class SpectraPane {
       }
       this.syncInspector();
       this.syncDetectabilityIonRail();
+      this.syncEmissionSbStrip(store.get());
       this.draw();
     });
     window.addEventListener('message', this.onWindowMessageBound);
@@ -4506,7 +4537,9 @@ export class SpectraPane {
     data: CloudyEmissivitiesResult | null,
   ): void {
     if (!this.emissionSbStripEl) return;
+    const z = normalizeEmissionRedshift(data?.redshift ?? cond.redshift);
     this.emissionSbStripEl.dataset.emissionScale = cond.scale;
+    this.emissionSbStripEl.dataset.emissionRedshift = String(z);
     this.emissionSbStripEl.dataset.emissionLoaded = data ? 'true' : 'false';
 
     const chipsHtml = EMISSION_STRIP_LINES.map((spec) => {
@@ -4533,7 +4566,7 @@ export class SpectraPane {
         ? `above ${facility} limit (${limitLogSb.toFixed(1)})`
         : `${facility} limit ${limitLogSb.toFixed(1)}`;
       const lineLabel = entry?.label || spec.short;
-      const tooltip = `${lineLabel} (CLOUDY c17.03, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc) | log₁₀ SB = ${titleVal} | ${statusText}`;
+      const tooltip = `${lineLabel} (CLOUDY c17.03, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)}) | log₁₀ SB = ${titleVal} | ${statusText}`;
 
       return `
         <span
@@ -4551,7 +4584,7 @@ export class SpectraPane {
       `;
     }).join('');
 
-    const metaTitle = `CLOUDY c17.03 uniform slab surface brightness (log₁₀ erg s⁻¹ cm⁻² arcsec⁻², ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc)`;
+    const metaTitle = `CLOUDY c17.03 uniform slab surface brightness with (1+z)⁻⁴ Tolman dimming (log₁₀ erg s⁻¹ cm⁻² arcsec⁻², ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)})`;
     this.emissionSbStripEl.innerHTML = `
       <div class="emission-sb-meta">
         <span class="emission-sb-title" title="${metaTitle}">CLOUDY SB</span>
@@ -4572,7 +4605,9 @@ export class SpectraPane {
     this.emissionSbStripEl.hidden = false;
     const st = state ?? store.get();
     const scale: ScaleId = st.activeObject?.scale ?? 'CGM';
-    const cond = EMISSION_SCALE_CONDITIONS[scale] ?? EMISSION_SCALE_CONDITIONS.CGM;
+    const baseCond = EMISSION_SCALE_CONDITIONS[scale] ?? EMISSION_SCALE_CONDITIONS.CGM;
+    const redshift = resolveEmissionRedshift(st.activeObject?.redshift, getObservatoryState().zObs);
+    const cond: EmissionScaleConditions = { ...baseCond, redshift };
     const cached = cloudyEmissivitiesCache.get(getEmissionConditionsCacheKey(cond)) ?? null;
 
     this.renderEmissionSbStrip(cond, cached);
