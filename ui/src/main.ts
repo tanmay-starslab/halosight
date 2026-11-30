@@ -74,7 +74,6 @@ import {
   type WorkflowContextSnapshot,
 } from './state/workflowEngine';
 import {
-  getActiveWorkspacePresetId,
   getWorkspacePresetById,
   saveCustomWorkspacePreset,
   setActiveWorkspacePresetId,
@@ -944,16 +943,7 @@ function bootstrap(): void {
   let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
 
-  const rail = new ScaleRail({
-    onOpenScalingExplorer: () => openScalingExplorer(),
-    onOpenMergerHistory: () => openMergerHistory(),
-    onOpenIfuViewer: () => openIfuViewer(),
-    onOpenMorphEnv: () => openMorphEnv(),
-    onOpenMultiMessenger: () => openMultiMessenger(),
-    onOpenShocksCavities: () => openShocksCavities(),
-    onOpenRadioObservatory: () => openRadioObservatory(),
-    onOpenJwstAlma: () => openJwstAlma(),
-  });
+  const rail = new ScaleRail();
   const viewport = new Viewport3D();
   volumeDecodeClient.warmup();
 
@@ -1523,7 +1513,6 @@ function bootstrap(): void {
       splitMode: initialSt.layoutMode,
     });
   }
-  header.syncActivePreset(getActiveWorkspacePresetId());
 
   const getExportContext = (): ExportContext => {
     const st = store.get();
@@ -3169,9 +3158,6 @@ function bootstrap(): void {
         },
         apiBase: API_BASE,
         onNotify: (msg, sub) => showToast(msg, sub),
-        onClose: () => {
-          header.setNotebookConsoleOpen(false);
-        },
       }),
     lazyModalBase,
   );
@@ -3542,12 +3528,10 @@ function bootstrap(): void {
   toggleNotebookConsole = (snippetId?: string) => {
     if (!snippetId && notebookConsoleDrawer.isOpen()) {
       modalManager.close('notebookConsole');
-      header.setNotebookConsoleOpen(false);
       return;
     }
     void notebookConsoleDrawer.openWith((inst) => {
       inst.open(snippetId);
-      header.setNotebookConsoleOpen(true);
     });
   };
 
@@ -3715,7 +3699,6 @@ function bootstrap(): void {
         lastCameraPreset = preset.cameraPreset;
         viewport.setCameraPreset(preset.cameraPreset);
         setActiveWorkspacePresetId(preset.id);
-        header.syncActivePreset(preset.id);
       })
       .then(() => {
         pushCurrentUndoSnapshot({
@@ -3746,7 +3729,6 @@ function bootstrap(): void {
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
-    header.syncActivePreset(saved.id);
     palette.refreshPresets();
     uisfx.play('select');
     showToast('Saved workspace preset', saved.name);

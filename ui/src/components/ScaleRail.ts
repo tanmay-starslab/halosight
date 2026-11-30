@@ -12,10 +12,6 @@ const FAVORITES_DATA_SUITE = '__favorites__';
 const STAR_OUTLINE_SVG = iconSvg('star', 13);
 const STAR_FILLED_SVG = iconSvg('star-filled', 13);
 const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
-const SCATTER_EXPLORER_SVG = iconSvg('scatter', 13);
-const HISTORY_TREE_SVG = iconSvg('history-tree', 13);
-const IFU_CUBE_SVG = iconSvg('ifu-cube', 13);
-const MORPH_WEB_SVG = iconSvg('morph-web', 13);
 
 const SCALE_TOOLTIPS: Record<
   ScaleId,
@@ -46,17 +42,6 @@ const SCALE_TOOLTIPS: Record<
     shortcut: 'Shift+4',
   },
 };
-
-export interface ScaleRailActions {
-  onOpenScalingExplorer?: () => void;
-  onOpenMergerHistory?: () => void;
-  onOpenIfuViewer?: () => void;
-  onOpenMorphEnv?: () => void;
-  onOpenMultiMessenger?: () => void;
-  onOpenShocksCavities?: () => void;
-  onOpenRadioObservatory?: () => void;
-  onOpenJwstAlma?: () => void;
-}
 
 function escapeHtml(value: string): string {
   return value
@@ -124,10 +109,7 @@ export class ScaleRail {
   private lastSuitesKey = '';
   private lastScale: ScaleId | null = null;
   private pendingFocusObjectId: string | null = null;
-  private readonly actions: ScaleRailActions;
-
-  constructor(actions: ScaleRailActions = {}) {
-    this.actions = actions;
+  constructor() {
     this.favorites = readSavedFavorites();
     this.el = document.createElement('aside');
     this.el.className = 'scale-rail';
@@ -162,83 +144,7 @@ export class ScaleRail {
         <div class="rail-title-group rail-hide-collapsed" data-slot="atlas-title">
           <div class="rail-title-row">
             <span class="rail-title">Atlas</span>
-            <span class="rail-count" data-slot="atlas-count">901 objects</span>
-          </div>
-          <div class="rail-explorer-row" role="group" aria-label="Analysis labs">
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-scaling-explorer
-              data-tip-title="Catalog Scaling Explorer"
-              data-tip="Interactive cross-suite scatter explorer across all 901 galaxies, halos, and clusters."
-              data-tip-physics="SHMR (M_* vs M_200c)  |  SFMS  |  R_200c &amp; Redshift"
-              data-tip-placement="right"
-              aria-label="Open Catalog Scaling Explorer (901 objects)"
-            >${SCATTER_EXPLORER_SVG}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-merger-history
-              data-tip-title="Cosmic History &amp; Merger Tree"
-              data-tip="Trace SubLink / LHaloTree progenitor DAGs, mass assembly, and AGN quenching history."
-              data-tip-physics="Weinberger+17 Kinetic AGN  |  Eddington Ratio  |  Ex-situ f_*"
-              data-tip-placement="right"
-              aria-label="Open Cosmic History &amp; Merger Tree"
-            >${HISTORY_TREE_SVG}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-ifu-viewer
-              data-tip-title="3D FITS IFU Moment-Map Viewer"
-              data-tip="Inspect MUSE, KCWI, iMaNGA, ALMA, and VLA data cubes with Moment-0/1/2 maps and spaxels."
-              data-tip-physics="M₀ Flux  |  M₁ Velocity [km/s]  |  M₂ Dispersion σ"
-              data-tip-placement="right"
-              aria-label="Open 3D FITS IFU Moment-Map Viewer"
-            >${IFU_CUBE_SVG}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-morph-env
-              data-tip-title="Optical Morphology, UVJ &amp; Cosmic Web"
-              data-tip="Measure non-parametric optical structure, quiescent UVJ diagram, and 3D tidal-web classification."
-              data-tip-physics="CAS  |  Lotz+04 Gini-M₂₀  |  Sérsic n  |  T-Web Eigenvalues"
-              data-tip-placement="right"
-              aria-label="Open Optical Morphology, UVJ &amp; Cosmic Web"
-            >${MORPH_WEB_SVG}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-multimessenger
-              data-tip-title="Multi-Messenger &amp; X-Ray Studio"
-              data-tip="Inspect 2×2 X-ray surface brightness, Compton-y, FRB DM, Faraday RM, and microcalorimeter spectra."
-              data-tip-physics="XRISM Resolve  |  Athena X-IFU  |  LEM  |  tSZ / kSZ / FRB"
-              data-tip-placement="right"
-              aria-label="Open Multi-Messenger Maps and X-Ray Microcalorimeter Studio"
-            >${iconSvg('explainer', 13)}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-shocks-cavities
-              data-tip-title="Shocks, Jellyfish &amp; X-Ray Cavities"
-              data-tip="Analyze 3D Mach shock dissipation, Gunn &amp; Gott ram-pressure stripping, and AGN bubble energetics."
-              data-tip-physics="Rankine-Hugoniot M  |  P_ram = ρ v²  |  P_cav = 4pV / t_buoy"
-              data-tip-placement="right"
-              aria-label="Open Shocks, Jellyfish and X-Ray Cavities Lab"
-            >${iconSvg('shockwave', 13)}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-radio-observatory
-              title="Radio Synchrotron, Stokes Q/U &amp; HI 21 cm Observatory"
-              aria-label="Open Radio Synchrotron and HI 21 cm Observatory"
-            >${iconSvg('radio-dish', 13)}</button>
-            <button
-              type="button"
-              class="rail-explorer-btn"
-              data-open-jwst-alma
-              title="JWST NIRSpec/MIRI &amp; ALMA Nebular BPT, Metallicity &amp; Broadband SED Observatory"
-              aria-label="Open JWST and ALMA Nebular and SED Observatory"
-            >${iconSvg('jwst-prism', 13)}</button>
+            <span class="rail-count" data-slot="atlas-count"></span>
           </div>
         </div>
         <button
@@ -380,38 +286,6 @@ export class ScaleRail {
     this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
-    });
-
-    this.el.querySelector('[data-open-scaling-explorer]')?.addEventListener('click', () => {
-      this.actions.onOpenScalingExplorer?.();
-    });
-
-    this.el.querySelector('[data-open-merger-history]')?.addEventListener('click', () => {
-      this.actions.onOpenMergerHistory?.();
-    });
-
-    this.el.querySelector('[data-open-ifu-viewer]')?.addEventListener('click', () => {
-      this.actions.onOpenIfuViewer?.();
-    });
-
-    this.el.querySelector('[data-open-morph-env]')?.addEventListener('click', () => {
-      this.actions.onOpenMorphEnv?.();
-    });
-
-    this.el.querySelector('[data-open-multimessenger]')?.addEventListener('click', () => {
-      this.actions.onOpenMultiMessenger?.();
-    });
-
-    this.el.querySelector('[data-open-shocks-cavities]')?.addEventListener('click', () => {
-      this.actions.onOpenShocksCavities?.();
-    });
-
-    this.el.querySelector('[data-open-radio-observatory]')?.addEventListener('click', () => {
-      this.actions.onOpenRadioObservatory?.();
-    });
-
-    this.el.querySelector('[data-open-jwst-alma]')?.addEventListener('click', () => {
-      this.actions.onOpenJwstAlma?.();
     });
   }
 

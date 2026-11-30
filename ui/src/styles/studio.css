@@ -383,235 +383,12 @@ button {
   margin: 4px 4px;
 }
 
-/* Categorized Labs & Window Mega-Dropdown (Wave 38) */
-.menu-dropdown-labs {
-  width: min(728px, calc(100vw - 24px));
-  min-width: 580px;
-  padding: 10px 12px 9px;
-  gap: 8px;
-  border-radius: 12px;
-}
-
-.menu-opt-lead sub {
-  font-size: 0.72em;
-  line-height: 0;
-  vertical-align: baseline;
-  position: relative;
-  top: 0.24em;
-}
-
-.menu-labs-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  padding: 0 2px 8px;
-  border-bottom: 1px solid var(--border-hairline);
-}
-
-.menu-strip-group {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.menu-strip-label {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  margin-right: 3px;
-}
-
-.menu-strip-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--border-hairline);
-  flex-shrink: 0;
-}
-
-.menu-chip {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-hairline);
-  white-space: nowrap;
-}
-
-.menu-chip:hover,
-.menu-chip:focus-visible {
-  background: var(--bg-active);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-  outline: none;
-}
-
-.menu-chip-count {
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-}
-
-.menu-chip-check {
-  width: auto;
-  font-size: 11px;
-}
-
-.menu-chip-check:empty {
-  display: none;
-}
-
-.menu-labs-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 14px;
-  align-items: start;
-}
-
-.menu-labs-col {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  min-width: 0;
-}
-
-.menu-cat-group {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
+/* Labs menu group heads */
 .menu-cat-head {
-  font-size: 10.5px;
-  font-weight: 650;
-  letter-spacing: 0.065em;
-  text-transform: uppercase;
-  color: var(--accent-text);
-  padding: 2px 8px 4px;
-  border-bottom: 1px solid var(--border-hairline);
-  margin-bottom: 3px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.menu-lab-opt {
-  height: 28px;
-  padding: 0 8px;
-  gap: 8px;
-  font-size: 12.5px;
-}
-
-.menu-opt-lead {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.menu-opt-lead > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.menu-opt-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--text-muted);
-}
-
-.menu-lab-opt:hover .menu-opt-icon,
-.menu-lab-opt:focus-visible .menu-opt-icon {
-  color: var(--gold);
-}
-
-.menu-preset-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 3px 4px 1px;
-}
-
-.menu-labs-footer {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 7px;
-  border-top: 1px solid var(--border-hairline);
-}
-
-.menu-footer-btn {
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.menu-footer-btn:hover,
-.menu-footer-btn:focus-visible {
-  background: var(--bg-active);
-  color: var(--text-primary);
-  outline: none;
-}
-
-.menu-footer-btn-right {
-  margin-left: auto;
-}
-
-[data-theme='light'] .menu-dropdown-labs {
-  background: rgba(252, 252, 249, 0.96);
-  border-color: rgba(17, 19, 24, 0.22);
-}
-
-[data-theme='light'] .menu-chip {
-  background: rgba(17, 19, 24, 0.045);
-  border-color: rgba(17, 19, 24, 0.14);
-}
-
-[data-theme='light'] .menu-chip:hover,
-[data-theme='light'] .menu-chip:focus-visible {
-  background: rgba(17, 19, 24, 0.10);
-  border-color: rgba(17, 19, 24, 0.24);
-}
-
-@media (max-width: 1080px) {
-  .menu-dropdown-labs {
-    left: -76px;
-    width: min(656px, calc(100vw - 24px));
-  }
-}
-
-@media (max-width: 720px) {
-  .menu-dropdown-labs {
-    left: -120px;
-    min-width: 0;
-    width: calc(100vw - 20px);
-  }
-  .menu-labs-grid {
-    grid-template-columns: 1fr;
-  }
+  padding: 6px 10px 3px;
 }
 
 /* Center Command Palette Pill */
@@ -856,35 +633,6 @@ button {
   align-items: baseline;
   gap: 6px;
   min-width: 0;
-}
-
-.rail-explorer-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.rail-explorer-btn {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted);
-  flex-shrink: 0;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-
-.rail-explorer-btn:hover {
-  background: var(--bg-hover);
-  color: var(--accent-text);
-}
-
-.rail-explorer-btn:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
 }
 
 .rail-title {
@@ -17224,25 +16972,6 @@ input[type='range'].studio-range:focus-visible {
    Wave 50A: Explorer Mode <-> Research Mode Instant Toggle & Guided Discovery
    ============================================================================ */
 
-.explorer-mode-badge {
-  display: none;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-}
-
-[data-ui-mode='explorer'] .explorer-mode-badge {
-  display: inline-flex;
-}
-
 .ui-mode-segmented {
   background: var(--bg-canvas);
   border: 1px solid var(--border-strong);
@@ -17273,9 +17002,6 @@ input[type='range'].studio-range:focus-visible {
 
 /* Compact 1024x700 TopHeader guard in Research Mode so single-row height stays 44px */
 @media (max-width: 1220px) {
-  [data-ui-mode='research'] .top-header .header-pill-btn[data-cmd='open-disk-ism'] {
-    display: none;
-  }
   .ui-mode-segmented .ui-mode-btn {
     padding: 0 7px;
     font-size: 11.5px;
@@ -17292,6 +17018,25 @@ input[type='range'].studio-range:focus-visible {
   .ui-mode-segmented .ui-mode-btn {
     padding: 0 6px;
     font-size: 11.5px;
+  }
+}
+
+/* Phones: keep the menus and layout toggle; the rest is in File, View and Help. */
+@media (max-width: 720px) {
+  [data-ui-mode='research'] .top-header .header-right {
+    min-width: 0;
+    overflow: hidden;
+  }
+  [data-ui-mode='research'] .top-header .brand-title,
+  [data-ui-mode='research'] .top-header .ui-mode-segmented,
+  [data-ui-mode='research'] .top-header .header-breadcrumb,
+  [data-ui-mode='research'] .top-header .header-pill-btn[data-cmd='open-hdf5'],
+  [data-ui-mode='research'] .top-header .header-ask-label,
+  [data-ui-mode='research'] .top-header [data-open-export],
+  [data-ui-mode='research'] .top-header [data-action='toggle-theme'],
+  [data-ui-mode='research'] .top-header [data-action='open-settings'],
+  [data-ui-mode='research'] .top-header [data-action='open-help'] {
+    display: none;
   }
 }
 
@@ -17313,9 +17058,7 @@ input[type='range'].studio-range:focus-visible {
 [data-ui-mode='explorer'] .top-header .segmented:not(.ui-mode-segmented),
 [data-ui-mode='explorer'] .top-header .header-pill-btn,
 [data-ui-mode='explorer'] .top-header [data-open-export],
-[data-ui-mode='explorer'] .top-header [data-action='open-update'],
 [data-ui-mode='explorer'] .top-header [data-action='open-settings'],
-[data-ui-mode='explorer'] .top-header .github-btn,
 [data-ui-mode='explorer'] .top-header [data-action='open-help'] {
   display: none !important;
 }
@@ -17371,11 +17114,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .exp-kicker {
-  font-size: 10.5px;
-  font-weight: 650;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--accent-text);
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 /* Top-Left Friendly Galaxy Picker */
@@ -17455,19 +17195,6 @@ input[type='range'].studio-range:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.exp-picker-popover-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 2px 4px 4px;
-  border-bottom: 1px solid var(--border-hairline);
-}
-
-.exp-picker-hint {
-  font-size: 11px;
-  color: var(--text-muted);
 }
 
 .exp-picker-list {

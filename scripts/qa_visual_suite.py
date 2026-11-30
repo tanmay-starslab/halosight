@@ -1932,7 +1932,8 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 10: Updater Modal
                     def _step_updater() -> dict[str, Any]:
-                        page.locator("[data-action='open-update']").click()
+                        page.locator("[data-menu='help']").click()
+                        page.locator("[data-dropdown='help'] [data-cmd='check-updates']").click()
                         dialog = page.locator(
                             "[role='dialog'][aria-label='Check for Updates'], "
                             "[role='dialog'][aria-labelledby='cgs-update-title']"
