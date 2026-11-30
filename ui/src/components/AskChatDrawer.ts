@@ -1,5 +1,6 @@
 import { uisfx } from '../utils/uisfx';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
+import { copyTextToClipboard } from '../lib/kinematics';
 import {
   buildAdsAbstractUrl,
   buildLodestoneUrl,
@@ -2840,17 +2841,16 @@ export class AskChatDrawer {
           bibBtn.title = `Copy NASA ADS BibTeX (${entry.bibtexKey})`;
           bibBtn.textContent = 'BibTeX';
           bibBtn.addEventListener('click', () => {
-            const nav = typeof navigator !== 'undefined' ? navigator : undefined;
-            if (nav?.clipboard?.writeText) {
-              void nav.clipboard.writeText(entry.bibtex).catch(() => {});
-            }
             uisfx.play('click');
-            bibBtn.classList.add('is-copied');
-            bibBtn.textContent = 'Copied';
-            window.setTimeout(() => {
-              bibBtn.classList.remove('is-copied');
-              bibBtn.textContent = 'BibTeX';
-            }, 1500);
+            void copyTextToClipboard(entry.bibtex).then((ok) => {
+              if (!ok) return;
+              bibBtn.classList.add('is-copied');
+              bibBtn.textContent = 'Copied';
+              window.setTimeout(() => {
+                bibBtn.classList.remove('is-copied');
+                bibBtn.textContent = 'BibTeX';
+              }, 1500);
+            });
           });
 
           chip.append(link, bibBtn);

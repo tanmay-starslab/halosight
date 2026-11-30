@@ -18,6 +18,32 @@ import {
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
+function findUnescapedMathCharsOutsideMathMode(bibtex: string): string[] {
+  const issues: string[] = [];
+  for (const line of bibtex.split('\n')) {
+    if (/^\s*(?:adsurl|url|doi)\s*=/i.test(line)) continue;
+    let inMath = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '$') {
+        inMath = !inMath;
+        continue;
+      }
+      if (!inMath && (ch === '^' || ch === '_')) {
+        issues.push(`unescaped '${ch}' outside math mode in: ${line.trim()}`);
+      }
+    }
+    if (inMath) {
+      issues.push(`unbalanced '$' math mode delimiter in: ${line.trim()}`);
+    }
+  }
+  return issues;
+}
+
 describe('Verified NASA ADS Literature Registry', () => {
   it('validates canonical 19-char ADS bibcodes, unique keys, and well-formed BibTeX entries', () => {
     assert.ok(LITERATURE_REGISTRY.length >= 25, 'registry should cover core CGM/IGM/atomic papers');
@@ -48,6 +74,8 @@ describe('Verified NASA ADS Literature Registry', () => {
       );
       assert.ok(trimmedBib.endsWith('}'), `BibTeX entry must close with '}' for ${entry.id}`);
       assert.ok(trimmedBib.includes('adsurl = {https://ui.adsabs.harvard.edu/abs/'), `missing adsurl in ${entry.id}`);
+      const mathIssues = findUnescapedMathCharsOutsideMathMode(trimmedBib);
+      assert.deepEqual(mathIssues, [], `BibTeX LaTeX math escaping issues in ${entry.id}: ${mathIssues.join('; ')}`);
       assert.ok(entry.topics.length > 0, `topics must be non-empty for ${entry.id}`);
 
       if (entry.lodestoneRef) {
@@ -148,7 +176,13 @@ describe('Verified NASA ADS Literature Registry', () => {
     assert.ok(askSrc.includes("link.rel = 'noopener noreferrer';"), 'ADS links must set rel=noopener noreferrer');
     assert.ok(askSrc.includes('data-ask-cite-ads'), 'ADS chips must expose data-ask-cite-ads');
     assert.ok(askSrc.includes('data-ask-cite-bibtex'), 'ADS chips must expose 1-click BibTeX copy');
+    assert.ok(askSrc.includes('copyTextToClipboard(entry.bibtex).then('), 'BibTeX chip copy must use copyTextToClipboard().then(...)');
     assert.ok(askSrc.includes('External: Lodestone (alpha)'), 'Lodestone link must be explicitly labeled as external alpha');
+
+    assert.equal(findUnescapedMathCharsOutsideMathMode('title = "{The CGM^{2} Survey}"').length, 1);
+    assert.equal(findUnescapedMathCharsOutsideMathMode('title = "{foo_bar}"').length, 1);
+    assert.equal(findUnescapedMathCharsOutsideMathMode('title = "{The CGM$^{2}$ Survey}"').length, 0);
+    assert.equal(findUnescapedMathCharsOutsideMathMode('title = "{foo\\_bar}"').length, 0);
   });
 
   it('builds deduplicated context BibTeX bundles and exposes Copy Citations in ExportModal and CommandPalette', () => {

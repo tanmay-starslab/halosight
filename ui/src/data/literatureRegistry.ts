@@ -505,7 +505,7 @@ export const LITERATURE_REGISTRY: readonly LiteratureEntry[] = [
     bibtexKey: 'Wilde2021',
     bibtex: `@ARTICLE{Wilde2021,
   author = {{Wilde}, Matthew C. and {Werk}, Jessica K. and {Burchett}, Joseph N. and {Prochaska}, J. Xavier and {Tchernyshyov}, Kirill and {Tripp}, Todd M. and {Tejos}, Nicolas and {Lehner}, Nicolas and {Bordoloi}, Rongmon and {O'Meara}, John M. and {Tumlinson}, Jason},
-  title = "{The CGM^{2} Survey: Circumgalactic H I around Galaxies}",
+  title = "{The CGM$^{2}$ Survey: Circumgalactic H I around Galaxies}",
   journal = {\\apj},
   year = 2021,
   volume = {912},
