@@ -404,6 +404,7 @@ pub fn evaluate_cell_field(
             n_ion.max(1e-30).log10()
         }
         VolumeField::SbLine(line_idx) => {
+            // shortcut: the emissivity table is z = 0 (FG11) only, so redshift is ignored; upgrade with a z-gridded CLOUDY emissivity table.
             let _ = redshift;
             emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10())
         }
@@ -531,6 +532,7 @@ fn evaluate_cell_linear(
         }
         VolumeField::Ion(ion) => ion_number_density(ion, nh, t, z, redshift).max(1e-30),
         VolumeField::SbLine(line_idx) => {
+            // shortcut: the emissivity table is z = 0 (FG11) only, so redshift is ignored; upgrade with a z-gridded CLOUDY emissivity table.
             let _ = redshift;
             emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10()).max(0.0)
         }
