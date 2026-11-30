@@ -43,7 +43,7 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
 import {TEMET_KEYS, isTemetKey, temetList, temetFieldMeta, computeTemetCube} from "./temet.js";
 import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUDY_EPS_REF,
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
-import {makeMaterial, applyEmissionMode} from "./raymarch.js";
+import {makeMaterial, applyEmissionMode, macroMax, packMacro} from "./raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
@@ -783,6 +783,10 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
   RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; in vec3 vPos;")
+    /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
+       that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
+    .replace("bool starEmpty = !starsOn || m.g < 0.5;",
+      "bool starEmpty = !starsOn || (m.g < 0.5 && !(uDust > 0.0 && lo.z < 0.6 && hi.z > -0.6 && length(clamp(vec2(0.0), lo.xy, hi.xy)) < 22.0));")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
   s *= hl(1) / hl(l);
@@ -1088,6 +1092,7 @@ vec3 starAt(vec3 p, int l) {`)
     const n = r.n, tex = new T.Data3DTexture(r.data, n, n, n);
     tex.format = r.kind === "stars" || r.kind === "vel" ? T.RGBAFormat : T.RedFormat; tex.type = T.UnsignedByteType; tex.minFilter = tex.magFilter = T.LinearFilter;
     tex.wrapS = tex.wrapT = tex.wrapR = T.ClampToEdgeWrapping; tex.unpackAlignment = 1; tex.generateMipmaps = false; tex.needsUpdate = true;
+    if (r.kind !== "vel" && r.data) tex.userData.macro = macroMax(r.data, n, r.kind === "stars" ? 4 : 1);   // empty-space skipping (syncMacro)
     return tex;
   }
   function uploadTex3D(tex, data, n, rgba) {
@@ -1237,6 +1242,20 @@ vec3 starAt(vec3 p, int l) {`)
   }
   const gpuBytes = () => [...TEX.values()].reduce((a, it) => a + it.bytes, 0);
   const SLOT = {gas: ["uGas0", "uGas1", "uGas2"], w: ["uW0", "uW1", "uW2"], stars: ["uStar0", "uStar1", "uStar2"], vel: ["uVel0", "uVel1", "uVel2"]};
+  /* empty-space skipping: repack uMacro from the macroMax arrays of the bound gas and star textures whenever a binding changes */
+  let macKey = [], macTex = null;
+  function syncMacro() {
+    const bound = [...SLOT.gas, ...SLOT.stars].map(s => U[s].value);
+    if (bound.every((t, i) => t === macKey[i])) return;
+    macKey = bound;
+    const M = Math.ceil(nCube / 8), mac = t => (t.userData?.macro?.length === M * M * M ? t.userData.macro : null);
+    macTex?.dispose();
+    macTex = new T.Data3DTexture(packMacro(bound.slice(0, 3).map(mac), bound.slice(3).map(mac), M), M, M, 3 * M);
+    macTex.format = T.RGFormat; macTex.type = T.UnsignedByteType; macTex.minFilter = macTex.magFilter = T.NearestFilter;
+    macTex.unpackAlignment = 1; macTex.generateMipmaps = false; macTex.needsUpdate = true;
+    U.uMacro.value = macTex; U.uMacN.value = M;
+  }
+  volMesh.onBeforeRender = () => syncMacro();     // every path that draws the volume (frames, compare, export) sees current bindings
   const haveOf = slot => (slot === SLOT.gas ? U.uGasHave.value : slot === SLOT.w ? U.uWHave.value : slot === SLOT.vel ? U.uVelHave.value : U.uStarHave.value);
   let curWinIdx = 0;
   function calcWinIdx() {

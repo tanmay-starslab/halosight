@@ -990,10 +990,20 @@ function computeIonMetrics(spec: IonSpectrum, state: StudioState): IonMetrics {
   };
 }
 
+/* draw() runs on every pointermove; getComputedStyle there forces a style recalc after the hover DOM writes, so the
+   palette is read once per theme, colour-blind and root-attribute state */
+let paletteCache: { key: string; pal: ThemePalette } | null = null;
 function readThemePalette(isLight: boolean): ThemePalette {
+  const de = document.documentElement;
+  const cvd = store.get().colorblindSafe;
+  const key = `${isLight}|${cvd}|${de.getAttribute('data-theme')}|${de.className}|${de.getAttribute('style')}`;
+  if (paletteCache?.key !== key) paletteCache = { key, pal: computeThemePalette(isLight, cvd) };
+  return paletteCache.pal;
+}
+
+function computeThemePalette(isLight: boolean, cvd: boolean): ThemePalette {
   const cs = getComputedStyle(document.documentElement);
   const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
-  const cvd = store.get().colorblindSafe;
 
   return {
     isLight,

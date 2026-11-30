@@ -33,6 +33,7 @@ uniform float uPxAng, uAccW, uStarSat; uniform vec2 uLodC, uNear;
 uniform float uVolK, uVolGain, uStarFloor, uGasW; uniform vec2 uOccRange; uniform int uCompMode;
 uniform sampler3D uVel0, uVel1, uVel2; uniform vec3 uVelHave; uniform float uVelV; uniform int uVq; uniform vec2 uWWin;
 uniform sampler2D uTF; uniform int uTFOn, uTF2D, uTFW; uniform vec2 uTFWin; uniform float uShade, uGradMax, uGamma, uWRef;
+uniform sampler3D uMacro; uniform int uMacN;
 in vec3 vPos; out vec4 fragColor;
 const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189;
 
@@ -149,6 +150,22 @@ vec3 shadeTF(vec3 c, vec3 g, float gn, vec3 d) {
 
 vec2 slab(vec3 o, vec3 d, float h) { vec3 inv = 1.0 / d, a = (vec3(-h) - o) * inv, b = (vec3(h) - o) * inv;
   vec3 lo = min(a, b), hi = max(a, b); return vec2(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z)); }
+/* t range of the r = uMask0 sphere along o + t d (x > y when missed). Outside the L1 box (segments 0 and 4) every layer
+   samples L0, which is zero beyond uMask0, so samples outside this range add exactly nothing */
+vec2 maskT(vec3 o, vec3 d) { float b = dot(o, d), q = b * b - dot(o, o) + uMask0 * uMask0;
+  return q > 0.0 ? vec2(-b - sqrt(q), -b + sqrt(q)) : vec2(1e30, -1e30); }
+/* empty-space skipping: uMacro holds, per 8³-texel macrocell of window slot l (z offset l * uMacN), R = the max gas code and
+   G = 255 where any star texel (colour or dust) is set, both dilated by one cell to cover the trilinear corners (macroMax).
+   Returns the ray's exit t from the macrocell around p when nothing there can contribute (the gas max, rounded up one
+   code, decodes below lfloor and there is no starlight), else -1 */
+float macroExit(vec3 o, vec3 d, vec3 p, int l, bool gasOff, bool starsOn, float lfloor) {
+  float h = hl(l), cw = 16.0 * h / uN; vec3 c = clamp(floor((p + h) / cw), 0.0, float(uMacN - 1)), lo = c * cw - h, hi = lo + cw;
+  vec2 m = texelFetch(uMacro, ivec3(c) + ivec3(0, 0, l * uMacN), 0).rg * 255.0;
+  bool gasEmpty = gasOff || m.r < 0.5 || uGasRange.x + m.r * (uGasRange.y - uGasRange.x) / 254.0 < lfloor - 1e-4;
+  bool starEmpty = !starsOn || m.g < 0.5;
+  if (!gasEmpty || !starEmpty) return -1.0;
+  vec3 a = (lo - o) / d, b = (hi - o) / d;
+  return min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)); }
 float hash(vec2 p, float f) { p = fract(p * vec2(0.1031, 0.1030) + f * 0.61803399); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
 vec3 lutc(float x) { return texture(uLut, vec2((clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).rgb; }
 float asinhf(float x) { return log(x + sqrt(x * x + 1.0)); }
@@ -195,7 +212,7 @@ void main() {
   /* tune3: kappa = uVolK * opacity² per kpc (was 0.25 * opacity²), so the disk and the inner CGM reach mid-to-high LUT
      brightness at the default opacity; uVolGain scales the emitted colour */
   float span = max(uWin.y - uWin.x, 1e-6), kappa = uVolK * uOpacity * uOpacity;
-  int it = 0;
+  int it = 0; vec2 mk = maskT(o, d);
   for (int s = 0; s < 5; s++) {
     float ta = bp[s], tl = bp[s + 1] - ta; if (tl <= 1e-5) continue;
     vec3 pm = o + d * (ta + 0.5 * tl);
@@ -208,9 +225,20 @@ void main() {
     if (!doGas && ls < 0) continue;
     float dv = 1e9; if (lg >= 0) dv = min(dv, hl(lg)); if (ls >= 0) dv = min(dv, hl(ls));
     float dt = 2.0 * dv / uN / uSpv; int n = max(1, int(ceil(tl / dt))); float h = tl / float(n);
-    for (int k = 0; k < 4096; k++) {
+    /* L0-only segments march only the samples inside the mask sphere. Empty-space skipping (volume mode, scalar gas): the
+       segment reads one level per layer (no LOD blend, no fade), so samples in macrocells that cannot contribute are stepped
+       over on the same sample grid; both leave the image unchanged */
+    int k0 = 0;
+    if (s == 0 || s == 4) { if (mk.y <= ta || mk.x >= ta + tl) continue;
+      k0 = max(0, int(floor((mk.x - ta) / h - jit))); n = min(n, int(ceil((mk.y - ta) / h - jit)) + 1); }
+    int lm = lg >= 0 ? lg : ls; float lfloor = tfMode ? uTFWin.x : uWin.x;
+    bool skipOk = uMacN > 0 && uMode == 1 && !velMode && lm >= 0 && cg < 0 && cs < 0 && (lg < 0 || hv(gHave, lg) >= 0.999)
+      && (ls < 0 || (ls == lm && hv(uStarHave, ls) >= 0.999));
+    for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096) break; it++;
       float tk = ta + (float(k) + jit) * h; vec3 p = o + d * tk;
+      if (skipOk) { float te = macroExit(o, d, p, lm, lg < 0 || A > 0.99, ls >= 0, lfloor);
+        if (te > tk) { k = max(k, int(floor((te - ta) / h - jit))); continue; } }
       /* tune2 near fade: material closer to the camera than uNear.x is left out, fading in by uNear.y, so cells right in
          front of the lens no longer swell into out-of-focus discs when the camera is inside the halo */
       float hw = h * smoothstep(uNear.x, uNear.y, tk); if (hw <= 0.0) continue;
@@ -304,6 +332,33 @@ void main() {
   }
 }`;
 
+/* Macrocell maxima of one cube (n³ texels of c = 1 or 4 bytes, x fastest) for macroExit: per B³ block the max code (c = 1)
+   or 255 where any star texel has colour or real dust (c = 4: rgb > 0 or 0 < a < 255; a = 255 is the no-dust sentinel,
+   handled in the shader), then dilated by one block, since a sample's trilinear corners reach one texel past its block */
+export function macroMax(d, n, c = 1, B = 8) {
+  const M = Math.ceil(n / B), raw = new Uint8Array(M * M * M), out = new Uint8Array(M * M * M);
+  for (let z = 0, i = 0; z < n; z++) for (let y = 0; y < n; y++) {
+    const row = ((z / B | 0) * M + (y / B | 0)) * M;
+    if (c === 1) for (let x = 0; x < n; x++, i++) { const v = d[i], k = row + (x / B | 0); if (v > raw[k]) raw[k] = v; }
+    else for (let x = 0; x < n; x++, i += 4) if (d[i] | d[i + 1] | d[i + 2] || (d[i + 3] > 0 && d[i + 3] < 255)) raw[row + (x / B | 0)] = 255;
+  }
+  for (let z = 0; z < M; z++) for (let y = 0; y < M; y++) for (let x = 0; x < M; x++) {
+    let m = 0;
+    for (let zz = Math.max(0, z - 1); zz <= Math.min(M - 1, z + 1); zz++) for (let yy = Math.max(0, y - 1); yy <= Math.min(M - 1, y + 1); yy++)
+      for (let xx = Math.max(0, x - 1); xx <= Math.min(M - 1, x + 1); xx++) { const v = raw[(zz * M + yy) * M + xx]; if (v > m) m = v; }
+    out[(z * M + y) * M + x] = m;
+  }
+  return out;
+}
+/* RG bytes of the uMacro texture (M × M × 3M, slot l at z offset l M) from the macroMax arrays of the 3 gas and star slots;
+   a missing array means "unknown" and is filled with 255, so nothing is skipped there */
+export function packMacro(gas, stars, M) {
+  const S = M * M * M, out = new Uint8Array(2 * 3 * S);
+  for (let l = 0; l < 3; l++) for (let i = 0; i < S; i++) {
+    out[2 * (l * S + i)] = gas[l] ? gas[l][i] : 255; out[2 * (l * S + i) + 1] = stars[l] ? stars[l][i] : 255; }
+  return out;
+}
+
 /* opts: {n} (cube size, default 256). Every sampler starts bound to an empty 1³ texture; the viewer binds levels. */
 export function makeMaterial(T, opts = {}) {
   const e1 = new T.Data3DTexture(new Uint8Array(1), 1, 1, 1); e1.format = T.RedFormat; e1.needsUpdate = true;
@@ -330,7 +385,9 @@ export function makeMaterial(T, opts = {}) {
        the view (0 = none), and the weight's log window (column floor in integral mode, volume window in volume mode) */
     uVel0: u(e4), uVel1: u(e4), uVel2: u(e4), uVelHave: u(V3(0, 0, 0)), uVelV: u(1), uVq: u(0), uWWin: u(V2(0, 1)),
     /* TF volume mode (tf.js; the 14th texture unit): off by default, so every other mode is unchanged */
-    uTF: u(tfTex), uTFOn: u(0), uTFWin: u(V2(0, 1)), uTF2D: u(0), uShade: u(0), uGradMax: u(0.5), uTFW: u(0), uGamma: u(0), uWRef: u(0)};
+    uTF: u(tfTex), uTFOn: u(0), uTFWin: u(V2(0, 1)), uTF2D: u(0), uShade: u(0), uGradMax: u(0.5), uTFW: u(0), uGamma: u(0), uWRef: u(0),
+    /* empty-space skipping (the 15th texture unit): uMacN = macrocells per axis of the bound packMacro texture, 0 = off */
+    uMacro: u(e1), uMacN: u(0)};
   const mat = new T.ShaderMaterial({glslVersion: T.GLSL3, vertexShader: VERT, fragmentShader: FRAG, uniforms,
     side: T.BackSide, transparent: true, depthWrite: false, depthTest: false,
     /* tune2: the refine frames blend into the accumulation target with weight uAccW (running mean) */
@@ -395,7 +452,7 @@ void main() {
   if (s1.x >= s1.y) s1 = vec2(t1); if (s2.x >= s2.y) s2 = vec2(clamp(s1.x, t0, t1));
   float bp[6]; bp[0] = ga; bp[1] = clamp(s1.x, ga, gb); bp[2] = clamp(s2.x, bp[1], gb); bp[3] = clamp(s2.y, bp[2], gb); bp[4] = clamp(s1.y, bp[3], gb); bp[5] = gb;
   float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * float(uFrame & 63), vec2(0.06711056, 0.00583715))));
-  vec3 C = vec3(0.0); float A = 0.0, kappa = uVolK * uOpacity * uOpacity; int it = 0;
+  vec3 C = vec3(0.0); float A = 0.0, kappa = uVolK * uOpacity * uOpacity; int it = 0; vec2 mk = maskT(o, d);
   for (int s = 0; s < 5; s++) {
     float ta = bp[s], tl = bp[s + 1] - ta; if (tl <= 1e-5 || A > 0.99) continue;
     vec3 pm = o + d * (ta + 0.5 * tl);
@@ -404,7 +461,10 @@ void main() {
     lg = lodLevel(gHave, pm, lg, fp, uLodC.x, cg, mg); lw = lodLevel(uWHave, pm, lw, fp, uLodC.x, cw, mw);
     if (lg < 0) continue;
     float dt = 2.0 * hl(lg) / uN / uSpv; int n = max(1, int(ceil(tl / dt))); float h = tl / float(n);
-    for (int k = 0; k < 4096; k++) {
+    int k0 = 0;     /* L0-only segments: only the samples inside the mask sphere (as in main) */
+    if (s == 0 || s == 4) { if (mk.y <= ta || mk.x >= ta + tl) continue;
+      k0 = max(0, int(floor((mk.x - ta) / h - jit))); n = min(n, int(ceil((mk.y - ta) / h - jit)) + 1); }
+    for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096 || A > 0.99) break; it++;
       float tk = ta + (float(k) + jit) * h; vec3 p = o + d * tk;
       float hw = h * smoothstep(uNear.x, uNear.y, tk) * (1.0 - capF(p)); if (hw <= 0.0) continue;

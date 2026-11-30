@@ -10,6 +10,8 @@
  * - Zero console errors and transparent WebGL2 fallback when `navigator.gpu` is unavailable.
  */
 
+import { macroMax } from "./raymarch.js";
+
 export const WEBGPU_HISTOGRAM_BINS = 64;
 
 /**
@@ -30,7 +32,7 @@ struct RayUniforms {
   camRight    : vec4<f32>,   // xyz = right unit vector, w = densityGain
   camUp       : vec4<f32>,   // xyz = up unit vector, w = floorVal
   tfParams    : vec4<f32>,   // x = gamma, y = steps, z = exposure, w = bgLuma
-  outSize     : vec4<u32>,   // x = width, y = height, z = volN, w = flags
+  outSize     : vec4<u32>,   // x = width, y = height, z = volN, w = 1 when macroTex holds macroMax cells (empty-space skipping)
 };
 
 @group(0) @binding(0) var<uniform> u : RayUniforms;
@@ -38,6 +40,7 @@ struct RayUniforms {
 @group(0) @binding(2) var volSampler : sampler;
 @group(0) @binding(3) var<storage, read> lutBuf : array<vec4<f32>, 256>;
 @group(0) @binding(4) var hdrOut : texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var macroTex : texture_3d<f32>;
 
 fn intersectBox(ro : vec3<f32>, rd : vec3<f32>) -> vec2<f32> {
   let invD = 1.0 / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
@@ -84,14 +87,33 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     let floorVal = u.camUp.w;
     let gammaVal = max(0.15, u.tfParams.x);
 
-    var t = hit.x + 0.5 * dt;
+    // a sample adds light only above this raw value (raw > 0.002 and normV > 0.001 below)
+    let rawMin = max(0.002, floorVal + 0.001 * max(0.02, 1.0 - floorVal));
+    let volDims = vec3<f32>(textureDimensions(volTex));
+    let macDims = vec3<i32>(textureDimensions(macroTex));
     let maxSteps = u32(steps);
     for (var s : u32 = 0u; s < maxSteps; s = s + 1u) {
       if (trans < 0.008) {
         break;
       }
+      let t = hit.x + (f32(s) + 0.5) * dt;
       let p = ro + rd * t;
       let uvw = p * 0.5 + 0.5;
+      if (u.outSize.w == 1u) {
+        // empty-space skipping: the 8^3-texel macrocell around p holds the dilated max (macroMax); if even that, rounded up
+        // one code, adds no light, jump to the last sample before the ray leaves the cell (same sample grid)
+        let c = clamp(vec3<i32>(floor(uvw * volDims / 8.0)), vec3<i32>(0), macDims - vec3<i32>(1));
+        if (textureLoad(macroTex, c, 0).r + 1.0 / 255.0 <= rawMin) {
+          let lo = vec3<f32>(c) * 16.0 / volDims - 1.0;
+          let hi = lo + 16.0 / volDims;
+          let invD = 1.0 / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
+          let ta = (lo - ro) * invD;
+          let tb = (hi - ro) * invD;
+          let tExit = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+          s = max(s, u32(max(floor((tExit - hit.x) / dt - 0.5), 0.0)));
+          continue;
+        }
+      }
       let raw = textureSampleLevel(volTex, volSampler, uvw, 0.0).r;
       if (raw > 0.002) {
         let normV = clamp((raw - floorVal) / max(0.02, 1.0 - floorVal), 0.0, 1.0);
@@ -103,7 +125,6 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
           trans = trans * (1.0 - alpha);
         }
       }
-      t = t + dt;
     }
   }
 
@@ -341,6 +362,8 @@ export class WebGpuRaymarchEngine {
     });
 
     this.volTexture = null;
+    this.macroTexture = null;
+    this.macroOn = false;
     this.hdrTexture = null;
     this.rayBindGroup = null;
     this.blitBindGroup = null;
@@ -376,6 +399,22 @@ export class WebGpuRaymarchEngine {
 
   _createVolumeTexture(u8Data, nx, ny, nz) {
     if (this.volTexture) this.volTexture.destroy();
+    if (this.macroTexture) this.macroTexture.destroy();
+    // shortcut: macrocells only for cubic volumes (the only caller's case); others march every sample
+    this.macroOn = nx === ny && ny === nz;
+    const m = this.macroOn ? Math.ceil(nx / 8) : 1;
+    this.macroTexture = this.device.createTexture({
+      size: [m, m, m],
+      dimension: "3d",
+      format: "r8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.device.queue.writeTexture(
+      { texture: this.macroTexture },
+      this.macroOn ? macroMax(u8Data, nx, 1) : new Uint8Array([255]),
+      { bytesPerRow: m, rowsPerImage: m },
+      { width: m, height: m, depthOrArrayLayers: m },
+    );
     this.volDim = [nx, ny, nz];
     this.volTexture = this.device.createTexture({
       size: [nx, ny, nz],
@@ -402,6 +441,7 @@ export class WebGpuRaymarchEngine {
         { binding: 2, resource: this.volSampler },
         { binding: 3, resource: { buffer: this.lutBuffer } },
         { binding: 4, resource: this.hdrTexture.createView() },
+        { binding: 5, resource: this.macroTexture.createView() },
       ],
     });
   }
@@ -525,7 +565,7 @@ export class WebGpuRaymarchEngine {
     u32[20] = w;
     u32[21] = h;
     u32[22] = this.volDim[0];
-    u32[23] = 0;
+    u32[23] = this.macroOn ? 1 : 0;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uBuf);
 
@@ -573,6 +613,7 @@ export class WebGpuRaymarchEngine {
     if (this.destroyed) return;
     this.destroyed = true;
     try { this.volTexture?.destroy(); } catch {}
+    try { this.macroTexture?.destroy(); } catch {}
     try { this.hdrTexture?.destroy(); } catch {}
     try { this.uniformBuffer?.destroy(); } catch {}
     try { this.lutBuffer?.destroy(); } catch {}

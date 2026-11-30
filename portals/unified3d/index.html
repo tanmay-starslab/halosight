@@ -4018,7 +4018,7 @@ async function fetchSuperresPass(stride, reqDims, signal) {
   const t0 = performance.now();
   const resp = await fetch("/api/local-viz/superres", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/octet-stream, application/json" },
     body: JSON.stringify(payload),
     signal,
   });
@@ -4065,8 +4065,9 @@ async function fetchSuperresPass(stride, reqDims, signal) {
     resp.headers.get("x-cgs-elapsed-ms") || resp.headers.get("x-cgs-render-ms") || 0,
   );
   const elapsedMs = Number.isFinite(hdrElapsed) && hdrElapsed > 0 ? hdrElapsed : clientMs;
-  const hdrMinRaw = resp.headers.get("x-cgs-min");
-  const hdrMaxRaw = resp.headers.get("x-cgs-max");
+  // the sigma-clipped stretch, as the JSON branch uses; plain min/max from older servers
+  const hdrMinRaw = resp.headers.get("x-cgs-sigma-min") ?? resp.headers.get("x-cgs-min");
+  const hdrMaxRaw = resp.headers.get("x-cgs-sigma-max") ?? resp.headers.get("x-cgs-max");
   const hdrMin = hdrMinRaw !== null && hdrMinRaw !== "" ? Number(hdrMinRaw) : NaN;
   const hdrMax = hdrMaxRaw !== null && hdrMaxRaw !== "" ? Number(hdrMaxRaw) : NaN;
 
@@ -4078,7 +4079,7 @@ async function fetchSuperresPass(stride, reqDims, signal) {
     elapsedMs,
     hdrMin,
     hdrMax,
-    field: activeSuperresField(),
+    field: resp.headers.get("x-cgs-field") || activeSuperresField(),
     mode: currentRenderMode,
   };
 }

@@ -2673,6 +2673,44 @@ use std::io::Read;
 
         let raw_coarse = decode_base64_for_test(&frame_coarse.values_b64).unwrap();
         assert_eq!(raw_coarse.len(), frame_coarse.width * frame_coarse.height * 4);
+
+        // 2b. Same pass with Accept: application/octet-stream -> the raw f32 plane, stretch in headers
+        let resp_bin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/octet-stream, application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "fov_deg": 45.0,
+                            "width": 64,
+                            "height": 48,
+                            "stride": 4,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bin.status(), StatusCode::OK);
+        let hdr = |k: &str| resp_bin.headers()[k].to_str().unwrap().to_string();
+        assert_eq!(hdr("content-type"), "application/octet-stream");
+        assert_eq!(hdr("x-cgs-width"), "16");
+        assert_eq!(hdr("x-cgs-height"), "12");
+        assert_eq!(hdr("x-cgs-field"), "column_density_nh");
+        assert!(hdr("x-cgs-sigma-min").parse::<f32>().unwrap().is_finite());
+        assert!(hdr("x-cgs-sigma-max").parse::<f32>().unwrap().is_finite());
+        let body_bin = resp_bin.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body_bin.len(), 16 * 12 * 4);
         let finite_coarse = raw_coarse
             .as_chunks::<4>()
             .0
