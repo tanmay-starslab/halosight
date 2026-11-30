@@ -955,12 +955,9 @@ function bootstrap(): void {
     if (spectraTab && !spectraTab.classList.contains('active')) {
       spectraTab.click();
     }
-    window.requestAnimationFrame(() => {
-      const canvas = document.querySelector<HTMLCanvasElement>('.spectra-canvas');
-      canvas?.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
-      );
-    });
+    if (!spectra.openActiveIonZoom()) {
+      showToast('Ion Zoom', 'Waiting for sightline spectra to finish loading.');
+    }
   };
 
   const rail = new ScaleRail({

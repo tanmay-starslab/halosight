@@ -137,13 +137,16 @@ describe('Left Sidebar Quick Shortcuts', () => {
     );
     for (const label of [
       'All Labs',
-      'Voigt &amp; AOD',
+      'Voigt & AOD',
       'Ion Zoom',
       'Blind Finder',
       'Multi-Sim',
       'Remote HPC',
     ]) {
-      assert.ok(railSrc.includes(label), `Missing sidebar quick shortcut "${label}"`);
+      assert.ok(
+        railSrc.includes(label) || railSrc.includes(label.replace(/&/g, '&amp;')),
+        `Missing sidebar quick shortcut "${label}"`,
+      );
     }
   });
 });

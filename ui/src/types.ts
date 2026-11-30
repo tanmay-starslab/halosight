@@ -67,7 +67,7 @@ export type HelpTabId =
   | 'shortcuts'
   | 'credits';
 
-export type CatalogSortId = 'default' | 'mass-desc' | 'name-asc';
+export type CatalogSortId = 'default' | 'mass-desc' | 'mass-asc' | 'redshift-desc' | 'name-asc';
 
 export interface ScaleMeta {
   id: ScaleId;
