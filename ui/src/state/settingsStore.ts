@@ -1,0 +1,853 @@
+import type { ScaleId, ThemeMode } from '../types';
+import { uisfx } from '../utils/uisfx';
+import { store } from './store';
+
+export type TooltipDelayMs = 120 | 350 | 650;
+export type MathTypographyMode = 'latex' | 'plain';
+export type UiDensityMode = 'compact' | 'standard';
+export type ThemePreference = 'dark' | 'light' | 'system';
+export type FontScalePct = 90 | 100 | 110 | 120;
+
+export type RendererPreference = 'auto' | 'webgpu' | 'webgl2' | 'cpu';
+export type SvoBrickBudgetMb = 256 | 512 | 1024 | 2048;
+export type FpsCapOption = 30 | 60 | 120 | 0;
+export type CameraProjectionMode = 'perspective' | 'orthographic';
+
+export type InstrumentPreset =
+  | 'COS_G130M'
+  | 'COS_G160M'
+  | 'STIS_E140M'
+  | 'HIRES'
+  | 'UVES'
+  | 'XRISM_RESOLVE';
+export type LsfMode = 'instrument' | 'gaussian' | 'none';
+export type VelocityFrame = 'rest' | 'observed';
+export type IonizationTableId = 'hm12' | 'fg20' | 'cie';
+export type ContinuumOrder = 1 | 2 | 3 | 4;
+export type CosmologyPreset = 'planck18' | 'wmap9' | 'tng';
+
+export type CacheQuotaMb = 256 | 512 | 1024 | 2048 | 4096;
+
+export type AiProviderId = 'anthropic' | 'openai' | 'gemini' | 'ollama';
+export type AiToolPolicy = 'ask' | 'read_only_auto' | 'full_auto';
+
+export interface StudioSettings {
+  // Tooltips & Guidance
+  tooltipsEnabled: boolean;
+  tooltipDelayMs: TooltipDelayMs;
+  tooltipShowShortcuts: boolean;
+  tooltipShowPhysics: boolean;
+  /** Show the explanatory body text on hover, not just the title. */
+  tooltipShowDetails: boolean;
+
+  // Appearance & Workspace
+  theme: ThemeMode;
+  themePreference: ThemePreference;
+  colorblindSafe: boolean;
+  mathTypography: MathTypographyMode;
+  uiDensity: UiDensityMode;
+  fontScale: FontScalePct;
+  defaultSpectraSplitPct: number;
+  reducedMotion: boolean;
+  soundEnabled: boolean;
+  defaultScale: ScaleId;
+  showPerfFooter: boolean;
+
+  // 3D & GPU Rendering
+  rendererPreference: RendererPreference;
+  svoBrickBudgetMb: SvoBrickBudgetMb;
+  fpsCap: FpsCapOption;
+  powerSaveMode: boolean;
+  defaultCameraProjection: CameraProjectionMode;
+
+  // Spectra & Physics
+  defaultInstrument: InstrumentPreset;
+  lsfMode: LsfMode;
+  velocityFrame: VelocityFrame;
+  ionizationTable: IonizationTableId;
+  continuumOrder: ContinuumOrder;
+  cosmologyPreset: CosmologyPreset;
+
+  // Data, Cache & HPC
+  cacheQuotaMb: CacheQuotaMb;
+  slurmPartition: string;
+  slurmCores: number;
+
+  // AI & Agent Providers (BYO-AI; API keys are NEVER stored here)
+  aiProvider: AiProviderId;
+  aiBaseUrl: string;
+  aiModelId: string;
+  aiToolPolicy: AiToolPolicy;
+}
+
+export interface AiProviderDefaults {
+  label: string;
+  baseUrl: string;
+  modelId: string;
+  requiresKey: boolean;
+}
+
+export const AI_PROVIDER_DEFAULTS: Record<AiProviderId, AiProviderDefaults> = {
+  anthropic: {
+    label: 'Anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    modelId: 'claude-sonnet-4-20250514',
+    requiresKey: true,
+  },
+  openai: {
+    label: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    modelId: 'gpt-4.1',
+    requiresKey: true,
+  },
+  gemini: {
+    label: 'Google Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    modelId: 'gemini-2.5-pro',
+    requiresKey: true,
+  },
+  ollama: {
+    label: 'Local Ollama',
+    baseUrl: 'http://localhost:11434/v1',
+    modelId: 'llama3.1:8b',
+    requiresKey: false,
+  },
+};
+
+export interface AiProviderRuntimeConfig {
+  provider: AiProviderId;
+  baseUrl: string;
+  modelId: string;
+  toolPolicy: AiToolPolicy;
+  hasSessionKey: boolean;
+}
+
+export interface SettingsImportResult {
+  ok: boolean;
+  appliedKeys: Array<keyof StudioSettings>;
+  error?: string;
+}
+
+export type SettingsListener = (
+  settings: StudioSettings,
+  changedKeys: Set<keyof StudioSettings>,
+) => void;
+
+export const SETTINGS_STORAGE_KEY = 'cgs_studio_settings_v1';
+const AI_SESSION_KEY_STORAGE = 'cgs_ai_session_api_key';
+const AI_SESSION_OPT_IN_STORAGE = 'cgs_ai_session_opt_in';
+
+// Ephemeral in-memory BYO-AI key. Never written to localStorage, exported JSON, or logs.
+let memoryAiApiKey = '';
+let aiKeyHydrated = false;
+
+/**
+ * Validate a BYO-AI API key: trims leading/trailing whitespace, then rejects
+ * embedded CR/LF, whitespace, or ASCII control/non-printable characters to
+ * prevent HTTP header injection.
+ */
+export function sanitizeAiApiKey(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) {
+      return '';
+    }
+  }
+  return trimmed;
+}
+
+function hydrateAiSessionKeyOnce(): void {
+  if (aiKeyHydrated) return;
+  aiKeyHydrated = true;
+  if (!isAiSessionStorageOptIn()) return;
+  try {
+    const raw = sessionStorage.getItem(AI_SESSION_KEY_STORAGE);
+    if (raw) {
+      const cleaned = sanitizeAiApiKey(raw);
+      memoryAiApiKey = cleaned;
+      if (!cleaned) {
+        sessionStorage.removeItem(AI_SESSION_KEY_STORAGE);
+      } else if (cleaned !== raw) {
+        sessionStorage.setItem(AI_SESSION_KEY_STORAGE, cleaned);
+      }
+    }
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+export function isAiSessionStorageOptIn(): boolean {
+  try {
+    return sessionStorage.getItem(AI_SESSION_OPT_IN_STORAGE) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setAiSessionStorageOptIn(optIn: boolean): void {
+  hydrateAiSessionKeyOnce();
+  try {
+    sessionStorage.setItem(AI_SESSION_OPT_IN_STORAGE, optIn ? '1' : '0');
+    if (optIn && memoryAiApiKey) {
+      sessionStorage.setItem(AI_SESSION_KEY_STORAGE, memoryAiApiKey);
+    } else {
+      sessionStorage.removeItem(AI_SESSION_KEY_STORAGE);
+    }
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+export function getAiSessionApiKey(): string | undefined {
+  hydrateAiSessionKeyOnce();
+  return memoryAiApiKey.length > 0 ? memoryAiApiKey : undefined;
+}
+
+export function setAiSessionApiKey(raw: string, optInSessionStorage?: boolean): boolean {
+  hydrateAiSessionKeyOnce();
+  const cleaned = sanitizeAiApiKey(raw);
+  memoryAiApiKey = cleaned;
+  const optIn =
+    optInSessionStorage !== undefined ? optInSessionStorage : isAiSessionStorageOptIn();
+  try {
+    if (optInSessionStorage !== undefined) {
+      sessionStorage.setItem(AI_SESSION_OPT_IN_STORAGE, optIn ? '1' : '0');
+    }
+    if (optIn && cleaned) {
+      sessionStorage.setItem(AI_SESSION_KEY_STORAGE, cleaned);
+    } else {
+      sessionStorage.removeItem(AI_SESSION_KEY_STORAGE);
+    }
+  } catch {
+    // sessionStorage unavailable
+  }
+  return cleaned.length > 0;
+}
+
+export function clearAiSessionApiKey(): void {
+  memoryAiApiKey = '';
+  aiKeyHydrated = true;
+  try {
+    sessionStorage.removeItem(AI_SESSION_KEY_STORAGE);
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+function detectPrefersReducedMotion(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSystemTheme(): ThemeMode {
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: light)').matches
+    ) {
+      return 'light';
+    }
+  } catch {
+    // default dark
+  }
+  return 'dark';
+}
+
+function normalizeDelayMs(v: unknown): TooltipDelayMs {
+  if (v === 120 || v === 350 || v === 650) return v;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    if (v <= 200) return 120;
+    if (v >= 500) return 650;
+  }
+  return 350;
+}
+
+function isValidScale(v: unknown): v is ScaleId {
+  return v === 'ISM' || v === 'CGM' || v === 'ICM' || v === 'IGM';
+}
+
+function isValidTheme(v: unknown): v is ThemeMode {
+  return v === 'dark' || v === 'light';
+}
+
+function isValidThemePref(v: unknown): v is ThemePreference {
+  return v === 'dark' || v === 'light' || v === 'system';
+}
+
+function isValidMathMode(v: unknown): v is MathTypographyMode {
+  return v === 'latex' || v === 'plain';
+}
+
+function isValidDensity(v: unknown): v is UiDensityMode {
+  return v === 'compact' || v === 'standard';
+}
+
+function normalizeFontScale(v: unknown): FontScalePct {
+  if (v === 90 || v === 100 || v === 110 || v === 120) return v;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    if (v <= 95) return 90;
+    if (v <= 105) return 100;
+    if (v <= 115) return 110;
+    return 120;
+  }
+  return 100;
+}
+
+export function clampSpectraSplitPct(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 58;
+  return Math.max(30, Math.min(75, Math.round(v)));
+}
+
+function isValidRenderer(v: unknown): v is RendererPreference {
+  return v === 'auto' || v === 'webgpu' || v === 'webgl2' || v === 'cpu';
+}
+
+function normalizeBrickBudget(v: unknown): SvoBrickBudgetMb {
+  if (v === 256 || v === 512 || v === 1024 || v === 2048) return v;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    if (v <= 384) return 256;
+    if (v <= 768) return 512;
+    if (v <= 1536) return 1024;
+    return 2048;
+  }
+  return 512;
+}
+
+function normalizeFpsCap(v: unknown): FpsCapOption {
+  if (v === 30 || v === 60 || v === 120 || v === 0) return v;
+  return 60;
+}
+
+function isValidProjection(v: unknown): v is CameraProjectionMode {
+  return v === 'perspective' || v === 'orthographic';
+}
+
+function isValidInstrument(v: unknown): v is InstrumentPreset {
+  return (
+    v === 'COS_G130M' ||
+    v === 'COS_G160M' ||
+    v === 'STIS_E140M' ||
+    v === 'HIRES' ||
+    v === 'UVES' ||
+    v === 'XRISM_RESOLVE'
+  );
+}
+
+function isValidLsfMode(v: unknown): v is LsfMode {
+  return v === 'instrument' || v === 'gaussian' || v === 'none';
+}
+
+function isValidVelocityFrame(v: unknown): v is VelocityFrame {
+  return v === 'rest' || v === 'observed';
+}
+
+function isValidIonizationTable(v: unknown): v is IonizationTableId {
+  return v === 'hm12' || v === 'fg20' || v === 'cie';
+}
+
+function normalizeContinuumOrder(v: unknown): ContinuumOrder {
+  if (v === 1 || v === 2 || v === 3 || v === 4) return v;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    const r = Math.max(1, Math.min(4, Math.round(v)));
+    return r as ContinuumOrder;
+  }
+  return 2;
+}
+
+function isValidCosmology(v: unknown): v is CosmologyPreset {
+  return v === 'planck18' || v === 'wmap9' || v === 'tng';
+}
+
+function normalizeCacheQuota(v: unknown): CacheQuotaMb {
+  if (v === 256 || v === 512 || v === 1024 || v === 2048 || v === 4096) return v;
+  return 1024;
+}
+
+function sanitizePartition(v: unknown): string {
+  if (typeof v !== 'string') return 'general';
+  const cleaned = v.trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 48);
+  return cleaned || 'general';
+}
+
+function clampSlurmCores(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 8;
+  return Math.max(1, Math.min(128, Math.round(v)));
+}
+
+function isValidAiProvider(v: unknown): v is AiProviderId {
+  return v === 'anthropic' || v === 'openai' || v === 'gemini' || v === 'ollama';
+}
+
+function isValidAiToolPolicy(v: unknown): v is AiToolPolicy {
+  return v === 'ask' || v === 'read_only_auto' || v === 'full_auto';
+}
+
+export function sanitizeBaseUrl(v: unknown, fallback: string): string {
+  if (typeof v !== 'string') return fallback;
+  const trimmed = v.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return fallback;
+    }
+    if (parsed.username || parsed.password) {
+      return fallback;
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return fallback;
+  }
+}
+
+function sanitizeModelId(v: unknown, fallback: string): string {
+  if (typeof v !== 'string') return fallback;
+  const cleaned = v.trim().replace(/[\r\n\t]/g, '').slice(0, 120);
+  return cleaned || fallback;
+}
+
+export function getDefaultSettings(): StudioSettings {
+  return {
+    tooltipsEnabled: true,
+    tooltipDelayMs: 350,
+    tooltipShowShortcuts: true,
+    tooltipShowPhysics: false,
+    tooltipShowDetails: false,
+
+    theme: 'dark',
+    themePreference: 'dark',
+    colorblindSafe: false,
+    mathTypography: 'latex',
+    uiDensity: 'standard',
+    fontScale: 100,
+    defaultSpectraSplitPct: 58,
+    reducedMotion: detectPrefersReducedMotion(),
+    soundEnabled: false,
+    defaultScale: 'CGM',
+    showPerfFooter: true,
+
+    rendererPreference: 'auto',
+    svoBrickBudgetMb: 512,
+    fpsCap: 60,
+    powerSaveMode: false,
+    defaultCameraProjection: 'perspective',
+
+    defaultInstrument: 'COS_G130M',
+    lsfMode: 'instrument',
+    velocityFrame: 'rest',
+    ionizationTable: 'hm12',
+    continuumOrder: 2,
+    cosmologyPreset: 'planck18',
+
+    cacheQuotaMb: 1024,
+    slurmPartition: 'general',
+    slurmCores: 8,
+
+    aiProvider: 'anthropic',
+    aiBaseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
+    aiModelId: AI_PROVIDER_DEFAULTS.anthropic.modelId,
+    aiToolPolicy: 'ask',
+  };
+}
+
+/** Validate and sanitize an arbitrary object into a safe Partial<StudioSettings>. */
+export function sanitizeSettingsPatch(
+  raw: Record<string, unknown>,
+  currentProvider?: AiProviderId,
+): Partial<StudioSettings> {
+  const out: Partial<StudioSettings> = {};
+  if (typeof raw.tooltipsEnabled === 'boolean') out.tooltipsEnabled = raw.tooltipsEnabled;
+  if (raw.tooltipDelayMs !== undefined) out.tooltipDelayMs = normalizeDelayMs(raw.tooltipDelayMs);
+  if (typeof raw.tooltipShowShortcuts === 'boolean') {
+    out.tooltipShowShortcuts = raw.tooltipShowShortcuts;
+  }
+  if (typeof raw.tooltipShowPhysics === 'boolean') out.tooltipShowPhysics = raw.tooltipShowPhysics;
+  if (typeof raw.tooltipShowDetails === 'boolean') out.tooltipShowDetails = raw.tooltipShowDetails;
+
+  if (isValidThemePref(raw.themePreference)) {
+    out.themePreference = raw.themePreference;
+    out.theme = raw.themePreference === 'system' ? resolveSystemTheme() : raw.themePreference;
+  } else if (isValidTheme(raw.theme)) {
+    out.theme = raw.theme;
+    out.themePreference = raw.theme;
+  }
+
+  if (typeof raw.colorblindSafe === 'boolean') out.colorblindSafe = raw.colorblindSafe;
+  if (isValidMathMode(raw.mathTypography)) out.mathTypography = raw.mathTypography;
+  if (isValidDensity(raw.uiDensity)) out.uiDensity = raw.uiDensity;
+  if (raw.fontScale !== undefined) out.fontScale = normalizeFontScale(raw.fontScale);
+  if (raw.defaultSpectraSplitPct !== undefined) {
+    out.defaultSpectraSplitPct = clampSpectraSplitPct(raw.defaultSpectraSplitPct);
+  }
+  if (typeof raw.reducedMotion === 'boolean') out.reducedMotion = raw.reducedMotion;
+  if (typeof raw.soundEnabled === 'boolean') out.soundEnabled = raw.soundEnabled;
+  if (isValidScale(raw.defaultScale)) out.defaultScale = raw.defaultScale;
+  if (typeof raw.showPerfFooter === 'boolean') out.showPerfFooter = raw.showPerfFooter;
+
+  if (isValidRenderer(raw.rendererPreference)) out.rendererPreference = raw.rendererPreference;
+  if (raw.svoBrickBudgetMb !== undefined) {
+    out.svoBrickBudgetMb = normalizeBrickBudget(raw.svoBrickBudgetMb);
+  }
+  if (raw.fpsCap !== undefined) out.fpsCap = normalizeFpsCap(raw.fpsCap);
+  if (typeof raw.powerSaveMode === 'boolean') out.powerSaveMode = raw.powerSaveMode;
+  if (isValidProjection(raw.defaultCameraProjection)) {
+    out.defaultCameraProjection = raw.defaultCameraProjection;
+  }
+
+  if (isValidInstrument(raw.defaultInstrument)) out.defaultInstrument = raw.defaultInstrument;
+  if (isValidLsfMode(raw.lsfMode)) out.lsfMode = raw.lsfMode;
+  if (isValidVelocityFrame(raw.velocityFrame)) out.velocityFrame = raw.velocityFrame;
+  if (isValidIonizationTable(raw.ionizationTable)) out.ionizationTable = raw.ionizationTable;
+  if (raw.continuumOrder !== undefined) out.continuumOrder = normalizeContinuumOrder(raw.continuumOrder);
+  if (isValidCosmology(raw.cosmologyPreset)) out.cosmologyPreset = raw.cosmologyPreset;
+
+  if (raw.cacheQuotaMb !== undefined) out.cacheQuotaMb = normalizeCacheQuota(raw.cacheQuotaMb);
+  if (raw.slurmPartition !== undefined) out.slurmPartition = sanitizePartition(raw.slurmPartition);
+  if (raw.slurmCores !== undefined) out.slurmCores = clampSlurmCores(raw.slurmCores);
+
+  const effectiveProvider = isValidAiProvider(raw.aiProvider)
+    ? raw.aiProvider
+    : (currentProvider ?? 'anthropic');
+  if (isValidAiProvider(raw.aiProvider)) out.aiProvider = raw.aiProvider;
+  if (raw.aiBaseUrl !== undefined) {
+    out.aiBaseUrl = sanitizeBaseUrl(raw.aiBaseUrl, AI_PROVIDER_DEFAULTS[effectiveProvider].baseUrl);
+  }
+  if (raw.aiModelId !== undefined) {
+    out.aiModelId = sanitizeModelId(raw.aiModelId, AI_PROVIDER_DEFAULTS[effectiveProvider].modelId);
+  }
+  if (isValidAiToolPolicy(raw.aiToolPolicy)) out.aiToolPolicy = raw.aiToolPolicy;
+
+  return out;
+}
+
+function readPersistedSettings(): Partial<StudioSettings> {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return sanitizeSettingsPatch(parsed);
+  } catch {
+    return {};
+  }
+}
+
+export class SettingsStore {
+  private state: StudioSettings;
+  private listeners = new Set<SettingsListener>();
+  private syncingStore = false;
+  private syncingSound = false;
+
+  constructor() {
+    const defaults = getDefaultSettings();
+    const persisted = readPersistedSettings();
+    const liveStudio = store.get();
+
+    const initialThemePref = persisted.themePreference ?? persisted.theme ?? liveStudio.theme;
+    const initialTheme: ThemeMode =
+      initialThemePref === 'system' ? resolveSystemTheme() : initialThemePref;
+
+    this.state = {
+      ...defaults,
+      ...persisted,
+      themePreference: initialThemePref,
+      theme: initialTheme,
+      colorblindSafe: persisted.colorblindSafe ?? liveStudio.colorblindSafe,
+      soundEnabled: persisted.soundEnabled ?? uisfx.isEnabled(),
+    };
+
+    this.syncExternalStores(
+      new Set<keyof StudioSettings>(['theme', 'colorblindSafe', 'soundEnabled']),
+    );
+    this.applyDomAttributes();
+    this.persist();
+
+    // Bidirectional sync from StudioStore -> SettingsStore
+    store.subscribe((st, changed) => {
+      if (this.syncingStore) return;
+      const patch: Partial<StudioSettings> = {};
+      if (changed.has('theme') && st.theme !== this.state.theme) {
+        patch.theme = st.theme;
+        patch.themePreference = st.theme;
+      }
+      if (changed.has('colorblindSafe') && st.colorblindSafe !== this.state.colorblindSafe) {
+        patch.colorblindSafe = st.colorblindSafe;
+      }
+      if (Object.keys(patch).length > 0) {
+        this.applyInternalPatch(patch, { skipStoreSync: true });
+      }
+    });
+
+    // Bidirectional sync from uisfx -> SettingsStore
+    uisfx.subscribe((enabled) => {
+      if (this.syncingSound) return;
+      if (enabled !== this.state.soundEnabled) {
+        this.applyInternalPatch({ soundEnabled: enabled }, { skipSoundSync: true });
+      }
+    });
+
+    // Live system color-scheme tracking when themePreference === 'system'
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        const mq = window.matchMedia('(prefers-color-scheme: light)');
+        const onSchemeChange = () => {
+          if (this.state.themePreference === 'system') {
+            const nextTheme = resolveSystemTheme();
+            if (nextTheme !== this.state.theme) {
+              this.applyInternalPatch({ theme: nextTheme });
+            }
+          }
+        };
+        if (typeof mq.addEventListener === 'function') {
+          mq.addEventListener('change', onSchemeChange);
+        }
+      } catch {
+        // ignore matchMedia errors in headless environments
+      }
+    }
+
+    // Cross-tab localStorage sync
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', (ev) => {
+        if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
+        const fresh = readPersistedSettings();
+        if (Object.keys(fresh).length > 0) {
+          this.update(fresh);
+        }
+      });
+    }
+  }
+
+  get(): StudioSettings {
+    return this.state;
+  }
+
+  subscribe(fn: SettingsListener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  update(partial: Partial<StudioSettings>): void {
+    const sanitized = sanitizeSettingsPatch(
+      partial as Record<string, unknown>,
+      this.state.aiProvider,
+    );
+    if (Object.keys(sanitized).length === 0) return;
+    this.applyInternalPatch(sanitized);
+  }
+
+  reset(): void {
+    const defaults = getDefaultSettings();
+    this.applyInternalPatch(defaults);
+  }
+
+  /** Export sanitized non-secret settings as formatted JSON. */
+  exportJson(): string {
+    return JSON.stringify(
+      {
+        schema: 'cgs.settings.v2',
+        exportedAt: new Date().toISOString(),
+        settings: this.state,
+      },
+      null,
+      2,
+    );
+  }
+
+  /** Validate and apply a JSON settings payload (supports wrapped or flat objects). */
+  importJson(rawJson: string): SettingsImportResult {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, appliedKeys: [], error: 'JSON root must be an object' };
+      }
+      const root = parsed as Record<string, unknown>;
+      const candidate =
+        root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
+          ? (root.settings as Record<string, unknown>)
+          : root;
+      const sanitized = sanitizeSettingsPatch(candidate, this.state.aiProvider);
+      const keys = Object.keys(sanitized) as Array<keyof StudioSettings>;
+      if (keys.length === 0) {
+        return { ok: false, appliedKeys: [], error: 'No recognized settings found in JSON' };
+      }
+      this.applyInternalPatch(sanitized);
+      return { ok: true, appliedKeys: keys };
+    } catch (err) {
+      return {
+        ok: false,
+        appliedKeys: [],
+        error: err instanceof Error ? err.message : 'Invalid JSON syntax',
+      };
+    }
+  }
+
+  getAiProviderConfig(): AiProviderRuntimeConfig {
+    return {
+      provider: this.state.aiProvider,
+      baseUrl: this.state.aiBaseUrl,
+      modelId: this.state.aiModelId,
+      toolPolicy: this.state.aiToolPolicy,
+      hasSessionKey: Boolean(getAiSessionApiKey()),
+    };
+  }
+
+  private applyInternalPatch(
+    partial: Partial<StudioSettings>,
+    opts: { skipStoreSync?: boolean; skipSoundSync?: boolean } = {},
+  ): void {
+    const changed = new Set<keyof StudioSettings>();
+    for (const key of Object.keys(partial) as (keyof StudioSettings)[]) {
+      const nextVal = partial[key];
+      if (nextVal !== undefined && this.state[key] !== nextVal) {
+        changed.add(key);
+      }
+    }
+    if (changed.size === 0) return;
+
+    this.state = { ...this.state, ...partial };
+    this.applyDomAttributes();
+    this.persist();
+    this.syncExternalStores(changed, opts);
+
+    for (const fn of this.listeners) {
+      try {
+        fn(this.state, changed);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try {
+        if (
+          changed.has('aiProvider') ||
+          changed.has('aiBaseUrl') ||
+          changed.has('aiModelId') ||
+          changed.has('aiToolPolicy')
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('cgs:ai-config-changed', { detail: this.getAiProviderConfig() }),
+          );
+        }
+      } catch {
+        // ignore CustomEvent errors in minimal test shims
+      }
+    }
+  }
+
+  private syncExternalStores(
+    changed: Set<keyof StudioSettings>,
+    opts: { skipStoreSync?: boolean; skipSoundSync?: boolean } = {},
+  ): void {
+    if (!opts.skipStoreSync) {
+      const storePatch: Partial<ReturnType<typeof store.get>> = {};
+      if (changed.has('theme') && store.get().theme !== this.state.theme) {
+        storePatch.theme = this.state.theme;
+      }
+      if (
+        changed.has('colorblindSafe') &&
+        store.get().colorblindSafe !== this.state.colorblindSafe
+      ) {
+        storePatch.colorblindSafe = this.state.colorblindSafe;
+      }
+      if (Object.keys(storePatch).length > 0) {
+        this.syncingStore = true;
+        try {
+          store.patch(storePatch);
+        } finally {
+          this.syncingStore = false;
+        }
+      }
+    }
+
+    if (!opts.skipSoundSync && changed.has('soundEnabled')) {
+      if (uisfx.isEnabled() !== this.state.soundEnabled) {
+        this.syncingSound = true;
+        try {
+          uisfx.setEnabled(this.state.soundEnabled);
+        } finally {
+          this.syncingSound = false;
+        }
+      }
+    }
+  }
+
+  private applyDomAttributes(): void {
+    if (typeof document === 'undefined') return;
+    const s = this.state;
+    const apply = (el: HTMLElement | null) => {
+      if (!el) return;
+      el.dataset.mathMode = s.mathTypography;
+      el.dataset.density = s.uiDensity;
+      el.dataset.fontScale = String(s.fontScale);
+      el.dataset.reducedMotion = String(s.reducedMotion);
+      el.dataset.tooltipsEnabled = String(s.tooltipsEnabled);
+      el.dataset.perfFooter = String(s.showPerfFooter);
+      el.dataset.rendererPref = s.rendererPreference;
+      el.dataset.powerSave = String(s.powerSaveMode);
+      if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
+        el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
+      }
+    };
+    apply(document.documentElement);
+    if (document.body) {
+      apply(document.body);
+    } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('DOMContentLoaded', () => apply(document.body), { once: true });
+    }
+  }
+
+  private persist(): void {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(this.state));
+    } catch {
+      // ignore quota / privacy errors
+    }
+  }
+
+  /** Build the standardized postMessage payload for the 3D iframe. */
+  getIframeSyncPayload(): {
+    type: 'cgs-settings-sync';
+    tooltipsEnabled: boolean;
+    tooltipDelayMs: TooltipDelayMs;
+    tooltipShowShortcuts: boolean;
+    tooltipShowPhysics: boolean;
+    reducedMotion: boolean;
+    mathTypography: MathTypographyMode;
+    rendererPreference: RendererPreference;
+    svoBrickBudgetMb: SvoBrickBudgetMb;
+    fpsCap: FpsCapOption;
+    powerSaveMode: boolean;
+    defaultCameraProjection: CameraProjectionMode;
+  } {
+    const s = this.state;
+    return {
+      type: 'cgs-settings-sync',
+      tooltipsEnabled: s.tooltipsEnabled,
+      tooltipDelayMs: s.tooltipDelayMs,
+      tooltipShowShortcuts: s.tooltipShowShortcuts,
+      tooltipShowPhysics: s.tooltipShowPhysics,
+      reducedMotion: s.reducedMotion,
+      mathTypography: s.mathTypography,
+      rendererPreference: s.rendererPreference,
+      svoBrickBudgetMb: s.svoBrickBudgetMb,
+      fpsCap: s.fpsCap,
+      powerSaveMode: s.powerSaveMode,
+      defaultCameraProjection: s.defaultCameraProjection,
+    };
+  }
+}
+
+export const settingsStore = new SettingsStore();

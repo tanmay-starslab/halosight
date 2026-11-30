@@ -4670,8 +4670,12 @@ function bootstrap(): void {
       // ignore offline or unconfigured remote compute endpoint
     });
 
-  settingsStore.subscribe((_s, changed) => {
-    if (changed.has('showPerfFooter') || changed.has('uiDensity')) {
+  settingsStore.subscribe((s, changed) => {
+    if (changed.has('defaultSpectraSplitPct')) {
+      const ratio3d = Math.max(0.22, Math.min(0.72, 1 - s.defaultSpectraSplitPct / 100));
+      split.setRatio(ratio3d, true);
+    }
+    if (changed.has('showPerfFooter') || changed.has('uiDensity') || changed.has('fontScale')) {
       requestAnimationFrame(handleResize);
     }
   });
