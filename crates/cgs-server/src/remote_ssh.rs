@@ -320,6 +320,9 @@ pub struct RemoteStatusResponse {
     /// Scheduler state while a batch job queues (for example `PENDING`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_state: Option<String>,
+    /// Bearer token the tunnelled remote worker requires (`CGS_AUTH_TOKEN`); only while connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
     pub local_hardware: LocalHardwareSummary,
 }
 
@@ -1160,6 +1163,16 @@ pub fn compute_cache_max_mb(ram_gb: u32) -> u64 {
     ((ram_gb as u64) * 1024 * 80 / 100).max(512)
 }
 
+/// Fresh 256-bit hex token the remote worker requires on every request (`CGS_AUTH_TOKEN`).
+fn generate_session_token() -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    let mut urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed opening /dev/urandom for session token: {e}"))?;
+    std::io::Read::read_exact(&mut urandom, &mut buf)
+        .map_err(|e| format!("failed reading session token from /dev/urandom: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn walltime_to_lsf_hhmm(walltime: &str) -> String {
     let parts: Vec<u32> = walltime
         .split(':')
@@ -1201,6 +1214,7 @@ pub fn generate_launch_preview(
     local_port: u16,
     remote_port: u16,
     rendezvous_file: &str,
+    auth_token: &str,
 ) -> ScriptPreviewResponse {
     let effective = match resolved_scheduler {
         SchedulerKind::Auto => SchedulerKind::Slurm,
@@ -1224,19 +1238,21 @@ pub fn generate_launch_preview(
                 format!("RAYON_NUM_THREADS={}", profile.cpus),
                 format!("CGS_CACHE_MAX_MB={cache_max_mb}"),
                 format!("CGS_BIND=127.0.0.1:{remote_port}"),
+                format!("CGS_AUTH_TOKEN='{auth_token}'"),
             ];
             if let Some(ref cache_dir) = profile.remote_cache_dir {
                 env_parts.push(format!("CGS_CACHE_DIR='{cache_dir}'"));
             }
+            // Piped to `sh -s` on stdin so the token and env vars never appear in argv / `ps`.
             let script = format!(
-                "{} {}",
+                "umask 077\nexport {}\nnohup '{}' >/tmp/cgs-direct-{remote_port}.log 2>&1 </dev/null & echo $!\n",
                 env_parts.join(" "),
                 profile.remote_binary
             );
             let mut ssh_exec = vec!["ssh".to_string()];
             ssh_exec.extend(target.base_ssh_args(false));
             ssh_exec.push(target.host.clone());
-            ssh_exec.push(format!("\"{script}\""));
+            ssh_exec.push("sh -s < script".to_string());
 
             let tunnel_command =
                 format_ssh_tunnel_preview(&target, local_port, "127.0.0.1", remote_port);
@@ -1283,12 +1299,13 @@ pub fn generate_launch_preview(
             ));
 
             let script = format!(
-                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
+                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nexport CGS_AUTH_TOKEN='{}'\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
                 cache_dir_export,
                 remote_port,
+                auth_token,
                 remote_port,
                 rendezvous_file,
                 profile.remote_binary,
@@ -1349,12 +1366,13 @@ pub fn generate_launch_preview(
 
             // `#PBS -o` cannot hold the job id, so the job redirects into its own log file.
             let script = format!(
-                "{}\n\nset -euo pipefail\nexec >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-pbs-${{PBS_JOBID}}.log\" 2>&1\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
+                "{}\n\nset -euo pipefail\nexec >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-pbs-${{PBS_JOBID}}.log\" 2>&1\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nexport CGS_AUTH_TOKEN='{}'\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
                 cache_dir_export,
                 remote_port,
+                auth_token,
                 remote_port,
                 rendezvous_file,
                 profile.remote_binary,
@@ -1405,12 +1423,13 @@ pub fn generate_launch_preview(
             headers.push(format!("#BSUB -oo {REMOTE_RUN_DIR}/cgs-lsf-%J.log"));
 
             let script = format!(
-                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
+                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nexport CGS_AUTH_TOKEN='{}'\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
                 cache_dir_export,
                 remote_port,
+                auth_token,
                 remote_port,
                 rendezvous_file,
                 profile.remote_binary,
@@ -1629,7 +1648,13 @@ pub trait SshRunner: Send + Sync {
         remote_port: u16,
     ) -> BoxFuture<'a, Result<BoxedTunnel, String>>;
 
-    fn check_health<'a>(&'a self, local_port: u16) -> BoxFuture<'a, Result<bool, String>>;
+    /// `auth_token` is sent as a Bearer header: a 2xx proves the tunnel reached our own worker,
+    /// not another user's server that happens to hold the port.
+    fn check_health<'a>(
+        &'a self,
+        local_port: u16,
+        auth_token: &'a str,
+    ) -> BoxFuture<'a, Result<bool, String>>;
 
     fn poll_interval(&self) -> Duration {
         Duration::from_millis(HEALTH_POLL_INTERVAL_MS)
@@ -1744,11 +1769,14 @@ impl SshRunner for RealSshRunner {
     fn check_health<'a>(
         &'a self,
         local_port: u16,
+        auth_token: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
         let client = self.http_client.clone();
         let url = format!("http://127.0.0.1:{local_port}/api/health");
+        let token = auth_token.to_string();
         Box::pin(async move {
-            match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
+            let req = client.get(&url).bearer_auth(&token).send();
+            match tokio::time::timeout(Duration::from_secs(2), req).await {
                 Ok(Ok(resp)) => Ok(resp.status().is_success()),
                 Ok(Err(_)) | Err(_) => Ok(false),
             }
@@ -1775,6 +1803,8 @@ struct ActiveRemoteSession {
     error: Option<String>,
     /// Last scheduler state seen while the job queues (`PENDING`, `Q`, `PEND`, ...).
     job_state: Option<String>,
+    /// Per-session bearer token delivered to the remote worker via `CGS_AUTH_TOKEN`.
+    auth_token: String,
 }
 
 #[derive(Clone)]
@@ -1939,6 +1969,7 @@ impl RemoteSshManager {
                     connected_since: None,
                     error: None,
                     job_state: None,
+                    auth_token: None,
                     local_hardware,
                 };
             }
@@ -1977,6 +2008,7 @@ impl RemoteSshManager {
                 connected_since: Some(sess.connected_since),
                 error: sess.error.clone(),
                 job_state: sess.job_state.clone(),
+                auth_token: is_remote.then(|| sess.auth_token.clone()),
                 local_hardware,
             };
         }
@@ -1998,6 +2030,7 @@ impl RemoteSshManager {
             connected_since: None,
             error: None,
             job_state: None,
+            auth_token: None,
             local_hardware,
         }
     }
@@ -2095,6 +2128,7 @@ impl RemoteSshManager {
             Some(p) if p >= 1024 => p,
             _ => 18800 + (session_tag % 8000) as u16,
         };
+        let auth_token = generate_session_token()?;
 
         // Resolve `Auto` scheduler via quick probe
         let resolved_scheduler = if profile.scheduler == SchedulerKind::Auto {
@@ -2119,24 +2153,21 @@ impl RemoteSshManager {
         let (remote_node, active_remote_port, job_id, remote_pid, rendezvous_file) =
             match resolved_scheduler {
                 SchedulerKind::Direct | SchedulerKind::Auto => {
-                    let cache_max_mb = compute_cache_max_mb(profile.ram_gb);
-                    let mut env_prefix = format!(
-                        "RAYON_NUM_THREADS={} CGS_CACHE_MAX_MB={} CGS_BIND=127.0.0.1:{}",
-                        profile.cpus, cache_max_mb, remote_port
+                    let preview = generate_launch_preview(
+                        &profile,
+                        SchedulerKind::Direct,
+                        local_port,
+                        remote_port,
+                        "",
+                        &auth_token,
                     );
-                    if let Some(ref cdir) = profile.remote_cache_dir {
-                        env_prefix.push_str(&format!(" CGS_CACHE_DIR='{cdir}'"));
-                    }
-                    let launch_cmd = format!(
-                        "nohup env {env_prefix} '{}' >/tmp/cgs-direct-{remote_port}.log 2>&1 </dev/null & echo $!",
-                        profile.remote_binary
-                    );
+                    // Script on stdin keeps the token and env vars out of argv (`ps`) on a shared host.
                     let out = self
                         .runner
                         .run_remote_command(
                             &target,
-                            &launch_cmd,
-                            None,
+                            "sh -s",
+                            Some(&preview.script),
                             Duration::from_secs(SUBMIT_COMMAND_TIMEOUT_SECS),
                         )
                         .await?;
@@ -2161,6 +2192,7 @@ impl RemoteSshManager {
                         local_port,
                         remote_port,
                         &rdv_path,
+                        &auth_token,
                     );
                     let submit_cmd = submit_command(resolved_scheduler);
                     let submit_out = self
@@ -2196,6 +2228,7 @@ impl RemoteSshManager {
                             connected_since: 0,
                             error: None,
                             job_state: None,
+                            auth_token: auth_token.clone(),
                         });
                     }
 
@@ -2302,7 +2335,12 @@ impl RemoteSshManager {
             if !tunnel.is_alive() {
                 break;
             }
-            if self.runner.check_health(local_port).await.unwrap_or(false) {
+            if self
+                .runner
+                .check_health(local_port, &auth_token)
+                .await
+                .unwrap_or(false)
+            {
                 healthy = true;
                 break;
             }
@@ -2371,6 +2409,7 @@ impl RemoteSshManager {
                 connected_since: now_epoch,
                 error: None,
                 job_state: None,
+                auth_token,
             });
         }
 
@@ -2619,6 +2658,7 @@ pub async fn preview_script_handler(Json(req): Json<LaunchConfigRequest>) -> Res
         local_port,
         remote_port,
         &format!("{REMOTE_RUN_DIR}/rdv-<session>.txt"),
+        "<generated-per-session>",
     );
     (StatusCode::OK, Json(preview)).into_response()
 }
@@ -2695,6 +2735,7 @@ mod tests {
         submit_stdout: String,
         rendezvous_stdout: String,
         commands_seen: Arc<Mutex<Vec<String>>>,
+        stdin_seen: Arc<Mutex<Vec<String>>>,
         next_pid: AtomicU32,
         healthy: bool,
         /// The first N polls fail like a dropped ssh link (alternating Err and exit 255).
@@ -2730,6 +2771,7 @@ publicgpu|64|515000|gpu:a100:4|2-00:00:00
                 submit_stdout: "9876543;sol\n".to_string(),
                 rendezvous_stdout: "c042.sol.asu.edu:18890\n".to_string(),
                 commands_seen: Arc::new(Mutex::new(Vec::new())),
+                stdin_seen: Arc::new(Mutex::new(Vec::new())),
                 next_pid: AtomicU32::new(42001),
                 healthy: true,
                 flaky_polls: AtomicU32::new(0),
@@ -2758,6 +2800,7 @@ NVIDIA RTX 4090, 24564
                 submit_stdout: "55123\n".to_string(),
                 rendezvous_stdout: String::new(),
                 commands_seen: Arc::new(Mutex::new(Vec::new())),
+                stdin_seen: Arc::new(Mutex::new(Vec::new())),
                 next_pid: AtomicU32::new(43001),
                 healthy: true,
                 flaky_polls: AtomicU32::new(0),
@@ -2771,12 +2814,15 @@ NVIDIA RTX 4090, 24564
             &'a self,
             _target: &'a SshTarget,
             remote_cmd: &'a str,
-            _stdin_payload: Option<&'a str>,
+            stdin_payload: Option<&'a str>,
             _timeout: Duration,
         ) -> Pin<Box<dyn Future<Output = Result<SshCommandOutput, String>> + Send + 'a>> {
             let cmd = remote_cmd.to_string();
             if let Ok(mut seen) = self.commands_seen.lock() {
                 seen.push(cmd.clone());
+            }
+            if let (Some(payload), Ok(mut seen)) = (stdin_payload, self.stdin_seen.lock()) {
+                seen.push(payload.to_string());
             }
             let stdout = if cmd.contains("===CGS_PROBE_START===") {
                 self.probe_stdout.clone()
@@ -2812,7 +2858,7 @@ NVIDIA RTX 4090, 24564
                 }
             } else if cmd.starts_with("tail -n 40 '.cgs/run/") {
                 "error: cgs-server: command not found\n".to_string()
-            } else if cmd.starts_with("nohup env ") {
+            } else if cmd == "sh -s" {
                 "77412\n".to_string()
             } else {
                 String::new()
@@ -2845,8 +2891,12 @@ NVIDIA RTX 4090, 24564
         fn check_health<'a>(
             &'a self,
             _local_port: u16,
+            auth_token: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-            let ok = self.healthy;
+            // A real worker answers 401 without its 64-hex-char token.
+            let ok = self.healthy
+                && auth_token.len() == 64
+                && auth_token.bytes().all(|b| b.is_ascii_hexdigit());
             Box::pin(async move { Ok(ok) })
         }
 
@@ -2962,6 +3012,7 @@ Host raven
             18790,
             18890,
             ".cgs/run/rdv-1.txt",
+            "tok123",
         );
         assert!(slurm.script.contains("#SBATCH --cpus-per-task=16"));
         assert!(slurm.script.contains("#SBATCH --mem=64G"));
@@ -2969,6 +3020,7 @@ Host raven
         assert!(slurm.script.contains("#SBATCH --partition=publicgpu"));
         assert!(slurm.script.contains("#SBATCH --account=grp_sborthak"));
         assert!(slurm.script.contains("RAYON_NUM_THREADS=16"));
+        assert!(slurm.script.contains("export CGS_AUTH_TOKEN='tok123'"));
         assert!(slurm.tunnel_command.contains("ExitOnForwardFailure=yes"));
         assert!(slurm.tunnel_command.contains("BatchMode=yes"));
         assert_eq!(slurm.cancel_command.as_deref(), Some("scancel <job_id>"));
@@ -2976,8 +3028,8 @@ Host raven
         let rdv = ".cgs/run/rdv-1.txt";
         for p in [
             slurm.clone(),
-            generate_launch_preview(&profile, SchedulerKind::Pbs, 1, 2, rdv),
-            generate_launch_preview(&profile, SchedulerKind::Lsf, 1, 2, rdv),
+            generate_launch_preview(&profile, SchedulerKind::Pbs, 1, 2, rdv, "tok123"),
+            generate_launch_preview(&profile, SchedulerKind::Lsf, 1, 2, rdv, "tok123"),
         ] {
             assert!(
                 p.script.contains("> \"${HOME}/.cgs/run/rdv-1.txt\""),
@@ -2986,6 +3038,7 @@ Host raven
             );
             assert!(!p.script.contains("/tmp/"), "{}", p.script);
             assert!(p.submit_command.contains("mkdir -p -m 700 .cgs/run && "));
+            assert!(p.script.contains("export CGS_AUTH_TOKEN='tok123'"));
         }
         assert!(slurm
             .script
@@ -2997,6 +3050,7 @@ Host raven
             18790,
             18890,
             ".cgs/run/rdv-1.txt",
+            "tok123",
         );
         assert!(pbs.script.contains("#PBS -l select=1:ncpus=16:mem=64gb:ngpus=1"));
         assert!(pbs.script.contains("#PBS -l walltime=04:00:00"));
@@ -3016,6 +3070,7 @@ Host raven
             18790,
             18890,
             ".cgs/run/rdv-1.txt",
+            "tok123",
         );
         assert!(lsf.script.contains("#BSUB -n 16"));
         assert!(lsf.script.contains("#BSUB -W 04:00"));
@@ -3028,10 +3083,17 @@ Host raven
             18790,
             18890,
             ".cgs/run/rdv-1.txt",
+            "tok123",
         );
         assert!(direct.script.contains("CGS_BIND=127.0.0.1:18890"));
         assert!(direct.script.contains("RAYON_NUM_THREADS=16"));
         assert!(direct.tunnel_command.contains("127.0.0.1:18790:127.0.0.1:18890"));
+        // Direct mode: token and env vars travel in the stdin script, never in the ssh argv.
+        assert!(direct.script.starts_with("umask 077\n"));
+        assert!(direct.script.contains("CGS_AUTH_TOKEN='tok123'"));
+        assert!(!direct.submit_command.contains("tok123"));
+        assert!(!direct.submit_command.contains("CGS_AUTH_TOKEN"));
+        assert!(!direct.submit_command.contains("CGS_BIND"));
     }
 
     #[test]
@@ -3251,6 +3313,7 @@ Host raven
         ));
         let mock = Arc::new(MockSshRunner::slurm_cluster());
         let commands = mock.commands_seen.clone();
+        let stdins = mock.stdin_seen.clone();
         let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock);
 
         // 1. Probe
@@ -3298,6 +3361,17 @@ Host raven
         assert_eq!(status.allocated_cpus, Some(16));
         assert_eq!(status.allocated_ram_gb, Some(64));
         assert_eq!(status.allocated_gpus, Some(1));
+        let token = status
+            .auth_token
+            .clone()
+            .expect("connected session exposes its auth token");
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(stdins
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains(&format!("export CGS_AUTH_TOKEN='{token}'"))));
 
         // 3. Disconnect cancels Slurm job & terminates tunnel
         let disc = mgr.disconnect().await.unwrap();
@@ -3310,10 +3384,12 @@ Host raven
         let after = mgr.current_status();
         assert_eq!(after.mode, "local");
         assert_eq!(after.state, ConnectionStateKind::Disconnected);
+        assert_eq!(after.auth_token, None);
 
         // 4. Direct SSH workstation lifecycle
         let direct_mock = Arc::new(MockSshRunner::direct_workstation());
         let direct_cmds = direct_mock.commands_seen.clone();
+        let direct_stdins = direct_mock.stdin_seen.clone();
         let mgr_direct =
             RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(direct_mock);
         let st2 = mgr_direct
@@ -3341,6 +3417,20 @@ Host raven
         assert_eq!(st2.mode, "remote");
         assert_eq!(st2.scheduler, Some(SchedulerKind::Direct));
         assert_eq!(st2.job_id, None);
+        let token2 = st2.auth_token.clone().unwrap();
+        assert_ne!(token2, token, "each session gets a fresh random token");
+        let cmds2 = direct_cmds.lock().unwrap().clone();
+        assert!(cmds2.iter().any(|c| c == "sh -s"));
+        assert!(
+            !cmds2.iter().any(|c| c.contains(&token2)
+                || c.contains("CGS_AUTH_TOKEN")
+                || c.contains("CGS_BIND")
+                || c.contains("RAYON_NUM_THREADS")),
+            "direct mode must never pass token or env vars in ssh argv: {cmds2:?}"
+        );
+        assert!(direct_stdins.lock().unwrap().iter().any(|s| s
+            .contains(&format!("CGS_AUTH_TOKEN='{token2}'"))
+            && s.contains("umask 077")));
         let d2 = mgr_direct.disconnect().await.unwrap();
         assert!(d2.ok);
         assert!(direct_cmds
@@ -3455,6 +3545,12 @@ Host raven
         let preview: ScriptPreviewResponse =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert!(preview.script.contains("#SBATCH --cpus-per-task=32"));
+        assert!(
+            preview
+                .script
+                .contains("export CGS_AUTH_TOKEN='<generated-per-session>'"),
+            "preview must use redacted placeholder, not a real token"
+        );
 
         // POST /api/remote/probe rejects injection
         let resp = app
