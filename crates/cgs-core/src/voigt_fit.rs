@@ -499,7 +499,7 @@ pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
         band: "UV",
         lambda_rest_a: 2600.1729,
         f_osc: 0.2394,
-        gamma_s: 2.35e8,
+        gamma_s: 2.70e8, // Morton (2003, ApJS 149, 205) Table 2 (total Gamma = A_2600 + A_2626)
         mass_amu: 55.845,
         doublet_partner: Some("FeII_2383"),
         is_emission: false,

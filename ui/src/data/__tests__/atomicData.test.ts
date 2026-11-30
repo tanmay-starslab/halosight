@@ -37,6 +37,7 @@ it('UI atomic tables match the Rust ION_SPECS (Morton 2003)', () => {
   assert.equal(rust.size, 16);
   // Literal pins against Morton (2003, ApJS 149, 205) Table 2:
   assert.equal(rust.get('CIV')?.lambda, 1548.204);
+  assert.equal(rust.get('FeII')?.gamma, 2.70e8);
   assert.equal(rust.get('SiII')?.gamma, 2.95e9);
   assert.equal(rust.get('SiIII')?.gamma, 2.48e9);
   assert.equal(rust.get('CIII')?.gamma, 1.76e9);
