@@ -5093,3 +5093,49 @@ use std::io::Read;
         let resp = send("GET", "/api/health", &node).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
+
+    #[test]
+    fn test_upstream_urls_stay_inside_their_namespace() {
+        use crate::routes_hosted::{confined_upstream_url, resolve_portal_fallback_url};
+        let base = "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main";
+        assert_eq!(
+            confined_upstream_url(&format!("{base}/catalog.json"), base),
+            Some(format!("{base}/catalog.json"))
+        );
+        for rel in [
+            "../../../attacker/x/resolve/main/p.html",
+            "%2e%2e/%2e%2e/%2e%2e/attacker/p.html",
+            "%252e%252e/p.html",
+            "..\\..\\..\\attacker\\p.html",
+            ".\t./.\t./.\t./attacker/p.html",
+        ] {
+            assert_eq!(confined_upstream_url(&format!("{base}/{rel}"), base), None, "{rel}");
+        }
+        assert_eq!(confined_upstream_url("https://evil.example/x", base), None);
+        assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
+        assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
+        assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_hf_proxies_refuse_encoded_traversal_and_neuter_active_content() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-hf-confine");
+        let app = build_router(state);
+        for uri in [
+            "/api/hf/cgm/%2e%2e/%2e%2e/%2e%2e/attacker/x/resolve/main/p.html",
+            "/api/hf/cgm/%252e%252e/%252e%252e/p.html",
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/%252e%252e/attacker/p.html",
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/a/%252e%252e/%252e%252e/x.html",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY);
+            assert_eq!(csp.unwrap(), "sandbox");
+            let nosniff = resp.headers().get(header::X_CONTENT_TYPE_OPTIONS);
+            assert_eq!(nosniff.unwrap(), "nosniff");
+        }
+    }
