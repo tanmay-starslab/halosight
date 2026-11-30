@@ -4483,6 +4483,7 @@ export interface ObsSurvey {
   x_label: string;
   y_label: string;
   x_unit: string;
+  x_alt_unit?: string | null;
   y_unit: string;
   ions: string[];
   sub_samples: string[];
