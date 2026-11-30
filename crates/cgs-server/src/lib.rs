@@ -786,6 +786,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/simulation/cast-survey",
             post(routes_simulation::simulation_cast_survey_handler),
         )
+        .route(
+            "/api/simulation/recenter",
+            post(routes_simulation::simulation_recenter_handler),
+        )
         .route("/api/hdf5/open", post(routes_simulation::simulation_open_handler))
         .route(
             "/api/snapshot/open",
