@@ -1187,7 +1187,7 @@ pub struct IonSpectrumWithKinematics {
 pub(crate) fn attach_kinematics(
     spectra: Vec<IonSpectrum>,
     snr: f64,
-    resolving_power: Option<f64>,
+    synthesis: &SynthesisConfig,
 ) -> Vec<IonSpectrumWithKinematics> {
     spectra
         .into_iter()
@@ -1200,7 +1200,7 @@ pub(crate) fn attach_kinematics(
                 &spectrum.flux_lsf,
                 spec.lambda_a,
                 spec.f_osc,
-                snr_per_pixel(snr, dv, resolving_power),
+                snr_per_pixel(snr, dv, synthesis.resel_resolving_power(spec.lambda_a)),
             );
             IonSpectrumWithKinematics {
                 spectrum,
@@ -1331,7 +1331,7 @@ pub(crate) async fn ray_cast_handler(
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, snr, req.synthesis.resolving_power);
+        let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
         let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
         let kin_refs: Vec<SpectrumKinematics> =
             spectra.iter().map(|s| s.kinematics.clone()).collect();
@@ -2125,7 +2125,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         let spectra = attach_kinematics(
             synthesize_all_16_ions(&rc.samples, &synthesis),
             snr,
-            sanitized.resolving_power,
+            &sanitized,
         );
         let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
         let kin_refs: Vec<SpectrumKinematics> =

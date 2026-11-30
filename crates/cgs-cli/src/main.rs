@@ -629,7 +629,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let spec = sp.ion.spec();
                     let v = &sp.velocity_kms;
                     let dv = if v.len() > 1 { (v[1] - v[0]).abs() } else { 0.0 };
-                    let snr_pix = snr_per_pixel(snr, dv, cfg.resolving_power);
+                    let snr_pix = snr_per_pixel(snr, dv, cfg.resel_resolving_power(spec.lambda_a));
                     compute_kinematics(v, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr_pix)
                 })
                 .collect();

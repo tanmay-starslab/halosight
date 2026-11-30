@@ -335,7 +335,7 @@ pub struct SynthesisConfig {
     /// Resolving power for X-ray lines (< 100 A); None falls back to `resolving_power`.
     #[serde(default)]
     pub resolving_power_xray: Option<f64>,
-    /// Continuum S/N per resolution element (FWHM = c/R), converted to per-pixel S/N with
+    /// Continuum S/N per resolution element (FWHM = c/R, or the COS core FWHM), converted to per-pixel S/N with
     /// [`snr_per_pixel`] before noise is drawn (2 -- 100; None disables noise).
     pub snr: Option<f64>,
     /// Deterministic RNG seed for photon noise.
@@ -447,6 +447,27 @@ impl SynthesisConfig {
             snr: self.snr.filter(|s| s.is_finite()),
             noise_seed: self.noise_seed,
             run_voigt_fit: self.run_voigt_fit,
+        }
+    }
+
+    /// Resolving power that defines one resolution element for a line at `lambda_a`: the
+    /// tabulated COS core FWHM when that LSF applies to the line, otherwise the band-specific
+    /// resolving power (`resolving_power_xray` / `resolving_power_euv` / `resolving_power`).
+    pub fn resel_resolving_power(&self, lambda_a: f64) -> Option<f64> {
+        match self.lsf {
+            Some(lsf) if crate::cos_lsf::CosLsf::covers(lambda_a) => {
+                Some(C_KMS / lsf.fwhm_kms(lambda_a))
+            }
+            _ => {
+                let band = if lambda_a < 100.0 {
+                    "X-ray"
+                } else if lambda_a < 912.0 {
+                    "EUV"
+                } else {
+                    "UV"
+                };
+                self.resolving_power_for(band)
+            }
         }
     }
 }
@@ -707,7 +728,11 @@ fn synthesize_ion_spectrum_impl(
     let (flux_observed, flux_err) = match cfg.snr {
         Some(snr) if snr > 0.0 => apply_photon_noise(
             &flux_lsf,
-            snr_per_pixel(snr.clamp(1.0, 1e4), dv, r_ion),
+            snr_per_pixel(
+                snr.clamp(1.0, 1e4),
+                dv,
+                cfg.resel_resolving_power(spec.lambda_a),
+            ),
             cfg.noise_seed
                 .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)),
         ),
@@ -2217,5 +2242,25 @@ mod tests {
             let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / snr_per_pixel(3.0, 5.0, Some(r));
             assert!((err_pix / want_err - 1.0).abs() < 1e-9, "R={r}: err {err_pix} vs {want_err}");
         }
+    }
+
+    #[test]
+    fn test_cos_lsf_sets_the_resolution_element() {
+        // With the COS LSF on, R is ignored for FUV lines, so it must not set the noise either.
+        let cos = crate::cos_lsf::CosLsf::CosG130mLp4;
+        let lam = IonId::OVI.spec().lambda_a;
+        let fwhm = cos.fwhm_kms(lam);
+        let cfg = SynthesisConfig {
+            resolving_power: Some(3000.0),
+            lsf: Some(cos),
+            snr: Some(10.0),
+            ..SynthesisConfig::default()
+        };
+        assert_eq!(cfg.resel_resolving_power(lam), Some(C_KMS / fwhm));
+        assert_eq!(cfg.resel_resolving_power(2796.4), Some(3000.0));
+        let sp = synthesize_ion_spectrum(IonId::OVI, &[], &cfg);
+        let want_err = (1.0_f64 + 0.15 * 0.15).sqrt() / (10.0 * (2.0 / fwhm).sqrt());
+        let got = sp.flux_err[0];
+        assert!((got / want_err - 1.0).abs() < 1e-9, "{got} vs {want_err}");
     }
 }
