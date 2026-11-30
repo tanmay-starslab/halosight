@@ -1,6 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod agn_smbh_api;
+pub mod ai_workspace;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
@@ -282,6 +283,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
+    pub ai_workspace: ai_workspace::AiWorkspaceState,
     pub tng_api: tng_api::TngApiConfig,
     pub remote_ssh: remote_ssh::RemoteSshManager,
     pub notebook: jupyter_bridge::NotebookBridgeState,
@@ -337,6 +339,7 @@ impl AppState {
             http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
+            ai_workspace: ai_workspace::AiWorkspaceState::default(),
             tng_api: tng_api::TngApiConfig::from_env(),
             remote_ssh,
             notebook: jupyter_bridge::NotebookBridgeState::new()
@@ -408,6 +411,12 @@ impl AppState {
     /// Override the Ask Claude chat proxy state (useful for tests or custom rate limits).
     pub fn with_chat_state(mut self, chat: chat::ChatState) -> Self {
         self.chat = chat;
+        self
+    }
+
+    /// Override the BYO-AI Science Workspace state (useful for offline/mocked tests).
+    pub fn with_ai_workspace(mut self, ws: ai_workspace::AiWorkspaceState) -> Self {
+        self.ai_workspace = ws;
         self
     }
 
@@ -774,6 +783,29 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/health", get(routes_system::health_handler))
         .route("/api/chat", post(chat::chat_post_handler))
         .route("/api/chat/status", get(chat::chat_status_handler))
+        // Orca-Style Extensible BYO-AI Science Workspace
+        .route("/api/ai/tools", get(ai_workspace::tools_get_handler))
+        .route(
+            "/api/ai/tasks",
+            get(ai_workspace::tasks_get_handler).post(ai_workspace::tasks_post_handler),
+        )
+        .route(
+            "/api/ai/tasks/{id}/cancel",
+            post(ai_workspace::tasks_cancel_handler),
+        )
+        .route(
+            "/api/ai/artifacts",
+            get(ai_workspace::artifacts_get_handler).post(ai_workspace::artifacts_post_handler),
+        )
+        .route(
+            "/api/ai/skills",
+            get(ai_workspace::skills_get_handler).post(ai_workspace::skills_post_handler),
+        )
+        .route(
+            "/api/ai/automations",
+            get(ai_workspace::automations_get_handler).post(ai_workspace::automations_post_handler),
+        )
+        .route("/api/ai/proxy", post(ai_workspace::proxy_post_handler))
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))

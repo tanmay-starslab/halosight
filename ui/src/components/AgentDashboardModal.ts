@@ -1,0 +1,1147 @@
+import { escapeHtml } from '../utils/mathFormat';
+import { copyTextToClipboard } from '../lib/kinematics';
+
+export type AgentDashboardTab = 'tasks' | 'artifacts' | 'skills' | 'automations' | 'tools';
+
+export interface AiToolSpec {
+  name: string;
+  title: string;
+  category: string;
+  method: string;
+  endpoint: string;
+  description: string;
+  read_only: boolean;
+  requires_confirmation: boolean;
+  input_schema: Record<string, unknown>;
+}
+
+export interface AiToolsManifest {
+  schema_version: string;
+  server: string;
+  mcp_compatible: boolean;
+  tools: AiToolSpec[];
+}
+
+export interface ToolCallTrace {
+  tool: string;
+  status: string;
+  summary: string;
+  timestamp_ms: number;
+}
+
+export interface AiTask {
+  id: string;
+  title: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  progress: number;
+  skill_id?: string | null;
+  automation_id?: string | null;
+  summary: string;
+  tool_trace: ToolCallTrace[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface AiArtifact {
+  id: string;
+  name: string;
+  version: number;
+  format: string;
+  mime_type: string;
+  task_id?: string | null;
+  summary: string;
+  content: string;
+  size_bytes: number;
+  created_at_ms: number;
+}
+
+export interface AiSkill {
+  id: string;
+  title: string;
+  description: string;
+  source: string;
+  tools: string[];
+  body: string;
+}
+
+export interface AutomationStep {
+  kind: 'skill' | 'tool';
+  target: string;
+  args?: Record<string, unknown>;
+}
+
+export interface AiAutomation {
+  id: string;
+  name: string;
+  trigger: 'on_snapshot_load' | 'on_cutout_fetch' | 'manual_pipeline';
+  enabled: boolean;
+  require_confirmation: boolean;
+  description: string;
+  steps: AutomationStep[];
+  updated_at_ms: number;
+}
+
+export interface AgentDashboardModalOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  onNotify?: (title: string, subtitle?: string) => void;
+  onClose?: () => void;
+}
+
+export const AGENT_DASHBOARD_TABS: ReadonlyArray<{ id: AgentDashboardTab; label: string }> = [
+  { id: 'tasks', label: 'Tasks' },
+  { id: 'artifacts', label: 'Artifacts' },
+  { id: 'skills', label: 'Skills' },
+  { id: 'automations', label: 'Automations' },
+  { id: 'tools', label: 'Tools & BYO-AI' },
+];
+
+export const TRIGGER_LABELS: Record<AiAutomation['trigger'], string> = {
+  on_snapshot_load: 'On Snapshot Load',
+  on_cutout_fetch: 'On Cutout Fetch',
+  manual_pipeline: 'Manual Pipeline',
+};
+
+const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string }> = {
+  anthropic: {
+    model: 'claude-sonnet-4-5',
+    endpoint: 'https://api.anthropic.com/v1/messages',
+  },
+  openai: {
+    model: 'gpt-4.1',
+    endpoint: 'https://api.openai.com/v1/chat/completions',
+  },
+  gemini: {
+    model: 'gemini-2.5-pro',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
+  },
+  ollama: {
+    model: 'qwen2.5:14b',
+    endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
+  },
+  openai_compatible: {
+    model: 'local-model',
+    endpoint: 'http://127.0.0.1:8000/v1/chat/completions',
+  },
+};
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+export class AgentDashboardModal {
+  readonly el: HTMLDivElement;
+
+  private readonly apiBase: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly onNotify?: (title: string, subtitle?: string) => void;
+  private readonly onClose?: () => void;
+
+  private openState = false;
+  private activeTab: AgentDashboardTab = 'tasks';
+  private openerEl: HTMLElement | null = null;
+  private loading = false;
+  private errorBanner = '';
+  private expandedArtifactId: string | null = null;
+  private expandedSkillId: string | null = null;
+
+  private tasks: AiTask[] = [];
+  private artifacts: AiArtifact[] = [];
+  private skills: AiSkill[] = [];
+  private skillsDir = '~/.config/cosmic-gas-studio/skills';
+  private automations: AiAutomation[] = [];
+  private manifest: AiToolsManifest | null = null;
+
+  // Session-only BYO-AI state (API key is never persisted to localStorage or logged)
+  private provider = 'ollama';
+  private model = PROVIDER_DEFAULTS.ollama.model;
+  private endpointUrl = '';
+  private sessionApiKey = '';
+  private proxyPrompt = '';
+  private proxyReply = '';
+  private proxyLatencyMs: number | null = null;
+  private proxyBusy = false;
+
+  private navListEl!: HTMLDivElement;
+  private headerTitleEl!: HTMLHeadingElement;
+  private statusEl!: HTMLDivElement;
+  private bodyEl!: HTMLDivElement;
+
+  constructor(options: AgentDashboardModalOptions = {}) {
+    this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
+    this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
+    this.onNotify = options.onNotify;
+    this.onClose = options.onClose;
+
+    this.el = document.createElement('div');
+    this.el.id = 'agent-dashboard-modal';
+    this.el.className = 'modal-backdrop agent-ws-backdrop';
+    this.el.setAttribute('data-agent-dashboard', '');
+    this.el.hidden = true;
+
+    this.buildShell();
+    this.bindGlobalEvents();
+  }
+
+  private apiUrl(path: string): string {
+    return `${this.apiBase}${path}`;
+  }
+
+  private buildShell(): void {
+    const dialog = document.createElement('div');
+    dialog.className = 'agent-ws-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'agent-ws-title');
+    dialog.tabIndex = -1;
+
+    // Left navigation rail
+    const rail = document.createElement('aside');
+    rail.className = 'agent-ws-rail';
+
+    const railHead = document.createElement('div');
+    railHead.className = 'agent-ws-rail-head';
+    railHead.innerHTML = `
+      <span class="agent-ws-eyebrow">AI Science Workspace</span>
+      <h2 id="agent-ws-title" class="agent-ws-title">Agent Dashboard</h2>
+    `;
+
+    this.navListEl = document.createElement('div');
+    this.navListEl.className = 'agent-ws-nav';
+    this.navListEl.setAttribute('role', 'tablist');
+    this.navListEl.setAttribute('aria-orientation', 'vertical');
+
+    rail.append(railHead, this.navListEl);
+
+    // Main content pane
+    const main = document.createElement('section');
+    main.className = 'agent-ws-main';
+
+    const head = document.createElement('header');
+    head.className = 'agent-ws-header';
+
+    this.headerTitleEl = document.createElement('h3');
+    this.headerTitleEl.className = 'agent-ws-pane-title';
+    this.headerTitleEl.textContent = 'Tasks';
+
+    const headActions = document.createElement('div');
+    headActions.className = 'agent-ws-header-actions';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'agent-ws-btn';
+    refreshBtn.setAttribute('data-agent-refresh', '');
+    refreshBtn.textContent = 'Refresh';
+    refreshBtn.addEventListener('click', () => {
+      void this.refreshAll();
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'agent-ws-btn agent-ws-btn-close';
+    closeBtn.setAttribute('data-agent-close', '');
+    closeBtn.setAttribute('aria-label', 'Close Agent Dashboard');
+    closeBtn.textContent = 'Close';
+    closeBtn.addEventListener('click', () => this.close());
+
+    headActions.append(refreshBtn, closeBtn);
+    head.append(this.headerTitleEl, headActions);
+
+    this.statusEl = document.createElement('div');
+    this.statusEl.className = 'agent-ws-status';
+    this.statusEl.setAttribute('role', 'status');
+    this.statusEl.setAttribute('aria-live', 'polite');
+    this.statusEl.hidden = true;
+
+    this.bodyEl = document.createElement('div');
+    this.bodyEl.className = 'agent-ws-body';
+    this.bodyEl.setAttribute('role', 'tabpanel');
+
+    main.append(head, this.statusEl, this.bodyEl);
+    dialog.append(rail, main);
+    this.el.append(dialog);
+
+    this.el.addEventListener('click', (ev) => {
+      if (ev.target === this.el) this.close();
+    });
+
+    this.renderNav();
+    this.renderBody();
+  }
+
+  private bindGlobalEvents(): void {
+    this.el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.close();
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(tab?: AgentDashboardTab): void {
+    if (tab && AGENT_DASHBOARD_TABS.some((t) => t.id === tab)) {
+      this.activeTab = tab;
+    }
+    this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.openState = true;
+    this.el.hidden = false;
+    this.el.classList.add('open');
+    this.renderNav();
+    this.renderBody();
+    void this.refreshAll();
+
+    const activeBtn = this.navListEl.querySelector<HTMLButtonElement>('[aria-selected="true"]');
+    activeBtn?.focus();
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.hidden = true;
+    this.el.classList.remove('open');
+    if (!opts?.silent) {
+      this.onClose?.();
+    }
+    if (this.openerEl && document.contains(this.openerEl)) {
+      this.openerEl.focus();
+    }
+    this.openerEl = null;
+  }
+
+  setTab(tab: AgentDashboardTab): void {
+    if (this.activeTab === tab) return;
+    this.activeTab = tab;
+    this.errorBanner = '';
+    this.renderNav();
+    this.renderBody();
+  }
+
+  async refreshAll(): Promise<void> {
+    this.loading = true;
+    this.errorBanner = '';
+    this.updateStatusBanner();
+
+    try {
+      const [tasksRes, artRes, skillsRes, autoRes, toolsRes] = await Promise.all([
+        this.fetchImpl(this.apiUrl('/api/ai/tasks')),
+        this.fetchImpl(this.apiUrl('/api/ai/artifacts')),
+        this.fetchImpl(this.apiUrl('/api/ai/skills')),
+        this.fetchImpl(this.apiUrl('/api/ai/automations')),
+        this.fetchImpl(this.apiUrl('/api/ai/tools')),
+      ]);
+
+      if (tasksRes.ok) {
+        const data = (await tasksRes.json()) as { tasks?: AiTask[] };
+        this.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      }
+      if (artRes.ok) {
+        const data = (await artRes.json()) as { artifacts?: AiArtifact[] };
+        this.artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
+      }
+      if (skillsRes.ok) {
+        const data = (await skillsRes.json()) as { skills?: AiSkill[]; skills_dir?: string };
+        this.skills = Array.isArray(data.skills) ? data.skills : [];
+        if (typeof data.skills_dir === 'string' && data.skills_dir) {
+          this.skillsDir = data.skills_dir;
+        }
+      }
+      if (autoRes.ok) {
+        const data = (await autoRes.json()) as { automations?: AiAutomation[] };
+        this.automations = Array.isArray(data.automations) ? data.automations : [];
+      }
+      if (toolsRes.ok) {
+        this.manifest = (await toolsRes.json()) as AiToolsManifest;
+      }
+    } catch {
+      this.errorBanner = 'Unable to reach workspace API. Showing cached state.';
+    } finally {
+      this.loading = false;
+      this.updateStatusBanner();
+      this.renderNav();
+      this.renderBody();
+    }
+  }
+
+  private countForTab(tab: AgentDashboardTab): number {
+    switch (tab) {
+      case 'tasks':
+        return this.tasks.length;
+      case 'artifacts':
+        return this.artifacts.length;
+      case 'skills':
+        return this.skills.length;
+      case 'automations':
+        return this.automations.length;
+      case 'tools':
+        return this.manifest?.tools.length ?? 0;
+    }
+  }
+
+  private updateStatusBanner(): void {
+    if (this.errorBanner) {
+      this.statusEl.hidden = false;
+      this.statusEl.className = 'agent-ws-status is-error';
+      this.statusEl.textContent = this.errorBanner;
+    } else if (this.loading) {
+      this.statusEl.hidden = false;
+      this.statusEl.className = 'agent-ws-status';
+      this.statusEl.textContent = 'Syncing workspace state...';
+    } else {
+      this.statusEl.hidden = true;
+      this.statusEl.textContent = '';
+    }
+  }
+
+  private renderNav(): void {
+    this.navListEl.innerHTML = '';
+    AGENT_DASHBOARD_TABS.forEach((tab, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'agent-ws-nav-item';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('data-agent-tab', tab.id);
+      const selected = this.activeTab === tab.id;
+      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      btn.tabIndex = selected ? 0 : -1;
+      if (selected) btn.classList.add('is-active');
+
+      const label = document.createElement('span');
+      label.className = 'agent-ws-nav-label';
+      label.textContent = tab.label;
+
+      const count = document.createElement('span');
+      count.className = 'agent-ws-nav-count';
+      count.textContent = String(this.countForTab(tab.id));
+
+      btn.append(label, count);
+      btn.addEventListener('click', () => this.setTab(tab.id));
+      btn.addEventListener('keydown', (ev) => {
+        let nextIdx = idx;
+        if (ev.key === 'ArrowDown') nextIdx = (idx + 1) % AGENT_DASHBOARD_TABS.length;
+        else if (ev.key === 'ArrowUp')
+          nextIdx = (idx - 1 + AGENT_DASHBOARD_TABS.length) % AGENT_DASHBOARD_TABS.length;
+        else if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = AGENT_DASHBOARD_TABS.length - 1;
+        else return;
+
+        ev.preventDefault();
+        const nextTab = AGENT_DASHBOARD_TABS[nextIdx];
+        this.setTab(nextTab.id);
+        this.navListEl
+          .querySelector<HTMLButtonElement>(`[data-agent-tab="${nextTab.id}"]`)
+          ?.focus();
+      });
+
+      this.navListEl.append(btn);
+    });
+
+    const activeSpec = AGENT_DASHBOARD_TABS.find((t) => t.id === this.activeTab);
+    this.headerTitleEl.textContent = activeSpec ? activeSpec.label : 'Tasks';
+  }
+
+  private renderBody(): void {
+    this.bodyEl.innerHTML = '';
+    this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+
+    switch (this.activeTab) {
+      case 'tasks':
+        this.renderTasksPane();
+        break;
+      case 'artifacts':
+        this.renderArtifactsPane();
+        break;
+      case 'skills':
+        this.renderSkillsPane();
+        break;
+      case 'automations':
+        this.renderAutomationsPane();
+        break;
+      case 'tools':
+        this.renderToolsPane();
+        break;
+    }
+  }
+
+  private renderTasksPane(): void {
+    const form = document.createElement('form');
+    form.className = 'agent-ws-form-card';
+    form.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>Start Background Task</h4>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Title</span>
+          <input type="text" name="title" required maxlength="200" placeholder="Run O VI absorber census on active halo" />
+        </label>
+        <label class="agent-ws-field">
+          <span>Skill</span>
+          <select name="skill_id">
+            <option value="">None</option>
+            ${this.skills
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.id)}">${escapeHtml(s.title)}</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+        <label class="agent-ws-field">
+          <span>Tool</span>
+          <select name="tool">
+            <option value="raycast">raycast</option>
+            <option value="voigt_fit">voigt_fit</option>
+            <option value="tng_spectra">tng_spectra</option>
+            <option value="field_map">field_map</option>
+            <option value="survey">survey</option>
+            <option value="export">export</option>
+          </select>
+        </label>
+        <div class="agent-ws-form-actions">
+          <button type="submit" class="agent-ws-btn agent-ws-btn-primary">Create Task</button>
+        </div>
+      </div>
+    `;
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const title = String(fd.get('title') ?? '').trim();
+      if (!title) return;
+      const skill_id = String(fd.get('skill_id') ?? '').trim() || undefined;
+      const tool = String(fd.get('tool') ?? '').trim() || undefined;
+      await this.createTask({ title, skill_id, tool });
+    });
+    this.bodyEl.append(form);
+
+    const list = document.createElement('div');
+    list.className = 'agent-ws-list';
+
+    if (this.tasks.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'agent-ws-empty';
+      empty.textContent = 'No tracked tasks yet. Start a task above or launch a skill.';
+      list.append(empty);
+    } else {
+      for (const task of [...this.tasks].reverse()) {
+        const card = document.createElement('article');
+        card.className = 'agent-ws-card';
+        const canCancel = task.status === 'queued' || task.status === 'running';
+        const traceHtml = task.tool_trace
+          .map(
+            (t) => `
+              <div class="agent-ws-trace-row">
+                <code class="agent-ws-code">${escapeHtml(t.tool)}</code>
+                <span class="agent-ws-badge">${escapeHtml(t.status)}</span>
+                <span class="agent-ws-muted">${escapeHtml(t.summary)}</span>
+              </div>
+            `,
+          )
+          .join('');
+
+        card.innerHTML = `
+          <div class="agent-ws-card-top">
+            <div class="agent-ws-card-title-row">
+              <strong class="agent-ws-card-title">${escapeHtml(task.title)}</strong>
+              <span class="agent-ws-pill is-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>
+              <code class="agent-ws-code">${escapeHtml(task.id)}</code>
+            </div>
+            <div class="agent-ws-card-actions">
+              ${
+                canCancel
+                  ? `<button type="button" class="agent-ws-btn agent-ws-btn-danger" data-cancel-task="${escapeHtml(task.id)}">Cancel</button>`
+                  : ''
+              }
+            </div>
+          </div>
+          <div class="agent-ws-progress-track" aria-label="Task progress ${task.progress}%">
+            <div class="agent-ws-progress-fill" style="width:${Math.min(100, Math.max(0, task.progress))}%"></div>
+          </div>
+          <div class="agent-ws-meta-row">
+            <span>Progress ${task.progress}%</span>
+            ${task.skill_id ? `<span>Skill ${escapeHtml(task.skill_id)}</span>` : ''}
+            ${task.automation_id ? `<span>Automation ${escapeHtml(task.automation_id)}</span>` : ''}
+          </div>
+          ${traceHtml ? `<div class="agent-ws-trace">${traceHtml}</div>` : ''}
+        `;
+
+        card.querySelector<HTMLButtonElement>('[data-cancel-task]')?.addEventListener('click', () => {
+          void this.cancelTask(task.id);
+        });
+        list.append(card);
+      }
+    }
+
+    this.bodyEl.append(list);
+  }
+
+  private renderArtifactsPane(): void {
+    const form = document.createElement('form');
+    form.className = 'agent-ws-form-card';
+    form.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>Store Versioned Artifact</h4>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Name</span>
+          <input type="text" name="name" required maxlength="160" placeholder="voigt_fit_table.csv" />
+        </label>
+        <label class="agent-ws-field">
+          <span>Format</span>
+          <select name="format">
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+            <option value="markdown">Markdown</option>
+            <option value="bibtex">BibTeX</option>
+          </select>
+        </label>
+        <label class="agent-ws-field">
+          <span>Task Link</span>
+          <select name="task_id">
+            <option value="">Unlinked</option>
+            ${this.tasks
+              .map(
+                (t) =>
+                  `<option value="${escapeHtml(t.id)}">${escapeHtml(t.id)} (${escapeHtml(t.title)})</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+      </div>
+      <label class="agent-ws-field">
+        <span>Content</span>
+        <textarea name="content" rows="3" required placeholder="ion,logN,b_kms,v_kms"></textarea>
+      </label>
+      <div class="agent-ws-form-actions">
+        <button type="submit" class="agent-ws-btn agent-ws-btn-primary">Save Artifact</button>
+      </div>
+    `;
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const name = String(fd.get('name') ?? '').trim();
+      const format = String(fd.get('format') ?? 'csv');
+      const task_id = String(fd.get('task_id') ?? '').trim() || undefined;
+      const content = String(fd.get('content') ?? '');
+      if (!name || !content) return;
+      await this.createArtifact({ name, format, task_id, content });
+    });
+    this.bodyEl.append(form);
+
+    const list = document.createElement('div');
+    list.className = 'agent-ws-list';
+
+    if (this.artifacts.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'agent-ws-empty';
+      empty.textContent = 'No versioned artifacts stored yet.';
+      list.append(empty);
+    } else {
+      for (const art of [...this.artifacts].reverse()) {
+        const expanded = this.expandedArtifactId === art.id;
+        const card = document.createElement('article');
+        card.className = 'agent-ws-card';
+        card.innerHTML = `
+          <div class="agent-ws-card-top">
+            <div class="agent-ws-card-title-row">
+              <strong class="agent-ws-card-title">${escapeHtml(art.name)}</strong>
+              <span class="agent-ws-badge">v${art.version}</span>
+              <span class="agent-ws-badge">${escapeHtml(art.format.toUpperCase())}</span>
+              <span class="agent-ws-muted">${escapeHtml(formatByteSize(art.size_bytes))}</span>
+              ${art.task_id ? `<code class="agent-ws-code">${escapeHtml(art.task_id)}</code>` : ''}
+            </div>
+            <div class="agent-ws-card-actions">
+              <button type="button" class="agent-ws-btn" data-preview-art="${escapeHtml(art.id)}">${expanded ? 'Hide' : 'Preview'}</button>
+              <button type="button" class="agent-ws-btn" data-download-art="${escapeHtml(art.id)}">Download</button>
+            </div>
+          </div>
+          ${expanded ? `<pre class="agent-ws-pre">${escapeHtml(art.content)}</pre>` : ''}
+        `;
+        card.querySelector<HTMLButtonElement>('[data-preview-art]')?.addEventListener('click', () => {
+          this.expandedArtifactId = expanded ? null : art.id;
+          this.renderBody();
+        });
+        card.querySelector<HTMLButtonElement>('[data-download-art]')?.addEventListener('click', () => {
+          this.downloadArtifact(art);
+        });
+        list.append(card);
+      }
+    }
+
+    this.bodyEl.append(list);
+  }
+
+  private renderSkillsPane(): void {
+    const dirNote = document.createElement('div');
+    dirNote.className = 'agent-ws-info-strip';
+    dirNote.innerHTML = `
+      <span class="agent-ws-muted">User skills directory</span>
+      <code class="agent-ws-code">${escapeHtml(this.skillsDir)}</code>
+    `;
+    this.bodyEl.append(dirNote);
+
+    const list = document.createElement('div');
+    list.className = 'agent-ws-list';
+
+    for (const skill of this.skills) {
+      const expanded = this.expandedSkillId === skill.id;
+      const card = document.createElement('article');
+      card.className = 'agent-ws-card';
+      const toolsHtml = skill.tools
+        .map((t) => `<code class="agent-ws-code">${escapeHtml(t)}</code>`)
+        .join('');
+      card.innerHTML = `
+        <div class="agent-ws-card-top">
+          <div class="agent-ws-card-title-row">
+            <strong class="agent-ws-card-title">${escapeHtml(skill.title)}</strong>
+            <span class="agent-ws-badge">${escapeHtml(skill.source)}</span>
+            <code class="agent-ws-code">${escapeHtml(skill.id)}</code>
+          </div>
+          <div class="agent-ws-card-actions">
+            <button type="button" class="agent-ws-btn" data-view-skill="${escapeHtml(skill.id)}">${expanded ? 'Hide' : 'Inspect'}</button>
+            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeHtml(skill.id)}">Run</button>
+          </div>
+        </div>
+        <p class="agent-ws-desc">${escapeHtml(skill.description)}</p>
+        ${toolsHtml ? `<div class="agent-ws-chip-row">${toolsHtml}</div>` : ''}
+        ${expanded ? `<pre class="agent-ws-pre">${escapeHtml(skill.body)}</pre>` : ''}
+      `;
+      card.querySelector<HTMLButtonElement>('[data-view-skill]')?.addEventListener('click', () => {
+        this.expandedSkillId = expanded ? null : skill.id;
+        this.renderBody();
+      });
+      card.querySelector<HTMLButtonElement>('[data-run-skill]')?.addEventListener('click', () => {
+        void this.createTask({
+          title: `Skill: ${skill.title}`,
+          skill_id: skill.id,
+          tool: skill.tools[0] ?? 'raycast',
+        }).then(() => this.setTab('tasks'));
+      });
+      list.append(card);
+    }
+    this.bodyEl.append(list);
+
+    const form = document.createElement('form');
+    form.className = 'agent-ws-form-card';
+    form.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>Create User Markdown Skill</h4>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field">
+          <span>Slug ID</span>
+          <input type="text" name="id" required pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="mgii-covering-fraction" />
+        </label>
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Title</span>
+          <input type="text" name="title" required placeholder="Mg II Covering Fraction" />
+        </label>
+      </div>
+      <label class="agent-ws-field">
+        <span>Markdown Instructions</span>
+        <textarea name="body" rows="4" required placeholder="# Mg II Covering Fraction&#10;1. Cast 32 radial rays with survey."></textarea>
+      </label>
+      <div class="agent-ws-form-actions">
+        <button type="submit" class="agent-ws-btn agent-ws-btn-primary">Save Skill</button>
+      </div>
+    `;
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const id = String(fd.get('id') ?? '').trim();
+      const title = String(fd.get('title') ?? '').trim();
+      const body = String(fd.get('body') ?? '');
+      if (!id || !body) return;
+      await this.saveSkill({ id, title, body });
+    });
+    this.bodyEl.append(form);
+  }
+
+  private renderAutomationsPane(): void {
+    const list = document.createElement('div');
+    list.className = 'agent-ws-list';
+
+    for (const auto of this.automations) {
+      const card = document.createElement('article');
+      card.className = 'agent-ws-card';
+      const stepsHtml = auto.steps
+        .map(
+          (st) =>
+            `<span class="agent-ws-badge">${escapeHtml(st.kind)} ${escapeHtml(st.target)}</span>`,
+        )
+        .join('');
+      card.innerHTML = `
+        <div class="agent-ws-card-top">
+          <div class="agent-ws-card-title-row">
+            <strong class="agent-ws-card-title">${escapeHtml(auto.name)}</strong>
+            <span class="agent-ws-badge">${escapeHtml(TRIGGER_LABELS[auto.trigger] ?? auto.trigger)}</span>
+            <span class="agent-ws-badge">${auto.require_confirmation ? 'Confirm first' : 'Auto run'}</span>
+          </div>
+          <div class="agent-ws-card-actions">
+            <button type="button" class="agent-ws-btn ${auto.enabled ? 'agent-ws-btn-primary' : ''}" data-toggle-auto="${escapeHtml(auto.id)}">
+              ${auto.enabled ? 'Enabled' : 'Disabled'}
+            </button>
+          </div>
+        </div>
+        ${auto.description ? `<p class="agent-ws-desc">${escapeHtml(auto.description)}</p>` : ''}
+        <div class="agent-ws-chip-row">${stepsHtml}</div>
+      `;
+      card.querySelector<HTMLButtonElement>('[data-toggle-auto]')?.addEventListener('click', () => {
+        void this.saveAutomation({ ...auto, enabled: !auto.enabled });
+      });
+      list.append(card);
+    }
+    this.bodyEl.append(list);
+
+    const form = document.createElement('form');
+    form.className = 'agent-ws-form-card';
+    form.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>New Declarative Automation</h4>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Rule Name</span>
+          <input type="text" name="name" required placeholder="Auto Deblend C IV" />
+        </label>
+        <label class="agent-ws-field">
+          <span>Trigger</span>
+          <select name="trigger">
+            <option value="on_snapshot_load">On Snapshot Load</option>
+            <option value="on_cutout_fetch">On Cutout Fetch</option>
+            <option value="manual_pipeline">Manual Pipeline</option>
+          </select>
+        </label>
+        <label class="agent-ws-field">
+          <span>Target Skill</span>
+          <select name="target">
+            ${(this.skills.length > 0
+              ? this.skills
+              : [
+                  { id: 'cgm-absorber-census', title: 'CGM Absorber Census' },
+                  { id: 'tng-salsa-compare', title: 'TNG SALSA Compare' },
+                  { id: 'voigt-doublet-deblend', title: 'Voigt Doublet Deblend' },
+                ]
+            )
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.id)}">${escapeHtml(s.title)}</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+      </div>
+      <div class="agent-ws-form-row agent-ws-align-center">
+        <label class="agent-ws-check">
+          <input type="checkbox" name="require_confirmation" checked />
+          <span>Require confirmation before compute</span>
+        </label>
+        <div class="agent-ws-form-actions">
+          <button type="submit" class="agent-ws-btn agent-ws-btn-primary">Add Rule</button>
+        </div>
+      </div>
+    `;
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const name = String(fd.get('name') ?? '').trim();
+      const trigger = String(fd.get('trigger') ?? 'manual_pipeline') as AiAutomation['trigger'];
+      const target = String(fd.get('target') ?? 'cgm-absorber-census');
+      const require_confirmation = fd.get('require_confirmation') === 'on';
+      if (!name) return;
+      await this.saveAutomation({
+        name,
+        trigger,
+        enabled: true,
+        require_confirmation,
+        description: `Chains skill ${target} on ${TRIGGER_LABELS[trigger]}`,
+        steps: [{ kind: 'skill', target }],
+      });
+    });
+    this.bodyEl.append(form);
+  }
+
+  private renderToolsPane(): void {
+    const defaults = PROVIDER_DEFAULTS[this.provider] ?? PROVIDER_DEFAULTS.ollama;
+    const proxyCard = document.createElement('form');
+    proxyCard.className = 'agent-ws-form-card';
+    proxyCard.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>BYO-AI Provider Relay</h4>
+        <span class="agent-ws-muted">Keys stay in session memory and are never logged or saved.</span>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field">
+          <span>Provider</span>
+          <select name="provider">
+            <option value="ollama" ${this.provider === 'ollama' ? 'selected' : ''}>Local Ollama</option>
+            <option value="openai_compatible" ${this.provider === 'openai_compatible' ? 'selected' : ''}>Local OpenAI-Compatible</option>
+            <option value="anthropic" ${this.provider === 'anthropic' ? 'selected' : ''}>Anthropic</option>
+            <option value="openai" ${this.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
+            <option value="gemini" ${this.provider === 'gemini' ? 'selected' : ''}>Google Gemini</option>
+          </select>
+        </label>
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Model ID</span>
+          <input type="text" name="model" required value="${escapeHtml(this.model)}" />
+        </label>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Endpoint Override (optional)</span>
+          <input type="url" name="endpoint_url" value="${escapeHtml(this.endpointUrl)}" placeholder="${escapeHtml(defaults.endpoint)}" />
+        </label>
+        <label class="agent-ws-field agent-ws-grow">
+          <span>API Key (session only)</span>
+          <input type="password" name="api_key" autocomplete="off" value="${escapeHtml(this.sessionApiKey)}" placeholder="Optional for local loopback" />
+        </label>
+      </div>
+      <label class="agent-ws-field">
+        <span>Science Prompt</span>
+        <textarea name="prompt" rows="2" placeholder="Summarize expected O VI and C IV phase diagnostics at b = 75 kpc.">${escapeHtml(this.proxyPrompt)}</textarea>
+      </label>
+      <div class="agent-ws-form-actions">
+        <button type="submit" class="agent-ws-btn agent-ws-btn-primary" ${this.proxyBusy ? 'disabled' : ''}>
+          ${this.proxyBusy ? 'Running...' : 'Test BYO-AI Relay'}
+        </button>
+      </div>
+      ${
+        this.proxyReply
+          ? `<div class="agent-ws-reply">
+               <div class="agent-ws-meta-row">
+                 <span class="agent-ws-badge">AI-generated draft</span>
+                 ${this.proxyLatencyMs !== null ? `<span class="agent-ws-muted">${this.proxyLatencyMs} ms</span>` : ''}
+               </div>
+               <pre class="agent-ws-pre">${escapeHtml(this.proxyReply)}</pre>
+             </div>`
+          : ''
+      }
+    `;
+
+    proxyCard.querySelector<HTMLSelectElement>('select[name="provider"]')?.addEventListener('change', (ev) => {
+      const next = (ev.target as HTMLSelectElement).value;
+      this.provider = next;
+      const d = PROVIDER_DEFAULTS[next] ?? PROVIDER_DEFAULTS.ollama;
+      this.model = d.model;
+      this.endpointUrl = '';
+      this.renderBody();
+    });
+
+    proxyCard.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(proxyCard);
+      this.provider = String(fd.get('provider') ?? 'ollama');
+      this.model = String(fd.get('model') ?? '').trim();
+      this.endpointUrl = String(fd.get('endpoint_url') ?? '').trim();
+      this.sessionApiKey = String(fd.get('api_key') ?? '');
+      this.proxyPrompt = String(fd.get('prompt') ?? '').trim();
+      if (!this.model || !this.proxyPrompt) return;
+      await this.sendProxyPrompt();
+    });
+
+    this.bodyEl.append(proxyCard);
+
+    // Tool / MCP manifest section
+    const toolsHeader = document.createElement('div');
+    toolsHeader.className = 'agent-ws-section-head';
+    toolsHeader.innerHTML = `
+      <h4>CGS Tool and MCP Schema</h4>
+      <button type="button" class="agent-ws-btn" data-copy-manifest>Copy Manifest JSON</button>
+    `;
+    toolsHeader.querySelector<HTMLButtonElement>('[data-copy-manifest]')?.addEventListener('click', () => {
+      if (!this.manifest) return;
+      void copyTextToClipboard(JSON.stringify(this.manifest, null, 2));
+      this.onNotify?.('Copied MCP tool manifest', 'GET /api/ai/tools');
+    });
+    this.bodyEl.append(toolsHeader);
+
+    const list = document.createElement('div');
+    list.className = 'agent-ws-list';
+    for (const tool of this.manifest?.tools ?? []) {
+      const card = document.createElement('article');
+      card.className = 'agent-ws-card';
+      card.innerHTML = `
+        <div class="agent-ws-card-top">
+          <div class="agent-ws-card-title-row">
+            <strong class="agent-ws-card-title">${escapeHtml(tool.title)}</strong>
+            <code class="agent-ws-code">${escapeHtml(tool.name)}</code>
+            <span class="agent-ws-badge">${escapeHtml(tool.method)} ${escapeHtml(tool.endpoint)}</span>
+            <span class="agent-ws-badge">${tool.requires_confirmation ? 'Confirm first' : 'Read-safe'}</span>
+          </div>
+        </div>
+        <p class="agent-ws-desc">${escapeHtml(tool.description)}</p>
+      `;
+      list.append(card);
+    }
+    this.bodyEl.append(list);
+  }
+
+  private async createTask(payload: {
+    title: string;
+    skill_id?: string;
+    tool?: string;
+  }): Promise<void> {
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/tasks'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        this.errorBanner = err.error ?? 'Failed to create task';
+        this.updateStatusBanner();
+        return;
+      }
+      await this.refreshAll();
+    } catch {
+      this.errorBanner = 'Failed to create task';
+      this.updateStatusBanner();
+    }
+  }
+
+  private async cancelTask(id: string): Promise<void> {
+    try {
+      const res = await this.fetchImpl(this.apiUrl(`/api/ai/tasks/${encodeURIComponent(id)}/cancel`), {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        this.errorBanner = 'Failed to cancel task';
+        this.updateStatusBanner();
+        return;
+      }
+      await this.refreshAll();
+    } catch {
+      this.errorBanner = 'Failed to cancel task';
+      this.updateStatusBanner();
+    }
+  }
+
+  private async createArtifact(payload: {
+    name: string;
+    format: string;
+    task_id?: string;
+    content: string;
+  }): Promise<void> {
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/artifacts'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        this.errorBanner = err.error ?? 'Failed to save artifact';
+        this.updateStatusBanner();
+        return;
+      }
+      await this.refreshAll();
+    } catch {
+      this.errorBanner = 'Failed to save artifact';
+      this.updateStatusBanner();
+    }
+  }
+
+  private downloadArtifact(art: AiArtifact): void {
+    const blob = new Blob([art.content], { type: art.mime_type || 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = art.name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  private async saveSkill(payload: { id: string; title: string; body: string }): Promise<void> {
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/skills'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        this.errorBanner = err.error ?? 'Failed to save skill';
+        this.updateStatusBanner();
+        return;
+      }
+      await this.refreshAll();
+    } catch {
+      this.errorBanner = 'Failed to save skill';
+      this.updateStatusBanner();
+    }
+  }
+
+  private async saveAutomation(payload: Partial<AiAutomation> & {
+    name: string;
+    trigger: AiAutomation['trigger'];
+    steps: AutomationStep[];
+  }): Promise<void> {
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/automations'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        this.errorBanner = err.error ?? 'Failed to save automation';
+        this.updateStatusBanner();
+        return;
+      }
+      await this.refreshAll();
+    } catch {
+      this.errorBanner = 'Failed to save automation';
+      this.updateStatusBanner();
+    }
+  }
+
+  private async sendProxyPrompt(): Promise<void> {
+    this.proxyBusy = true;
+    this.errorBanner = '';
+    this.updateStatusBanner();
+    this.renderBody();
+
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: this.provider,
+          model: this.model,
+          endpoint_url: this.endpointUrl || undefined,
+          api_key: this.sessionApiKey || undefined,
+          messages: [{ role: 'user', content: this.proxyPrompt }],
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        content?: string;
+        latency_ms?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        this.errorBanner = data.error ?? 'BYO-AI proxy request failed';
+        this.proxyReply = '';
+        this.proxyLatencyMs = null;
+      } else {
+        this.proxyReply = data.content ?? '';
+        this.proxyLatencyMs = typeof data.latency_ms === 'number' ? data.latency_ms : null;
+      }
+    } catch {
+      this.errorBanner = 'BYO-AI proxy request failed';
+    } finally {
+      this.proxyBusy = false;
+      this.updateStatusBanner();
+      this.renderBody();
+    }
+  }
+}

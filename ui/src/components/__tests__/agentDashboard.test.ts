@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  AGENT_DASHBOARD_TABS,
+  TRIGGER_LABELS,
+  formatByteSize,
+} from '../AgentDashboardModal';
+
+const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
+  it('defines exactly 5 Orca-style workspace tabs in expected order', () => {
+    assert.deepEqual(
+      AGENT_DASHBOARD_TABS.map((t) => t.id),
+      ['tasks', 'artifacts', 'skills', 'automations', 'tools'],
+    );
+    assert.deepEqual(
+      AGENT_DASHBOARD_TABS.map((t) => t.label),
+      ['Tasks', 'Artifacts', 'Skills', 'Automations', 'Tools & BYO-AI'],
+    );
+  });
+
+  it('declares human-readable labels for all automation triggers', () => {
+    assert.equal(TRIGGER_LABELS.on_snapshot_load, 'On Snapshot Load');
+    assert.equal(TRIGGER_LABELS.on_cutout_fetch, 'On Cutout Fetch');
+    assert.equal(TRIGGER_LABELS.manual_pipeline, 'Manual Pipeline');
+  });
+
+  it('formats artifact byte sizes cleanly', () => {
+    assert.equal(formatByteSize(512), '512 B');
+    assert.equal(formatByteSize(2048), '2.0 KiB');
+    assert.equal(formatByteSize(2 * 1024 * 1024), '2.00 MiB');
+  });
+
+  it('obeys owner UI rules: zero dot separators, zero emoji, WCAG ARIA roles, and no API key persistence', () => {
+    const code = readSrc('components/AgentDashboardModal.ts');
+    const codeNoComments = code.replace(/\/\/.*$/gm, '');
+    assert.ok(!code.includes('\u00b7'), 'must not contain middot separators');
+    assert.ok(!code.includes('\u2022'), 'must not contain bullet separators');
+    assert.ok(!codeNoComments.includes('localStorage'), 'must never persist BYO-AI API keys to localStorage');
+    assert.ok(code.includes('role\', \'dialog\'') || code.includes("setAttribute('role', 'dialog')"));
+    assert.ok(code.includes("setAttribute('role', 'tablist')"));
+    assert.ok(code.includes("setAttribute('role', 'tab')"));
+    assert.ok(code.includes('ArrowDown') && code.includes('ArrowUp'));
+    assert.ok(code.includes('Escape'));
+  });
+
+  it('is reachable from AskChatDrawer header and CommandPalette without adding top-header buttons', () => {
+    const ask = readSrc('components/AskChatDrawer.ts');
+    const palette = readSrc('components/CommandPalette.ts');
+    const main = readSrc('main.ts');
+    assert.ok(ask.includes('data-ask-workspace'), 'Ask drawer header should expose Workspace button');
+    assert.ok(ask.includes("workspaceBtn.textContent = 'Workspace'"));
+    assert.ok(palette.includes("'Agent Dashboard'"), 'CommandPalette should expose Agent Dashboard');
+    assert.ok(main.includes('onOpenWorkspace'), 'main.ts should wire Ask drawer Workspace button');
+    assert.ok(main.includes('onOpenAgentDashboard'), 'main.ts should wire CommandPalette Agent Dashboard');
+  });
+});
