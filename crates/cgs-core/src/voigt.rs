@@ -847,13 +847,13 @@ fn convolve_lsf_with_kernel_into(flux: &[f64], kernel: &[f64], radius: usize, ou
     let r_isize = radius as isize;
 
     // Left boundary (clamped)
-    for i in 0..left_end {
+    for (i, slot) in out.iter_mut().enumerate().take(left_end) {
         let mut acc = 0.0;
         for (j, &w) in kernel.iter().enumerate() {
             let idx = (i as isize + j as isize - r_isize).clamp(0, max_idx) as usize;
             acc += flux[idx] * w;
         }
-        out[i] = acc;
+        *slot = acc;
     }
 
     // Interior: branchless contiguous dot product (autovectorizes cleanly)
@@ -867,13 +867,13 @@ fn convolve_lsf_with_kernel_into(flux: &[f64], kernel: &[f64], radius: usize, ou
     }
 
     // Right boundary (clamped)
-    for i in right_start..n {
+    for (i, slot) in out.iter_mut().enumerate().skip(right_start) {
         let mut acc = 0.0;
         for (j, &w) in kernel.iter().enumerate() {
             let idx = (i as isize + j as isize - r_isize).clamp(0, max_idx) as usize;
             acc += flux[idx] * w;
         }
-        out[i] = acc;
+        *slot = acc;
     }
 }
 
@@ -934,8 +934,7 @@ fn compute_kinematics(v: &[f64], tau: &[f64]) -> (f64, f64) {
 /// Evaluate a single Voigt component's optical depth profile into `out_tau` using reusable scratch buffers.
 #[inline]
 fn eval_component_tau_into(
-    gamma_s: f64,
-    lambda_cm: f64,
+    a_prefactor: f64,
     coeff_tau: f64,
     v_grid: &[f64],
     comp: &VoigtComponent,
@@ -947,7 +946,7 @@ fn eval_component_tau_into(
     let b_kms = comp.b_kms.clamp(2.0, 300.0);
     let b_cms = b_kms * 1e5;
     let inv_b_kms = 1.0 / b_kms;
-    let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+    let a_damp = a_prefactor / b_cms;
     let tau_0 = coeff_tau * n_col / b_cms;
     for (u, &v) in u_buf.iter_mut().zip(v_grid.iter()) {
         *u = (v - comp.v_center_kms) * inv_b_kms;
@@ -968,6 +967,7 @@ fn eval_voigt_model(
 ) -> Vec<f64> {
     let spec = ion.spec();
     let lambda_cm = spec.lambda_a * 1e-8;
+    let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
     let mut tau = vec![0.0_f64; v_grid.len()];
     let mut u_buf = vec![0.0_f64; v_grid.len()];
@@ -976,8 +976,7 @@ fn eval_voigt_model(
 
     for comp in components {
         eval_component_tau_into(
-            spec.gamma_s,
-            lambda_cm,
+            a_prefactor,
             coeff_tau,
             v_grid,
             comp,
@@ -1123,13 +1122,13 @@ pub fn fit_voigt_components(
     let mut model_buf = vec![0.0_f64; n];
     let inv_err: Vec<f64> = flux_err.iter().map(|&e| 1.0 / e.max(0.005)).collect();
 
+    let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
     let mut comp_taus: Vec<Vec<f64>> = components
         .iter()
         .map(|comp| {
             let mut ct = vec![0.0_f64; n];
             eval_component_tau_into(
-                spec.gamma_s,
-                lambda_cm,
+                a_prefactor,
                 coeff_tau,
                 v_grid,
                 comp,
@@ -1235,8 +1234,7 @@ pub fn fit_voigt_components(
                 }
                 components[k].b_kms = cand;
                 eval_component_tau_into(
-                    spec.gamma_s,
-                    lambda_cm,
+                    a_prefactor,
                     coeff_tau,
                     v_grid,
                     &components[k],
@@ -1266,8 +1264,7 @@ pub fn fit_voigt_components(
                 }
                 components[k].v_center_kms = cand;
                 eval_component_tau_into(
-                    spec.gamma_s,
-                    lambda_cm,
+                    a_prefactor,
                     coeff_tau,
                     v_grid,
                     &components[k],
@@ -2075,7 +2072,7 @@ mod tests {
 
             // Reference clamped convolution
             let mut max_diff = 0.0_f64;
-            for i in 0..n {
+            for (i, &fast_val) in fast.iter().enumerate() {
                 let mut ref_acc = 0.0;
                 for (j, &w) in kernel.iter().enumerate() {
                     let idx =
@@ -2083,7 +2080,7 @@ mod tests {
                             as usize;
                     ref_acc += flux[idx] * w;
                 }
-                max_diff = max_diff.max((fast[i] - ref_acc).abs());
+                max_diff = max_diff.max((fast_val - ref_acc).abs());
             }
             assert!(
                 max_diff < 1e-15,

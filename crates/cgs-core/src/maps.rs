@@ -1896,7 +1896,7 @@ mod tests {
             field: MapField::from_name(field).unwrap(),
             weight: MapWeight::Mass,
             method,
-            camera: cam.clone(),
+            camera: cam,
             half_extent_kpc: half,
             box_rvir: None,
             depth_kpc: None,
