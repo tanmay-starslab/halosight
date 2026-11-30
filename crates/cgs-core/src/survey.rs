@@ -1293,6 +1293,7 @@ mod tests {
             step_kpc: None,
             num_samples: None,
             redshift: Some(snap.meta.redshift),
+            hubble_flow: false,
         };
         let rc = index.cast_ray(&snap, &spec);
         assert_eq!(ray.num_cells, rc.samples.len());
