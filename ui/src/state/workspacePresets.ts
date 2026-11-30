@@ -119,7 +119,7 @@ export function loadCustomWorkspacePresets(): WorkspacePreset[] {
         layoutMode: isValidLayoutMode(rec.layoutMode) ? rec.layoutMode : 'split',
         splitRatio:
           typeof rec.splitRatio === 'number' && Number.isFinite(rec.splitRatio)
-            ? Math.max(0.25, Math.min(0.75, rec.splitRatio))
+            ? Math.max(0.22, Math.min(0.72, rec.splitRatio))
             : 0.48,
         rightTab: isValidRightTab(rec.rightTab) ? rec.rightTab : 'spectra',
         theme: isValidTheme(rec.theme) ? rec.theme : 'dark',
@@ -156,7 +156,7 @@ export function saveCustomWorkspacePreset(
     id,
     name: cleanName,
     builtIn: false,
-    splitRatio: Math.max(0.25, Math.min(0.75, Number.isFinite(input.splitRatio) ? input.splitRatio : 0.48)),
+    splitRatio: Math.max(0.22, Math.min(0.72, Number.isFinite(input.splitRatio) ? input.splitRatio : 0.48)),
   };
 
   const existing = loadCustomWorkspacePresets().filter(

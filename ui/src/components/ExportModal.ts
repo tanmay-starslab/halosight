@@ -2616,7 +2616,7 @@ export class ExportModal {
     const themeRaw = typeof serialized.theme === 'string' ? serialized.theme : ctx.theme;
     const themeStr = themeRaw === 'light' ? 'Light' : 'Dark';
 
-    let splitStr = '50% / 50%';
+    let splitStr = '42% / 58%';
     const splitRaw = Number(serialized.splitRatio);
     if (Number.isFinite(splitRaw) && splitRaw > 0) {
       const pct = splitRaw <= 1 ? Math.round(splitRaw * 100) : Math.round(splitRaw);
