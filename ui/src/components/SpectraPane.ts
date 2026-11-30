@@ -6469,19 +6469,31 @@ export class SpectraPane {
       this.localSurveyEntries.length > 1 &&
       this.activeHosted !== null;
     const isHostedActive = !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+    const isSynthetic = this.lastSource === 'synthetic';
 
     const cleanProvenance = sanitizeDots(this.lastProvenance || '');
-    const badgeText = isHostedActive
-      ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
-      : 'Live Rust SALSA + CLOUDY';
+    const badgeText = isSynthetic
+      ? 'Offline preview'
+      : isHostedActive
+        ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
+        : 'Live Rust SALSA + CLOUDY';
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
-      this.provenanceBadgeEl.style.color = isHostedActive ? 'var(--text-secondary)' : 'var(--emerald)';
+      this.provenanceBadgeEl.title = isSynthetic ? cleanProvenance : '';
+      this.provenanceBadgeEl.style.color = isSynthetic
+        ? 'var(--gold)'
+        : isHostedActive
+          ? 'var(--text-secondary)'
+          : 'var(--emerald)';
     }
 
     if (this.provenanceDetailEl) {
-      if (isHostedActive && this.activeHosted) {
+      if (isSynthetic) {
+        const bTxt = formatPhysicalLength(physB, bounds.unit, false);
+        this.provenanceDetailEl.innerHTML = `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
+        this.provenanceDetailEl.title = 'No server reached: procedural spectra, not simulation data';
+      } else if (isHostedActive && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         const compTxt =
           this.activeHosted.totalComponents > 0
@@ -6934,6 +6946,10 @@ export class SpectraPane {
       this.lastSource = res.source;
       this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
       this.lastProvenance = sanitizeDots(res.provenance);
+      if (res.error && this.retryBarEl && this.retryMsgEl) {
+        this.retryMsgEl.textContent = `Server unavailable: ${res.error}`.slice(0, 90);
+        this.retryBarEl.hidden = false;
+      }
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
       this.lastMultiMessenger = res.multiMessenger ?? null;
       this.lastAbsorbers = res.absorbers ?? [];

@@ -1505,12 +1505,12 @@ export class Hdf5Modal {
 
     this.el.querySelector('[data-action="preset-galaxy"]')?.addEventListener('click', () => {
       uisfx.play('select');
-      void this.openPath('benchmark://tng50-1/halo_488530.hdf5', NATIVE_BENCHMARK_GALAXY);
+      this.selectBenchmark(NATIVE_BENCHMARK_GALAXY);
     });
 
     this.el.querySelector('[data-action="preset-cluster"]')?.addEventListener('click', () => {
       uisfx.play('select');
-      void this.openPath('benchmark://tng-cluster/h14258311.hdf5', NATIVE_BENCHMARK_CLUSTER);
+      this.selectBenchmark(NATIVE_BENCHMARK_CLUSTER);
     });
 
     this.dropzone.addEventListener('dragover', (e) => {
@@ -1588,7 +1588,7 @@ export class Hdf5Modal {
       this.fsEntriesEl.innerHTML = '';
       const empty = document.createElement('div');
       empty.className = 'hdf5-fs-empty';
-      empty.textContent = 'Local filesystem browser requires cgs-server. Enter a path or choose a benchmark below.';
+      empty.textContent = 'Local filesystem browser requires cgs-server. Enter a path, or use a benchmark button below to load the hosted copy.';
       this.fsEntriesEl.appendChild(empty);
     }
   }
@@ -2191,27 +2191,23 @@ export class Hdf5Modal {
       redshift: payload.meta?.redshift ?? 0.0,
       massLabel: mstarText,
     };
-    await this.openPath(payload.path, undefined, tngOverride);
+    await this.openPath(payload.path, tngOverride);
   }
 
-  private async openPath(
-    path: string,
-    preset?: CosmicObject,
-    objectOverride?: Partial<CosmicObject>,
-  ): Promise<void> {
-    const filter = preset ? {} : this.getSubvolumeFilter();
+  // The benchmarks are hosted catalog objects, not files cgs-server can open; select them as the command palette does.
+  private selectBenchmark(object: CosmicObject): void {
+    store.patch({ engineMode: 'rust-local', hdf5ModalOpen: false });
+    store.selectObject(object);
+  }
+
+  private async openPath(path: string, objectOverride?: Partial<CosmicObject>): Promise<void> {
+    const filter = this.getSubvolumeFilter();
     const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
     this.feedbackEl.classList.remove('is-error');
     this.feedbackEl.textContent = `Streaming ${basenameOf(path)}${cropNote} into Rust engine…`;
     const t0 = performance.now();
 
     try {
-      if (preset) {
-        const res = await openNativeSnapshot(path, preset);
-        this.commitLoadedSnapshot(res.object, res.latencyMs, res.streamingStats, filter);
-        return;
-      }
-
       // Primary: generalized POST /api/simulation/open
       const primary = await this.postOpenEndpoint('/api/simulation/open', path, filter);
       if (primary.ok) {
