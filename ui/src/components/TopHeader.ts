@@ -167,6 +167,15 @@ function ensureTopHeaderStyles(): void {
       0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.34); }
       50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.08); }
     }
+    @media (prefers-reduced-motion: reduce) {
+      .header-macro-dot,
+      .header-macro-pill.is-recording .header-macro-dot {
+        animation: none !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
     @media (max-width: 1180px) {
       .header-macro-pill {
         padding: 0 6.5px;

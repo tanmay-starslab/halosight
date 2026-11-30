@@ -1203,7 +1203,8 @@ function ensureObservatoryStyles(): void {
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      height: 26px;
+      min-height: 28px;
+      height: 28px;
       padding: 2px 7px 2px 4px;
       border-radius: 7px;
       background: var(--bg-canvas);
@@ -1213,8 +1214,9 @@ function ensureObservatoryStyles(): void {
       display: none !important;
     }
     .spectra-root .sightline-scrubber button {
-      min-width: 20px;
-      height: 20px;
+      min-width: 24px;
+      min-height: 24px;
+      height: 24px;
       padding: 0 4px;
       border-radius: 4px;
       font-size: 12px;
@@ -1319,18 +1321,21 @@ function ensureObservatoryStyles(): void {
       flex-shrink: 1;
     }
     .spectra-row-context .mini-pill-btn {
-      height: 22px;
+      min-height: 24px;
+      height: 24px;
       padding: 0 6px;
       font-size: 11px;
       gap: 3px;
     }
     .spectra-row-context .segmented-btn {
-      height: 20px;
+      min-height: 24px;
+      height: 24px;
       padding: 0 5.5px;
       font-size: 11px;
     }
     .spectra-row-context .spectra-telemetry-pill {
-      height: 22px;
+      min-height: 24px;
+      height: 24px;
       padding: 0 6px;
       font-size: 11px;
     }
@@ -2183,7 +2188,8 @@ function ensureObservatoryStyles(): void {
     .spectra-compare-modes {
       display: inline-flex;
       align-items: center;
-      height: 22px;
+      min-height: 26px;
+      height: auto;
       padding: 1px;
       border-radius: 6px;
       background: var(--bg-canvas);
@@ -2194,13 +2200,14 @@ function ensureObservatoryStyles(): void {
       display: none !important;
     }
     .spectra-compare-mode-btn {
-      height: 18px;
+      min-height: 24px;
+      height: 24px;
       padding: 0 6px;
       border: 0;
       border-radius: 4px;
       background: transparent;
       color: var(--text-secondary);
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
@@ -2271,31 +2278,34 @@ function ensureObservatoryStyles(): void {
       }
       .spectra-row-primary {
         gap: 4px 6px;
-        min-height: 22px;
+        min-height: 26px;
       }
       .spectra-view-tabs {
         padding: 1px;
       }
       .spectra-view-tabs .segmented-btn {
         font-size: 11px;
-        height: 20px;
+        min-height: 24px;
+        height: 24px;
         padding: 0 6px;
       }
       .spectra-root .sightline-scrubber {
-        height: 22px;
+        min-height: 26px;
+        height: 26px;
         padding: 1px 4px 1px 2px;
         gap: 2px;
       }
       .spectra-root .sightline-scrubber button {
-        min-width: 16px;
-        height: 18px;
-        padding: 0 2px;
+        min-width: 24px;
+        min-height: 24px;
+        height: 24px;
+        padding: 0 3px;
         font-size: 11px;
       }
       .spectra-root .sightline-scrubber-index,
       .spectra-root .sightline-scrubber-b,
       .spectra-root .sightline-b-solo {
-        font-size: 10px;
+        font-size: 11px;
         padding: 0 2px;
       }
       .spectra-row-context {
@@ -2307,22 +2317,24 @@ function ensureObservatoryStyles(): void {
         padding: 1px;
       }
       .spectra-row-context .segmented-btn {
-        height: 18px;
+        min-height: 24px;
+        height: 24px;
         padding: 0 5px;
-        font-size: 10.5px;
+        font-size: 11px;
       }
       .spectra-row-context .mini-pill-btn,
       .spectra-row-context .spectra-telemetry-pill {
-        height: 20px;
+        min-height: 24px;
+        height: 24px;
         padding: 0 5px;
-        font-size: 10.5px;
+        font-size: 11px;
       }
       .spectra-context-left,
       .spectra-context-right {
         display: contents;
       }
       .spectra-telemetry-content {
-        font-size: 10.5px;
+        font-size: 11px;
         gap: 3px;
       }
       .spectra-toolbar .spectra-controls-popover {
@@ -2335,7 +2347,7 @@ function ensureObservatoryStyles(): void {
       }
       .spectra-footer-caption {
         padding: 2px 8px;
-        font-size: 10px;
+        font-size: 11px;
       }
     }
   `;
