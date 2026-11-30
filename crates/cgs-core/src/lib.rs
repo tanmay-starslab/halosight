@@ -62,6 +62,7 @@ pub mod lensing;
 pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
+pub mod maps;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod ml_phase_space;

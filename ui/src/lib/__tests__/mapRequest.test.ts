@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { lut } from '../../engine/colormaps';
+import {
+  DEFAULT_MAP_STATE,
+  buildMapFields,
+  buildMapRequest,
+  lutOffset,
+  mapErrorText,
+  weightApplies,
+} from '../mapRequest';
+
+const fields = buildMapFields(['HI', 'MgII', 'OVI', 'OVI']);
+
+describe('map request builder', () => {
+  it('passes the object scale only when known', () => {
+    assert.equal(buildMapRequest(DEFAULT_MAP_STATE, fields, 'ICM').scale, 'ICM');
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields), false);
+  });
+
+  it('turns network and non-JSON failures into an offline message', () => {
+    assert.equal(mapErrorText(new TypeError('Failed to fetch')), 'Maps need the local server');
+    assert.equal(mapErrorText(new SyntaxError('Unexpected token <')), 'Maps need the local server');
+    assert.equal(mapErrorText(new Error('bad field')), 'bad field');
+  });
+
+  it('lists each ion once with spaced labels', () => {
+    const ions = fields.filter((f) => f.extensive && f.value !== 'nH');
+    assert.deepEqual(
+      ions.map((f) => f.label),
+      ['H I', 'Mg II', 'O VI'],
+    );
+  });
+
+  it('defaults to a face-on gas column two virial radii wide', () => {
+    const body = buildMapRequest(DEFAULT_MAP_STATE, fields);
+    assert.equal(body.field, 'nH');
+    assert.equal(body.method, 'column');
+    assert.equal(body.view, 'face');
+    assert.equal(body.width_rvir, 2);
+    assert.equal(weightApplies(body), false);
+  });
+
+  it('projects intensive fields as weighted means', () => {
+    const body = buildMapRequest({ ...DEFAULT_MAP_STATE, field: 'T', weight: 'volume' }, fields);
+    assert.equal(body.method, 'weighted');
+    assert.equal(body.weight, 'volume');
+    assert.equal(weightApplies(body), true);
+  });
+
+  it('keeps slice and extreme projections and guards dispersion maxIP', () => {
+    assert.equal(buildMapRequest({ ...DEFAULT_MAP_STATE, method: 'slice' }, fields).method, 'slice');
+    assert.equal(buildMapRequest({ ...DEFAULT_MAP_STATE, method: 'maxip' }, fields).method, 'maxip');
+    const sig = buildMapRequest({ ...DEFAULT_MAP_STATE, field: 'velsigma_los', method: 'maxip' }, fields);
+    assert.equal(sig.method, 'weighted');
+  });
+
+  it('clamps width and pixel count to server caps', () => {
+    const body = buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: 99, nPix: 5000 }, fields);
+    assert.equal(body.width_rvir, 20);
+    assert.equal(body.n_pix, 512);
+  });
+
+  it('indexes the RGBA colormap on a 4-byte stride', () => {
+    const table = lut('inferno');
+    assert.equal(lutOffset(0, 0, 1), 0);
+    assert.equal(lutOffset(1, 0, 1), table.length - 4);
+    assert.equal(lutOffset(5, 0, 1), table.length - 4);
+    assert.equal(lutOffset(0.5, 0, 1) % 4, 0);
+    assert.equal(lutOffset(3, 2, 2), 0);
+  });
+});

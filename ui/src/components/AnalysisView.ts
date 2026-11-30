@@ -70,6 +70,7 @@ import {
   renderScorecardIntoElement,
   type ObsScreenHit,
 } from './ObsOverlayPicker';
+import { MapPanel } from './MapPanel';
 import { RadialProfilesPanel } from './RadialProfilesPanel';
 
 export interface AnalysisIonOption {
@@ -399,7 +400,7 @@ function ensureAnalysisStyles(): void {
   document.head.appendChild(style);
 }
 
-export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal' | 'profiles';
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal' | 'profiles' | 'map';
 type AnalysisPhaseColorMode = PhaseColorMode | 'fion';
 
 export interface LosProfileSample {
@@ -2146,6 +2147,8 @@ export class AnalysisView {
   private secondaryToolbarRowEl!: HTMLElement;
   private profilesHostEl!: HTMLElement;
   private profilesPanel!: RadialProfilesPanel;
+  private mapHostEl!: HTMLElement;
+  private mapPanel!: MapPanel;
   private obsPicker!: ObsOverlayPicker;
   private obsScorecardEl!: HTMLElement;
   private activeObsSurvey: ObsSurvey | null = null;
@@ -2827,8 +2830,12 @@ export class AnalysisView {
     this.isVisible = visible;
     this.el.hidden = !visible;
     this.profilesPanel.setVisible(visible && this.analysisMode === 'profiles');
+    this.syncMapPanel();
+    this.mapPanel.setVisible(visible && this.analysisMode === 'map');
     if (visible) {
-      if (this.analysisMode === 'profiles') {
+      if (this.analysisMode === 'map') {
+        // MapPanel fetches and draws itself
+      } else if (this.analysisMode === 'profiles') {
         if (this.lastUpdate) {
           this.profilesPanel.update({
             object: this.lastUpdate.state.activeObject,
@@ -2909,8 +2916,11 @@ export class AnalysisView {
       theme: payload.state.theme,
       lastSource: payload.lastSource,
     });
+    this.syncMapPanel();
     if (this.isVisible) {
-      if (this.analysisMode === 'profiles') {
+      if (this.analysisMode === 'map') {
+        // MapPanel refreshes from syncMapPanel()
+      } else if (this.analysisMode === 'profiles') {
         this.profilesPanel.draw();
       } else {
         this.ensureDataLoaded(nextRayKey !== prevRayKey);
@@ -2923,8 +2933,23 @@ export class AnalysisView {
     this.emitDopplerRayProfile();
   }
 
+  private syncMapPanel(): void {
+    const u = this.lastUpdate;
+    if (!u) return;
+    this.mapPanel.update({
+      objectId: u.state.activeObject.id,
+      scale: u.state.activeObject.scale,
+      lastSource: u.lastSource,
+      theme: u.state.theme,
+    });
+  }
+
   resize(): void {
     if (!this.isVisible) return;
+    if (this.analysisMode === 'map') {
+      this.mapPanel.resize();
+      return;
+    }
     if (this.analysisMode === 'profiles') {
       this.profilesPanel.resize();
       return;
@@ -3017,6 +3042,13 @@ export class AnalysisView {
                 data-tip="Spherical/sector profiles of electron density, T_sl, entropy K(r), precipitation t_cool/t_ff, and mass flux."
                 data-tip-physics="K = k_B T n_e⁻²/³ [keV cm²]  |  Voit+15 t_cool / t_ff"
               >Profiles</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-analysis-mode="map"
+                data-tip-title="Field Maps"
+                data-tip="Project, slice or max/min-project any gas field from any view."
+              >Map</button>
             </div>
           </div>
 
@@ -3273,6 +3305,7 @@ export class AnalysisView {
         </div>
       </div>
       <div class="radial-profiles-host" data-slot="profiles-host" hidden style="display:none;flex:1;min-width:0;min-height:0;flex-direction:column;"></div>
+      <div data-slot="map-host" hidden style="display:none;flex:1;min-width:0;min-height:0;flex-direction:column;"></div>
     `;
 
     this.ionFieldEl = this.el.querySelector('[data-slot="ion-field"]')!;
@@ -3333,6 +3366,9 @@ export class AnalysisView {
     this.profilesHostEl = this.el.querySelector('[data-slot="profiles-host"]')!;
     this.profilesPanel = new RadialProfilesPanel();
     this.profilesHostEl.appendChild(this.profilesPanel.el);
+    this.mapHostEl = this.el.querySelector('[data-slot="map-host"]')!;
+    this.mapPanel = new MapPanel();
+    this.mapHostEl.appendChild(this.mapPanel.el);
     this.obsScorecardEl = this.el.querySelector('[data-slot="obs-scorecard"]')!;
     this.obsPicker = new ObsOverlayPicker({
       label: 'Obs Overlay',
@@ -3474,14 +3510,20 @@ export class AnalysisView {
     const isProfiles = this.analysisMode === 'profiles';
     const isRadial = this.analysisMode === 'radial-phase';
 
+    const isMap = this.analysisMode === 'map';
+    const isPanel = isProfiles || isMap;
+
     this.gridEl.dataset.mode = this.analysisMode;
-    this.gridEl.hidden = isProfiles;
-    this.gridEl.style.display = isProfiles ? 'none' : '';
-    this.secondaryToolbarRowEl.hidden = isProfiles;
-    this.secondaryToolbarRowEl.style.display = isProfiles ? 'none' : '';
+    this.gridEl.hidden = isPanel;
+    this.gridEl.style.display = isPanel ? 'none' : '';
+    this.secondaryToolbarRowEl.hidden = isPanel;
+    this.secondaryToolbarRowEl.style.display = isPanel ? 'none' : '';
     this.profilesHostEl.hidden = !isProfiles;
     this.profilesHostEl.style.display = isProfiles ? 'flex' : 'none';
     this.profilesPanel.setVisible(this.isVisible && isProfiles);
+    this.mapHostEl.hidden = !isMap;
+    this.mapHostEl.style.display = isMap ? 'flex' : 'none';
+    this.mapPanel.setVisible(this.isVisible && isMap);
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
@@ -3580,7 +3622,9 @@ export class AnalysisView {
       btn.addEventListener('click', () => {
         const rawMode = btn.dataset.analysisMode;
         const mode: AnalysisSubMode =
-          rawMode === 'profiles'
+          rawMode === 'map'
+            ? 'map'
+            : rawMode === 'profiles'
             ? 'profiles'
             : rawMode === 'azimuthal'
               ? 'azimuthal'
@@ -3606,6 +3650,7 @@ export class AnalysisView {
         this.hideTooltip();
         this.syncToolbarForMode();
         this.syncThresholdSliderBounds();
+        if (mode === 'map') return;
         if (mode === 'profiles') {
           if (this.lastUpdate) {
             this.profilesPanel.update({
@@ -5423,7 +5468,7 @@ export class AnalysisView {
 
   private draw(): void {
     const u = this.lastUpdate;
-    if (!u || !this.isVisible) return;
+    if (!u || !this.isVisible || this.analysisMode === 'map') return;
 
     const st = u.state;
     const pal = readAnalysisPalette(st.theme === 'light');
@@ -10815,7 +10860,9 @@ export class AnalysisView {
     if (!offCtx) return;
 
     offCtx.setTransform(scale, 0, 0, scale, 0, 0);
-    if (this.analysisMode === 'profiles') {
+    if (this.analysisMode === 'map') {
+      this.mapPanel.renderExportToCanvas(offCtx, baseW, baseH);
+    } else if (this.analysisMode === 'profiles') {
       this.profilesPanel.renderExportToCanvas(offCtx, baseW, baseH);
     } else {
       this.renderToContext(offCtx, baseW, baseH, true);
@@ -10823,7 +10870,9 @@ export class AnalysisView {
 
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename =
-      this.analysisMode === 'profiles'
+      this.analysisMode === 'map'
+        ? `cosmic-gas-studio_map_${safeObj}_2x.png`
+        : this.analysisMode === 'profiles'
         ? `cosmic-gas-studio_radial_profiles_${safeObj}_2x.png`
         : this.analysisMode === 'azimuthal'
           ? `cosmic-gas-studio_azimuthal_${safeObj}_${this.selectedIon}_2x.png`
