@@ -1071,6 +1071,16 @@ export class Viewport3D {
     });
   }
 
+  /** Overlay matched IllustrisTNG SALSA sightline rays in 3D cutout coordinates. */
+  setSalsaSightlines(entries: HostedSightlineEntry[], activeId: string | null = null): void {
+    this.setLocalSurvey(entries, activeId ?? entries[0]?.id ?? null);
+  }
+
+  /** Clear overlaid IllustrisTNG SALSA sightline rays from the 3D viewport. */
+  clearSalsaSightlines(): void {
+    this.setLocalSurvey([], null);
+  }
+
   /** Broadcast active GlueViz-style linked subset mask/cloud to the 3D viewport. */
   setSubsetMask(detail: Record<string, unknown> | null): void {
     if (!detail || !detail.active) {

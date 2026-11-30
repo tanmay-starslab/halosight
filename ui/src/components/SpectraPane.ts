@@ -98,6 +98,17 @@ import {
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
+import {
+  buildSalsaProvenanceLabel,
+  buildSalsaSpectraOnlyProvenance,
+  findMatchingCgsSpectrum,
+  formatSalsaLineSummary,
+  salsaPayloadToIonSpectra,
+  salsaPayloadToPinnedRef,
+  salsaSightlinesToHostedEntries,
+  type TngSightlineEntry,
+  type TngSpectrumPayload,
+} from '../lib/tngSpectraClient';
 
 const C_KMS = 299792.458;
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
@@ -544,6 +555,7 @@ export function writeSpectraControlsCollapsed(collapsed: boolean): void {
 export interface SpectraPaneOptions {
   onIonFocusChange?: (ionId: string) => void;
   onOpenExplainer?: () => void;
+  onClearSalsaSightlines?: () => void;
 }
 
 interface GridLayout {
@@ -2334,6 +2346,7 @@ export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
   onOpenExplainer?: () => void;
+  onClearSalsaSightlines?: () => void;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private canvasWrap!: HTMLElement;
@@ -2458,6 +2471,14 @@ export class SpectraPane {
   private anomalyChipEl!: HTMLElement;
   private retryBarEl!: HTMLElement;
   private retryMsgEl!: HTMLElement;
+  private salsaBannerEl!: HTMLElement;
+  private salsaBannerTextEl!: HTMLElement;
+  private salsaBannerMetricsEl!: HTMLElement;
+  private salsaInfoBtn!: HTMLButtonElement;
+  private salsaInfoPopoverEl!: HTMLElement;
+  private salsaClearBtn!: HTMLButtonElement;
+  private externalSalsaPayload: TngSpectrumPayload | null = null;
+  private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
   private lastMultiMessenger: MultiMessengerIntegrals | null = null;
@@ -2534,6 +2555,7 @@ export class SpectraPane {
     ensureObservatoryStyles();
     this.onIonFocusChange = opts?.onIonFocusChange;
     this.onOpenExplainer = opts?.onOpenExplainer;
+    this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.analysisView = new AnalysisView({
@@ -2551,6 +2573,10 @@ export class SpectraPane {
       if (this.xcorrPinned) {
         this.xcorrPinned = false;
         this.syncXcorrPopoverVisibility();
+      }
+      if (this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
+        this.salsaInfoPopoverEl.hidden = true;
+        this.salsaInfoBtn?.setAttribute('aria-expanded', 'false');
       }
     };
     this.onWindowKeyDownBound = (e: KeyboardEvent) => this.handleWindowKeyDown(e);
@@ -2633,6 +2659,11 @@ export class SpectraPane {
       }
 
       if (changed.has('activeObject')) {
+        if (this.externalSalsaMode === 'spectra_only') {
+          this.externalSalsaPayload = null;
+          this.externalSalsaMode = null;
+          this.syncSalsaBanner();
+        }
         this.activeHosted = null;
         this.localSurveyAbort?.abort();
         this.localSurveyAbort = null;
@@ -2663,10 +2694,23 @@ export class SpectraPane {
       }
 
       if (needsCast) {
-        this.lastCastKey = nextKey;
-        this.clampCaliperToWindow(state.spectraControls.velWindow);
-        this.syncAnalysisView(state);
-        this.scheduleCast();
+        if (this.externalSalsaMode === 'spectra_only' && !changed.has('activeObject') && !changed.has('ray')) {
+          this.lastCastKey = nextKey;
+          this.clampCaliperToWindow(state.spectraControls.velWindow);
+          this.syncProvenance(state);
+          this.syncInspector();
+          this.draw();
+        } else {
+          if (this.externalSalsaMode === 'spectra_only' && changed.has('ray')) {
+            this.externalSalsaPayload = null;
+            this.externalSalsaMode = null;
+            this.syncSalsaBanner();
+          }
+          this.lastCastKey = nextKey;
+          this.clampCaliperToWindow(state.spectraControls.velWindow);
+          this.syncAnalysisView(state);
+          this.scheduleCast();
+        }
       } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
         this.clampCaliperToWindow(state.spectraControls.velWindow);
         this.syncProvenance(state);
@@ -2763,6 +2807,14 @@ export class SpectraPane {
 
   private handleWindowKeyDown(e: KeyboardEvent): void {
     if (this.zoomModal?.isOpen()) return;
+    if (e.key === 'Escape' && this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.salsaInfoPopoverEl.hidden = true;
+      this.salsaInfoBtn?.setAttribute('aria-expanded', 'false');
+      this.salsaInfoBtn?.focus();
+      return;
+    }
     if (this.sightlineFinderOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -2934,6 +2986,129 @@ export class SpectraPane {
 
   clearReference(): void {
     clearPinnedRef();
+    if (this.externalSalsaMode === 'cutout_and_spectra') {
+      this.externalSalsaPayload = null;
+      this.externalSalsaMode = null;
+      this.syncSalsaBanner();
+    }
+  }
+
+  /**
+   * Load an official IllustrisTNG SALSA synthetic spectrum into SpectraPane.
+   * - `spectra_only`: renders the SALSA spectrum standalone without requiring a 3D cutout.
+   * - `cutout_and_spectra`: pins the SALSA spectrum as comparison reference against CGS Voigt synthesis
+   *   and registers any matched sightlines for 3D + spectral inspection.
+   */
+  loadExternalSalsaSpectrum(
+    payload: TngSpectrumPayload,
+    opts?: {
+      mode?: 'spectra_only' | 'cutout_and_spectra';
+      sightlines?: TngSightlineEntry[];
+    },
+  ): void {
+    const mode = opts?.mode ?? 'spectra_only';
+    const sightlines = opts?.sightlines ?? [];
+    const converted = salsaPayloadToIonSpectra(payload);
+    this.externalSalsaPayload = payload;
+    this.externalSalsaMode = mode;
+
+    if (mode === 'spectra_only') {
+      this.abortCtrl?.abort();
+      if (converted.length > 0) {
+        this.spectra = converted;
+        this.selectedIonId = converted[0].ionId;
+      }
+      this.lastSource = 'rust-local';
+      this.lastProvenance = sanitizeDots(buildSalsaProvenanceLabel(payload));
+      this.viewMode = 'spectra';
+      const st = store.get();
+      this.syncProvenance(st);
+      this.syncControls(st);
+      this.syncInspector();
+      this.syncSalsaBanner();
+      this.draw();
+      return;
+    }
+
+    // cutout_and_spectra: pin SALSA spectrum as comparison reference against live CGS Voigt synthesis
+    const pinned = salsaPayloadToPinnedRef(payload, sightlines);
+    setPinnedRef(pinned);
+    setCompareMode('overlay');
+    if (sightlines.length > 0) {
+      const entries = salsaSightlinesToHostedEntries(sightlines, {
+        sim: payload.sim,
+        config: payload.config,
+        instrument: payload.instrument,
+        ion: payload.ion,
+      });
+      this.localSurveyObjectId = store.get().activeObject.id;
+      this.localSurveyEntries = entries;
+      if (entries[0]) {
+        const bounds = getPhysicalRayBounds(store.get().activeObject);
+        const normB = Math.max(0, Math.min(0.95, entries[0].b_kpc / Math.max(1e-3, bounds.halfBox)));
+        store.selectSightline(entries[0].id, {
+          impactB: normB,
+          azimuthDeg: entries[0].azimuth_deg ?? 0,
+        });
+      }
+    }
+    this.syncSalsaBanner();
+    this.syncComparisonUi();
+    this.draw();
+  }
+
+  clearExternalSalsaSpectrum(): void {
+    const prevMode = this.externalSalsaMode;
+    this.externalSalsaPayload = null;
+    this.externalSalsaMode = null;
+    this.syncSalsaBanner();
+    if (prevMode === 'cutout_and_spectra') {
+      clearPinnedRef();
+      this.localSurveyEntries = [];
+      this.localSurveyObjectId = null;
+      this.onClearSalsaSightlines?.();
+      this.syncProvenance(store.get());
+    } else if (prevMode === 'spectra_only') {
+      void this.castRay();
+    }
+  }
+
+  private syncSalsaBanner(): void {
+    if (!this.salsaBannerEl) return;
+    const payload = this.externalSalsaPayload;
+    if (!payload) {
+      this.salsaBannerEl.hidden = true;
+      this.salsaInfoPopoverEl.hidden = true;
+      this.salsaInfoBtn.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    this.salsaBannerEl.hidden = false;
+    const rayPart =
+      typeof payload.ray_index === 'number' && Number.isFinite(payload.ray_index)
+        ? `Ray #${payload.ray_index}`
+        : 'Ray';
+    const bPart =
+      payload.cutout_geometry && Number.isFinite(payload.cutout_geometry.b_kpc)
+        ? ` | b=${payload.cutout_geometry.b_kpc.toFixed(1)} kpc`
+        : '';
+    this.salsaBannerTextEl.textContent = `${payload.sim} z=${payload.z_tag} | ${payload.instrument} | ${rayPart}${bPart}`;
+
+    const firstLine = payload.lines[0];
+    if (!firstLine) {
+      this.salsaBannerMetricsEl.textContent = '';
+      return;
+    }
+    const summary = formatSalsaLineSummary(firstLine);
+    if (this.externalSalsaMode === 'cutout_and_spectra') {
+      const cgsMatch = findMatchingCgsSpectrum(this.spectra, firstLine);
+      if (cgsMatch && Number.isFinite(cgsMatch.logNTotal) && Number.isFinite(firstLine.log10_n_cm2)) {
+        const delta = cgsMatch.logNTotal - firstLine.log10_n_cm2;
+        const sign = delta >= 0 ? '+' : '';
+        this.salsaBannerMetricsEl.textContent = `${summary.ionLabel}: SALSA log N=${summary.logNText} vs CGS=${cgsMatch.logNTotal.toFixed(2)} (d=${sign}${delta.toFixed(2)}) | EW=${summary.ewText}`;
+        return;
+      }
+    }
+    this.salsaBannerMetricsEl.textContent = `${summary.ionLabel}: log N=${summary.logNText} (${summary.nSource}) | EW=${summary.ewText} | dv90=${summary.dv90Text}`;
   }
 
   private buildSelectionEvalContext(): EvaluateContext {
@@ -4066,6 +4241,34 @@ export class SpectraPane {
         </div>
       </div>
 
+      <div class="spectra-salsa-banner" data-slot="spectra-salsa-banner" hidden role="status" aria-live="polite">
+        <div class="spectra-salsa-left">
+          <span class="spectra-salsa-tag">IllustrisTNG SALSA</span>
+          <span class="spectra-salsa-text mono" data-slot="spectra-salsa-text"></span>
+          <div class="tng-info-wrap">
+            <button
+              type="button"
+              class="tng-info-btn"
+              data-action="spectra-salsa-info"
+              aria-label="SALSA spectrum provenance details"
+              aria-expanded="false"
+            >i</button>
+            <div class="tng-info-popover spectra-salsa-popover" data-slot="spectra-salsa-popover" hidden>
+              Pre-computed IllustrisTNG SALSA synthetic absorption spectrum (Nelson et al. 2026). Wavelengths converted to rest-frame velocity; equivalent widths converted to rest-frame Angstroms.
+            </div>
+          </div>
+        </div>
+        <div class="spectra-salsa-right">
+          <span class="spectra-salsa-metrics mono" data-slot="spectra-salsa-metrics"></span>
+          <button
+            type="button"
+            class="mini-pill-btn spectra-salsa-clear"
+            data-action="spectra-salsa-clear"
+            title="Clear SALSA spectrum and return to live CGS synthesis"
+          >Clear</button>
+        </div>
+      </div>
+
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
         <canvas
           class="spectra-canvas"
@@ -4369,6 +4572,29 @@ export class SpectraPane {
     });
     this.retryBarEl = this.el.querySelector('[data-spectra-retry-bar]')!;
     this.retryMsgEl = this.el.querySelector('[data-slot="spectra-retry-msg"]')!;
+    this.salsaBannerEl = this.el.querySelector('[data-slot="spectra-salsa-banner"]')!;
+    this.salsaBannerTextEl = this.el.querySelector('[data-slot="spectra-salsa-text"]')!;
+    this.salsaBannerMetricsEl = this.el.querySelector('[data-slot="spectra-salsa-metrics"]')!;
+    this.salsaInfoBtn = this.el.querySelector('[data-action="spectra-salsa-info"]')!;
+    this.salsaInfoPopoverEl = this.el.querySelector('[data-slot="spectra-salsa-popover"]')!;
+    this.salsaClearBtn = this.el.querySelector('[data-action="spectra-salsa-clear"]')!;
+
+    this.salsaInfoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uisfx.play('click');
+      const nextHidden = !this.salsaInfoPopoverEl.hidden;
+      this.salsaInfoPopoverEl.hidden = nextHidden;
+      this.salsaInfoBtn.setAttribute('aria-expanded', String(!nextHidden));
+    });
+
+    this.salsaInfoPopoverEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    this.salsaClearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.clearExternalSalsaSpectrum();
+    });
 
     this.compareModesEl.querySelectorAll<HTMLButtonElement>('[data-compare-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -6891,33 +7117,54 @@ export class SpectraPane {
       state.activeObject.id.startsWith('native-');
     const bounds = getPhysicalRayBounds(state.activeObject);
     const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
+    const isExternalSalsaOnly =
+      this.externalSalsaMode === 'spectra_only' && this.externalSalsaPayload !== null;
     const hasLocalSurvey =
+      !isExternalSalsaOnly &&
       isLocal &&
       this.localSurveyObjectId === state.activeObject.id &&
       this.localSurveyEntries.length > 1 &&
       this.activeHosted !== null;
-    const isHostedActive = !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
-    const isSynthetic = this.lastSource === 'synthetic';
+    const isHostedActive =
+      !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+    const isSynthetic = !isExternalSalsaOnly && this.lastSource === 'synthetic';
 
     const cleanProvenance = sanitizeDots(this.lastProvenance || '');
-    const badgeText = isSynthetic
-      ? 'Offline preview'
-      : isHostedActive
-        ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
-        : 'Live Rust SALSA + CLOUDY';
+    const salsaProv =
+      isExternalSalsaOnly && this.externalSalsaPayload
+        ? buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
+        : null;
+    const badgeText = salsaProv
+      ? salsaProv.badgeText
+      : isSynthetic
+        ? 'Offline preview'
+        : isHostedActive
+          ? cleanProvenance || 'THOR / CLOUDY c17.03 (HF SSD)'
+          : 'Live Rust SALSA + CLOUDY';
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
-      this.provenanceBadgeEl.title = isSynthetic ? cleanProvenance : '';
-      this.provenanceBadgeEl.style.color = isSynthetic
-        ? 'var(--gold)'
-        : isHostedActive
-          ? 'var(--text-secondary)'
-          : 'var(--emerald)';
+      this.provenanceBadgeEl.title = salsaProv
+        ? salsaProv.title
+        : isSynthetic
+          ? cleanProvenance
+          : '';
+      this.provenanceBadgeEl.style.color = salsaProv
+        ? 'var(--accent-text)'
+        : isSynthetic
+          ? 'var(--gold)'
+          : isHostedActive
+            ? 'var(--text-secondary)'
+            : 'var(--emerald)';
     }
 
     if (this.provenanceDetailEl) {
-      if (isSynthetic) {
+      if (salsaProv) {
+        this.provenanceDetailEl.innerHTML = salsaProv.segments
+          .map((seg) => `<span>${escapeHtml(seg)}</span>`)
+          .join('<span class="v-sep" aria-hidden="true"></span>');
+        this.provenanceDetailEl.title = salsaProv.title;
+      } else if (isSynthetic) {
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
         this.provenanceDetailEl.innerHTML = `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
         this.provenanceDetailEl.title = 'No server reached: procedural spectra, not simulation data';
@@ -7429,6 +7676,7 @@ export class SpectraPane {
         this.prefetchAdjacentSightlines(latestState.activeObject, this.activeHosted);
       }
       this.refreshZoomModal(latestState);
+      this.syncSalsaBanner();
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();

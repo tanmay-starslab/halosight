@@ -27,6 +27,25 @@ import {
 import { formatInlineLatexHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import {
+  FALLBACK_SALSA_CATALOG,
+  fetchTngSightlines,
+  fetchTngSpectraCache,
+  fetchTngSpectraCatalog,
+  fetchTngSpectrum,
+  filterConfigsForSimulation,
+  formatSalsaLineSummary,
+  loadLocalTngSpectra,
+  resolveSalsaPickRequest,
+  type CachedTngSpectrumEntry,
+  type TngLoadedSalsaEvent,
+  type TngLoadMode,
+  type TngSightlineEntry,
+  type TngSightlinePickMode,
+  type TngSpectraCatalog,
+  type TngSpectraInspectLocalResponse,
+  type TngSpectrumPayload,
+} from '../lib/tngSpectraClient';
 
 const FALLBACK_SIMULATIONS: TngSimulationInfo[] = [
   {
@@ -390,6 +409,37 @@ function presetBadgeMeta(
 export class TngApiTab {
   readonly el: HTMLElement;
   private onOpenCutout: (payload: TngOpenCutoutPayload) => Promise<void>;
+  private onLoadSalsaSpectrum?: (event: TngLoadedSalsaEvent) => Promise<void> | void;
+
+  private loadMode: TngLoadMode = 'cutout_only';
+  private salsaCatalog: TngSpectraCatalog = FALLBACK_SALSA_CATALOG;
+  private salsaCachedEntries: CachedTngSpectrumEntry[] = [];
+  private salsaPickMode: TngSightlinePickMode = 'index';
+
+  // 3-Mode Selector & SALSA Spectra refs
+  private modeBarEl!: HTMLElement;
+  private directCutoutCardEl!: HTMLElement;
+  private batchCardEl!: HTMLElement;
+  private searchCardEl!: HTMLElement;
+  private cachedCardEl!: HTMLElement;
+  private salsaCardEl!: HTMLElement;
+  private salsaInfoBtn!: HTMLButtonElement;
+  private salsaInfoPopoverEl!: HTMLElement;
+  private salsaConfigSelect!: HTMLSelectElement;
+  private salsaInstrumentSelect!: HTMLSelectElement;
+  private salsaIonSelect!: HTMLSelectElement;
+  private salsaPickModeSelect!: HTMLSelectElement;
+  private salsaRayIndexWrapEl!: HTMLElement;
+  private salsaRayIndexInput!: HTMLInputElement;
+  private salsaLoadBtn!: HTMLButtonElement;
+  private salsaLocalPathInput!: HTMLInputElement;
+  private salsaLocalInspectBtn!: HTMLButtonElement;
+  private salsaLocalLoadBtn!: HTMLButtonElement;
+  private salsaStatusBoxEl!: HTMLElement;
+  private salsaStatusTextEl!: HTMLElement;
+  private salsaCachedCountEl!: HTMLElement;
+  private salsaCachedStripEl!: HTMLElement;
+  private activeCutoutPosCkpcH: [number, number, number] | null = null;
 
   private simSelect!: HTMLSelectElement;
   private snapPresetSelect!: HTMLSelectElement;
@@ -477,8 +527,12 @@ export class TngApiTab {
   private busy = false;
   private metadataLoaded = false;
 
-  constructor(opts: { onOpenCutout: (payload: TngOpenCutoutPayload) => Promise<void> }) {
+  constructor(opts: {
+    onOpenCutout: (payload: TngOpenCutoutPayload) => Promise<void>;
+    onLoadSalsaSpectrum?: (event: TngLoadedSalsaEvent) => Promise<void> | void;
+  }) {
     this.onOpenCutout = opts.onOpenCutout;
+    this.onLoadSalsaSpectrum = opts.onLoadSalsaSpectrum;
     this.el = document.createElement('div');
     this.el.className = 'tng-tab-panel';
     this.el.dataset.simPanel = 'tng';
@@ -527,6 +581,29 @@ export class TngApiTab {
         this.populateSearchCatalogControls();
         this.renderCachedCutouts();
       }
+    }
+    void this.refreshSalsaMetadata();
+  }
+
+  private async refreshSalsaMetadata(): Promise<void> {
+    try {
+      const [catalog, cache] = await Promise.all([
+        fetchTngSpectraCatalog().catch(() => FALLBACK_SALSA_CATALOG),
+        fetchTngSpectraCache().catch(() => null),
+      ]);
+      this.salsaCatalog = catalog;
+      if (catalog.has_server_key) {
+        this.hasServerKey = true;
+        this.serverKeyBadgeEl.hidden = false;
+      }
+      if (cache && Array.isArray(cache.spectra_entries)) {
+        this.salsaCachedEntries = cache.spectra_entries;
+      }
+      this.populateSalsaControls();
+      this.renderSalsaCachedList();
+    } catch {
+      this.populateSalsaControls();
+      this.renderSalsaCachedList();
     }
   }
 
@@ -620,6 +697,116 @@ export class TngApiTab {
         </div>
 
         <div class="tng-key-status mono" data-slot="tng-key-status" hidden></div>
+      </div>
+
+      <div class="tng-mode-bar" data-slot="tng-load-mode-bar" role="tablist" aria-label="TNG data load mode">
+        <button
+          type="button"
+          class="tng-mode-btn is-active"
+          role="tab"
+          aria-selected="true"
+          data-tng-mode="cutout_only"
+        >Cutout Only</button>
+        <button
+          type="button"
+          class="tng-mode-btn"
+          role="tab"
+          aria-selected="false"
+          data-tng-mode="spectra_only"
+        >Spectra Only</button>
+        <button
+          type="button"
+          class="tng-mode-btn"
+          role="tab"
+          aria-selected="false"
+          data-tng-mode="cutout_and_spectra"
+        >Cutout + Spectra</button>
+      </div>
+
+      <div class="tng-section-card tng-salsa-card" data-slot="tng-salsa-panel" hidden>
+        <div class="tng-card-head">
+          <div class="tng-card-head-left">
+            <span class="tng-card-title">TNG SALSA Synthetic Spectra</span>
+            <div class="tng-info-wrap">
+              <button
+                type="button"
+                class="tng-info-btn"
+                data-action="tng-salsa-info"
+                aria-label="About IllustrisTNG SALSA spectra"
+                aria-expanded="false"
+              >i</button>
+              <div class="tng-info-popover" data-slot="tng-salsa-info-popover" hidden>
+                Official IllustrisTNG SALSA catalog (Nelson et al. 2026): 9 instruments, 22 ions, 3 sightline configs. Fetches single rays via TNG Web API or local SALSA HDF5 files, with write-through SSD cache.
+              </div>
+            </div>
+          </div>
+          <span class="tng-card-sub mono" data-slot="tng-salsa-cached-count">0 cached rays</span>
+        </div>
+
+        <div class="tng-salsa-grid">
+          <label class="tng-field">
+            <span class="tng-label">Sightline Config</span>
+            <select class="studio-select tng-select" data-slot="tng-salsa-config" aria-label="SALSA sightline configuration"></select>
+          </label>
+          <label class="tng-field">
+            <span class="tng-label">Instrument</span>
+            <select class="studio-select tng-select" data-slot="tng-salsa-instrument" aria-label="SALSA instrument"></select>
+          </label>
+          <label class="tng-field">
+            <span class="tng-label">Ion</span>
+            <select class="studio-select tng-select" data-slot="tng-salsa-ion" aria-label="SALSA ion"></select>
+          </label>
+          <label class="tng-field">
+            <span class="tng-label">Sightline Picker</span>
+            <select class="studio-select tng-select" data-slot="tng-salsa-pick-mode" aria-label="Sightline selection mode">
+              <option value="index">Ray Index</option>
+              <option value="random">Random Ray</option>
+              <option value="nearest">Nearest to Cutout</option>
+            </select>
+          </label>
+          <label class="tng-field" data-slot="tng-salsa-index-wrap">
+            <span class="tng-label">Ray Index</span>
+            <input
+              type="number"
+              class="studio-input mono tng-input"
+              data-slot="tng-salsa-ray-index"
+              min="0"
+              max="3999999"
+              step="1"
+              value="0"
+              aria-label="SALSA sightline index"
+            />
+          </label>
+          <div class="tng-salsa-actions">
+            <button type="button" class="primary-btn tng-action-btn" data-action="tng-salsa-load">
+              ${iconSvg('download', 13)}
+              <span>Load SALSA Spectrum</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="tng-salsa-local-row">
+          <label class="tng-field tng-salsa-local-field">
+            <span class="tng-label">Local SALSA HDF5</span>
+            <input
+              type="text"
+              class="studio-input mono tng-input"
+              data-slot="tng-salsa-local-path"
+              placeholder="/path/to/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5"
+              aria-label="Local SALSA HDF5 file path"
+            />
+          </label>
+          <div class="tng-salsa-local-actions">
+            <button type="button" class="mini-pill-btn" data-action="tng-salsa-local-inspect">Inspect</button>
+            <button type="button" class="mini-pill-btn" data-action="tng-salsa-local-load">Load Local Ray</button>
+          </div>
+        </div>
+
+        <div class="tng-status-box" data-slot="tng-salsa-status-box" hidden>
+          <div class="tng-status-text mono" data-slot="tng-salsa-status-text"></div>
+        </div>
+
+        <div class="tng-cached-strip tng-salsa-cached-strip" data-slot="tng-salsa-cached-strip" hidden></div>
       </div>
 
       <div class="tng-section-card" data-slot="tng-direct-fetch">
@@ -794,6 +981,29 @@ export class TngApiTab {
       </div>
     `;
 
+    this.modeBarEl = this.el.querySelector('[data-slot="tng-load-mode-bar"]')!;
+    this.directCutoutCardEl = this.el.querySelector('[data-slot="tng-direct-fetch"]')!;
+    this.batchCardEl = this.el.querySelector('[data-slot="tng-batch-panel"]')!;
+    this.searchCardEl = this.el.querySelector('[data-slot="tng-search-panel"]')!;
+    this.cachedCardEl = this.el.querySelector('[data-slot="tng-cached-panel"]')!;
+    this.salsaCardEl = this.el.querySelector('[data-slot="tng-salsa-panel"]')!;
+    this.salsaInfoBtn = this.el.querySelector('[data-action="tng-salsa-info"]')!;
+    this.salsaInfoPopoverEl = this.el.querySelector('[data-slot="tng-salsa-info-popover"]')!;
+    this.salsaConfigSelect = this.el.querySelector('[data-slot="tng-salsa-config"]')!;
+    this.salsaInstrumentSelect = this.el.querySelector('[data-slot="tng-salsa-instrument"]')!;
+    this.salsaIonSelect = this.el.querySelector('[data-slot="tng-salsa-ion"]')!;
+    this.salsaPickModeSelect = this.el.querySelector('[data-slot="tng-salsa-pick-mode"]')!;
+    this.salsaRayIndexWrapEl = this.el.querySelector('[data-slot="tng-salsa-index-wrap"]')!;
+    this.salsaRayIndexInput = this.el.querySelector('[data-slot="tng-salsa-ray-index"]')!;
+    this.salsaLoadBtn = this.el.querySelector('[data-action="tng-salsa-load"]')!;
+    this.salsaLocalPathInput = this.el.querySelector('[data-slot="tng-salsa-local-path"]')!;
+    this.salsaLocalInspectBtn = this.el.querySelector('[data-action="tng-salsa-local-inspect"]')!;
+    this.salsaLocalLoadBtn = this.el.querySelector('[data-action="tng-salsa-local-load"]')!;
+    this.salsaStatusBoxEl = this.el.querySelector('[data-slot="tng-salsa-status-box"]')!;
+    this.salsaStatusTextEl = this.el.querySelector('[data-slot="tng-salsa-status-text"]')!;
+    this.salsaCachedCountEl = this.el.querySelector('[data-slot="tng-salsa-cached-count"]')!;
+    this.salsaCachedStripEl = this.el.querySelector('[data-slot="tng-salsa-cached-strip"]')!;
+
     this.simSelect = this.el.querySelector('[data-slot="tng-sim-select"]')!;
     this.snapPresetSelect = this.el.querySelector('[data-slot="tng-snap-preset"]')!;
     this.snapNumInput = this.el.querySelector('[data-slot="tng-snap-num"]')!;
@@ -854,11 +1064,105 @@ export class TngApiTab {
 
     this.populateSimulationsSelect();
     this.populatePresetsSelect();
+    this.populateSalsaControls();
+    this.applyLoadMode();
     this.renderSciencePresets();
     this.populateSearchCatalogControls();
     this.renderActiveFilterChips();
     this.renderColumnsBar();
     this.renderSearchTableHeader();
+
+    this.modeBarEl.querySelectorAll<HTMLButtonElement>('[data-tng-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.tngMode as TngLoadMode | undefined;
+        if (!mode || mode === this.loadMode) return;
+        uisfx.play('click');
+        this.setLoadMode(mode);
+      });
+    });
+
+    this.modeBarEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
+        return;
+      }
+      const tabs = Array.from(
+        this.modeBarEl.querySelectorAll<HTMLButtonElement>('[data-tng-mode]'),
+      );
+      if (tabs.length === 0) return;
+      const currentIdx = tabs.findIndex(
+        (t) => t === document.activeElement || t.dataset.tngMode === this.loadMode,
+      );
+      let nextIdx = currentIdx >= 0 ? currentIdx : 0;
+      if (e.key === 'ArrowRight') nextIdx = (nextIdx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (nextIdx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      e.preventDefault();
+      const nextTab = tabs[nextIdx];
+      const nextMode = nextTab?.dataset.tngMode as TngLoadMode | undefined;
+      if (nextTab && nextMode) {
+        uisfx.play('click');
+        this.setLoadMode(nextMode);
+        nextTab.focus();
+      }
+    });
+
+    this.simSelect.addEventListener('change', () => {
+      this.populateSalsaConfigsForSelectedSim();
+    });
+
+    this.salsaInfoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uisfx.play('click');
+      const nextHidden = !this.salsaInfoPopoverEl.hidden;
+      this.salsaInfoPopoverEl.hidden = nextHidden;
+      this.salsaInfoBtn.setAttribute('aria-expanded', String(!nextHidden));
+    });
+
+    this.salsaInfoPopoverEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (this.salsaInfoPopoverEl.hidden) return;
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (this.salsaInfoPopoverEl.contains(target) || this.salsaInfoBtn.contains(target))
+      ) {
+        return;
+      }
+      this.closeSalsaInfoPopover();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !this.salsaInfoPopoverEl.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeSalsaInfoPopover();
+        this.salsaInfoBtn.focus();
+      }
+    });
+
+    this.salsaPickModeSelect.addEventListener('change', () => {
+      this.salsaPickMode = (this.salsaPickModeSelect.value || 'index') as TngSightlinePickMode;
+      this.salsaRayIndexWrapEl.hidden = this.salsaPickMode !== 'index';
+    });
+
+    this.salsaLoadBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.handleLoadSalsaSpectrum();
+    });
+
+    this.salsaLocalInspectBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.handleInspectLocalSalsa();
+    });
+
+    this.salsaLocalLoadBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.handleLoadLocalSalsa();
+    });
 
     this.snapPresetSelect.addEventListener('change', () => {
       const val = this.snapPresetSelect.value;
@@ -1976,6 +2280,7 @@ export class TngApiTab {
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
+      this.activeCutoutPosCkpcH = res.meta?.pos_ckpc_h ?? null;
       await this.onOpenCutout({
         path: res.cutout_path,
         sim: res.sim,
@@ -1986,6 +2291,10 @@ export class TngApiTab {
         bytes: res.bytes,
         elapsedMs: res.elapsed_ms,
       });
+
+      if (this.loadMode === 'cutout_and_spectra') {
+        await this.fetchSalsaForSubhalo(res.sim, res.snap, res.meta?.pos_ckpc_h ?? null);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(msg, 'error');
@@ -2121,6 +2430,7 @@ export class TngApiTab {
             `Opening cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} from SSD...`,
             'loading',
           );
+          this.activeCutoutPosCkpcH = item.meta?.pos_ckpc_h ?? null;
           void this.onOpenCutout({
             path: item.path,
             sim: item.sim,
@@ -2130,14 +2440,374 @@ export class TngApiTab {
             cached: true,
             bytes: item.size_bytes,
             elapsedMs: 1.0,
-          }).catch((err) => {
-            this.setStatus(err instanceof Error ? err.message : String(err), 'error');
-          });
+          })
+            .then(async () => {
+              if (this.loadMode === 'cutout_and_spectra') {
+                await this.fetchSalsaForSubhalo(
+                  item.sim,
+                  item.snap,
+                  item.meta?.pos_ckpc_h ?? null,
+                );
+              }
+            })
+            .catch((err) => {
+              this.setStatus(err instanceof Error ? err.message : String(err), 'error');
+            });
         },
       );
 
       frag.appendChild(chip);
     }
     this.cachedStripEl.appendChild(frag);
+  }
+
+  // ============================================================================
+  // TNG SALSA Spectra Phase 3 Controls & Handlers
+  // ============================================================================
+
+  setLoadMode(mode: TngLoadMode): void {
+    this.loadMode = mode;
+    if (mode === 'cutout_and_spectra') {
+      this.salsaPickMode = 'nearest';
+      this.salsaPickModeSelect.value = 'nearest';
+      this.salsaRayIndexWrapEl.hidden = true;
+    } else if (mode === 'spectra_only' && this.salsaPickMode === 'nearest') {
+      this.salsaPickMode = 'index';
+      this.salsaPickModeSelect.value = 'index';
+      this.salsaRayIndexWrapEl.hidden = false;
+    }
+    this.applyLoadMode();
+  }
+
+  getLoadMode(): TngLoadMode {
+    return this.loadMode;
+  }
+
+  private closeSalsaInfoPopover(): void {
+    if (!this.salsaInfoPopoverEl.hidden) {
+      this.salsaInfoPopoverEl.hidden = true;
+      this.salsaInfoBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  private applyLoadMode(): void {
+    this.modeBarEl.querySelectorAll<HTMLButtonElement>('[data-tng-mode]').forEach((btn) => {
+      const active = btn.dataset.tngMode === this.loadMode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    });
+
+    const isSpectraOnly = this.loadMode === 'spectra_only';
+    const nearestOpt = this.salsaPickModeSelect.querySelector<HTMLOptionElement>(
+      'option[value="nearest"]',
+    );
+    if (nearestOpt) {
+      nearestOpt.disabled = isSpectraOnly;
+      nearestOpt.hidden = isSpectraOnly;
+    }
+    if (isSpectraOnly && this.salsaPickModeSelect.value === 'nearest') {
+      this.salsaPickMode = 'index';
+      this.salsaPickModeSelect.value = 'index';
+      this.salsaRayIndexWrapEl.hidden = false;
+    }
+
+    const showCutout = !isSpectraOnly;
+    const showSalsa = this.loadMode !== 'cutout_only';
+
+    this.salsaCardEl.hidden = !showSalsa;
+    this.directCutoutCardEl.hidden = !showCutout;
+    this.batchCardEl.hidden = this.loadMode !== 'cutout_only';
+    this.searchCardEl.hidden = !showCutout;
+    this.cachedCardEl.hidden = !showCutout;
+
+    const fetchBtnSpan = this.fetchOpenBtn.querySelector('span');
+    if (fetchBtnSpan) {
+      fetchBtnSpan.textContent =
+        this.loadMode === 'cutout_and_spectra'
+          ? 'Fetch Cutout + SALSA'
+          : 'Fetch & Open Cutout';
+    }
+  }
+
+  private populateSalsaControls(): void {
+    this.populateSalsaConfigsForSelectedSim();
+
+    const prevInst = this.salsaInstrumentSelect.value || 'COS-G130M';
+    this.salsaInstrumentSelect.innerHTML = this.salsaCatalog.instruments
+      .map((inst) => `<option value="${escapeHtml(inst.key)}">${escapeHtml(inst.label)}</option>`)
+      .join('');
+    if (this.salsaCatalog.instruments.some((i) => i.key === prevInst)) {
+      this.salsaInstrumentSelect.value = prevInst;
+    }
+
+    const prevIon = this.salsaIonSelect.value || 'OVI';
+    this.salsaIonSelect.innerHTML = this.salsaCatalog.ions
+      .map(
+        (ion) =>
+          `<option value="${escapeHtml(ion.key)}">${escapeHtml(ion.label)} (${escapeHtml(ion.primary_line)})</option>`,
+      )
+      .join('');
+    if (this.salsaCatalog.ions.some((i) => i.key === prevIon)) {
+      this.salsaIonSelect.value = prevIon;
+    }
+  }
+
+  private populateSalsaConfigsForSelectedSim(): void {
+    const simName = this.getSelectedSim();
+    const filtered = filterConfigsForSimulation(
+      simName,
+      this.salsaCatalog.sightline_configs,
+      this.salsaCatalog.simulations,
+    );
+    const prevCfg = this.salsaConfigSelect.value;
+    this.salsaConfigSelect.innerHTML = filtered
+      .map((cfg) => `<option value="${escapeHtml(cfg.key)}">${escapeHtml(cfg.label)}</option>`)
+      .join('');
+    if (filtered.some((c) => c.key === prevCfg)) {
+      this.salsaConfigSelect.value = prevCfg;
+    }
+  }
+
+  private setSalsaStatus(message: string, kind: 'loading' | 'success' | 'error'): void {
+    this.salsaStatusBoxEl.hidden = false;
+    this.salsaStatusBoxEl.dataset.status = kind;
+    this.salsaStatusTextEl.textContent = message;
+  }
+
+  private async handleLoadSalsaSpectrum(): Promise<void> {
+    if (this.busy) return;
+    const sim = this.getSelectedSim();
+    const snap = this.getSelectedSnap();
+    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
+    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const ion = this.salsaIonSelect.value || 'OVI';
+    const pickMode = (this.salsaPickModeSelect.value || 'index') as TngSightlinePickMode;
+    const localPath = this.salsaLocalPathInput.value.trim();
+
+    const resolved = resolveSalsaPickRequest({
+      loadMode: this.loadMode,
+      pickMode,
+      rayIndexInput: this.salsaRayIndexInput.value,
+      activeCutoutPosCkpcH: this.activeCutoutPosCkpcH,
+    });
+    if (!resolved.ok || resolved.index === undefined) {
+      this.setSalsaStatus(resolved.error ?? 'Invalid sightline selection.', 'error');
+      return;
+    }
+    const indexVal = resolved.index;
+
+    this.setBusy(true);
+    this.setSalsaStatus(
+      `Fetching SALSA ${sim} Snap ${snap} ${instrument} ${ion} (${String(indexVal)})...`,
+      'loading',
+    );
+    try {
+      const payload: TngSpectrumPayload = await fetchTngSpectrum(
+        {
+          sim,
+          snap,
+          config,
+          instrument,
+          ion,
+          index: indexVal,
+          subhalo_pos_ckpc_h: resolved.subhaloPos,
+          local_path: localPath.length > 0 ? localPath : undefined,
+        },
+        this.getSessionApiKey(),
+      );
+      const firstLine = payload.lines[0];
+      const summaryBit = firstLine
+        ? (() => {
+            const s = formatSalsaLineSummary(firstLine);
+            return ` | ${s.ionLabel}: log N=${s.logNText}, EW=${s.ewText}`;
+          })()
+        : '';
+      this.setSalsaStatus(
+        `Loaded SALSA Ray #${payload.ray_index ?? '?'} (${payload.cache_hit ? 'SSD cache' : payload.source})${summaryBit}`,
+        'success',
+      );
+      await this.refreshSalsaMetadata();
+      await this.onLoadSalsaSpectrum?.({
+        mode: this.loadMode === 'cutout_and_spectra' ? 'cutout_and_spectra' : 'spectra_only',
+        payload,
+        sightlines: [],
+      });
+    } catch (err) {
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  private async fetchSalsaForSubhalo(
+    sim: string,
+    snap: number,
+    subhaloPos: [number, number, number] | null,
+  ): Promise<void> {
+    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
+    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const ion = this.salsaIonSelect.value || 'OVI';
+    const localPath = this.salsaLocalPathInput.value.trim();
+
+    let sightlines: TngSightlineEntry[] = [];
+    let selectedIndex: number | 'random' | 'nearest' = 'random';
+
+    if (subhaloPos) {
+      try {
+        const slRes = await fetchTngSightlines(
+          {
+            sim,
+            snap,
+            config,
+            instrument,
+            ion,
+            subhalo_pos_ckpc_h: subhaloPos,
+            max_b_kpc: 250,
+            limit: 16,
+            local_path: localPath.length > 0 ? localPath : undefined,
+          },
+          this.getSessionApiKey(),
+        );
+        sightlines = slRes.sightlines;
+        if (sightlines.length > 0) {
+          selectedIndex = sightlines[0].ray_index;
+        }
+      } catch (err) {
+        this.setSalsaStatus(
+          `Sightline geometry fallback: ${err instanceof Error ? err.message : String(err)}`,
+          'error',
+        );
+      }
+    } else if (this.salsaPickMode === 'index') {
+      const idx = Number(this.salsaRayIndexInput.value.trim());
+      if (Number.isInteger(idx) && idx >= 0) selectedIndex = idx;
+    }
+
+    try {
+      const payload = await fetchTngSpectrum(
+        {
+          sim,
+          snap,
+          config,
+          instrument,
+          ion,
+          index: selectedIndex,
+          subhalo_pos_ckpc_h: subhaloPos ?? undefined,
+          local_path: localPath.length > 0 ? localPath : undefined,
+        },
+        this.getSessionApiKey(),
+      );
+      this.setSalsaStatus(
+        `Matched ${sightlines.length} SALSA rays | Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
+        'success',
+      );
+      await this.onLoadSalsaSpectrum?.({
+        mode: 'cutout_and_spectra',
+        payload,
+        sightlines,
+      });
+    } catch (err) {
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async handleInspectLocalSalsa(): Promise<void> {
+    const path = this.salsaLocalPathInput.value.trim();
+    if (!path) {
+      this.setSalsaStatus('Enter a local SALSA HDF5 file path to inspect.', 'error');
+      return;
+    }
+    this.setBusy(true);
+    this.setSalsaStatus(`Inspecting ${path}...`, 'loading');
+    try {
+      const info = (await loadLocalTngSpectra({
+        path,
+        action: 'inspect',
+      })) as TngSpectraInspectLocalResponse;
+      const lines = Array.isArray(info.lineNames) ? info.lineNames.join(', ') : 'none';
+      const count = typeof info.count === 'number' ? info.count : '?';
+      const sim = info.simName ?? 'SALSA HDF5';
+      const inst = info.instrument ?? 'unknown';
+      this.setSalsaStatus(
+        `Inspected ${sim} | ${inst} | ${count} rays | Lines: ${lines}`,
+        'success',
+      );
+    } catch (err) {
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  private async handleLoadLocalSalsa(): Promise<void> {
+    const path = this.salsaLocalPathInput.value.trim();
+    if (!path) {
+      this.setSalsaStatus('Enter a local SALSA HDF5 file path to load.', 'error');
+      return;
+    }
+    const idx = Math.max(0, Math.floor(Number(this.salsaRayIndexInput.value) || 0));
+    this.setBusy(true);
+    this.setSalsaStatus(`Extracting Ray #${idx} from local HDF5...`, 'loading');
+    try {
+      const payload = (await loadLocalTngSpectra({
+        path,
+        action: 'extract',
+        index: idx,
+      })) as TngSpectrumPayload;
+      this.setSalsaStatus(
+        `Loaded local SALSA Ray #${payload.ray_index ?? idx} (${payload.sim} ${payload.instrument})`,
+        'success',
+      );
+      await this.onLoadSalsaSpectrum?.({
+        mode: this.loadMode === 'cutout_and_spectra' ? 'cutout_and_spectra' : 'spectra_only',
+        payload,
+        sightlines: [],
+      });
+    } catch (err) {
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  private renderSalsaCachedList(): void {
+    const n = this.salsaCachedEntries.length;
+    this.salsaCachedCountEl.textContent = `${n} ${n === 1 ? 'cached ray' : 'cached rays'}`;
+    this.salsaCachedStripEl.innerHTML = '';
+    this.salsaCachedStripEl.hidden = n === 0;
+    if (n === 0) return;
+
+    const frag = document.createDocumentFragment();
+    for (const item of this.salsaCachedEntries.slice(0, 8)) {
+      const chip = document.createElement('div');
+      chip.className = 'tng-cached-chip';
+      chip.innerHTML = `
+        <div class="tng-cached-chip-meta">
+          <span class="tng-cached-sim">${escapeHtml(item.sim)}</span>
+          <span class="mono tng-cached-sub">${escapeHtml(item.instrument)} / ${escapeHtml(item.ion)} / Ray #${item.ray_index}</span>
+        </div>
+        <div class="tng-cached-chip-right">
+          <span class="mono tng-cached-size">${escapeHtml(formatBytes(item.size_bytes))}</span>
+          <button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-open-salsa-cached">Load</button>
+        </div>
+      `;
+      chip
+        .querySelector<HTMLButtonElement>('[data-action="tng-open-salsa-cached"]')
+        ?.addEventListener('click', () => {
+          uisfx.play('select');
+          this.simSelect.value = item.sim;
+          if (item.snap !== null) this.snapNumInput.value = String(item.snap);
+          this.salsaConfigSelect.value = item.config;
+          this.salsaInstrumentSelect.value = item.instrument;
+          this.salsaIonSelect.value = item.ion;
+          this.salsaPickModeSelect.value = 'index';
+          this.salsaRayIndexWrapEl.hidden = false;
+          this.salsaRayIndexInput.value = String(item.ray_index);
+          void this.handleLoadSalsaSpectrum();
+        });
+      frag.appendChild(chip);
+    }
+    this.salsaCachedStripEl.appendChild(frag);
   }
 }
