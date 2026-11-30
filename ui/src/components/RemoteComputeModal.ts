@@ -1179,9 +1179,10 @@ export class RemoteComputeModal {
         this.disconnectBtn.textContent = this.disconnecting ? 'Cancelling…' : `Cancel Job ${st.job_id}`;
       }
       this.connectBtn.textContent =
-        this.connecting && queued ? `${queued}…` : this.connecting ? 'Connecting & Forwarding…' : 'Connect & Forward';
+        queued ? `${queued}…` : this.connecting ? 'Connecting & Forwarding…' : 'Connect & Forward';
     }
-    this.connectBtn.disabled = this.connecting || this.disconnecting;
+    // Also after a page reload, while the server still waits on a queued job.
+    this.connectBtn.disabled = this.connecting || this.disconnecting || st?.state === 'connecting';
     this.probeBtn.disabled = this.probing;
     this.saveBtn.disabled = this.saving;
   }
