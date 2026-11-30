@@ -29,10 +29,10 @@ pub const MAX_MAP_PIX: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MapField {
     Cell(VolumeField),
-    /// Radial velocity about the snapshot centre [km/s], in the snapshot's own velocity frame
-    /// (no bulk halo velocity is subtracted).
+    /// Radial velocity about the snapshot centre [km/s], relative to the gas bulk velocity
+    /// (see [`gas_bulk_velocity`]).
     Vrad,
-    /// Line-of-sight velocity `v . los` [km/s].
+    /// Line-of-sight velocity `(v - v_bulk) . los` [km/s].
     VelLos,
     /// Weighted line-of-sight velocity dispersion [km/s].
     VelSigmaLos,
@@ -214,6 +214,61 @@ struct Grids {
     cells: usize,
 }
 
+/// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside).
+/// Loaders keep box-frame velocities, so kinematic maps subtract this to work in the halo frame.
+pub fn gas_bulk_velocity(snap: &GasSnapshot) -> [f64; 3] {
+    let c = snap.meta.center_kpc;
+    let r2_max = if snap.meta.rvir_kpc > 0.0 {
+        snap.meta.rvir_kpc.powi(2)
+    } else {
+        f64::INFINITY
+    };
+    let sum = |r2_max: f64| {
+        (0..snap.len())
+            .into_par_iter()
+            .fold(
+                || [0.0_f64; 4],
+                |mut a, i| {
+                    let m = snap.mass_msun[i] as f64;
+                    let (dx, dy, dz) = (
+                        snap.x_kpc[i] as f64 - c[0],
+                        snap.y_kpc[i] as f64 - c[1],
+                        snap.z_kpc[i] as f64 - c[2],
+                    );
+                    let v = [
+                        snap.vx_kms[i] as f64,
+                        snap.vy_kms[i] as f64,
+                        snap.vz_kms[i] as f64,
+                    ];
+                    if m > 0.0
+                        && m.is_finite()
+                        && v.iter().all(|x| x.is_finite())
+                        && dx * dx + dy * dy + dz * dz <= r2_max
+                    {
+                        for k in 0..3 {
+                            a[k] += m * v[k];
+                        }
+                        a[3] += m;
+                    }
+                    a
+                },
+            )
+            .reduce(
+                || [0.0; 4],
+                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
+            )
+    };
+    let mut a = sum(r2_max);
+    if a[3] <= 0.0 {
+        a = sum(f64::INFINITY);
+    }
+    if a[3] > 0.0 {
+        [a[0] / a[3], a[1] / a[3], a[2] / a[3]]
+    } else {
+        [0.0; 3]
+    }
+}
+
 /// Render one map. Errors describe invalid field/method combinations.
 pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap, String> {
     let t0 = Instant::now();
@@ -260,6 +315,12 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.meta.center_kpc;
     let z = snap.meta.redshift.max(0.0);
+    let ksz = field == MapField::Cell(VolumeField::Ksz);
+    let bulk = if ksz || matches!(field, MapField::Vrad | MapField::VelLos) {
+        gas_bulk_velocity(snap)
+    } else {
+        [0.0; 3]
+    };
     let init_a = match acc {
         Acc::Sum => 0.0,
         Acc::Max => f64::NEG_INFINITY,
@@ -298,11 +359,14 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
 
             let vol = cell_volume_kpc3(snap, i);
             let vel = [
-                snap.vx_kms[i] as f64,
-                snap.vy_kms[i] as f64,
-                snap.vz_kms[i] as f64,
+                snap.vx_kms[i] as f64 - bulk[0],
+                snap.vy_kms[i] as f64 - bulk[1],
+                snap.vz_kms[i] as f64 - bulk[2],
             ];
+            let v_los = vel[0] * los[0] + vel[1] * los[1] + vel[2] * los[2];
             let val = match field {
+                // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
+                _ if ksz => snap.electron_density(i) * v_los,
                 MapField::Cell(f) => evaluate_cell_linear_snapshot(f, snap, i, z),
                 MapField::Vrad => {
                     let r = (dx * dx + dy * dy + dz * dz).sqrt();
@@ -312,9 +376,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                         0.0
                     }
                 }
-                MapField::VelLos | MapField::VelSigmaLos => {
-                    vel[0] * los[0] + vel[1] * los[1] + vel[2] * los[2]
-                }
+                MapField::VelLos | MapField::VelSigmaLos => v_los,
             };
             let w = match req.weight {
                 MapWeight::Mass => {
@@ -733,6 +795,54 @@ mod tests {
         assert!((centre(&s) - 30.0).abs() < 1e-3, "sigma {}", centre(&s));
         let v = render_field_map(&snap, &req(&snap, "vel_los", MapMethod::Weighted)).unwrap();
         assert!(centre(&v).abs() < 1e-3);
+    }
+
+    #[test]
+    fn kinematic_maps_are_in_the_halo_frame() {
+        // radial outflow at 100 km/s, then the whole slab boosted by a uniform bulk velocity
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 1e5);
+        let boost = [300.0_f32, -200.0, 150.0];
+        for i in 0..snap.len() {
+            let r = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+            let rn = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+            snap.vx_kms[i] = 100.0 * r[0] / rn + boost[0];
+            snap.vy_kms[i] = 100.0 * r[1] / rn + boost[1];
+            snap.vz_kms[i] = 100.0 * r[2] / rn + boost[2];
+        }
+        let b = gas_bulk_velocity(&snap);
+        for k in 0..3 {
+            assert!((b[k] - boost[k] as f64).abs() < 1e-3, "bulk {b:?}");
+        }
+        let vr = render_field_map(&snap, &req(&snap, "vrad", MapMethod::Weighted)).unwrap();
+        for p in [(20, 20), (32, 32), (44, 40)] {
+            let v = vr.values[p.1 * 64 + p.0] as f64;
+            assert!((v - 100.0).abs() < 1e-2, "vrad {v} at {p:?}");
+        }
+        // outflow is symmetric about the midplane, so the face-on LOS mean vanishes
+        let vl = render_field_map(&snap, &req(&snap, "vel_los", MapMethod::Weighted)).unwrap();
+        assert!(centre(&vl).abs() < 1e-2, "vel_los {}", centre(&vl));
+    }
+
+    #[test]
+    fn ksz_follows_the_camera() {
+        // v_y = +50 for x > 0 and -50 for x < 0 (zero bulk); face-on LOS sees only +-30 km/s v_z
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 1e5);
+        for i in 0..snap.len() {
+            snap.vy_kms[i] = if snap.x_kpc[i] > 0.0 { 50.0 } else { -50.0 };
+        }
+        let mut r = req(&snap, "Ksz", MapMethod::Weighted);
+        r.camera = ProjectionCamera::from_view_name(&snap, "edge"); // los = -y, right = +x
+        let m = render_field_map(&snap, &r).unwrap();
+        let ne = 1.16e-3;
+        let at = |m: &FieldMap, x: usize| m.values[32 * 64 + x] as f64;
+        assert!(
+            (at(&m, 48) + ne * 50.0).abs() < 1e-6,
+            "right {}",
+            at(&m, 48)
+        );
+        assert!((at(&m, 16) - ne * 50.0).abs() < 1e-6, "left {}", at(&m, 16));
+        let f = render_field_map(&snap, &req(&snap, "Ksz", MapMethod::Weighted)).unwrap();
+        assert!(at(&f, 48).abs() < 1e-6, "face-on {}", at(&f, 48));
     }
 
     #[test]
