@@ -6527,7 +6527,9 @@ export class SpectraPane {
     if (this.telemetryPillEl) {
       const rActive =
         c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
-      this.telemetryPillEl.innerHTML = `<span>R ${formatCompactR(rActive)}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
+      const cosLsf = c.uvLsf && (c.bandFilter === 'ALL' || c.bandFilter === 'UV');
+      const rText = cosLsf ? (c.uvLsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R ${formatCompactR(rActive)}`;
+      this.telemetryPillEl.innerHTML = `<span>${rText}</span><span class="v-sep" aria-hidden="true"></span><span>S/N ${c.snr}</span>`;
     }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
