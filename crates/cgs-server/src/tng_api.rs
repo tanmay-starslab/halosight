@@ -2592,19 +2592,61 @@ pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
     }
 }
 
+/// Exact field-superset partial order for hydrodynamic cutout presets.
+///
+/// Field sets:
+/// - `fallback`: `gas=Coordinates,Masses,Density,InternalEnergy,Velocities` (+ basic stars) —
+///   omits `ElectronAbundance`, `GFM_Metallicity`, `StarFormationRate`, `MagneticField`,
+///   `NeutralHydrogenAbundance`, `GFM_Metals`, and `bhs`; never satisfies any named preset.
+/// - `cgm_minimal`: 8 core hydro/chemistry gas fields.
+/// - `gas_only`: `cgm_minimal` + `MagneticField`, `NeutralHydrogenAbundance`.
+/// - `mhd_metals`: `cgm_minimal` + `MagneticField`, `GFM_Metals` (lacks `NeutralHydrogenAbundance`).
+/// - `standard`: `gas_only` + stars + BHs (lacks `GFM_Metals`).
+/// - `full`: `gas=all`, `stars=all`, `bhs=all`, `dm=Coordinates,Velocities`.
+fn hydro_preset_satisfies(cached_preset: &str, requested_preset: &str) -> bool {
+    match requested_preset {
+        "cgm_minimal" => matches!(
+            cached_preset,
+            "cgm_minimal" | "mhd_metals" | "gas_only" | "standard" | "full"
+        ),
+        "gas_only" => matches!(cached_preset, "gas_only" | "standard" | "full"),
+        "mhd_metals" => matches!(cached_preset, "mhd_metals" | "full"),
+        "standard" => matches!(cached_preset, "standard" | "full"),
+        "full" => cached_preset == "full",
+        _ => false,
+    }
+}
+
 /// Determine whether an existing cached `cutout.hdf5` satisfies the user's requested
-/// `fields_preset`. Prevents returning a stale `gas_only` cache hit when `standard`
-/// or `full` (which require `PartType4` stars when `len_stars > 0`) is requested.
+/// `fields_preset`. Enforces the exact field-superset partial order across all presets,
+/// rejects degraded `fallback` cutouts, distinguishes `-Dark` `full` (`dm=all`) from
+/// `dark` (`dm=Coordinates,Velocities`), and prevents returning a stale cache hit missing
+/// `PartType4` stars when `len_stars > 0`.
 pub fn cache_satisfies_preset(
     sim_info: &TngSimulationInfo,
     requested_preset: &str,
     meta: Option<&TngSubhaloMeta>,
     hdf5_pt: Option<Hdf5PartTypes>,
 ) -> bool {
-    if sim_info.is_dark {
-        return true;
-    }
     let cached_preset = meta.and_then(|m| m.fields_preset.as_deref());
+
+    if sim_info.is_dark {
+        return match requested_preset {
+            // `-Dark` `full` requests `dm=all`, whereas default/standard requests `dm=Coordinates,Velocities`.
+            "full" => cached_preset == Some("full"),
+            "cgm_minimal" | "gas_only" | "mhd_metals" | "standard" | "dark" => matches!(
+                cached_preset,
+                None | Some("dark")
+                    | Some("cgm_minimal")
+                    | Some("gas_only")
+                    | Some("mhd_metals")
+                    | Some("standard")
+                    | Some("full")
+            ),
+            _ => false,
+        };
+    }
+
     let subhalo_has_zero_stars = meta.and_then(|m| m.len_stars) == Some(0);
     let cached_has_stars = hdf5_pt
         .map(|pt| pt.has_stars)
@@ -2613,35 +2655,30 @@ pub fn cache_satisfies_preset(
         .map(|pt| pt.has_dm)
         .or_else(|| meta.and_then(|m| m.has_dm));
 
+    if let Some(cached) = cached_preset {
+        if !hydro_preset_satisfies(cached, requested_preset) {
+            return false;
+        }
+        if matches!(requested_preset, "standard" | "full")
+            && !subhalo_has_zero_stars
+            && cached_has_stars == Some(false)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    // Legacy cache entries without `fields_preset` recorded in `meta.json`.
     match requested_preset {
         "cgm_minimal" | "gas_only" => true,
-        "mhd_metals" => cached_preset != Some("cgm_minimal"),
-        "standard" => {
-            if matches!(
-                cached_preset,
-                Some("gas_only") | Some("cgm_minimal") | Some("mhd_metals")
-            ) {
-                return false;
-            }
-            if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
-                return false;
-            }
-            true
-        }
+        // Legacy `gas_only`/`standard` cutouts lacked `GFM_Metals`; only `full` (`has_dm`) had `gas=all`.
+        "mhd_metals" => cached_has_dm == Some(true),
+        "standard" => !(!subhalo_has_zero_stars && cached_has_stars == Some(false)),
         "full" => {
-            if matches!(
-                cached_preset,
-                Some("gas_only") | Some("cgm_minimal") | Some("mhd_metals") | Some("standard")
-            ) {
-                return false;
-            }
             if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
                 return false;
             }
-            if cached_preset.is_none() && cached_has_dm == Some(false) {
-                return false;
-            }
-            true
+            cached_has_dm != Some(false)
         }
         _ => false,
     }
@@ -3878,6 +3915,7 @@ async fn fetch_single_cutout_inner(
         sim_info.name
     );
 
+    let mut used_fallback = false;
     let resp = match tng_get_with_retry(
         &dl_client,
         &cutout_url,
@@ -3920,7 +3958,10 @@ async fn fetch_single_cutout_inner(
             )
             .await
             {
-                Ok(r) => r,
+                Ok(r) => {
+                    used_fallback = true;
+                    r
+                }
                 Err(UpstreamFailure::AuthError {
                     status: StatusCode::FORBIDDEN,
                     host,
@@ -3967,11 +4008,18 @@ async fn fetch_single_cutout_inner(
     })
     .await
     .unwrap_or((None, None));
-    meta.fields_preset = Some(if sim_info.is_dark && preset_name == "standard" {
-        "dark".to_string()
+    let persisted_preset = if used_fallback {
+        "fallback"
+    } else if sim_info.is_dark {
+        if preset_name == "full" {
+            "full"
+        } else {
+            "dark"
+        }
     } else {
-        preset_name.to_string()
-    });
+        preset_name
+    };
+    meta.fields_preset = Some(persisted_preset.to_string());
     meta.sha256_short = sha256_short;
     if let Some(pt) = hdf5_pt {
         meta.has_stars = Some(pt.has_stars);
@@ -3980,15 +4028,16 @@ async fn fetch_single_cutout_inner(
     } else {
         meta.has_stars = Some(
             !sim_info.is_dark
-                && matches!(preset_name, "standard" | "full")
+                && (used_fallback || matches!(preset_name, "standard" | "full"))
                 && meta.len_stars != Some(0),
         );
         meta.has_bhs = Some(
             !sim_info.is_dark
+                && !used_fallback
                 && matches!(preset_name, "standard" | "full")
                 && meta.len_bhs != Some(0),
         );
-        meta.has_dm = Some(sim_info.is_dark || preset_name == "full");
+        meta.has_dm = Some(sim_info.is_dark || (!used_fallback && preset_name == "full"));
     }
 
     if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
@@ -4003,7 +4052,9 @@ async fn fetch_single_cutout_inner(
         sim = sim_info.name,
         snap,
         subhalo_id,
-        preset = preset_name,
+        requested_preset = preset_name,
+        persisted_preset,
+        used_fallback,
         bytes,
         cached = false,
         elapsed_ms,
@@ -4015,7 +4066,7 @@ async fn fetch_single_cutout_inner(
         sim: sim_info.name.to_string(),
         snap,
         subhalo_id,
-        fields_preset: preset_name.to_string(),
+        fields_preset: persisted_preset.to_string(),
         cutout_path: cutout_path.to_string_lossy().into_owned(),
         meta,
         cached: false,
@@ -6440,6 +6491,287 @@ mod tests {
         assert!(del.deleted);
         assert!(del.freed_bytes >= 112);
         assert_eq!(del.remaining_count, 1);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn cache_satisfies_preset_enforces_exact_field_superset_matrix() {
+        let hydro = validate_sim("TNG50-1").unwrap();
+        let dark = validate_sim("TNG50-1-Dark").unwrap();
+
+        let make_meta = |preset: Option<&str>, len_stars: Option<u64>, has_stars: Option<bool>, has_dm: Option<bool>| {
+            let mut m = parse_subhalo_meta("TNG50-1", 99, 42, &serde_json::json!({}));
+            m.fields_preset = preset.map(str::to_string);
+            m.len_stars = len_stars;
+            m.has_stars = has_stars;
+            m.has_dm = has_dm;
+            m
+        };
+
+        // Full 6x5 hydro transition matrix: (cached_preset, requested_preset) -> expected
+        let requested_all = ["cgm_minimal", "gas_only", "mhd_metals", "standard", "full"];
+        let matrix: &[(&str, [bool; 5])] = &[
+            //                 cgm_min, gas_only, mhd_met, standard, full
+            ("fallback",      [false,   false,    false,   false,    false]),
+            ("cgm_minimal",   [true,    false,    false,   false,    false]),
+            ("gas_only",      [true,    true,     false,   false,    false]),
+            ("mhd_metals",    [true,    false,    true,    false,    false]),
+            ("standard",      [true,    true,     false,   true,     false]),
+            ("full",          [true,    true,     true,    true,     true]),
+        ];
+
+        for &(cached, expected_row) in matrix {
+            let has_stars = Some(matches!(cached, "standard" | "full"));
+            let has_dm = Some(cached == "full");
+            let meta = make_meta(Some(cached), Some(500), has_stars, has_dm);
+            for (i, &req) in requested_all.iter().enumerate() {
+                let got = cache_satisfies_preset(hydro, req, Some(&meta), None);
+                assert_eq!(
+                    got, expected_row[i],
+                    "hydro matrix mismatch for cached={cached:?} -> requested={req:?}"
+                );
+            }
+        }
+
+        // Star guard on standard/full when len_stars > 0 vs len_stars == 0
+        let std_missing_stars = make_meta(Some("standard"), Some(100), Some(false), Some(false));
+        assert!(!cache_satisfies_preset(hydro, "standard", Some(&std_missing_stars), None));
+        let std_zero_stars = make_meta(Some("standard"), Some(0), Some(false), Some(false));
+        assert!(cache_satisfies_preset(hydro, "standard", Some(&std_zero_stars), None));
+
+        // Legacy entries with fields_preset == None
+        let legacy_no_dm = make_meta(None, Some(100), Some(true), Some(false));
+        assert!(cache_satisfies_preset(hydro, "cgm_minimal", Some(&legacy_no_dm), None));
+        assert!(cache_satisfies_preset(hydro, "gas_only", Some(&legacy_no_dm), None));
+        assert!(
+            !cache_satisfies_preset(hydro, "mhd_metals", Some(&legacy_no_dm), None),
+            "Legacy non-full cache without GFM_Metals must not satisfy mhd_metals"
+        );
+        assert!(cache_satisfies_preset(hydro, "standard", Some(&legacy_no_dm), None));
+        assert!(!cache_satisfies_preset(hydro, "full", Some(&legacy_no_dm), None));
+
+        let legacy_full = make_meta(None, Some(100), Some(true), Some(true));
+        assert!(cache_satisfies_preset(hydro, "mhd_metals", Some(&legacy_full), None));
+        assert!(cache_satisfies_preset(hydro, "full", Some(&legacy_full), None));
+
+        // -Dark simulation matrix: `full` (`dm=all`) strictly requires cached `full`
+        let dark_default = make_meta(Some("dark"), Some(0), Some(false), Some(true));
+        assert!(cache_satisfies_preset(dark, "standard", Some(&dark_default), None));
+        assert!(cache_satisfies_preset(dark, "cgm_minimal", Some(&dark_default), None));
+        assert!(
+            !cache_satisfies_preset(dark, "full", Some(&dark_default), None),
+            "-Dark cached `dark` (dm=Coordinates,Velocities) must NOT satisfy `full` (dm=all)"
+        );
+
+        let dark_full = make_meta(Some("full"), Some(0), Some(false), Some(true));
+        assert!(cache_satisfies_preset(dark, "standard", Some(&dark_full), None));
+        assert!(cache_satisfies_preset(dark, "full", Some(&dark_full), None));
+
+        let dark_fallback = make_meta(Some("fallback"), Some(0), Some(false), Some(true));
+        assert!(!cache_satisfies_preset(dark, "standard", Some(&dark_fallback), None));
+        assert!(!cache_satisfies_preset(dark, "full", Some(&dark_fallback), None));
+
+        let dark_legacy = make_meta(None, Some(0), Some(false), Some(true));
+        assert!(cache_satisfies_preset(dark, "standard", Some(&dark_legacy), None));
+        assert!(!cache_satisfies_preset(dark, "full", Some(&dark_legacy), None));
+    }
+
+    #[tokio::test]
+    async fn fallback_cutout_does_not_poison_meta_json_and_preset_cache_validates_fields() {
+        let valid_key = "issue445_fallback_poison_key";
+        let fail_first_standard = Arc::new(AtomicUsize::new(1));
+        let cutout_hits = Arc::new(AtomicUsize::new(0));
+        let fail_clone = Arc::clone(&fail_first_standard);
+        let hits_clone = Arc::clone(&cutout_hits);
+
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(
+                    |AxumPath((sim, _snap, id)): AxumPath<(String, u32, u64)>| async move {
+                        let is_dark = sim.ends_with("-Dark");
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "id": id,
+                                "len_gas": if is_dark { 0 } else { 5000 },
+                                "len_stars": if is_dark { 0 } else { 1000 },
+                                "len_bhs": if is_dark { 0 } else { 1 },
+                                "len_dm": 10000
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(
+                    move |AxumPath((sim, _snap, _id)): AxumPath<(String, u32, u64)>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let fail_flag = Arc::clone(&fail_clone);
+                        let hits = Arc::clone(&hits_clone);
+                        async move {
+                            // First standard request triggers a retryable field error -> forces fallback retry
+                            if !sim.ends_with("-Dark")
+                                && q.get("gas").is_some_and(|g| g.contains("MagneticField"))
+                                && fail_flag.swap(0, AtomicOrdering::SeqCst) == 1
+                            {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "detail": "Field MagneticField not available in mini-snapshot"
+                                    })),
+                                )
+                                    .into_response();
+                            }
+
+                            hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            let mut payload = b"\x89HDF\r\n\x1a\n\x02________Header__".to_vec();
+                            if sim.ends_with("-Dark") {
+                                payload.extend_from_slice(b"PartType1__");
+                                if q.get("dm").map(String::as_str) == Some("all") {
+                                    payload.extend_from_slice(b"DM_ALL__");
+                                }
+                            } else {
+                                payload.extend_from_slice(b"PartType0__");
+                                if q.contains_key("stars") {
+                                    payload.extend_from_slice(b"PartType4__");
+                                }
+                                if q.contains_key("bhs") {
+                                    payload.extend_from_slice(b"PartType5__");
+                                }
+                                if q.contains_key("dm") {
+                                    payload.extend_from_slice(b"PartType1__");
+                                }
+                            }
+                            payload.resize(128, b'_');
+                            (StatusCode::OK, payload).into_response()
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("issue445-preset-cache");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        let fetch = |sim: &'static str, preset: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/tng/fetch-cutout")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "sim": sim,
+                                    "snap": 99,
+                                    "subhalo_id": 44500,
+                                    "fields_preset": preset
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_slice::<TngFetchCutoutResponse>(
+                    &resp.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        // 1. Request standard -> 400 triggers fallback -> MUST persist "fallback" in meta.json (not "standard")
+        let r1 = fetch("TNG50-1", "standard").await;
+        assert!(!r1.cached);
+        assert_eq!(r1.fields_preset, "fallback");
+        assert_eq!(r1.meta.fields_preset.as_deref(), Some("fallback"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 1);
+
+        let meta_disk_bytes =
+            std::fs::read(subhalo_cache_dir(&cache_dir, "TNG50-1", 99, 44500).join("meta.json"))
+                .unwrap();
+        let meta_disk: TngSubhaloMeta = serde_json::from_slice(&meta_disk_bytes).unwrap();
+        assert_eq!(
+            meta_disk.fields_preset.as_deref(),
+            Some("fallback"),
+            "meta.json on disk must record 'fallback', never the unfulfilled 'standard' preset"
+        );
+
+        // 2. Subsequent cgm_minimal request MUST NOT hit the degraded fallback cache
+        let r2 = fetch("TNG50-1", "cgm_minimal").await;
+        assert!(!r2.cached, "Fallback cutout must NOT satisfy cgm_minimal");
+        assert_eq!(r2.meta.fields_preset.as_deref(), Some("cgm_minimal"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // 3. Cached cgm_minimal MUST NOT satisfy gas_only (missing MagneticField, NeutralHydrogenAbundance)
+        let r3 = fetch("TNG50-1", "gas_only").await;
+        assert!(!r3.cached, "cgm_minimal cutout must NOT satisfy gas_only");
+        assert_eq!(r3.meta.fields_preset.as_deref(), Some("gas_only"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 3);
+
+        // 4. Cached gas_only MUST NOT satisfy mhd_metals (missing GFM_Metals)
+        let r4 = fetch("TNG50-1", "mhd_metals").await;
+        assert!(!r4.cached, "gas_only cutout must NOT satisfy mhd_metals");
+        assert_eq!(r4.meta.fields_preset.as_deref(), Some("mhd_metals"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 4);
+
+        // 5. Cached mhd_metals MUST satisfy cgm_minimal (cache HIT!)
+        let r5 = fetch("TNG50-1", "cgm_minimal").await;
+        assert!(r5.cached, "mhd_metals cutout MUST satisfy cgm_minimal");
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 4);
+
+        // 6. Cached mhd_metals MUST NOT satisfy standard (missing NeutralHydrogenAbundance, stars, bhs)
+        let r6 = fetch("TNG50-1", "standard").await;
+        assert!(!r6.cached, "mhd_metals cutout must NOT satisfy standard");
+        assert_eq!(r6.meta.fields_preset.as_deref(), Some("standard"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 5);
+
+        // 7. Cached standard MUST NOT satisfy mhd_metals (standard lacks GFM_Metals)
+        let r7 = fetch("TNG50-1", "mhd_metals").await;
+        assert!(!r7.cached, "standard cutout must NOT satisfy mhd_metals");
+        assert_eq!(r7.meta.fields_preset.as_deref(), Some("mhd_metals"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 6);
+
+        // 8. -Dark simulation: standard caches "dark", does NOT satisfy "full" (dm=all)
+        let d1 = fetch("TNG50-1-Dark", "standard").await;
+        assert!(!d1.cached);
+        assert_eq!(d1.fields_preset, "dark");
+        assert_eq!(d1.meta.fields_preset.as_deref(), Some("dark"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 7);
+
+        let d2 = fetch("TNG50-1-Dark", "standard").await;
+        assert!(d2.cached);
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 7);
+
+        let d3 = fetch("TNG50-1-Dark", "full").await;
+        assert!(!d3.cached, "-Dark cached 'dark' must NOT satisfy 'full' (dm=all)");
+        assert_eq!(d3.fields_preset, "full");
+        assert_eq!(d3.meta.fields_preset.as_deref(), Some("full"));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 8);
+
+        let d4 = fetch("TNG50-1-Dark", "full").await;
+        assert!(d4.cached);
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 8);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
