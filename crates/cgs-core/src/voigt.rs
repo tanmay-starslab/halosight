@@ -820,8 +820,7 @@ pub fn convolve_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec<f64>
     convolve_lsf_direct(flux, sigma_pix)
 }
 
-fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
-    let n = flux.len();
+fn build_gaussian_lsf_kernel(n: usize, sigma_pix: f64) -> (Vec<f64>, usize) {
     let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, n / 2);
     let mut kernel = Vec::with_capacity(2 * radius + 1);
     let mut ksum = 0.0;
@@ -831,19 +830,58 @@ fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
         kernel.push(w);
         ksum += w;
     }
+    let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
-        *w /= ksum;
+        *w *= inv_ksum;
     }
+    (kernel, radius)
+}
 
-    let mut out = vec![0.0_f64; n];
-    for (i, slot) in out.iter_mut().enumerate() {
+fn convolve_lsf_with_kernel_into(flux: &[f64], kernel: &[f64], radius: usize, out: &mut [f64]) {
+    let n = flux.len();
+    debug_assert_eq!(out.len(), n);
+    debug_assert_eq!(kernel.len(), 2 * radius + 1);
+    let left_end = radius.min(n);
+    let right_start = n.saturating_sub(radius).max(left_end);
+    let max_idx = (n - 1) as isize;
+    let r_isize = radius as isize;
+
+    // Left boundary (clamped)
+    for i in 0..left_end {
         let mut acc = 0.0;
         for (j, &w) in kernel.iter().enumerate() {
-            let idx = (i as isize + j as isize - radius as isize).clamp(0, (n - 1) as isize) as usize;
+            let idx = (i as isize + j as isize - r_isize).clamp(0, max_idx) as usize;
             acc += flux[idx] * w;
         }
-        *slot = acc;
+        out[i] = acc;
     }
+
+    // Interior: branchless contiguous dot product (autovectorizes cleanly)
+    for i in left_end..right_start {
+        let src = &flux[(i - radius)..=(i + radius)];
+        let mut acc = 0.0;
+        for (&f, &w) in src.iter().zip(kernel.iter()) {
+            acc += f * w;
+        }
+        out[i] = acc;
+    }
+
+    // Right boundary (clamped)
+    for i in right_start..n {
+        let mut acc = 0.0;
+        for (j, &w) in kernel.iter().enumerate() {
+            let idx = (i as isize + j as isize - r_isize).clamp(0, max_idx) as usize;
+            acc += flux[idx] * w;
+        }
+        out[i] = acc;
+    }
+}
+
+fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
+    let n = flux.len();
+    let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma_pix);
+    let mut out = vec![0.0_f64; n];
+    convolve_lsf_with_kernel_into(flux, &kernel, radius, &mut out);
     out
 }
 
@@ -893,7 +931,35 @@ fn compute_kinematics(v: &[f64], tau: &[f64]) -> (f64, f64) {
     (v_cen, (v95 - v05).max(0.0))
 }
 
+/// Evaluate a single Voigt component's optical depth profile into `out_tau` using reusable scratch buffers.
+#[inline]
+fn eval_component_tau_into(
+    gamma_s: f64,
+    lambda_cm: f64,
+    coeff_tau: f64,
+    v_grid: &[f64],
+    comp: &VoigtComponent,
+    u_buf: &mut [f64],
+    h_buf: &mut [f64],
+    out_tau: &mut [f64],
+) {
+    let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.0));
+    let b_kms = comp.b_kms.clamp(2.0, 300.0);
+    let b_cms = b_kms * 1e5;
+    let inv_b_kms = 1.0 / b_kms;
+    let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+    let tau_0 = coeff_tau * n_col / b_cms;
+    for (u, &v) in u_buf.iter_mut().zip(v_grid.iter()) {
+        *u = (v - comp.v_center_kms) * inv_b_kms;
+    }
+    voigt_profile_slice(u_buf, a_damp, h_buf);
+    for (t, &h) in out_tau.iter_mut().zip(h_buf.iter()) {
+        *t = tau_0 * h;
+    }
+}
+
 /// Evaluate a multi-component Voigt model flux (optionally convolved with LSF).
+#[cfg_attr(not(test), allow(dead_code))]
 fn eval_voigt_model(
     ion: IonId,
     v_grid: &[f64],
@@ -906,20 +972,21 @@ fn eval_voigt_model(
     let mut tau = vec![0.0_f64; v_grid.len()];
     let mut u_buf = vec![0.0_f64; v_grid.len()];
     let mut h_buf = vec![0.0_f64; v_grid.len()];
+    let mut comp_tau = vec![0.0_f64; v_grid.len()];
 
     for comp in components {
-        let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.0));
-        let b_kms = comp.b_kms.clamp(2.0, 300.0);
-        let b_cms = b_kms * 1e5;
-        let inv_b_kms = 1.0 / b_kms;
-        let a_damp = (spec.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
-        let tau_0 = coeff_tau * n_col / b_cms;
-        for (p, &v) in v_grid.iter().enumerate() {
-            u_buf[p] = (v - comp.v_center_kms) * inv_b_kms;
-        }
-        voigt_profile_slice(&u_buf, a_damp, &mut h_buf);
-        for p in 0..v_grid.len() {
-            tau[p] += tau_0 * h_buf[p];
+        eval_component_tau_into(
+            spec.gamma_s,
+            lambda_cm,
+            coeff_tau,
+            v_grid,
+            comp,
+            &mut u_buf,
+            &mut h_buf,
+            &mut comp_tau,
+        );
+        for (t, &ct) in tau.iter_mut().zip(comp_tau.iter()) {
+            *t += ct;
         }
     }
     let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
@@ -1013,20 +1080,112 @@ pub fn fit_voigt_components(
         };
     }
 
-    let chi2_fn = |comps: &[VoigtComponent]| -> (f64, Vec<f64>) {
-        let model = eval_voigt_model(ion, v_grid, comps, resolving_power);
-        let mut c2 = 0.0;
-        for i in 0..n {
-            let err = flux_err[i].max(0.005);
-            let r = (flux_obs[i] - model[i]) / err;
-            c2 += r * r;
+    // Precompute Gaussian LSF convolution plan once for the entire coordinate refinement loop.
+    enum LsfPlan {
+        None,
+        Direct { kernel: Vec<f64>, radius: usize },
+        Coarse { dv: f64, resolving_power: f64 },
+    }
+    let lsf_plan = if let Some(r) = resolving_power {
+        if r > 10.0 && n >= 3 {
+            let dv = (v_grid[1] - v_grid[0]).abs();
+            if dv > 0.0 {
+                let sigma_pix = (C_KMS / r / 2.354_820_045) / dv;
+                if sigma_pix < 0.15 {
+                    LsfPlan::None
+                } else if sigma_pix > MAX_LSF_PIXELS_PER_SIGMA {
+                    LsfPlan::Coarse {
+                        dv,
+                        resolving_power: r,
+                    }
+                } else {
+                    let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma_pix);
+                    LsfPlan::Direct { kernel, radius }
+                }
+            } else {
+                LsfPlan::None
+            }
+        } else {
+            LsfPlan::None
         }
-        (c2, model)
+    } else {
+        LsfPlan::None
     };
 
-    // 2. Fast multi-scale coordinate pattern refinement (6 sweeps, shrinking steps)
-    let (mut best_chi2, mut best_model) = chi2_fn(&components);
+    // Pre-allocate reusable scratch buffers and per-component optical depth cache so the
+    // coordinate-refinement loop performs zero per-trial heap allocations and only recomputes
+    // the single component being perturbed (and rescales linearly for log10_N trials).
+    let mut u_buf = vec![0.0_f64; n];
+    let mut h_buf = vec![0.0_f64; n];
+    let mut other_tau = vec![0.0_f64; n];
+    let mut cand_tau = vec![0.0_f64; n];
+    let mut flux_buf = vec![0.0_f64; n];
+    let mut model_buf = vec![0.0_f64; n];
+    let inv_err: Vec<f64> = flux_err.iter().map(|&e| 1.0 / e.max(0.005)).collect();
+
+    let mut comp_taus: Vec<Vec<f64>> = components
+        .iter()
+        .map(|comp| {
+            let mut ct = vec![0.0_f64; n];
+            eval_component_tau_into(
+                spec.gamma_s,
+                lambda_cm,
+                coeff_tau,
+                v_grid,
+                comp,
+                &mut u_buf,
+                &mut h_buf,
+                &mut ct,
+            );
+            ct
+        })
+        .collect();
+
+    let eval_flux_and_chi2 = |flux_buf: &[f64], model_buf: &mut [f64]| -> f64 {
+        match &lsf_plan {
+            LsfPlan::None => model_buf.copy_from_slice(flux_buf),
+            LsfPlan::Direct { kernel, radius } => {
+                convolve_lsf_with_kernel_into(flux_buf, kernel, *radius, model_buf);
+            }
+            LsfPlan::Coarse {
+                dv,
+                resolving_power,
+            } => {
+                let conv = convolve_lsf(flux_buf, *dv, *resolving_power);
+                model_buf.copy_from_slice(&conv);
+            }
+        }
+        let mut c2 = 0.0;
+        for i in 0..n {
+            let r = (flux_obs[i] - model_buf[i]) * inv_err[i];
+            c2 += r * r;
+        }
+        c2
+    };
+
+    // Initial total optical depth, model flux, and chi^2
+    for p in 0..n {
+        let mut t = 0.0;
+        for ct in &comp_taus {
+            t += ct[p];
+        }
+        flux_buf[p] = (-t.min(500.0)).exp();
+    }
+    let mut best_model = vec![0.0_f64; n];
+    let mut best_chi2 = eval_flux_and_chi2(&flux_buf, &mut best_model);
+
+    // 2. Fast multi-scale coordinate pattern refinement (5 sweeps, shrinking steps)
     let step_scales = [1.0, 0.5, 0.25, 0.12, 0.05];
+    let v_lo = v_grid
+        .first()
+        .copied()
+        .unwrap_or(0.0)
+        .min(v_grid.last().copied().unwrap_or(0.0));
+    let v_hi = v_grid
+        .first()
+        .copied()
+        .unwrap_or(0.0)
+        .max(v_grid.last().copied().unwrap_or(0.0));
 
     for &scale in &step_scales {
         let dn = 0.35 * scale;
@@ -1034,48 +1193,96 @@ pub fn fit_voigt_components(
         let dv_step = 12.0 * scale;
 
         for k in 0..components.len() {
-            // Refine log10_N
-            for dir in [-1.0, 1.0] {
-                let orig = components[k].log10_n_cm2;
-                components[k].log10_n_cm2 = (orig + dir * dn).clamp(9.0, 21.5);
-                let (c2, m) = chi2_fn(&components);
-                if c2 < best_chi2 {
-                    best_chi2 = c2;
-                    best_model = m;
-                } else {
-                    components[k].log10_n_cm2 = orig;
+            // Sum all other components' optical depths once for component k
+            other_tau.fill(0.0);
+            for (m, ct) in comp_taus.iter().enumerate() {
+                if m != k {
+                    for (o, &c) in other_tau.iter_mut().zip(ct.iter()) {
+                        *o += c;
+                    }
                 }
             }
-            // Refine b_kms
+
+            // Refine log10_N: tau scales linearly with N, so no Voigt re-evaluation is needed
             for dir in [-1.0, 1.0] {
-                let orig = components[k].b_kms;
-                components[k].b_kms = (orig + dir * db).clamp(3.0, 220.0);
-                let (c2, m) = chi2_fn(&components);
+                let orig = components[k].log10_n_cm2;
+                let cand = (orig + dir * dn).clamp(9.0, 21.5);
+                if (cand - orig).abs() == 0.0 {
+                    continue;
+                }
+                let n_scale = 10.0_f64.powf(cand) / 10.0_f64.powf(orig);
+                let ct_k = &comp_taus[k];
+                for p in 0..n {
+                    flux_buf[p] = (-(other_tau[p] + ct_k[p] * n_scale).min(500.0)).exp();
+                }
+                let c2 = eval_flux_and_chi2(&flux_buf, &mut model_buf);
                 if c2 < best_chi2 {
                     best_chi2 = c2;
-                    best_model = m;
+                    components[k].log10_n_cm2 = cand;
+                    for v in &mut comp_taus[k] {
+                        *v *= n_scale;
+                    }
+                    std::mem::swap(&mut best_model, &mut model_buf);
+                }
+            }
+
+            // Refine b_kms: re-evaluate only component k
+            for dir in [-1.0, 1.0] {
+                let orig = components[k].b_kms;
+                let cand = (orig + dir * db).clamp(3.0, 220.0);
+                if (cand - orig).abs() == 0.0 {
+                    continue;
+                }
+                components[k].b_kms = cand;
+                eval_component_tau_into(
+                    spec.gamma_s,
+                    lambda_cm,
+                    coeff_tau,
+                    v_grid,
+                    &components[k],
+                    &mut u_buf,
+                    &mut h_buf,
+                    &mut cand_tau,
+                );
+                for p in 0..n {
+                    flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
+                }
+                let c2 = eval_flux_and_chi2(&flux_buf, &mut model_buf);
+                if c2 < best_chi2 {
+                    best_chi2 = c2;
+                    std::mem::swap(&mut comp_taus[k], &mut cand_tau);
+                    std::mem::swap(&mut best_model, &mut model_buf);
                 } else {
                     components[k].b_kms = orig;
                 }
             }
-            // Refine v_center_kms
-            let v_lo = v_grid
-                .first()
-                .copied()
-                .unwrap_or(0.0)
-                .min(v_grid.last().copied().unwrap_or(0.0));
-            let v_hi = v_grid
-                .first()
-                .copied()
-                .unwrap_or(0.0)
-                .max(v_grid.last().copied().unwrap_or(0.0));
+
+            // Refine v_center_kms: re-evaluate only component k
             for dir in [-1.0, 1.0] {
                 let orig = components[k].v_center_kms;
-                components[k].v_center_kms = (orig + dir * dv_step).clamp(v_lo, v_hi);
-                let (c2, m) = chi2_fn(&components);
+                let cand = (orig + dir * dv_step).clamp(v_lo, v_hi);
+                if (cand - orig).abs() == 0.0 {
+                    continue;
+                }
+                components[k].v_center_kms = cand;
+                eval_component_tau_into(
+                    spec.gamma_s,
+                    lambda_cm,
+                    coeff_tau,
+                    v_grid,
+                    &components[k],
+                    &mut u_buf,
+                    &mut h_buf,
+                    &mut cand_tau,
+                );
+                for p in 0..n {
+                    flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
+                }
+                let c2 = eval_flux_and_chi2(&flux_buf, &mut model_buf);
                 if c2 < best_chi2 {
                     best_chi2 = c2;
-                    best_model = m;
+                    std::mem::swap(&mut comp_taus[k], &mut cand_tau);
+                    std::mem::swap(&mut best_model, &mut model_buf);
                 } else {
                     components[k].v_center_kms = orig;
                 }
@@ -1853,6 +2060,88 @@ mod tests {
                     assert!((a - b).abs() < 1e-12, "{key} drifted from UI fixture: {a} vs {b}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_convolve_lsf_direct_matches_clamped_reference_within_1e15() {
+        for &(n, sigma) in &[(4usize, 1.5_f64), (5, 2.0), (17, 1.2), (128, 3.7), (257, 8.5)] {
+            let flux: Vec<f64> = (0..n)
+                .map(|i| 1.0 - 0.7 * (0.17 * i as f64).sin().powi(2))
+                .collect();
+            let (kernel, radius) = build_gaussian_lsf_kernel(n, sigma);
+            let mut fast = vec![0.0_f64; n];
+            convolve_lsf_with_kernel_into(&flux, &kernel, radius, &mut fast);
+
+            // Reference clamped convolution
+            let mut max_diff = 0.0_f64;
+            for i in 0..n {
+                let mut ref_acc = 0.0;
+                for (j, &w) in kernel.iter().enumerate() {
+                    let idx =
+                        (i as isize + j as isize - radius as isize).clamp(0, (n - 1) as isize)
+                            as usize;
+                    ref_acc += flux[idx] * w;
+                }
+                max_diff = max_diff.max((fast[i] - ref_acc).abs());
+            }
+            assert!(
+                max_diff < 1e-15,
+                "convolve_lsf_with_kernel_into(n={n}, sigma={sigma}) max_diff={max_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fit_voigt_cached_tau_matches_eval_voigt_model_within_1e12() {
+        let n = 401usize;
+        let v_grid: Vec<f64> = (0..n).map(|i| -400.0 + 2.0 * (i as f64)).collect();
+        let truth = vec![
+            VoigtComponent {
+                log10_n_cm2: 15.2,
+                b_kms: 24.0,
+                v_center_kms: -65.0,
+            },
+            VoigtComponent {
+                log10_n_cm2: 14.8,
+                b_kms: 16.0,
+                v_center_kms: 45.0,
+            },
+        ];
+        // Exercises LsfPlan::None, LsfPlan::Direct (R=20k), and LsfPlan::Coarse (R=1500, sigma_pix=42.5 > 32)
+        for r_opt in [None, Some(20_000.0), Some(1_500.0)] {
+            let flux_obs = eval_voigt_model(IonId::OVI, &v_grid, &truth, r_opt);
+            let flux_err = vec![0.02; n];
+            let fit = fit_voigt_components(IonId::OVI, &v_grid, &flux_obs, &flux_err, r_opt, 4);
+            assert!(!fit.components.is_empty());
+
+            let ref_model = eval_voigt_model(IonId::OVI, &v_grid, &fit.components, r_opt);
+            let mut max_diff = 0.0_f64;
+            for (&a, &b) in fit.model_flux.iter().zip(ref_model.iter()) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            assert!(
+                max_diff < 1e-12,
+                "fit_voigt_components(R={r_opt:?}) model_flux max_diff={max_diff:.3e} >= 1e-12"
+            );
+
+            let ref_chi2: f64 = flux_obs
+                .iter()
+                .zip(ref_model.iter())
+                .zip(flux_err.iter())
+                .map(|((&o, &m), &e)| {
+                    let r = (o - m) / e.max(0.005);
+                    r * r
+                })
+                .sum();
+            let dof = (n as isize - (3 * fit.components.len()) as isize).max(1) as f64;
+            let ref_red = ref_chi2 / dof;
+            assert!(
+                (fit.reduced_chi2 - ref_red).abs() < 1e-12,
+                "fit_voigt_components(R={r_opt:?}) reduced_chi2 mismatch: {} vs {}",
+                fit.reduced_chi2,
+                ref_red
+            );
         }
     }
 }
