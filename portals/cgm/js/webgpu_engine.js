@@ -103,7 +103,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
         // empty-space skipping: the 8^3-texel macrocell around p holds the dilated max (macroMax); if even that, rounded up
         // one code, adds no light, jump to the last sample before the ray leaves the cell (same sample grid)
         let c = clamp(vec3<i32>(floor(uvw * volDims / 8.0)), vec3<i32>(0), macDims - vec3<i32>(1));
-        if (textureLoad(macroTex, c, 0).r + 1.0 / 255.0 <= rawMin) {
+        let mMax = textureLoad(macroTex, c, 0).r;
+        if (mMax == 0.0 || mMax + 1.0 / 255.0 <= rawMin) {   // a max of 0 never passes raw > 0.002
           let lo = vec3<f32>(c) * 16.0 / volDims - 1.0;
           let hi = lo + 16.0 / volDims;
           let invD = 1.0 / select(rd, vec3<f32>(1e-6), abs(rd) < vec3<f32>(1e-6));
