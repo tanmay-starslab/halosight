@@ -66,7 +66,7 @@ describe('kinematics & observatory band calculations', () => {
   it('round-trips Doppler velocity and rest wavelength and resolves atomic lines', () => {
     const ovi = getIonAtomicLine('OVI 1032');
     assert.equal(ovi.id, 'OVI_1032');
-    assert.ok(Math.abs(ovi.lambda0A - 1031.93) < 1e-3);
+    assert.ok(Math.abs(ovi.lambda0A - 1031.9261) < 1e-6);
 
     const shifted = velocityToRestWavelength(150.0, ovi.lambda0A);
     const recovered = restWavelengthToVelocity(shifted, ovi.lambda0A);

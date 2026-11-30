@@ -248,6 +248,8 @@ pub struct IonSpec {
 
 /// Complete atomic and CIE/PIE table for all 16 ions (Morton 2003; Verner et al. 1996;
 /// Asplund et al. 2009; Gnat & Sternberg 2007; Oppenheimer & Schaye 2013).
+/// The lambda / f / Gamma columns must match the fitter's `voigt_fit::LINE_ID_CATALOG`
+/// (pinned by `test_ion_specs_match_line_id_catalog`).
 pub const ION_SPECS: [IonSpec; NUM_IONS] = [
     IonSpec {
         id: IonId::HI,
@@ -274,7 +276,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "OI 1302",
         lambda_a: 1302.1685,
         f_osc: 0.0480,
-        gamma_s: 3.41e8,
+        gamma_s: 5.65e8, // Morton (2003) Table 2 Gamma column (damping constant), not the single-branch A
         mass_amu: 15.9994,
         solar_abundance: 4.90e-4,
         scales_with_z: true,
@@ -386,7 +388,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         id: IonId::CIII,
         name: "CIII",
         label: "CIII 977",
-        lambda_a: 977.0200,
+        lambda_a: 977.0201,
         f_osc: 0.7570,
         gamma_s: 1.77e9,
         mass_amu: 12.0107,
@@ -405,7 +407,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         id: IonId::SiIV,
         name: "SiIV",
         label: "SiIV 1394",
-        lambda_a: 1393.7550,
+        lambda_a: 1393.7602, // Morton (2003); 1393.755 is the superseded Morton (1991) value
         f_osc: 0.5130,
         gamma_s: 8.80e8,
         mass_amu: 28.0855,
@@ -424,9 +426,9 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         id: IonId::CIV,
         name: "CIV",
         label: "CIV 1548",
-        lambda_a: 1548.1950,
+        lambda_a: 1548.2040, // Morton (2003); 1548.195 is the superseded Morton (1991) value
         f_osc: 0.1899,
-        gamma_s: 2.64e8,
+        gamma_s: 2.643e8,
         mass_amu: 12.0107,
         solar_abundance: 2.69e-4,
         scales_with_z: true,
@@ -464,7 +466,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "OVI 1032",
         lambda_a: 1031.9261,
         f_osc: 0.1325,
-        gamma_s: 4.15e8,
+        gamma_s: 4.149e8,
         mass_amu: 15.9994,
         solar_abundance: 4.90e-4,
         scales_with_z: true,
@@ -519,8 +521,12 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         id: IonId::OVIII,
         name: "OVIII",
         label: "OVIII 18.97",
-        lambda_a: 18.9671,
-        f_osc: 0.2770,
+        // Blended Ly-alpha doublet (18.9671 + 18.9725, f = 0.277 + 0.139; Verner et al. 1996),
+        // the same convention the fitter (LINE_ID_CATALOG) and UI use.
+        // shortcut: the components are 85 km/s apart, so the blend is exact only for optically
+        // thin lines at R <~ 1000; split into two lines for saturated or high-R O VIII.
+        lambda_a: 18.9689,
+        f_osc: 0.416,
         gamma_s: 2.57e12,
         mass_amu: 15.9994,
         solar_abundance: 4.90e-4,
@@ -1534,6 +1540,58 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Synthesis (ION_SPECS) and fitting (LINE_ID_CATALOG) must use one set of atomic data,
+    /// otherwise fitted centroids and columns carry systematic offsets. Values follow
+    /// Morton (2003, ApJS 149, 205), e.g. C IV 1548.2040 A and Si IV 1393.7602 A.
+    #[test]
+    fn test_ion_specs_match_line_id_catalog() {
+        let ids = [
+            (IonId::HI, "HI_1216"),
+            (IonId::OI, "OI_1302"),
+            (IonId::MgII, "MgII_2796"),
+            (IonId::FeII, "FeII_2600"),
+            (IonId::SiII, "SiII_1260"),
+            (IonId::CII, "CII_1335"),
+            (IonId::SiIII, "SiIII_1206"),
+            (IonId::CIII, "CIII_977"),
+            (IonId::SiIV, "SiIV_1394"),
+            (IonId::CIV, "CIV_1548"),
+            (IonId::NV, "NV_1239"),
+            (IonId::OVI, "OVI_1032"),
+            (IonId::NeVIII, "NeVIII_770"),
+            (IonId::OVII, "OVII_21.6"),
+            (IonId::OVIII, "OVIII_18.97"),
+            (IonId::FeXVII, "FeXVII_15.01"),
+        ];
+        assert_eq!(ids.len(), NUM_IONS);
+        let close = |a: f64, b: f64| ((a - b) / b).abs() < 1e-6;
+        for (ion, id) in ids {
+            let spec = ion.spec();
+            let line = crate::voigt_fit::lookup_line(id).expect(id);
+            assert_eq!(line.id, id);
+            let (s, l) = (
+                [spec.lambda_a, spec.f_osc, spec.gamma_s],
+                [line.lambda_rest_a, line.f_osc, line.gamma_s],
+            );
+            assert!((0..3).all(|k| close(s[k], l[k])), "{id}: {s:?} vs {l:?}");
+        }
+        // Literal pins for every value this table was moved to, so both tables cannot drift
+        // together. Morton (2003, ApJS 149, 205) Table 2:
+        assert_eq!(IonId::CIV.spec().lambda_a, 1548.2040);
+        assert_eq!(IonId::CIV.spec().gamma_s, 2.643e8);
+        assert_eq!(IonId::SiIV.spec().lambda_a, 1393.7602);
+        assert_eq!(IonId::CIII.spec().lambda_a, 977.0201);
+        assert_eq!(IonId::OVI.spec().gamma_s, 4.149e8);
+        assert_eq!(IonId::SiII.spec().f_osc, 1.18);
+        assert_eq!(IonId::SiIII.spec().f_osc, 1.63);
+        assert_eq!(IonId::OI.spec().f_osc, 0.0480);
+        assert_eq!(IonId::OI.spec().gamma_s, 5.65e8);
+        // O VIII Ly-alpha doublet blend, Verner, Verner & Ferland (1996, ADNDT 64, 1):
+        // 18.9671 A (f = 0.277) + 18.9725 A (f = 0.139); f-weighted centroid, summed f.
+        assert_eq!(IonId::OVIII.spec().lambda_a, 18.9689);
+        assert_eq!(IonId::OVIII.spec().f_osc, 0.416);
+    }
 
     #[test]
     fn test_cloudy_lut_dimensions() {

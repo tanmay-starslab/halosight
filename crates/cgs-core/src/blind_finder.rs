@@ -29,7 +29,7 @@
 
 use crate::kinematics::C_KMS;
 use crate::snapshot::SplitMix64;
-use crate::voigt::{apply_photon_noise, convolve_lsf};
+use crate::voigt::{apply_photon_noise, convolve_lsf, SQRT_PI_E2_OVER_MEC};
 use crate::voigt_fit::{
     evaluate_voigt_transition_flux, fit_voigt_lm, lookup_line, AtomicLineEntry,
     TransitionFitOutput, TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest,
@@ -1799,7 +1799,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
 
     let primary_entry = lookup_line(&resolved_ids[0]).unwrap_or(&LINE_ID_CATALOG[7]);
     let lambda_cm = primary_entry.lambda_rest_a * 1e-8;
-    let coeff_tau = 0.014_973_585_06 * primary_entry.f_osc * lambda_cm;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * primary_entry.f_osc * lambda_cm;
 
     // Seed k = 1 at deepest smoothed optical depth peak of primary transition
     let p_vel = &transitions[0].vel_kms;

@@ -25,7 +25,7 @@
 //!    - CSV, ApJ LaTeX, and ADS BibTeX exporters.
 
 use crate::snapshot::{GasSnapshot, SplitMix64};
-use crate::voigt::faddeeva_voigt_h;
+use crate::voigt::{faddeeva_voigt_h, SQRT_PI_E2_OVER_MEC};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
@@ -46,8 +46,6 @@ const H_PLANCK_CGS: f64 = 6.626_070_15e-27;
 const LYA_A21_S: f64 = 6.265e8;
 /// Ly$\alpha$ oscillator strength $f_{12}$.
 const LYA_F12: f64 = 0.4162;
-/// Classical $\sqrt{\pi} e^2 / (m_e c)$ [cm^2 Hz].
-const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_585_06;
 /// kpc to cm conversion.
 const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
 /// Default dust scattering albedo at 1216 A (Draine 2003 / SMC).
