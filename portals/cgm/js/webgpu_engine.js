@@ -624,12 +624,13 @@ export class WebGpuRaymarchEngine {
    */
   static async create(canvas, opts = {}) {
     if (!isWebGpuAvailable() || !canvas) return null;
+    let device = null;
     try {
       const adapter = await navigator.gpu.requestAdapter({
         powerPreference: opts.powerPreference || "high-performance",
       });
       if (!adapter) return null;
-      const device = await adapter.requestDevice();
+      device = await adapter.requestDevice();
       if (!device) return null;
       const context = canvas.getContext("webgpu");
       if (!context) {
@@ -649,19 +650,37 @@ export class WebGpuRaymarchEngine {
       const adapterName =
         (adapterInfo && (adapterInfo.description || adapterInfo.device || adapterInfo.vendor)) ||
         "WebGPU Compute Device";
-      return new WebGpuRaymarchEngine(canvas, device, context, format, adapterName);
+      return new WebGpuRaymarchEngine(canvas, device, context, format, adapterName, opts);
     } catch {
+      try { device?.destroy?.(); } catch {}
       return null;
     }
   }
 
-  constructor(canvas, device, context, canvasFormat, adapterName) {
+  constructor(canvas, device, context, canvasFormat, adapterName, opts = {}) {
     this.canvas = canvas;
     this.device = device;
     this.context = context;
     this.canvasFormat = canvasFormat;
     this.adapterName = adapterName;
     this.destroyed = false;
+    this.onDeviceLost = typeof opts?.onDeviceLost === "function" ? opts.onDeviceLost : null;
+
+    if (device && device.lost && typeof device.lost.then === "function") {
+      device.lost
+        .then((info) => {
+          if (this.destroyed) return;
+          this.destroy();
+          if (this.onDeviceLost) {
+            try {
+              this.onDeviceLost(info);
+            } catch {
+              // ignore callback errors during GPU device loss
+            }
+          }
+        })
+        .catch(() => {});
+    }
 
     this.width = Math.max(1, canvas.width || 640);
     this.height = Math.max(1, canvas.height || 480);
@@ -793,8 +812,10 @@ export class WebGpuRaymarchEngine {
   }
 
   _ensureHdrTexture(w, h) {
-    const nextW = Math.max(1, Math.floor(w));
-    const nextH = Math.max(1, Math.floor(h));
+    if (this.destroyed) return;
+    const maxDim = Math.max(1, Number(this.device?.limits?.maxTextureDimension2D) || 8192);
+    const nextW = Math.max(1, Math.min(maxDim, Math.floor(w)));
+    const nextH = Math.max(1, Math.min(maxDim, Math.floor(h)));
     if (this.hdrTexture && this.width === nextW && this.height === nextH) return;
     this.width = nextW;
     this.height = nextH;
@@ -815,6 +836,19 @@ export class WebGpuRaymarchEngine {
       ],
     });
     this._rebuildRayBindGroup();
+  }
+
+  resize(width, height) {
+    if (this.destroyed) return false;
+    const maxDim = Math.max(1, Number(this.device?.limits?.maxTextureDimension2D) || 8192);
+    const nextW = Math.max(1, Math.min(maxDim, Math.floor(Number(width) || this.width || 1)));
+    const nextH = Math.max(1, Math.min(maxDim, Math.floor(Number(height) || this.height || 1)));
+    if (this.canvas) {
+      if (this.canvas.width !== nextW) this.canvas.width = nextW;
+      if (this.canvas.height !== nextH) this.canvas.height = nextH;
+    }
+    this._ensureHdrTexture(nextW, nextH);
+    return true;
   }
 
   _createVolumeTexture(u8Data, nx, ny, nz) {
@@ -1025,10 +1059,12 @@ export class WebGpuRaymarchEngine {
 
     try {
       await this.histReadbackBuffer.mapAsync(GPUMapMode.READ);
+      if (this.destroyed) return this.histogram;
       const copy = new Uint32Array(this.histReadbackBuffer.getMappedRange().slice(0));
       this.histReadbackBuffer.unmap();
       this.histogram = copy;
     } catch {
+      if (this.destroyed) return this.histogram;
       // Fall back to CPU histogram if device lost during readback
       this.histogram = computeHistogramCpu(u8Data);
     }
@@ -1159,6 +1195,350 @@ export class WebGpuRaymarchEngine {
     try { this.histBuffer?.destroy(); } catch {}
     try { this.histReadbackBuffer?.destroy(); } catch {}
     try { this.histStagingBuffer?.destroy(); } catch {}
+    this.volTexture = null;
+    this.macroTexture = null;
+    this.svoAtlasTexture = null;
+    this.svoPageTableBuffer = null;
+    this.svoBrickMetaBuffer = null;
+    this.hdrTexture = null;
+    this.uniformBuffer = null;
+    this.lutBuffer = null;
+    this.histBuffer = null;
+    this.histReadbackBuffer = null;
+    this.histStagingBuffer = null;
+    this.rayBindGroup = null;
+    this.blitBindGroup = null;
+    this.histBindGroup = null;
+    try { this.context?.unconfigure?.(); } catch {}
     try { this.device?.destroy(); } catch {}
   }
+}
+
+/**
+ * Compute DPR-scaled pixel dimensions for the WebGPU overlay canvas from its host element.
+ */
+export function computeWebGpuCanvasDimensions(host, dpr = 1, maxDim = 8192) {
+  const clampedDpr = Math.max(1, Math.min(Number(dpr) || 1, 2));
+  const rawW = Number(host?.clientWidth);
+  const rawH = Number(host?.clientHeight);
+  const cssW = Number.isFinite(rawW) && rawW > 0 ? rawW : 640;
+  const cssH = Number.isFinite(rawH) && rawH > 0 ? rawH : 480;
+  const cap = Math.max(1, Math.floor(Number(maxDim) || 8192));
+  const width = Math.max(1, Math.min(cap, Math.round(cssW * clampedDpr)));
+  const height = Math.max(1, Math.min(cap, Math.round(cssH * clampedDpr)));
+  return { width, height, dpr: clampedDpr };
+}
+
+function finiteNumberOr(value, fallback) {
+  if (value === null || value === undefined || value === "") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Extract normalized WebGPU camera state from a Three.js viewer without falsy-zero coercion.
+ * Preserves valid 0 components such as face-on `camera.up.y === 0` or side-on `camera.position.z === 0`.
+ */
+export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200) {
+  const rawDomHalf = finiteNumberOr(domainHalfSizeKpc, 200);
+  const domHalf = Math.max(1e-3, rawDomHalf > 0 ? rawDomHalf : 200);
+  const cam = viewer?.camera;
+  if (cam && cam.position) {
+    const cx = finiteNumberOr(cam.position.x, 0) / domHalf;
+    const cy = finiteNumberOr(cam.position.y, 0) / domHalf;
+    const cz = finiteNumberOr(cam.position.z, domHalf * 2.7) / domHalf;
+    const tgt = viewer?.controls?.target;
+    const tx = tgt ? finiteNumberOr(tgt.x, 0) / domHalf : 0;
+    const ty = tgt ? finiteNumberOr(tgt.y, 0) / domHalf : 0;
+    const tz = tgt ? finiteNumberOr(tgt.z, 0) / domHalf : 0;
+    const up = cam.up;
+    const cameraUp = up
+      ? [
+          finiteNumberOr(up.x, 0),
+          finiteNumberOr(up.y, 1),
+          finiteNumberOr(up.z, 0),
+        ]
+      : [0, 1, 0];
+    const rawFov = finiteNumberOr(cam.fov, 38);
+    const fovDeg = rawFov > 0 ? rawFov : 38;
+    return { cameraPos: [cx, cy, cz], cameraTarget: [tx, ty, tz], cameraUp, fovDeg };
+  }
+  return { cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0], cameraUp: [0, 1, 0], fovDeg: 38 };
+}
+
+/**
+ * Lifecycle controller for the optional Unified 3D WebGPU overlay.
+ *
+ * Guarantees:
+ * - Monotonic generation tokens prevent async init races from leaking GPUDevice/textures/buffers
+ *   or resurrecting a detached overlay after disable/teardown.
+ * - Clean GPU teardown on disable, stage disposal, and unexpected `device.lost` (with WebGL2 fallback).
+ * - DPR-aware canvas & HDR render-target sizing synced via `ResizeObserver` and window resize events.
+ * - RAF-throttled re-rendering on camera orbit/pan/zoom (`controls` "change" events).
+ */
+export function createWebGpuOverlayController(deps = {}) {
+  const {
+    getStageHost,
+    getControls,
+    getCameraState,
+    getDevicePixelRatio = () => (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1),
+    createCanvas = () => {
+      const c = document.createElement("canvas");
+      c.id = "v3d-webgpu-canvas";
+      c.style.cssText =
+        "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:4;mix-blend-mode:screen;opacity:0.42;";
+      return c;
+    },
+    createEngine = (c, opts) => WebGpuRaymarchEngine.create(c, opts),
+    seedVolume = null,
+    onHistogram = null,
+    onModeChange = null,
+    onUnsupported = null,
+    onAfterEnable = null,
+    onDeviceLost = null,
+    requestFrame = (cb) =>
+      typeof requestAnimationFrame === "function" ? requestAnimationFrame(cb) : setTimeout(cb, 16),
+    cancelFrame = (id) => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
+      else clearTimeout(id);
+    },
+    ResizeObserverCtor = typeof ResizeObserver === "function" ? ResizeObserver : null,
+  } = deps;
+
+  let engine = null;
+  let canvas = null;
+  let mode = "webgl2";
+  let enableSeq = 0;
+  let disposed = false;
+  let renderRaf = 0;
+  let boundControls = null;
+  let resizeObserver = null;
+
+  const cancelPendingRender = () => {
+    if (renderRaf) {
+      cancelFrame(renderRaf);
+      renderRaf = 0;
+    }
+  };
+
+  const detachControls = () => {
+    if (boundControls && typeof boundControls.removeEventListener === "function") {
+      boundControls.removeEventListener("change", onControlsChange);
+    }
+    boundControls = null;
+  };
+
+  const disconnectResizeObserver = () => {
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch {}
+      resizeObserver = null;
+    }
+  };
+
+  const syncCanvasSize = (targetCanvas = canvas, targetEngine = engine) => {
+    const host = getStageHost?.();
+    if (!host || !targetCanvas) return false;
+    const maxDim = Number(targetEngine?.device?.limits?.maxTextureDimension2D) || 8192;
+    const { width, height } = computeWebGpuCanvasDimensions(host, getDevicePixelRatio(), maxDim);
+    const changed = targetCanvas.width !== width || targetCanvas.height !== height;
+    if (changed) {
+      targetCanvas.width = width;
+      targetCanvas.height = height;
+    }
+    if (targetEngine && !targetEngine.destroyed) {
+      if (typeof targetEngine.resize === "function") {
+        targetEngine.resize(width, height);
+      }
+    }
+    return changed;
+  };
+
+  const renderNow = () => {
+    if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return false;
+    syncCanvasSize();
+    return Boolean(engine.render(getCameraState()));
+  };
+
+  const scheduleRender = () => {
+    if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return;
+    if (renderRaf) return;
+    renderRaf = requestFrame(() => {
+      renderRaf = 0;
+      renderNow();
+    });
+  };
+
+  function onControlsChange() {
+    scheduleRender();
+  }
+
+  const attachControls = (controlsOverride = undefined) => {
+    detachControls();
+    if (disposed || mode !== "webgpu") return;
+    const ctrls = controlsOverride !== undefined ? controlsOverride : getControls?.();
+    if (ctrls && typeof ctrls.addEventListener === "function") {
+      boundControls = ctrls;
+      boundControls.addEventListener("change", onControlsChange);
+    }
+  };
+
+  const handleResize = () => {
+    if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return;
+    syncCanvasSize();
+    scheduleRender();
+  };
+
+  const attachResizeObserver = (host) => {
+    disconnectResizeObserver();
+    if (!ResizeObserverCtor || !host || disposed || mode !== "webgpu") return;
+    try {
+      resizeObserver = new ResizeObserverCtor(() => {
+        handleResize();
+      });
+      resizeObserver.observe(host);
+    } catch {
+      resizeObserver = null;
+    }
+  };
+
+  const disable = ({ silent = false } = {}) => {
+    enableSeq++;
+    cancelPendingRender();
+    detachControls();
+    disconnectResizeObserver();
+    if (engine) {
+      const oldEngine = engine;
+      engine = null;
+      try { oldEngine.destroy(); } catch {}
+    }
+    if (canvas) {
+      const oldCanvas = canvas;
+      canvas = null;
+      try { oldCanvas.remove(); } catch {}
+    }
+    mode = "webgl2";
+    if (!silent) {
+      onModeChange?.("webgl2", { engine: null, canvas: null });
+    }
+  };
+
+  const enable = async () => {
+    if (disposed) return false;
+    const stageHost = getStageHost?.();
+    if (!stageHost) return false;
+
+    const seq = ++enableSeq;
+    cancelPendingRender();
+    detachControls();
+    disconnectResizeObserver();
+
+    if (engine) {
+      const prevEngine = engine;
+      engine = null;
+      try { prevEngine.destroy(); } catch {}
+    }
+    if (canvas) {
+      const prevCanvas = canvas;
+      canvas = null;
+      try { prevCanvas.remove(); } catch {}
+    }
+
+    const targetCanvas = createCanvas();
+    syncCanvasSize(targetCanvas, null);
+    stageHost.appendChild(targetCanvas);
+    canvas = targetCanvas;
+
+    let createdEngine = null;
+    try {
+      createdEngine = await createEngine(targetCanvas, {
+        onDeviceLost: (info) => {
+          if (disposed || seq !== enableSeq) return;
+          disable();
+          onDeviceLost?.(info);
+        },
+      });
+    } catch {
+      createdEngine = null;
+    }
+
+    if (disposed || seq !== enableSeq) {
+      if (createdEngine) {
+        try { createdEngine.destroy(); } catch {}
+      }
+      if (canvas !== targetCanvas) {
+        try { targetCanvas.remove(); } catch {}
+      }
+      return false;
+    }
+
+    if (!createdEngine) {
+      disable();
+      onUnsupported?.();
+      return false;
+    }
+
+    let bins = null;
+    if (typeof seedVolume === "function") {
+      try {
+        bins = await seedVolume(createdEngine);
+      } catch {
+        try { createdEngine.destroy(); } catch {}
+        if (!disposed && seq === enableSeq) {
+          disable();
+        }
+        return false;
+      }
+    }
+
+    if (disposed || seq !== enableSeq || createdEngine.destroyed) {
+      try { createdEngine.destroy(); } catch {}
+      if (!disposed && seq === enableSeq) {
+        disable();
+      } else if (canvas !== targetCanvas) {
+        try { targetCanvas.remove(); } catch {}
+      }
+      return false;
+    }
+
+    engine = createdEngine;
+    mode = "webgpu";
+    syncCanvasSize(targetCanvas, createdEngine);
+    createdEngine.render(getCameraState());
+    if (bins) onHistogram?.(bins);
+    onModeChange?.("webgpu", { engine: createdEngine, canvas: targetCanvas });
+    attachControls();
+    attachResizeObserver(stageHost);
+
+    if (typeof onAfterEnable === "function") {
+      try {
+        await onAfterEnable({ engine: createdEngine, seq });
+      } catch {
+        // Post-enable SVO sync failure falls back cleanly to dense macrocell rendering
+      }
+    }
+
+    return !disposed && seq === enableSeq && mode === "webgpu";
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    disable();
+  };
+
+  return {
+    enable,
+    disable,
+    dispose,
+    attachControls,
+    handleResize,
+    scheduleRender,
+    renderNow,
+    syncCanvasSize,
+    getMode: () => mode,
+    getEngine: () => engine,
+    getCanvas: () => canvas,
+    getGeneration: () => enableSeq,
+    isDisposed: () => disposed,
+  };
 }
