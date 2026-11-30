@@ -382,6 +382,7 @@ export interface StudioState {
   engineMode: EngineMode;
   uiMode: UiMode;
   layoutMode: LayoutMode;
+  swapPanes: boolean;
   theme: ThemeMode;
   colorblindSafe: boolean;
   railCollapsed: boolean;

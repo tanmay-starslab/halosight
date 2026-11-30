@@ -30,6 +30,8 @@ export interface PersistedWorkspaceState {
   objectId: string;
   theme: ThemeMode;
   layoutMode: LayoutMode;
+  swapPanes?: boolean;
+  railCollapsed?: boolean;
   uiMode?: UiMode;
   soundMuted: boolean;
   colorblindSafe?: boolean;
@@ -81,6 +83,11 @@ export function parseWorkspaceHash(
   const rawLayout = (params.get('layout') ?? params.get('layoutMode') ?? '').trim().toLowerCase();
   if (isValidLayout(rawLayout)) {
     out.layoutMode = rawLayout;
+  }
+
+  const swapFlag = parseBoolFlag(params.get('swap') ?? params.get('swapPanes'));
+  if (swapFlag !== undefined) {
+    out.swapPanes = swapFlag;
   }
 
   const rawTheme = (params.get('theme') ?? '').trim().toLowerCase();
@@ -175,6 +182,12 @@ function readPersistedWorkspace(): Partial<PersistedWorkspaceState> {
     if (isValidLayout(parsed.layoutMode)) {
       out.layoutMode = parsed.layoutMode;
     }
+    if (typeof parsed.swapPanes === 'boolean') {
+      out.swapPanes = parsed.swapPanes;
+    }
+    if (typeof parsed.railCollapsed === 'boolean') {
+      out.railCollapsed = parsed.railCollapsed;
+    }
     if (isValidUiMode(parsed.uiMode)) {
       out.uiMode = parsed.uiMode;
     }
@@ -227,6 +240,8 @@ function resolveInitialWorkspace(): {
   scale: ScaleId;
   theme: ThemeMode;
   layoutMode: LayoutMode;
+  swapPanes: boolean;
+  railCollapsed: boolean;
   uiMode: UiMode;
   soundMuted: boolean;
   colorblindSafe: boolean;
@@ -239,6 +254,8 @@ function resolveInitialWorkspace(): {
 
   const theme: ThemeMode = queryTheme ?? hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
   const layoutMode: LayoutMode = hashState.layoutMode ?? savedState.layoutMode ?? 'split';
+  const swapPanes: boolean = Boolean(hashState.swapPanes ?? savedState.swapPanes ?? false);
+  const railCollapsed: boolean = Boolean(savedState.railCollapsed ?? false);
   const uiMode: UiMode = queryUiMode ?? hashState.uiMode ?? persistedUiMode ?? savedState.uiMode ?? 'research';
   const colorblindSafe: boolean = Boolean(savedState.colorblindSafe);
 
@@ -281,6 +298,8 @@ function resolveInitialWorkspace(): {
     scale: object.scale,
     theme,
     layoutMode,
+    swapPanes,
+    railCollapsed,
     uiMode,
     soundMuted,
     colorblindSafe,
@@ -314,9 +333,10 @@ export class StudioStore {
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       uiMode: initial.uiMode,
       layoutMode: initial.layoutMode,
+      swapPanes: initial.swapPanes,
       theme: initial.theme,
       colorblindSafe: initial.colorblindSafe,
-      railCollapsed: false,
+      railCollapsed: initial.railCollapsed,
       activeScale: initial.scale,
       activeObject: initial.object,
       renderMode: 'volume',
@@ -437,6 +457,8 @@ export class StudioStore {
       objectId: this.state.activeObject.id,
       theme: this.state.theme,
       layoutMode: this.state.layoutMode,
+      swapPanes: this.state.swapPanes,
+      railCollapsed: this.state.railCollapsed,
       uiMode: this.state.uiMode,
       soundMuted: !uisfx.isEnabled(),
       colorblindSafe: this.state.colorblindSafe,
@@ -495,6 +517,9 @@ export class StudioStore {
       }
       if (parsed.layoutMode && parsed.layoutMode !== this.state.layoutMode) {
         patch.layoutMode = parsed.layoutMode;
+      }
+      if (parsed.swapPanes !== undefined && parsed.swapPanes !== this.state.swapPanes) {
+        patch.swapPanes = parsed.swapPanes;
       }
       if (parsed.uiMode && parsed.uiMode !== this.state.uiMode) {
         patch.uiMode = parsed.uiMode;
@@ -556,6 +581,8 @@ export class StudioStore {
       changed.has('activeObject') ||
       changed.has('theme') ||
       changed.has('layoutMode') ||
+      changed.has('swapPanes') ||
+      changed.has('railCollapsed') ||
       changed.has('uiMode') ||
       changed.has('colorblindSafe')
     ) {
@@ -565,6 +592,30 @@ export class StudioStore {
     for (const listener of this.listeners) {
       listener(this.state, changed);
     }
+  }
+
+  toggleSwapPanes(): boolean {
+    const next = !this.state.swapPanes;
+    this.patch({ swapPanes: next });
+    return next;
+  }
+
+  toggleRail(): boolean {
+    const next = !this.state.railCollapsed;
+    this.patch({ railCollapsed: next });
+    return next;
+  }
+
+  toggle3DPane(): LayoutMode {
+    const next: LayoutMode = this.state.layoutMode === 'spectra' ? 'split' : 'spectra';
+    this.patch({ layoutMode: next });
+    return next;
+  }
+
+  toggleSpectraPane(): LayoutMode {
+    const next: LayoutMode = this.state.layoutMode === '3d' ? 'split' : '3d';
+    this.patch({ layoutMode: next });
+    return next;
   }
 
   setUiMode(mode: UiMode): void {
