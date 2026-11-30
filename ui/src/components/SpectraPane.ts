@@ -477,6 +477,26 @@ function formatCompactRayId(id: string): string {
 
 export type SpectraLayoutMode = 'grid' | 'stack';
 
+export const SPECTRA_CONTROLS_COLLAPSED_KEY = 'cgs_spectra_controls_collapsed_v1';
+
+export function readSpectraControlsCollapsed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(SPECTRA_CONTROLS_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeSpectraControlsCollapsed(collapsed: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SPECTRA_CONTROLS_COLLAPSED_KEY, collapsed ? '1' : '0');
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
 export interface SpectraPaneOptions {
   onIonFocusChange?: (ionId: string) => void;
   onOpenExplainer?: () => void;
@@ -1184,9 +1204,29 @@ function ensureObservatoryStyles(): void {
       flex-wrap: nowrap;
       gap: 4px 5px;
       padding-top: 5px;
+      padding-bottom: 2px;
       border-top: 1px solid var(--border-hairline);
       overflow-x: auto;
       scrollbar-width: none;
+    }
+    .spectra-bar-toggle {
+      height: 24px;
+      padding: 0 7px;
+      font-size: 11px;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .spectra-bar-toggle[hidden] {
+      display: none !important;
+    }
+    .spectra-bar-toggle-chevron {
+      font-size: 9.5px;
+      line-height: 1;
+      opacity: 0.78;
+    }
+    .spectra-bar-toggle.is-collapsed {
+      border-color: var(--accent-border);
+      color: var(--accent-text);
     }
     .spectra-row-context.has-compare-ref {
       flex-wrap: wrap;
@@ -2247,7 +2287,11 @@ export class SpectraPane {
   private analysisView!: AnalysisView;
   private bandFilterGroupEl!: HTMLElement;
   private spectraLayoutGroupEl!: HTMLElement;
+  private spectraToolbarEl!: HTMLElement;
   private spectraContextRowEl!: HTMLElement;
+  private spectraBarToggleBtn!: HTMLButtonElement;
+  private spectraBarToggleChevronEl!: HTMLElement;
+  private controlsBarCollapsed = false;
   private provenanceFooterEl!: HTMLElement;
   private caliperReadoutEl!: HTMLElement;
   private caliperTextEl!: HTMLElement;
@@ -2708,6 +2752,68 @@ export class SpectraPane {
         this.draw();
       }
       return;
+    }
+    if (
+      e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      (e.key === 'C' || e.key === 'c') &&
+      this.viewMode === 'spectra'
+    ) {
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (!inEditable) {
+        e.preventDefault();
+        this.toggleControlsBar();
+      }
+      return;
+    }
+  }
+
+  public setControlsBarCollapsed(collapsed: boolean, persist = true): void {
+    this.controlsBarCollapsed = Boolean(collapsed);
+    if (persist) {
+      writeSpectraControlsCollapsed(this.controlsBarCollapsed);
+    }
+    if (this.controlsBarCollapsed && this.controlsOpen) {
+      this.setControlsOpen(false);
+    }
+    this.syncControlsBarVisibility();
+    requestAnimationFrame(() => this.resize());
+  }
+
+  public toggleControlsBar(): boolean {
+    const next = !this.controlsBarCollapsed;
+    uisfx.play('click');
+    this.setControlsBarCollapsed(next, true);
+    return next;
+  }
+
+  private syncControlsBarVisibility(): void {
+    const isSpectra = this.viewMode === 'spectra';
+    if (this.spectraContextRowEl) {
+      this.spectraContextRowEl.hidden = !isSpectra || this.controlsBarCollapsed;
+    }
+    if (this.spectraToolbarEl) {
+      this.spectraToolbarEl.dataset.controlsCollapsed = String(this.controlsBarCollapsed);
+    }
+    if (this.spectraBarToggleBtn) {
+      this.spectraBarToggleBtn.hidden = !isSpectra;
+      this.spectraBarToggleBtn.setAttribute('aria-expanded', String(!this.controlsBarCollapsed));
+      this.spectraBarToggleBtn.setAttribute(
+        'aria-label',
+        this.controlsBarCollapsed ? 'Show spectra controls' : 'Hide spectra controls',
+      );
+      this.spectraBarToggleBtn.classList.toggle('is-collapsed', this.controlsBarCollapsed);
+    }
+    if (this.spectraBarToggleChevronEl) {
+      this.spectraBarToggleChevronEl.textContent = this.controlsBarCollapsed ? '▾' : '▴';
     }
   }
 
@@ -3401,6 +3507,18 @@ export class SpectraPane {
               title="Return to real hosted THOR sightline spectrum"
               style="height:24px;font-size:11px;"
             >↩ Hosted</button>
+            <button
+              type="button"
+              class="mini-pill-btn spectra-bar-toggle"
+              data-action="toggle-spectra-controls-bar"
+              data-slot="spectra-bar-toggle"
+              aria-expanded="true"
+              aria-controls="spectra-context-row"
+              aria-label="Hide spectra controls"
+              data-tip-title="Toggle Spectra Controls Bar"
+              data-tip="Collapse or expand the secondary filter and instrument bar to maximize spectrum grid height."
+              data-tip-shortcut="Shift+C"
+            ><span>Controls</span><span class="spectra-bar-toggle-chevron" data-slot="spectra-bar-toggle-chevron" aria-hidden="true">▴</span></button>
           </div>
         </div>
 
@@ -3519,7 +3637,7 @@ export class SpectraPane {
           </div>
         </div>
 
-        <div class="spectra-row-context" data-slot="spectra-context-row">
+        <div class="spectra-row-context" id="spectra-context-row" data-slot="spectra-context-row">
           <div class="spectra-context-left">
             <div class="segmented" role="group" aria-label="Spectral band filter" data-slot="band-filter-group">
               <button
@@ -4167,7 +4285,15 @@ export class SpectraPane {
     this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
     this.bandFilterGroupEl = this.el.querySelector('[data-slot="band-filter-group"]')!;
     this.spectraLayoutGroupEl = this.el.querySelector('[data-slot="spectra-layout-group"]')!;
+    this.spectraToolbarEl = this.el.querySelector('.spectra-toolbar')!;
     this.spectraContextRowEl = this.el.querySelector('[data-slot="spectra-context-row"]')!;
+    this.spectraBarToggleBtn = this.el.querySelector('[data-slot="spectra-bar-toggle"]')!;
+    this.spectraBarToggleChevronEl = this.el.querySelector('[data-slot="spectra-bar-toggle-chevron"]')!;
+    this.controlsBarCollapsed = readSpectraControlsCollapsed();
+    this.spectraBarToggleBtn.addEventListener('click', () => {
+      this.toggleControlsBar();
+    });
+    this.syncControlsBarVisibility();
     this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
     this.analysisView.el.style.position = 'absolute';
     this.analysisView.el.style.inset = '0';
@@ -5855,7 +5981,7 @@ export class SpectraPane {
         if (!isSpectra && this.controlsOpen) {
           this.setControlsOpen(false);
         }
-        this.spectraContextRowEl.hidden = !isSpectra;
+        this.syncControlsBarVisibility();
         this.bandFilterGroupEl.hidden = !isSpectra;
         if (this.spectraLayoutGroupEl) {
           this.spectraLayoutGroupEl.hidden = !isSpectra;
