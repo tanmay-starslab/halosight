@@ -14,8 +14,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
-/// Each pass masks at least one cell, so this only bounds pathological inputs.
-const MAX_PASSES: usize = 64;
+/// Smallest accepted `frac`. Each pass removes at least `frac` of the remaining
+/// column, so this bounds the pass count to ~ln(N_tot/N_min)/frac (about 350 at worst).
+const MIN_FRAC: f64 = 0.1;
 
 /// SPICE parameters (SALSA defaults: `frac = 0.8`, `velocity_res = 10 km/s`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -42,8 +43,11 @@ impl Default for SpiceConfig {
 impl SpiceConfig {
     /// Reject non-finite or out-of-range parameters (request trust boundary).
     pub fn validate(&self) -> Result<(), String> {
-        if !(self.frac.is_finite() && self.frac > 0.0 && self.frac <= 1.0) {
-            return Err(format!("spice.frac must be in (0, 1], got {}", self.frac));
+        if !(self.frac.is_finite() && (MIN_FRAC..=1.0).contains(&self.frac)) {
+            return Err(format!(
+                "spice.frac must be in [{MIN_FRAC}, 1], got {}",
+                self.frac
+            ));
         }
         if !(self.velocity_res_kms.is_finite() && (0.0..=1000.0).contains(&self.velocity_res_kms)) {
             return Err(format!(
@@ -60,10 +64,13 @@ impl SpiceConfig {
     }
 }
 
-/// Default minimum absorber column per ion (SALSA falls back to log N = 13).
+/// Default minimum absorber column per ion. H I, C IV and O VI follow SALSA's
+/// `default_cloud_dict` (salsa/utils/defaults.py: H I 12.5, C IV 13, O VI 12.8);
+/// Mg II 12 (weak Mg II systems) and 13 for the rest are this project's choice.
 pub fn default_log_n_min(ion: IonId) -> f64 {
     match ion {
         IonId::HI => 12.5,
+        IonId::OVI => 12.8,
         IonId::MgII => 12.0,
         _ => 13.0,
     }
@@ -74,7 +81,8 @@ pub fn default_log_n_min(ion: IonId) -> f64 {
 pub struct Absorber {
     /// Ion short name (e.g. `"OVI"`).
     pub ion: String,
-    /// First sample index (into the ray's cell samples).
+    /// First sample index into the ray's cell samples, which the routes return only
+    /// when the request sets `include_samples` (the UI does not).
     pub sample_start: usize,
     /// One past the last sample index.
     pub sample_end: usize,
@@ -159,7 +167,8 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
 
     let mut masked: Vec<bool> = col.iter().map(|&c| c <= 0.0).collect();
     let mut pieces: Vec<(usize, usize)> = Vec::new();
-    for _ in 0..MAX_PASSES {
+    // Every pass masks at least the densest free cell, so n passes always suffice.
+    for _ in 0..n {
         let mut free: Vec<usize> = (0..n).filter(|&i| !masked[i]).collect();
         let remaining: f64 = free.iter().map(|&i| col[i]).sum();
         if free.is_empty() || remaining < n_min {
@@ -195,25 +204,30 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
     }
 
     pieces.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    // (start, end, N, sum N v): running sums keep chained merges linear.
+    let mut merged: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(pieces.len());
+    let mean_v = |nn: f64, nv: f64| nv / nn.max(f64::MIN_POSITIVE);
     for (a, b) in pieces {
+        let nn: f64 = col[a..b].iter().sum();
+        let nv: f64 = (a..b)
+            .map(|i| col[i] * finite_or(samples[i].v_los_kms, 0.0))
+            .sum();
         if let Some(last) = merged.last_mut() {
-            if last.1 == a
-                && (weighted_v(samples, &col, last.0, last.1) - weighted_v(samples, &col, a, b))
-                    .abs()
-                    < cfg.velocity_res_kms
+            if last.1 == a && (mean_v(last.2, last.3) - mean_v(nn, nv)).abs() < cfg.velocity_res_kms
             {
                 last.1 = b;
+                last.2 += nn;
+                last.3 += nv;
                 continue;
             }
         }
-        merged.push((a, b));
+        merged.push((a, b, nn, nv));
     }
 
     merged
         .into_iter()
-        .filter(|&(a, b)| col[a..b].iter().sum::<f64>() >= n_min)
-        .map(|(a, b)| summarize(samples, &col, ion, a, b))
+        .filter(|m| m.2 >= n_min)
+        .map(|(a, b, _, _)| summarize(samples, &col, ion, a, b))
         .collect()
 }
 
@@ -327,6 +341,46 @@ mod tests {
     }
 
     #[test]
+    fn low_frac_still_extracts_down_to_log_n_min() {
+        // 150 cells with HI density falling by 0.8 per cell from N ~ 1e21: each cell
+        // holds 20% of what is left, so frac = 0.1 masks one cell per pass and needs
+        // ~88 passes before the remainder drops below 10^12.5.
+        let mut s = ray(&[]);
+        s.extend(ray(&[]).into_iter().take(50).map(|mut c| {
+            c.s_kpc += 100.0;
+            c
+        }));
+        for (i, c) in s.iter_mut().enumerate() {
+            c.ion_densities[IonId::HI.index()] = 0.065 * 0.8f64.powi(i as i32);
+        }
+        let cfg = SpiceConfig {
+            frac: 0.1,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let abs = spice_extract(&s, IonId::HI, &cfg);
+        assert_eq!(abs.len(), 1);
+        let total = total_column(&s);
+        assert!(total > 1e20);
+        let missed = total - 10f64.powf(abs[0].log_n);
+        assert!(missed < 10f64.powf(12.5), "left {missed:e} unextracted");
+    }
+
+    #[test]
+    fn extracted_pieces_below_log_n_min_are_dropped() {
+        // Two separate weak slabs at 0.6 N_min each: together they pass the
+        // remaining-column check, so both are extracted, then each is dropped.
+        let n_cell = 0.6 * 10f64.powf(12.5) / KPC_TO_CM;
+        let s = ray(&[(20, 21, n_cell, 0.0), (60, 61, n_cell, 200.0)]);
+        assert!(spice_extract(&s, IonId::HI, &SpiceConfig::default()).is_empty());
+        // Touching at the same velocity, they merge into one 1.2 N_min absorber.
+        let t = ray(&[(20, 21, n_cell, 0.0), (21, 22, n_cell, 0.0)]);
+        let abs = spice_extract(&t, IonId::HI, &SpiceConfig::default());
+        assert_eq!(abs.len(), 1);
+        assert!((abs[0].log_n - (1.2f64 * 10f64.powf(12.5)).log10()).abs() < 1e-12);
+    }
+
+    #[test]
     fn multi_ion_keeps_ion_order_and_config_validates() {
         let s = ray(&[(10, 15, 1e-8, 0.0)]);
         let abs = spice_extract_ions(&s, &[IonId::OVI, IonId::HI], &SpiceConfig::default());
@@ -336,6 +390,10 @@ mod tests {
         for bad in [
             SpiceConfig {
                 frac: 0.0,
+                ..Default::default()
+            },
+            SpiceConfig {
+                frac: 0.05,
                 ..Default::default()
             },
             SpiceConfig {
