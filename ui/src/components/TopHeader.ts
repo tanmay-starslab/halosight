@@ -1,23 +1,17 @@
-import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
+import { APP_VERSION } from '../data/catalog';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { store } from '../state/store';
-import type { LayoutMode, ScaleId, StudioState, UiMode } from '../types';
+import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
 
-const GITHUB_ICON_SVG = iconSvg('github', 14);
-const SOUND_ON_SVG = iconSvg('sound-on', 13);
-const SOUND_OFF_SVG = iconSvg('sound-off', 13);
 const THEME_SUN_SVG = iconSvg('sun', 13);
 const THEME_MOON_SVG = iconSvg('moon', 13);
-const UPDATE_ICON_SVG = iconSvg('refresh', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
-const TERMINAL_ICON_SVG = iconSvg('terminal', 13);
 const SETTINGS_ICON_SVG = iconSvg('settings', 14);
-const HELP_ICON_SVG = iconSvg('help', 14);
 const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
 
 export const COSMIC_LOGO_SVG = `
@@ -189,10 +183,8 @@ export class TopHeader {
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
   private uiModeBtns = new Map<UiMode, HTMLButtonElement>();
   private breadcrumbEl!: HTMLButtonElement;
-  private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
   private askBtn!: HTMLButtonElement;
-  private notebookBtn!: HTMLButtonElement;
   private computePillBtn!: HTMLButtonElement;
   private computePillLabelEl!: HTMLElement;
   private macroPillBtn!: HTMLButtonElement;
@@ -222,22 +214,16 @@ export class TopHeader {
           class="icon-btn-flat"
           data-action="toggle-rail"
           data-tip-title="Toggle Object Sidebar"
-          data-tip="Show or collapse the 901-object Cosmic Atlas & simulation rail."
+          data-tip="Show or hide the object list."
           data-tip-shortcut="⌘B"
           aria-label="Toggle Object Sidebar"
         >
           ${SIDEBAR_ICON_SVG}
         </button>
 
-        <div
-          class="brand-mark"
-          data-tip-title="Cosmic Gas Studio"
-          data-tip="Unified 3D volume raymarcher & synthetic absorption/emission spectroscopy across ISM, CGM, ICM, and IGM."
-          data-tip-physics="1 pc to 100 Mpc  |  SALSA Voronoi + CLOUDY c17.03 / c23.01"
-        >
+        <div class="brand-mark">
           <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
           <span class="brand-title">Cosmic Gas Studio</span>
-          <span class="explorer-mode-badge" aria-hidden="true">Explorer</span>
         </div>
 
         <nav class="menu-bar" aria-label="Application menu">
@@ -276,6 +262,13 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
                 <span>Python Macro &amp; Jupyter (.ipynb) Studio…</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-notebook-console">
+                <span>Python Console</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-check="notebook"></span>
+                  <span class="menu-kbd">⇧⌘J</span>
+                </span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="open-project-bundler">
                 <span>Project Bundler (.cgsproj) &amp; Deep Links…</span>
               </button>
@@ -295,7 +288,7 @@ export class TopHeader {
               class="menu-trigger"
               data-menu="view"
               data-tip-title="View Menu"
-              data-tip="Control 3D layers, camera recentering, colorblind-safe palette, theme, audio, and Settings."
+              data-tip="3D layers, camera, palette, theme and sound."
               aria-haspopup="menu"
               aria-expanded="false"
             >View</button>
@@ -345,11 +338,11 @@ export class TopHeader {
                 <span class="menu-check" data-check="colorblindSafe"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-sound">
-                <span>UI Sound Effects (uisfx)</span>
+                <span>UI Sounds</span>
                 <span class="menu-check" data-check="sound"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-theme">
-                <span data-label="theme-mode">Switch to Light Alabaster</span>
+                <span data-label="theme-mode">Switch to light theme</span>
                 <span class="menu-kbd">T</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-ui-mode">
@@ -368,295 +361,66 @@ export class TopHeader {
             <button
               class="menu-trigger"
               data-menu="window"
-              data-tip-title="Labs &amp; Window Menu"
-              data-tip="Launch all 19 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
+              data-tip-title="Labs"
+              data-tip="Analysis tools, data import and remote compute."
               aria-label="Labs and Window Menu"
               aria-haspopup="menu"
               aria-expanded="false"
             >Labs</button>
             <div class="menu-dropdown menu-dropdown-labs" data-dropdown="window" role="menu">
-              <div class="menu-labs-strip">
-                <div class="menu-strip-group" role="group" aria-label="Jump to cosmic scale">
-                  <span class="menu-strip-label">Scale</span>
-                  <button class="menu-chip" role="menuitem" data-cmd="scale-ism">
-                    <span>ISM</span><span class="menu-chip-count">6</span><span class="menu-check menu-chip-check" data-scale-check="ISM"></span>
+              <div class="menu-labs-list">
+                <div class="menu-cat-group" role="group" aria-label="Analysis">
+                  <div class="menu-cat-head">Analysis</div>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD</span></span>
                   </button>
-                  <button class="menu-chip" role="menuitem" data-cmd="scale-cgm">
-                    <span>CGM</span><span class="menu-chip-count">507</span><span class="menu-check menu-chip-check" data-scale-check="CGM"></span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blind-finder">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Blind Line Finder</span></span>
                   </button>
-                  <button class="menu-chip" role="menuitem" data-cmd="scale-icm">
-                    <span>ICM</span><span class="menu-chip-count">382</span><span class="menu-check menu-chip-check" data-scale-check="ICM"></span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization</span></span>
                   </button>
-                  <button class="menu-chip" role="menuitem" data-cmd="scale-igm">
-                    <span>IGM</span><span class="menu-chip-count">6</span><span class="menu-check menu-chip-check" data-scale-check="IGM"></span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom</span></span>
+                    <span class="menu-kbd">↵</span>
                   </button>
-                  <button
-                    class="menu-chip"
-                    role="menuitem"
-                    data-cmd="open-scale-ladder"
-                    title="Open Interactive 16-Order-of-Magnitude Cosmic Scale Ladder Navigator"
-                    style="border-color: var(--accent-border, var(--gold)); color: var(--accent-text, var(--gold));"
-                  >
-                    <span>Scale Ladder</span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Lyα Radiative Transfer</span></span>
                   </button>
-                </div>
-                <div class="menu-strip-sep" aria-hidden="true"></div>
-                <div class="menu-strip-group" role="group" aria-label="Workspace layout">
-                  <span class="menu-strip-label">Layout</span>
-                  <button class="menu-chip" role="menuitem" data-cmd="layout-split" title="Split 3D + Spectra (Alt+1)">
-                    <span>Split</span><span class="menu-check menu-chip-check" data-layout-check="split"></span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows</span></span>
                   </button>
-                  <button class="menu-chip" role="menuitem" data-cmd="layout-3d" title="3D Focus (Alt+2)">
-                    <span>3D</span><span class="menu-check menu-chip-check" data-layout-check="3d"></span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multisim-compare">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('compare', 13)}</span><span>Multi-Sim Compare</span></span>
                   </button>
-                  <button class="menu-chip" role="menuitem" data-cmd="layout-spectra" title="Spectra Focus (Alt+3)">
-                    <span>Spectra</span><span class="menu-check menu-chip-check" data-layout-check="spectra"></span>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-scaling-explorer">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Scaling Relations</span></span>
+                  </button>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>IFU Viewer</span></span>
+                  </button>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography</span></span>
                   </button>
                 </div>
-              </div>
-
-              <div class="menu-labs-grid">
-                <div class="menu-labs-col">
-                  <div class="menu-cat-group" role="group" aria-label="Spectroscopy and Fitting">
-                    <div class="menu-cat-head">Spectroscopy &amp; Fitting</div>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blind-finder">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Blind Line Finder &amp; BIC Voigt Fitter</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization &amp; MCMC Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom &amp; Multi-Component Analysis</span></span>
-                      <span class="menu-kbd">↵</span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>3D FITS IFU Viewer</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-reionization">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Cosmic Dawn, JWST UVLF &amp; Reionization Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
-                    </button>
-                  </div>
-
-                  <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
-                    <div class="menu-cat-head">ISM, Disks &amp; Multi-Messenger</div>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-starforge-gmc">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>STARFORGE Sub-pc GMC &amp; Star Formation</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-stellar-evo">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Stellar Evolution, Gaia DR3 CMD &amp; Asteroseismology</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-proto-disk">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Protoplanetary Disks, Snowlines &amp; ALMA DSHARP</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-exoplanet-spec">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>Exoplanet Spectroscopy &amp; JWST Biosignatures</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-habitability-ebm">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Habitable Zones, 1D Climate EBM &amp; Snowball Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-stellar-wind">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Parker Stellar Winds &amp; Exoplanet Space Weather Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-disk-ism">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Disk / ISM &amp; HI–H<sub>2</sub> Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-jwst-alma">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>JWST / ALMA Nebular &amp; SED Observatory</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-pdr-astrochem">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>PDR / XDR Astrochemistry &amp; Non-LTE CO SLED Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mock-sps">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Mock SPS, Lick Indices &amp; JWST / LSST Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmic-rays">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Cosmic Ray Transport &amp; Feedback</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-dust-polarization">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>${formatMathHtml('Dust Polarization, Zeeman $B_{\\rm LOS}$ & ALMA / Planck')}</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography &amp; Missing Baryons</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-xrism-sz">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>XRISM Fe-K, SZ &amp; Hydrostatic Bias Lab</span></span>
-                    </button>
-                  </div>
-
-                  <div class="menu-cat-group" role="group" aria-label="Comparison, Brushing and Movies">
-                    <div class="menu-cat-head">Comparison, Brushing &amp; Movies</div>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multisim-compare">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('compare', 13)}</span><span>Multi-Sim Comparison Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-timeseries">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('timeseries', 13)}</span><span>Time-Series &amp; Subbox Movie Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-scaling-explorer">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Scaling Relations Explorer</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ml-phase-space">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>ML Phase-Space &amp; Anomaly Studio</span></span>
-                    </button>
-                  </div>
+                <div class="menu-cat-group" role="group" aria-label="Data and compute">
+                  <div class="menu-cat-head">Data &amp; Compute</div>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Import Simulation</span></span>
+                  </button>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote Compute</span></span>
+                  </button>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-project-bundler">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Project Bundle</span></span>
+                  </button>
+                  <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-figure-composer">
+                    <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Figure Composer</span></span>
+                  </button>
                 </div>
-
-                <div class="menu-labs-col">
-                  <div class="menu-cat-group" role="group" aria-label="Dynamics, Clusters and Lensing">
-                    <div class="menu-cat-head">Dynamics, Clusters &amp; Lensing</div>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-dm-halo-lab">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Dark Matter Halo &amp; SPARC Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lss-bao">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Large-Scale Structure, BAO &amp; RSD (DESI / Euclid)</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cmb-spectra">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>CMB Power Spectra &amp; Inflationary Polarization</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-substructure-lab">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Substructure &amp; Satellites Lab (SHMF / TBTF)</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-shocks-cavities">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>3D Shocks, RPS &amp; X-Ray Cavities</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-morph-env">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Morphology &amp; Cosmic Web</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmo-evolution">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Cosmological Halo Assembly &amp; Baryon-Cycle Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-galactic-dynamics">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Galactic Dynamics, 3D Orbits &amp; Gaia DR3 Streams</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-agn-smbh">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>AGN Disk, Reverberation &amp; SMBH Scaling</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-gw-smbh">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GW SMBH Binary Merger &amp; Host Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-transients">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Supernova, Kilonova &amp; TDE Transients Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-neutron-star">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>Neutron Star EoS, NICER M-R &amp; Pulsar Observatory</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-xray-binary">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Black Hole X-Ray Binaries &amp; Relativistic Fe K&#945; Spin Lab</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-grb-afterglow">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GRB Relativistic Jets &amp; Afterglow Observatory</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blazar-neutrino">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Multi-Messenger Blazar &amp; IceCube Neutrino Lab</span></span>
-                    </button>
-                  </div>
-
-                  <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
-                    <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-workflow-workbench">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Guided Science Workflows &amp; Workbench</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-project-bundler">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Project Bundler (.cgsproj) &amp; Deep Links</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Universal Multi-Code Simulation Importer</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-macro-recorder">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Python Macro &amp; Jupyter (.ipynb) Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-adaptive-lod">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>Adaptive Spatial LOD Studio (SVO)</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="toggle-notebook-console">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('terminal', 13)}</span><span>Live Python &amp; Jupyter Console</span></span>
-                      <span class="menu-kbd">⇧⌘J</span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-perf-profiler">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Performance &amp; Memory Profiler Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-vo-interop">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Virtual Observatory (VOTable / SAMP / BibTeX)</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-archive-collector">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>IVOA TAP Archive Collector &amp; Galaxy–QSO Studio</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-figure-composer">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Publication Figure Composer</span></span>
-                    </button>
-                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-settings">
-                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('settings', 13)}</span><span>Studio Settings</span></span>
-                      <span class="menu-kbd">⌘,</span>
-                    </button>
-                  </div>
-
-                  <div class="menu-cat-group menu-presets-group" role="group" aria-label="Workspace Presets">
-                    <div class="menu-cat-head">Workspace Presets</div>
-                    <div class="menu-preset-pills">
-                      <button class="menu-chip" role="menuitem" data-cmd="preset-spectroscopy-lab">
-                        <span>Spectroscopy</span><span class="menu-check menu-chip-check" data-preset-check="spectroscopy-lab"></span>
-                      </button>
-                      <button class="menu-chip" role="menuitem" data-cmd="preset-cluster-icm-xray">
-                        <span>Cluster X-Ray</span><span class="menu-check menu-chip-check" data-preset-check="cluster-icm-xray"></span>
-                      </button>
-                      <button class="menu-chip" role="menuitem" data-cmd="preset-catalog-explorer">
-                        <span>Catalog</span><span class="menu-check menu-chip-check" data-preset-check="catalog-explorer"></span>
-                      </button>
-                      <button class="menu-chip" role="menuitem" data-cmd="preset-3d-presentation">
-                        <span>3D Stage</span><span class="menu-check menu-chip-check" data-preset-check="3d-presentation"></span>
-                      </button>
-                      <button class="menu-chip" role="menuitem" data-cmd="preset-save-current">
-                        <span>Save Layout…</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="menu-labs-footer">
-                <button class="menu-footer-btn" role="menuitem" data-cmd="open-hdf5">
-                  <span>Open Sim…</span><span class="menu-kbd">⌘O</span>
-                </button>
-                <button class="menu-footer-btn" role="menuitem" data-cmd="undo-nav">
-                  <span>Undo</span><span class="menu-kbd">⌘Z</span>
-                </button>
-                <button class="menu-footer-btn" role="menuitem" data-cmd="redo-nav">
-                  <span>Redo</span><span class="menu-kbd">⇧⌘Z</span>
-                </button>
-                <button class="menu-footer-btn menu-footer-btn-right" role="menuitem" data-cmd="open-palette">
-                  <span>Command Palette</span><span class="menu-kbd">⌘K</span>
+                <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-palette">
+                  <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>More labs…</span></span>
+                  <span class="menu-kbd">⌘K</span>
                 </button>
               </div>
             </div>
@@ -708,8 +472,7 @@ export class TopHeader {
         class="header-breadcrumb"
         data-slot="breadcrumb"
         data-action="open-palette"
-        data-tip-title="Command Palette &amp; Fuzzy Search"
-        data-tip="Jump across all 901 galaxies/clusters, TEMET fields, CLOUDY emission lines, and studio commands."
+        data-tip-title="Search objects and commands"
         data-tip-shortcut="⌘K"
         aria-label="Open Command Palette"
       ></button>
@@ -726,8 +489,8 @@ export class TopHeader {
             class="segmented-btn ui-mode-btn"
             data-ui-mode-btn="explorer"
             aria-pressed="false"
-            data-tip-title="Explorer Mode (Guided 3D Discovery)"
-            data-tip="Calm full-bleed 3D universe discovery with plain-English stories, visual layers, camera presets, and interactive starlight beams."
+            data-tip-title="Explorer"
+            data-tip="Full-screen 3D view with short guided stories."
             data-tip-shortcut="Shift+E"
           >Explorer</button>
           <button
@@ -735,34 +498,16 @@ export class TopHeader {
             class="segmented-btn ui-mode-btn"
             data-ui-mode-btn="research"
             aria-pressed="true"
-            data-tip-title="Research Mode (Full Observatory)"
-            data-tip="Complete astrophysics studio with 901 galaxies & clusters, 19 labs, Voigt/MCMC fitting, and multi-panel spectroscopy."
+            data-tip-title="Research"
+            data-tip="Spectra, fitting and analysis tools."
             data-tip-shortcut="Shift+E"
           >Research</button>
         </div>
 
         <div class="segmented" role="group" aria-label="Workspace layout">
-          <button
-            class="segmented-btn"
-            data-layout="split"
-            data-tip-title="Split Workspace"
-            data-tip="View the interactive 3D gas volume side-by-side with live synthetic spectra and analysis."
-            data-tip-shortcut="Alt+1"
-          >Split</button>
-          <button
-            class="segmented-btn"
-            data-layout="3d"
-            data-tip-title="3D Volume Focus"
-            data-tip="Expand the WebGL2 multi-level 3D renderer and Voronoi inspector to full width."
-            data-tip-shortcut="Alt+2"
-          >3D</button>
-          <button
-            class="segmented-btn"
-            data-layout="spectra"
-            data-tip-title="Spectra &amp; Analysis Focus"
-            data-tip="Expand multi-ion absorption spectra, detectability curves, and phase diagnostics to full width."
-            data-tip-shortcut="Alt+3"
-          >Spectra</button>
+          <button class="segmented-btn" data-layout="split" data-tip-title="Split" data-tip-shortcut="Alt+1">Split</button>
+          <button class="segmented-btn" data-layout="3d" data-tip-title="3D only" data-tip-shortcut="Alt+2">3D</button>
+          <button class="segmented-btn" data-layout="spectra" data-tip-title="Spectra only" data-tip-shortcut="Alt+3">Spectra</button>
         </div>
 
         <button
@@ -770,8 +515,8 @@ export class TopHeader {
           class="header-pill-btn header-compute-pill"
           data-cmd="open-remote-compute"
           data-slot="compute-pill"
-          title="Compute Target: Local Workstation — Connect to Remote SSH or HPC Cluster (Slurm / PBS / LSF)"
-          aria-label="Compute Target and Remote HPC Cluster Connector"
+          aria-label="Remote compute"
+          hidden
         >
           <span class="compute-status-dot" aria-hidden="true"></span>
           <span class="compute-pill-label" data-slot="compute-pill-label">Local</span>
@@ -782,44 +527,30 @@ export class TopHeader {
           class="header-pill-btn header-macro-pill"
           data-cmd="open-macro-recorder"
           data-slot="macro-pill"
-          data-tip-title="Python Macro Recorder &amp; Jupyter (.ipynb)"
-          data-tip="Record studio actions into a reproducible PEP 8 Python script or nbformat 4.5 Jupyter Notebook."
-          aria-label="Python Macro Recorder and Jupyter Notebook Studio"
+          data-tip-title="Macro recording"
+          aria-label="Macro recorder"
+          hidden
         >
           <span class="header-macro-dot" aria-hidden="true"></span>
-          <span class="header-macro-label" data-slot="macro-pill-label">Macro</span>
+          <span class="header-macro-label" data-slot="macro-pill-label">Rec</span>
           <span class="header-macro-count" data-slot="macro-pill-count" hidden>0</span>
         </button>
 
         <button
           type="button"
           class="header-pill-btn"
-          data-cmd="open-disk-ism"
-          data-tip-title="Disk Kinematics &amp; HI/H₂ Lab"
-          data-tip="Inspect stellar circularities, rotation curves, and resolved Kennicutt-Schmidt star formation."
-          data-tip-physics="ε = Jz / J(E)  |  κ_rot  |  BR06 / K13 / GK11 HI/H₂"
-          aria-label="Disk and ISM Lab"
-        >Disk/ISM</button>
-
-        <button
-          type="button"
-          class="header-pill-btn"
           data-cmd="open-hdf5"
-          data-tip-title="Open Simulation or Snapshot"
-          data-tip="Load local HDF5/snapdir simulations, FITS 3D cubes, NPZ volumes, or query the IllustrisTNG Web API."
+          data-tip-title="Open simulation or snapshot"
           data-tip-shortcut="⌘O"
-          data-tip-physics="AREPO / TNG  |  FIRE-2  |  SIMBA  |  EAGLE  |  SWIFT"
           aria-label="Open Simulation"
-        >Open Sim</button>
+        >Open</button>
 
         <button
           type="button"
           class="header-pill-btn header-ask-btn"
           data-action="toggle-ask"
-          data-tip-title="Ask Cosmic Gas Studio (Claude AI)"
-          data-tip="Context-aware astrophysics assistant that inspects your active halo, sightline ions, and CLOUDY physics."
+          data-tip-title="Ask about the current sightline"
           data-tip-shortcut="A"
-          data-tip-physics="Tool-grounded on active sightline log N, b [kpc] &amp; R/SNR"
           aria-label="Ask Cosmic Gas Studio"
           aria-expanded="false"
         >
@@ -828,91 +559,30 @@ export class TopHeader {
         </button>
 
         <button
-          type="button"
-          class="icon-btn"
-          data-action="toggle-notebook"
-          data-tip-title="Live Python &amp; Jupyter Console"
-          data-tip="Run local Python / NumPy / Astropy / Matplotlib cells with pre-injected cgs_client v2 SDK."
-          data-tip-shortcut="⇧⌘J"
-          data-tip-physics="Loopback Local Python | Env Secrets Redacted"
-          aria-label="Live Python and Jupyter Console"
-          aria-expanded="false"
-        >
-          ${TERMINAL_ICON_SVG}
-        </button>
-
-        <button
-          class="icon-btn"
-          data-action="open-update"
-          data-tip-title="Check for Updates"
-          data-tip="Query GitHub Releases for newer Cosmic Gas Studio desktop &amp; CLI builds."
-          aria-label="Check for Updates"
-        >
-          ${UPDATE_ICON_SVG}
-        </button>
-
-        <button
           class="icon-btn"
           data-action="toggle-theme"
-          data-tip-title="Switch Workspace Theme"
-          data-tip="Toggle between Dark Obsidian and Light Alabaster liquid-glass themes."
+          data-tip-title="Switch to light theme"
           data-tip-shortcut="T"
-          aria-label="Switch Dark / Light Theme"
+          aria-label="Switch to light theme"
         >
           ${THEME_SUN_SVG}
         </button>
 
         <button
           class="icon-btn"
-          data-action="toggle-sound"
-          data-tip-title="UI Sound Effects"
-          data-tip="Toggle subtle Web Audio tactile micro-clicks across the studio."
-          aria-label="Toggle Subtle UI Sounds"
-          aria-pressed="true"
-        >
-          ${SOUND_ON_SVG}
-        </button>
-
-        <button
-          class="icon-btn"
           data-action="open-settings"
-          data-tip-title="Studio Settings"
-          data-tip="Configure tooltips on/off, hover delay, typography, accessibility, audio, and API diagnostics."
+          data-tip-title="Settings"
           data-tip-shortcut="⌘,"
-          aria-label="Studio Settings"
+          aria-label="Settings"
         >
           ${SETTINGS_ICON_SVG}
-        </button>
-
-        <a
-          class="icon-btn github-btn"
-          href="${GITHUB_REPO_URL}"
-          target="_blank"
-          rel="noopener noreferrer"
-          data-tip-title="GitHub Repository"
-          data-tip="Open source code, release notes, and issue tracker on GitHub."
-          aria-label="GitHub Repository"
-        >
-          ${GITHUB_ICON_SVG}
-        </a>
-
-        <button
-          class="icon-btn"
-          data-action="open-help"
-          data-tip-title="Documentation &amp; Citations"
-          data-tip="Browse the 9-tab User Guide, CLOUDY methodology, keyboard shortcuts, and BibTeX credits."
-          aria-label="Documentation &amp; Help"
-        >
-          ${HELP_ICON_SVG}
         </button>
       </div>
     `;
 
     this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
-    this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
-    this.notebookBtn = this.el.querySelector('[data-action="toggle-notebook"]')!;
     this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
     this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
     this.macroPillBtn = this.el.querySelector('[data-slot="macro-pill"]')!;
@@ -949,10 +619,6 @@ export class TopHeader {
       });
     });
 
-    this.soundBtn.addEventListener('click', () => {
-      uisfx.toggle();
-    });
-
     this.themeBtn.addEventListener('click', () => {
       uisfx.play('click');
       const cur = store.get().theme;
@@ -964,30 +630,12 @@ export class TopHeader {
       store.patch({ railCollapsed: !store.get().railCollapsed });
     });
 
-    this.el.querySelector('[data-action="open-update"]')?.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      store.openUpdateModal();
-    });
-
-    this.el.querySelector('[data-action="open-help"]')?.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      store.openHelp('quickstart');
-    });
-
     this.el.querySelector('[data-action="open-settings"]')?.addEventListener('click', () => {
       this.actions.onOpenSettings?.();
     });
 
     this.askBtn?.addEventListener('click', () => {
       this.actions.onToggleAsk?.();
-    });
-
-    this.notebookBtn?.addEventListener('click', () => {
-      this.actions.onToggleNotebookConsole?.();
-    });
-
-    this.el.querySelector('.github-btn')?.addEventListener('click', () => {
-      uisfx.play('click');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
@@ -1163,28 +811,8 @@ export class TopHeader {
   }
 
   private syncSound(enabled: boolean): void {
-    if (this.soundBtn) {
-      this.soundBtn.innerHTML = enabled ? SOUND_ON_SVG : SOUND_OFF_SVG;
-      this.soundBtn.setAttribute('aria-pressed', String(enabled));
-      this.soundBtn.classList.toggle('muted', !enabled);
-      this.soundBtn.dataset.tipTitle = enabled ? 'UI Sound Effects: On' : 'UI Sound Effects: Muted';
-      this.soundBtn.dataset.tip = enabled
-        ? 'Click to mute subtle Web Audio feedback across the studio.'
-        : 'Click to re-enable subtle Web Audio feedback.';
-    }
     const check = this.el.querySelector('[data-check="sound"]');
     if (check) check.textContent = enabled ? '✓' : '';
-  }
-
-  private jumpScale(scale: ScaleId): void {
-    uisfx.play('scale');
-    const st = store.get();
-    const first = [...st.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scale);
-    if (first) {
-      store.selectObject(first);
-    } else {
-      store.patch({ activeScale: scale, suiteFilter: 'ALL' });
-    }
   }
 
   private runCommand(cmd: string): void {
@@ -1265,30 +893,6 @@ export class TopHeader {
       case 'open-github':
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
-        break;
-      case 'scale-ism':
-        this.jumpScale('ISM');
-        break;
-      case 'scale-cgm':
-        this.jumpScale('CGM');
-        break;
-      case 'scale-icm':
-        this.jumpScale('ICM');
-        break;
-      case 'scale-igm':
-        this.jumpScale('IGM');
-        break;
-      case 'layout-split':
-        uisfx.play('select');
-        store.patch({ layoutMode: 'split' });
-        break;
-      case 'layout-3d':
-        uisfx.play('select');
-        store.patch({ layoutMode: '3d' });
-        break;
-      case 'layout-spectra':
-        uisfx.play('select');
-        store.patch({ layoutMode: 'spectra' });
         break;
       case 'open-palette':
         uisfx.play('popover-open');
@@ -1572,21 +1176,15 @@ export class TopHeader {
       <kbd class="kbd crumb-kbd">⌘K</kbd>
     `;
 
+    const nextThemeLabel = state.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
     if (this.themeBtn) {
-      const nextLabel =
-        state.theme === 'dark' ? 'Switch to Light Alabaster Glass' : 'Switch to Dark Obsidian Glass';
       this.themeBtn.innerHTML = state.theme === 'dark' ? THEME_SUN_SVG : THEME_MOON_SVG;
-      this.themeBtn.dataset.tipTitle = nextLabel;
-      this.themeBtn.dataset.tip = 'Toggle high-contrast Obsidian Dark and Alabaster Light workspace surfaces.';
-      this.themeBtn.dataset.tipShortcut = 'T';
-      this.themeBtn.setAttribute('aria-label', `${nextLabel} (T)`);
+      this.themeBtn.dataset.tipTitle = nextThemeLabel;
+      this.themeBtn.setAttribute('aria-label', nextThemeLabel);
     }
 
     const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
-    if (themeMenuLabel) {
-      themeMenuLabel.textContent =
-        state.theme === 'dark' ? 'Switch to Light Alabaster' : 'Switch to Dark Obsidian';
-    }
+    if (themeMenuLabel) themeMenuLabel.textContent = nextThemeLabel;
 
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
       const node = this.el.querySelector(`[data-check="${key}"]`);
@@ -1605,14 +1203,6 @@ export class TopHeader {
 
     const cvdNode = this.el.querySelector('[data-check="colorblindSafe"]');
     if (cvdNode) cvdNode.textContent = state.colorblindSafe ? '✓' : '';
-
-    this.el.querySelectorAll<HTMLElement>('[data-scale-check]').forEach((node) => {
-      node.textContent = node.dataset.scaleCheck === state.activeScale ? '✓' : '';
-    });
-
-    this.el.querySelectorAll<HTMLElement>('[data-layout-check]').forEach((node) => {
-      node.textContent = node.dataset.layoutCheck === state.layoutMode ? '✓' : '';
-    });
   }
 
   setAskOpen(open: boolean): void {
@@ -1622,9 +1212,8 @@ export class TopHeader {
   }
 
   setNotebookConsoleOpen(open: boolean): void {
-    if (!this.notebookBtn) return;
-    this.notebookBtn.classList.toggle('active', open);
-    this.notebookBtn.setAttribute('aria-expanded', String(open));
+    const check = this.el.querySelector('[data-check="notebook"]');
+    if (check) check.textContent = open ? '✓' : '';
   }
 
   setComputeTarget(opts: {
@@ -1636,6 +1225,7 @@ export class TopHeader {
   }): void {
     if (!this.computePillBtn || !this.computePillLabelEl) return;
     const isRemote = opts.mode === 'remote' && Boolean(opts.host);
+    this.computePillBtn.hidden = !isRemote;
     this.computePillBtn.classList.toggle('is-remote', isRemote);
     if (isRemote && opts.host) {
       this.computePillLabelEl.textContent = `Remote: ${opts.host}`;
@@ -1660,6 +1250,7 @@ export class TopHeader {
   private syncMacro(mState: MacroStoreState): void {
     if (!this.macroPillBtn || !this.macroPillLabelEl || !this.macroPillCountEl) return;
     const enabledCount = mState.steps.filter((s) => s.enabled).length;
+    this.macroPillBtn.hidden = !mState.isRecording;
     this.macroPillBtn.classList.toggle('is-recording', mState.isRecording);
     this.macroPillBtn.classList.toggle('has-steps', enabledCount > 0);
     this.macroPillLabelEl.textContent = mState.isRecording ? 'Rec' : 'Macro';
