@@ -10,6 +10,7 @@
 //! Log-valued fields (n_H, T, Z, ions, ...) are averaged in linear space and reported as log10,
 //! matching temet's `sphMap` convention.
 
+use crate::emissivity::surface_brightness_cgs;
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
 use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
@@ -21,14 +22,15 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::time::Instant;
 
-/// Hard cap on map side length (per-thread accumulators are `3 * n^2` f64).
-pub const MAX_MAP_PIX: usize = 1024;
+/// Hard cap on map side length (per-thread accumulators are `3 * n^2` f64), as for projections.
+pub const MAX_MAP_PIX: usize = 512;
 
 /// Mapped quantity: any per-cell [`VolumeField`] plus kinematic fields that need the camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MapField {
     Cell(VolumeField),
-    /// Radial velocity about the snapshot centre [km/s] (snapshot velocities are halo-frame).
+    /// Radial velocity about the snapshot centre [km/s], in the snapshot's own velocity frame
+    /// (no bulk halo velocity is subtracted).
     Vrad,
     /// Line-of-sight velocity `v . los` [km/s].
     VelLos,
@@ -80,7 +82,10 @@ impl MapField {
             Self::Cell(VolumeField::NH | VolumeField::Ion(_) | VolumeField::H2) => {
                 Some((KPC_TO_CM, "log10(cm^-2)"))
             }
-            Self::Cell(VolumeField::SbLine(_)) => Some((KPC_TO_CM, "log10(erg s^-1 cm^-2)")),
+            // integral(eps ds) is turned into SB with the 4 pi (1+z)^4 dimming in `render_field_map`
+            Self::Cell(VolumeField::SbLine(_)) => {
+                Some((KPC_TO_CM, "log10(erg s^-1 cm^-2 arcsec^-2)"))
+            }
             Self::Cell(VolumeField::ComptonY) => Some((1.0, "log10(y)")),
             Self::Cell(VolumeField::Sfr) => Some((1.0, "log10(Msun yr^-1 kpc^-2)")),
             _ => None,
@@ -385,7 +390,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             }
             g
         })
-        .reduce(make, |mut x, y| {
+        .reduce_with(|mut x, y| {
             for p in 0..n_pix {
                 x.a[p] = match acc {
                     Acc::Sum => x.a[p] + y.a[p],
@@ -399,13 +404,19 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             }
             x.cells += y.cells;
             x
-        });
+        })
+        .unwrap_or_else(make);
 
     let is_log = column.is_some() || (field.is_log() && !sigma);
+    let is_sb = matches!(field, MapField::Cell(VolumeField::SbLine(_)));
     let values: Vec<f32> = (0..n_pix)
         .map(|p| {
             let lin = if let Some((factor, _)) = column {
-                g.a[p] * factor
+                if is_sb {
+                    surface_brightness_cgs(g.a[p] * factor, z)
+                } else {
+                    g.a[p] * factor
+                }
             } else if g.b[p] <= 0.0 {
                 f64::NAN
             } else if acc != Acc::Sum {
@@ -611,21 +622,85 @@ mod tests {
 
     #[test]
     fn slice_converges_to_projection_and_depth_cuts_cells() {
-        // hot upper half, cool lower half
-        let snap = slab(20, 8, 50.0, 40.0, |z| if z > 0.0 { 1e6 } else { 1e4 });
+        // cool midplane |z| < 20 kpc inside hot outer layers
+        let snap = slab(20, 8, 50.0, 40.0, |z| if z.abs() > 20.0 { 1e6 } else { 1e4 });
         let proj = render_field_map(&snap, &req(&snap, "T", MapMethod::Weighted)).unwrap();
         let wide = MapMethod::Slice {
             thickness_kpc: 1.0e6,
         };
         let wide = render_field_map(&snap, &req(&snap, "T", wide)).unwrap();
         assert_eq!(proj.values, wide.values);
+        // mass-weighted mean of equal 1e4 and 1e6 masses
+        assert!((centre(&proj) - (0.5 * (1e4 + 1e6_f64)).log10()).abs() < 1e-4);
 
         let mut r = req(&snap, "T", MapMethod::Weighted);
-        r.depth_kpc = Some(40.0); // cells within |z| <= 20 kpc (+ hsml)
+        r.depth_kpc = Some(20.0); // |z| <= 10 kpc plus hsml keeps only the cool layers
         let thin = render_field_map(&snap, &r).unwrap();
         assert!(thin.cells_used < proj.cells_used);
-        // mass-weighted mean of 1e4 and 1e6
-        assert!((centre(&proj) - (0.5 * (1e4 + 1e6_f64)).log10()).abs() < 1e-4);
+        assert!((centre(&thin) - 4.0).abs() < 1e-4, "thin T {}", centre(&thin));
+    }
+
+    #[test]
+    fn weighting_changes_the_mean() {
+        // hot upper half is 10x denser and 10x heavier, so cell volumes stay equal
+        let mut snap = slab(20, 8, 50.0, 40.0, |z| if z > 0.0 { 1e6 } else { 1e4 });
+        for i in 0..snap.len() {
+            if snap.z_kpc[i] > 0.0 {
+                snap.nh_cm3[i] *= 10.0;
+                snap.mass_msun[i] *= 10.0;
+            }
+        }
+        let t = |w: &str| {
+            let mut r = req(&snap, "T", MapMethod::Weighted);
+            r.weight = MapWeight::from_name(w).unwrap();
+            centre(&render_field_map(&snap, &r).unwrap())
+        };
+        let by_mass = ((10.0 * 1e6 + 1e4) / 11.0_f64).log10();
+        let by_vol = (0.5 * (1e6 + 1e4_f64)).log10();
+        assert!((t("mass") - by_mass).abs() < 1e-4, "mass {}", t("mass"));
+        assert!((t("volume") - by_vol).abs() < 1e-4, "volume {}", t("volume"));
+        assert!((t("none") - by_vol).abs() < 1e-4, "none {}", t("none"));
+        // n_H V is proportional to mass here
+        assert!((t("nH") - by_mass).abs() < 1e-4, "nH-weighted {}", t("nH"));
+    }
+
+    #[test]
+    fn edge_on_view_puts_the_slab_axis_vertical() {
+        let snap = slab(20, 8, 50.0, 40.0, |z| if z > 0.0 { 1e6 } else { 1e4 });
+        let mut r = req(&snap, "T", MapMethod::Weighted);
+        r.camera = ProjectionCamera::from_view_name(&snap, "edge");
+        let m = render_field_map(&snap, &r).unwrap();
+        assert_eq!(m.view, "edge");
+        // row 0 is -half along `up` (= +z for edge-on): z = -20 kpc at row ~19, +20 at row ~44
+        let at = |row: usize| m.values[row * m.width + m.width / 2] as f64;
+        assert!((at(19) - 4.0).abs() < 1e-4, "lower {}", at(19));
+        assert!((at(44) - 6.0).abs() < 1e-4, "upper {}", at(44));
+        // column through the 100 kpc wide slab along the edge-on LOS
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.camera = ProjectionCamera::from_view_name(&snap, "edge");
+        let c = render_field_map(&snap, &r).unwrap();
+        let n_exp = 1e-3 * 100.0 * KPC_TO_CM;
+        let n_c = 10f64.powf(centre(&c));
+        assert!(((n_c - n_exp) / n_exp).abs() < 0.02, "{n_c} vs {n_exp}");
+    }
+
+    #[test]
+    fn surface_brightness_matches_slab_convention() {
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        snap.meta.redshift = 0.5;
+        let m = render_field_map(&snap, &req(&snap, "SB_OVI_1032", MapMethod::Column)).unwrap();
+        assert_eq!(m.unit, "log10(erg s^-1 cm^-2 arcsec^-2)");
+        let idx = crate::emissivity::line_index_by_id("OVI_1032").unwrap();
+        // SB = integral(eps ds) / (4 pi (1+z)^4) per arcsec^2 through the 80 kpc deep slab
+        let expect = crate::emissivity::slab_log10_surface_brightness(
+            idx,
+            -3.0,
+            0.3_f64.log10(),
+            2.0e5_f64.log10(),
+            80.0,
+            0.5,
+        );
+        assert!((centre(&m) - expect).abs() < 0.01, "{} vs {expect}", centre(&m));
     }
 
     #[test]
