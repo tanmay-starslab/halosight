@@ -8,6 +8,7 @@
 use crate::ionization::{all_16_ion_densities, ion_number_density, IonId, ALL_IONS, NUM_IONS};
 use crate::raycast::RayCellSample;
 use crate::snapshot::GasSnapshot;
+use crate::voigt::{oversample_factor, synthesize_ion_spectrum_with_k, SynthesisConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -337,6 +338,20 @@ pub struct IonColumnContribution {
     pub contribution_frac: f64,
 }
 
+/// Subset-isolated optical depth and normalized flux profile $F_{\mathrm{subset}}(v) = e^{-\tau_{\mathrm{subset}}(v)}$
+/// computed strictly from matched LOS gas cells on the same velocity grid as the total spectrum,
+/// preserving exact optical-depth additivity $\tau_{\mathrm{subset}}(v) + \tau_{\mathrm{complement}}(v) = \tau_{\mathrm{total}}(v)$.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubsetIonFluxOverlay {
+    pub ion: String,
+    pub label: String,
+    pub velocity_kms: Vec<f64>,
+    pub tau_subset: Vec<f64>,
+    pub flux_subset: Vec<f64>,
+    pub tau_total: Vec<f64>,
+    pub flux_total: Vec<f64>,
+}
+
 /// Full result of evaluating stacked subsets on a [`GasSnapshot`] and optional active LOS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubsetEvalResult {
@@ -349,6 +364,9 @@ pub struct SubsetEvalResult {
     pub matched_los_indices: Vec<usize>,
     /// Uniformly subsampled 3D positions `[x, y, z]` [kpc relative to center] of selected cells for rapid 3D overlay.
     pub preview_cloud_xyz: Vec<[f32; 3]>,
+    /// Per-ion subset-isolated optical depth and normalized flux profiles for spectral overlays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subset_ion_profiles: Vec<SubsetIonFluxOverlay>,
 }
 
 /// Compact 3D `u8` GPU occupancy mask volume (`0..=255` occupancy fraction in x-fastest WebGL2 order).
@@ -1019,11 +1037,80 @@ fn synthesize_reference_los(snap: &GasSnapshot) -> Vec<LosParcelInput> {
         .collect()
 }
 
+/// Synthesize per-ion subset-isolated optical depth and normalized flux profiles
+/// $F_{\mathrm{subset}}(v) = e^{-\tau_{\mathrm{subset}}(v)}$ strictly from matched [`RayCellSample`]
+/// segments using the full ray's oversampling factor so that
+/// $\tau_{\mathrm{subset}}(v) + \tau_{\mathrm{complement}}(v) = \tau_{\mathrm{total}}(v)$ to machine precision.
+pub fn synthesize_subset_ion_profiles(
+    samples: &[RayCellSample],
+    mask: &[bool],
+    vel_window_kms: f64,
+    num_pixels: usize,
+) -> Vec<SubsetIonFluxOverlay> {
+    let v_win = if vel_window_kms.is_finite() && vel_window_kms > 10.0 {
+        vel_window_kms.clamp(50.0, 5000.0)
+    } else {
+        500.0
+    };
+    let n_pix = num_pixels.clamp(65, 1025);
+    let cfg = SynthesisConfig {
+        v_min_kms: -v_win,
+        v_max_kms: v_win,
+        num_pixels: n_pix,
+        resolving_power: None,
+        resolving_power_euv: None,
+        resolving_power_xray: None,
+        lsf: None,
+        snr: None,
+        b_turb_kms: 10.0,
+        noise_seed: 0,
+        run_voigt_fit: false,
+    };
+
+    let subset_samples: Vec<RayCellSample> = samples
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| mask.get(idx).copied().unwrap_or(false))
+        .map(|(_, s)| s.clone())
+        .collect();
+
+    ALL_IONS
+        .par_iter()
+        .map(|&ion| {
+            let spec = ion.spec();
+            let k = oversample_factor(ion, samples, &cfg);
+            let total = synthesize_ion_spectrum_with_k(ion, samples, &cfg, k);
+            let sub = synthesize_ion_spectrum_with_k(ion, &subset_samples, &cfg, k);
+            SubsetIonFluxOverlay {
+                ion: spec.name.to_string(),
+                label: spec.label.to_string(),
+                velocity_kms: total.velocity_kms,
+                tau_subset: sub.tau,
+                flux_subset: sub.flux_true,
+                tau_total: total.tau,
+                flux_total: total.flux_true,
+            }
+        })
+        .collect()
+}
+
 /// Evaluate stacked GlueViz-style subsets on `snap` (and optional active LOS parcels) in `rayon`-parallel FP64.
 pub fn evaluate_subsets(
     snap: &GasSnapshot,
     subsets: &[SubsetSpec],
     active_los_opt: Option<&[LosParcelInput]>,
+) -> SubsetEvalResult {
+    evaluate_subsets_with_vel_grid(snap, subsets, active_los_opt, 500.0, 201)
+}
+
+/// Evaluate stacked GlueViz-style subsets on `snap` with an explicit spectral velocity grid
+/// `[-vel_window_kms, +vel_window_kms]` and `num_pixels` for subset-isolated flux overlays.
+pub fn evaluate_subsets_with_vel_grid(
+    snap: &GasSnapshot,
+    subsets: &[SubsetSpec],
+    active_los_opt: Option<&[LosParcelInput]>,
+    vel_window_kms: f64,
+    num_pixels: usize,
 ) -> SubsetEvalResult {
     let n = snap.len();
 
@@ -1100,12 +1187,15 @@ pub fn evaluate_subsets(
     let mut total_cols = [0.0_f64; NUM_IONS];
     let mut subset_cols = [0.0_f64; NUM_IONS];
     let mut matched_los_indices = Vec::new();
+    let mut ray_samples: Vec<RayCellSample> = Vec::with_capacity(los_parcels.len());
+    let mut s_cum_kpc = 0.0_f64;
 
     for (idx, parcel) in los_parcels.iter().enumerate() {
         let nh = 10.0_f64.powf(parcel.log_nh).max(1e-12);
         let t = 10.0_f64.powf(parcel.log_t).max(10.0);
         let z = 10.0_f64.powf(parcel.log_z).max(1e-6);
-        let dl_cm = parcel.dl_kpc.max(1e-6) * KPC_CM;
+        let dl_kpc = parcel.dl_kpc.max(1e-6);
+        let dl_cm = dl_kpc * KPC_CM;
         let ion_n = all_16_ion_densities(nh, t, z, z_red);
         let matched = los_mask.get(idx).copied().unwrap_or(false);
         if matched {
@@ -1118,7 +1208,25 @@ pub fn evaluate_subsets(
                 subset_cols[k] += dcol;
             }
         }
+        ray_samples.push(RayCellSample {
+            s_kpc: s_cum_kpc + 0.5 * dl_kpc,
+            dl_kpc,
+            v_los_kms: parcel.v_los_kms,
+            nh_cm3: nh,
+            temp_k: t,
+            z_zsun: z,
+            cell_index: idx,
+            ion_densities: ion_n,
+        });
+        s_cum_kpc += dl_kpc;
     }
+
+    let has_enabled_subset = subsets.iter().any(|s| s.enabled);
+    let subset_ion_profiles = if has_enabled_subset && !ray_samples.is_empty() {
+        synthesize_subset_ion_profiles(&ray_samples, &los_mask, vel_window_kms, num_pixels)
+    } else {
+        Vec::new()
+    };
 
     let ion_contributions: Vec<IonColumnContribution> = ALL_IONS
         .iter()
@@ -1152,6 +1260,7 @@ pub fn evaluate_subsets(
         ion_contributions,
         matched_los_indices,
         preview_cloud_xyz,
+        subset_ion_profiles,
     }
 }
 
@@ -1745,5 +1854,171 @@ mod tests {
         let js = export_subset_json(&snap, &eval, "test-source", 10);
         assert_eq!(js["rows_exported"].as_u64().unwrap(), 10);
         assert_eq!(js["source"].as_str().unwrap(), "test-source");
+    }
+
+    #[test]
+    fn test_subset_optical_depth_additivity_exact() {
+        let snap = make_test_snapshot();
+        // Multiphase LOS parcels spanning distinct velocities & temperatures
+        let parcels = vec![
+            LosParcelInput {
+                log_nh: -2.2,
+                log_t: 4.15,
+                log_z: -0.2,
+                dl_kpc: 4.0,
+                v_los_kms: -140.0,
+                v_r_kms: -140.0,
+                b_mag_ug: 1.5,
+                radius_kpc: 25.0,
+            },
+            LosParcelInput {
+                log_nh: -3.4,
+                log_t: 5.45,
+                log_z: -0.3,
+                dl_kpc: 12.0,
+                v_los_kms: -35.0,
+                v_r_kms: -35.0,
+                b_mag_ug: 0.6,
+                radius_kpc: 45.0,
+            },
+            LosParcelInput {
+                log_nh: -3.6,
+                log_t: 5.55,
+                log_z: -0.3,
+                dl_kpc: 15.0,
+                v_los_kms: 45.0,
+                v_r_kms: 45.0,
+                b_mag_ug: 0.4,
+                radius_kpc: 65.0,
+            },
+            LosParcelInput {
+                log_nh: -4.2,
+                log_t: 6.3,
+                log_z: -0.4,
+                dl_kpc: 30.0,
+                v_los_kms: 185.0,
+                v_r_kms: 185.0,
+                b_mag_ug: 0.2,
+                radius_kpc: 95.0,
+            },
+        ];
+
+        // Case 1: Velocity-window brush [-80, +80] km/s (matches parcels 1 & 2) vs its exact complement
+        let vel_pred = SelectionPredicate::Range1D {
+            field: SelectionField::VlosKms,
+            min: -80.0,
+            max: 80.0,
+        };
+        let sub_vel = SubsetSpec {
+            id: "v-sub".into(),
+            name: "v [-80, +80]".into(),
+            color: "#38bdf8".into(),
+            predicates: vec![vel_pred.clone()],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+        let sub_vel_comp = SubsetSpec {
+            id: "v-comp".into(),
+            name: "Complement".into(),
+            color: "#f59e0b".into(),
+            predicates: vec![vel_pred],
+            combine_op: SubsetOp::Invert,
+            enabled: true,
+        };
+
+        let eval_sub = evaluate_subsets_with_vel_grid(&snap, &[sub_vel], Some(&parcels), 500.0, 201);
+        let eval_comp =
+            evaluate_subsets_with_vel_grid(&snap, &[sub_vel_comp], Some(&parcels), 500.0, 201);
+
+        assert_eq!(eval_sub.matched_los_indices, vec![1, 2]);
+        assert_eq!(eval_comp.matched_los_indices, vec![0, 3]);
+        assert_eq!(eval_sub.subset_ion_profiles.len(), NUM_IONS);
+        assert_eq!(eval_comp.subset_ion_profiles.len(), NUM_IONS);
+
+        for (p_sub, p_comp) in eval_sub
+            .subset_ion_profiles
+            .iter()
+            .zip(eval_comp.subset_ion_profiles.iter())
+        {
+            assert_eq!(p_sub.ion, p_comp.ion);
+            assert_eq!(p_sub.velocity_kms.len(), 201);
+            for idx in 0..p_sub.velocity_kms.len() {
+                let tau_sum = p_sub.tau_subset[idx] + p_comp.tau_subset[idx];
+                let tau_tot = p_sub.tau_total[idx];
+                let err = (tau_sum - tau_tot).abs();
+                assert!(
+                    err < 1e-12 * (1.0 + tau_tot),
+                    "ion {} pixel {} optical-depth additivity violated: {} + {} != {} (err={})",
+                    p_sub.ion,
+                    idx,
+                    p_sub.tau_subset[idx],
+                    p_comp.tau_subset[idx],
+                    tau_tot,
+                    err
+                );
+                assert!(p_sub.flux_subset[idx] >= 0.0 && p_sub.flux_subset[idx] <= 1.0);
+                assert!(p_sub.flux_subset[idx] >= p_sub.flux_total[idx] - 1e-12);
+            }
+        }
+
+        // Verify O VI subset absorbs strongly near v=0..+45 km/s and recovers to continuum at -350 km/s
+        let ovi = eval_sub
+            .subset_ion_profiles
+            .iter()
+            .find(|p| p.ion == "OVI")
+            .unwrap();
+        let center_idx = 100; // v = 0 km/s
+        let far_idx = 30; // v = -350 km/s
+        assert!(ovi.tau_subset[center_idx] > 0.01, "OVI should absorb inside brushed window");
+        assert!(ovi.flux_subset[center_idx] < 0.99);
+        assert!(ovi.flux_subset[far_idx] > 0.999);
+
+        // Case 2: Phase-space Box2D predicate additivity
+        let phase_pred = SelectionPredicate::Box2D {
+            x_field: SelectionField::Log10Nh,
+            y_field: SelectionField::Log10T,
+            x_min: -4.0,
+            x_max: -3.0,
+            y_min: 5.0,
+            y_max: 6.0,
+        };
+        let eval_ph = evaluate_subsets_with_vel_grid(
+            &snap,
+            &[SubsetSpec {
+                id: "ph".into(),
+                name: "Warm-Hot".into(),
+                color: "#10b981".into(),
+                predicates: vec![phase_pred.clone()],
+                combine_op: SubsetOp::Union,
+                enabled: true,
+            }],
+            Some(&parcels),
+            500.0,
+            201,
+        );
+        let eval_ph_comp = evaluate_subsets_with_vel_grid(
+            &snap,
+            &[SubsetSpec {
+                id: "ph-c".into(),
+                name: "Not Warm-Hot".into(),
+                color: "#f43f5e".into(),
+                predicates: vec![phase_pred],
+                combine_op: SubsetOp::Invert,
+                enabled: true,
+            }],
+            Some(&parcels),
+            500.0,
+            201,
+        );
+        for (a, b) in eval_ph
+            .subset_ion_profiles
+            .iter()
+            .zip(eval_ph_comp.subset_ion_profiles.iter())
+        {
+            for idx in 0..a.velocity_kms.len() {
+                let err = ((a.tau_subset[idx] + b.tau_subset[idx]) - a.tau_total[idx]).abs();
+                assert!(err < 1e-12 * (1.0 + a.tau_total[idx]));
+            }
+        }
     }
 }

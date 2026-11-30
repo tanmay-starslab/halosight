@@ -52,7 +52,7 @@ export interface SelectionSubset {
   predicates: SelectionPredicate[];
   combine_op: SubsetOp;
   enabled: boolean;
-  origin?: 'phase' | 'radial' | 'catalog';
+  origin?: 'phase' | 'radial' | 'catalog' | 'spectra';
 }
 
 export interface SubsetSummary {
@@ -93,6 +93,16 @@ export interface IonColumnContribution {
   contribution_frac: number;
 }
 
+export interface SubsetIonFluxOverlay {
+  ion: string;
+  label: string;
+  velocity_kms: number[];
+  tau_subset: number[];
+  flux_subset: number[];
+  tau_total: number[];
+  flux_total: number[];
+}
+
 export interface SelectionEvaluateResponse {
   source_label: string;
   is_synthetic_fallback: boolean;
@@ -103,6 +113,7 @@ export interface SelectionEvaluateResponse {
   matched_los_indices: number[];
   matched_sightline_indices: number[];
   preview_cloud_xyz: Array<[number, number, number]>;
+  subset_ion_profiles?: SubsetIonFluxOverlay[];
   elapsed_ms: number;
 }
 
@@ -123,6 +134,8 @@ export interface EvaluateContext {
   suite?: string;
   boxSizeKpc?: number;
   losParcels?: LosParcelPayload[];
+  velWindowKms?: number;
+  profilePixels?: number;
 }
 
 export interface CatalogBrushSelection {
@@ -370,6 +383,11 @@ export function inferSubsetName(pred: SelectionPredicate, index: number): string
     if (cy < 6.45) return 'Hot Virial Halo';
     return 'Shocked / ICM';
   }
+  if (pred.kind === 'range1d' && pred.field === 'vlos_kms') {
+    const lo = Math.round(Math.min(pred.min, pred.max));
+    const hi = Math.round(Math.max(pred.min, pred.max));
+    return `v [${lo}, ${hi}] km/s`;
+  }
   if (pred.kind === 'range1d' && pred.field === 'radius_kpc') {
     const hi = Math.max(pred.min, pred.max);
     return hi <= 60 ? 'Inner Halo' : 'Outer CGM';
@@ -477,7 +495,7 @@ class SelectionStore {
 
   addPredicateBrush(
     predicate: SelectionPredicate,
-    opts?: { name?: string; origin?: 'phase' | 'radial' | 'catalog'; context?: EvaluateContext },
+    opts?: { name?: string; origin?: 'phase' | 'radial' | 'catalog' | 'spectra'; context?: EvaluateContext },
   ): SelectionSubset {
     const mode = this.state.combineMode;
     const isReplace = mode === 'new' || this.state.subsets.length === 0;
@@ -518,6 +536,42 @@ class SelectionStore {
       this.lastContext = opts.context;
     }
     void this.evaluateWithBackend(opts?.context ?? this.lastContext);
+    return subset;
+  }
+
+  /**
+   * GlueViz-style bidirectional velocity-window brush from SpectraPane (Shift+Drag).
+   * Creates or combines a `range1d` predicate on `vlos_kms` with `origin: 'spectra'`
+   * and broadcasts `cgs-set-subset-mask` to `Viewport3D.ts`.
+   */
+  brushVelocityRange(
+    vMinKms: number,
+    vMaxKms: number,
+    ionLabel?: string,
+    context?: EvaluateContext,
+  ): SelectionSubset {
+    const lo = Math.min(vMinKms, vMaxKms);
+    const hi = Math.max(vMinKms, vMaxKms);
+    const shortIon = ionLabel ? ionLabel.replace(/\s+\d+(?:\.\d+)?$/, '').trim() : '';
+    const loTxt = `${lo >= 0 ? '+' : ''}${Math.round(lo)}`;
+    const hiTxt = `${hi >= 0 ? '+' : ''}${Math.round(hi)}`;
+    const name = shortIon
+      ? `${shortIon} [${loTxt}, ${hiTxt}] km/s`
+      : `v [${loTxt}, ${hiTxt}] km/s`;
+    const subset = this.addPredicateBrush(
+      {
+        kind: 'range1d',
+        field: 'vlos_kms',
+        min: lo,
+        max: hi,
+      },
+      {
+        name,
+        origin: 'spectra',
+        context,
+      },
+    );
+    this.broadcast3dMask();
     return subset;
   }
 
@@ -647,6 +701,8 @@ class SelectionStore {
       scale: this.lastContext.scale,
       suite: this.lastContext.suite,
       box_size_kpc: this.lastContext.boxSizeKpc,
+      vel_window_kms: this.lastContext.velWindowKms,
+      profile_pixels: this.lastContext.profilePixels,
     };
 
     try {

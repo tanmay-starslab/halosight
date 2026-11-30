@@ -1,0 +1,259 @@
+import type { LosParcelPayload, SelectionSubset, SubsetIonFluxOverlay } from '../state/selection';
+import type { LosProfileSample } from '../types';
+
+export interface ActiveVelocityBrushWindow {
+  vMin: number;
+  vMax: number;
+  color: string;
+  name: string;
+}
+
+export interface SubsetFluxOverlaySeries {
+  velocity_kms: number[];
+  flux_subset: number[];
+  color: string;
+  isExactBackend: boolean;
+}
+
+const LIGHT_MODE_STROKE_MAP: Record<string, string> = {
+  '#38bdf8': '#0369a1',
+  '#f59e0b': '#b45309',
+  '#10b981': '#047857',
+  '#f43f5e': '#be123c',
+  '#a78bfa': '#6d28d9',
+  '#fb923c': '#c2410c',
+};
+
+/**
+ * Return a WCAG 2.2 AA high-contrast stroke color for the active subset overlay
+ * in both Dark and Light themes (maps bright dark-mode hues to deep >=5:1 tones on light canvas).
+ */
+export function resolveSubsetStrokeColor(color: string, isLight: boolean): string {
+  const normalized = color.trim().toLowerCase();
+  if (!isLight) return color;
+  return LIGHT_MODE_STROKE_MAP[normalized] ?? color;
+}
+
+/** Map a canvas pixel X inside `[plotX, plotX + plotW]` to velocity in `[-velWindowKms, +velWindowKms]`. */
+export function pixelXToVelocity(
+  xPx: number,
+  plotX: number,
+  plotW: number,
+  velWindowKms: number,
+): number {
+  const safeW = Math.max(1, plotW);
+  const safeWin = Math.max(1, Math.abs(velWindowKms));
+  const frac = Math.max(0, Math.min(1, (xPx - plotX) / safeW));
+  return (frac * 2 - 1) * safeWin;
+}
+
+/** Map a velocity in `[-velWindowKms, +velWindowKms]` to canvas pixel X inside `[plotX, plotX + plotW]`. */
+export function velocityToPixelX(
+  vKms: number,
+  plotX: number,
+  plotW: number,
+  velWindowKms: number,
+): number {
+  const safeW = Math.max(1, plotW);
+  const safeWin = Math.max(1, Math.abs(velWindowKms));
+  const clampedV = Math.max(-safeWin, Math.min(safeWin, vKms));
+  return plotX + ((clampedV + safeWin) / (2 * safeWin)) * safeW;
+}
+
+/** Normalize, clamp, and enforce a minimum width on a dragged velocity window `[vA, vB]`. */
+export function normalizeVelocityWindow(
+  vA: number,
+  vB: number,
+  velWindowKms: number,
+  minWidthKms = 2,
+): [number, number] | null {
+  if (!Number.isFinite(vA) || !Number.isFinite(vB) || !Number.isFinite(velWindowKms)) {
+    return null;
+  }
+  const safeWin = Math.max(1, Math.abs(velWindowKms));
+  const lo = Math.max(-safeWin, Math.min(safeWin, Math.min(vA, vB)));
+  const hi = Math.max(-safeWin, Math.min(safeWin, Math.max(vA, vB)));
+  if (hi - lo < minWidthKms) return null;
+  return [lo, hi];
+}
+
+/** Extract the active `vlos_kms` `range1d` velocity window from enabled subsets (if present). */
+export function extractActiveVelocityRange(
+  subsets: readonly SelectionSubset[],
+): ActiveVelocityBrushWindow | null {
+  const enabled = subsets.filter((s) => s.enabled);
+  for (let i = enabled.length - 1; i >= 0; i--) {
+    const sub = enabled[i];
+    for (const pred of sub.predicates) {
+      if (pred.kind === 'range1d' && pred.field === 'vlos_kms') {
+        const lo = Math.min(pred.min, pred.max);
+        const hi = Math.max(pred.min, pred.max);
+        if (Number.isFinite(lo) && Number.isFinite(hi)) {
+          return { vMin: lo, vMax: hi, color: sub.color, name: sub.name };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Normalize an ion identifier or display label (e.g. `"O VI 1031.9"`, `"OVI_1032"`) to `"ovi"`. */
+export function canonicalIonKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withoutWave = trimmed.replace(/\s+\d+(?:\.\d+)?\s*(?:A|Å)?$/i, '').trim();
+  const firstToken = withoutWave.split(/[_-]+/)[0] ?? withoutWave;
+  return firstToken.replace(/[^a-zA-Z]/g, '').toLowerCase();
+}
+
+/** Find the backend `SubsetIonFluxOverlay` matching a spectrum panel's `ionId` or `label`. */
+export function findSubsetProfileForIon(
+  profiles: readonly SubsetIonFluxOverlay[] | undefined,
+  ionId: string,
+  label?: string,
+): SubsetIonFluxOverlay | null {
+  if (!profiles || profiles.length === 0) return null;
+  const keyId = canonicalIonKey(ionId);
+  const keyLabel = label ? canonicalIonKey(label) : '';
+  for (const p of profiles) {
+    const pIon = canonicalIonKey(p.ion);
+    if (keyId && pIon === keyId) return p;
+    if (keyLabel && pIon === keyLabel) return p;
+    const pLbl = canonicalIonKey(p.label);
+    if (keyId && pLbl === keyId) return p;
+    if (keyLabel && pLbl === keyLabel) return p;
+  }
+  return null;
+}
+
+/**
+ * Immediate client-side subset flux preview while `/api/selection/evaluate` is in flight
+ * or when viewing hosted spectra without raw LOS parcels. Isolates the total spectrum
+ * absorption inside `[vMinKms, vMaxKms]` with a smooth cosine taper at the edges.
+ */
+export function buildLocalSubsetFluxFallback(
+  spec: { velocity: ArrayLike<number>; intrinsic: ArrayLike<number>; voigtFit: ArrayLike<number> },
+  vMinKms: number,
+  vMaxKms: number,
+  taperKms = 8,
+): { velocity_kms: number[]; flux_subset: number[] } {
+  const lo = Math.min(vMinKms, vMaxKms);
+  const hi = Math.max(vMinKms, vMaxKms);
+  const srcFlux =
+    spec.intrinsic.length === spec.velocity.length
+      ? spec.intrinsic
+      : spec.voigtFit.length === spec.velocity.length
+        ? spec.voigtFit
+        : [];
+  const n = spec.velocity.length;
+  const velocity_kms = new Array<number>(n);
+  const flux_subset = new Array<number>(n);
+  const safeTaper = Math.max(1e-3, taperKms);
+
+  for (let i = 0; i < n; i++) {
+    const v = spec.velocity[i];
+    velocity_kms[i] = v;
+    const f = srcFlux[i] ?? 1.0;
+    let w = 0.0;
+    if (v >= lo && v <= hi) {
+      w = 1.0;
+    } else {
+      const dist = v < lo ? lo - v : v - hi;
+      if (dist < safeTaper) {
+        w = 0.5 * (1.0 + Math.cos((Math.PI * dist) / safeTaper));
+      }
+    }
+    const clampedF = Math.max(0.0, Math.min(1.0, f));
+    flux_subset[i] = w >= 1.0 ? clampedF : w <= 0.0 ? 1.0 : 1.0 - w * (1.0 - clampedF);
+  }
+  return { velocity_kms, flux_subset };
+}
+
+/** Resolve the subset flux overlay series for a single ion panel (exact Rust profile preferred). */
+export function resolveSubsetOverlaySeries(
+  spec: {
+    ionId: string;
+    label: string;
+    velocity: ArrayLike<number>;
+    intrinsic: ArrayLike<number>;
+    voigtFit: ArrayLike<number>;
+  },
+  subsets: readonly SelectionSubset[],
+  profiles: readonly SubsetIonFluxOverlay[] | undefined,
+  liveDragWindow: [number, number] | null = null,
+): SubsetFluxOverlaySeries | null {
+  const enabled = subsets.filter((s) => s.enabled);
+  const activeColor = enabled[enabled.length - 1]?.color ?? '#38bdf8';
+
+  if (liveDragWindow) {
+    const local = buildLocalSubsetFluxFallback(spec, liveDragWindow[0], liveDragWindow[1]);
+    return {
+      velocity_kms: local.velocity_kms,
+      flux_subset: local.flux_subset,
+      color: activeColor,
+      isExactBackend: false,
+    };
+  }
+
+  if (enabled.length === 0) return null;
+
+  const backendMatch = findSubsetProfileForIon(profiles, spec.ionId, spec.label);
+  if (
+    backendMatch &&
+    backendMatch.velocity_kms.length > 1 &&
+    backendMatch.flux_subset.length === backendMatch.velocity_kms.length
+  ) {
+    return {
+      velocity_kms: backendMatch.velocity_kms,
+      flux_subset: backendMatch.flux_subset,
+      color: activeColor,
+      isExactBackend: true,
+    };
+  }
+
+  const velWin = extractActiveVelocityRange(enabled);
+  if (velWin) {
+    const local = buildLocalSubsetFluxFallback(spec, velWin.vMin, velWin.vMax);
+    return {
+      velocity_kms: local.velocity_kms,
+      flux_subset: local.flux_subset,
+      color: velWin.color,
+      isExactBackend: false,
+    };
+  }
+
+  return null;
+}
+
+/** Convert SpectraPane's `LosProfileSample[]` to backend `LosParcelPayload[]`. */
+export function buildLosParcelsFromProfile(
+  losProfile: readonly LosProfileSample[] | null | undefined,
+  boxSizeKpc: number,
+): LosParcelPayload[] | undefined {
+  if (!losProfile || losProfile.length === 0) return undefined;
+  const n = Math.min(losProfile.length, 256);
+  const defaultDl = Math.max(0.5, boxSizeKpc / Math.max(16, n));
+  const out: LosParcelPayload[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = losProfile[i];
+    const nextDl =
+      typeof p.dl_kpc === 'number' && Number.isFinite(p.dl_kpc) && p.dl_kpc > 0
+        ? p.dl_kpc
+        : i + 1 < losProfile.length &&
+            Number.isFinite(losProfile[i + 1].s_kpc) &&
+            Number.isFinite(p.s_kpc)
+          ? Math.max(0.25, Math.abs(losProfile[i + 1].s_kpc - p.s_kpc))
+          : defaultDl;
+    out[i] = {
+      log_nh: p.log_nh,
+      log_t: p.log_t,
+      log_z: p.log_z,
+      dl_kpc: nextDl,
+      v_los_kms: p.v_los_kms,
+      v_r_kms: p.v_los_kms,
+      b_mag_ug: 0.5,
+      radius_kpc: Math.abs(p.s_kpc),
+    };
+  }
+  return out;
+}

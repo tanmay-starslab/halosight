@@ -13,8 +13,9 @@ use axum::{
     Json,
 };
 use cgs_core::selection::{
-    evaluate_subsets, export_subset_csv, export_subset_json, voxelize_subset_mask,
-    IonColumnContribution, LosParcelInput, PerSubsetSummary, SubsetSpec, SubsetSummary,
+    evaluate_subsets, evaluate_subsets_with_vel_grid, export_subset_csv, export_subset_json,
+    voxelize_subset_mask, IonColumnContribution, LosParcelInput, PerSubsetSummary,
+    SubsetIonFluxOverlay, SubsetSpec, SubsetSummary,
 };
 use cgs_core::snapshot::GasSnapshot;
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,10 @@ pub struct SelectionEvaluateRequest {
     pub box_size_kpc: Option<f64>,
     #[serde(default)]
     pub preset: Option<String>,
+    #[serde(default)]
+    pub vel_window_kms: Option<f64>,
+    #[serde(default)]
+    pub profile_pixels: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +77,8 @@ pub struct SelectionEvaluateResponse {
     pub matched_los_indices: Vec<usize>,
     pub matched_sightline_indices: Vec<usize>,
     pub preview_cloud_xyz: Vec<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subset_ion_profiles: Option<Vec<SubsetIonFluxOverlay>>,
     pub elapsed_ms: f64,
 }
 
@@ -195,7 +202,15 @@ pub async fn selection_evaluate_handler(
             req.box_size_kpc,
         );
         let snap = resolved.snapshot();
-        let eval = evaluate_subsets(snap, &req.subsets, req.los_parcels.as_deref());
+        let vel_window = req.vel_window_kms.unwrap_or(500.0);
+        let profile_pixels = req.profile_pixels.unwrap_or(201);
+        let eval = evaluate_subsets_with_vel_grid(
+            snap,
+            &req.subsets,
+            req.los_parcels.as_deref(),
+            vel_window,
+            profile_pixels,
+        );
 
         // Also match any supplied catalog sightline points against the subset stack
         let matched_sightline_indices = if let Some(ref spts) = req.sightline_points {
@@ -218,6 +233,12 @@ pub async fn selection_evaluate_handler(
             Vec::new()
         };
 
+        let subset_ion_profiles = if eval.subset_ion_profiles.is_empty() {
+            None
+        } else {
+            Some(eval.subset_ion_profiles)
+        };
+
         SelectionEvaluateResponse {
             source_label,
             is_synthetic_fallback,
@@ -228,6 +249,7 @@ pub async fn selection_evaluate_handler(
             matched_los_indices: eval.matched_los_indices,
             matched_sightline_indices,
             preview_cloud_xyz: eval.preview_cloud_xyz,
+            subset_ion_profiles,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     })
@@ -442,6 +464,11 @@ mod tests {
         assert!(j1["combined"]["volume_fraction"].as_f64().unwrap() > 0.0);
         assert_eq!(j1["ion_contributions"].as_array().unwrap().len(), 16);
         assert!(!j1["preview_cloud_xyz"].as_array().unwrap().is_empty());
+        let profiles = j1["subset_ion_profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 16);
+        assert_eq!(profiles[0]["velocity_kms"].as_array().unwrap().len(), 201);
+        assert_eq!(profiles[0]["flux_subset"].as_array().unwrap().len(), 201);
+        assert_eq!(profiles[0]["tau_subset"].as_array().unwrap().len(), 201);
 
         // 2. POST /api/selection/mask-volume (64^3 u8 binary)
         let mask_payload = serde_json::json!({
