@@ -389,6 +389,87 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_spectrum_tau_attribution_block() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-tau-attr");
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "include_samples": false,
+            "attribution": { "ion": "HI", "v_lo_kms": 600.0, "v_hi_kms": -600.0 }
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectrum")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let a = &v["attribution"];
+        assert_eq!(a["ion"], "HI");
+        assert_eq!(a["v_lo_kms"], -600.0);
+        let hi = v["spectra"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["ion"] == "HI")
+            .unwrap();
+        // Full-window attribution reproduces the spectrum's tau pixel by pixel.
+        let taus = |x: &serde_json::Value| -> Vec<f64> {
+            x["tau"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_f64().unwrap())
+                .collect()
+        };
+        let (spec_tau, attr_tau) = (taus(hi), taus(a));
+        assert_eq!(spec_tau.len(), attr_tau.len());
+        for (x, y) in attr_tau.iter().zip(&spec_tau) {
+            assert!((x - y).abs() <= 1e-9 * y.abs().max(1e-30));
+        }
+        let total = a["tau_total"].as_f64().unwrap();
+        assert!(total > 0.0, "demo sightline must absorb in H I");
+        let cells = a["cells"].as_array().unwrap();
+        assert!(!cells.is_empty());
+        assert!(a["mean_log_t"].as_f64().unwrap().is_finite());
+
+        // /api/ray/cast accepts the same block.
+        let mut cast = body.clone();
+        cast["ray"] = serde_json::json!({
+            "origin_kpc": [-240.0, 10.0, 0.0],
+            "direction": [1.0, 0.0, 0.0],
+            "length_kpc": 480.0
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(cast.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["attribution"]["ion"], "HI");
+        assert!(v["attribution"]["cells"].is_array());
+    }
+
+    #[tokio::test]
     async fn test_hf_cache_proxy_validation_and_portal_serving() {
         let tmp_cache = std::env::temp_dir().join("cgs-server-test-hf-cache-v4");
         let _ = std::fs::remove_dir_all(&tmp_cache);
