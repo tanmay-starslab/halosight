@@ -1284,8 +1284,8 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Toggle Dark Obsidian / Light Alabaster Theme',
-      'T — Instant Liquid-Glass Theme Switch',
+      'Toggle dark/light theme',
+      'T',
       'theme dark light alabaster obsidian mode appearance',
       25,
       () => store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' }),

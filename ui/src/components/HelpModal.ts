@@ -888,7 +888,7 @@ export class HelpModal {
               <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
               <tr><td><kbd>H</kbd></td><td>Toggle Hands-Free Webcam Head &amp; Hand Tracking</td></tr>
               <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
-              <tr><td><kbd>T</kbd></td><td>Toggle Obsidian Dark / Warm Alabaster Light Theme</td></tr>
+              <tr><td><kbd>T</kbd></td><td>Toggle dark/light theme</td></tr>
               <tr><td><kbd>Tab</kbd> / <kbd>⇧Tab</kbd></td><td>Keyboard navigation with focus rings (focus trapped inside open modals)</td></tr>
               <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover and restore focus to trigger</td></tr>
             </tbody>

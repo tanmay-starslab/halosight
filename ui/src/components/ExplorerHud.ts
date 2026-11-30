@@ -175,33 +175,33 @@ const LAYER_SPECS: readonly LayerSpec[] = [
 
 const TOUR_STEPS: readonly TourStep[] = [
   {
-    title: 'Meet a Simulated Spiral Galaxy',
-    body: 'You are orbiting a real supercomputer simulation of a Milky Way twin. Drag anywhere to spin the universe, or scroll to glide closer.',
+    title: 'A simulated spiral galaxy',
+    body: 'This is a Milky Way-like galaxy from a cosmological simulation. Drag to rotate and scroll to zoom.',
     layer: 'starlight',
     camera: 'wide-halo',
     stopKey: 'milky-way',
   },
   {
-    title: 'Reveal the Hidden Gas Ocean',
-    body: 'Beyond the visible stars lies a huge reservoir of hydrogen gas. Looking face-on reveals dense spiral gas arms feeding new star formation.',
+    title: 'Gas in the disk',
+    body: 'Face-on, the hydrogen gas traces the spiral arms where new stars form.',
     layer: 'density',
     camera: 'face-on',
   },
   {
-    title: 'A Million-Degree Glowing Halo',
-    body: 'Tilting edge-on reveals a blazing million-degree halo surrounding the cooler disk, heated by gravity and exploding stars.',
+    title: 'The hot halo',
+    body: 'Edge-on, gas at about a million kelvin surrounds the cooler disk.',
     layer: 'temperature',
     camera: 'edge-on',
   },
   {
-    title: 'Stardust Recycled Across Space',
-    body: 'Zooming toward the core shows heavy elements like oxygen, carbon, and magnesium forged in stars and lifted into the halo.',
+    title: 'Metals in the halo',
+    body: 'Oxygen, carbon and magnesium made in stars are carried out into the halo.',
     layer: 'metals',
     camera: 'zoom-core',
   },
   {
-    title: 'Shoot a Starlight Beam',
-    body: 'Astronomers probe invisible gas by watching distant starlight pass through it. We just fired a live beam through this galaxy — inspect its readout below!',
+    title: 'A sightline through the gas',
+    body: 'Absorption of background light along a sightline reveals gas we cannot see directly; its readout is below.',
     layer: 'density',
     camera: 'iso',
     shootBeam: true,
@@ -429,10 +429,6 @@ export class ExplorerHud {
         </button>
 
         <div class="exp-glass exp-picker-popover" data-slot="picker-popover" role="listbox" aria-label="Choose a cosmic destination" hidden>
-          <div class="exp-picker-popover-head">
-            <span class="exp-kicker">Explore Real Simulations</span>
-            <span class="exp-picker-hint">6 curated cosmic worlds</span>
-          </div>
           <div class="exp-picker-list">${curatedRows}</div>
         </div>
       </div>
