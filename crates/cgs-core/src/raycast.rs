@@ -705,11 +705,13 @@ impl SpatialIndex {
 
             // Step 1-3: Adaptive forward probe until we exit cell_i or reach length_kpc
             let mut cell_j = cell_i;
+            let mut s_hi = length_kpc;
             loop {
                 let s_probe = (s_safe + delta).min(length_kpc);
                 let (hit, _) = self.nearest_cell(ray_point_f32(origin, dir, s_probe));
                 if hit != cell_i {
                     cell_j = hit;
+                    s_hi = s_probe;
                     break;
                 }
                 if s_probe >= length_kpc - 1e-12 {
@@ -741,6 +743,8 @@ impl SpatialIndex {
             let ri = cell_seed(snapshot, cell_i);
             let mut t_face = length_kpc;
             let mut next_cell = cell_j;
+            let mut resolved = false;
+            let mut cell_hi = cell_j;
 
             for _iter in 0..16 {
                 let rj = cell_seed(snapshot, cell_j);
@@ -755,28 +759,41 @@ impl SpatialIndex {
                     let eps_step = (1e-5 * scale).max(1e-6);
                     t_face = (s_safe + eps_step).min(length_kpc);
                     next_cell = cell_j;
+                    resolved = true;
                     break;
                 };
 
                 if t_ij >= length_kpc {
                     t_face = length_kpc;
                     next_cell = cell_i;
+                    resolved = true;
                     break;
                 }
 
                 // Scale epsilon to remain strictly above f32 ULP at the face coordinates
+                // without imposing a 1.0 kpc floor that would overshoot tiny near-origin cells.
                 let px = (origin[0] + dir[0] * t_ij).abs();
                 let py = (origin[1] + dir[1] * t_ij).abs();
                 let pz = (origin[2] + dir[2] * t_ij).abs();
-                let coord_scale = px.max(py).max(pz).max(1.0);
-                let eps_base = (1e-6 * coord_scale).max(1e-6);
+                let coord_scale = px.max(py).max(pz);
+                let eps_base = (8.0 * (f32::EPSILON as f64) * coord_scale)
+                    .max(f32::MIN_POSITIVE as f64);
 
                 if t_ij <= s_entry {
                     // Already at or behind the face due to f32 rounding on entry
                     t_face = s_entry;
-                    let (n_hit, _) =
-                        self.nearest_cell(ray_point_f32(origin, dir, (s_entry + eps_base).min(length_kpc)));
+                    let s_cap = if s_hi > s_entry {
+                        s_hi.min(length_kpc)
+                    } else {
+                        length_kpc
+                    };
+                    let (n_hit, _) = self.nearest_cell(ray_point_f32(
+                        origin,
+                        dir,
+                        (s_entry + eps_base).min(s_cap),
+                    ));
                     next_cell = if n_hit != cell_i { n_hit } else { cell_j };
+                    resolved = true;
                     break;
                 }
 
@@ -786,22 +803,74 @@ impl SpatialIndex {
 
                 if m != cell_i && m != cell_j {
                     // An intermediate Voronoi cell m lies between s_safe and t_ij
+                    if s_minus < s_hi {
+                        s_hi = s_minus;
+                        cell_hi = m;
+                    }
                     cell_j = m;
                     continue;
                 }
 
-                let s_plus = (t_ij + eps_base).min(length_kpc);
+                let s_cap = if s_hi > t_ij {
+                    s_hi.min(length_kpc)
+                } else {
+                    length_kpc
+                };
+                let s_plus = (t_ij + eps_base).min(s_cap);
                 let (mut n, _) = self.nearest_cell(ray_point_f32(origin, dir, s_plus));
                 if n == cell_i {
                     // f32 rounding kept s_plus barely on cell_i's side; nudge or accept cell_j
-                    let s_plus2 = (t_ij + 8.0 * eps_base).min(length_kpc);
+                    let s_plus2 = (t_ij + 8.0 * eps_base).min(s_cap);
                     let (n2, _) = self.nearest_cell(ray_point_f32(origin, dir, s_plus2));
                     n = if n2 != cell_i { n2 } else { cell_j };
                 }
 
                 t_face = t_ij;
                 next_cell = n;
+                resolved = true;
                 break;
+            }
+
+            if !resolved {
+                // Safe fallback when >16 intervening cells exhaust analytical refinement:
+                // bisect the guaranteed bracket [s_lo, s_hi] where cell(s_lo) == cell_i
+                // and cell(s_hi) == cell_hi != cell_i, so we never leave t_face == length_kpc
+                // and never silently truncate the sightline. Stop only when mid is no longer
+                // distinguishable from s_lo/s_hi in f32 sample coordinates (or after 56 steps),
+                // so tiny near-origin cells below 1e-7 kpc are never skipped.
+                let mut s_lo = s_safe.max(s_entry);
+                if s_hi < s_lo {
+                    s_hi = s_lo;
+                }
+                let mut p_lo = ray_point_f32(origin, dir, s_lo);
+                let mut p_hi = ray_point_f32(origin, dir, s_hi);
+                for _ in 0..56 {
+                    let mid = 0.5 * (s_lo + s_hi);
+                    if mid <= s_lo || mid >= s_hi {
+                        break;
+                    }
+                    let p_mid = ray_point_f32(origin, dir, mid);
+                    if p_mid == p_lo || p_mid == p_hi {
+                        break;
+                    }
+                    let (hit, _) = self.nearest_cell(p_mid);
+                    if hit == cell_i {
+                        s_lo = mid;
+                        p_lo = p_mid;
+                    } else {
+                        s_hi = mid;
+                        p_hi = p_mid;
+                        cell_hi = hit;
+                    }
+                }
+                let r_hi = cell_seed(snapshot, cell_hi);
+                t_face = match bisector_intersection(origin, dir, ri, r_hi) {
+                    Some(t_exact) if t_exact >= s_lo && t_exact <= s_hi => t_exact,
+                    _ => 0.5 * (s_lo + s_hi),
+                };
+                // Use the converged adjacent cell_hi directly (cell(s_hi) == cell_hi != cell_i)
+                // so a wider forward probe cannot jump over a narrow adjacent cell.
+                next_cell = cell_hi;
             }
 
             let dl = (t_face - s_entry).max(0.0);
@@ -2365,5 +2434,292 @@ mod tests {
         );
         // With hubble_flow = false on zero-velocity lattice, v_los must remain exactly 0.0
         assert!(res_oblique.ray.samples.iter().all(|s| s.v_los_kms == 0.0));
+    }
+
+    #[test]
+    fn test_voronoi_bisector_refinement_exceeding_16_cells_no_truncation() {
+        // Coarse diffuse CGM cell at origin (hsml = 50 kpc -> initial forward probe
+        // delta = 15.0 kpc) bordering 20 dense fine cells placed at geometric spacing
+        // x_k = 15.0 * 2^{-k} for k = 0..20 along the +x ray, plus a trailing cell at
+        // x = 20.0. On the first step from cell 0, each analytical bisector halves x
+        // (15 -> 7.5 -> 3.75 -> ...), so >16 intervening cells exhaust the 16-iteration
+        // refinement loop. The raycaster must fall back safely via bisection without
+        // leaving t_face == length_kpc or silently truncating the sightline.
+        let n_fine = 20usize;
+        let n_cells = 1 + n_fine + 1;
+        let mut x_kpc = Vec::with_capacity(n_cells);
+        let mut nh_cm3 = Vec::with_capacity(n_cells);
+        let mut hsml_kpc = Vec::with_capacity(n_cells);
+
+        // Cell 0: diffuse coarse CGM cell at x = 0
+        x_kpc.push(0.0_f32);
+        nh_cm3.push(1.0e-5_f32);
+        hsml_kpc.push(50.0_f32);
+
+        // Cells 1..=20: fine dense cells from x = 15 * 2^-19 up to x = 15.0
+        let mut fine_xs: Vec<f64> = (0..n_fine)
+            .map(|k| 15.0_f64 * 2.0_f64.powi(-((n_fine - 1 - k) as i32)))
+            .collect();
+        fine_xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for &fx in &fine_xs {
+            x_kpc.push(fx as f32);
+            nh_cm3.push(1.0_f32);
+            hsml_kpc.push(0.05_f32);
+        }
+
+        // Trailing cell at x = 20.0
+        x_kpc.push(20.0_f32);
+        nh_cm3.push(1.0e-2_f32);
+        hsml_kpc.push(1.0_f32);
+
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "test_voronoi_gt16_refinement".into(),
+                format: SimFormat::Synthetic,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: 40.0,
+                center_kpc: [10.0, 0.0, 0.0],
+                rvir_kpc: 20.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc: vec![0.0_f32; n_cells],
+            z_kpc: vec![0.0_f32; n_cells],
+            vx_kms: vec![0.0_f32; n_cells],
+            vy_kms: vec![0.0_f32; n_cells],
+            vz_kms: vec![0.0_f32; n_cells],
+            nh_cm3,
+            temp_k: vec![1.0e4_f32; n_cells],
+            metallicity_zsun: vec![0.3_f32; n_cells],
+            hsml_kpc,
+            mass_msun: vec![1.0e4_f32; n_cells],
+            x_hi: vec![0.0_f32; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        };
+
+        let index = SpatialIndex::build(&snap);
+        let length_kpc = 20.0_f64;
+        let ray = RaySpec {
+            origin_kpc: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            length_kpc,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let res = index.cast_ray(&snap, &ray);
+
+        // 1. Exact path-length conservation: sum(dl) == length_kpc
+        let sum_dl: f64 = res.samples.iter().map(|s| s.dl_kpc).sum();
+        assert!(
+            (sum_dl - length_kpc).abs() < 1e-8,
+            "path length not conserved: sum_dl={sum_dl:.12}, expected {length_kpc:.12}"
+        );
+        assert!(
+            (res.multi_messenger.covered_path_kpc - length_kpc).abs() < 1e-8,
+            "covered_path_kpc={:.12} != {length_kpc:.12}",
+            res.multi_messenger.covered_path_kpc
+        );
+
+        // 2. Ray must traverse all 22 Voronoi cells (not truncate after cell 0)
+        assert_eq!(
+            res.samples.len(),
+            n_cells,
+            "expected ray to traverse all {n_cells} Voronoi cells without truncation, got {}",
+            res.samples.len()
+        );
+
+        // 3. Exact analytical per-cell column density conservation
+        // Exact 1D Voronoi boundaries are midpoints between consecutive seeds:
+        //   cell 0: [0, 0.5 * x_1]
+        //   cell k (1..=20): [0.5 * (x_{k-1} + x_k), 0.5 * (x_k + x_{k+1})]
+        //   cell 21 (x=20): [0.5 * (15 + 20) = 17.5, 20.0]
+        let seeds: Vec<f64> = snap.x_kpc.iter().map(|&v| v as f64).collect();
+        let mut expected_nh_cm2 = 0.0_f64;
+        for i in 0..n_cells {
+            let s_lo = if i == 0 {
+                0.0
+            } else {
+                0.5 * (seeds[i - 1] + seeds[i])
+            };
+            let s_hi = if i + 1 == n_cells {
+                length_kpc
+            } else {
+                0.5 * (seeds[i] + seeds[i + 1])
+            };
+            let exact_dl = s_hi - s_lo;
+            expected_nh_cm2 += (snap.nh_cm3[i] as f64) * exact_dl * KPC_TO_CM;
+            assert!(
+                (res.samples[i].dl_kpc - exact_dl).abs() < 1e-5,
+                "cell {i} path length mismatch: got {:.8}, exact {exact_dl:.8}",
+                res.samples[i].dl_kpc
+            );
+        }
+        let rel_nh_err = (res.total_nh_cm2 - expected_nh_cm2).abs() / expected_nh_cm2;
+        assert!(
+            rel_nh_err < 1e-5,
+            "total column density mismatch: got {:.6e}, expected {:.6e} (rel={rel_nh_err:.3e})",
+            res.total_nh_cm2,
+            expected_nh_cm2
+        );
+    }
+
+    #[test]
+    fn test_voronoi_bisector_refinement_32_narrow_near_origin_cells_zero_skips() {
+        // Regression test for near-origin f32 distinguishability & forward-probe overshoot:
+        // n_fine = 32 geometrically spaced cells x_k = 15 * 2^{-k} (smallest seed ~6.98e-9 kpc,
+        // well below 1e-7 kpc and narrower than a 1e-6 kpc probe). Both the bisection fallback
+        // and the analytical refinement loop must resolve every f32-distinct cell with zero
+        // skipped cells and exact path-length & column-density conservation.
+        let n_fine = 32usize;
+        let n_cells = 1 + n_fine + 1;
+        let mut x_kpc = Vec::with_capacity(n_cells);
+        let mut nh_cm3 = Vec::with_capacity(n_cells);
+        let mut hsml_kpc = Vec::with_capacity(n_cells);
+
+        // Cell 0: coarse diffuse CGM cell at origin
+        x_kpc.push(0.0_f32);
+        nh_cm3.push(1.0e-5_f32);
+        hsml_kpc.push(50.0_f32);
+
+        // Cells 1..=32: narrow geometrically spaced cells from 15 * 2^-31 (~6.98e-9 kpc) to 15.0 kpc
+        let mut fine_xs: Vec<f64> = (0..n_fine)
+            .map(|k| 15.0_f64 * 2.0_f64.powi(-((n_fine - 1 - k) as i32)))
+            .collect();
+        fine_xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for (idx, &fx) in fine_xs.iter().enumerate() {
+            x_kpc.push(fx as f32);
+            nh_cm3.push(1.0_f32 + 0.05_f32 * (idx as f32));
+            hsml_kpc.push(0.05_f32);
+        }
+
+        // Trailing cell at x = 20.0
+        x_kpc.push(20.0_f32);
+        nh_cm3.push(1.0e-2_f32);
+        hsml_kpc.push(1.0_f32);
+
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "test_voronoi_32_narrow_near_origin".into(),
+                format: SimFormat::Synthetic,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: 40.0,
+                center_kpc: [10.0, 0.0, 0.0],
+                rvir_kpc: 20.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc: vec![0.0_f32; n_cells],
+            z_kpc: vec![0.0_f32; n_cells],
+            vx_kms: vec![0.0_f32; n_cells],
+            vy_kms: vec![0.0_f32; n_cells],
+            vz_kms: vec![0.0_f32; n_cells],
+            nh_cm3,
+            temp_k: vec![1.0e4_f32; n_cells],
+            metallicity_zsun: vec![0.3_f32; n_cells],
+            hsml_kpc,
+            mass_msun: vec![1.0e4_f32; n_cells],
+            x_hi: vec![0.0_f32; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        };
+
+        let index = SpatialIndex::build(&snap);
+        let length_kpc = 20.0_f64;
+        let ray = RaySpec {
+            origin_kpc: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            length_kpc,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let res = index.cast_ray(&snap, &ray);
+
+        // 1. Exact path-length conservation
+        let sum_dl: f64 = res.samples.iter().map(|s| s.dl_kpc).sum();
+        assert!(
+            (sum_dl - length_kpc).abs() < 1e-10,
+            "path length not conserved: sum_dl={sum_dl:.15}, expected {length_kpc:.15}"
+        );
+        assert!(
+            (res.multi_messenger.covered_path_kpc - length_kpc).abs() < 1e-10,
+            "covered_path_kpc={:.15} != {length_kpc:.15}",
+            res.multi_messenger.covered_path_kpc
+        );
+
+        // 2. Zero skipped cells: all 34 Voronoi cells must be visited
+        assert_eq!(
+            res.samples.len(),
+            n_cells,
+            "expected all {n_cells} cells traversed with zero skips, got {}",
+            res.samples.len()
+        );
+
+        // 3. Exact per-cell path length (including sub-1e-8 kpc near-origin cells) and identity
+        let seeds: Vec<f64> = snap.x_kpc.iter().map(|&v| v as f64).collect();
+        let mut expected_nh_cm2 = 0.0_f64;
+        for i in 0..n_cells {
+            let s_lo = if i == 0 {
+                0.0
+            } else {
+                0.5 * (seeds[i - 1] + seeds[i])
+            };
+            let s_hi = if i + 1 == n_cells {
+                length_kpc
+            } else {
+                0.5 * (seeds[i] + seeds[i + 1])
+            };
+            let exact_dl = s_hi - s_lo;
+            expected_nh_cm2 += (snap.nh_cm3[i] as f64) * exact_dl * KPC_TO_CM;
+
+            assert!(
+                (res.samples[i].nh_cm3 - snap.nh_cm3[i] as f64).abs() < 1e-6,
+                "cell {i} identity mismatch: got nh={}, expected {}",
+                res.samples[i].nh_cm3,
+                snap.nh_cm3[i]
+            );
+            let rel_dl_err = (res.samples[i].dl_kpc - exact_dl).abs() / exact_dl;
+            assert!(
+                rel_dl_err < 1e-6,
+                "cell {i} (x={:.3e}) path length mismatch: got {:.12e}, exact {exact_dl:.12e} (rel={rel_dl_err:.3e})",
+                seeds[i],
+                res.samples[i].dl_kpc
+            );
+        }
+        let rel_nh_err = (res.total_nh_cm2 - expected_nh_cm2).abs() / expected_nh_cm2;
+        assert!(
+            rel_nh_err < 1e-10,
+            "total column density mismatch: got {:.12e}, expected {:.12e} (rel={rel_nh_err:.3e})",
+            res.total_nh_cm2,
+            expected_nh_cm2
+        );
     }
 }
