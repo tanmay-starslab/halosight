@@ -469,29 +469,108 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     }
                 }
             };
-            let w = match req.weight {
-                MapWeight::Mass => snap.mass_msun[i] as f64,
-                MapWeight::Volume => vol,
-                MapWeight::None => 1.0,
-                MapWeight::Field(f) => evaluate_cell_linear_snapshot(f, snap, i, z) * vol,
-            };
             // column and max/min maps never use the weight
             let weighted = acc == Acc::Sum && column.is_none();
+            let w = if weighted {
+                match req.weight {
+                    MapWeight::Mass => snap.mass_msun[i] as f64,
+                    MapWeight::Volume => vol,
+                    MapWeight::None => 1.0,
+                    MapWeight::Field(f) => evaluate_cell_linear_snapshot(f, snap, i, z) * vol,
+                }
+            } else {
+                0.0
+            };
             if !val.is_finite() || (weighted && !(w.is_finite() && w > 0.0)) {
                 return g;
             }
 
             let px = (u + half) * inv_pix - 0.5;
             let py = (v + half) * inv_pix - 0.5;
-            let r_pix = (r_max * inv_pix).ceil() as i32;
+            let r_max_pix = r_max * inv_pix;
+            let r_pix = r_max_pix.ceil() as i32;
             let (cx, cy) = (px.round() as i32, py.round() as i32);
             let inv_r = pix / r_max;
+            let inv_r2 = inv_r * inv_r;
+            let last = n as i32 - 1;
+
+            // MaxIp / MinIp only depend on kernel support (m4_kernel_weight(q) > 0 iff q^2 < 1),
+            // so we can skip Pass 1 (w_sum) and all sqrt/m4 evaluations completely.
+            if acc != Acc::Sum {
+                let mut has_support = false;
+                for oy in -r_pix..=r_pix {
+                    let ddy = (cy + oy) as f64 - py;
+                    let ddy2 = (ddy * ddy) * inv_r2;
+                    if ddy2 >= 1.0 {
+                        continue;
+                    }
+                    let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                    let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
+                    let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+                    for ix in ix0..=ix1 {
+                        let ddx = ix as f64 - px;
+                        if ddy2 + (ddx * ddx) * inv_r2 < 1.0 {
+                            has_support = true;
+                            break;
+                        }
+                    }
+                    if has_support {
+                        break;
+                    }
+                }
+                if !has_support {
+                    return g;
+                }
+                g.cells += 1;
+                let y0 = (cy - r_pix).max(0);
+                let y1 = (cy + r_pix).min(last);
+                let x_min = (cx - r_pix).max(0);
+                let x_max = (cx + r_pix).min(last);
+                for iy in y0..=y1 {
+                    let ddy = iy as f64 - py;
+                    let ddy2 = (ddy * ddy) * inv_r2;
+                    if ddy2 >= 1.0 {
+                        continue;
+                    }
+                    let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                    let ix0 = ((px - x_half).floor() as i32).max(x_min);
+                    let ix1 = ((px + x_half).ceil() as i32).min(x_max);
+                    if ix0 > ix1 {
+                        continue;
+                    }
+                    let row_off = iy as usize * n;
+                    for ix in ix0..=ix1 {
+                        let ddx = ix as f64 - px;
+                        if ddy2 + (ddx * ddx) * inv_r2 >= 1.0 {
+                            continue;
+                        }
+                        let p = row_off + ix as usize;
+                        if acc == Acc::Max {
+                            g.a[p] = g.a[p].max(val);
+                        } else {
+                            g.a[p] = g.a[p].min(val);
+                        }
+                        g.b[p] = 1.0;
+                    }
+                }
+                return g;
+            }
+
+            // Pass 1: full-stencil M4 kernel normalization over exact circular chord bounds
+            // (eliminates ~21% square-corner work without inner-loop branch mispredictions).
             let mut w_sum = 0.0;
             for oy in -r_pix..=r_pix {
                 let ddy = (cy + oy) as f64 - py;
-                for ox in -r_pix..=r_pix {
-                    let ddx = (cx + ox) as f64 - px;
-                    w_sum += m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
+                let ddy2 = (ddy * ddy) * inv_r2;
+                if ddy2 >= 1.0 {
+                    continue;
+                }
+                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
+                let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+                for ix in ix0..=ix1 {
+                    let ddx = ix as f64 - px;
+                    w_sum += m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
                 }
             }
             if w_sum <= 1e-18 {
@@ -501,35 +580,51 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 Some(_) => (val * vol * inv_area, 0.0),
                 None => (w * val, w),
             };
-            let sq = w * val * val;
+            let inv_w_sum = 1.0 / w_sum;
+            let num_s = num * inv_w_sum;
+            let den_s = den * inv_w_sum;
+            let sq_s = (w * val * val) * inv_w_sum;
             g.cells += 1;
-            let last = n as i32 - 1;
-            for iy in (cy - r_pix).max(0)..=(cy + r_pix).min(last) {
+
+            let y0 = (cy - r_pix).max(0);
+            let y1 = (cy + r_pix).min(last);
+            let x_min = (cx - r_pix).max(0);
+            let x_max = (cx + r_pix).min(last);
+            for iy in y0..=y1 {
                 let ddy = iy as f64 - py;
-                for ix in (cx - r_pix).max(0)..=(cx + r_pix).min(last) {
-                    let ddx = ix as f64 - px;
-                    let k = m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
-                    if k <= 0.0 {
-                        continue;
+                let ddy2 = (ddy * ddy) * inv_r2;
+                if ddy2 >= 1.0 {
+                    continue;
+                }
+                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                let ix0 = ((px - x_half).floor() as i32).max(x_min);
+                let ix1 = ((px + x_half).ceil() as i32).min(x_max);
+                if ix0 > ix1 {
+                    continue;
+                }
+                let row_off = iy as usize * n;
+                if column.is_some() {
+                    for ix in ix0..=ix1 {
+                        let ddx = ix as f64 - px;
+                        let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                        g.a[row_off + ix as usize] += num_s * k;
                     }
-                    let p = iy as usize * n + ix as usize;
-                    match acc {
-                        Acc::Sum => {
-                            let c = k / w_sum;
-                            g.a[p] += num * c;
-                            g.b[p] += den * c;
-                            if sigma {
-                                g.c[p] += sq * c;
-                            }
-                        }
-                        Acc::Max => {
-                            g.a[p] = g.a[p].max(val);
-                            g.b[p] = 1.0;
-                        }
-                        Acc::Min => {
-                            g.a[p] = g.a[p].min(val);
-                            g.b[p] = 1.0;
-                        }
+                } else if sigma {
+                    for ix in ix0..=ix1 {
+                        let ddx = ix as f64 - px;
+                        let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                        let p = row_off + ix as usize;
+                        g.a[p] += num_s * k;
+                        g.b[p] += den_s * k;
+                        g.c[p] += sq_s * k;
+                    }
+                } else {
+                    for ix in ix0..=ix1 {
+                        let ddx = ix as f64 - px;
+                        let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                        let p = row_off + ix as usize;
+                        g.a[p] += num_s * k;
+                        g.b[p] += den_s * k;
                     }
                 }
             }
@@ -1721,5 +1816,147 @@ mod tests {
         let mut bad_box = greq;
         bad_box.box_rvir = Some(0.01);
         assert!(render_panel_grid(&snap, &bad_box).is_err());
+    }
+
+    #[test]
+    fn chord_bounded_m4_splat_matches_square_reference_across_methods() {
+        let snap = GasSnapshot::generate_synthetic_cgm(2_048, 9001);
+        let cam = ProjectionCamera::from_view_name(&snap, "face");
+        let n = 48usize;
+        let half = 200.0_f64;
+        let pix = 2.0 * half / n as f64;
+        let inv_pix = 1.0 / pix;
+        let inv_area = inv_pix * inv_pix;
+        let center = snap.meta.center_kpc;
+
+        // Reference two-pass splat for Column nH, Mass-weighted T, and MaxIp T
+        let mut ref_col = vec![0.0_f64; n * n];
+        let mut ref_t_num = vec![0.0_f64; n * n];
+        let mut ref_t_den = vec![0.0_f64; n * n];
+        let mut ref_max = vec![f64::NEG_INFINITY; n * n];
+        let mut ref_max_hit = vec![0.0_f64; n * n];
+        let mut ref_cells = 0usize;
+
+        for i in 0..snap.len() {
+            let dx = snap.x_kpc[i] as f64 - center[0];
+            let dy = snap.y_kpc[i] as f64 - center[1];
+            let dz = snap.z_kpc[i] as f64 - center[2];
+            let h = snap.hsml_kpc[i] as f64;
+            let u = dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2];
+            let v = dx * cam.up[0] + dy * cam.up[1] + dz * cam.up[2];
+            let r_max = (2.0 * h.max(0.5 * pix))
+                .max(1.35 * pix)
+                .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
+            if u + r_max < -half || u - r_max > half || v + r_max < -half || v - r_max > half {
+                continue;
+            }
+            let vol = cell_volume_kpc3(&snap, i);
+            let nh = snap.nh_cm3[i] as f64;
+            let temp = snap.temp_k[i] as f64;
+            let mass = snap.mass_msun[i] as f64;
+
+            let px = (u + half) * inv_pix - 0.5;
+            let py = (v + half) * inv_pix - 0.5;
+            let r_pix = (r_max * inv_pix).ceil() as i32;
+            let (cx, cy) = (px.round() as i32, py.round() as i32);
+            let inv_r = pix / r_max;
+            let mut w_sum = 0.0;
+            for oy in -r_pix..=r_pix {
+                let ddy = (cy + oy) as f64 - py;
+                for ox in -r_pix..=r_pix {
+                    let ddx = (cx + ox) as f64 - px;
+                    w_sum += m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
+                }
+            }
+            if w_sum <= 1e-18 {
+                continue;
+            }
+            ref_cells += 1;
+            let last = n as i32 - 1;
+            for iy in (cy - r_pix).max(0)..=(cy + r_pix).min(last) {
+                let ddy = iy as f64 - py;
+                for ix in (cx - r_pix).max(0)..=(cx + r_pix).min(last) {
+                    let ddx = ix as f64 - px;
+                    let k = m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let p = iy as usize * n + ix as usize;
+                    let c = k / w_sum;
+                    ref_col[p] += nh * vol * inv_area * c;
+                    ref_t_num[p] += mass * temp * c;
+                    ref_t_den[p] += mass * c;
+                    ref_max[p] = ref_max[p].max(temp);
+                    ref_max_hit[p] = 1.0;
+                }
+            }
+        }
+
+        let make_req = |field: &str, method: MapMethod| MapRequest {
+            field: MapField::from_name(field).unwrap(),
+            weight: MapWeight::Mass,
+            method,
+            camera: cam,
+            half_extent_kpc: half,
+            box_rvir: None,
+            depth_kpc: None,
+            n_pix: n,
+        };
+
+        let col_map = render_field_map(&snap, &make_req("nh", MapMethod::Column)).unwrap();
+        let wt_map = render_field_map(&snap, &make_req("temperature", MapMethod::Weighted)).unwrap();
+        let max_map = render_field_map(&snap, &make_req("temperature", MapMethod::MaxIp)).unwrap();
+        assert_eq!(col_map.cells_used, ref_cells);
+        assert_eq!(wt_map.cells_used, ref_cells);
+        assert_eq!(max_map.cells_used, ref_cells);
+
+        for p in 0..(n * n) {
+            let exp_col = if ref_col[p] * KPC_TO_CM > 0.0 {
+                (ref_col[p] * KPC_TO_CM).log10() as f32
+            } else {
+                f32::NAN
+            };
+            if exp_col.is_nan() {
+                assert!(col_map.values[p].is_nan());
+            } else {
+                assert!(
+                    (col_map.values[p] - exp_col).abs() < 1e-5,
+                    "col pixel {p}: {} vs {}",
+                    col_map.values[p],
+                    exp_col
+                );
+            }
+
+            let exp_wt = if ref_t_den[p] > 0.0 {
+                (ref_t_num[p] / ref_t_den[p]).log10() as f32
+            } else {
+                f32::NAN
+            };
+            if exp_wt.is_nan() {
+                assert!(wt_map.values[p].is_nan());
+            } else {
+                assert!(
+                    (wt_map.values[p] - exp_wt).abs() < 1e-5,
+                    "weighted pixel {p}: {} vs {}",
+                    wt_map.values[p],
+                    exp_wt
+                );
+            }
+
+            let exp_max = if ref_max_hit[p] > 0.0 {
+                ref_max[p].log10() as f32
+            } else {
+                f32::NAN
+            };
+            if exp_max.is_nan() {
+                assert!(max_map.values[p].is_nan());
+            } else {
+                assert_eq!(
+                    max_map.values[p].to_bits(),
+                    exp_max.to_bits(),
+                    "maxip pixel {p} must be bit-exact"
+                );
+            }
+        }
     }
 }
