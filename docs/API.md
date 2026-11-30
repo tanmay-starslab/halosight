@@ -27,7 +27,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | :--- | :---: | :--- |
 | `/api/ions` | `GET` | Atomic constants ($\lambda_0$, $f_{\mathrm{osc}}$, $\Gamma$, mass, solar abundance) for all 16 UV/EUV/X-ray ions. |
 | `/api/emission-lines` | `GET` | CLOUDY c17.03 metadata and default SB ranges for all 12 emission lines (`Ha_6563` .. `FeXXV_1.85`). |
-| `/api/cloudy/models` | `GET` | Lists available ionization grids (`c17-fg11`: CLOUDY c17.03 / FG11 default; `c23-fg20`: CLOUDY c23.01 / FG20) with provenance metadata. |
+| `/api/cloudy/models` | `GET` | Lists available ionization grids (`c17-fg11`: CLOUDY c17.03 / FG11 default; `c23-fg20`: approximate FG20, the c17.03 table with hand-set offsets, not a c23.01 grid) with provenance metadata. |
 | `/api/cloudy/ion-locus` | `GET` | Exact CLOUDY 2D `(log T, log nH)` ionization fraction slice (`?ion=OVI&z=0.0&model=c17-fg11\|c23-fg20`) returning `model`, `model_label`, `log_nh_axis`, `log_t_axis`, `grid`, `f_max`, `cie_peak_log_t`, and `pie_peak_log_nh`. |
 | `/api/cloudy/ion-ratio` | `GET` | Exact CLOUDY CIE &amp; PIE ion-to-ion ratio bands (`?ion_num=OVI&ion_den=HI&z=0.0&log_z=-0.5&model=c17-fg11\|c23-fg20`) with Asplund (2009) solar abundances, returning `[min, max, peak]` bands and peak loci. |
 | `/api/cloudy/ion-fractions` | `GET` | Exact CLOUDY c17.03 16-ion ionization fraction vector at any `(log_nh, log_t, z)` point (`?log_nh=-3.8&log_t=5.45&z=0.0`) via trilinear interpolation with bounds clamping and finite-parameter validation, returning `{ log_nh, log_t, z, fractions: [{ ion, f_ion, log_f_ion }] }`. |

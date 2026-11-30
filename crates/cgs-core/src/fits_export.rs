@@ -17,7 +17,7 @@
 
 use crate::ionization::{ion_number_density, IonId};
 use crate::snapshot::{GasSnapshot, SimFormat};
-use crate::volume::{evaluate_cell_field, VolumeField};
+use crate::volume::{evaluate_cell_field, evaluate_cell_linear_snapshot, VolumeField};
 use crate::xray::{cell_volume_kpc3, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM, XRAY_T_MIN_K};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1201,8 +1201,12 @@ pub fn project_snapshot_2d_fits_field(
                     FitsProjectionAxis::X => (dy, dz),
                 };
 
+                // `hsml_kpc` is the full kernel support radius, as in `projections` and the voxelizer.
                 let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_avg);
-                let r_max_kpc = (2.0 * h_kpc)
+                let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+                let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt();
+                let r_max_kpc = h_kpc
+                    .max(crate::projections::MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
                     .max(1.35 * pix_avg)
                     .min((MAX_FITS_2D_KERNEL_PIX as f64) * pix_avg);
 
@@ -1217,7 +1221,6 @@ pub fn project_snapshot_2d_fits_field(
                 let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
                 let temp_k = (snapshot.temp_k[i] as f64).max(0.0);
                 let z_met = (snapshot.metallicity_zsun[i] as f64).max(0.0);
-                let vol_kpc3 = cell_volume_kpc3(snapshot, i);
 
                 let (val_num, val_den) = match field {
                     Fits2DField::NH => (nh * (vol_kpc3 * KPC_TO_CM), 0.0),
@@ -1231,7 +1234,7 @@ pub fn project_snapshot_2d_fits_field(
                     }
                     Fits2DField::Ion(ion) => {
                         let n_ion = if ion == IonId::HI {
-                            nh * (snapshot.x_hi[i] as f64).clamp(0.0, 1.0)
+                            nh * snapshot.neutral_fraction(i)
                         } else {
                             ion_number_density(ion, nh, temp_k, z_met, redshift)
                         };
@@ -1245,6 +1248,12 @@ pub fn project_snapshot_2d_fits_field(
                         } else {
                             (0.0, 0.0)
                         }
+                    }
+                    Fits2DField::Derived(VolumeField::K) => {
+                        // Same n_e as the 3D volume and the X-ray maps; log10 like evaluate_cell_field.
+                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
+                        let k = evaluate_cell_linear_snapshot(VolumeField::K, snapshot, i, redshift);
+                        (k.log10() * w, w)
                     }
                     Fits2DField::Derived(vf) => {
                         let w = (snapshot.mass_msun[i] as f64).max(1e-12);

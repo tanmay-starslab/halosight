@@ -42,6 +42,10 @@ const C_CMS: f64 = 2.997_924_58e10;
 const T_CMB_K: f64 = 2.725_48;
 const RM_PREFACTOR: f64 = 0.8119;
 pub(crate) const MAX_KERNEL_RADIUS_PIX: i32 = 24;
+/// Floor on the 2D kernel support in units of `r_cell = (3 V / 4 pi)^(1/3)`. With `hsml = 2 r_cell`
+/// the support is only ~1.24 cell spacings, and the projected M4 kernels of a cubic lattice then
+/// ripple by ~6% on pixels finer than the cells; a 3 `r_cell` (~1.86 spacing) support keeps it < 2%.
+pub(crate) const MIN_KERNEL_SUPPORT_RCELL: f64 = 3.0;
 
 /// Calibrated physical sky-projection observables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -430,10 +434,10 @@ pub fn project_multi_messenger_maps(
             let r2_3d = dx * dx + dy * dy + dz * dz;
 
             let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
-            let ne = snapshot.electron_density(i);
+            let x_hi = snapshot.neutral_fraction(i);
+            let ne = snapshot.electron_density_with_neutral_fraction(i, x_hi);
             let temp_k = (snapshot.temp_k[i] as f64).max(0.0);
             let z_met = (snapshot.metallicity_zsun[i] as f64).max(0.0);
-            let x_hi = (snapshot.x_hi[i] as f64).clamp(0.0, 1.0);
             let vol_kpc3 = cell_volume_kpc3(snapshot, i);
             let vol_cm3 = vol_kpc3 * KPC3_TO_CM3;
 
@@ -463,8 +467,11 @@ pub fn project_multi_messenger_maps(
             // Project centroid into 2D sky coordinates (u, v) in [-half_ext, +half_ext]
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
+            // `hsml_kpc` is the full kernel support radius (W = 0 at r = h), as in the voxelizer.
             let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_kpc);
-            let r_max_kpc = (2.0 * h_kpc)
+            let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt();
+            let r_max_kpc = h_kpc
+                .max(MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
                 .max(1.35 * pix_kpc)
                 .min((MAX_KERNEL_RADIUS_PIX as f64) * pix_kpc);
 
@@ -738,7 +745,8 @@ mod tests {
         let vol_kpc3 = dx * dy * dz;
         let rho_cgs = nh * M_P_G / X_HYDROGEN;
         let mass_msun = (rho_cgs * vol_kpc3 * KPC3_TO_CM3) / MSUN_G;
-        let hsml = (dx.max(dy).max(dz) * 0.75) as f32;
+        // Kernel support h = 2 r_cell with r_cell = (3 V / 4 pi)^(1/3), the repo-wide convention.
+        let hsml = (2.0 * (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt()) as f32;
 
         let n = nx * ny * nz;
         let mut x = Vec::with_capacity(n);
@@ -824,6 +832,8 @@ mod tests {
         let bz_ug = 4.2;
         let vz_kms = 150.0;
 
+        // Near-cubic cells (8.3 x 8.3 x 10 kpc) on 3.1 kpc pixels: with the bare `hsml = 2 r_cell`
+        // support the 2D DM came out ~6% low (cell-scale ripple); the 3 r_cell floor keeps it < 2%.
         let snap = build_uniform_slab_snapshot(
             24, 24, 10, half_xy, half_z, nh, ne, temp_k, bz_ug, vz_kms,
         );
@@ -996,5 +1006,125 @@ mod tests {
         assert!((depth / 100.0 - 1.0).abs() < 0.05, "z depth {depth}");
         let width = gas_los_extent_kpc(&snap, [1.0, 0.0, 0.0]);
         assert!((width / 200.0 - 1.0).abs() < 0.05, "x depth {width}");
+    }
+
+    #[test]
+    fn test_kernel_support_matches_hsml_and_fallback_volume_convention() {
+        // One cell with explicit kernel support h = 20 kpc on 3.125 kpc pixels: no deposit beyond h.
+        let mut snap = build_uniform_slab_snapshot(1, 1, 1, 100.0, 100.0, 1e-3, 1e-3, 1e6, 0.0, 0.0);
+        let h = 20.0_f64;
+        snap.hsml_kpc = vec![h as f32];
+        // Cell volume with r_cell = 5 kpc, so the 3 r_cell floor (15 kpc) stays inside h.
+        let v_cell = crate::xray::cell_volume_kpc3(&snap, 0);
+        snap.mass_msun[0] *= ((4.0 / 3.0) * std::f64::consts::PI * 125.0 / v_cell) as f32;
+        let size = 64usize;
+        let cfg = ProjectionConfig {
+            maps: vec![ProjectionMapKind::FrbDm],
+            size,
+            half_extent_kpc: 100.0,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+        };
+        let bundle = project_multi_messenger_maps(&snap, &cfg);
+        let pix = 200.0 / size as f64;
+        let mut r_max_seen = 0.0_f64;
+        for iy in 0..size {
+            for ix in 0..size {
+                if bundle.maps[0].values[iy * size + ix] > 0.0 {
+                    let u = -100.0 + (ix as f64 + 0.5) * pix;
+                    let v = -100.0 + (iy as f64 + 0.5) * pix;
+                    r_max_seen = r_max_seen.max((u * u + v * v).sqrt());
+                }
+            }
+        }
+        assert!(
+            r_max_seen <= h + pix && r_max_seen > 0.5 * h,
+            "2D footprint radius {r_max_seen:.2} kpc should match the voxelizer kernel support h = {h} kpc"
+        );
+
+        // Fallback volume uses r_cell = h / 2, the convention of volume.rs and the HDF5 bridge.
+        snap.mass_msun = vec![0.0];
+        let expected = (4.0 / 3.0) * std::f64::consts::PI * (0.5 * h).powi(3);
+        let got = crate::xray::cell_volume_kpc3(&snap, 0);
+        assert!((got / expected - 1.0).abs() < 1e-6, "fallback volume {got} vs {expected}");
+    }
+
+    #[test]
+    fn test_hi_column_falls_back_to_cloudy_without_neutral_fraction() {
+        // Cool, dense gas from a snapshot without NeutralHydrogenAbundance (x_HI stored as 0)
+        // or ElectronAbundance: N_HI must use the CLOUDY H I fraction, as the 3D HI volume does.
+        let (half_xy, half_z, nh, temp_k) = (100.0, 50.0, 1.0e-2, 1.0e4);
+        let mut snap = build_uniform_slab_snapshot(24, 24, 10, half_xy, half_z, nh, 0.0, temp_k, 0.0, 0.0);
+        let n = snap.len();
+        snap.x_hi = vec![0.0; n];
+        snap.ne_cm3 = Vec::new();
+
+        let f_hi = crate::snapshot::neutral_hydrogen_fraction(0.0, nh, temp_k, 0.5, 0.0);
+        assert!(f_hi > 1e-3 && f_hi <= 1.0, "CLOUDY f_HI = {f_hi}");
+        assert!((snap.neutral_fraction(0) / f_hi - 1.0).abs() < 1e-5);
+        // n_e no longer treats the gas as fully ionized.
+        let ne = snap.electron_density(0);
+        assert!((ne / (nh * (1.0 - f_hi).max(1e-4) * 1.16) - 1.0).abs() < 1e-5);
+
+        let size = 64usize;
+        let cfg = ProjectionConfig {
+            maps: vec![ProjectionMapKind::HiColumn],
+            size,
+            half_extent_kpc: half_xy,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+        };
+        let bundle = project_multi_messenger_maps(&snap, &cfg);
+        let mid = size / 2;
+        let nhi_pix = bundle.maps[0].values[mid * size + mid] as f64;
+        let expected = nh * f_hi * (2.0 * half_z * KPC_TO_CM);
+        assert!(
+            (nhi_pix / expected - 1.0).abs() < 0.03,
+            "N_HI {nhi_pix:.4e} vs CLOUDY-fallback closed form {expected:.4e}"
+        );
+        let n_hi_3d = crate::volume::evaluate_cell_linear_snapshot(
+            crate::volume::VolumeField::Ion(crate::ionization::IonId::HI),
+            &snap,
+            0,
+            0.0,
+        );
+        assert!((n_hi_3d / (nh * f_hi) - 1.0).abs() < 1e-5, "3D n_HI {n_hi_3d} vs 2D {}", nh * f_hi);
+
+        // The FITS 2D export uses the same fallback (it read the raw zero before).
+        use crate::fits_export::{project_snapshot_2d_fits_field, Fits2DField, FitsProjectionAxis};
+        let fits = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Ion(crate::ionization::IonId::HI),
+            FitsProjectionAxis::Z,
+            size,
+            size,
+            half_xy,
+            [0.0; 3],
+            0.0,
+        );
+        let fits_mid = fits[mid * size + mid] as f64;
+        assert!(
+            (fits_mid / expected - 1.0).abs() < 0.03,
+            "FITS N_HI {fits_mid:.4e} vs CLOUDY-fallback closed form {expected:.4e}"
+        );
+
+        // Entropy K uses the same n_e in the 3D volume and the FITS map (not a separate x_e(T)).
+        let k_expected = 8.617333262e-8 * temp_k / ne.powf(2.0 / 3.0);
+        let k_3d = crate::volume::evaluate_cell_linear_snapshot(crate::volume::VolumeField::K, &snap, 0, 0.0);
+        assert!((k_3d / k_expected - 1.0).abs() < 1e-6, "3D K {k_3d} vs {k_expected}");
+        let k_fits = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(crate::volume::VolumeField::K),
+            FitsProjectionAxis::Z,
+            size,
+            size,
+            half_xy,
+            [0.0; 3],
+            0.0,
+        );
+        let k_fits_mid = k_fits[mid * size + mid] as f64;
+        assert!(
+            (k_fits_mid - k_expected.log10()).abs() < 1e-4,
+            "FITS log10 K {k_fits_mid} vs {}",
+            k_expected.log10()
+        );
     }
 }

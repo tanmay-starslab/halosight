@@ -29,6 +29,8 @@ pub const T_MAX: f64 = 9.0;
 pub const EPS_MIN: f64 = -48.0;
 pub const EPS_MAX: f64 = -12.0;
 pub const EPS_NEGLIGIBLE: f64 = -60.0;
+/// Width of the `nH` window used for the extrapolation slope beyond the table edges.
+const NH_SLOPE_SPAN_DEX: f64 = 1.0;
 
 /// $\log_{10}(4\pi \times 4.254517\times 10^{10}\,\mathrm{arcsec^2\,sr^{-1}})$.
 pub const LOG10_4PI_ARCSEC2_PER_SR: f64 = 11.7280614585;
@@ -38,7 +40,7 @@ pub const ARCSEC2_PER_SR: f64 = 4.254517e10;
 pub const CM_PER_KPC: f64 = 3.08567758e21;
 
 pub const CLOUDY_PROVENANCE: &str =
-    "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet self-shielding)";
+    "CLOUDY c17.03 (z = 0 FG11 UVB, GASS10 solar abundances, temet self-shielding)";
 
 /// Specification of one of the 12 embedded CLOUDY c17.03 emission lines.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -207,7 +209,17 @@ fn lut_val(line_idx: usize, i_nh: usize, i_z: usize, i_t: usize) -> f64 {
 /// Exact trilinear interpolation in `(log10 nH, log10 Z/Zsun, log10 T)` returning
 /// `log10(epsilon [erg s^-1 cm^-3])`.
 ///
-/// Out-of-bounds coordinates are clamped to the CLOUDY table domain.
+/// Below/above the `nH` and `Z` axes the value is extrapolated log-linearly: in `nH` with the
+/// slope over the last 1 dex of the table, in `Z` with the edge-cell (0.8 dex) slope. Clamping
+/// instead would, e.g., give `Z = 1e-6 Zsun` gas the metal-line emissivity of `1e-3 Zsun` gas.
+/// Edges touching the `q == 0` table floor, and `T`, are clamped.
+///
+/// shortcut: the slopes are bounded to `0..2` in `nH` (a two-body `n_e n_ion` scaling) and `0..1`
+/// in `Z`. These are not physical limits (above `nH_max` the table's own O VI, C IV and O III
+/// slopes reach 3 to 6), so extrapolation above the grid is conservative; upgrade with a CLOUDY
+/// table that covers the needed `nH` range.
+///
+/// The table is computed with the `z = 0` FG11 UVB; callers apply it at any redshift.
 #[inline]
 pub fn log10_emissivity(line_idx: usize, log_nh: f64, log_z_sun: f64, log_t: f64) -> f64 {
     if line_idx >= NUM_LINES {
@@ -243,7 +255,28 @@ pub fn log10_emissivity(line_idx: usize, log_nh: f64, log_z_sun: f64, log_t: f64
     let c0 = c00 + (c01 - c00) * fy;
     let c1 = c10 + (c11 - c10) * fy;
 
-    c0 + (c1 - c0) * fx
+    let mut log_eps = c0 + (c1 - c0) * fx;
+    let corners = [c000, c001, c010, c011, c100, c101, c110, c111];
+    if corners.iter().all(|&c| c > EPS_NEGLIGIBLE) {
+        let nh_edge = log_nh.clamp(NH_MIN, NH_MAX);
+        let d_nh = log_nh - nh_edge;
+        if d_nh.is_finite() && d_nh != 0.0 {
+            // Slope fitted over 1 dex inside the edge: one 0.2-dex u8 cell quantizes it in 0.7 steps.
+            let nh_in = nh_edge - NH_SLOPE_SPAN_DEX.copysign(d_nh);
+            let inner = log10_emissivity(line_idx, nh_in, log_z_sun.clamp(Z_MIN, Z_MAX), log_t);
+            if inner > EPS_NEGLIGIBLE {
+                let slope = (log_eps - inner) / (nh_edge - nh_in);
+                log_eps += slope.clamp(0.0, 2.0) * d_nh;
+            }
+        }
+        let d_z = log_z_sun - log_z_sun.clamp(Z_MIN, Z_MAX);
+        if d_z.is_finite() && d_z != 0.0 {
+            let dy = (c01 - c00) + ((c11 - c10) - (c01 - c00)) * fx;
+            let slope = dy * (Z_LEN - 1) as f64 / (Z_MAX - Z_MIN);
+            log_eps += slope.clamp(0.0, 1.0) * d_z;
+        }
+    }
+    log_eps.max(EPS_NEGLIGIBLE)
 }
 
 /// Linear volume emissivity $\epsilon$ in `erg s^-1 cm^-3`.
@@ -614,5 +647,38 @@ mod tests {
         assert!((clamped.log_nh - NH_MIN).abs() < 1e-12);
         assert!((clamped.log_t - T_MAX).abs() < 1e-12);
         assert!((clamped.log_z_sun - Z_MAX).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_extrapolates_below_metallicity_and_density_grid() {
+        // Metal lines scale ~Z below the Z = 1e-3 Zsun grid edge; H lines do not (was clamped).
+        let ovi = line_index_by_id("OVI_1032").unwrap();
+        let edge = log10_emissivity(ovi, -3.0, Z_MIN, 5.45);
+        let below = log10_emissivity(ovi, -3.0, Z_MIN - 3.0, 5.45);
+        assert!(
+            (edge - below) > 2.0 && (edge - below) <= 3.0 + 1e-9,
+            "OVI should drop ~3 dex for 3 dex lower Z: edge {edge:.3}, below {below:.3}"
+        );
+        let ha = line_index_by_id("Ha_6563").unwrap();
+        let ha_edge = log10_emissivity(ha, -1.0, Z_MIN, 4.1);
+        let ha_below = log10_emissivity(ha, -1.0, Z_MIN - 3.0, 4.1);
+        assert!((ha_edge - ha_below).abs() < 0.3, "Ha {ha_edge:.3} vs {ha_below:.3}");
+
+        // Below the nH grid each line continues with the table's own slope over its last 1 dex,
+        // bounded to 0..2 (clamping, as on main, gave no drop at all).
+        for (id, t) in [("Ha_6563", 4.0), ("OVII_21.6", 6.3), ("OVI_1032", 5.45)] {
+            let li = line_index_by_id(id).unwrap();
+            let lo = log10_emissivity(li, NH_MIN, 0.0, t);
+            let table_slope = log10_emissivity(li, NH_MIN + 1.0, 0.0, t) - lo;
+            let drop = lo - log10_emissivity(li, NH_MIN - 1.0, 0.0, t);
+            assert!(drop > 0.5, "{id}: nH extrapolation should drop, got {drop:.3}");
+            assert!(
+                (drop - table_slope.clamp(0.0, 2.0)).abs() < 1e-9,
+                "{id}: drop {drop:.3} vs 1-dex table slope {table_slope:.3}"
+            );
+        }
+        // Non-finite inputs stay finite.
+        assert!(log10_emissivity(ha, f64::NAN, 0.0, 4.1).is_finite());
+        assert!(log10_emissivity(ha, -1.0, f64::NEG_INFINITY, 4.1).is_finite());
     }
 }

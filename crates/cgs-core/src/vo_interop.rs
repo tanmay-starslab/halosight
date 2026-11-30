@@ -2781,9 +2781,9 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
     // 2. Radiative transfer, CLOUDY ionization tables & synthetic spectroscopy
     let cloudy_l = ctx.cloudy_model.to_ascii_lowercase();
     let rt_phrase = if cloudy_l.contains("c23") || cloudy_l.contains("fg20") {
-        add("Gunasekera2023", "Active CLOUDY c23.01 ionization equilibrium table");
+        add("Ferland2017", "Active CLOUDY c17.03 ionization table with approximate FG20 offsets");
         add("FaucherGiguere2020", "Active FG20 UV/X-ray metagalactic background");
-        "CLOUDY c23.01 \\citep{Gunasekera2023} under the FG20 ultraviolet background \\citep{FaucherGiguere2020}"
+        "CLOUDY c17.03 \\citep{Ferland2017} with approximate offsets for the FG20 ultraviolet background \\citep{FaucherGiguere2020}"
     } else {
         add("Ferland2017", "Active CLOUDY c17.03 CIE/PIE ionization & emissivity tables");
         "CLOUDY c17.03 \\citep{Ferland2017}"
@@ -2795,7 +2795,7 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
     let mut software_items: Vec<String> = vec![
         format!("Cosmic Gas Studio v{ENGINE_VERSION}"),
         if cloudy_l.contains("c23") || cloudy_l.contains("fg20") {
-            "CLOUDY c23.01 \\citep{Gunasekera2023}".into()
+            "CLOUDY c17.03 \\citep{Ferland2017} (approximate FG20 offsets)".into()
         } else {
             "CLOUDY c17.03 \\citep{Ferland2017}".into()
         },
@@ -3184,7 +3184,8 @@ mod tests {
         assert!(fire_keys.contains("Wetzel2023"));
         assert!(fire_keys.contains("Lelli2016"));
         assert!(fire_keys.contains("Burn1966"));
-        assert!(fire_keys.contains("Gunasekera2023"));
+        // The FG20 option is a shifted c17.03 table, so it must cite c17.03, not the c23 release.
+        assert!(fire_keys.contains("Ferland2017") && !fire_keys.contains("Gunasekera2023"));
         assert!(fire_keys.contains("FaucherGiguere2020"));
         assert!(!fire_keys.contains("Pillepich2018"), "must not cite TNG when FIRE-2 is active");
         assert!(!fire_keys.contains("Tumlinson2013"), "must not cite COS-Halos when only SPARC is active");

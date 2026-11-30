@@ -323,7 +323,8 @@ impl XrayLineComplex {
     }
 }
 
-/// Physical gas cell volume [kpc^3] from `mass_msun / rho`, falling back to `4/3 pi hsml^3`.
+/// Physical gas cell volume [kpc^3] from `mass_msun / rho`, falling back to `4/3 pi (hsml/2)^3`
+/// (`hsml` is the kernel support `2 r_cell`, the convention of `volume.rs` and the HDF5 bridge).
 #[inline]
 pub fn cell_volume_kpc3(snapshot: &GasSnapshot, i: usize) -> f64 {
     let nh = snapshot.nh_cm3[i] as f64;
@@ -336,8 +337,8 @@ pub fn cell_volume_kpc3(snapshot: &GasSnapshot, i: usize) -> f64 {
             return vol_kpc3;
         }
     }
-    let h = (snapshot.hsml_kpc[i] as f64).max(1e-4);
-    (4.0 / 3.0) * std::f64::consts::PI * h * h * h
+    let r = (snapshot.hsml_kpc[i] as f64 * 0.5).max(1e-4);
+    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
 }
 
 /// Thermal bremsstrahlung free-free Gaunt factor approximation $\bar{g}_{\rm ff}(E, T)$.

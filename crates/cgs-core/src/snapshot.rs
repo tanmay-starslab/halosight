@@ -208,6 +208,27 @@ impl BlackHoleParticles {
     }
 }
 
+/// Neutral hydrogen fraction `x_HI` in `[0, 1]`, shared by every module (2D maps, 3D volumes, `n_e`).
+///
+/// Loaders store `x_HI = 0` when the snapshot has no `NeutralHydrogenAbundance`, so a
+/// non-positive value falls back to the CLOUDY c17.03 H I fraction at `(n_H, T, Z, z)`.
+/// shortcut: an exact `x_HI = 0` stored by a snapshot that does have the field (fully ionized
+/// gas) is also replaced by CLOUDY, which is ~0 for such gas; add a per-snapshot flag if needed.
+#[inline]
+pub fn neutral_hydrogen_fraction(x_hi: f64, nh_cm3: f64, temp_k: f64, z_zsun: f64, redshift: f64) -> f64 {
+    if x_hi.is_finite() && x_hi > 0.0 {
+        return x_hi.min(1.0);
+    }
+    crate::ionization::ion_fraction_cloudy(
+        crate::ionization::IonId::HI,
+        nh_cm3.max(1e-12),
+        temp_k.max(10.0),
+        z_zsun.max(1e-6),
+        redshift.max(0.0),
+    )
+    .clamp(0.0, 1.0)
+}
+
 /// Structure-of-Arrays (SoA) gas cell container optimized for cache locality and rayon parallelism.
 #[derive(Debug, Clone)]
 pub struct GasSnapshot {
@@ -351,20 +372,51 @@ impl GasSnapshot {
         n > 0 && self.dust_msun.len() == n
     }
 
+    /// Neutral hydrogen fraction `x_HI` for cell `i`, see [`neutral_hydrogen_fraction`].
+    #[inline]
+    pub fn neutral_fraction(&self, i: usize) -> f64 {
+        neutral_hydrogen_fraction(
+            self.x_hi[i] as f64,
+            self.nh_cm3[i] as f64,
+            self.temp_k[i] as f64,
+            self.metallicity_zsun[i] as f64,
+            self.meta.redshift,
+        )
+    }
+
     /// Electron number density `n_e` [cm^-3] for cell `i`.
     /// Uses explicit `ne_cm3[i]` when available, otherwise falls back gracefully to
-    /// `n_H * max(1 - x_HI, 1e-4) * 1.16` (accounting for ionized H + He).
+    /// `n_H * max(1 - x_HI, 1e-4) * 1.16` (accounting for ionized H + He), with `x_HI` from
+    /// [`GasSnapshot::neutral_fraction`].
     #[inline]
     pub fn electron_density(&self, i: usize) -> f64 {
+        self.explicit_electron_density(i)
+            .unwrap_or_else(|| self.electron_density_from_neutral_fraction(i, self.neutral_fraction(i)))
+    }
+
+    /// [`GasSnapshot::electron_density`] for a caller that already holds `x_HI = neutral_fraction(i)`
+    /// (saves a second CLOUDY lookup when the snapshot has neither `x_HI` nor `n_e`).
+    #[inline]
+    pub fn electron_density_with_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
+        self.explicit_electron_density(i)
+            .unwrap_or_else(|| self.electron_density_from_neutral_fraction(i, x_hi))
+    }
+
+    #[inline]
+    fn explicit_electron_density(&self, i: usize) -> Option<f64> {
         if self.ne_cm3.len() == self.len() {
             let ne = self.ne_cm3[i] as f64;
             if ne.is_finite() && ne >= 0.0 {
-                return ne;
+                return Some(ne);
             }
         }
+        None
+    }
+
+    #[inline]
+    fn electron_density_from_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
         let nh = (self.nh_cm3[i] as f64).max(0.0);
-        let xhi = (self.x_hi[i] as f64).clamp(0.0, 1.0);
-        nh * (1.0 - xhi).max(1.0e-4) * 1.16
+        nh * (1.0 - x_hi).max(1.0e-4) * 1.16
     }
 
     /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).

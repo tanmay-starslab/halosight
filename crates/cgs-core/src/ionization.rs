@@ -1,13 +1,12 @@
 //! 16-ion atomic transition database and selectable CLOUDY 4D ionization equilibrium grids
-//! (`CLOUDY c17.03 / FG11` and `CLOUDY c23.01 / FG20`).
+//! (`CLOUDY c17.03 / FG11` and an approximate FG20 variant of it).
 //!
 //! Embeds the pre-computed CLOUDY c17.03 4D ionization fraction lookup table
 //! (FG11 UVB, GASS10 solar abundances, `temet` `hydrogen.uvbPhotoionAtten` self-shielding)
 //! across `(redshift z in [0, 0.5, 1, 2, 3], log10 nH in [-7..+4], log10 Z/Zsun in [-3..+1], log10 T in [3..9])`,
-//! and provides a physically calibrated `CLOUDY c23.01 / FG20` response (Faucher-Giguere 2020 UVB
-//! photoionization shift `-0.18 dex` at z=0, harder He II reionization spectrum at z >= 2, and
-//! CLOUDY c23.01 CHIANTI v10 + C/O/Si dielectronic recombination updates benchmarked against
-//! direct Sol c17.03 vs c23.01 CLOUDY runs).
+//! and an approximate FG20 response (`c23-fg20`): the same c17.03 table evaluated with hand-set
+//! offsets (Faucher-Giguere 2020 UVB log U shift `-0.18 dex` at z=0, a He II boost for high ions at
+//! z >= 2, and small dielectronic-recombination terms). It is not a CLOUDY c23.01 grid.
 //!
 //! Covers neutral, low, intermediate, high, and X-ray ions across ISM, CGM, ICM, and IGM:
 //! `HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII`.
@@ -22,7 +21,7 @@ pub const CLOUDY_ION_PROVENANCE: &str =
     "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)";
 
 pub const CLOUDY_C23_FG20_PROVENANCE: &str =
-    "CLOUDY c23.01 / FG20 (Faucher-Giguere 2020 UVB: -0.18 dex log U shift at z=0 & harder He II reionization at z>=2; C23 CHIANTI v10 + C/O/Si dielectronic recombination updates; GASS10 solar abundances)";
+    "Approximate FG20: CLOUDY c17.03 / FG11 table with hand-set offsets (-0.18 dex log U shift at z=0, He II boost for high ions at z>=2, small C/O/Si dielectronic recombination terms); not a CLOUDY c23.01 run";
 
 /// Selectable CLOUDY photoionization/collisional ionization equilibrium grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -31,7 +30,7 @@ pub enum IonizationModel {
     #[default]
     #[serde(rename = "c17-fg11")]
     Cloudy17Fg11,
-    /// Calibrated CLOUDY c23.01 / FG20 UVB + CHIANTI v10 / C,O,Si DR atomic-data grid.
+    /// Approximate FG20 response: the c17.03 / FG11 grid with hand-set offsets (not a c23.01 grid).
     #[serde(rename = "c23-fg20")]
     Cloudy23Fg20,
 }
@@ -65,12 +64,12 @@ impl IonizationModel {
         }
     }
 
-    /// Human-readable display label (`"CLOUDY c17.03 / FG11"` or `"CLOUDY c23.01 / FG20"`).
+    /// Human-readable display label (`"CLOUDY c17.03 / FG11"` or `"FG20 approx. (c17.03 + offsets)"`).
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Cloudy17Fg11 => "CLOUDY c17.03 / FG11",
-            Self::Cloudy23Fg20 => "CLOUDY c23.01 / FG20",
+            Self::Cloudy23Fg20 => "FG20 approx. (c17.03 + offsets)",
         }
     }
 
@@ -112,11 +111,11 @@ impl IonizationModel {
                 id: self.id().to_string(),
                 aliases: vec!["c23-fg20".into(), "c23".into()],
                 label: self.label().to_string(),
-                cloudy_version: "c23.01".to_string(),
+                cloudy_version: "c17.03".to_string(),
                 uvb: "FG20".to_string(),
                 provenance: self.provenance().to_string(),
                 is_default: false,
-                description: "CLOUDY c23.01 with Faucher-Giguere (2020) UVB (-0.18 dex log U shift at z=0, harder He II reionization spectrum at z>=2) and updated CHIANTI v10 + C/O/Si dielectronic recombination rates, converging smoothly in high-density CIE.".to_string(),
+                description: "Approximation to a Faucher-Giguere (2020) UVB: the c17.03 / FG11 table evaluated with hand-set offsets (-0.18 dex log U shift at z=0, He II boost for high ions at z>=2, small C/O/Si dielectronic recombination terms), fading to the c17.03 values in dense or hot CIE gas. Not a CLOUDY c23.01 run.".to_string(),
             },
         }
     }
@@ -747,8 +746,8 @@ impl InterpCoords4D {
     }
 }
 
-/// Compute the calibrated `CLOUDY c23.01 / FG20` coordinate & atomic-data response relative to
-/// the embedded `CLOUDY c17.03 / FG11` 4D LUT.
+/// Compute the approximate FG20 (`c23-fg20`) coordinate and atomic-data offsets relative to
+/// the embedded `CLOUDY c17.03 / FG11` 4D LUT. These are hand-set values, not a CLOUDY c23.01 fit.
 ///
 /// Returns `(log_nh_eff, delta_log_f_dr)` where:
 /// - `log_nh_eff = log_nh - delta_log_u_eff` accounts for the Faucher-Giguere (2020, MNRAS 493, 1614)
@@ -758,9 +757,10 @@ impl InterpCoords4D {
 ///   - At `z >= 2`: harder EUV / He II reionization spectrum (> 4 Ry = 54.4 eV) boosting the
 ///     effective ionization parameter of high ions (`CIV`, `NV`, `OVI`, `NeVIII`, `OVII`, `OVIII`,
 ///     `FeXVII`).
-/// - `delta_log_f_dr` applies calibrated CLOUDY c23.01 CHIANTI v10 + C/O/Si dielectronic
-///   recombination adjustments, anchored against Sol `c17.03` vs `c23.01` HM12 slab benchmarks
-///   (`CII`: -0.0008 dex, `MgII`: +0.0003 dex, plus C/O/Si DR updates across warm/PIE ions).
+/// - `delta_log_f_dr` applies small hand-set offsets meant to mimic the c23.01 CHIANTI v10 + C/O/Si
+///   dielectronic recombination updates (`CII`: -0.0008 dex, `MgII`: +0.0003 dex, larger for warm
+///   C/O/Si ions). The cold-phase values quote c17.03 vs c23.01 slab checks recorded elsewhere;
+///   the warm-phase scaling is not fitted to CLOUDY output.
 /// - Both terms are smoothly multiplied by the PIE regime weight `w_pie(log_nh, log_t)` so that
 ///   dense self-shielded ISM and high-density collisional ionization equilibrium (CIE) converge
 ///   cleanly to the exact CIE curve.
@@ -814,9 +814,8 @@ fn cloudy23_fg20_transform(ion: IonId, log_nh: f64, log_t: f64, redshift: f64) -
     // U = Phi / (c * n_H) => shifting log U by +dU is equivalent to shifting log n_H by -dU.
     let log_nh_eff = (log_nh - delta_log_u).clamp(NH_MIN, NH_MAX);
 
-    // CLOUDY c23.01 CHIANTI v10 + C/O/Si dielectronic recombination updates (verified against Sol
-    // c17.03 vs c23.01 fixed-HM12 slab checks: CII -0.0008, CIV -0.0010, OVI -0.0017, SiIII -0.0015,
-    // MgII +0.0003 dex in cold 1e4 K PIE, with larger warm-phase DR shifts for C/O/Si).
+    // Hand-set DR offsets (cold 1e4 K PIE: CII -0.0008, CIV -0.0010, OVI -0.0017, SiIII -0.0015,
+    // MgII +0.0003 dex); the warm-phase C/O/Si scaling is an assumption, not a CLOUDY fit.
     let warm_dr_scale = 0.25 + 0.75 / (1.0 + (-(log_t - 4.45) / 0.25).exp());
     let dr_dex = match ion {
         IonId::CII => -0.0008,
@@ -1988,7 +1987,11 @@ mod tests {
         assert_eq!(catalog[0].label, "CLOUDY c17.03 / FG11");
         assert!(catalog[0].is_default);
         assert_eq!(catalog[1].id, "c23-fg20");
-        assert_eq!(catalog[1].label, "CLOUDY c23.01 / FG20");
+        // The approximate FG20 model is a shifted c17.03 table and must not be labelled a c23.01 grid.
+        assert_eq!(catalog[1].label, "FG20 approx. (c17.03 + offsets)");
+        assert!(!catalog[1].label.contains("c23.01"));
+        assert_eq!(catalog[1].cloudy_version, "c17.03");
+        assert!(catalog[1].provenance.contains("not a CLOUDY c23.01 run"));
         assert!(!catalog[1].is_default);
     }
 
@@ -2079,7 +2082,7 @@ mod tests {
         let slice_c23 =
             ion_fraction_slice_with_model("OVI", 0.0, IonizationModel::Cloudy23Fg20).unwrap();
         assert_eq!(slice_c23.model, "c23-fg20");
-        assert_eq!(slice_c23.model_label, "CLOUDY c23.01 / FG20");
+        assert_eq!(slice_c23.model_label, "FG20 approx. (c17.03 + offsets)");
         assert!(
             slice_c23.pie_peak_log_nh < slice_c17.pie_peak_log_nh - 0.05,
             "Expected OVI PIE peak log nH to shift lower under FG20 at z=0: c17={:.3}, c23={:.3}",
@@ -2167,8 +2170,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(r23.model, "c23-fg20");
-        assert_eq!(r23.model_label, "CLOUDY c23.01 / FG20");
-        assert!(r23.provenance.contains("CLOUDY c23.01 / FG20"));
+        assert_eq!(r23.model_label, "FG20 approx. (c17.03 + offsets)");
+        assert!(r23.provenance.contains("not a CLOUDY c23.01 run"));
         assert!(r23.cie_ratio_min <= r23.cie_ratio_peak && r23.cie_ratio_peak <= r23.cie_ratio_max);
         assert!(r23.pie_ratio_min <= r23.pie_ratio_peak && r23.pie_ratio_peak <= r23.pie_ratio_max);
 

@@ -3,7 +3,7 @@
 //!
 //! Pure-Rust, zero-C-dependency, `rayon`-parallelized Bayesian inverse-modeling engine
 //! operating directly on Cosmic Gas Studio's embedded 4D CLOUDY `c17.03 / FG11` and
-//! `c23.01 / FG20` ionization grids (`crate::ionization`).
+//! approximate FG20 ionization grids (`crate::ionization`).
 //!
 //! Implements:
 //! 1. **Censored Observational Log-Likelihood** (Fumagalli, O'Meara & Prochaska 2016,
@@ -17,7 +17,7 @@
 //! 3. **Skilling (2004) Nested Sampling** computing marginal likelihood
 //!    $\ln \mathcal{Z} \pm \sigma_{\ln \mathcal{Z}}$, Kullback-Leibler information $H$,
 //!    and Jeffreys-scale Bayes factors $\Delta \ln \mathcal{Z}$ comparing:
-//!    - Single-Phase PIE (`CLOUDY c17.03 / FG11` vs `c23.01 / FG20`),
+//!    - Single-Phase PIE (`CLOUDY c17.03 / FG11` vs approximate FG20),
 //!    - Two-Phase Multiphase (Cool PIE + Warm CIE/PIE in thermal pressure balance),
 //!    - Pure Collisional Ionization Equilibrium (CIE).
 //! 4. **Derived Physical Posteriors & Corner-Plot Statistics**: ionization parameter
@@ -2516,8 +2516,8 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
 
 /// Run full 4-model Skilling (2004) Nested Sampling comparison across:
 /// 1. Single-Phase PIE (`CLOUDY c17.03 / FG11`),
-/// 2. Single-Phase PIE (`CLOUDY c23.01 / FG20`),
-/// 3. Two-Phase Multiphase (`Cool PIE + Warm CIE/PIE`, `c23.01 / FG20`),
+/// 2. Single-Phase PIE (approximate FG20),
+/// 3. Two-Phase Multiphase (`Cool PIE + Warm CIE/PIE`, approximate FG20),
 /// 4. Pure Collisional Ionization Equilibrium (`CIE`).
 pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelComparisonResult, String> {
     let t0 = std::time::Instant::now();
@@ -2553,7 +2553,7 @@ pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelCompari
         ),
         (
             "pie_c23_fg20",
-            "Single-Phase PIE (c23.01 / FG20)",
+            "Single-Phase PIE (FG20 approx.)",
             IonizationModel::Cloudy23Fg20,
             AbsorberModelKind::SinglePhasePie,
             req.seed ^ 0x2020_2020,
