@@ -2452,15 +2452,20 @@ pub fn parse_gadget_swift_json(
     };
     let mut units = UnitConversionSpec::from_preset(format.default_unit_preset());
 
-    // Extract Header / Units / Cosmology attributes
+    // Extract Header / Units / Cosmology / Parameters attributes
     let hdr = val.get("Header").unwrap_or(&serde_json::Value::Null);
+    let params = val.get("Parameters").unwrap_or(&serde_json::Value::Null);
     let cobj = val.get("Cosmology").unwrap_or(hdr);
+    let has_cosmo_group = val.get("Cosmology").is_some_and(|v| v.is_object());
     // Units live in SWIFT `Units`, the Header, or (GADGET-4) the `Parameters` group.
     let unit_attr = |keys: &[&str]| -> Option<f64> {
         ["Units", "Header", "Parameters"].iter().find_map(|g| {
             let obj = val.get(*g)?;
             keys.iter().find_map(|k| obj.get(*k).and_then(|v| v.as_f64()))
         })
+    };
+    let flag_attr = |v: &serde_json::Value| -> Option<bool> {
+        v.as_bool().or_else(|| v.as_f64().map(|x| x != 0.0))
     };
 
     if let Some(ul) = unit_attr(&["UnitLength_in_cm", "Unit length in cgs (U_L)"]) {
@@ -2475,26 +2480,79 @@ pub fn parse_gadget_swift_json(
         // SWIFT writes no velocity unit: U_V = U_L / U_t.
         units.unit_velocity_cms = units.unit_length_cm / ut;
     }
-    if let Some(a) = cobj
-        .get("ScaleFactor")
-        .or_else(|| hdr.get("Time"))
-        .and_then(|v| v.as_f64())
-    {
-        units.scale_factor_a = a;
-    }
     if let Some(h) = cobj
         .get("HubbleParam")
         .or_else(|| cobj.get("h"))
         .or_else(|| hdr.get("HubbleParam"))
+        .or_else(|| params.get("HubbleParam"))
         .and_then(|v| v.as_f64())
     {
         units.hubble_h = h;
     }
-    let redshift = cobj
+
+    let explicit_redshift = cobj
         .get("Redshift")
         .or_else(|| hdr.get("Redshift"))
-        .and_then(|v| v.as_f64())
-        .unwrap_or_else(|| (1.0 / units.scale_factor_a.max(1e-4) - 1.0).max(0.0));
+        .and_then(|v| v.as_f64());
+
+    let comoving_flag = hdr
+        .get("ComovingIntegrationOn")
+        .or_else(|| params.get("ComovingIntegrationOn"))
+        .or_else(|| cobj.get("Cosmological run"))
+        .or_else(|| hdr.get("Cosmological run"))
+        .or_else(|| params.get("Cosmological run"))
+        .and_then(flag_attr);
+
+    let mut notes = Vec::new();
+    let comoving = if let Some(flag) = comoving_flag {
+        flag
+    } else {
+        let omega0 = hdr
+            .get("Omega0")
+            .or_else(|| params.get("Omega0"))
+            .or_else(|| cobj.get("Omega_m"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let omega_l = hdr
+            .get("OmegaLambda")
+            .or_else(|| params.get("OmegaLambda"))
+            .or_else(|| cobj.get("Omega_lambda"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let has_nonzero_omega = omega0 > 0.0 || omega_l > 0.0;
+        let has_positive_z = explicit_redshift.is_some_and(|z| z > 0.0);
+        if has_cosmo_group || has_nonzero_omega || has_positive_z {
+            if !has_cosmo_group {
+                notes.push(
+                    "Warning: ComovingIntegrationOn not found; assuming comoving units from header cosmology (set ComovingIntegrationOn=0 for isolated runs).".into(),
+                );
+            }
+            true
+        } else {
+            notes.push(
+                "Warning: ComovingIntegrationOn not found and no positive Omega0/OmegaLambda or Cosmology group; assuming physical units.".into(),
+            );
+            false
+        }
+    };
+
+    units.comoving_a_scaling = comoving;
+    units.little_h_scaling = comoving && !is_swift;
+
+    let redshift = if comoving {
+        if let Some(a) = cobj
+            .get("ScaleFactor")
+            .or_else(|| hdr.get("Time"))
+            .and_then(|v| v.as_f64())
+        {
+            units.scale_factor_a = a;
+        }
+        explicit_redshift
+            .unwrap_or_else(|| (1.0 / units.scale_factor_a.max(1e-4) - 1.0).max(0.0))
+    } else {
+        units.scale_factor_a = 1.0;
+        explicit_redshift.unwrap_or(0.0)
+    };
 
     let part0 = val
         .get("PartType0")
@@ -2550,10 +2608,14 @@ pub fn parse_gadget_swift_json(
     for k in columns.keys() {
         let kl = k.to_ascii_lowercase();
         if kl.contains("coordinates") || kl.contains("smoothinglength") {
-            column_units.insert(
-                k.clone(),
-                if is_swift { "Mpc (comoving)".into() } else { "ckpc/h".into() },
-            );
+            let unit_hint = if is_swift {
+                if comoving { "Mpc (comoving)" } else { "Mpc" }
+            } else if comoving {
+                "ckpc/h"
+            } else {
+                "kpc"
+            };
+            column_units.insert(k.clone(), unit_hint.into());
         } else if kl.contains("velocities") {
             column_units.insert(k.clone(), "km/s".into());
         } else if kl.contains("densit") {
@@ -2567,7 +2629,7 @@ pub fn parse_gadget_swift_json(
         } else if kl.contains("mass") {
             column_units.insert(
                 k.clone(),
-                if is_swift { "1e10 Msun".into() } else { "1e10 Msun/h".into() },
+                if is_swift || !comoving { "1e10 Msun".into() } else { "1e10 Msun/h".into() },
             );
         } else if kl.contains("magnetic") {
             column_units.insert(k.clone(), "uG".into());
@@ -2588,14 +2650,24 @@ pub fn parse_gadget_swift_json(
         .unwrap_or(name)
         .to_string();
 
-    let summary_note = format!(
-        "Converted {} comoving units (a = {:.4}, h = {:.4}) with gamma = {:.3}, mu = {:.3}.",
-        format.display_name(),
-        units.scale_factor_a,
-        units.hubble_h,
-        units.gamma,
-        units.mu
-    );
+    let summary_note = if comoving {
+        format!(
+            "Converted {} comoving units (a = {:.4}, h = {:.4}) with gamma = {:.3}, mu = {:.3}.",
+            format.display_name(),
+            units.scale_factor_a,
+            units.hubble_h,
+            units.gamma,
+            units.mu
+        )
+    } else {
+        format!(
+            "Converted {} physical (non-comoving) units with gamma = {:.3}, mu = {:.3}.",
+            format.display_name(),
+            units.gamma,
+            units.mu
+        )
+    };
+    notes.insert(0, summary_note);
 
     Ok(ParsedRawDataset {
         dataset_name,
@@ -2607,7 +2679,7 @@ pub fn parse_gadget_swift_json(
             evidence: vec![
                 format!("Parsed {} PartType0 schema ({} columns)", format.display_name(), columns.len()),
                 format!(
-                    "Cosmology: z={redshift:.3}, a={:.4}, h={:.4}, U_L={:.3e} cm, U_M={:.3e} g",
+                    "Cosmology: comoving={comoving}, z={redshift:.3}, a={:.4}, h={:.4}, U_L={:.3e} cm, U_M={:.3e} g",
                     units.scale_factor_a, units.hubble_h, units.unit_length_cm, units.unit_mass_g
                 ),
             ],
@@ -2630,7 +2702,7 @@ pub fn parse_gadget_swift_json(
             .unwrap_or(0) as usize,
         stars: None,
         inferred_units: units,
-        notes: vec![summary_note],
+        notes,
     })
 }
 
@@ -3144,6 +3216,39 @@ pub fn align_thermal_unit_to_mapping(units: &mut UnitConversionSpec, mapping: &S
     }
 }
 
+/// Resolve the effective [`UnitConversionSpec`] for a [`SchemaMapping`].
+///
+/// When `units_override` is `None`, clones `raw.inferred_units` and aligns `thermal_unit`
+/// to `mapping`. When `units_override` is `Some`, preserves explicit user unit changes,
+/// but re-aligns `thermal_unit` if `mapping.temperature` was remapped away from the
+/// default column while `units_override.thermal_unit` still holds the stale default from
+/// `raw.inferred_units` (as happens when the importer modal remaps `Temperatures` ->
+/// `InternalEnergies` while sending its cached `units_override`).
+pub fn resolve_units_for_mapping(
+    raw: &ParsedRawDataset,
+    mapping: &SchemaMapping,
+    units_override: Option<&UnitConversionSpec>,
+) -> UnitConversionSpec {
+    match units_override {
+        None => {
+            let mut u = raw.inferred_units.clone();
+            align_thermal_unit_to_mapping(&mut u, mapping);
+            u
+        }
+        Some(ov) => {
+            let mut u = ov.clone();
+            let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+            let default_mapping = suggest_schema_mapping(&col_names);
+            if mapping.temperature != default_mapping.temperature
+                && u.thermal_unit == raw.inferred_units.thermal_unit
+            {
+                align_thermal_unit_to_mapping(&mut u, mapping);
+            }
+            u
+        }
+    }
+}
+
 fn target_for_column(mapping: &SchemaMapping, col: &str) -> Option<String> {
     let pairs: &[(&Option<String>, &str)] = &[
         (&mapping.x, "x"),
@@ -3339,6 +3444,7 @@ pub fn convert_to_gas_snapshot(
     let mut hsml_kpc = Vec::with_capacity(n);
     let mut mass_msun = Vec::with_capacity(n);
     let mut x_hi = Vec::with_capacity(n);
+    let mut ne_cm3 = if col_xe.is_some() { Vec::with_capacity(n) } else { Vec::new() };
     let mut bx_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut by_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut bz_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
@@ -3455,6 +3561,14 @@ pub fn convert_to_gas_snapshot(
                 }
             });
         x_hi.push(xhi as f32);
+
+        if let Some(xe_col) = col_xe {
+            let ne = match xe_col.get(i).copied().filter(|v| v.is_finite()) {
+                Some(xe) => xe.max(0.0) * nh,
+                None => nh * (1.0 - xhi).max(1.0e-4) * 1.16,
+            };
+            ne_cm3.push(ne as f32);
+        }
 
         if has_bfield {
             let bx = col_bx
@@ -3584,7 +3698,7 @@ pub fn convert_to_gas_snapshot(
         bx_ug,
         by_ug,
         bz_ug,
-        ne_cm3: Vec::new(),
+        ne_cm3,
         sfr_msun_yr: Vec::new(),
         dust_msun: Vec::new(),
         stars: raw.stars.clone(),
@@ -3858,11 +3972,7 @@ pub fn inspect_parsed_dataset(
     let mapping = mapping_override
         .cloned()
         .unwrap_or_else(|| suggest_schema_mapping(&col_names));
-    let units = units_override.cloned().unwrap_or_else(|| {
-        let mut u = raw.inferred_units.clone();
-        align_thermal_unit_to_mapping(&mut u, &mapping);
-        u
-    });
+    let units = resolve_units_for_mapping(raw, &mapping, units_override);
 
     let discovered_columns: Vec<DiscoveredColumn> = raw
         .columns
@@ -4865,5 +4975,185 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         .to_string();
         let raw = parse_gadget_swift_json(&payload, "g4").unwrap();
         assert_rel_close(raw.inferred_units.unit_length_cm, MPC_CM, 1e-12, "Parameters U_L");
+    }
+
+    #[test]
+    fn test_gadget4_and_swift_json_respect_comoving_flag_zero() {
+        // Issue #332 item 1: isolated GADGET-4 run with ComovingIntegrationOn = 0 must not
+        // apply a or 1/h scaling even when HubbleParam = 0.7 and Time = 0.5 (code time).
+        let g4_iso = serde_json::json!({
+            "sim_code": "Gadget-4",
+            "Header": {
+                "BoxSize": 100.0,
+                "Time": 0.5,
+                "Redshift": 0.0,
+                "HubbleParam": 0.7,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": 1.0e10 * MSUN_G,
+                "UnitVelocity_in_cm_per_s": 1.0e5
+            },
+            "Parameters": { "ComovingIntegrationOn": 0 },
+            "PartType0": {
+                "Coordinates": [[10.0, -5.0, 0.0]],
+                "Velocities": [[50.0, 0.0, 0.0]],
+                "Density": [1.0e-6],
+                "Masses": [1.0e-4],
+                "InternalEnergy": [100.0]
+            }
+        })
+        .to_string();
+        let raw = parse_gadget_swift_json(&g4_iso, "g4_iso").unwrap();
+        assert!(!raw.inferred_units.comoving_a_scaling);
+        assert!(!raw.inferred_units.little_h_scaling);
+        assert_rel_close(raw.inferred_units.scale_factor_a, 1.0, 1e-12, "isolated a");
+        assert_rel_close(raw.redshift, 0.0, 1e-12, "isolated z");
+        assert_rel_close(raw.box_size_kpc_hint.unwrap(), 100.0, 1e-9, "isolated BoxSize");
+
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None).unwrap();
+        assert_rel_close(snap.x_kpc[0] as f64, 10.0, 1e-5, "isolated x_kpc");
+        assert_rel_close(snap.vx_kms[0] as f64, 50.0, 1e-5, "isolated vx_kms");
+        assert_rel_close(snap.mass_msun[0] as f64, 1.0e6, 1e-5, "isolated mass_msun");
+        let expected_nh = (1.0e-6 * 1.0e10 * MSUN_G / KPC_CM.powi(3)) * DEFAULT_XH / M_PROTON_G;
+        assert_rel_close(snap.nh_cm3[0] as f64, expected_nh, 1e-5, "isolated n_H");
+
+        // SWIFT isolated run with Cosmological run = 0 must not scale coords by a or u by a^-2.
+        let t_true = 1.0e4;
+        let u_phys_code =
+            temp_k_to_internal_energy_cgs(t_true, DEFAULT_GAMMA, DEFAULT_MU_IONIZED) / 1.0e10;
+        let swift_iso = serde_json::json!({
+            "sim_code": "SWIFT",
+            "Header": { "BoxSize": 1.0, "Time": 0.5 },
+            "Cosmology": { "Cosmological run": 0, "ScaleFactor": 0.5, "h": 0.6777 },
+            "Units": {
+                "Unit length in cgs (U_L)": MPC_CM,
+                "Unit mass in cgs (U_M)": 1.0e10 * MSUN_G,
+                "Unit time in cgs (U_t)": MPC_CM / 1.0e5
+            },
+            "PartType0": {
+                "Coordinates": [[0.2, -0.1, 0.0]],
+                "Densities": [1.0],
+                "InternalEnergies": [u_phys_code]
+            }
+        })
+        .to_string();
+        let raw_s = parse_gadget_swift_json(&swift_iso, "swift_iso").unwrap();
+        assert!(!raw_s.inferred_units.comoving_a_scaling);
+        let rep_s = inspect_parsed_dataset(&raw_s, None, None).unwrap();
+        let (snap_s, _) =
+            convert_to_gas_snapshot(&raw_s, &rep_s.suggested_mapping, &rep_s.suggested_units, None)
+                .unwrap();
+        assert_rel_close(snap_s.x_kpc[0] as f64, 200.0, 1e-5, "SWIFT isolated x_kpc");
+        assert_rel_close(snap_s.temp_k[0] as f64, t_true, 1e-4, "SWIFT isolated u->T");
+    }
+
+    #[test]
+    fn test_gadget_json_comoving_fallback_warns_and_detects_zero_omega() {
+        // Issue #332 item 2: GADGET-2/3 header with Omega0 = 0 and HubbleParam = 0.7 (no
+        // ComovingIntegrationOn flag) must be treated as physical, not comoving.
+        let iso_g2 = serde_json::json!({
+            "Header": {
+                "BoxSize": 100.0,
+                "Time": 0.25,
+                "Redshift": 0.0,
+                "HubbleParam": 0.7,
+                "Omega0": 0.0,
+                "OmegaLambda": 0.0
+            },
+            "PartType0": { "Coordinates": [[10.0, -5.0, 0.0]], "Density": [1.0] }
+        })
+        .to_string();
+        let raw_iso = parse_gadget_swift_json(&iso_g2, "g2_iso").unwrap();
+        assert!(!raw_iso.inferred_units.comoving_a_scaling);
+        assert!(!raw_iso.inferred_units.little_h_scaling);
+        assert!(raw_iso.notes.iter().any(|n| n.contains("ComovingIntegrationOn")));
+
+        // GADGET-2/3 header with positive Omega0 and no ComovingIntegrationOn still defaults to
+        // comoving for backward compatibility, but must emit a warning note.
+        let cosmo_g2 = serde_json::json!({
+            "Header": {
+                "BoxSize": 100.0,
+                "Time": 1.0,
+                "Redshift": 0.0,
+                "HubbleParam": 0.7,
+                "Omega0": 0.3
+            },
+            "PartType0": { "Coordinates": [[10.0, -5.0, 0.0]], "Density": [1.0] }
+        })
+        .to_string();
+        let raw_cosmo = parse_gadget_swift_json(&cosmo_g2, "g2_cosmo").unwrap();
+        assert!(raw_cosmo.inferred_units.comoving_a_scaling);
+        assert!(raw_cosmo.inferred_units.little_h_scaling);
+        assert!(raw_cosmo.notes.iter().any(|n| n.contains("ComovingIntegrationOn")));
+    }
+
+    #[test]
+    fn test_remapping_temperature_column_realigns_stale_thermal_unit() {
+        // Issue #332 item 3: after first inspect, UniversalImporterModal sends both
+        // mapping_override and units_override (carrying stale ThermalUnit::Kelvin). Switching
+        // temperature from Temperatures to InternalEnergies must re-align to CodeUnit.
+        let a = 0.5;
+        let t_true = 1.0e4;
+        let u_code = temp_k_to_internal_energy_cgs(t_true, DEFAULT_GAMMA, DEFAULT_MU_IONIZED)
+            * a
+            * a
+            / 1.0e10;
+        let raw = parse_gadget_swift_json(&swift_json_with_t_and_u(u_code), "swift").unwrap();
+
+        let rep1 = inspect_parsed_dataset(&raw, None, None).unwrap();
+        assert_eq!(rep1.suggested_mapping.temperature.as_deref(), Some("PartType0/Temperatures"));
+        assert_eq!(rep1.suggested_units.thermal_unit, ThermalUnit::Kelvin);
+
+        let mut remapped = rep1.suggested_mapping.clone();
+        remapped.temperature = Some("PartType0/InternalEnergies".into());
+        let rep2 = inspect_parsed_dataset(&raw, Some(&remapped), Some(&rep1.suggested_units)).unwrap();
+        assert_eq!(rep2.suggested_units.thermal_unit, ThermalUnit::CodeUnit);
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep2.suggested_mapping, &rep2.suggested_units, None)
+                .unwrap();
+        assert_rel_close(snap.temp_k[0] as f64, t_true, 1e-4, "remapped SWIFT u -> T");
+
+        // Explicit non-default user thermal_unit override must still be respected.
+        let mut custom_units = rep1.suggested_units.clone();
+        custom_units.thermal_unit = ThermalUnit::SpecificInternalEnergyKms2;
+        let rep3 = inspect_parsed_dataset(&raw, Some(&remapped), Some(&custom_units)).unwrap();
+        assert_eq!(rep3.suggested_units.thermal_unit, ThermalUnit::SpecificInternalEnergyKms2);
+    }
+
+    #[test]
+    fn test_universal_import_populates_ne_cm3_from_electron_abundance() {
+        // Issue #332 item 4: mapped ElectronAbundance must populate GasSnapshot.ne_cm3 = x_e * n_H
+        // so radial profiles and electron_density() use loaded n_e instead of fallback.
+        let payload = serde_json::json!({
+            "Header": { "Time": 1.0, "HubbleParam": 1.0, "Redshift": 0.0, "ComovingIntegrationOn": 0 },
+            "PartType0": {
+                "Coordinates": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                "Density": [1.0e-6, 1.0e-6, 1.0e-6],
+                "InternalEnergy": [100.0, 100.0, 100.0],
+                "ElectronAbundance": [0.0, 0.5, 1.157]
+            }
+        })
+        .to_string();
+        let raw = parse_gadget_swift_json(&payload, "ne_test").unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+        assert_eq!(snap.ne_cm3.len(), 3);
+        assert_eq!(snap.ne_cm3[0], 0.0);
+        assert_rel_close(snap.electron_density(0), 0.0, 1e-12, "neutral cell n_e");
+        assert_rel_close(
+            snap.electron_density(1),
+            0.5 * snap.nh_cm3[1] as f64,
+            1e-5,
+            "partial x_e n_e",
+        );
+        assert_rel_close(
+            snap.electron_density(2),
+            1.157 * snap.nh_cm3[2] as f64,
+            1e-5,
+            "ionized x_e n_e",
+        );
     }
 }
