@@ -143,9 +143,9 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         title: 'Bayesian CLOUDY MCMC',
         shortLabel: 'MCMC Fit',
         actionId: 'bayesianLab',
-        labBadge: 'CLOUDY c23',
+        labBadge: 'CLOUDY c17.03',
         description:
-          'Sample CLOUDY c17.03 / c23.01 photoionization posteriors for [Z/H], log n_H, and UVB slope with upper/lower limits.',
+          'Sample CLOUDY c17.03 (+ FG20 approx.) photoionization posteriors for [Z/H], log n_H, and UVB slope with upper/lower limits.',
         expectedOutput: 'Corner posterior quantiles for [Z/H], log n_H, and Bayes factor',
         pythonSnippet: `mcmc = client.post("/api/cloudy/bayesian-mcmc", {"object_id": OBJECT_ID, "redshift": REDSHIFT, "n_walkers": 32, "n_steps": 400})\nprint("Step 3 [CLOUDY MCMC]: [Z/H] =", mcmc.get("summary", {}).get("log_z_median"))`,
       },

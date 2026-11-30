@@ -8309,7 +8309,7 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
-/* ===== Wave 19B: Selectable CLOUDY Ionization Grid Dropdown (c17.03 FG11 / c23.01 FG20) ===== */
+/* ===== Wave 19B: Selectable CLOUDY Ionization Grid Dropdown (c17.03 FG11 / FG20 approx.) ===== */
 .analysis-root .analysis-toolbar [data-cloudy-model] {
   appearance: none;
   -webkit-appearance: none;

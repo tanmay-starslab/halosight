@@ -4,7 +4,7 @@
 
 **Real-time 3D volumetric astrophysics workstation and 61-modal multi-scale observatory — pure Rust (`cgs-core`), WebGL2/WebGPU, and Tauri 2.0.**
 
-<sub>Pure Rust + WebGL2/WebGPU | Explorer &amp; Research Modes | 901 Simulated Objects | 61 Registered Modals | 10 Guided Workflows | 16 Orders of Magnitude | CLOUDY c17.03 / c23.01 | MIT License</sub>
+<sub>Pure Rust + WebGL2/WebGPU | Explorer &amp; Research Modes | 901 Simulated Objects | 61 Registered Modals | 10 Guided Workflows | 16 Orders of Magnitude | CLOUDY c17.03 (+ FG20 approx.) | MIT License</sub>
 
 <br>
 
@@ -22,7 +22,7 @@
 
 <br>
 
-> **Physics Contract.** Every 3D volume, sightline column density, Voigt profile, TOV mass-radius curve, Gaia isochrone, JWST transmission spectrum, X-ray microcalorimeter spectrum, and lensing map derives directly from hosted simulation cubes, local snapshot cells, or validated pure-Rust physical solvers via exact SALSA Voronoi ray-stepping, CLOUDY c17.03 / c23.01 lookup tables, and FP64 Weideman Voigt quadrature — synthetic benchmark presets are always explicitly labeled and never presented as cosmological runs.
+> **Physics Contract.** Every 3D volume, sightline column density, Voigt profile, TOV mass-radius curve, Gaia isochrone, JWST transmission spectrum, X-ray microcalorimeter spectrum, and lensing map derives directly from hosted simulation cubes, local snapshot cells, or validated pure-Rust physical solvers via exact SALSA Voronoi ray-stepping, CLOUDY c17.03 lookup tables (with an FG20 approx. offset option), and FP64 Weideman Voigt quadrature — synthetic benchmark presets are always explicitly labeled and never presented as cosmological runs.
 
 ---
 
@@ -174,8 +174,8 @@ Eight flagship views from Cosmic Gas Studio's **61 registered modals &amp; inter
 </td>
 <td align="center" width="50%">
 <b>Bayesian Photoionization &amp; CLOUDY MCMC</b><br>
-<img src="docs/readme/lab-bayesian-mcmc.png" alt="Bayesian Photoionization and MCMC Absorber Lab showing 6-parameter posterior corner plot with CLOUDY c23.01 grid and Bayes factor evidence" width="100%" loading="lazy"><br>
-<sub>Censored multi-ion inference, Goodman–Weare MCMC posteriors, CLOUDY c23.01 &amp; $\Delta \ln Z$.</sub>
+<img src="docs/readme/lab-bayesian-mcmc.png" alt="Bayesian Photoionization and MCMC Absorber Lab showing 6-parameter posterior corner plot with CLOUDY c17.03 / FG20 approx. grid and Bayes factor evidence" width="100%" loading="lazy"><br>
+<sub>Censored multi-ion inference, Goodman–Weare MCMC posteriors, CLOUDY c17.03 (+ FG20 approx.) &amp; $\Delta \ln Z$.</sub>
 </td>
 </tr>
 </table>
@@ -354,7 +354,7 @@ Standalone native desktop installers bundle the pure-Rust `cgs-core` engine, emb
 | [docs/API.md](docs/API.md) | Complete REST HTTP &amp; WebSocket (`/ws/telemetry`, `/ws/live`) API reference |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System invariants (C1–C6), crate/UI map, binary wire contracts &amp; ADRs 1–7 |
 | [paper/paper.md](paper/paper.md) | JOSS manuscript draft, statement of need &amp; reproducible verification benchmarks ([summary](paper/benchmark_summary.md)) |
-| [USEOFDATA.md](USEOFDATA.md) | ApJ/JOSS provenance, simulation DOIs, CLOUDY c17.03 / c23.01 quantization &amp; limits |
+| [USEOFDATA.md](USEOFDATA.md) | ApJ/JOSS provenance, simulation DOIs, CLOUDY c17.03 quantization &amp; limits |
 | [DEMO.md](DEMO.md) | Timed 2-minute AAS / referee conference demo script &amp; click sequence |
 | [docs/QA.md](docs/QA.md) | Automated Playwright visual regression, accessibility &amp; SSD cache QA harness |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptom-first fixes for macOS Gatekeeper, HDF5 bridge, WebGL2 &amp; port conflicts |

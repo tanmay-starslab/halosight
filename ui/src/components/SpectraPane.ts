@@ -3426,7 +3426,7 @@ export class SpectraPane {
               data-view="analysis"
               data-tip-title="CGM / ICM Statistical Analysis"
               data-tip="Radial N_ion(b), T–n_H phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
-              data-tip-physics="CLOUDY c17.03 / c23.01  |  Wilson 68% CI  |  Obs Crossmatch"
+              data-tip-physics="CLOUDY c17.03 / FG20 approx.  |  Wilson 68% CI  |  Obs Crossmatch"
             >Analysis</button>
           </div>
 

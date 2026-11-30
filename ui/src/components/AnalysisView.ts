@@ -690,9 +690,9 @@ const CLOUDY_MODEL_SPECS: Record<CloudyModelId, CloudyModelSpec> = {
   },
   'c23-fg20': {
     id: 'c23-fg20',
-    selectLabel: 'c23.01 FG20',
-    badgeLong: 'CLOUDY c23.01 FG20',
-    badgeShort: 'CLOUDY c23.01',
+    selectLabel: 'FG20 approx.',
+    badgeLong: 'FG20 approx. (c17.03 + offsets)',
+    badgeShort: 'FG20 approx.',
   },
 };
 
@@ -3235,11 +3235,11 @@ export class AnalysisView {
               aria-label="CLOUDY ionization grid model"
               class="analysis-select analysis-cloudy-model mono"
               data-tip-title="CLOUDY Ionization Grid &amp; UVB"
-              data-tip="Switch between CLOUDY c17.03 (FG11 UVB, TNG/THOR baseline) and CLOUDY c23.01 (CHIANTI v10 + FG20 UVB)."
+              data-tip="Switch between CLOUDY c17.03 (FG11 UVB, TNG/THOR baseline) and FG20 approx. (c17.03 table + hand-set offsets)."
               data-tip-physics="Faucher-Giguère 2011 vs 2020 UV Background"
             >
               <option value="c17-fg11"${this.selectedCloudyModel === 'c17-fg11' ? ' selected' : ''}>c17.03 FG11</option>
-              <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>c23.01 FG20</option>
+              <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>FG20 approx.</option>
             </select>
             <span data-slot="obs-picker-slot" style="display:inline-flex;align-items:center;flex-shrink:0;"></span>
 
