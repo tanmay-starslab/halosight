@@ -289,13 +289,20 @@ impl GasSnapshot {
         let c_meta = self.meta.center_kpc;
         let is_zero =
             c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
-        if is_zero || in_bbox(c_meta) {
+        let inv = 1.0 / (count as f64);
+        let centroid = [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv];
+        let local_scale = self
+            .meta
+            .box_size_kpc
+            .max(2.0 * self.meta.rvir_kpc)
+            .max(1.0);
+        let zero_in_local_frame = is_zero && centroid.iter().all(|v| v.abs() <= local_scale);
+        if in_bbox(c_meta) || zero_in_local_frame {
             c_meta
         } else if in_bbox([0.0, 0.0, 0.0]) {
             [0.0, 0.0, 0.0]
         } else {
-            let inv = 1.0 / (count as f64);
-            [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv]
+            centroid
         }
     }
 
@@ -1836,6 +1843,27 @@ mod tests {
         assert_eq!(snap.effective_center_kpc(), [0.0, 0.0, 0.0]);
         snap.meta.center_kpc = [5.0, -3.0, 2.0];
         assert_eq!(snap.effective_center_kpc(), [5.0, -3.0, 2.0]);
+    }
+
+    #[test]
+    fn test_effective_center_zero_meta_outside_bbox_uses_centroid() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(512, 11);
+        let shift = [25_000.0_f32, 12_000.0_f32, 31_000.0_f32];
+        for i in 0..snap.len() {
+            snap.x_kpc[i] += shift[0];
+            snap.y_kpc[i] += shift[1];
+            snap.z_kpc[i] += shift[2];
+        }
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        let eff = snap.effective_center_kpc();
+        for k in 0..3 {
+            assert!(
+                (eff[k] - shift[k] as f64).abs() < 50.0,
+                "expected centroid near {}, got {} on axis {k}",
+                shift[k],
+                eff[k]
+            );
+        }
     }
 
     #[test]
