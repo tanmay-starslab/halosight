@@ -415,6 +415,9 @@ use std::io::Read;
         assert_eq!(resp.status(), StatusCode::OK);
         let v: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        // The UI re-convolves with this seed, so it must be the per-object one actually used.
+        let seed = GasSnapshot::hash_object_seed("cgm-488530", "CGM", "TNG50-1");
+        assert_eq!(v["noise_seed"], seed.to_string());
         let a = &v["attribution"];
         assert_eq!(a["ion"], "HI");
         assert_eq!(a["v_lo_kms"], -600.0);
@@ -467,6 +470,8 @@ use std::io::Read;
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(v["attribution"]["ion"], "HI");
         assert!(v["attribution"]["cells"].is_array());
+        let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
+        assert_eq!(v["noise_seed"], default_seed.to_string());
     }
 
     #[tokio::test]

@@ -995,6 +995,8 @@ export interface CastSightlineResult {
   provenanceCapsule?: SightlineProvenanceCapsule | null;
   anomalies?: SightlineAnomalyFlag[];
   multiMessenger?: MultiMessengerIntegrals | null;
+  /** Server base noise seed (decimal u64), for client-side re-convolution. */
+  noiseSeed?: string;
 }
 
 interface AtomicLineData {
@@ -2303,6 +2305,7 @@ export async function castSightlineRay(params: {
           provenanceCapsule: parsedCapsule,
           anomalies: parsedAnomalies,
           multiMessenger: parsedMultiMessenger,
+          ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
         };
       }
     }

@@ -1079,7 +1079,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../ui/src/lib/__tests__/fixtures/server_lsf_noise.json"
         );
-        let (n_pix, v_min, v_max, base_seed) = (241usize, -500.0_f64, 500.0_f64, 42u64);
+        // Seed above 2^53, like GasSnapshot::hash_object_seed, so the UI must parse it as BigInt.
+        let (n_pix, v_min, v_max, base_seed) =
+            (241usize, -500.0_f64, 500.0_f64, 0xD1B5_4A32_D192_ED03_u64);
         let dv = (v_max - v_min) / ((n_pix - 1) as f64);
         let velocity: Vec<f64> = (0..n_pix).map(|i| v_min + i as f64 * dv).collect();
         let flux_true: Vec<f64> = velocity
@@ -1100,12 +1102,13 @@ mod tests {
                 let (obs, _) = apply_photon_noise(&lsf, snr, seed);
                 serde_json::json!({
                     "resolving_power": r, "snr": snr, "ion_index": ion.index(),
+                    "ion": ion.spec().name,
                     "flux_lsf": lsf, "flux_observed": obs,
                 })
             })
             .collect();
         let fresh = serde_json::json!({
-            "noise_seed": base_seed, "velocity_kms": velocity, "flux_true": flux_true, "cases": cases,
+            "noise_seed": base_seed.to_string(), "velocity_kms": velocity, "flux_true": flux_true, "cases": cases,
         });
         if std::env::var_os("CGS_BLESS_LSF_FIXTURE").is_some() {
             std::fs::write(path, serde_json::to_string(&fresh).unwrap()).unwrap();
@@ -1113,11 +1116,17 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).expect("fixture missing")).unwrap();
         assert_eq!(stored["cases"].as_array().unwrap().len(), cases.len());
+        assert_eq!(stored["noise_seed"], fresh["noise_seed"]);
+        for (s, f) in stored["cases"].as_array().unwrap().iter().zip(cases.iter()) {
+            assert_eq!((&s["ion"], &s["ion_index"]), (&f["ion"], &f["ion_index"]));
+        }
         for key in ["flux_lsf", "flux_observed"] {
             for (s, f) in stored["cases"].as_array().unwrap().iter().zip(cases.iter()) {
-                for (a, b) in s[key].as_array().unwrap().iter().zip(f[key].as_array().unwrap()) {
+                let (sa, fa) = (s[key].as_array().unwrap(), f[key].as_array().unwrap());
+                assert_eq!(sa.len(), fa.len(), "{key} length drifted from UI fixture");
+                for (a, b) in sa.iter().zip(fa) {
                     let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
-                    assert!((a - b).abs() < 1e-12,"{key} drifted from UI fixture: {a} vs {b}");
+                    assert!((a - b).abs() < 1e-12, "{key} drifted from UI fixture: {a} vs {b}");
                 }
             }
         }

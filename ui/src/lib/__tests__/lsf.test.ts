@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { IonSpectrum } from '../../types';
-import { activeResolvingPower, reconvolveServerSpectrum } from '../lsf';
+import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lsf';
 import fixture from './fixtures/server_lsf_noise.json';
 
 // Fixture written by cgs-core `test_lsf_noise_matches_ui_port_fixture` from the server's
@@ -26,9 +26,11 @@ function serverSpectrum(): IonSpectrum {
 describe('client-side re-convolution', () => {
   for (const c of fixture.cases) {
     it(`matches server flux_lsf and flux_observed at R=${c.resolving_power}, S/N=${c.snr}`, () => {
+      // The pane maps server ion names to the Rust IonId::index() the seed depends on.
+      assert.equal(serverIonIndex(c.ion), c.ion_index);
       const out = reconvolveServerSpectrum(
         serverSpectrum(),
-        c.ion_index,
+        serverIonIndex(c.ion),
         c.resolving_power,
         c.snr,
         BigInt(fixture.noise_seed),

@@ -70,7 +70,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { activeResolvingPower, reconvolveServerSpectrum } from '../lib/lsf';
+import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
@@ -2250,6 +2250,10 @@ export class SpectraPane {
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
+  /** Base noise seed the server used for the current spectra. */
+  private lastNoiseSeed = 42n;
+  /** True when `lastAnomalies` came from `deriveClientAnomalies`, so re-convolution refreshes it. */
+  private anomaliesDerived = false;
   private lastProvenance = 'THOR / CLOUDY c17.03 (HF SSD)';
   private activeHosted: HostedSightlineMeta | null = null;
   private lastLosProfile: LosProfileSample[] | null = null;
@@ -3242,7 +3246,11 @@ export class SpectraPane {
   private reconvolveSpectra(st: StudioState): void {
     const c = st.spectraControls;
     const r = activeResolvingPower(c);
-    this.spectra = this.spectra.map((sp, i) => reconvolveServerSpectrum(sp, i, r, c.snr));
+    this.spectra = this.spectra.map((sp, i) => {
+      const idx = serverIonIndex(sp.ionId);
+      return reconvolveServerSpectrum(sp, idx >= 0 ? idx : i, r, c.snr, this.lastNoiseSeed);
+    });
+    if (this.anomaliesDerived) this.lastAnomalies = this.deriveClientAnomalies(this.spectra);
   }
 
   private render(): void {
@@ -6794,18 +6802,19 @@ export class SpectraPane {
       if (ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
+      this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
+      this.lastProvenance = sanitizeDots(res.provenance);
+      this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
+      this.lastMultiMessenger = res.multiMessenger ?? null;
+      this.anomaliesDerived = !(Array.isArray(res.anomalies) && res.anomalies.length > 0);
+      this.lastAnomalies = this.anomaliesDerived
+        ? this.deriveClientAnomalies(res.spectra)
+        : (res.anomalies ?? []);
       // R or S/N moved while this cast was in flight: catch up without dropping the result.
       if (this.buildLsfKey(store.get()) !== sentLsfKey) {
         if (res.source === 'rust-local') this.reconvolveSpectra(store.get());
         else this.scheduleCast();
       }
-      this.lastProvenance = sanitizeDots(res.provenance);
-      this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
-      this.lastMultiMessenger = res.multiMessenger ?? null;
-      this.lastAnomalies =
-        Array.isArray(res.anomalies) && res.anomalies.length > 0
-          ? res.anomalies
-          : this.deriveClientAnomalies(res.spectra);
       if (res.hosted) {
         this.activeHosted = res.hosted;
       } else if (hasLocalSurvey) {

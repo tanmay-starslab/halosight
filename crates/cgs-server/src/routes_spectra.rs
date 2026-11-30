@@ -1028,6 +1028,8 @@ pub struct RayCastApiResponse {
     pub multi_messenger: Option<MultiMessengerIntegrals>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
+    /// Base noise seed actually used, as a decimal string: u64 seeds overflow a JS number.
+    pub noise_seed: String,
 }
 
 pub(crate) async fn resolve_snapshot_for_request(
@@ -1167,6 +1169,7 @@ pub(crate) async fn ray_cast_handler(
             anomalies: diag.anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
+            noise_seed: req.synthesis.noise_seed.to_string(),
         })
     })
     .await;
@@ -1526,6 +1529,8 @@ pub struct SpectrumApiResponse {
     pub multi_messenger: Option<MultiMessengerIntegrals>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attribution: Option<cgs_core::tau_attribution::TauAttribution>,
+    /// Base noise seed actually used, as a decimal string: u64 seeds overflow a JS number.
+    pub noise_seed: String,
 }
 
 fn default_impact_b() -> f64 {
@@ -1721,6 +1726,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             anomalies: diag.anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
+            noise_seed: synthesis.noise_seed.to_string(),
         })
     })
     .await;

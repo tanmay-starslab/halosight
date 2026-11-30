@@ -11,6 +11,17 @@ const M64 = (1n << 64n) - 1n;
 const GOLDEN = 0x9e3779b97f4a7c15n;
 const ION_SEED_MUL = 0x517cc1b727220a95n;
 
+/** `cgs_core::ionization::ALL_IONS` order; `IonId::index()` is the position here. */
+const SERVER_ION_ORDER = [
+  'HI', 'OI', 'MgII', 'FeII', 'SiII', 'CII', 'SiIII', 'CIII',
+  'SiIV', 'CIV', 'NV', 'OVI', 'NeVIII', 'OVII', 'OVIII', 'FeXVII',
+];
+
+/** Rust `IonId::index()` for a server ion name, or -1 if unknown. */
+export function serverIonIndex(ionId: string): number {
+  return SERVER_ION_ORDER.indexOf(ionId);
+}
+
 /** Seed `synthesize_ion_spectrum` uses for ion `ionIndex` (position in `ALL_IONS`). */
 export function serverIonNoiseSeed(baseSeed: bigint, ionIndex: number): bigint {
   return (baseSeed + ((BigInt(ionIndex + 1) * ION_SEED_MUL) & M64)) & M64;
@@ -81,7 +92,7 @@ export function reconvolveServerSpectrum(
   ionIndex: number,
   resolvingPower: number,
   snr: number,
-  baseSeed = 42n,
+  baseSeed: bigint,
 ): IonSpectrum {
   const n = Math.min(sp.velocity.length, sp.intrinsic.length);
   if (n < 2) return sp;
