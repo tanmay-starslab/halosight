@@ -41,13 +41,15 @@ pub struct TauAttribution {
     pub velocity_kms: Vec<f64>,
     /// Total tau per window pixel (equals the spectrum's tau there).
     pub tau: Vec<f64>,
-    /// Per-pixel tau-weighted log10 T [K]; `None` where tau = 0.
+    /// Per-pixel tau-weighted log10 T [K]; `None` where tau = 0. Where clouds at different
+    /// path positions blend in one pixel, this and `s_kpc` are a midpoint that may match
+    /// neither cloud; use `cells` to separate them.
     pub log_t: Vec<Option<f64>>,
     /// Per-pixel tau-weighted log10 n_H [cm^-3].
     pub log_nh: Vec<Option<f64>>,
     /// Per-pixel tau-weighted log10 Z [Zsun].
     pub log_z: Vec<Option<f64>>,
-    /// Per-pixel tau-weighted path coordinate [kpc].
+    /// Per-pixel tau-weighted path coordinate [kpc] (a midpoint for blended pixels; see `log_t`).
     pub s_kpc: Vec<Option<f64>>,
     /// Sum of tau over the window pixels.
     pub tau_total: f64,
