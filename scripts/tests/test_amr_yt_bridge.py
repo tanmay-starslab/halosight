@@ -98,8 +98,12 @@ class FindAmrOutputTest(unittest.TestCase):
         self.assertEqual(meta["code_type"], 10)
 
     def test_detect_sim_code_identifies_enzo_grid_hdf5(self):
-        fake_enzo = {"Grid00000001": {}}
-        self.assertEqual(bridge.detect_sim_code(fake_enzo), ("Enzo", 10))
+        self.assertEqual(bridge.detect_sim_code({"Grid00000001": {}}), ("Enzo", 10))
+        self.assertEqual(bridge.detect_sim_code({"Grid00010000": {}}), ("Enzo", 10))
+        self.assertEqual(bridge.detect_sim_code({"Grid12345678": {}}), ("Enzo", 10))
+        self.assertNotEqual(bridge.detect_sim_code({"Grid": {}})[0], "Enzo")
+        self.assertNotEqual(bridge.detect_sim_code({"GridData": {}})[0], "Enzo")
+        self.assertNotEqual(bridge.detect_sim_code({"Grid0001_meta": {}})[0], "Enzo")
         fake_athena = {"prim": {}}
         self.assertEqual(bridge.detect_sim_code(fake_athena), ("Athena++", 5))
         fake_ramses = {"hydro": {}}

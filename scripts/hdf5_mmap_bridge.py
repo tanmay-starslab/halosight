@@ -59,6 +59,7 @@ CGS1_FLAG_BLACK_HOLES = 1 << 5
 
 SLAB_ROWS = 524_288
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
+ENZO_GRID_RE = re.compile(r"^Grid\d+$")
 
 
 def _open_h5(path: str):
@@ -265,7 +266,7 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         return "Athena++", 5
     if "hydro" in f:
         return "RAMSES", 6
-    if any(k.startswith("Grid0000") for k in f.keys()):
+    if any(ENZO_GRID_RE.match(k) for k in f.keys()):
         return "Enzo", 10
 
     # Gadget-4 check

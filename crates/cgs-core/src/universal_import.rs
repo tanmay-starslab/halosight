@@ -1099,6 +1099,34 @@ impl SplitMix64 {
     }
 }
 
+/// Returns `true` if `text` contains a standalone `Grid<digits>` token (e.g. `Grid00000001`,
+/// `Grid00010000`), bounded on both sides by non-alphanumeric / non-underscore characters.
+fn contains_enzo_grid_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find("Grid") {
+        let start = offset + rel;
+        let prev_ok = start == 0 || {
+            let b = bytes[start - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let mut idx = start + 4;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let has_digits = idx > start + 4;
+        let next_ok = idx == bytes.len() || {
+            let b = bytes[idx];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if prev_ok && has_digits && next_ok {
+            return true;
+        }
+        offset = start + 4;
+    }
+    false
+}
+
 /// Detect the simulation or catalog format by inspecting filename, magic bytes,
 /// binary headers (HDF5, Tipsy BE/LE, Gadget Fortran blocks), and text headers
 /// (Astropy ECSV, RAMSES `info_*.txt`, Enzo parameter files, IPAC/CSV/TSV).
@@ -1127,8 +1155,8 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
                 delimiter: None,
             };
         }
-        if ascii.contains("Grid0000") || fname_lower.contains("enzo") {
-            evidence.push("Enzo AMR Grid0000 group or filename match".into());
+        if contains_enzo_grid_token(&ascii) || fname_lower.contains("enzo") {
+            evidence.push("Enzo AMR Grid<N> group or filename match".into());
             return FormatDetectionResult {
                 format: DatasetFormat::EnzoAmr,
                 format_id: DatasetFormat::EnzoAmr.id().into(),
