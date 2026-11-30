@@ -88,3 +88,19 @@ def test_bridge_cli_streams_cgs1(tmp_path: Path) -> None:
     )
     assert proc.stdout[:4] == b"CGS1"
     assert b"cells_loaded" in proc.stderr
+
+
+def test_bridge_fire_without_helium_falls_back_to_default_xh(tmp_path: Path) -> None:
+    # A GIZMO file with an empty He column (Metallicity[:, 1] = 0) must not get X_H = 1 - Z ~ 0.99.
+    import h5py
+
+    path = tmp_path / "fire_nohe_cutout.hdf5"
+    fx.write_fixture(str(path), "fire")
+    with h5py.File(path, "r+") as f:
+        f["PartType0/Metallicity"][:, 1] = 0.0
+    _meta, arrays, _stars, _stats = _load_bridge().load_parttype0_multifile(str(path))
+    exp = _expected("tng")  # TNG expectations use X_H = XH_DEFAULT
+
+    np.testing.assert_allclose(arrays["nh_cm3"], exp["nh"], rtol=1e-5)
+    np.testing.assert_allclose(arrays["temp_k"], exp["temp"], rtol=1e-5)
+    np.testing.assert_allclose(arrays["ne_cm3"], exp["nh"] * fx.fixture_fields()["ElectronAbundance"], rtol=1e-5)
