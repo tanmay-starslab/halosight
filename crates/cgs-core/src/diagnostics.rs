@@ -437,6 +437,7 @@ mod tests {
             ion,
             name: spec.name.to_string(),
             label: spec.label.to_string(),
+            band: spec.band().to_string(),
             lambda_a: spec.lambda_a,
             velocity_kms: vec![-100.0, 0.0, 100.0],
             tau: vec![0.0, tau_peak, 0.0],

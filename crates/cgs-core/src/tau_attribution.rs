@@ -80,6 +80,8 @@ pub fn attribute_tau(
     };
     let cell_cfg = SynthesisConfig {
         resolving_power: None,
+        resolving_power_euv: None,
+        resolving_power_xray: None,
         snr: None,
         run_voigt_fit: false,
         ..cfg.clone()
