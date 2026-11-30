@@ -77,6 +77,34 @@ class FindAmrOutputTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"pip install yt"):
                 bridge.load_amr_via_yt("/nonexistent/info_00001.txt")
 
+    def test_amr_code_type_distinguishes_enzo_ramses_and_athenapp(self):
+        class _FakeDs:
+            def __init__(self, dataset_type: str):
+                self.dataset_type = dataset_type
+
+        self.assertEqual(bridge._amr_code_type_from_yt_dataset(_FakeDs("enzo_packed_3d")), 10)
+        self.assertEqual(bridge._amr_code_type_from_yt_dataset(_FakeDs("enzo")), 10)
+        self.assertEqual(bridge._amr_code_type_from_yt_dataset(_FakeDs("ramses")), 6)
+        self.assertEqual(bridge._amr_code_type_from_yt_dataset(_FakeDs("athena_pp")), 5)
+
+        fake_yt = mock.MagicMock()
+        fake_yt.load.return_value = _FakeDs("enzo_packed_3d")
+        with mock.patch.dict(sys.modules, {"yt": fake_yt}), mock.patch.object(
+            bridge, "amr_cells_from_yt", return_value=({"code_type": 10}, {}, None, {})
+        ) as amr_fn:
+            meta, _, _, _ = bridge.load_amr_via_yt("/tmp/DD0046/DD0046")
+        amr_fn.assert_called_once()
+        self.assertEqual(amr_fn.call_args.args[1], 10)
+        self.assertEqual(meta["code_type"], 10)
+
+    def test_detect_sim_code_identifies_enzo_grid_hdf5(self):
+        fake_enzo = {"Grid00000001": {}}
+        self.assertEqual(bridge.detect_sim_code(fake_enzo), ("Enzo", 10))
+        fake_athena = {"prim": {}}
+        self.assertEqual(bridge.detect_sim_code(fake_athena), ("Athena++", 5))
+        fake_ramses = {"hydro": {}}
+        self.assertEqual(bridge.detect_sim_code(fake_ramses), ("RAMSES", 6))
+
 
 try:
     import numpy as np
@@ -133,18 +161,20 @@ class AmrCellsFromYtTest(unittest.TestCase):
     def test_sphere_crop_stride_and_cgs1_roundtrip(self):
         ds, _ = self._uniform_ds()
         meta, arrays, _, stats = bridge.amr_cells_from_yt(
-            ds, code_type=5, max_cells=50, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0
+            ds, code_type=10, max_cells=50, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0
         )
         self.assertTrue(stats["cropped_by_radius"])
         self.assertTrue(stats["strided_by_budget"])
         self.assertLessEqual(meta["num_cells"], 50)
+        self.assertEqual(meta["code_type"], 10)
         r = np.sqrt(arrays["x_kpc"] ** 2 + arrays["y_kpc"] ** 2 + arrays["z_kpc"] ** 2)
         self.assertLessEqual(float(r.max()), 25.0 + 1e-3)
 
         buf = io.BytesIO()
         bridge.write_cgs1(buf, meta, arrays)
-        magic, version, n = struct.unpack_from("<4sIQ", buf.getvalue())
-        self.assertEqual((magic, n), (b"CGS1", meta["num_cells"]))
+        unpacked = struct.unpack_from("<4sIQddddddII", buf.getvalue())
+        magic, n, code_type = unpacked[0], unpacked[2], unpacked[9]
+        self.assertEqual((magic, n, code_type), (b"CGS1", meta["num_cells"], 10))
 
     def test_field_data_not_retained(self):
         """Peak RAM must follow --max-cells: no full-resolution field may stay cached on the region."""

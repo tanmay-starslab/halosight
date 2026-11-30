@@ -1363,7 +1363,10 @@ pub fn load_hdf5_subvolume(
 /// Springel & Hernquist (2003) is an AREPO/Gadget sub-grid model; on RAMSES/Enzo/Athena++ cells it
 /// would wrongly cool dense, feedback-heated gas.
 pub fn apply_eeos_unless_grid_code(snap: &mut GasSnapshot) {
-    if !matches!(snap.meta.format, SimFormat::Ramses | SimFormat::AthenaPP) {
+    if !matches!(
+        snap.meta.format,
+        SimFormat::Ramses | SimFormat::AthenaPP | SimFormat::Enzo
+    ) {
         snap.apply_eeos_cold_phase();
     }
 }
@@ -1430,6 +1433,7 @@ mod tests {
             (SimFormat::ArepoTng, true),
             (SimFormat::Ramses, false),
             (SimFormat::AthenaPP, false),
+            (SimFormat::Enzo, false),
         ] {
             let mut snap = GasSnapshot::generate_synthetic_cgm(100, 7);
             snap.meta.format = format;
