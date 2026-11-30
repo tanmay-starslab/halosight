@@ -1,7 +1,23 @@
 import { escapeHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { resolveFocusTrapTarget } from './LabsHubModal';
 
 export type AgentDashboardTab = 'tasks' | 'artifacts' | 'skills' | 'automations' | 'tools';
+
+export const AGENT_DASHBOARD_TABPANEL_ID = 'agent-ws-tabpanel';
+
+export function agentDashboardTabId(tab: AgentDashboardTab): string {
+  return `agent-ws-tab-${tab}`;
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
 
 export interface AiToolSpec {
   name: string;
@@ -164,6 +180,7 @@ export class AgentDashboardModal {
   private proxyLatencyMs: number | null = null;
   private proxyBusy = false;
 
+  private dialogEl!: HTMLDivElement;
   private navListEl!: HTMLDivElement;
   private headerTitleEl!: HTMLHeadingElement;
   private statusEl!: HTMLDivElement;
@@ -196,6 +213,7 @@ export class AgentDashboardModal {
     dialog.setAttribute('aria-modal', 'true');
     dialog.setAttribute('aria-labelledby', 'agent-ws-title');
     dialog.tabIndex = -1;
+    this.dialogEl = dialog;
 
     // Left navigation rail
     const rail = document.createElement('aside');
@@ -212,6 +230,7 @@ export class AgentDashboardModal {
     this.navListEl.className = 'agent-ws-nav';
     this.navListEl.setAttribute('role', 'tablist');
     this.navListEl.setAttribute('aria-orientation', 'vertical');
+    this.navListEl.setAttribute('aria-label', 'Agent Dashboard sections');
 
     rail.append(railHead, this.navListEl);
 
@@ -256,8 +275,10 @@ export class AgentDashboardModal {
     this.statusEl.hidden = true;
 
     this.bodyEl = document.createElement('div');
+    this.bodyEl.id = AGENT_DASHBOARD_TABPANEL_ID;
     this.bodyEl.className = 'agent-ws-body';
     this.bodyEl.setAttribute('role', 'tabpanel');
+    this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
 
     main.append(head, this.statusEl, this.bodyEl);
     dialog.append(rail, main);
@@ -271,12 +292,42 @@ export class AgentDashboardModal {
     this.renderBody();
   }
 
+  private getFocusableElements(): HTMLElement[] {
+    return Array.from(this.dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+      (el) => {
+        if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
+        const style = window.getComputedStyle(el);
+        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
+      },
+    );
+  }
+
   private bindGlobalEvents(): void {
     this.el.addEventListener('keydown', (ev) => {
+      if (!this.openState) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
         this.close();
+        return;
+      }
+
+      if (ev.key === 'Tab') {
+        const focusables = this.getFocusableElements();
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        const target = resolveFocusTrapTarget(
+          focusables,
+          active,
+          active !== null && this.dialogEl.contains(active),
+          ev.shiftKey,
+        );
+        if (target === 'container') {
+          ev.preventDefault();
+          this.dialogEl.focus({ preventScroll: true });
+        } else if (target !== null) {
+          ev.preventDefault();
+          target.focus();
+        }
       }
     });
   }
@@ -404,8 +455,10 @@ export class AgentDashboardModal {
     AGENT_DASHBOARD_TABS.forEach((tab, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
+      btn.id = agentDashboardTabId(tab.id);
       btn.className = 'agent-ws-nav-item';
       btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-controls', AGENT_DASHBOARD_TABPANEL_ID);
       btn.setAttribute('data-agent-tab', tab.id);
       const selected = this.activeTab === tab.id;
       btn.setAttribute('aria-selected', selected ? 'true' : 'false');
@@ -449,6 +502,7 @@ export class AgentDashboardModal {
   private renderBody(): void {
     this.bodyEl.innerHTML = '';
     this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+    this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
 
     switch (this.activeTab) {
       case 'tasks':

@@ -90,7 +90,8 @@ export type LabHubActionKey =
   | 'onOpenWorkflowWorkbench'
   | 'onOpenAdaptiveLod'
   | 'onOpenPerfProfiler'
-  | 'onToggleNotebookConsole';
+  | 'onToggleNotebookConsole'
+  | 'onOpenAgentDashboard';
 
 export type LabsHubActions = Partial<Record<LabHubActionKey, () => void>>;
 
@@ -680,6 +681,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'data-compute',
     icon: 'terminal',
     keywords: ['notebook', 'console', 'python', 'code', 'script'],
+  },
+  {
+    id: 'agent-dashboard',
+    actionKey: 'onOpenAgentDashboard',
+    title: 'Agent Dashboard',
+    description: 'Manage AI tasks, artifacts, skills, automations, and BYO-AI tools.',
+    category: 'data-compute',
+    icon: 'terminal',
+    keywords: ['agent', 'ai', 'workspace', 'tasks', 'artifacts', 'skills', 'automations', 'mcp'],
   },
 ] as const;
 

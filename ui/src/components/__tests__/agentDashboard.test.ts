@@ -3,10 +3,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  AGENT_DASHBOARD_TABPANEL_ID,
   AGENT_DASHBOARD_TABS,
   TRIGGER_LABELS,
+  agentDashboardTabId,
   formatByteSize,
 } from '../AgentDashboardModal';
+import { resolveFocusTrapTarget } from '../LabsHubModal';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -56,5 +59,54 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(palette.includes("'Agent Dashboard'"), 'CommandPalette should expose Agent Dashboard');
     assert.ok(main.includes('onOpenWorkspace'), 'main.ts should wire Ask drawer Workspace button');
     assert.ok(main.includes('onOpenAgentDashboard'), 'main.ts should wire CommandPalette Agent Dashboard');
+  });
+
+  it('wires complete WCAG 2.2 AA tablist/tabpanel ARIA linkage', () => {
+    assert.equal(AGENT_DASHBOARD_TABPANEL_ID, 'agent-ws-tabpanel');
+    for (const tab of AGENT_DASHBOARD_TABS) {
+      assert.equal(agentDashboardTabId(tab.id), `agent-ws-tab-${tab.id}`);
+    }
+
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(
+      code.includes("this.navListEl.setAttribute('aria-label', 'Agent Dashboard sections')"),
+      'tablist must declare aria-label="Agent Dashboard sections"',
+    );
+    assert.ok(
+      code.includes('btn.id = agentDashboardTabId(tab.id)'),
+      'each role="tab" button must set id="agent-ws-tab-<id>"',
+    );
+    assert.ok(
+      code.includes("btn.setAttribute('aria-controls', AGENT_DASHBOARD_TABPANEL_ID)"),
+      'each role="tab" button must set aria-controls="agent-ws-tabpanel"',
+    );
+    assert.ok(
+      code.includes('this.bodyEl.id = AGENT_DASHBOARD_TABPANEL_ID'),
+      'tabpanel body must set id="agent-ws-tabpanel"',
+    );
+    assert.ok(
+      code.includes("this.bodyEl.setAttribute('role', 'tabpanel')"),
+      'body must have role="tabpanel"',
+    );
+    assert.ok(
+      code.includes("this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab))"),
+      'tabpanel must dynamically update aria-labelledby to the active tab id',
+    );
+  });
+
+  it('traps Tab and Shift+Tab keyboard focus inside .agent-ws-dialog', () => {
+    const items = ['tab-tasks', 'refresh-btn', 'close-btn', 'run-btn'];
+    assert.equal(resolveFocusTrapTarget(items, 'run-btn', true, false), 'tab-tasks');
+    assert.equal(resolveFocusTrapTarget(items, 'tab-tasks', true, true), 'run-btn');
+    assert.equal(resolveFocusTrapTarget(items, 'refresh-btn', true, false), null);
+    assert.equal(resolveFocusTrapTarget(items, 'outside', false, false), 'tab-tasks');
+    assert.equal(resolveFocusTrapTarget(items, 'outside', false, true), 'run-btn');
+    assert.equal(resolveFocusTrapTarget([], null, false, false), 'container');
+
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(code.includes("if (ev.key === 'Tab')"), 'bindGlobalEvents must trap Tab key');
+    assert.ok(code.includes('resolveFocusTrapTarget('), 'must delegate wrap-around to resolveFocusTrapTarget');
+    assert.ok(code.includes('this.dialogEl.contains(active)'), 'focus trap must check containment in .agent-ws-dialog');
+    assert.ok(code.includes('dialog.tabIndex = -1'), '.agent-ws-dialog must be programmatically focusable as fallback');
   });
 });

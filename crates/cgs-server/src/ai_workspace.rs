@@ -1262,6 +1262,13 @@ pub async fn skills_post_handler(
         req.body.clone()
     };
 
+    if content.len() > MAX_SKILL_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Assembled skill Markdown exceeds 256 KiB limit",
+        );
+    }
+
     let skills_dir = state.ai_workspace.inner.skills_dir.clone();
     let slug_for_write = slug.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -1508,14 +1515,39 @@ pub async fn proxy_post_handler(
     let upstream_status = upstream.status();
     let max_bytes = state.ai_workspace.inner.proxy_max_bytes;
     let mut buf: Vec<u8> = Vec::new();
-    while let Ok(Some(chunk)) = upstream.chunk().await {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "Upstream response exceeded 8 MiB limit",
-            );
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream response exceeded 8 MiB limit",
+                    );
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let status = if err.is_timeout() {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                tracing::warn!(
+                    provider = ?req.provider,
+                    timeout = err.is_timeout(),
+                    "ai_workspace proxy upstream response stream failed"
+                );
+                return json_error(
+                    status,
+                    if err.is_timeout() {
+                        "Upstream AI provider timed out while streaming response"
+                    } else {
+                        "Upstream AI provider stream interrupted"
+                    },
+                );
+            }
         }
-        buf.extend_from_slice(&chunk);
     }
 
     if !upstream_status.is_success() {
@@ -2010,5 +2042,145 @@ mod tests {
         assert_eq!(big_resp.status(), StatusCode::BAD_GATEWAY);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn skills_reject_assembled_markdown_exceeding_max_skill_bytes() {
+        let dir = temp_skills_dir("skills-assembled-limit");
+        let app = test_app_with_workspace(AiWorkspaceState::new(dir.clone()));
+
+        // Body alone fits under MAX_SKILL_BYTES, but prepended frontmatter pushes final payload over limit.
+        let near_limit_body = "a".repeat(MAX_SKILL_BYTES - 16);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/skills")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "oversized-assembled",
+                            "title": "Oversized Assembled Skill Title",
+                            "description": "Frontmatter pushes total assembled Markdown above 256 KiB",
+                            "tools": ["raycast", "voigt_fit"],
+                            "body": near_limit_body
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !dir.join("oversized-assembled.md").exists(),
+            "oversized assembled skill must not be written to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_handles_mid_stream_timeout_and_disconnect_explicitly() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Mid-stream timeout: server sends HTTP 200 headers + partial JSON body with a larger
+        // Content-Length, then stalls past the proxy timeout.
+        let timeout_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let timeout_addr = timeout_listener.local_addr().unwrap();
+        let timeout_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = timeout_listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let partial = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\n\r\n{\"choices\":[";
+                let _ = sock.write_all(partial).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        // 2. Mid-stream abrupt disconnect: server promises Content-Length: 512, sends valid-looking
+        // partial bytes, then immediately closes TCP connection.
+        let reset_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reset_addr = reset_listener.local_addr().unwrap();
+        let reset_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = reset_listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let partial = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}";
+                let _ = sock.write_all(partial).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("proxy-stream-err"),
+            Duration::from_millis(250),
+            64 * 1024,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+
+        let timeout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "qwen2.5",
+                            "endpoint_url": format!("http://{timeout_addr}/v1/chat/completions"),
+                            "messages": [{ "role": "user", "content": "Mid-stream timeout" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let timeout_json = read_json(timeout_resp).await;
+        assert!(
+            timeout_json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "expected timeout error message, got {timeout_json}"
+        );
+
+        let disconnect_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "qwen2.5",
+                            "endpoint_url": format!("http://{reset_addr}/v1/chat/completions"),
+                            "messages": [{ "role": "user", "content": "Mid-stream disconnect" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disconnect_resp.status(), StatusCode::BAD_GATEWAY);
+        let disconnect_json = read_json(disconnect_resp).await;
+        assert!(
+            disconnect_json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("stream interrupted"),
+            "expected stream interrupted error (not JSON parse fallback), got {disconnect_json}"
+        );
+
+        timeout_server.abort();
+        reset_server.abort();
     }
 }

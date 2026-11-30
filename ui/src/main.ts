@@ -4391,6 +4391,9 @@ function bootstrap(): void {
     onOpenAdaptiveLod: () => openAdaptiveLod(),
     onOpenPerfProfiler: () => openPerfProfiler(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
+    onOpenAgentDashboard: () => {
+      void agentDashboardModal.open();
+    },
   });
 
   modalManager.register({
