@@ -763,6 +763,7 @@ fn bench_10_morton_bvh_and_kdtree_speedup() {
             step_kpc: None,
             num_samples: Some(256),
             redshift: Some(0.0),
+            hubble_flow: false,
         },
     );
     assert!(!ray.samples.is_empty());

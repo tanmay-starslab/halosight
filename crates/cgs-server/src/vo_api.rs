@@ -25,7 +25,7 @@ use cgs_core::{
         export_projected_map_fits, project_multi_messenger_maps, ProjectionCamera, ProjectionConfig,
         ProjectionMapKind,
     },
-    raycast::RaySpec,
+    raycast::{RayCellSample, RaySpec},
     vo_interop::{
         absorber_summary_rows_from_spectra, build_absorber_summary_votable,
         build_catalog_table_votable, build_dynamic_catalog_votable, build_radial_profiles_votable,
@@ -36,7 +36,10 @@ use cgs_core::{
         SampLockfile, SessionStatePayload, VoigtComponentRow, VotableDocument, VotableField,
         XmlRpcValue,
     },
-    voigt::{synthesize_all_16_ions, SynthesisConfig},
+    voigt::{
+        synthesize_all_16_ions, SynthesisConfig, MAX_FIT_PIXELS, MAX_SYNTHESIS_PIXELS,
+        MAX_SYNTHESIS_SPAN_KMS,
+    },
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -346,6 +349,45 @@ fn build_votable_for_request(
     }
 }
 
+/// Full-box VO export sightline along +x at impact `b_kpc`, in redshift space.
+fn vo_full_box_ray(loaded: &LoadedSnapshot, b_kpc: f64, redshift: f64) -> RaySpec {
+    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
+    RaySpec {
+        origin_kpc: [-half_box, b_kpc.min(half_box * 0.9), 0.0],
+        direction: [1.0, 0.0, 0.0],
+        length_kpc: 2.0 * half_box,
+        step_kpc: None,
+        num_samples: None,
+        redshift: Some(redshift),
+        hubble_flow: true,
+    }
+}
+
+/// Line-wing margin beyond the outermost sample velocity [km/s].
+const VO_WINDOW_MARGIN_KMS: f64 = 300.0;
+
+/// Widen the velocity window so every redshift-space sample deposits tau. The Hubble spread on a
+/// full-box ray (about H(z) * box / 2) exceeds the default +-600 km/s, and cells outside the grid
+/// would still count toward log N but not toward EW or the Voigt components.
+/// The default pixel width is kept until the pixel cap; `sanitized()` would clamp silently.
+// shortcut: a window wider than MAX_SYNTHESIS_SPAN_KMS still drops samples, fine for boxes < ~200 Mpc.
+fn redshift_space_window(samples: &[RayCellSample], cfg: SynthesisConfig) -> SynthesisConfig {
+    let v_abs = samples
+        .iter()
+        .fold(0.0_f64, |m, s| m.max(s.v_los_kms.abs()));
+    let half = (v_abs + VO_WINDOW_MARGIN_KMS)
+        .max(cfg.v_max_kms.max(-cfg.v_min_kms))
+        .min(0.5 * MAX_SYNTHESIS_SPAN_KMS);
+    let dv = (cfg.v_max_kms - cfg.v_min_kms) / (cfg.num_pixels.max(2) - 1) as f64;
+    let cap = if cfg.run_voigt_fit { MAX_FIT_PIXELS } else { MAX_SYNTHESIS_PIXELS };
+    SynthesisConfig {
+        v_min_kms: -half,
+        v_max_kms: half,
+        num_pixels: ((2.0 * half / dv).ceil() as usize + 1).min(cap),
+        ..cfg
+    }
+}
+
 fn synthesize_voigt_rows_from_state(
     state: &AppState,
     req: &VotableExportRequest,
@@ -359,23 +401,18 @@ fn synthesize_voigt_rows_from_state(
         req.scale.as_deref(),
         req.suite.as_deref(),
     );
-    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
-    let b_clamped = b_kpc.min(half_box * 0.9);
-    let ray = RaySpec {
-        origin_kpc: [-half_box, b_clamped, 0.0],
-        direction: [1.0, 0.0, 0.0],
-        length_kpc: 2.0 * half_box,
-        step_kpc: None,
-        num_samples: None,
-        redshift: Some(redshift),
-    };
-    let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
-    let synth_cfg = SynthesisConfig {
-        resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
-        snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
-        run_voigt_fit: true,
-        ..SynthesisConfig::default()
-    };
+    let ray_res = loaded
+        .index
+        .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
+    let synth_cfg = redshift_space_window(
+        &ray_res.samples,
+        SynthesisConfig {
+            resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
+            snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+            run_voigt_fit: true,
+            ..SynthesisConfig::default()
+        },
+    );
     let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
     voigt_rows_from_spectra(sightline_id, b_kpc, &spectra)
 }
@@ -393,23 +430,18 @@ fn synthesize_absorber_summary_from_state(
         req.scale.as_deref(),
         req.suite.as_deref(),
     );
-    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
-    let b_clamped = b_kpc.min(half_box * 0.9);
-    let ray = RaySpec {
-        origin_kpc: [-half_box, b_clamped, 0.0],
-        direction: [1.0, 0.0, 0.0],
-        length_kpc: 2.0 * half_box,
-        step_kpc: None,
-        num_samples: None,
-        redshift: Some(redshift),
-    };
-    let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
-    let synth_cfg = SynthesisConfig {
-        resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
-        snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
-        run_voigt_fit: true,
-        ..SynthesisConfig::default()
-    };
+    let ray_res = loaded
+        .index
+        .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
+    let synth_cfg = redshift_space_window(
+        &ray_res.samples,
+        SynthesisConfig {
+            resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
+            snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+            run_voigt_fit: true,
+            ..SynthesisConfig::default()
+        },
+    );
     let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
     absorber_summary_rows_from_spectra(sightline_id, b_kpc, &spectra)
 }
@@ -933,17 +965,11 @@ pub async fn execute_samp_broadcast(
                     scale.as_deref(),
                     suite.as_deref(),
                 );
-                let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
-                let ray = RaySpec {
-                    origin_kpc: [-half_box, b_kpc.min(half_box * 0.9), 0.0],
-                    direction: [1.0, 0.0, 0.0],
-                    length_kpc: 2.0 * half_box,
-                    step_kpc: None,
-                    num_samples: None,
-                    redshift: Some(redshift),
-                };
-                let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
-                let spectra = synthesize_all_16_ions(&ray_res.samples, &SynthesisConfig::default());
+                let ray_res = loaded
+                    .index
+                    .cast_ray(&loaded.snapshot, &vo_full_box_ray(&loaded, b_kpc, redshift));
+                let synth_cfg = redshift_space_window(&ray_res.samples, SynthesisConfig::default());
+                let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
                 let spec = spectra
                     .iter()
                     .find(|s| s.name == "OVI")
@@ -1198,6 +1224,7 @@ mod tests {
     };
     use http_body_util::BodyExt;
     use std::sync::Mutex;
+    use cgs_core::{raycast::SpatialIndex, snapshot::GasSnapshot};
     use tower::ServiceExt;
 
     fn test_state() -> AppState {
@@ -1206,6 +1233,52 @@ mod tests {
             STAGED_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         AppState::new(&tmp, &tmp)
+    }
+
+    #[test]
+    fn vo_full_box_window_holds_every_redshift_space_sample() {
+        // demo-igm: 25 Mpc box at z = 0.2, so the Hubble spread is about +-1000 km/s.
+        let snapshot = GasSnapshot::generate_synthetic_igm(200_000, 7);
+        let loaded = LoadedSnapshot {
+            index: SpatialIndex::build(&snapshot),
+            snapshot,
+            source: "demo-igm".into(),
+        };
+        let ray = vo_full_box_ray(&loaded, 45.0, 0.2);
+        let samples = loaded.index.cast_ray(&loaded.snapshot, &ray).samples;
+        let v_abs = samples
+            .iter()
+            .fold(0.0_f64, |m, s| m.max(s.v_los_kms.abs()));
+        assert!(v_abs > 600.0, "test needs samples beyond the default window, got {v_abs}");
+
+        for run_voigt_fit in [true, false] {
+            let cfg = SynthesisConfig {
+                run_voigt_fit,
+                ..SynthesisConfig::default()
+            };
+            let wide = redshift_space_window(&samples, cfg);
+            // Unchanged by sanitize, so the synthesis grid is the one sized here.
+            let clean = wide.sanitized();
+            assert_eq!((clean.v_min_kms, clean.v_max_kms), (wide.v_min_kms, wide.v_max_kms));
+            assert_eq!(clean.num_pixels, wide.num_pixels);
+            let grid = &synthesize_all_16_ions(&samples, &wide)[0].velocity_kms;
+            let (lo, hi) = (grid[0], grid[grid.len() - 1]);
+            for s in &samples {
+                assert!(
+                    lo <= s.v_los_kms && s.v_los_kms <= hi,
+                    "v = {} outside [{lo}, {hi}]",
+                    s.v_los_kms
+                );
+            }
+        }
+
+        // Narrow spreads keep the default grid exactly.
+        let d = SynthesisConfig::default();
+        let narrow = redshift_space_window(&samples[..0], d.clone());
+        assert_eq!(
+            (narrow.v_min_kms, narrow.v_max_kms, narrow.num_pixels),
+            (d.v_min_kms, d.v_max_kms, d.num_pixels)
+        );
     }
 
     #[tokio::test]

@@ -604,6 +604,7 @@ pub fn cast_ion_bundle_from_snapshot(
                 step_kpc: None,
                 num_samples: None,
                 redshift: Some(snapshot.meta.redshift),
+                hubble_flow: false,
             };
             let cast = index.cast_ray(snapshot, &ray_spec);
             let mut ray_cfg = cfg.clone();

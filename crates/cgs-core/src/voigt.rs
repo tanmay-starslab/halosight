@@ -1307,6 +1307,7 @@ mod tests {
                 step_kpc: None,
                 num_samples: Some(256),
                 redshift: Some(0.0),
+                hubble_flow: false,
             },
         );
         let gauss = SynthesisConfig { snr: None, ..SynthesisConfig::default() };
@@ -1334,6 +1335,7 @@ mod tests {
                 step_kpc: None,
                 num_samples: Some(256),
                 redshift: Some(0.0),
+                hubble_flow: false,
             },
         );
         let cfg = SynthesisConfig::default();
