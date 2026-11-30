@@ -1218,6 +1218,222 @@ pub(crate) async fn ray_cast_handler(
     }
 }
 
+/// Request payload for `POST /api/raycast/compound`.
+#[derive(Debug, Deserialize)]
+pub struct CompoundRayCastApiRequest {
+    pub origin_kpc: [f64; 3],
+    pub direction: [f64; 3],
+    pub total_length_kpc: f64,
+    #[serde(default)]
+    pub z_start: Option<f64>,
+    #[serde(default)]
+    pub hubble_flow: bool,
+    #[serde(default)]
+    pub include_samples: bool,
+    #[serde(default)]
+    pub include_spectra: bool,
+    #[serde(default)]
+    pub synthesis: SynthesisConfig,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+/// JSON response payload for `POST /api/raycast/compound`.
+#[derive(Debug, Serialize)]
+pub struct CompoundRayCastApiResponse {
+    pub model: &'static str,
+    pub model_label: &'static str,
+    pub z_start: f64,
+    pub z_end: f64,
+    pub delta_z: f64,
+    pub delta_x: f64,
+    pub total_length_kpc: f64,
+    pub covered_length_kpc: f64,
+    pub box_size_kpc: f64,
+    pub box_origin_kpc: [f64; 3],
+    pub n_wraps: usize,
+    pub hubble_flow: bool,
+    pub segments: Vec<cgs_core::CompoundRaySegment>,
+    pub num_cells_intersected: usize,
+    pub total_nh_cm2: f64,
+    pub column_densities_cm2: [f64; 16],
+    pub multi_messenger: cgs_core::MultiMessengerIntegrals,
+    pub los_profile: Vec<cgs_core::LosSample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<cgs_core::RayCellSample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sample_redshifts: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spectra: Option<Vec<IonSpectrumWithKinematics>>,
+    pub elapsed_ms: f64,
+}
+
+pub(crate) async fn compound_ray_cast_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RayCastQuery>,
+    Json(mut req): Json<CompoundRayCastApiRequest>,
+) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    if !req.origin_kpc.iter().all(|v| v.is_finite()) {
+        return bad("origin_kpc must contain finite coordinates".to_string());
+    }
+    if !req.direction.iter().all(|v| v.is_finite()) {
+        return bad("direction must contain finite components".to_string());
+    }
+    let dir_norm = (req.direction[0].powi(2)
+        + req.direction[1].powi(2)
+        + req.direction[2].powi(2))
+    .sqrt();
+    if dir_norm <= 1e-12 {
+        return bad("direction must be non-zero".to_string());
+    }
+    if !req.total_length_kpc.is_finite()
+        || req.total_length_kpc <= 0.0
+        || req.total_length_kpc > 500_000.0
+    {
+        return bad(format!(
+            "total_length_kpc must be finite in (0, 500000], got {}",
+            req.total_length_kpc
+        ));
+    }
+    if let Some(z) = req.z_start {
+        if !z.is_finite() || !(0.0..=20.0).contains(&z) {
+            return bad(format!("z_start must be finite in [0, 20], got {z}"));
+        }
+    }
+
+    req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
+    let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+
+    let (loaded, _source) = match resolve_snapshot_for_request(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let counters = state.counters.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let t_total = std::time::Instant::now();
+        let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
+        let mut compound = cgs_core::cast_compound_periodic_ray(
+            &loaded.snapshot,
+            &loaded.index,
+            req.origin_kpc,
+            req.direction,
+            req.total_length_kpc,
+            z0,
+            req.hubble_flow,
+        );
+        if model != IonizationModel::Cloudy17Fg11 {
+            // Re-evaluate per-sample ion densities at each sample's local z(s) under active model
+            let mut cols = [0.0_f64; 16];
+            for (sample, &z_cell) in compound
+                .ray
+                .samples
+                .iter_mut()
+                .zip(compound.sample_redshifts.iter())
+            {
+                let dens = cgs_core::all_16_ion_densities_with_model(
+                    sample.nh_cm3,
+                    sample.temp_k,
+                    sample.z_zsun,
+                    z_cell,
+                    model,
+                );
+                sample.ion_densities = dens;
+                let dl_cm = sample.dl_kpc * 3.085_677_581_491_367e21;
+                for i in 0..16 {
+                    cols[i] += dens[i] * dl_cm;
+                }
+            }
+            compound.ray.column_densities_cm2 = cols;
+        }
+
+        let spectra = if req.include_spectra {
+            let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
+            let raw = synthesize_all_16_ions(&compound.ray.samples, &req.synthesis);
+            Some(attach_kinematics(raw, snr))
+        } else {
+            None
+        };
+
+        let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut c) = counters.write() {
+            c.last_raycast_ms = Some(compound.elapsed_ms);
+            c.total_raycasts = c.total_raycasts.saturating_add(1);
+        }
+
+        let num_cells_intersected = compound.ray.samples.len();
+        let (samples, sample_redshifts) = if req.include_samples {
+            (compound.ray.samples, compound.sample_redshifts)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        CompoundRayCastApiResponse {
+            model: model.id(),
+            model_label: model.label(),
+            z_start: compound.z_start,
+            z_end: compound.z_end,
+            delta_z: compound.delta_z,
+            delta_x: compound.delta_x,
+            total_length_kpc: compound.total_length_kpc,
+            covered_length_kpc: compound.covered_length_kpc,
+            box_size_kpc: compound.box_size_kpc,
+            box_origin_kpc: compound.box_origin_kpc,
+            n_wraps: compound.n_wraps,
+            hubble_flow: compound.hubble_flow,
+            segments: compound.segments,
+            num_cells_intersected,
+            total_nh_cm2: compound.ray.total_nh_cm2,
+            column_densities_cm2: compound.ray.column_densities_cm2,
+            multi_messenger: compound.ray.multi_messenger,
+            los_profile: compound.ray.los_profile,
+            samples,
+            sample_redshifts,
+            spectra,
+            elapsed_ms,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Compound raycast worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
 fn default_roi_bins() -> usize {
     28
 }

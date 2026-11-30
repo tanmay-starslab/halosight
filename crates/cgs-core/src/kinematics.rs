@@ -1009,7 +1009,17 @@ pub fn wilson_ci68(k: usize, n: usize) -> (f64, f64) {
     let center = (p + z2 / (2.0 * nf)) / denom;
     let rad = (p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)).max(0.0).sqrt();
     let half = (z * rad) / denom;
-    ((center - half).clamp(0.0, 1.0), (center + half).clamp(0.0, 1.0))
+    let lo = if k == 0 {
+        0.0
+    } else {
+        (center - half).clamp(0.0, p)
+    };
+    let hi = if k >= n {
+        1.0
+    } else {
+        (center + half).clamp(p, 1.0)
+    };
+    (lo, hi)
 }
 
 #[inline]

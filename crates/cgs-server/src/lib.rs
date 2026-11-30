@@ -812,6 +812,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/ray/cast", post(routes_spectra::ray_cast_handler))
         .route("/api/raycast", post(routes_spectra::ray_cast_handler))
+        .route(
+            "/api/raycast/compound",
+            post(routes_spectra::compound_ray_cast_handler),
+        )
         .route("/api/roi/histogram", post(routes_spectra::roi_histogram_handler))
         .route("/api/ray/bundle", post(routes_spectra::ray_bundle_handler))
         .route(

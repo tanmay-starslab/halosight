@@ -5401,6 +5401,128 @@ use std::io::Read;
             "ray_id,b_kpc,azimuth_deg,ion,log10_n_cm2,v_los_kms,sigma_v_kms,temp_k,nh_cm3,metallicity_zsun,n_cells,s_start_kpc,s_end_kpc"
         );
         assert_eq!(lines.len(), 1 + catalog.len());
+
+        // 6. Verify additive Issue #405 Wilson CI, CDDF, Delta X, and kinematic alignments
+        assert!(j["delta_x_total"].as_f64().unwrap() > 0.0);
+        assert!(j["kinematic_alignments"].is_array());
+        for s in summaries {
+            let fc = s["f_cov"].as_f64().unwrap();
+            let lo = s["f_cov_lo"].as_f64().unwrap();
+            let hi = s["f_cov_hi"].as_f64().unwrap();
+            assert!(0.0 <= lo && lo <= fc && fc <= hi && hi <= 1.0);
+            assert!(s["cddf"].is_array());
+            for rb in s["radial_bins"].as_array().unwrap() {
+                let r_fc = rb["f_cov"].as_f64().unwrap();
+                let r_lo = rb["f_cov_lo"].as_f64().unwrap();
+                let r_hi = rb["f_cov_hi"].as_f64().unwrap();
+                assert!(0.0 <= r_lo && r_lo <= r_fc && r_fc <= r_hi && r_hi <= 1.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compound_periodic_raycast_endpoint_and_cddf_csv() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-compound-ray");
+        let app = build_router(state);
+        let post = |uri: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // 1. Open built-in synthetic CGM snapshot
+        let resp_open = app
+            .clone()
+            .oneshot(post(
+                "/api/simulation/open",
+                serde_json::json!({ "path": "demo-cgm", "max_cells": 24000 }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        // 2. Invalid compound ray requests -> 400 BAD_REQUEST
+        for bad_body in [
+            serde_json::json!({
+                "origin_kpc": [0.0, 0.0, 0.0],
+                "direction": [0.0, 0.0, 0.0],
+                "total_length_kpc": 1000.0
+            }),
+            serde_json::json!({
+                "origin_kpc": [0.0, 0.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": -10.0
+            }),
+            serde_json::json!({
+                "origin_kpc": [0.0, 0.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "total_length_kpc": 1000.0,
+                "z_start": -0.5
+            }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(post("/api/raycast/compound", bad_body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // 3. Valid multi-wrap compound periodic raycast (1500 kpc across ~400 kpc box -> >= 3 wraps)
+        let resp_ok = app
+            .clone()
+            .oneshot(post(
+                "/api/raycast/compound",
+                serde_json::json!({
+                    "origin_kpc": [15.0, -20.0, 5.0],
+                    "direction": [0.8, 0.3, 0.52],
+                    "total_length_kpc": 1500.0,
+                    "z_start": 0.25,
+                    "hubble_flow": true,
+                    "include_samples": true,
+                    "include_spectra": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp_ok.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(j["n_wraps"].as_u64().unwrap() >= 3);
+        let total_l = j["total_length_kpc"].as_f64().unwrap();
+        let covered_l = j["covered_length_kpc"].as_f64().unwrap();
+        assert!((covered_l - total_l).abs() < 1e-9);
+        assert!(j["delta_z"].as_f64().unwrap() > 0.0);
+        assert!(j["delta_x"].as_f64().unwrap() > 0.0);
+        assert_eq!(j["spectra"].as_array().unwrap().len(), 16);
+        let z_samples = j["sample_redshifts"].as_array().unwrap();
+        assert!(z_samples.len() >= 10);
+        for pair in z_samples.windows(2) {
+            assert!(pair[1].as_f64().unwrap() > pair[0].as_f64().unwrap());
+        }
+
+        // 4. Verify ?format=cddf_csv on /api/survey/absorber-catalog
+        let resp_cddf_csv = app
+            .oneshot(post(
+                "/api/survey/absorber-catalog?format=cddf_csv",
+                serde_json::json!({
+                    "num_rays": 16,
+                    "ions": ["HI", "OVI"],
+                    "radial_bins": 3
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_cddf_csv.status(), StatusCode::OK);
+        let csv_bytes = resp_cddf_csv.into_body().collect().await.unwrap().to_bytes();
+        let csv_text = std::str::from_utf8(&csv_bytes).unwrap();
+        let first_line = csv_text.lines().next().unwrap();
+        assert!(first_line.starts_with("ion,log10_n_mid,delta_log10_n,count,"));
     }
 
     #[tokio::test]
