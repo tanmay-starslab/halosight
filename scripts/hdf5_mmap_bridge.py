@@ -1801,10 +1801,7 @@ def load_parttype0_multifile(
     else:
         center = np.median(coords, axis=0)
 
-    # Minimum-image recentring per periodic axis, so non-cubic domains wrap on their own widths.
-    coords = coords - center
-    per = np.asarray(ds.periodicity, dtype=bool)
-    coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
+    coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
     r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
