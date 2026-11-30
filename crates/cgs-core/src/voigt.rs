@@ -1068,4 +1068,58 @@ mod tests {
         assert!((vc - 42.0).abs() < 1e-12);
         assert!((dv - 0.0).abs() < 1e-12);
     }
+
+    /// The UI re-convolves `flux_true` on R / S/N changes with a port of `convolve_lsf` and
+    /// `apply_photon_noise` (ui/src/lib/lsf.ts). This fixture is the shared reference for both
+    /// sides; if this test fails, update the TS port too, then rerun with
+    /// `CGS_BLESS_LSF_FIXTURE=1` to rewrite the fixture.
+    #[test]
+    fn test_lsf_noise_matches_ui_port_fixture() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/src/lib/__tests__/fixtures/server_lsf_noise.json"
+        );
+        let (n_pix, v_min, v_max, base_seed) = (241usize, -500.0_f64, 500.0_f64, 42u64);
+        let dv = (v_max - v_min) / ((n_pix - 1) as f64);
+        let velocity: Vec<f64> = (0..n_pix).map(|i| v_min + i as f64 * dv).collect();
+        let flux_true: Vec<f64> = velocity
+            .iter()
+            .map(|&v| {
+                let tau = 3.0 * (-((v - 20.0) / 15.0).powi(2)).exp()
+                    + 0.8 * (-((v + 150.0) / 30.0).powi(2)).exp();
+                (-tau).exp()
+            })
+            .collect();
+        let cases: Vec<serde_json::Value> = [(20_000.0, 30.0, IonId::CIV), (3_000.0, 8.0, IonId::OVI)]
+            .iter()
+            .map(|&(r, snr, ion)| {
+                // Same seed derivation as synthesize_ion_spectrum.
+                let seed = base_seed
+                    .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
+                let lsf = convolve_lsf(&flux_true, dv, r);
+                let (obs, _) = apply_photon_noise(&lsf, snr, seed);
+                serde_json::json!({
+                    "resolving_power": r, "snr": snr, "ion_index": ion.index(),
+                    "flux_lsf": lsf, "flux_observed": obs,
+                })
+            })
+            .collect();
+        let fresh = serde_json::json!({
+            "noise_seed": base_seed, "velocity_kms": velocity, "flux_true": flux_true, "cases": cases,
+        });
+        if std::env::var_os("CGS_BLESS_LSF_FIXTURE").is_some() {
+            std::fs::write(path, serde_json::to_string(&fresh).unwrap()).unwrap();
+        }
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("fixture missing")).unwrap();
+        assert_eq!(stored["cases"].as_array().unwrap().len(), cases.len());
+        for key in ["flux_lsf", "flux_observed"] {
+            for (s, f) in stored["cases"].as_array().unwrap().iter().zip(cases.iter()) {
+                for (a, b) in s[key].as_array().unwrap().iter().zip(f[key].as_array().unwrap()) {
+                    let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                    assert!((a - b).abs() < 1e-12,"{key} drifted from UI fixture: {a} vs {b}");
+                }
+            }
+        }
+    }
 }

@@ -1,5 +1,6 @@
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
+import { activeResolvingPower } from '../lib/lsf';
 import {
   cleanTngApiKey,
   getTngSessionApiKey,
@@ -2190,12 +2191,7 @@ export async function castSightlineRay(params: {
       rayLengthKpc = vlen;
     }
   }
-  const rActive =
-    controls.bandFilter === 'EUV'
-      ? controls.rEUV
-      : controls.bandFilter === 'X-ray'
-        ? controls.rXray
-        : controls.rUV;
+  const rActive = activeResolvingPower(controls);
 
   try {
     const res = await fetch(endpoint, {

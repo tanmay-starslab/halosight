@@ -70,6 +70,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { activeResolvingPower, reconvolveServerSpectrum } from '../lib/lsf';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
@@ -2351,6 +2352,7 @@ export class SpectraPane {
   private lastHighlightSig = '';
   private hoverHighlightTimer: number | null = null;
   private lastCastKey = '';
+  private lastLsfKey = '';
   private lastDetectLayout: DetectabilityLayout | null = null;
   private pendingFrame = 0;
   private onWindowMessageBound: (ev: MessageEvent) => void;
@@ -2416,6 +2418,7 @@ export class SpectraPane {
     this.syncSubsetContribBadge();
     this.syncAnalysisView(store.get());
     this.lastCastKey = this.buildCastKey(store.get());
+    this.lastLsfKey = this.buildLsfKey(store.get());
     this.unsubSelection = selectionStore.subscribe(() => {
       this.syncSubsetContribBadge();
     });
@@ -2449,10 +2452,16 @@ export class SpectraPane {
     store.subscribe((state, changed) => {
       this.syncControls(state);
       const nextKey = this.buildCastKey(state);
+      const nextLsfKey = this.buildLsfKey(state);
+      const lsfChanged = nextLsfKey !== this.lastLsfKey;
+      this.lastLsfKey = nextLsfKey;
+      // Server spectra carry flux_true, so R and S/N changes skip the raycast.
+      const reconvolve = lsfChanged && this.lastSource === 'rust-local';
       const needsCast =
         changed.has('activeObject') ||
         changed.has('engineMode') ||
-        nextKey !== this.lastCastKey;
+        nextKey !== this.lastCastKey ||
+        (lsfChanged && !reconvolve);
 
       if (changed.has('activeObject') || changed.has('engineMode')) {
         const isLocal =
@@ -2488,6 +2497,11 @@ export class SpectraPane {
       if (changed.has('colorblindSafe')) {
         this.syncInspector();
         this.draw();
+      }
+
+      if (reconvolve && !needsCast) {
+        this.reconvolveSpectra(state);
+        this.refreshZoomModal(state);
       }
 
       if (needsCast) {
@@ -3214,12 +3228,21 @@ export class SpectraPane {
       r.impactB.toFixed(4),
       Math.round(r.azimuthDeg),
       Math.round(r.inclinationDeg),
-      c.rUV,
-      c.rEUV,
-      c.rXray,
-      c.snr,
       c.velWindow,
     ].join('|');
+  }
+
+  /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true. */
+  private buildLsfKey(st: StudioState): string {
+    const c = st.spectraControls;
+    return [c.rUV, c.rEUV, c.rXray, c.snr].join('|');
+  }
+
+  /** Re-convolve server spectra for the current R and S/N without another raycast. */
+  private reconvolveSpectra(st: StudioState): void {
+    const c = st.spectraControls;
+    const r = activeResolvingPower(c);
+    this.spectra = this.spectra.map((sp, i) => reconvolveServerSpectrum(sp, i, r, c.snr));
   }
 
   private render(): void {
@@ -6702,12 +6725,33 @@ export class SpectraPane {
     this.multiMessengerStripEl.hidden = false;
   }
 
+  private refreshZoomModal(state: StudioState): void {
+    if (!this.zoomModal?.isOpen() || !this.zoomIonId) return;
+    const refreshed = this.spectra.find((s) => s.ionId === this.zoomIonId);
+    if (!refreshed) return;
+    this.zoomModal.update(
+      {
+        spec: refreshed,
+        ionList: this.getZoomIonList(),
+        hostedMeta: this.activeHosted,
+        detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
+        state,
+        sourceLabel: this.lastProvenance,
+        provenanceCapsule: this.lastProvenanceCapsule,
+        anomalies: this.lastAnomalies,
+        onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
+      },
+      { preserveView: true },
+    );
+  }
+
   async castRay(): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
 
     const st = store.get();
+    const sentLsfKey = this.buildLsfKey(st);
     // Stale-while-loading zero-flash continuity: dim prior plot instead of clearing canvas
     if (this.spectra.length > 0 && this.canvasWrap) {
       this.canvasWrap.classList.add('is-stale-loading');
@@ -6750,6 +6794,11 @@ export class SpectraPane {
       if (ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
+      // R or S/N moved while this cast was in flight: catch up without dropping the result.
+      if (this.buildLsfKey(store.get()) !== sentLsfKey) {
+        if (res.source === 'rust-local') this.reconvolveSpectra(store.get());
+        else this.scheduleCast();
+      }
       this.lastProvenance = sanitizeDots(res.provenance);
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
       this.lastMultiMessenger = res.multiMessenger ?? null;
@@ -6795,25 +6844,7 @@ export class SpectraPane {
       if (this.activeHosted) {
         this.prefetchAdjacentSightlines(latestState.activeObject, this.activeHosted);
       }
-      if (this.zoomModal?.isOpen() && this.zoomIonId) {
-        const refreshed = this.spectra.find((s) => s.ionId === this.zoomIonId);
-        if (refreshed) {
-          this.zoomModal.update(
-            {
-              spec: refreshed,
-              ionList: this.getZoomIonList(),
-              hostedMeta: this.activeHosted,
-              detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
-              state: latestState,
-              sourceLabel: this.lastProvenance,
-              provenanceCapsule: this.lastProvenanceCapsule,
-              anomalies: this.lastAnomalies,
-              onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
-            },
-            { preserveView: true },
-          );
-        }
-      }
+      this.refreshZoomModal(latestState);
       this.canvasWrap?.classList.remove('is-stale-loading');
       this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();

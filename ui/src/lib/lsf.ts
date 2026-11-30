@@ -1,0 +1,93 @@
+/**
+ * Client-side ports of the server's R- and S/N-dependent spectrum steps
+ * (`cgs_core::voigt::convolve_lsf` and `apply_photon_noise`), so an R or S/N change
+ * re-uses the last `flux_true` instead of re-running the whole raycast.
+ * Keep in sync with crates/cgs-core/src/voigt.rs; `server_lsf_noise.json` pins both sides.
+ */
+import type { IonSpectrum, SpectraControls } from '../types';
+import { C_KMS } from './kinematics';
+
+const M64 = (1n << 64n) - 1n;
+const GOLDEN = 0x9e3779b97f4a7c15n;
+const ION_SEED_MUL = 0x517cc1b727220a95n;
+
+/** Seed `synthesize_ion_spectrum` uses for ion `ionIndex` (position in `ALL_IONS`). */
+export function serverIonNoiseSeed(baseSeed: bigint, ionIndex: number): bigint {
+  return (baseSeed + ((BigInt(ionIndex + 1) * ION_SEED_MUL) & M64)) & M64;
+}
+
+/** Resolving power the server applies to every ion for the current band filter. */
+export function activeResolvingPower(controls: SpectraControls): number {
+  if (controls.bandFilter === 'EUV') return controls.rEUV;
+  if (controls.bandFilter === 'X-ray') return controls.rXray;
+  return controls.rUV;
+}
+
+/** Exact port of `convolve_lsf`: Gaussian kernel, radius ceil(4 sigma), edge clamping. */
+export function convolveLsf(flux: ArrayLike<number>, dvKms: number, resolvingPower: number): Float64Array {
+  const n = flux.length;
+  const out = Float64Array.from(flux);
+  if (n < 3 || !(dvKms > 0) || !(resolvingPower > 0)) return out;
+  const sigmaPix = C_KMS / resolvingPower / 2.354820045 / dvKms;
+  if (sigmaPix < 0.15) return out;
+  const radius = Math.min(Math.max(Math.ceil(4 * sigmaPix), 1), Math.floor(n / 2));
+  const kernel = new Float64Array(2 * radius + 1);
+  let ksum = 0;
+  for (let k = -radius; k <= radius; k++) {
+    const x = k / sigmaPix;
+    kernel[k + radius] = Math.exp(-0.5 * x * x);
+    ksum += kernel[k + radius];
+  }
+  for (let j = 0; j < kernel.length; j++) kernel[j] /= ksum;
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let j = 0; j < kernel.length; j++) {
+      const idx = Math.min(Math.max(i + j - radius, 0), n - 1);
+      acc += flux[idx] * kernel[j];
+    }
+    out[i] = acc;
+  }
+  return out;
+}
+
+/** Exact port of `apply_photon_noise` (SplitMix64 + Box-Muller, sigma_bg = 0.15). */
+export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: bigint): Float64Array {
+  let state = (seed + GOLDEN) & M64;
+  const nextF64 = (): number => {
+    let z = state;
+    state = (state + GOLDEN) & M64;
+    z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & M64;
+    z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & M64;
+    return Number((z ^ (z >> 31n)) >> 11n) / 2 ** 53;
+  };
+  const s = Math.min(Math.max(snr, 1), 1e4);
+  const out = new Float64Array(flux.length);
+  for (let i = 0; i < flux.length; i++) {
+    const f = flux[i];
+    const sigma = Math.sqrt(Math.max(f, 0) + 0.15 * 0.15) / s;
+    const u1 = Math.max(nextF64(), 1e-12);
+    const u2 = nextF64();
+    out[i] = f + Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2) * sigma;
+  }
+  return out;
+}
+
+/**
+ * Rebuild the LSF-convolved (`voigtFit`) and noisy arrays of a server spectrum from its
+ * `flux_true` (`intrinsic`), as the server would for this R and S/N.
+ */
+export function reconvolveServerSpectrum(
+  sp: IonSpectrum,
+  ionIndex: number,
+  resolvingPower: number,
+  snr: number,
+  baseSeed = 42n,
+): IonSpectrum {
+  const n = Math.min(sp.velocity.length, sp.intrinsic.length);
+  if (n < 2) return sp;
+  const flux = sp.intrinsic.subarray(0, n);
+  const dv = (sp.velocity[n - 1] - sp.velocity[0]) / (n - 1);
+  const lsf = resolvingPower > 10 ? convolveLsf(flux, dv, resolvingPower) : Float64Array.from(flux);
+  const noisy = snr > 0 ? applyPhotonNoise(lsf, snr, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;
+  return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy) };
+}
