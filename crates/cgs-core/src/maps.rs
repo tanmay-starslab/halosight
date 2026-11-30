@@ -104,6 +104,11 @@ impl MapField {
         }
     }
 
+    /// Whether this field is extensive and supports `MapMethod::Column`.
+    pub fn supports_column(&self) -> bool {
+        self.column().is_some()
+    }
+
     /// `(factor, unit)` turning `sum(f V) / A` [f-unit kpc] into a column; `None` if not extensive.
     fn column(&self) -> Option<(f64, &'static str)> {
         match self {
@@ -171,13 +176,13 @@ pub enum MapMethod {
 impl MapMethod {
     pub fn from_name(name: &str, thickness_kpc: Option<f64>) -> Option<Self> {
         match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "" | "column" | "proj" | "sphmap" => Some(Self::Column),
+            "" | "column" | "proj" | "projection" | "sphmap" => Some(Self::Column),
             "weighted" | "mean" => Some(Self::Weighted),
             "slice" => Some(Self::Slice {
                 thickness_kpc: thickness_kpc.unwrap_or(0.0),
             }),
-            "maxip" | "max" | "sphmap_maxip" => Some(Self::MaxIp),
-            "minip" | "min" | "sphmap_minip" => Some(Self::MinIp),
+            "maxip" | "max_ip" | "max" | "sphmap_maxip" => Some(Self::MaxIp),
+            "minip" | "min_ip" | "min" | "sphmap_minip" => Some(Self::MinIp),
             _ => None,
         }
     }
@@ -1270,6 +1275,117 @@ pub fn render_panel_grid(
     })
 }
 
+const INFERNO_STOPS: &[[f64; 3]] = &[
+    [0.001, 0.000, 0.014],
+    [0.184, 0.059, 0.345],
+    [0.470, 0.110, 0.427],
+    [0.735, 0.215, 0.330],
+    [0.929, 0.412, 0.145],
+    [0.988, 0.686, 0.125],
+    [0.988, 0.998, 0.645],
+];
+
+const VIRIDIS_STOPS: &[[f64; 3]] = &[
+    [0.267, 0.005, 0.329],
+    [0.283, 0.141, 0.458],
+    [0.230, 0.322, 0.546],
+    [0.128, 0.567, 0.551],
+    [0.369, 0.789, 0.383],
+    [0.993, 0.906, 0.144],
+];
+
+const PLASMA_STOPS: &[[f64; 3]] = &[
+    [0.050, 0.030, 0.528],
+    [0.417, 0.001, 0.658],
+    [0.693, 0.165, 0.564],
+    [0.881, 0.392, 0.383],
+    [0.988, 0.653, 0.211],
+    [0.940, 0.975, 0.131],
+];
+
+const MAGMA_STOPS: &[[f64; 3]] = &[
+    [0.001, 0.000, 0.014],
+    [0.180, 0.067, 0.357],
+    [0.506, 0.145, 0.506],
+    [0.824, 0.275, 0.435],
+    [0.988, 0.592, 0.424],
+    [0.987, 0.991, 0.750],
+];
+
+const CIVIDIS_STOPS: &[[f64; 3]] = &[
+    [0.000, 0.135, 0.305],
+    [0.220, 0.286, 0.424],
+    [0.486, 0.482, 0.471],
+    [0.733, 0.682, 0.424],
+    [0.996, 0.910, 0.220],
+];
+
+const COOLWARM_STOPS: &[[f64; 3]] = &[
+    [0.230, 0.299, 0.754],
+    [0.552, 0.691, 0.996],
+    [0.865, 0.865, 0.865],
+    [0.957, 0.604, 0.484],
+    [0.706, 0.016, 0.150],
+];
+
+const GRAY_STOPS: &[[f64; 3]] = &[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]];
+
+/// Canonicalize a colormap name supported by [`colorize_field_map_rgba`].
+pub fn normalize_colormap_name(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "viridis" => "viridis",
+        "plasma" => "plasma",
+        "magma" => "magma",
+        "cividis" => "cividis",
+        "coolwarm" | "rdbu" | "diverging" => "coolwarm",
+        "gray" | "grey" | "grayscale" => "gray",
+        _ => "inferno",
+    }
+}
+
+/// Convert a row-major `f32` physical map into packed `u8` RGBA pixels (`4 * values.len()` bytes)
+/// using linear normalization over `[vmin, vmax]`. Non-finite pixels become transparent `[0, 0, 0, 0]`.
+pub fn colorize_field_map_rgba(values: &[f32], vmin: f64, vmax: f64, colormap: &str) -> Vec<u8> {
+    let stops = match normalize_colormap_name(colormap) {
+        "viridis" => VIRIDIS_STOPS,
+        "plasma" => PLASMA_STOPS,
+        "magma" => MAGMA_STOPS,
+        "cividis" => CIVIDIS_STOPS,
+        "coolwarm" => COOLWARM_STOPS,
+        "gray" => GRAY_STOPS,
+        _ => INFERNO_STOPS,
+    };
+    let span = vmax - vmin;
+    let inv_span = if span.is_finite() && span > 1e-30 {
+        1.0 / span
+    } else {
+        0.0
+    };
+    let segs = (stops.len() - 1) as f64;
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &raw in values {
+        if !raw.is_finite() {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let t = if inv_span > 0.0 {
+            ((f64::from(raw) - vmin) * inv_span).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let pos = t * segs;
+        let i0 = (pos.floor() as usize).min(stops.len() - 2);
+        let frac = pos - (i0 as f64);
+        let c0 = stops[i0];
+        let c1 = stops[i0 + 1];
+        let r = ((c0[0] + (c1[0] - c0[0]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let g = ((c0[1] + (c1[1] - c0[1]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let b = ((c0[2] + (c1[2] - c0[2]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
+        out.extend_from_slice(&[r, g, b, 255]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1565,6 +1681,8 @@ mod tests {
             MapField::from_name("O VI"),
             Some(MapField::Cell(VolumeField::Ion(IonId::OVI)))
         );
+        assert!(MapField::from_name("nH").unwrap().supports_column());
+        assert!(!MapField::from_name("T").unwrap().supports_column());
         assert_eq!(MapField::from_name("stars_gri"), None);
         assert_eq!(
             MapWeight::from_name("O VI"),
@@ -1574,6 +1692,28 @@ mod tests {
             MapMethod::from_name("sphMap_maxIP", None),
             Some(MapMethod::MaxIp)
         );
+        assert_eq!(MapMethod::from_name("projection", None), Some(MapMethod::Column));
+        assert_eq!(MapMethod::from_name("max_ip", None), Some(MapMethod::MaxIp));
+        assert_eq!(MapMethod::from_name("min_ip", None), Some(MapMethod::MinIp));
+    }
+
+    #[test]
+    fn colorize_field_map_rgba_handles_ranges_and_nans() {
+        let values = [0.0_f32, 0.5, 1.0, f32::NAN];
+        let rgba = colorize_field_map_rgba(&values, 0.0, 1.0, "inferno");
+        assert_eq!(rgba.len(), 16);
+        // Finite pixels are opaque; NaN pixel is fully transparent
+        assert_eq!(rgba[3], 255);
+        assert_eq!(rgba[7], 255);
+        assert_eq!(rgba[11], 255);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+        // Low value darker than high value in inferno
+        assert!(rgba[0] < rgba[8]);
+
+        // Grayscale exact endpoints
+        let gray = colorize_field_map_rgba(&[10.0, 20.0], 10.0, 20.0, "gray");
+        assert_eq!(&gray[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&gray[4..8], &[255, 255, 255, 255]);
     }
 
     fn slab_with_stars() -> GasSnapshot {
