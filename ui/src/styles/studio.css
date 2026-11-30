@@ -4526,9 +4526,56 @@ input[type='range'].studio-range:focus-visible {
 .palette-row:focus-visible,
 .help-tab-btn:focus-visible,
 .segmented-btn:focus-visible,
-.popover-seg-btn:focus-visible {
+.popover-seg-btn:focus-visible,
+.spectra-compare-mode-btn:focus-visible,
+.spectra-row-context .mini-pill-btn:focus-visible,
+.spectra-row-context .spectra-telemetry-pill:focus-visible,
+.sf-preset-chip:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+/* WCAG 2.2 AA SC 2.4.11 (Focus Not Obscured): keep focused controls clear of sticky headers/bars */
+.spectra-root button,
+.spectra-root select,
+.spectra-root input,
+.spectra-root [tabindex],
+.ask-drawer button,
+.ask-drawer textarea,
+.ask-drawer a,
+.ask-drawer [tabindex] {
+  scroll-margin-top: 56px;
+  scroll-margin-bottom: 44px;
+}
+
+.studio-shell .spectra-toolbar[data-controls-collapsed='true'] {
+  gap: 0;
+}
+
+.studio-shell .spectra-bar-toggle {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1180px) {
+  .studio-shell .spectra-bar-toggle {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 720px) {
+  .studio-shell .spectra-bar-toggle span:first-child {
+    display: none;
+  }
+  .studio-shell .spectra-bar-toggle {
+    padding: 0 6px;
+    min-width: 24px;
+  }
 }
 
 .palette-input:focus-visible {
