@@ -398,7 +398,14 @@ use std::io::Read;
             "suite": "TNG50-1",
             "box_size": 492.8,
             "include_samples": false,
-            "attribution": { "ion": "HI", "v_lo_kms": 600.0, "v_hi_kms": -600.0 }
+            // Above the 4096 cap, so the server must clamp it (seed is the default one).
+            "synthesis": {
+                "v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 100000,
+                "b_turb_kms": 5.0, "noise_seed": 2026, "run_voigt_fit": false
+            },
+            // Wider than any synthesis grid (and reversed), so the window covers every pixel
+            // whatever the default velocity range is.
+            "attribution": { "ion": "HI", "v_lo_kms": 1.0e5, "v_hi_kms": -1.0e5 }
         });
         let resp = app
             .clone()
@@ -420,13 +427,15 @@ use std::io::Read;
         assert_eq!(v["noise_seed"], seed.to_string());
         let a = &v["attribution"];
         assert_eq!(a["ion"], "HI");
-        assert_eq!(a["v_lo_kms"], -600.0);
+        assert_eq!(a["v_lo_kms"], -1.0e5);
         let hi = v["spectra"]
             .as_array()
             .unwrap()
             .iter()
             .find(|s| s["ion"] == "HI")
             .unwrap();
+        assert_eq!(a["velocity_kms"], hi["velocity_kms"]);
+        assert_eq!(hi["velocity_kms"].as_array().unwrap().len(), 4096);
         // Full-window attribution reproduces the spectrum's tau pixel by pixel.
         let taus = |x: &serde_json::Value| -> Vec<f64> {
             x["tau"]
@@ -470,6 +479,7 @@ use std::io::Read;
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(v["attribution"]["ion"], "HI");
         assert!(v["attribution"]["cells"].is_array());
+        assert_eq!(v["attribution"]["velocity_kms"].as_array().unwrap().len(), 4096);
         let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
         assert_eq!(v["noise_seed"], default_seed.to_string());
     }

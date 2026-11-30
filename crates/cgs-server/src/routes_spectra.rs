@@ -1081,8 +1081,10 @@ pub(crate) async fn resolve_snapshot_for_request(
 pub(crate) async fn ray_cast_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
-    Json(req): Json<RayCastApiRequest>,
+    Json(mut req): Json<RayCastApiRequest>,
 ) -> Response {
+    // Same upper bound as GET; attribution synthesizes once per cell, so cost scales with n_pix.
+    req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
     let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {
         Ok(m) => m,
         Err(resp) => return *resp,
@@ -1392,7 +1394,8 @@ pub(crate) async fn ray_bundle_handler(
             depth_end_frac: 1.0,
         })
         .normalized();
-    let cfg = req.synthesis.unwrap_or_default();
+    let mut cfg = req.synthesis.unwrap_or_default();
+    cfg.num_pixels = cfg.num_pixels.min(MAX_NUM_PIXELS);
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
@@ -1492,10 +1495,14 @@ pub struct SpectrumPostRequest {
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional optical-depth attribution of one ion over a velocity window.
+    /// Optional optical-depth attribution of one ion over a velocity window. Forces local
+    /// synthesis: `remote_hf` is ignored when this is set.
     #[serde(default)]
     pub attribution: Option<AttributionRequest>,
 }
+
+/// Upper bound on a request's `synthesis.num_pixels` (spectrum, ray cast, ray bundle, Trident load).
+pub(crate) const MAX_NUM_PIXELS: usize = 4096;
 
 /// Which ion and velocity window to trace back to ray cells.
 #[derive(Debug, Clone, Deserialize)]
@@ -1616,8 +1623,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Atlas".to_string());
 
-    // Optional remote HF spectrum fetch if explicitly requested
-    if req.remote_hf.unwrap_or(false) {
+    // Optional remote HF spectrum fetch if explicitly requested. The precomputed JSON has no
+    // attribution, so an attribution request always synthesizes locally.
+    if req.remote_hf.unwrap_or(false) && req.attribution.is_none() {
         let rel = format!("spectra/{oid}.json");
         if let Some(bytes) = try_fetch_remote_hf_bytes(&state, Some(&scale_label), &rel).await {
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -1650,6 +1658,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         )
     });
     let mut synthesis = req.synthesis.unwrap_or_default();
+    synthesis.num_pixels = synthesis.num_pixels.min(MAX_NUM_PIXELS);
     // Deterministic noise seed per object so repeated calls are bit-reproducible
     synthesis.noise_seed = GasSnapshot::hash_object_seed(&oid, &scale_label, &suite_label);
 
@@ -1757,7 +1766,7 @@ pub(crate) async fn spectrum_get_handler(
         synth.v_max_kms = v;
     }
     if let Some(n) = q.num_pixels {
-        synth.num_pixels = n.clamp(64, 4096);
+        synth.num_pixels = n.clamp(64, MAX_NUM_PIXELS);
     }
     if let Some(b) = q.b_turb_kms {
         synth.b_turb_kms = b;
