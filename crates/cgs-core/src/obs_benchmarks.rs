@@ -122,6 +122,8 @@ pub struct ObsSurvey {
     pub x_label: String,
     pub y_label: String,
     pub x_unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_alt_unit: Option<String>,
     pub y_unit: String,
     #[serde(default)]
     pub ions: Vec<String>,
@@ -375,6 +377,7 @@ fn build_cos_halos() -> ObsSurvey {
         x_label: "b / R_vir".to_string(),
         y_label: "log10 N [cm^-2]".to_string(),
         x_unit: "R_vir".to_string(),
+        x_alt_unit: Some("kpc".to_string()),
         y_unit: "dex".to_string(),
         ions: vec![
             "OVI".to_string(),
@@ -438,6 +441,7 @@ fn build_cos_dwarfs() -> ObsSurvey {
         x_label: "b / R_vir".to_string(),
         y_label: "log10 N(CIV) [cm^-2]".to_string(),
         x_unit: "R_vir".to_string(),
+        x_alt_unit: Some("kpc".to_string()),
         y_unit: "dex".to_string(),
         ions: vec!["CIV".to_string()],
         sub_samples: vec!["SF".to_string(), "Passive".to_string(), "fc".to_string()],
@@ -525,6 +529,7 @@ fn build_cubs() -> ObsSurvey {
         x_label: "b / R_vir".to_string(),
         y_label: "log10 N [cm^-2]".to_string(),
         x_unit: "R_vir".to_string(),
+        x_alt_unit: Some("kpc".to_string()),
         y_unit: "dex".to_string(),
         ions: vec!["HI".to_string(), "MgII".to_string(), "OVI".to_string()],
         sub_samples: vec!["All".to_string(), "fc".to_string(), "azimuthal".to_string()],
@@ -661,6 +666,7 @@ fn build_accept() -> ObsSurvey {
         x_label: "r / R_500c".to_string(),
         y_label: "K [keV cm^2] / n_e [cm^-3]".to_string(),
         x_unit: "R_500c".to_string(),
+        x_alt_unit: Some("R_200c".to_string()),
         y_unit: "keV cm^2".to_string(),
         ions: vec!["K".to_string(), "ne".to_string()],
         sub_samples: vec!["SCC".to_string(), "NCC".to_string()],
@@ -741,6 +747,7 @@ fn build_planck13_sz() -> ObsSurvey {
         x_label: "log10(M_500 / M_sun)".to_string(),
         y_label: "log10(Y_500 / Mpc^2)".to_string(),
         x_unit: "log10 M_sun".to_string(),
+        x_alt_unit: Some("log10 M_200c".to_string()),
         y_unit: "log10 Mpc^2".to_string(),
         ions: vec!["Y500".to_string()],
         sub_samples: vec!["SZ".to_string()],
@@ -941,6 +948,7 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
         x_label: "r / R_500c".to_string(),
         y_label: "K / n_e / T_sl / t_cool".to_string(),
         x_unit: "R_500c".to_string(),
+        x_alt_unit: Some("R_200c".to_string()),
         y_unit: "keV cm^2".to_string(),
         ions: vec![
             "K".to_string(),
@@ -1394,6 +1402,18 @@ pub fn parse_obs_table_with_meta(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| y_hdr.to_string()),
         x_unit,
+        x_alt_unit: x_alt_col.map(|c| {
+            let hdr_lc = headers_norm.get(c).map(String::as_str).unwrap_or_default();
+            if hdr_lc.contains("kpc") {
+                "kpc".to_string()
+            } else {
+                match inferred_domain {
+                    ObsDomain::IcmProfile => "R_200c".to_string(),
+                    ObsDomain::SzScaling => "log10 M_200c".to_string(),
+                    ObsDomain::CgmRadial | ObsDomain::CgmCovering => "kpc".to_string(),
+                }
+            }
+        }),
         y_unit,
         ions: ion_set.into_iter().collect(),
         sub_samples: sub_set.into_iter().collect(),
@@ -1416,6 +1436,12 @@ pub fn two_sample_ks(sample_a: &[f64], sample_b: &[f64]) -> (f64, f64) {
     a.sort_by(|u, v| u.total_cmp(v));
     b.sort_by(|u, v| u.total_cmp(v));
 
+    let sample_scale = a[0]
+        .abs()
+        .max(a[n1 - 1].abs())
+        .max(b[0].abs())
+        .max(b[n2 - 1].abs());
+
     let inv1 = 1.0 / (n1 as f64);
     let inv2 = 1.0 / (n2 as f64);
     let mut i = 0usize;
@@ -1429,10 +1455,16 @@ pub fn two_sample_ks(sample_a: &[f64], sample_b: &[f64]) -> (f64, f64) {
             (None, Some(&vb)) => vb,
             (None, None) => break,
         };
-        while i < n1 && a[i] <= next_val {
+        let tie_tol = if sample_scale == 0.0 {
+            0.0
+        } else {
+            1e-12 * next_val.abs().max(sample_scale)
+        };
+        let thresh = next_val + tie_tol;
+        while i < n1 && a[i] <= thresh {
             i += 1;
         }
-        while j < n2 && b[j] <= next_val {
+        while j < n2 && b[j] <= thresh {
             j += 1;
         }
         let diff = ((i as f64) * inv1 - (j as f64) * inv2).abs();
@@ -1616,6 +1648,10 @@ pub fn crossmatch_observations_with_meta(
     sub_sample: Option<&str>,
 ) -> CrossmatchResult {
     let curve = build_sim_curve(sim_x, sim_y, use_log_y);
+    let sim_x_domain = curve
+        .first()
+        .zip(curve.last())
+        .map(|(first, last)| (first.0, last.0));
     let sim_y_clean: Vec<f64> = sim_x
         .iter()
         .zip(sim_y.iter())
@@ -1632,6 +1668,7 @@ pub fn crossmatch_observations_with_meta(
         .collect();
 
     let mut obs_det_y: Vec<f64> = Vec::new();
+    let mut sim_det_y: Vec<f64> = Vec::new();
     let mut offsets: Vec<f64> = Vec::new();
     let mut chi2_total = 0.0_f64;
     let mut n_det = 0usize;
@@ -1708,8 +1745,11 @@ pub fn crossmatch_observations_with_meta(
         match pt.limit_flag {
             ObsLimitFlag::Detection => {
                 n_det += 1;
-                obs_det_y.push(obs_y);
-                if !curve.is_empty() {
+                if let Some((sim_x_min, sim_x_max)) = sim_x_domain {
+                    if obs_x >= sim_x_min && obs_x <= sim_x_max {
+                        obs_det_y.push(obs_y);
+                        sim_det_y.push(y_sim);
+                    }
                     let diff = y_sim - obs_y;
                     offsets.push(diff);
                     let sigma = if diff >= 0.0 { sig_hi } else { sig_lo };
@@ -1748,7 +1788,7 @@ pub fn crossmatch_observations_with_meta(
         }
     }
 
-    let (ks_d, ks_p) = two_sample_ks(&sim_y_clean, &obs_det_y);
+    let (ks_d, ks_p) = two_sample_ks(&sim_det_y, &obs_det_y);
     let dof = n_det + n_limits;
     let chi2_red = if dof > 0 {
         chi2_total / (dof as f64)
@@ -2039,5 +2079,190 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
         assert!(parse_obs_table("foo,bar\n1,2\n", "MissingXY").is_err());
         assert!(parse_obs_table("x,y\nabc,14.0\n", "BadNum").is_err());
         assert!(parse_obs_table("x,y,limit\n10,14.0,invalid_flag\n", "BadFlag").is_err());
+    }
+
+    #[test]
+    fn crossmatch_ks_matches_overlapping_domain_without_false_rejection() {
+        // Simulation spans a wide radial range x in [0.05, 1.50] (N = 20) along y(x) = 15.0 - 2.0 * x.
+        let n_sim = 20usize;
+        let sim_x: Vec<f64> = (0..n_sim)
+            .map(|i| 0.05 + (1.45 * (i as f64)) / ((n_sim - 1) as f64))
+            .collect();
+        let sim_y: Vec<f64> = sim_x.iter().map(|&x| 15.0 - 2.0 * x).collect();
+
+        // Survey detections cover only a narrower inner radial domain x in [0.10, 0.60]
+        // and lie identically on the simulation curve.
+        let obs_xs = [0.10, 0.14, 0.19, 0.23, 0.28, 0.35, 0.44, 0.52, 0.60];
+        let obs_pts: Vec<ObsPoint> = obs_xs
+            .iter()
+            .map(|&x| ObsPoint {
+                x,
+                x_alt: Some(x * 250.0),
+                y: 15.0 - 2.0 * x,
+                y_err_lo: 0.12,
+                y_err_hi: 0.12,
+                limit_flag: ObsLimitFlag::Detection,
+                ion: Some("OVI".into()),
+                sub_sample: Some("SF".into()),
+                label: None,
+            })
+            .collect();
+
+        let res_exact = crossmatch_observations(&sim_x, &sim_y, &obs_pts, false);
+        assert_eq!(res_exact.n_det, obs_xs.len());
+        assert!(
+            res_exact.chi2_red < 1e-12,
+            "Expected exact match chi2_red ~ 0, got {}",
+            res_exact.chi2_red
+        );
+        assert!(
+            res_exact.median_offset.abs() < 1e-12,
+            "Expected exact match median_offset ~ 0, got {}",
+            res_exact.median_offset
+        );
+        assert!(
+            res_exact.ks_d < 1e-12,
+            "Expected exact match ks_d ~ 0 (no false domain mismatch), got {}",
+            res_exact.ks_d
+        );
+        assert!(
+            res_exact.ks_p > 0.99,
+            "Expected exact match ks_p > 0.99, got {}",
+            res_exact.ks_p
+        );
+
+        // Shifting the simulation curve by +2.0 dex must still be decisively rejected.
+        let sim_y_shifted: Vec<f64> = sim_y.iter().map(|&y| y + 2.0).collect();
+        let res_shifted = crossmatch_observations(&sim_x, &sim_y_shifted, &obs_pts, false);
+        assert!(
+            res_shifted.ks_d > 0.9,
+            "Expected shifted curve ks_d > 0.9, got {}",
+            res_shifted.ks_d
+        );
+        assert!(
+            res_shifted.ks_p < 0.01,
+            "Expected shifted curve ks_p < 0.01, got {}",
+            res_shifted.ks_p
+        );
+    }
+
+    #[test]
+    fn builtin_surveys_declare_accurate_x_alt_units() {
+        let surveys = builtin_obs_surveys();
+        let by_id: std::collections::HashMap<&str, Option<&str>> = surveys
+            .iter()
+            .map(|s| (s.id.as_str(), s.x_alt_unit.as_deref()))
+            .collect();
+        assert_eq!(by_id.get("cos_halos").copied().flatten(), Some("kpc"));
+        assert_eq!(by_id.get("cos_dwarfs").copied().flatten(), Some("kpc"));
+        assert_eq!(by_id.get("cubs").copied().flatten(), Some("kpc"));
+        assert_eq!(by_id.get("accept").copied().flatten(), Some("R_200c"));
+        assert_eq!(
+            by_id.get("tng_cluster_lehle24").copied().flatten(),
+            Some("R_200c")
+        );
+        assert_eq!(
+            by_id.get("planck13_sz").copied().flatten(),
+            Some("log10 M_200c")
+        );
+    }
+
+    #[test]
+    fn crossmatch_ks_gates_overlapping_x_domain() {
+        let make_det = |x: f64, y: f64| ObsPoint {
+            x,
+            x_alt: None,
+            y,
+            y_err_lo: 0.1,
+            y_err_hi: 0.1,
+            limit_flag: ObsLimitFlag::Detection,
+            ion: Some("OVI".into()),
+            sub_sample: None,
+            label: None,
+        };
+
+        // 1. Disjoint domains: sim_x in [0.5, 1.5] vs obs_x in [0.1, 0.4] -> empty KS overlap (0.0, 1.0).
+        let sim_x_disjoint = vec![0.5, 0.75, 1.0, 1.25, 1.5];
+        let sim_y_disjoint: Vec<f64> = sim_x_disjoint.iter().map(|&x| 15.0 - 2.0 * x).collect();
+        let obs_disjoint: Vec<ObsPoint> = [0.10, 0.18, 0.25, 0.32, 0.40]
+            .iter()
+            .map(|&x| make_det(x, 15.0 - 2.0 * x))
+            .collect();
+        let res_disjoint = crossmatch_observations(&sim_x_disjoint, &sim_y_disjoint, &obs_disjoint, false);
+        assert_eq!(res_disjoint.ks_d, 0.0);
+        assert_eq!(res_disjoint.ks_p, 1.0);
+
+        // 2. Partial overlap: sim_x in [0.2, 0.6], obs_x spans [0.05, 1.20].
+        // Out-of-range detections would disagree with flat-clamped endpoints if not gated out.
+        let sim_x_partial = vec![0.2, 0.3, 0.4, 0.5, 0.6];
+        let sim_y_partial: Vec<f64> = sim_x_partial.iter().map(|&x| 15.0 - 2.0 * x).collect();
+        let obs_partial: Vec<ObsPoint> = [0.05, 0.10, 0.20, 0.28, 0.36, 0.44, 0.52, 0.60, 0.85, 1.20]
+            .iter()
+            .map(|&x| make_det(x, 15.0 - 2.0 * x))
+            .collect();
+        let res_partial = crossmatch_observations(&sim_x_partial, &sim_y_partial, &obs_partial, false);
+        assert!(
+            res_partial.ks_d < 1e-12,
+            "Expected in-domain exact match ks_d ~ 0, got {}",
+            res_partial.ks_d
+        );
+        assert!(
+            res_partial.ks_p > 0.99,
+            "Expected in-domain exact match ks_p > 0.99, got {}",
+            res_partial.ks_p
+        );
+
+        // Shifting the simulation curve must still reject on the overlapping subset.
+        let sim_y_partial_shifted: Vec<f64> = sim_y_partial.iter().map(|&y| y + 2.0).collect();
+        let res_partial_shifted =
+            crossmatch_observations(&sim_x_partial, &sim_y_partial_shifted, &obs_partial, false);
+        assert!(
+            res_partial_shifted.ks_d > 0.9,
+            "Expected shifted partial-overlap ks_d > 0.9, got {}",
+            res_partial_shifted.ks_d
+        );
+        assert!(
+            res_partial_shifted.ks_p < 0.05,
+            "Expected shifted partial-overlap ks_p < 0.05, got {}",
+            res_partial_shifted.ks_p
+        );
+
+        // 3. Empty domains: empty sim, empty obs, and both empty all return (0.0, 1.0).
+        let res_empty_sim = crossmatch_observations(&[], &[], &obs_partial, false);
+        assert_eq!(res_empty_sim.ks_d, 0.0);
+        assert_eq!(res_empty_sim.ks_p, 1.0);
+
+        let res_empty_obs = crossmatch_observations(&sim_x_partial, &sim_y_partial, &[], false);
+        assert_eq!(res_empty_obs.ks_d, 0.0);
+        assert_eq!(res_empty_obs.ks_p, 1.0);
+
+        let res_both_empty = crossmatch_observations(&[], &[], &[], false);
+        assert_eq!(res_both_empty.ks_d, 0.0);
+        assert_eq!(res_both_empty.ks_p, 1.0);
+    }
+
+    #[test]
+    fn two_sample_ks_preserves_small_magnitude_distributions() {
+        let a = [
+            1.00e-18, 1.05e-18, 1.10e-18, 1.15e-18, 1.20e-18, 1.25e-18, 1.30e-18, 1.35e-18,
+        ];
+        let b = [
+            2.00e-18, 2.05e-18, 2.10e-18, 2.15e-18, 2.20e-18, 2.25e-18, 2.30e-18, 2.35e-18,
+        ];
+        let (d, p) = two_sample_ks(&a, &b);
+        assert!(
+            (d - 1.0).abs() < 1e-12,
+            "Expected D = 1.0 for disjoint ~1e-18 vs ~2e-18 samples, got {d}"
+        );
+        assert!(
+            p < 0.01,
+            "Expected small p-value for disjoint ~1e-18 vs ~2e-18 samples, got {p}"
+        );
+
+        // Identical all-zero samples (sample_scale == 0.0) must still cleanly return (0.0, 1.0).
+        let zeros = [0.0, 0.0, 0.0, 0.0];
+        let (d_zero, p_zero) = two_sample_ks(&zeros, &zeros);
+        assert_eq!(d_zero, 0.0);
+        assert_eq!(p_zero, 1.0);
     }
 }

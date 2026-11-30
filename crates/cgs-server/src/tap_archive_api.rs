@@ -873,6 +873,7 @@ pub async fn archive_ingest_handler(
         x_label: "rho / R200".to_string(),
         y_label: format!("log10 N({ion_tag})"),
         x_unit: "R200".to_string(),
+        x_alt_unit: Some("kpc".to_string()),
         y_unit: "cm^-2".to_string(),
         ions: vec![ion_tag],
         sub_samples: vec![provider.short_name.clone()],

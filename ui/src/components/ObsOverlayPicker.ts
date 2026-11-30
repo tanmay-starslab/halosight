@@ -1125,6 +1125,21 @@ export function drawObsPoints(
   return hits;
 }
 
+export function resolveObsXAltUnit(survey: Pick<ObsSurvey, 'domain' | 'x_alt_unit'>): string {
+  const explicit = survey.x_alt_unit?.trim();
+  if (explicit) return explicit;
+  switch (survey.domain) {
+    case 'icm_profile':
+      return 'R_200c';
+    case 'sz_scaling':
+      return 'log10 M_200c';
+    case 'cgm_radial':
+    case 'cgm_covering':
+    default:
+      return 'kpc';
+  }
+}
+
 export function formatObsPointTooltip(hit: ObsScreenHit): string {
   const { pt, survey } = hit;
   const limPrefix =
@@ -1138,9 +1153,11 @@ export function formatObsPointTooltip(hit: ObsScreenHit): string {
   const nameTag = pt.label ? `${pt.label} | ` : '';
   const subTag = pt.sub_sample && pt.sub_sample !== 'All' ? ` [${pt.sub_sample}]` : '';
   const ionTag = pt.ion ? `${pt.ion} ` : '';
+  const xAltUnit = resolveObsXAltUnit(survey);
+  const xAltDigits = xAltUnit.toLowerCase() === 'kpc' ? 1 : 2;
   const xAltStr =
     typeof pt.x_alt === 'number' && Number.isFinite(pt.x_alt)
-      ? ` (${pt.x_alt.toFixed(1)} kpc)`
+      ? ` (${pt.x_alt.toFixed(xAltDigits)}${xAltUnit ? ` ${xAltUnit}` : ''})`
       : '';
   const yFmt = Math.abs(pt.y) >= 1e-2 && Math.abs(pt.y) < 1e4 ? pt.y.toFixed(2) : pt.y.toExponential(2);
   return `${survey.short_label}${subTag}\n${nameTag}x = ${pt.x.toFixed(2)} ${survey.x_unit}${xAltStr} | ${ionTag}${limPrefix}${yFmt}${errStr}\n${survey.citation}`;
