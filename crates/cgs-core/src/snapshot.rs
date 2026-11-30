@@ -97,6 +97,16 @@ impl SimFormat {
             Self::Enzo => 10,
         }
     }
+
+    /// Whether this simulation format can carry Springel & Hernquist (2003) effective
+    /// equation of state (eEOS) star-forming gas cells.
+    ///
+    /// Grid and AMR codes (`Ramses`, `Enzo`, `AthenaPP`) evolve dense gas directly on a
+    /// mesh without the SPH/AREPO sub-grid eEOS, so clamping dense cells would falsely
+    /// cool physically hot, feedback-heated gas.
+    pub const fn uses_eeos(self) -> bool {
+        !matches!(self, Self::Ramses | Self::AthenaPP | Self::Enzo)
+    }
 }
 
 fn default_xhat() -> [f64; 3] {
@@ -448,7 +458,15 @@ impl GasSnapshot {
     /// SFR, a cell is star-forming if `SFR > 0` and `n_H >= 0.085 cm^-3` (see
     /// [`EEOS_SF_NH_FLOOR_CM3`]); without it, if `n_H >= 0.10 cm^-3`. Non-star-forming gas keeps
     /// its simulated temperature whatever its neutral fraction.
+    ///
+    /// Grid/AMR formats (`Ramses`, `Enzo`, `AthenaPP`) skip the clamp completely and report zero
+    /// reconstructed cells so physically hot dense gas is never artificially cooled.
     pub fn apply_eeos_cold_phase(&mut self) -> usize {
+        if !self.meta.format.uses_eeos() {
+            self.meta.eeos_reconstructed_cells = 0;
+            self.meta.eeos_cold_fraction = 0.0;
+            return 0;
+        }
         let has_sfr = self.has_sfr();
         let mut count = 0usize;
         for i in 0..self.len() {
@@ -475,7 +493,8 @@ impl GasSnapshot {
     }
 
     /// Load a snapshot from disk by inspecting its extension (`.cgs-snap`, `.bin`, `.npz`, `.hdf5`, `.h5`).
-    /// Automatically applies Springel & Hernquist (2003) eEOS cold-phase reconstruction.
+    /// Automatically applies Springel & Hernquist (2003) eEOS cold-phase reconstruction for
+    /// SPH/AREPO formats (skipping grid/AMR codes such as RAMSES, Enzo, and Athena++).
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SnapshotError> {
         let path = path.as_ref();
         let ext = path
@@ -1960,6 +1979,73 @@ mod tests {
         snap.temp_k[4] = 1.65e4;
         assert_eq!(snap.apply_eeos_cold_phase(), 2);
         assert_eq!(snap.temp_k, [1.5e4, EEOS_TCOLD_K, EEOS_TCOLD_K, 2.0e6, 1.65e4]);
+    }
+
+    #[test]
+    fn test_eeos_cold_phase_skips_grid_and_amr_formats() {
+        for fmt in [
+            SimFormat::ArepoTng,
+            SimFormat::Gadget4,
+            SimFormat::GizmoFire,
+            SimFormat::Simba,
+            SimFormat::Eagle,
+            SimFormat::CgsBinary,
+            SimFormat::NumpyNpz,
+            SimFormat::Synthetic,
+        ] {
+            assert!(fmt.uses_eeos(), "{fmt:?} should allow eEOS");
+        }
+        for fmt in [SimFormat::Ramses, SimFormat::Enzo, SimFormat::AthenaPP] {
+            assert!(!fmt.uses_eeos(), "{fmt:?} must skip eEOS");
+        }
+
+        // Direct apply_eeos_cold_phase() and load_from_path() on grid/AMR formats must preserve
+        // hot dense cells untouched (both with and without SFR).
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_eeos_format_gate_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (fmt, expect_clamp) in [
+            (SimFormat::Ramses, false),
+            (SimFormat::Enzo, false),
+            (SimFormat::AthenaPP, false),
+            (SimFormat::ArepoTng, true),
+            (SimFormat::GizmoFire, true),
+            (SimFormat::Eagle, true),
+        ] {
+            let mut snap = GasSnapshot::generate_synthetic_cgm(4, 17);
+            snap.meta.format = fmt;
+            snap.nh_cm3.copy_from_slice(&[1.5, 0.5, 1e-3, 1e-4]);
+            snap.temp_k.copy_from_slice(&[3.5e6, 2.0e5, 1.5e4, 1.0e6]);
+            snap.sfr_msun_yr.copy_from_slice(&[0.05, 0.0, 0.0, 0.0]);
+
+            // Persist before clamping and reload via GasSnapshot::load_from_path
+            let path = dir.join(format!("snap_{fmt:?}.cgs-snap"));
+            let bytes = snap.to_cgs1_bytes().unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let loaded = GasSnapshot::load_from_path(&path).unwrap();
+
+            let clamped_direct = snap.apply_eeos_cold_phase();
+            if expect_clamp {
+                assert_eq!(clamped_direct, 1, "{fmt:?}");
+                assert_eq!(snap.temp_k[0], EEOS_TCOLD_K, "{fmt:?}");
+                assert_eq!(snap.temp_k[1], 2.0e5, "{fmt:?} non-SF dense cell untouched");
+                assert_eq!(loaded.meta.eeos_reconstructed_cells, 1, "{fmt:?}");
+                assert_eq!(loaded.temp_k[0], EEOS_TCOLD_K, "{fmt:?}");
+                assert_eq!(loaded.temp_k[1], 2.0e5, "{fmt:?}");
+            } else {
+                assert_eq!(clamped_direct, 0, "{fmt:?}");
+                assert_eq!(snap.meta.eeos_reconstructed_cells, 0, "{fmt:?}");
+                assert_eq!(snap.meta.eeos_cold_fraction, 0.0, "{fmt:?}");
+                assert_eq!(snap.temp_k[0], 3.5e6, "{fmt:?} hot dense cell untouched");
+                assert_eq!(loaded.meta.eeos_reconstructed_cells, 0, "{fmt:?}");
+                assert_eq!(loaded.meta.eeos_cold_fraction, 0.0, "{fmt:?}");
+                assert_eq!(loaded.temp_k[0], 3.5e6, "{fmt:?} load_from_path untouched");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

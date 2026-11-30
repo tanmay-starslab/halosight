@@ -18,6 +18,7 @@ use cgs_core::columnar_ipc::{
     columnar_from_gas_snapshot, encode_columnar_stream, inspect_columnar_bytes,
     is_columnar_ipc_bytes,
 };
+use cgs_core::io::multifile::apply_eeos_unless_grid_code;
 use cgs_core::snapshot::{GasSnapshot, SnapshotMeta};
 use cgs_core::universal_import::{
     convert_to_gas_snapshot, import_formats_catalog, inspect_parsed_dataset,
@@ -209,7 +210,7 @@ pub async fn import_load_handler(
 
         let (mut snapshot, diagnostics) =
             convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
-        snapshot.apply_eeos_cold_phase();
+        apply_eeos_unless_grid_code(&mut snapshot);
 
         let open_resp = state_clone.load_snapshot_blocking(snapshot, source.clone());
         let snapshot_version = state_clone.current_snapshot_version();
@@ -619,5 +620,37 @@ mod tests {
             .unwrap();
         let resp_bad = app.oneshot(req_bad).await.unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_universal_import_load_skips_eeos_for_amr_demos() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-issue343-amr-eeos-test"),
+        );
+        let app = build_router(state.clone());
+
+        for demo_id in ["ramses_disk", "enzo_filament"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/import/load")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"demo_id":"{demo_id}"}}"#)))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "load failed for {demo_id}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                json["meta"]["eeos_reconstructed_cells"].as_u64(),
+                Some(0),
+                "{demo_id} AMR demo must not apply eEOS clamp"
+            );
+            assert_eq!(
+                json["meta"]["eeos_cold_fraction"].as_f64(),
+                Some(0.0),
+                "{demo_id} AMR demo must have zero eEOS cold fraction"
+            );
+        }
     }
 }
