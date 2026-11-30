@@ -1157,6 +1157,41 @@ function bootstrap(): void {
       new m.Hdf5Modal({
         onOpenScalingExplorer: (mode) => openScalingExplorer(mode),
         onNotify: (msg, sub) => showToast(msg, sub),
+        onLoadSalsaSpectrum: async (event) => {
+          const { salsaSightlinesToHostedEntries } = await import('./lib/tngSpectraClient');
+          if (event.mode === 'spectra_only') {
+            store.patch({ hdf5ModalOpen: false, layoutMode: 'spectra' });
+            spectra.loadExternalSalsaSpectrum(event.payload, { mode: 'spectra_only' });
+            showToast(
+              `Loaded TNG SALSA ${event.payload.sim} ${event.payload.ion}`,
+              `${event.payload.instrument} | Ray #${event.payload.ray_index ?? '?'}`,
+            );
+          } else {
+            const entries = salsaSightlinesToHostedEntries(event.sightlines, {
+              sim: event.payload.sim,
+              config: event.payload.config,
+              instrument: event.payload.instrument,
+              ion: event.payload.ion,
+            });
+            const activeId =
+              event.payload.ray_index !== null && event.payload.ray_index !== undefined
+                ? `salsa_r${event.payload.ray_index}`
+                : entries[0]?.id ?? null;
+            if (entries.length > 0) {
+              viewport.setSalsaSightlines(entries, activeId);
+            }
+            spectra.loadExternalSalsaSpectrum(event.payload, {
+              mode: 'cutout_and_spectra',
+              sightlines: event.sightlines,
+            });
+            showToast(
+              `Pinned TNG SALSA Reference (${event.payload.ion})`,
+              entries.length > 0
+                ? `${entries.length} rays overlaid in 3D | Ray #${event.payload.ray_index ?? '?'}`
+                : `${event.payload.instrument} | Ray #${event.payload.ray_index ?? '?'}`,
+            );
+          }
+        },
       }),
     {
       ...lazyModalBase,

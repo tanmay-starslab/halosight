@@ -17,6 +17,7 @@ import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
+import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 interface FsEntry {
   name: string;
@@ -939,6 +940,7 @@ function ensureBrowserStyles(): void {
 export interface Hdf5ModalOptions {
   onOpenScalingExplorer?: (mode?: 'atlas' | 'supplementary') => void;
   onNotify?: (message: string, sub?: string) => void;
+  onLoadSalsaSpectrum?: (event: TngLoadedSalsaEvent) => Promise<void> | void;
 }
 
 export class Hdf5Modal {
@@ -1321,6 +1323,11 @@ export class Hdf5Modal {
     this.localPanelEl = this.el.querySelector('[data-sim-panel="local"]')!;
     this.tngTab = new TngApiTab({
       onOpenCutout: (payload) => this.openTngCutout(payload),
+      onLoadSalsaSpectrum: async (event) => {
+        if (this.opts.onLoadSalsaSpectrum) {
+          await this.opts.onLoadSalsaSpectrum(event);
+        }
+      },
     });
     const tngHost = this.el.querySelector('[data-slot="tng-tab-host"]');
     tngHost?.replaceWith(this.tngTab.el);
