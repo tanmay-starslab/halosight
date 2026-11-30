@@ -1,8 +1,8 @@
-//! `POST /api/maps/render` and `POST /api/maps/fits`: general temet-style field maps
-//! (any field, any weight; column, weighted, slice, max/min IP; face-on, edge-on, axis views).
+//! `POST /api/maps/render`, `POST /api/maps/fits`, and `POST /api/maps/panel-grid`:
+//! general temet-style field maps, stellar light g/r/i composites, and synchronized multi-panel grids.
 
 use crate::xray_maps_api::{resolve_camera, resolve_target_snapshot};
-use crate::AppState;
+use crate::{AppState, LoadedSnapshot};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -10,10 +10,12 @@ use axum::{
     Json,
 };
 use cgs_core::maps::{
-    export_field_map_fits, render_field_map, FieldMap, MapField, MapMethod, MapRequest, MapWeight,
-    MAX_MAP_PIX,
+    export_field_map_fits, render_field_map, render_panel_grid, resolve_half_extent_kpc, FieldMap,
+    MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
+    MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
 pub struct MapRenderRequest {
@@ -25,11 +27,14 @@ pub struct MapRenderRequest {
     pub method: Option<String>,
     #[serde(default)]
     pub view: Option<String>,
+    /// Halo-centric full box width in units of `R_200c` / `meta.rvir_kpc` (`0.05..=20.0`).
+    #[serde(default)]
+    pub box_rvir: Option<f64>,
     /// Full image width in units of the snapshot virial radius (default 2).
     #[serde(default)]
     pub width_rvir: Option<f64>,
-    /// Explicit half-width [kpc]; overrides `width_rvir`.
-    #[serde(default)]
+    /// Explicit half-width [kpc]; overrides `width_rvir` when `box_rvir` is unset.
+    #[serde(default, alias = "half_width_kpc")]
     pub half_extent_kpc: Option<f64>,
     /// LOS depth (or slice thickness) in units of the image width.
     #[serde(default)]
@@ -61,6 +66,22 @@ fn bad_request(msg: String) -> Box<Response> {
     )
 }
 
+fn pick_snapshot(
+    state: &AppState,
+    demo_scale: Option<&str>,
+    scale: Option<&str>,
+) -> Arc<LoadedSnapshot> {
+    let active = state.loaded.read().ok().and_then(|g| g.clone());
+    match (demo_scale, active) {
+        (None, Some(active)) => active,
+        (Some(demo), _) => resolve_target_snapshot(state, Some(demo)).0,
+        (None, None) => {
+            let icm = scale.is_some_and(|s| s.eq_ignore_ascii_case("icm"));
+            resolve_target_snapshot(state, Some(if icm { "icm" } else { "cgm" })).0
+        }
+    }
+}
+
 async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box<Response>> {
     let field_name = req.field.as_deref().unwrap_or("nH");
     let field = MapField::from_name(field_name)
@@ -68,35 +89,33 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     let weight_name = req.weight.as_deref().unwrap_or("mass");
     let weight = MapWeight::from_name(weight_name)
         .ok_or_else(|| bad_request(format!("Unsupported map weight '{weight_name}'")))?;
+    if let Some(b) = req.box_rvir {
+        if !(b.is_finite() && (MIN_BOX_RVIR..=MAX_BOX_RVIR).contains(&b)) {
+            return Err(bad_request(format!(
+                "box_rvir must be in [{MIN_BOX_RVIR}, {MAX_BOX_RVIR}]"
+            )));
+        }
+    }
     let width_rvir = req.width_rvir.unwrap_or(2.0);
     let depth_fac = req.depth_fac.filter(|d| d.is_finite() && *d > 0.0);
     if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
         return Err(bad_request("width_rvir must be in [0.01, 20]".to_string()));
     }
     let method_name = req.method.as_deref().unwrap_or("column");
-    let active = state.loaded.read().ok().and_then(|g| g.clone());
-    let loaded = match (req.demo_scale.as_deref(), active) {
-        (None, Some(active)) => active,
-        (Some(demo), _) => resolve_target_snapshot(state, Some(demo)).0,
-        (None, None) => {
-            let icm = req
-                .scale
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("icm"));
-            resolve_target_snapshot(state, Some(if icm { "icm" } else { "cgm" })).0
-        }
-    };
+    let loaded = pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref());
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
-    let half = req
+    let fallback_half = req
         .half_extent_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
         .unwrap_or(0.5 * width_rvir * snap_rvir.max(1.0));
+    let half = resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir)
+        .map_err(bad_request)?;
     let depth_kpc = depth_fac.map(|f| f * 2.0 * half);
     // Slices default to 10% of the image width.
     let method = MapMethod::from_name(method_name, Some(depth_kpc.unwrap_or(0.2 * half)))
         .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
     let n_pix = req.n_pix.unwrap_or(256).clamp(16, MAX_MAP_PIX);
-    let (view, right, up, los) = (req.view, req.right, req.up, req.los);
+    let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
 
     let res = tokio::task::spawn_blocking(move || {
         let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
@@ -106,6 +125,7 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             method,
             camera,
             half_extent_kpc: half,
+            box_rvir,
             depth_kpc,
             n_pix,
         };
@@ -165,6 +185,194 @@ pub async fn maps_fits_handler(
         headers.insert(header::CONTENT_DISPOSITION, val);
     }
     (StatusCode::OK, headers, bytes).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum PanelSpecInput {
+    Name(String),
+    Detailed(PanelSpecDetailed),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PanelSpecDetailed {
+    pub field: String,
+    #[serde(default)]
+    pub weight: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub dust_screen: Option<bool>,
+    #[serde(default)]
+    pub asinh_q: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<f64>,
+    #[serde(default)]
+    pub minimum: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PanelGridApiRequest {
+    pub panels: Vec<PanelSpecInput>,
+    #[serde(default, alias = "n_pix")]
+    pub resolution: Option<usize>,
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Halo-centric full box width in units of `R_200c` / `meta.rvir_kpc` (`0.05..=20.0`).
+    #[serde(default)]
+    pub box_rvir: Option<f64>,
+    #[serde(default)]
+    pub width_rvir: Option<f64>,
+    #[serde(default, alias = "half_width_kpc")]
+    pub half_extent_kpc: Option<f64>,
+    #[serde(default)]
+    pub depth_fac: Option<f64>,
+    #[serde(default)]
+    pub dust_screen: Option<bool>,
+    #[serde(default)]
+    pub asinh_q: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<f64>,
+    #[serde(default)]
+    pub minimum: Option<f64>,
+    #[serde(default)]
+    pub demo_scale: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub right: Option<[f64; 3]>,
+    #[serde(default)]
+    pub up: Option<[f64; 3]>,
+    #[serde(default)]
+    pub los: Option<[f64; 3]>,
+}
+
+fn is_stars_gri_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().replace('-', "_").as_str(),
+        "stars_gri" | "stars" | "gri"
+    )
+}
+
+/// `POST /api/maps/panel-grid` renders up to 6 synchronized panels in parallel via Rayon
+/// sharing identical camera, halo-centric `box_rvir`/`half_extent_kpc`, and orientation.
+pub async fn maps_panel_grid_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PanelGridApiRequest>,
+) -> Response {
+    if req.panels.is_empty() || req.panels.len() > MAX_PANEL_GRID_PANELS {
+        return *bad_request(format!(
+            "panels must contain 1..={MAX_PANEL_GRID_PANELS} entries, got {}",
+            req.panels.len()
+        ));
+    }
+    let resolution = req.resolution.unwrap_or(256);
+    if !(16..=MAX_MAP_PIX).contains(&resolution) {
+        return *bad_request(format!(
+            "resolution must be in [16, {MAX_MAP_PIX}], got {resolution}"
+        ));
+    }
+    if let Some(b) = req.box_rvir {
+        if !(b.is_finite() && (MIN_BOX_RVIR..=MAX_BOX_RVIR).contains(&b)) {
+            return *bad_request(format!(
+                "box_rvir must be in [{MIN_BOX_RVIR}, {MAX_BOX_RVIR}]"
+            ));
+        }
+    }
+    let width_rvir = req.width_rvir.unwrap_or(2.0);
+    if !(width_rvir.is_finite() && (0.01..=20.0).contains(&width_rvir)) {
+        return *bad_request("width_rvir must be in [0.01, 20]".to_string());
+    }
+
+    let loaded = pick_snapshot(&state, req.demo_scale.as_deref(), req.scale.as_deref());
+    let snap_rvir = loaded.snapshot.meta.rvir_kpc;
+    let fallback_half = req
+        .half_extent_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(0.5 * width_rvir * snap_rvir.max(1.0));
+    let half = match resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir) {
+        Ok(h) => h,
+        Err(msg) => return *bad_request(msg),
+    };
+    let depth_fac = req.depth_fac.filter(|d| d.is_finite() && *d > 0.0);
+    let depth_kpc = depth_fac.map(|f| f * 2.0 * half);
+    let default_slice = depth_kpc.unwrap_or(0.2 * half);
+    let default_dust = req.dust_screen.unwrap_or(false);
+    let default_q = req.asinh_q.unwrap_or(8.0);
+    let default_stretch = req.stretch.unwrap_or(0.0);
+    let default_min = req.minimum.unwrap_or(0.0);
+
+    let mut parsed_panels = Vec::with_capacity(req.panels.len());
+    for entry in req.panels {
+        let (field_name, weight_opt, method_opt, dust_opt, q_opt, stretch_opt, min_opt) =
+            match entry {
+                PanelSpecInput::Name(name) => (name, None, None, None, None, None, None),
+                PanelSpecInput::Detailed(d) => (
+                    d.field,
+                    d.weight,
+                    d.method,
+                    d.dust_screen,
+                    d.asinh_q,
+                    d.stretch,
+                    d.minimum,
+                ),
+            };
+        if is_stars_gri_name(&field_name) {
+            parsed_panels.push(PanelKind::StarsGri {
+                dust_screen: dust_opt.unwrap_or(default_dust),
+                asinh_q: q_opt.unwrap_or(default_q),
+                stretch: stretch_opt.unwrap_or(default_stretch),
+                minimum: min_opt.unwrap_or(default_min),
+            });
+        } else {
+            let field = match MapField::from_name(&field_name) {
+                Some(f) => f,
+                None => return *bad_request(format!("Unsupported panel field '{field_name}'")),
+            };
+            let weight_name = weight_opt.as_deref().unwrap_or("mass");
+            let weight = match MapWeight::from_name(weight_name) {
+                Some(w) => w,
+                None => return *bad_request(format!("Unsupported map weight '{weight_name}'")),
+            };
+            let method = match method_opt.as_deref() {
+                Some(m) => match MapMethod::from_name(m, Some(default_slice)) {
+                    Some(parsed) => parsed,
+                    None => return *bad_request(format!("Unsupported map method '{m}'")),
+                },
+                None => field.default_method(),
+            };
+            parsed_panels.push(PanelKind::Field {
+                field,
+                weight,
+                method,
+            });
+        }
+    }
+
+    let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
+    let res = tokio::task::spawn_blocking(move || {
+        let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
+        let grid_req = PanelGridRequest {
+            panels: parsed_panels,
+            camera,
+            half_extent_kpc: half,
+            box_rvir,
+            depth_kpc,
+            resolution,
+        };
+        render_panel_grid(&loaded.snapshot, &grid_req)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(grid)) => Json(grid).into_response(),
+        Ok(Err(msg)) => *bad_request(msg),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Panel grid task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -263,5 +471,134 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes.len() % 2880, 0);
         assert!(bytes.starts_with(b"SIMPLE"));
+    }
+
+    #[tokio::test]
+    async fn render_supports_box_rvir_and_rejects_out_of_bounds() {
+        let (status, bytes) = post(
+            "/api/maps/render",
+            serde_json::json!({
+                "field": "nH", "box_rvir": 1.5, "n_pix": 32, "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let rvir = json["rvir_kpc"].as_f64().unwrap();
+        let half = json["half_extent_kpc"].as_f64().unwrap();
+        assert!((half - 0.5 * 1.5 * rvir).abs() < 1e-6, "{half} vs {rvir}");
+
+        let (status_lo, _) = post(
+            "/api/maps/render",
+            serde_json::json!({ "field": "nH", "box_rvir": 0.01, "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status_lo, StatusCode::BAD_REQUEST);
+
+        let (status_hi, _) = post(
+            "/api/maps/render",
+            serde_json::json!({ "field": "nH", "box_rvir": 25.0, "demo_scale": "cgm" }),
+        )
+        .await;
+        assert_eq!(status_hi, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn panel_grid_renders_six_synchronized_panels() {
+        let (status, bytes) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nh", "temperature", "metallicity", "xray_sb", "compton_y", "stars_gri"],
+                "resolution": 32,
+                "box_rvir": 2.0,
+                "view": "edge",
+                "dust_screen": true,
+                "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["width"], 32);
+        assert_eq!(json["height"], 32);
+        assert_eq!(json["view"], "edge");
+        let rvir = json["rvir_kpc"].as_f64().unwrap();
+        let half = json["half_extent_kpc"].as_f64().unwrap();
+        assert!((half - rvir).abs() < 1e-6, "{half} vs {rvir}");
+
+        let panels = json["panels"].as_array().unwrap();
+        assert_eq!(panels.len(), 6);
+        assert_eq!(panels[0]["kind"], "field");
+        assert_eq!(panels[0]["field"], "nH");
+        assert_eq!(panels[3]["kind"], "field");
+        assert_eq!(panels[3]["field"], "xray_sb");
+        assert_eq!(panels[4]["kind"], "field");
+        assert_eq!(panels[4]["field"], "ComptonY");
+        assert_eq!(panels[5]["kind"], "stellar_composite");
+        assert_eq!(panels[5]["rgba8"].as_array().unwrap().len(), 32 * 32 * 4);
+    }
+
+    #[tokio::test]
+    async fn panel_grid_rejects_invalid_panel_count_resolution_and_box_rvir() {
+        // panels.len() > 6
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nh", "temperature", "metallicity", "xray_sb", "compton_y", "stars_gri", "Pth"],
+                "resolution": 32,
+                "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // panels.len() == 0
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": [],
+                "resolution": 32,
+                "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // resolution > 512
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nh", "temperature"],
+                "resolution": 513,
+                "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // invalid box_rvir (too small and too large)
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nh"],
+                "resolution": 32,
+                "box_rvir": 0.01,
+                "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = post(
+            "/api/maps/panel-grid",
+            serde_json::json!({
+                "panels": ["nh"],
+                "resolution": 32,
+                "box_rvir": 21.0,
+                "demo_scale": "cgm"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
