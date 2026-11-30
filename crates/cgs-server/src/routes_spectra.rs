@@ -1394,7 +1394,8 @@ pub(crate) async fn ray_bundle_handler(
             depth_end_frac: 1.0,
         })
         .normalized();
-    let cfg = req.synthesis.unwrap_or_default();
+    let mut cfg = req.synthesis.unwrap_or_default();
+    cfg.num_pixels = cfg.num_pixels.min(MAX_NUM_PIXELS);
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
@@ -1500,8 +1501,8 @@ pub struct SpectrumPostRequest {
     pub attribution: Option<AttributionRequest>,
 }
 
-/// Upper bound on `synthesis.num_pixels` for spectrum requests (GET and POST).
-const MAX_NUM_PIXELS: usize = 4096;
+/// Upper bound on a request's `synthesis.num_pixels` (spectrum, ray cast, ray bundle, Trident load).
+pub(crate) const MAX_NUM_PIXELS: usize = 4096;
 
 /// Which ion and velocity window to trace back to ray cells.
 #[derive(Debug, Clone, Deserialize)]

@@ -6,6 +6,7 @@
 //! - `POST /api/volume/push-raw`: Push arbitrary NumPy 3D float32 volume from Python/Jupyter into the active session.
 
 use crate::{attach_kinematics, resolve_python_executable, AppState, IonSpectrumWithKinematics};
+use crate::routes_spectra::MAX_NUM_PIXELS;
 use axum::{
     extract::State,
     http::StatusCode,
@@ -171,8 +172,9 @@ pub struct TridentLoadResponse {
 
 /// `POST /api/trident/load-lightray`
 pub async fn trident_load_lightray_handler(
-    Json(req): Json<TridentLoadRequest>,
+    Json(mut req): Json<TridentLoadRequest>,
 ) -> Response {
+    req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
     let model = match req
         .model
         .as_deref()
