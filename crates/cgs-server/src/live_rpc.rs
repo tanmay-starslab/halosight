@@ -31,8 +31,8 @@ use cgs_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc, RwLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
 };
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -353,13 +353,62 @@ impl Drop for ClientGuard {
     }
 }
 
+/// Per-connection live projection stream synchronization state.
+///
+/// Separates the internal monotonic server generation (`latest_gen`) from the client-echoed
+/// `seq` (`latest_client_seq`) and uses a dedicated `cancelled` flag so client `seq == u64::MAX`
+/// can never collide with disconnect cancellation or overflow `fetch_add`.
+struct LiveStreamControl {
+    latest_gen: AtomicU64,
+    latest_client_seq: AtomicU64,
+    has_client_seq: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl LiveStreamControl {
+    fn new() -> Self {
+        Self {
+            latest_gen: AtomicU64::new(0),
+            latest_client_seq: AtomicU64::new(0),
+            has_client_seq: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn is_superseded(&self, my_gen: u64) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.latest_gen.load(Ordering::Acquire) > my_gen
+    }
+
+    fn current_seq_for_error(&self) -> u64 {
+        if self.has_client_seq.load(Ordering::Acquire) {
+            self.latest_client_seq.load(Ordering::Acquire)
+        } else {
+            self.latest_gen.load(Ordering::Acquire)
+        }
+    }
+}
+
+struct ActiveLiveRender {
+    generation: u64,
+    id: serde_json::Value,
+    seq: u64,
+    is_notification: bool,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 struct StreamCancelGuard {
-    latest_seq: Arc<AtomicU64>,
+    control: Arc<LiveStreamControl>,
+    active_handle: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
 impl Drop for StreamCancelGuard {
     fn drop(&mut self) {
-        self.latest_seq.store(u64::MAX, Ordering::Release);
+        self.control.cancelled.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.active_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -370,13 +419,15 @@ async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
     };
 
     let mut rx = state.live_rpc.subscribe();
-    let latest_seq = Arc::new(AtomicU64::new(0));
+    let control = Arc::new(LiveStreamControl::new());
+    let active_handle_slot: Arc<Mutex<Option<tokio::task::AbortHandle>>> =
+        Arc::new(Mutex::new(None));
     let _cancel_guard = StreamCancelGuard {
-        latest_seq: Arc::clone(&latest_seq),
+        control: Arc::clone(&control),
+        active_handle: Arc::clone(&active_handle_slot),
     };
-    let (render_tx, mut render_rx) = mpsc::unbounded_channel::<Option<String>>();
-    let mut render_in_flight = false;
-    let mut pending_render: Option<PendingLiveProjection> = None;
+    let (render_tx, mut render_rx) = mpsc::unbounded_channel::<(u64, Option<String>)>();
+    let mut active_render: Option<ActiveLiveRender> = None;
 
     // Send initial hello / state snapshot notification upon connect
     let initial = state.live_rpc.snapshot_state();
@@ -399,32 +450,46 @@ async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Some(rpc_req) = try_parse_live_projection_rpc(text.as_str()) {
-                            match validate_live_projection_job(&state, rpc_req, &latest_seq) {
+                            match validate_live_projection_job(&state, rpc_req, &control) {
                                 Ok(job) => {
-                                    if let Some(displaced) = pending_render.replace(job) {
-                                        if !displaced.is_notification {
-                                            let cur = latest_seq.load(Ordering::Acquire);
+                                    // Latest-wins: immediately abort any in-flight/parked render
+                                    // and notify its caller with Superseded (-32001).
+                                    if let Some(prev) = active_render.take() {
+                                        prev.handle.abort();
+                                        if let Ok(mut slot) = active_handle_slot.lock() {
+                                            slot.take();
+                                        }
+                                        if !prev.is_notification {
                                             let msg = rpc_superseded_seq(
-                                                displaced.id,
-                                                displaced.seq,
-                                                cur,
+                                                prev.id,
+                                                prev.seq,
+                                                job.seq,
                                             );
                                             if socket.send(Message::Text(msg.into())).await.is_err() {
                                                 break;
                                             }
                                         }
                                     }
-                                    if !render_in_flight {
-                                        if let Some(next) = pending_render.take() {
-                                            render_in_flight = true;
-                                            spawn_live_projection_job(
-                                                state.clone(),
-                                                next,
-                                                Arc::clone(&latest_seq),
-                                                render_tx.clone(),
-                                            );
-                                        }
+                                    let job_gen = job.generation;
+                                    let job_id = job.id.clone();
+                                    let job_seq = job.seq;
+                                    let job_is_notif = job.is_notification;
+                                    let handle = spawn_live_projection_job(
+                                        state.clone(),
+                                        job,
+                                        Arc::clone(&control),
+                                        render_tx.clone(),
+                                    );
+                                    if let Ok(mut slot) = active_handle_slot.lock() {
+                                        *slot = Some(handle.abort_handle());
                                     }
+                                    active_render = Some(ActiveLiveRender {
+                                        generation: job_gen,
+                                        id: job_id,
+                                        seq: job_seq,
+                                        is_notification: job_is_notif,
+                                        handle,
+                                    });
                                 }
                                 Err(Some(err_reply)) => {
                                     if socket.send(Message::Text(err_reply.into())).await.is_err() {
@@ -453,21 +518,17 @@ async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
                 }
             }
             render_done = render_rx.recv() => {
-                if let Some(maybe_reply) = render_done {
-                    if let Some(reply_str) = maybe_reply {
-                        if socket.send(Message::Text(reply_str.into())).await.is_err() {
-                            break;
+                if let Some((done_gen, maybe_reply)) = render_done {
+                    if active_render.as_ref().is_some_and(|a| a.generation == done_gen) {
+                        active_render = None;
+                        if let Ok(mut slot) = active_handle_slot.lock() {
+                            slot.take();
                         }
-                    }
-                    if let Some(next) = pending_render.take() {
-                        spawn_live_projection_job(
-                            state.clone(),
-                            next,
-                            Arc::clone(&latest_seq),
-                            render_tx.clone(),
-                        );
-                    } else {
-                        render_in_flight = false;
+                        if let Some(reply_str) = maybe_reply {
+                            if socket.send(Message::Text(reply_str.into())).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1140,16 +1201,16 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
         }
 
         "stream_projection" | "render_live_frame" => {
-            let dummy_seq = Arc::new(AtomicU64::new(0));
+            let control = Arc::new(LiveStreamControl::new());
             let rpc_req = JsonRpcRequest {
                 jsonrpc: Some("2.0".to_string()),
                 id: if is_notification { None } else { Some(id.clone()) },
                 method: req.method,
                 params: req.params,
             };
-            match validate_live_projection_job(state, rpc_req, &dummy_seq) {
+            match validate_live_projection_job(state, rpc_req, &control) {
                 Ok(job) => {
-                    return execute_live_projection_job(state.clone(), job, dummy_seq).await;
+                    return execute_live_projection_job(state.clone(), job, control).await;
                 }
                 Err(reply) => return reply,
             }
@@ -1243,6 +1304,9 @@ struct StreamProjectionParams {
 struct PendingLiveProjection {
     id: serde_json::Value,
     is_notification: bool,
+    /// Internal monotonic server generation used for supersede/cancellation checks.
+    generation: u64,
+    /// Client-echoed frame sequence ID.
     seq: u64,
     field: MapField,
     weight: MapWeight,
@@ -1301,7 +1365,7 @@ fn try_parse_live_projection_rpc(raw: &str) -> Option<JsonRpcRequest> {
 fn validate_live_projection_job(
     state: &AppState,
     req: JsonRpcRequest,
-    latest_seq: &AtomicU64,
+    control: &LiveStreamControl,
 ) -> Result<PendingLiveProjection, Option<String>> {
     let is_notification = req.id.is_none();
     let id = req.id.unwrap_or(serde_json::Value::Null);
@@ -1491,21 +1555,27 @@ fn validate_live_projection_job(
         ));
     }
 
-    // Sequence guard: reject out-of-order / stale seq before scheduling any work
+    // Sequence guard: reject out-of-order / stale client `seq` before scheduling any work.
+    // Internal `generation` is strictly monotonic and separate from client `seq`, so
+    // `seq == u64::MAX` never collides with cancellation or overflows `fetch_add`.
     let seq = if let Some(req_seq) = params.seq {
-        let prev = latest_seq.load(Ordering::Acquire);
-        if req_seq <= prev {
-            return Err(if is_notification {
-                None
-            } else {
-                Some(rpc_superseded_seq(id, req_seq, prev))
-            });
+        if control.has_client_seq.load(Ordering::Acquire) {
+            let prev = control.latest_client_seq.load(Ordering::Acquire);
+            if req_seq <= prev {
+                return Err(if is_notification {
+                    None
+                } else {
+                    Some(rpc_superseded_seq(id, req_seq, prev))
+                });
+            }
         }
-        latest_seq.store(req_seq, Ordering::Release);
+        control.latest_client_seq.store(req_seq, Ordering::Release);
+        control.has_client_seq.store(true, Ordering::Release);
         req_seq
     } else {
-        latest_seq.fetch_add(1, Ordering::AcqRel) + 1
+        control.latest_gen.load(Ordering::Acquire).saturating_add(1)
     };
+    let generation = control.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
     let has_explicit_basis =
         params.right.is_some() && params.up.is_some() && params.los.is_some();
@@ -1514,6 +1584,7 @@ fn validate_live_projection_job(
     Ok(PendingLiveProjection {
         id,
         is_notification,
+        generation,
         seq,
         field,
         weight,
@@ -1545,35 +1616,40 @@ fn validate_live_projection_job(
 fn spawn_live_projection_job(
     state: AppState,
     job: PendingLiveProjection,
-    latest_seq: Arc<AtomicU64>,
-    reply_tx: mpsc::UnboundedSender<Option<String>>,
-) {
+    control: Arc<LiveStreamControl>,
+    reply_tx: mpsc::UnboundedSender<(u64, Option<String>)>,
+) -> tokio::task::JoinHandle<()> {
+    let generation = job.generation;
     tokio::spawn(async move {
-        let reply = execute_live_projection_job(state, job, latest_seq).await;
-        let _ = reply_tx.send(reply);
-    });
+        let reply = execute_live_projection_job(state, job, control).await;
+        let _ = reply_tx.send((generation, reply));
+    })
 }
 
 async fn execute_live_projection_job(
     state: AppState,
     job: PendingLiveProjection,
-    latest_seq: Arc<AtomicU64>,
+    control: Arc<LiveStreamControl>,
 ) -> Option<String> {
+    let my_gen = job.generation;
     let my_seq = job.seq;
     let id = job.id.clone();
     let is_notification = job.is_notification;
 
-    // Fast pre-semaphore supersede check
-    let cur = latest_seq.load(Ordering::Acquire);
-    if cur > my_seq {
+    // Fast pre-semaphore supersede/cancel check
+    if control.is_superseded(my_gen) {
         return if is_notification {
             None
         } else {
-            Some(rpc_superseded_seq(id, my_seq, cur))
+            Some(rpc_superseded_seq(
+                id,
+                my_seq,
+                control.current_seq_for_error(),
+            ))
         };
     }
 
-    let _permit = match state.live_rpc.render_semaphore.clone().acquire_owned().await {
+    let permit = match state.live_rpc.render_semaphore.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
             return if is_notification {
@@ -1590,12 +1666,15 @@ async fn execute_live_projection_job(
     };
 
     // Re-check after waiting for a concurrency slot
-    let cur = latest_seq.load(Ordering::Acquire);
-    if cur > my_seq {
+    if control.is_superseded(my_gen) {
         return if is_notification {
             None
         } else {
-            Some(rpc_superseded_seq(id, my_seq, cur))
+            Some(rpc_superseded_seq(
+                id,
+                my_seq,
+                control.current_seq_for_error(),
+            ))
         };
     }
 
@@ -1612,10 +1691,11 @@ async fn execute_live_projection_job(
         }
     };
 
-    let latest_for_worker = Arc::clone(&latest_seq);
+    let control_for_worker = Arc::clone(&control);
     let worker_res = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>, String> {
+        let _permit = permit;
         let t0 = Instant::now();
-        if latest_for_worker.load(Ordering::Acquire) > my_seq {
+        if control_for_worker.is_superseded(my_gen) {
             return Ok(None);
         }
 
@@ -1649,7 +1729,7 @@ async fn execute_live_projection_job(
         let map = render_field_map(snap, &map_req)?;
 
         // Drop stale frame before RGBA colorization & base64 encoding
-        if latest_for_worker.load(Ordering::Acquire) > my_seq {
+        if control_for_worker.is_superseded(my_gen) {
             return Ok(None);
         }
 
@@ -1722,17 +1802,21 @@ async fn execute_live_projection_job(
 
     match worker_res {
         Ok(Ok(Some(payload))) => {
-            let cur = latest_seq.load(Ordering::Acquire);
-            if cur > my_seq {
-                Some(rpc_superseded_seq(id, my_seq, cur))
+            if control.is_superseded(my_gen) {
+                Some(rpc_superseded_seq(
+                    id,
+                    my_seq,
+                    control.current_seq_for_error(),
+                ))
             } else {
                 Some(rpc_ok(id, payload))
             }
         }
-        Ok(Ok(None)) => {
-            let cur = latest_seq.load(Ordering::Acquire);
-            Some(rpc_superseded_seq(id, my_seq, cur))
-        }
+        Ok(Ok(None)) => Some(rpc_superseded_seq(
+            id,
+            my_seq,
+            control.current_seq_for_error(),
+        )),
         Ok(Err(msg)) => Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None)),
         Err(e) => Some(rpc_err(
             id,
@@ -2471,5 +2555,126 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ws_live_u64_max_seq_no_overflow_and_disconnect_aborts_parked_render() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join(format!("cgs-thor-maxseq-test-{}", std::process::id())),
+        );
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut ws = TestWsClient::connect(addr, "/ws/live").await;
+        let _hello = ws.recv_json().await;
+
+        // 1. Client sends seq == u64::MAX -> must NOT collide with disconnect cancellation
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "stream_projection",
+                "params": {
+                    "seq": u64::MAX,
+                    "az_deg": 20.0,
+                    "el_deg": 10.0,
+                    "field": "nH",
+                    "resolution": 32,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let resp_max = ws.recv_json().await;
+        assert_eq!(resp_max["id"], 1);
+        assert!(resp_max.get("error").is_none(), "u64::MAX failed: {resp_max}");
+        assert_eq!(resp_max["result"]["seq"].as_u64(), Some(u64::MAX));
+
+        // 2. Follow-up request with omitted seq -> must NOT overflow or false-supersede
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "stream_projection",
+                "params": {
+                    "az_deg": 35.0,
+                    "el_deg": 15.0,
+                    "field": "nH",
+                    "resolution": 32,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        let resp_omitted = ws.recv_json().await;
+        assert_eq!(resp_omitted["id"], 2);
+        assert!(
+            resp_omitted.get("error").is_none(),
+            "omitted seq after u64::MAX failed: {resp_omitted}"
+        );
+        assert_eq!(resp_omitted["result"]["status"], "ok");
+        assert_eq!(resp_omitted["result"]["seq"].as_u64(), Some(2));
+
+        // 3. Saturate all render semaphore permits, send a request (parks on acquire_owned),
+        //    then disconnect the client and verify immediate cleanup & task abort.
+        let held_permits = state
+            .live_rpc
+            .render_semaphore
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_LIVE_RENDERS as u32)
+            .await
+            .unwrap();
+        assert_eq!(state.live_rpc.render_semaphore.available_permits(), 0);
+
+        ws.send_text(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "stream_projection",
+                "params": {
+                    "az_deg": 50.0,
+                    "el_deg": 20.0,
+                    "field": "nH",
+                    "resolution": 64,
+                    "demo_scale": "cgm"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        // Let the server receive the message and park the spawned task on the semaphore
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(state.live_rpc.connected_count(), 1);
+
+        // Disconnect client while render task is parked on semaphore
+        drop(ws);
+
+        // Wait briefly for handle_ws_live to observe EOF, drop StreamCancelGuard, and abort the parked task
+        let mut disconnected = false;
+        for _ in 0..40 {
+            if state.live_rpc.connected_count() == 0 {
+                disconnected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(disconnected, "expected WS handler to exit on disconnect");
+
+        // Releasing held permits should restore all permits immediately (no leaked/running aborted task)
+        drop(held_permits);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            state.live_rpc.render_semaphore.available_permits(),
+            MAX_CONCURRENT_LIVE_RENDERS
+        );
+
+        server.abort();
     }
 }

@@ -262,8 +262,8 @@ impl ProjectionCamera {
         } else {
             [0.0, 1.0, 0.0]
         };
-        let r0 = vec_normalize(vec_cross(los, world_up), [1.0, 0.0, 0.0]);
-        let u0 = vec_normalize(vec_cross(r0, los), [0.0, 1.0, 0.0]);
+        let r0 = vec_normalize(vec_cross(world_up, los), [1.0, 0.0, 0.0]);
+        let u0 = vec_normalize(vec_cross(los, r0), [0.0, 1.0, 0.0]);
 
         let (sr, cr) = roll.sin_cos();
         let right = [
@@ -1181,7 +1181,9 @@ mod tests {
     fn camera_from_angles_is_orthonormal_and_applies_roll() {
         for (az, el, roll) in [
             (0.0, 0.0, 0.0),
+            (0.0, 0.0, 35.0),
             (38.0, 26.0, 0.0),
+            (45.0, 45.0, 22.5),
             (135.0, -45.0, 33.0),
             (0.0, 90.0, 15.0),
             (0.0, -90.0, -70.0),
@@ -1195,6 +1197,12 @@ mod tests {
             assert!(vec_dot(cam.right, cam.up).abs() < 1e-12);
             assert!(vec_dot(cam.right, cam.los).abs() < 1e-12);
             assert!(vec_dot(cam.up, cam.los).abs() < 1e-12);
+            // Right-handed basis: (right x up) . los == +1.0
+            let handedness = vec_dot(vec_cross(cam.right, cam.up), cam.los);
+            assert!(
+                handedness > 0.999_999,
+                "expected right-handed basis for az={az}, el={el}, roll={roll}, got {handedness}"
+            );
         }
 
         let base = ProjectionCamera::from_angles(30.0, 20.0, 0.0);
