@@ -710,11 +710,11 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
                 .first()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| path.clone());
-            let missing = resolve_snapshot_shards(&path)
-                .map(|set| set.missing_shard_indices())
-                .unwrap_or_default();
-            if !missing.is_empty() {
-                warnings.push(format!("Multi-file snapshot is missing shard(s) {missing:?}"));
+            if let Some(reason) = resolve_snapshot_shards(&path)
+                .ok()
+                .and_then(|set| set.incomplete_reason())
+            {
+                warnings.push(reason);
             }
             let bridge = run_bridge_inspect(&inspect_target, true);
             if let Err(e) = &bridge {
@@ -916,6 +916,10 @@ fn open_simulation_blocking(
     // 2. Generalized disk path resolution via pure-Rust multi-file shard discovery
     let path = PathBuf::from(&clean);
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    // Checked here, not only in load_hdf5_subvolume, because the bbox path goes to the bridge.
+    if let Some(reason) = shard_set.incomplete_reason() {
+        return Err(reason);
+    }
     let shard_count = shard_set.shards.len();
 
     let (snap, format_label, fits_dims, streaming_stats) = match shard_set.format {
