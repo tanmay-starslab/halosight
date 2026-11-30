@@ -68,6 +68,8 @@ pub enum IoError {
     UnsupportedFormat(PathBuf),
     #[error("no supported simulation shards found in directory: {0}")]
     NoShardsFound(PathBuf),
+    #[error("directory {0} holds several snapshots, pick one file: {1:?}")]
+    AmbiguousDirectory(PathBuf, Vec<PathBuf>),
     #[error("invalid FITS file: {0}")]
     InvalidFits(String),
     #[error("invalid .cgs-idx spatial index: {0}")]
