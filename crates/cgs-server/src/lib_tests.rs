@@ -5460,6 +5460,10 @@ use std::io::Read;
             "%252e%252e/p.html",
             "..\\..\\..\\attacker\\p.html",
             ".\t./.\t./.\t./attacker/p.html",
+            // Inner dot segments that stay inside the base would make the cache key drift.
+            "data/../catalog.json",
+            "data/./catalog.json",
+            "data/.\t./catalog.json",
         ] {
             assert_eq!(confined_upstream_url(&format!("{base}/{rel}"), base), None, "{rel}");
         }

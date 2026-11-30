@@ -103,9 +103,12 @@ fn resolve_confined_hf_url<'a>(
     Some((entry, rel, url))
 }
 
-/// Return the normalised form of `url` only if it still lies under `base/` once the URL parser
-/// has resolved dot segments (`..`, `%2e%2e`, `\\`). Any `%` in the path is refused so
+/// Return `url` only if it lies under `base/` and is already in the URL parser's canonical form,
+/// so no dot segment (`..`, `%2e%2e`, `\\`, inner `a/../b`) survives and the disk-cache key
+/// derived from the raw path always names the fetched object. Any `%` in the path is refused so
 /// double-encoded segments cannot be decoded into traversal further upstream.
+/// shortcut: percent-encoded or parser-re-encoded file names (e.g. spaces, `%20`) are refused;
+/// allow decoded-then-canonicalised names here if an atlas ever ships such a file.
 pub(crate) fn confined_upstream_url(url: &str, base: &str) -> Option<String> {
     let base = base.trim_end_matches('/');
     let suffix = url.strip_prefix(base)?.strip_prefix('/')?;
@@ -118,10 +121,7 @@ pub(crate) fn confined_upstream_url(url: &str, base: &str) -> Option<String> {
         return None;
     }
     let parsed = reqwest::Url::parse(url).ok()?;
-    parsed
-        .as_str()
-        .starts_with(&format!("{base}/"))
-        .then(|| parsed.into())
+    (parsed.as_str() == url).then(|| url.to_string())
 }
 
 /// The proxies relay third-party bytes from the app origin, so they must never be rendered
