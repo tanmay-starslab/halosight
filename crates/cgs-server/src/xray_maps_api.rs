@@ -18,8 +18,8 @@ use cgs_core::{
     },
     ionization::IonId,
     projections::{
-        export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionCamera,
-        ProjectionConfig, ProjectionMapKind,
+        export_projected_map_fits, gas_los_extent_kpc, project_multi_messenger_maps,
+        ProjectedMap, ProjectionCamera, ProjectionConfig, ProjectionMapKind, MAX_PROJECTION_MAPS,
     },
     raycast::{RaySpec, SpatialIndex},
     snapshot::GasSnapshot,
@@ -277,6 +277,7 @@ pub async fn projections_map_handler(
             let mut parsed = Vec::with_capacity(list.len());
             for raw in &list {
                 match ProjectionMapKind::from_name(raw) {
+                    Some(k) if parsed.contains(&k) => {}
                     Some(k) => parsed.push(k),
                     None => {
                         return (
@@ -288,6 +289,15 @@ pub async fn projections_map_handler(
                             .into_response();
                     }
                 }
+            }
+            if parsed.len() > MAX_PROJECTION_MAPS {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("At most {MAX_PROJECTION_MAPS} distinct maps per request")
+                    })),
+                )
+                    .into_response();
             }
             parsed
         }
@@ -417,11 +427,16 @@ pub struct ColumnStatsRequest {
     pub size: Option<usize>,
     #[serde(default)]
     pub view: Option<String>,
+    /// Map half-width; defaults to 2 `R_vir`.
     #[serde(default)]
     pub half_extent_kpc: Option<f64>,
-    /// Proper projection depth for `dX`; defaults to the snapshot box size.
+    /// Proper projection depth for `dX`; defaults to the line-of-sight extent of the gas cells.
     #[serde(default)]
     pub depth_kpc: Option<f64>,
+    /// Radius that `R / R_vir` is scaled by; defaults to `meta.rvir_kpc`, which for
+    /// radius-filtered subvolume loads is the cut radius rather than the virial radius.
+    #[serde(default)]
+    pub rvir_kpc: Option<f64>,
     #[serde(default)]
     pub n_radial_bins: Option<usize>,
     #[serde(default)]
@@ -447,6 +462,10 @@ pub struct ColumnStatsResponse {
 
 /// `POST /api/projections/column-stats` — CDDF `f(N, X)`, covering fractions `f_c(R)`,
 /// `f_c(<R)` and `log N(R)` percentiles from a full-precision ion column map.
+///
+/// The CDDF is a halo-region one: its path is the depth of the loaded gas, not a cosmic volume.
+/// Without `demo_scale` it needs a loaded snapshot and answers 409 otherwise, so a demo cluster
+/// is never reported as the user's halo.
 pub async fn projections_column_stats_handler(
     State(state): State<AppState>,
     Json(req): Json<ColumnStatsRequest>,
@@ -465,15 +484,17 @@ pub async fn projections_column_stats_handler(
     if thresholds.len() > MAX_THRESHOLDS
         || thresholds
             .iter()
-            .any(|t| !(t.is_finite() && (0.0..=25.0).contains(t)))
+            .any(|t| !(t.is_finite() && *t > 0.0 && *t <= 25.0))
     {
+        // Empty pixels sit at log N = 0, so a threshold of 0 would count them as hits.
         return bad(format!(
-            "thresholds: at most {MAX_THRESHOLDS} values of log10 N in [0, 25]"
+            "thresholds: at most {MAX_THRESHOLDS} values of log10 N in (0, 25]"
         ));
     }
     for (name, v) in [
         ("depth_kpc", req.depth_kpc),
         ("half_extent_kpc", req.half_extent_kpc),
+        ("rvir_kpc", req.rvir_kpc),
     ] {
         if v.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
             return bad(format!("{name} must be a positive number"));
@@ -481,26 +502,50 @@ pub async fn projections_column_stats_handler(
     }
     let size = req.size.unwrap_or(256).clamp(32, 512);
     let n_radial_bins = req.n_radial_bins.unwrap_or(20).clamp(1, MAX_RADIAL_BINS);
-    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let demo = req.demo_scale.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let asked_demo = matches!(
+        demo.as_deref(),
+        Some("icm" | "demo-icm" | "cgm" | "demo-cgm")
+    );
+    let (loaded, source) = resolve_target_snapshot(&state, demo.as_deref());
+    if source != "active" && !asked_demo {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "No snapshot loaded; load one or pass demo_scale" })),
+        )
+            .into_response();
+    }
     let (view, half_req, depth_req) = (req.view, req.half_extent_kpc, req.depth_kpc);
+    let rvir_req = req.rvir_kpc;
 
     let res = tokio::task::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
         let snap = &loaded.snapshot;
         let camera = resolve_camera(snap, view.as_deref(), None, None, None);
+        let rvir_kpc = rvir_req.unwrap_or(snap.meta.rvir_kpc);
+        // f_c(R) needs the halo out to ~2 R_vir, not the parent box of a cutout.
+        let half_extent_kpc = half_req.unwrap_or(if rvir_kpc > 0.0 {
+            2.0 * rvir_kpc
+        } else {
+            resolve_half_extent(snap, None)
+        });
         let cfg = ProjectionConfig {
             maps: vec![ProjectionMapKind::IonColumn(ion)],
             size,
-            half_extent_kpc: resolve_half_extent(snap, half_req),
+            half_extent_kpc,
             camera,
         };
         let bundle = project_multi_messenger_maps(snap, &cfg);
         let map = &bundle.maps[0];
-        // The projection sums every cell along the line of sight, so the depth is the box.
-        let depth_kpc = depth_req.unwrap_or(if snap.meta.box_size_kpc > 0.0 {
-            snap.meta.box_size_kpc
-        } else {
-            2.0 * bundle.half_extent_kpc
+        // Each pixel sums every cell along the line of sight, so the path is the gas extent
+        // (a cutout's meta.box_size_kpc is the parent box and would inflate dX).
+        let depth_kpc = depth_req.unwrap_or_else(|| {
+            let extent = gas_los_extent_kpc(snap, camera.los);
+            if extent > 0.0 {
+                extent
+            } else {
+                2.0 * bundle.half_extent_kpc
+            }
         });
         let stats = column_statistics(
             &map.values,
@@ -508,7 +553,7 @@ pub async fn projections_column_stats_handler(
             map.height,
             &ColumnStatsConfig {
                 pix_kpc: bundle.pixel_scale_kpc,
-                rvir_kpc: bundle.rvir_kpc,
+                rvir_kpc,
                 depth_kpc,
                 redshift: bundle.redshift,
                 thresholds,
@@ -526,7 +571,7 @@ pub async fn projections_column_stats_handler(
             pixel_scale_kpc: bundle.pixel_scale_kpc,
             depth_kpc,
             redshift: bundle.redshift,
-            rvir_kpc: bundle.rvir_kpc,
+            rvir_kpc,
             stats,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
@@ -733,6 +778,38 @@ mod tests {
             .sum();
         assert!(counts > 0 && counts <= 64 * 64);
         assert!(json["dx_per_pixel"].as_f64().unwrap() > 0.0);
+
+        // Default map spans 2 R_vir, and the depth is the gas extent, not a box size.
+        let rvir = json["rvir_kpc"].as_f64().unwrap();
+        assert!((json["half_extent_kpc"].as_f64().unwrap() - 2.0 * rvir).abs() < 1e-9);
+        assert!(json["depth_kpc"].as_f64().unwrap() > 0.0);
+
+        // f_c(<R) at the outer edge is the pixel-weighted mean of the annular f_c(R).
+        let ppb: Vec<f64> = json["pixels_per_bin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        for c in cov {
+            let fc: Vec<f64> = c["f_c"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0))
+                .collect();
+            let mean = fc.iter().zip(&ppb).map(|(f, n)| f * n).sum::<f64>()
+                / ppb.iter().sum::<f64>();
+            let cum = c["f_c_cumulative"].as_array().unwrap().last().unwrap();
+            assert!((cum.as_f64().unwrap() - mean).abs() < 1e-12, "{cum} vs {mean}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_column_stats_needs_a_snapshot() {
+        // No snapshot loaded and no demo_scale: never fall back to the demo cluster silently.
+        let (status, json) = post_column_stats(serde_json::json!({ "ion": "OVI" })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
     }
 
     #[tokio::test]
@@ -740,6 +817,8 @@ mod tests {
         for body in [
             serde_json::json!({ "ion": "XX" }),
             serde_json::json!({ "ion": "OVI", "thresholds": [13.0, 99.0] }),
+            serde_json::json!({ "ion": "OVI", "thresholds": [0.0] }),
+            serde_json::json!({ "ion": "OVI", "rvir_kpc": 0.0 }),
             serde_json::json!({ "ion": "OVI", "thresholds": vec![13.0; 9] }),
             serde_json::json!({ "ion": "OVI", "depth_kpc": -5.0 }),
         ] {
