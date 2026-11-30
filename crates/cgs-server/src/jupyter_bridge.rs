@@ -1261,6 +1261,7 @@ mod tests {
         assert!(is_loopback_bind_addr("localhost:19061"));
         assert!(is_loopback_bind_addr("[::1]:8790"));
         assert!(is_loopback_bind_addr("::1"));
+        assert!(is_loopback_bind_addr("127.0.0.2:8790"));
 
         assert!(!is_loopback_bind_addr("0.0.0.0:8790"));
         assert!(!is_loopback_bind_addr("10.0.0.1:8790"));

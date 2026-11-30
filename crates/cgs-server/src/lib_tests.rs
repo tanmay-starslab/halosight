@@ -5354,6 +5354,9 @@ use std::io::Read;
         assert!(is_cors_origin_allowed("http://localhost:5173", &[]));
         assert!(is_cors_origin_allowed("http://127.0.0.1:8790", &[]));
         assert!(is_cors_origin_allowed("http://[::1]:19043", &[]));
+        assert!(is_cors_origin_allowed("http://[::1]", &[]));
+        assert!(is_cors_origin_allowed("http://127.0.0.2:8790", &[]));
+        assert!(is_cors_origin_allowed("http://127.1.2.3", &[]));
 
         // Explicit allowlist
         assert!(is_cors_origin_allowed("https://studio.example.edu", &extra));
@@ -5366,6 +5369,12 @@ use std::io::Read;
         assert!(!is_cors_origin_allowed("https://evil.example.com", &[]));
         assert!(!is_cors_origin_allowed("http://127.0.0.1:99999", &[]));
         assert!(!is_cors_origin_allowed("http://127.0.0.1:abc", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.2.nip.io", &[]));
+        assert!(!is_cors_origin_allowed("http://0.0.0.0:8790", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.2:8790:1", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.1]:8790", &[]));
+        assert!(!is_cors_origin_allowed("http://[::1:8790", &[]));
+        assert!(!is_cors_origin_allowed("https://127.0.0.2:8790", &[]));
         assert!(!is_cors_origin_allowed("", &[]));
         assert!(!is_cors_origin_allowed("http://tauri.localhost evil", &[]));
     }
@@ -5376,6 +5385,7 @@ use std::io::Read;
         // Loopback bind: Host must be loopback, Tauri or a CGS_CORS_ORIGINS host.
         for host in [
             "127.0.0.1:8790",
+            "127.0.0.2:8790",
             "localhost:5173",
             "[::1]:8790",
             "tauri.localhost",
@@ -5383,7 +5393,14 @@ use std::io::Read;
         ] {
             assert!(is_request_host_origin_allowed(Some(host), None, true, &extra), "{host}");
         }
-        for host in ["evil.example:8790", "localhost.evil.com", "127.0.0.1.nip.io:8790", "\0"] {
+        for host in [
+            "evil.example:8790",
+            "localhost.evil.com",
+            "127.0.0.1.nip.io:8790",
+            "127.0.0.1]:8790",
+            "[[::1]:8790",
+            "\0",
+        ] {
             assert!(!is_request_host_origin_allowed(Some(host), None, true, &extra), "{host}");
         }
         // Non-browser clients send no Host; non-loopback binds accept any Host.
@@ -5395,6 +5412,12 @@ use std::io::Read;
         assert!(!is_request_host_origin_allowed(Some("node123.cluster"), Some("null"), false, &[]));
         let dev = Some("http://localhost:5173");
         assert!(is_request_host_origin_allowed(Some("127.0.0.1:8790"), dev, true, &[]));
+        // Opening a non-loopback bind directly needs its origin in CGS_CORS_ORIGINS: an Origin
+        // equal to Host is not trusted on its own, because that is what a rebound page sends.
+        let same = Some("http://labbox:8790");
+        assert!(!is_request_host_origin_allowed(Some("labbox:8790"), same, false, &[]));
+        let listed = parse_cors_origins_env("http://labbox:8790");
+        assert!(is_request_host_origin_allowed(Some("labbox:8790"), same, false, &listed));
     }
 
     #[tokio::test]
@@ -5426,6 +5449,10 @@ use std::io::Read;
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = send("POST", "/api/cache/clear", &[]).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        // A tab opened on another loopback address (e.g. a 127.0.0.2 bind) can POST to itself.
+        let alt = [("host", "127.0.0.2:8790"), ("origin", "http://127.0.0.2:8790")];
+        let resp = send("POST", "/api/cache/clear", &alt).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
 
         // Cross-site WebSocket hijacking of /ws/live is refused before the upgrade.
         let ws = [
@@ -5444,6 +5471,25 @@ use std::io::Read;
         let node = [("host", "node123.cluster:8790")];
         let resp = send("GET", "/api/health", &node).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        // ...but same-origin POSTs from that hostname need it listed in CGS_CORS_ORIGINS.
+        let same = [
+            ("host", "node123.cluster:8790"),
+            ("origin", "http://node123.cluster:8790"),
+        ];
+        let resp = send("POST", "/api/cache/clear", &same).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let listed = build_router_with_cors_origins(
+            state.clone(),
+            vec!["http://node123.cluster:8790".to_string()],
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/cache/clear")
+            .header("host", "node123.cluster:8790")
+            .header("origin", "http://node123.cluster:8790")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(listed.oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
 
     #[test]
@@ -5460,6 +5506,10 @@ use std::io::Read;
             "%252e%252e/p.html",
             "..\\..\\..\\attacker\\p.html",
             ".\t./.\t./.\t./attacker/p.html",
+            // Inner dot segments that stay inside the base would make the cache key drift.
+            "data/../catalog.json",
+            "data/./catalog.json",
+            "data/.\t./catalog.json",
         ] {
             assert_eq!(confined_upstream_url(&format!("{base}/{rel}"), base), None, "{rel}");
         }
