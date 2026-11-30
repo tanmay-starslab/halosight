@@ -32,6 +32,7 @@ pub mod local_viz;
 pub mod lss_bao_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
+pub mod maps_api;
 pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod mock_sps_api;
@@ -816,6 +817,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/snapshot/open",
             post(routes_simulation::snapshot_open_handler),
         )
+        // General temet-style 2D field maps
+        .route("/api/maps/render", post(maps_api::maps_render_handler))
+        .route("/api/maps/fits", post(maps_api::maps_fits_handler))
         // 3D Volume Voxelization, Multilevel & Local Viz Streaming
         .route(
             "/api/volume",

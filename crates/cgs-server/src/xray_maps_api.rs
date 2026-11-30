@@ -105,7 +105,7 @@ fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
     }
 }
 
-fn resolve_target_snapshot(
+pub(crate) fn resolve_target_snapshot(
     state: &AppState,
     demo_scale: Option<&str>,
 ) -> (Arc<LoadedSnapshot>, String) {
@@ -124,7 +124,7 @@ fn resolve_target_snapshot(
     }
 }
 
-fn resolve_camera(
+pub(crate) fn resolve_camera(
     snapshot: &GasSnapshot,
     view: Option<&str>,
     right: Option<[f64; 3]>,
