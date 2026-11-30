@@ -50,6 +50,8 @@ pub struct SpatialIndex {
     pub max_hsml_kpc: f32,
     pub num_cells: usize,
     pub build_ms: f64,
+    /// `GasSnapshot::effective_center_kpc()` resolved once at build, reused by every ray.
+    pub center_kpc: [f64; 3],
     /// Data support: cell AABB padded by each cell's `hsml_kpc` ...
     support_min: [f64; 3],
     support_max: [f64; 3],
@@ -114,6 +116,7 @@ impl SpatialIndex {
             support_max,
             support_center,
             support_radius,
+            center_kpc: snapshot.effective_center_kpc(),
         }
     }
 
@@ -539,7 +542,7 @@ impl SpatialIndex {
         };
 
         // Closest approach along the ray to the snapshot halo center
-        let center = snapshot.effective_center_kpc();
+        let center = self.center_kpc;
         let s_ca_raw = (center[0] - spec.origin_kpc[0]) * dir[0]
             + (center[1] - spec.origin_kpc[1]) * dir[1]
             + (center[2] - spec.origin_kpc[2]) * dir[2];
