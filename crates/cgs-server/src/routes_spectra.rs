@@ -1556,9 +1556,10 @@ pub(crate) async fn compound_ray_cast_handler(
         }
 
         let spectra = if req.include_spectra {
-            let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
+            let sanitized = req.synthesis.sanitized();
+            let snr = sanitized.snr.unwrap_or(30.0);
             let raw = synthesize_all_16_ions(&compound.ray.samples, &req.synthesis);
-            Some(attach_kinematics(raw, snr))
+            Some(attach_kinematics(raw, snr, &sanitized))
         } else {
             None
         };
