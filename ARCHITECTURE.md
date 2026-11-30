@@ -28,7 +28,7 @@ Cosmic Gas Studio is a unified astrophysical visualization and synthetic spectro
 
 | Crate / Module | Responsibility |
 | :--- | :--- |
-| `crates/cgs-core/src/snapshot.rs` | `GasSnapshot`, `CGS1` binary reader/writer, pure-Rust `.npz` loader, `hdf5_mmap_bridge.py` launcher, Springel & Hernquist (2003) eEOS cold-phase reconstruction ($n_{\mathrm{H}} \ge 0.10\,\mathrm{cm}^{-3}$ or $x_{\mathrm{HI}} \ge 10^{-2} \Rightarrow T_{\mathrm{cold}} = 10^3\,\mathrm{K}$), synthetic benchmark halos (`demo-{cgm,icm,ism,igm}`). |
+| `crates/cgs-core/src/snapshot.rs` | `GasSnapshot`, `CGS1` binary reader/writer, pure-Rust `.npz` loader, `hdf5_mmap_bridge.py` launcher, Springel & Hernquist (2003) eEOS cold-phase reconstruction (star-forming gas, SFR > 0 and $n_{\mathrm{H}} \ge 0.085\,\mathrm{cm}^{-3}$ when the snapshot has per-cell SFR, else $n_{\mathrm{H}} \ge 0.10\,\mathrm{cm}^{-3}$ $\Rightarrow T_{\mathrm{cold}} = 10^3\,\mathrm{K}$), synthetic benchmark halos (`demo-{cgm,icm,ism,igm}`). |
 | `crates/cgs-core/src/raycast.rs` | `kiddo` 3D KD-tree spatial index, exact SALSA Appendix A Voronoi bisector ray-stepping, fixed-step fallback, and extrema-preserving 1D `los_profile` (`<= 256` `LosSample` points centered at closest approach $s = 0$). |
 | `crates/cgs-core/src/ionization.rs` | 16-ion atomic transition table (Morton 2003; Verner et al. 1996; Asplund et al. 2009), embedded CLOUDY c17.03 4D quadrilinear LUT (`cloudy_ions_16.bin`), 2D `(log T, log nH)` phase slices, and CIE/PIE ion-ratio band solver. |
 | `crates/cgs-core/src/emissivity.rs` | Embedded CLOUDY c17.03 12-line emission LUT (`cloudy_emissivity_z0.bin`) with trilinear interpolation and $(1+z)^{-4}$ cosmological surface brightness integration. |
