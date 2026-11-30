@@ -2018,8 +2018,12 @@ def amr_cells_from_yt(
     else:
         center = ds.domain_center.to("kpc").d.astype(np.float64)
 
+    # shortcut: with no center the crop uses the domain centre, not the HDF5 path's dense-gas
+    # halo guess; add a density-peak pass if users crop AMR runs without a center.
     if radius_kpc is not None and radius_kpc > 0.0:
         region = ds.sphere(ds.arr(center, "kpc"), ds.quan(radius_kpc, "kpc"))
+        if bbox is not None:
+            region = ds.intersection([region, ds.box(ds.arr(bbox[:3], "kpc"), ds.arr(bbox[3:], "kpc"))])
         box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
     elif bbox is not None:
         region = ds.box(ds.arr(bbox[:3], "kpc"), ds.arr(bbox[3:], "kpc"))

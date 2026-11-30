@@ -162,6 +162,15 @@ class AmrCellsFromYtTest(unittest.TestCase):
         self.assertEqual(meta["num_cells"], 64)
         self.assertEqual(len(regions[0].field_data), 0)
 
+    def test_radius_and_bbox_intersect(self):
+        ds, _ = self._uniform_ds()
+        meta, arrays, _, _ = bridge.amr_cells_from_yt(
+            ds, code_type=6, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0,
+            bbox=(40.0, 0.0, 0.0, 80.0, 80.0, 80.0),
+        )
+        self.assertGreater(meta["num_cells"], 0)
+        self.assertGreaterEqual(float(arrays["x_kpc"].min()), 0.0)  # only the x > 40 half of the sphere
+
     def test_stride_is_global_across_chunks(self):
         ds, _ = self._uniform_ds(nprocs=8)  # 8 grids of 64 cells, read as separate io chunks
         meta, _, _, _ = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=50)
