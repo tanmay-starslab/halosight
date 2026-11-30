@@ -1,0 +1,374 @@
+import { API_BASE } from '../api/client';
+import { IONS_16 } from '../data/catalog';
+import { lut } from '../engine/colormaps';
+import {
+  DEFAULT_MAP_STATE,
+  buildMapFields,
+  buildMapRequest,
+  lutOffset,
+  weightApplies,
+  type MapMethodUi,
+  type MapRenderBody,
+  type MapUiState,
+  type MapViewUi,
+  type MapWeightUi,
+} from '../lib/mapRequest';
+import { iconSvg } from './IconSprite';
+
+/** Subset of the `FieldMap` JSON returned by `POST /api/maps/render`. */
+interface FieldMapResponse {
+  field: string;
+  unit: string;
+  log: boolean;
+  width: number;
+  height: number;
+  half_extent_kpc: number;
+  p5: number;
+  p99: number;
+  values: Array<number | null>;
+}
+
+export interface MapPanelUpdate {
+  objectId: string;
+  lastSource: string;
+  theme: string;
+}
+
+const FIELDS = buildMapFields(IONS_16.map((t) => t.ion));
+const CB_W = 72;
+
+const opts = (items: Array<[string, string]>, sel: string): string =>
+  items
+    .map(([v, l]) => `<option value="${v}"${v === sel ? ' selected' : ''}>${l}</option>`)
+    .join('');
+
+let stylesMounted = false;
+function ensureStyles(): void {
+  if (stylesMounted) return;
+  stylesMounted = true;
+  const style = document.createElement('style');
+  style.textContent = `
+    .map-panel-root { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+    .map-panel-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+      padding: 5px 8px; border-bottom: 1px solid var(--border-hairline); background: var(--bg-chrome);
+    }
+    .map-panel-bar .analysis-field { display: inline-flex; align-items: center; gap: 4px; }
+    .map-panel-width { font-size: 10.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; min-width: 40px; }
+    .map-panel-spacer { flex: 1 1 auto; }
+    .map-panel-body { position: relative; flex: 1; min-height: 0; }
+    .map-panel-canvas { display: block; width: 100%; height: 100%; }
+    .map-panel-root.is-loading .map-panel-canvas { opacity: 0.55; transition: opacity 0.15s; }
+  `;
+  document.head.appendChild(style);
+}
+
+export class MapPanel {
+  readonly el: HTMLElement;
+  private state: MapUiState = { ...DEFAULT_MAP_STATE };
+  private isVisible = false;
+  private last: MapPanelUpdate | null = null;
+  private fetchKey = '';
+  private data: FieldMapResponse | null = null;
+  private error: string | null = null;
+  private abort: AbortController | null = null;
+  private image: HTMLCanvasElement | null = null;
+  private canvas!: HTMLCanvasElement;
+  private ctx!: CanvasRenderingContext2D;
+  private weightSel!: HTMLSelectElement;
+  private widthVal!: HTMLElement;
+
+  constructor() {
+    ensureStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'map-panel-root';
+    this.render();
+    new ResizeObserver(() => this.isVisible && this.resize()).observe(this.canvas);
+  }
+
+  private render(): void {
+    const s = this.state;
+    this.el.innerHTML = `
+      <div class="map-panel-bar">
+        <label class="analysis-field" title="Field">
+          <select class="analysis-select mono" data-map="field" aria-label="Map field">${opts(
+            FIELDS.map((f) => [f.value, f.label]),
+            s.field,
+          )}</select>
+        </label>
+        <label class="analysis-field" title="Method">
+          <select class="analysis-select" data-map="method" aria-label="Map method">${opts(
+            [
+              ['proj', 'Proj'],
+              ['slice', 'Slice'],
+              ['maxip', 'Max'],
+              ['minip', 'Min'],
+            ],
+            s.method,
+          )}</select>
+        </label>
+        <label class="analysis-field" title="Weight">
+          <select class="analysis-select" data-map="weight" aria-label="Map weight">${opts(
+            [
+              ['mass', 'Mass'],
+              ['volume', 'Volume'],
+              ['none', 'None'],
+            ],
+            s.weight,
+          )}</select>
+        </label>
+        <label class="analysis-field" title="View">
+          <select class="analysis-select" data-map="view" aria-label="Map view">${opts(
+            [
+              ['face', 'Face'],
+              ['edge', 'Edge'],
+              ['xy', 'xy'],
+              ['xz', 'xz'],
+              ['yz', 'yz'],
+            ],
+            s.view,
+          )}</select>
+        </label>
+        <label class="analysis-field" title="Width in virial radii">
+          <input type="range" class="studio-range" data-map="width" aria-label="Map width in virial radii"
+            min="0.25" max="4" step="0.25" value="${s.widthRvir}" style="width:72px;" />
+          <span class="map-panel-width mono" data-map="width-val"></span>
+        </label>
+        <span class="map-panel-spacer"></span>
+        <button type="button" class="analysis-chip" aria-label="About maps"
+          data-tip-title="Field maps"
+          data-tip="Densities project to columns, other fields to weighted means. Slice keeps a layer 10% of the width thick; Max and Min keep the extreme value along the line of sight. Width is in virial radii."
+        >${iconSvg('help', 12)}</button>
+        <button type="button" class="analysis-chip" data-map="fits" aria-label="Download FITS"
+          data-tip-title="Download FITS" data-tip="Current map as a 2D FITS image with kpc offset axes."
+        >${iconSvg('download', 12)}<span>FITS</span></button>
+      </div>
+      <div class="map-panel-body">
+        <canvas class="map-panel-canvas" role="img" aria-label="Projected field map"></canvas>
+      </div>
+    `;
+    this.canvas = this.el.querySelector('canvas')!;
+    this.ctx = this.canvas.getContext('2d')!;
+    this.weightSel = this.el.querySelector('[data-map="weight"]')!;
+    this.widthVal = this.el.querySelector('[data-map="width-val"]')!;
+    this.syncControls();
+
+    const bindSelect = (key: 'field' | 'method' | 'weight' | 'view') => {
+      const sel = this.el.querySelector<HTMLSelectElement>(`[data-map="${key}"]`)!;
+      sel.addEventListener('change', () => {
+        if (key === 'field') this.state.field = sel.value;
+        if (key === 'method') this.state.method = sel.value as MapMethodUi;
+        if (key === 'weight') this.state.weight = sel.value as MapWeightUi;
+        if (key === 'view') this.state.view = sel.value as MapViewUi;
+        this.syncControls();
+        this.refresh();
+      });
+    };
+    (['field', 'method', 'weight', 'view'] as const).forEach(bindSelect);
+    const width = this.el.querySelector<HTMLInputElement>('[data-map="width"]')!;
+    width.addEventListener('input', () => {
+      this.state.widthRvir = Number(width.value);
+      this.syncControls();
+    });
+    width.addEventListener('change', () => this.refresh());
+    this.el
+      .querySelector<HTMLButtonElement>('[data-map="fits"]')!
+      .addEventListener('click', () => void this.downloadFits());
+  }
+
+  private body(): MapRenderBody {
+    return buildMapRequest(this.state, FIELDS);
+  }
+
+  private syncControls(): void {
+    this.weightSel.disabled = !weightApplies(this.body());
+    this.widthVal.textContent = `${this.state.widthRvir.toFixed(2)} R_vir`;
+  }
+
+  setVisible(visible: boolean): void {
+    this.isVisible = visible;
+    if (!visible) return;
+    this.refresh();
+    requestAnimationFrame(() => this.resize());
+  }
+
+  update(u: MapPanelUpdate): void {
+    const themeChanged = this.last?.theme !== u.theme;
+    this.last = u;
+    if (!this.isVisible) return;
+    this.refresh();
+    if (themeChanged) this.draw();
+  }
+
+  private refresh(): void {
+    if (!this.isVisible) return;
+    const body = this.body();
+    const key = JSON.stringify([body, this.last?.objectId, this.last?.lastSource]);
+    if (key === this.fetchKey) return;
+    this.fetchKey = key;
+    this.abort?.abort();
+    const ctrl = new AbortController();
+    this.abort = ctrl;
+    this.el.classList.add('is-loading');
+    fetch(`${API_BASE}/api/maps/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    })
+      .then(async (res) => {
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+        return json as FieldMapResponse;
+      })
+      .then((map) => {
+        if (ctrl.signal.aborted) return;
+        this.data = map;
+        this.error = null;
+        this.image = this.rasterize(map);
+      })
+      .catch((err: unknown) => {
+        if (ctrl.signal.aborted) return;
+        this.error = err instanceof Error ? err.message : String(err);
+        this.fetchKey = '';
+      })
+      .finally(() => {
+        if (ctrl.signal.aborted) return;
+        this.el.classList.remove('is-loading');
+        this.draw();
+      });
+  }
+
+  private signed(): boolean {
+    return FIELDS.find((f) => f.value === this.state.field)?.signed === true;
+  }
+
+  private range(map: FieldMapResponse): [number, number] {
+    if (this.signed()) {
+      const m = Math.max(Math.abs(map.p5), Math.abs(map.p99), 1e-6);
+      return [-m, m];
+    }
+    return map.p99 > map.p5 ? [map.p5, map.p99] : [map.p5 - 1, map.p5 + 1];
+  }
+
+  private rasterize(map: FieldMapResponse): HTMLCanvasElement {
+    const { width: w, height: h } = map;
+    const off = document.createElement('canvas');
+    off.width = w;
+    off.height = h;
+    const octx = off.getContext('2d')!;
+    const img = octx.createImageData(w, h);
+    const table = lut(this.signed() ? 'coolwarm' : 'inferno');
+    const [lo, hi] = this.range(map);
+    for (let y = 0; y < h; y++) {
+      // map row 0 is the bottom edge (-half along the up axis)
+      const dst = (h - 1 - y) * w;
+      for (let x = 0; x < w; x++) {
+        const v = map.values[y * w + x];
+        if (v == null || !Number.isFinite(v)) continue;
+        const idx = lutOffset(v, lo, hi);
+        const o = (dst + x) * 4;
+        img.data[o] = table[idx];
+        img.data[o + 1] = table[idx + 1];
+        img.data[o + 2] = table[idx + 2];
+        img.data[o + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    return off;
+  }
+
+  resize(): void {
+    if (!this.isVisible) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    if (w > 0 && h > 0) {
+      this.canvas.width = Math.round(w * dpr);
+      this.canvas.height = Math.round(h * dpr);
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    this.draw();
+  }
+
+  private draw(): void {
+    if (!this.isVisible) return;
+    const ctx = this.ctx;
+    const w = this.canvas.clientWidth;
+    const h = this.canvas.clientHeight;
+    const css = getComputedStyle(this.el);
+    const text = css.getPropertyValue('--text-muted').trim() || '#9aa4b2';
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = text;
+    if (this.error || !this.data || !this.image) {
+      ctx.textAlign = 'center';
+      ctx.fillText(this.error ?? 'Rendering map', w / 2, h / 2);
+      return;
+    }
+    const pad = 10;
+    const side = Math.max(40, Math.floor(Math.min(w - CB_W - 2 * pad, h - 2 * pad - 14)));
+    const x0 = Math.max(pad, Math.floor((w - CB_W - side) / 2));
+    const y0 = pad;
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.image, x0, y0, side, side);
+    ctx.strokeStyle = css.getPropertyValue('--border-hairline').trim() || '#444';
+    ctx.strokeRect(x0 + 0.5, y0 + 0.5, side - 1, side - 1);
+
+    // physical width label under the image
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${Math.round(2 * this.data.half_extent_kpc)} kpc`, x0, y0 + side + 3);
+
+    // colorbar
+    const cbX = x0 + side + 12;
+    const cbW = 10;
+    const table = lut(this.signed() ? 'coolwarm' : 'inferno');
+    for (let i = 0; i < side; i++) {
+      const idx = lutOffset(1 - i / Math.max(1, side - 1), 0, 1);
+      ctx.fillStyle = `rgb(${table[idx]},${table[idx + 1]},${table[idx + 2]})`;
+      ctx.fillRect(cbX, y0 + i, cbW, 1);
+    }
+    const [lo, hi] = this.range(this.data);
+    const fmt = (v: number) => (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(1) : v.toFixed(Math.abs(v) >= 100 ? 0 : 1));
+    ctx.fillStyle = text;
+    ctx.textBaseline = 'top';
+    ctx.fillText(fmt(hi), cbX + cbW + 4, y0);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(fmt(lo), cbX + cbW + 4, y0 + side);
+    ctx.save();
+    ctx.translate(cbX + cbW + 10, y0 + side / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(this.data.unit, 0, 0);
+    ctx.restore();
+  }
+
+  /** Copy the on-screen map into an export canvas (Analysis PNG button). */
+  renderExportToCanvas(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+    ctx.drawImage(this.canvas, 0, 0, w, h);
+  }
+
+  private async downloadFits(): Promise<void> {
+    try {
+      const res = await fetch(`${API_BASE}/api/maps/fits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.body()),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cgs_map_${this.state.field}_${this.state.method}.fits`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      this.draw();
+    }
+  }
+}
