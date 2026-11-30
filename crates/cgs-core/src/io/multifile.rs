@@ -1332,7 +1332,7 @@ pub fn load_hdf5_subvolume(
 
     let mut snap =
         GasSnapshot::read_cgs1(Cursor::new(output.stdout), shard_set.display_name.clone())?;
-    snap.apply_eeos_cold_phase();
+    apply_eeos_unless_grid_code(&mut snap);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut stats = parse_bridge_streaming_stats(&stderr_text).unwrap_or_else(|| {
@@ -1357,6 +1357,15 @@ pub fn load_hdf5_subvolume(
     stats.elapsed_ms = elapsed_ms;
 
     Ok((snap, stats))
+}
+
+/// Applies the eEOS cold-phase clamp to particle (SPH/moving-mesh) snapshots only.
+/// Springel & Hernquist (2003) is an AREPO/Gadget sub-grid model; on RAMSES/Enzo/Athena++ cells it
+/// would wrongly cool dense, feedback-heated gas.
+pub fn apply_eeos_unless_grid_code(snap: &mut GasSnapshot) {
+    if !matches!(snap.meta.format, SimFormat::Ramses | SimFormat::AthenaPP) {
+        snap.apply_eeos_cold_phase();
+    }
 }
 
 /// Generalized multi-file / single-file subvolume loader supporting HDF5 (single & `snapdir_*`),
@@ -1414,6 +1423,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn eeos_clamp_skips_grid_codes() {
+        for (format, expect_clamp) in [
+            (SimFormat::ArepoTng, true),
+            (SimFormat::Ramses, false),
+            (SimFormat::AthenaPP, false),
+        ] {
+            let mut snap = GasSnapshot::generate_synthetic_cgm(100, 7);
+            snap.meta.format = format;
+            snap.nh_cm3[0] = 1.0;
+            snap.temp_k[0] = 1e6;
+            apply_eeos_unless_grid_code(&mut snap);
+            assert_eq!(snap.temp_k[0] < 1e6, expect_clamp, "{format:?}");
+        }
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
