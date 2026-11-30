@@ -1159,10 +1159,44 @@ impl ForwardModel {
         x
     }
 
-    /// Fast multi-start global + coordinate refinement to locate a strong initial MAP mode
-    /// before launching Goodman-Weare ensemble walkers.
-    fn find_initial_map(&self, seed: u64) -> Vec<f64> {
+    /// Coordinate pattern-search refinement from a starting point `(x, lp)`,
+    /// strictly rolling back any rejected coordinate trial so `lp == log_posterior(&x)`
+    /// holds as a loop invariant.
+    fn pattern_search_refine(&self, mut x: Vec<f64>, mut lp: f64) -> (Vec<f64>, f64) {
         let d = self.dim();
+        let mut step_frac = 0.10_f64;
+        for _iter in 0..32 {
+            let mut any_improved = false;
+            for j in 0..d {
+                let delta = (self.params[j].hi - self.params[j].lo) * step_frac;
+                let orig = x[j];
+                let mut coord_improved = false;
+                for &sgn in &[-1.0, 1.0] {
+                    x[j] = orig + sgn * delta;
+                    let cand = self.log_posterior(&x);
+                    if cand > lp {
+                        lp = cand;
+                        coord_improved = true;
+                        any_improved = true;
+                        break;
+                    }
+                }
+                if !coord_improved {
+                    x[j] = orig;
+                }
+            }
+            if !any_improved {
+                step_frac *= 0.5;
+                if step_frac < 1e-4 {
+                    break;
+                }
+            }
+        }
+        (x, lp)
+    }
+
+    /// Fast multi-start global + coordinate refinement returning `(best_x, best_lp)`.
+    fn find_initial_map_with_lp(&self, seed: u64) -> (Vec<f64>, f64) {
         let n_starts = 384usize;
         // Deterministic parallel exploration across the prior
         let candidates: Vec<(f64, Vec<f64>)> = (0..n_starts)
@@ -1198,40 +1232,19 @@ impl ForwardModel {
         let mut best_x = self.sample_prior(&mut Rng64::from_seed(seed));
 
         for (init_lp, init_x) in sorted.into_iter().take(6) {
-            let mut x = init_x;
-            let mut lp = init_lp;
-            let mut step_frac = 0.10_f64;
-            for _iter in 0..32 {
-                let mut improved = false;
-                for j in 0..d {
-                    let delta = (self.params[j].hi - self.params[j].lo) * step_frac;
-                    let orig = x[j];
-                    for &sgn in &[-1.0, 1.0] {
-                        x[j] = orig + sgn * delta;
-                        let cand = self.log_posterior(&x);
-                        if cand > lp {
-                            lp = cand;
-                            improved = true;
-                            break;
-                        }
-                    }
-                    if !improved {
-                        x[j] = orig;
-                    }
-                }
-                if !improved {
-                    step_frac *= 0.5;
-                    if step_frac < 1e-4 {
-                        break;
-                    }
-                }
-            }
+            let (x, lp) = self.pattern_search_refine(init_x, init_lp);
             if lp > best_lp {
                 best_lp = lp;
                 best_x = x;
             }
         }
-        best_x
+        (best_x, best_lp)
+    }
+
+    /// Fast multi-start global + coordinate refinement to locate a strong initial MAP mode
+    /// before launching Goodman-Weare ensemble walkers.
+    fn find_initial_map(&self, seed: u64) -> Vec<f64> {
+        self.find_initial_map_with_lp(seed).0
     }
 }
 
@@ -3441,5 +3454,205 @@ mod tests {
             p_t2.std,
             true_t2
         );
+    }
+
+    #[test]
+    fn test_find_initial_map_rolls_back_rejected_coordinate_steps() {
+        // Construct a synthetic absorber whose true metallicity sits at the upper prior bound
+        // so that when coordinate j=0 (log_nh) improves, coordinate j=1 (log_z) rejects both
+        // -delta (worse fit) and +delta (outside prior -> -inf). Without a per-coordinate
+        // `coord_improved` flag, x[1] would remain stuck at `orig + delta > params[1].hi`
+        // while `lp` retains the stale finite log-posterior.
+        let priors = PriorBounds::default();
+        let z_red = 0.20;
+        let true_nh1 = -2.60;
+        let true_z = priors.log_z[1]; // exactly at upper prior bound
+        let true_t1 = 4.10;
+        let true_nhi1 = 16.40;
+        let true_t2 = 5.50;
+        let true_nh2 = 19.60;
+        let ions = [
+            IonId::HI,
+            IonId::MgII,
+            IonId::SiII,
+            IonId::CII,
+            IonId::SiIII,
+            IonId::CIII,
+            IonId::SiIV,
+            IonId::CIV,
+            IonId::NV,
+            IonId::OVI,
+        ];
+        let cols = synthesize_two_phase_columns(
+            &ions,
+            true_nh1,
+            true_z,
+            true_t1,
+            true_nhi1,
+            true_t2,
+            true_nh2,
+            z_red,
+            IonizationModel::Cloudy23Fg20,
+        );
+        let parsed_obs: Vec<ParsedObs> = cols
+            .into_iter()
+            .map(|(ion, val)| {
+                ParsedObs::from_constraint(&IonConstraint {
+                    ion: ion.spec().name.into(),
+                    log_n: val,
+                    sigma: 0.05,
+                    flag: ObsCensorFlag::Detection,
+                })
+                .expect("valid synthetic constraint")
+            })
+            .collect();
+
+        let model_2p = ForwardModel::new(
+            parsed_obs.clone(),
+            z_red,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::TwoPhasePieCie,
+            true,
+            &priors,
+        );
+
+        // Start away from true_nh1 on j=0 (so j=0 accepts a step) and right at the upper
+        // prior boundary on j=1 (so j=1 rejects both -delta and +delta).
+        let init_x = vec![
+            (true_nh1 + 0.8).clamp(model_2p.params[0].lo, model_2p.params[0].hi),
+            model_2p.params[1].hi,
+            true_t1,
+            true_nhi1,
+            true_t2,
+            true_nh2,
+            0.0,
+        ];
+        assert!(model_2p.in_prior(&init_x), "initial test point must be in prior");
+        let initial_lp = model_2p.log_posterior(&init_x);
+        assert!(initial_lp.is_finite());
+
+        // Precondition check: verify j=0 improves at step_frac=0.10 and then j=1 rejects both
+        // directions (with +delta exceeding params[1].hi), directly exercising the bug path.
+        let mut probe_x = init_x.clone();
+        let d0 = (model_2p.params[0].hi - model_2p.params[0].lo) * 0.10;
+        let lp_j0_minus = {
+            probe_x[0] = init_x[0] - d0;
+            model_2p.log_posterior(&probe_x)
+        };
+        assert!(
+            lp_j0_minus > initial_lp,
+            "precondition: j=0 must improve at step_frac=0.10 ({lp_j0_minus} <= {initial_lp})"
+        );
+        let d1 = (model_2p.params[1].hi - model_2p.params[1].lo) * 0.10;
+        probe_x[1] = init_x[1] - d1;
+        assert!(
+            model_2p.log_posterior(&probe_x) <= lp_j0_minus,
+            "precondition: j=1 -delta must be rejected"
+        );
+        probe_x[1] = init_x[1] + d1;
+        assert!(
+            probe_x[1] > model_2p.params[1].hi && model_2p.log_posterior(&probe_x) == f64::NEG_INFINITY,
+            "precondition: j=1 +delta must leave prior bounds"
+        );
+
+        // Pattern search must roll back every rejected coordinate trial and keep lp synchronized.
+        let (refined_x, refined_lp) = model_2p.pattern_search_refine(init_x, initial_lp);
+        assert!(
+            model_2p.in_prior(&refined_x),
+            "pattern_search_refine left rejected coordinate outside prior: {:?}",
+            refined_x
+        );
+        for (j, (v, p)) in refined_x.iter().zip(model_2p.params.iter()).enumerate() {
+            assert!(
+                v.is_finite() && *v >= p.lo && *v <= p.hi,
+                "coord {} ({}) out of bounds [{}, {}]: {}",
+                j,
+                p.key,
+                p.lo,
+                p.hi,
+                v
+            );
+        }
+        let eval_refined_lp = model_2p.log_posterior(&refined_x);
+        assert!(eval_refined_lp.is_finite());
+        assert!(
+            (eval_refined_lp - refined_lp).abs() < 1e-12,
+            "stale lp after pattern_search_refine: tracked={} vs evaluated={}",
+            refined_lp,
+            eval_refined_lp
+        );
+        assert!(
+            refined_lp >= initial_lp,
+            "pattern_search_refine degraded log_posterior: {} < {}",
+            refined_lp,
+            initial_lp
+        );
+
+        // Full find_initial_map check across all model kinds and multiple seeds.
+        let models = [
+            ForwardModel::new(
+                parsed_obs.clone(),
+                z_red,
+                IonizationModel::Cloudy23Fg20,
+                AbsorberModelKind::SinglePhasePie,
+                false,
+                &priors,
+            ),
+            model_2p,
+            ForwardModel::new(
+                parsed_obs,
+                z_red,
+                IonizationModel::Cloudy23Fg20,
+                AbsorberModelKind::PureCie,
+                false,
+                &priors,
+            ),
+        ];
+
+        for model in &models {
+            for &seed in &[7u64, 42, 465, 12345] {
+                let init_sample = model.sample_prior(&mut Rng64::from_seed(seed));
+                let init_sample_lp = model.log_posterior(&init_sample);
+
+                let (map_x, map_lp) = model.find_initial_map_with_lp(seed);
+                assert_eq!(model.find_initial_map(seed), map_x);
+                assert!(
+                    model.in_prior(&map_x),
+                    "find_initial_map ({:?}, seed={}) returned out-of-prior point: {:?}",
+                    model.model_kind,
+                    seed,
+                    map_x
+                );
+                for (j, (v, p)) in map_x.iter().zip(model.params.iter()).enumerate() {
+                    assert!(
+                        v.is_finite() && *v >= p.lo && *v <= p.hi,
+                        "coord {} ({}) out of bounds [{}, {}]: {}",
+                        j,
+                        p.key,
+                        p.lo,
+                        p.hi,
+                        v
+                    );
+                }
+                let eval_lp = model.log_posterior(&map_x);
+                assert!(eval_lp.is_finite());
+                assert!(
+                    (eval_lp - map_lp).abs() < 1e-12,
+                    "find_initial_map ({:?}, seed={}) lp mismatch: tracked={} vs evaluated={}",
+                    model.model_kind,
+                    seed,
+                    map_lp,
+                    eval_lp
+                );
+                assert!(
+                    map_lp >= init_sample_lp,
+                    "find_initial_map ({:?}, seed={}) failed to beat initial prior sample: {} < {}",
+                    model.model_kind,
+                    seed,
+                    map_lp,
+                    init_sample_lp
+                );
+            }
+        }
     }
 }
