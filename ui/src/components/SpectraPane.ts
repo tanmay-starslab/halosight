@@ -3407,6 +3407,18 @@ export class SpectraPane {
     return this.zoomModalPromise;
   }
 
+  openActiveIonZoom(): boolean {
+    const visible = this.getVisibleSpectra();
+    const target =
+      (this.selectedIonId ? visible.find((s) => s.ionId === this.selectedIonId) : undefined) ??
+      visible[0] ??
+      this.spectra[0] ??
+      null;
+    if (!target) return false;
+    this.openIonZoom(target);
+    return true;
+  }
+
   openIonZoom(spec: IonSpectrum): void {
     this.selectedIonId = spec.ionId;
     this.zoomIonId = spec.ionId;

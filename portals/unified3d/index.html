@@ -520,8 +520,8 @@
     background: var(--accent, #d9a441);
   }
   .drawer-close-btn {
-    width: 24px;
-    height: 24px;
+    width: 28px;
+    height: 28px;
     border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
@@ -538,22 +538,36 @@
     border-color: var(--cg-edge);
     color: var(--ink);
   }
-  #v3d-controls {
+  .drawer-scroll-body {
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(161, 161, 170, 0.32) transparent;
+    scroll-padding-top: 8px;
+    scroll-padding-bottom: 16px;
+  }
+  [data-theme="light"] .drawer-scroll-body {
+    scrollbar-color: rgba(24, 24, 27, 0.22) transparent;
+  }
+  .drawer-scroll-body::-webkit-scrollbar { width: 5px; height: 5px; }
+  .drawer-scroll-body::-webkit-scrollbar-track { background: transparent; }
+  .drawer-scroll-body::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.30); border-radius: 999px; }
+  .drawer-scroll-body::-webkit-scrollbar-thumb:hover { background: rgba(217, 164, 65, 0.56); }
+  [data-theme="light"] .drawer-scroll-body::-webkit-scrollbar-thumb { background: rgba(24, 24, 27, 0.20); }
+  [data-theme="light"] .drawer-scroll-body::-webkit-scrollbar-thumb:hover { background: rgba(184, 132, 32, 0.56); }
+  #v3d-controls {
+    flex: 0 0 auto;
+    overflow: visible;
     padding: 10px 10px 16px;
     box-sizing: border-box;
     background: transparent;
     border: 0;
     display: block !important;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(161, 161, 170, 0.32) transparent;
-  }
-  [data-theme="light"] #v3d-controls {
-    scrollbar-color: rgba(24, 24, 27, 0.22) transparent;
   }
   #v3d-controls > .v3c {
     position: static !important;
@@ -573,12 +587,6 @@
     display: flex !important;
     flex-direction: column !important;
   }
-  #v3d-controls::-webkit-scrollbar { width: 5px; height: 5px; }
-  #v3d-controls::-webkit-scrollbar-track { background: transparent; }
-  #v3d-controls::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.30); border-radius: 999px; }
-  #v3d-controls::-webkit-scrollbar-thumb:hover { background: rgba(217, 164, 65, 0.56); }
-  [data-theme="light"] #v3d-controls::-webkit-scrollbar-thumb { background: rgba(24, 24, 27, 0.20); }
-  [data-theme="light"] #v3d-controls::-webkit-scrollbar-thumb:hover { background: rgba(184, 132, 32, 0.56); }
   #v3d-controls .v3c-body,
   #v3d-controls .v3c-col {
     display: flex !important;
@@ -2077,7 +2085,8 @@
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls <span id="v3d-cvd-pill" class="v3d-cvd-pill" hidden>Cividis CVD</span></span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
-    <section id="v3d-quality-card" class="v3d-superres-card" aria-label="Volume Resolution and Stellar Source">
+    <div id="v3d-controls-scroll" class="drawer-scroll-body">
+      <section id="v3d-quality-card" class="v3d-superres-card" aria-label="Volume Resolution and Stellar Source">
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Volume Quality &amp; Stars</span>
         <span class="v3d-superres-hint" id="v3d-quality-res-hint">256^3 x 5 LOD</span>
@@ -2142,7 +2151,8 @@
       </div>
       <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
     </section>
-    <div id="v3d-controls"></div>
+      <div id="v3d-controls"></div>
+    </div>
   </aside>
 
   <!-- Polite Frosted-Glass Toast -->
