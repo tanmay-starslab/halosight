@@ -209,6 +209,8 @@ impl BlackHoleParticles {
 ///
 /// Loaders store `x_HI = 0` when the snapshot has no `NeutralHydrogenAbundance`, so a
 /// non-positive value falls back to the CLOUDY c17.03 H I fraction at `(n_H, T, Z, z)`.
+/// shortcut: an exact `x_HI = 0` stored by a snapshot that does have the field (fully ionized
+/// gas) is also replaced by CLOUDY, which is ~0 for such gas; add a per-snapshot flag if needed.
 #[inline]
 pub fn neutral_hydrogen_fraction(x_hi: f64, nh_cm3: f64, temp_k: f64, z_zsun: f64, redshift: f64) -> f64 {
     if x_hi.is_finite() && x_hi > 0.0 {
@@ -374,14 +376,33 @@ impl GasSnapshot {
     /// [`GasSnapshot::neutral_fraction`].
     #[inline]
     pub fn electron_density(&self, i: usize) -> f64 {
+        self.explicit_electron_density(i)
+            .unwrap_or_else(|| self.electron_density_from_neutral_fraction(i, self.neutral_fraction(i)))
+    }
+
+    /// [`GasSnapshot::electron_density`] for a caller that already holds `x_HI = neutral_fraction(i)`
+    /// (saves a second CLOUDY lookup when the snapshot has neither `x_HI` nor `n_e`).
+    #[inline]
+    pub fn electron_density_with_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
+        self.explicit_electron_density(i)
+            .unwrap_or_else(|| self.electron_density_from_neutral_fraction(i, x_hi))
+    }
+
+    #[inline]
+    fn explicit_electron_density(&self, i: usize) -> Option<f64> {
         if self.ne_cm3.len() == self.len() {
             let ne = self.ne_cm3[i] as f64;
             if ne.is_finite() && ne >= 0.0 {
-                return ne;
+                return Some(ne);
             }
         }
+        None
+    }
+
+    #[inline]
+    fn electron_density_from_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
         let nh = (self.nh_cm3[i] as f64).max(0.0);
-        nh * (1.0 - self.neutral_fraction(i)).max(1.0e-4) * 1.16
+        nh * (1.0 - x_hi).max(1.0e-4) * 1.16
     }
 
     /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).
