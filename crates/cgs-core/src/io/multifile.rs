@@ -262,8 +262,14 @@ fn sum_file_bytes(paths: &[PathBuf]) -> Result<u64, IoError> {
 /// `_find_amr_output` in `scripts/hdf5_mmap_bridge.py`.
 pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
     let name_of = |p: &Path| p.file_name().and_then(|s| s.to_str()).map(str::to_owned);
+    // info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
     let is_ramses_info = |p: &Path| {
-        p.is_file() && name_of(p).is_some_and(|n| n.starts_with("info_") && n.ends_with(".txt"))
+        p.is_file()
+            && name_of(p).is_some_and(|n| {
+                n.strip_prefix("info_")
+                    .and_then(|r| r.strip_suffix(".txt"))
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            })
     };
     let enzo_param = |p: &Path| -> Option<PathBuf> {
         if p.extension().is_some_and(|e| e == "hierarchy") {
@@ -286,7 +292,8 @@ pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
             .iter()
             .find(|p| is_ramses_info(p))
             .cloned()
-            .or_else(|| entries.iter().find_map(|p| enzo_param(p)))
+            // A run directory with flat DD0000, DD0001, ... outputs opens the latest one.
+            .or_else(|| entries.iter().rev().find_map(|p| enzo_param(p)))
     } else if is_ramses_info(path) {
         Some(path.to_path_buf())
     } else {
@@ -1503,6 +1510,40 @@ mod tests {
         write_dummy(&root.join("RD0001"), 8);
         assert_eq!(detect_amr_output(&root.join("snap_099.hdf5")), None);
         assert_eq!(detect_amr_output(&root.join("RD0001")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_amr_detection_edge_cases() {
+        let root = make_temp_dir("amr_edges");
+        // An HDF5 snapdir with stray info_*.txt files is not a RAMSES output.
+        let snapdir = root.join("snapdir_099");
+        fs::create_dir_all(&snapdir).unwrap();
+        write_dummy(&snapdir.join("info_notes.txt"), 4);
+        write_dummy(&snapdir.join("info_rt_00080.txt"), 4);
+        write_dummy(&snapdir.join("snap_099.0.hdf5"), 8);
+        assert_eq!(detect_amr_output(&snapdir), None);
+
+        // A flat Enzo run directory opens its latest output.
+        let run = root.join("run");
+        fs::create_dir_all(&run).unwrap();
+        for name in ["DD0000", "DD0001", "DD0002"] {
+            write_dummy(&run.join(name), 4);
+            write_dummy(&run.join(format!("{name}.hierarchy")), 4);
+        }
+        assert_eq!(detect_amr_output(&run), Some(run.join("DD0002")));
+        assert_eq!(
+            crate::io::inspect_path_fast(&run).unwrap().sim_code,
+            crate::io::SimCodeKind::EnzoGrid
+        );
+
+        let ramses = root.join("output_00001");
+        fs::create_dir_all(&ramses).unwrap();
+        write_dummy(&ramses.join("info_00001.txt"), 4);
+        assert_eq!(
+            crate::io::inspect_path_fast(&ramses).unwrap().sim_code,
+            crate::io::SimCodeKind::RamsesAmr
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

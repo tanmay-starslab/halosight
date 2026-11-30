@@ -296,7 +296,16 @@ pub fn inspect_path_fast(path: &Path) -> Result<SimulationManifest, IoError> {
         // AMR outputs carry their code in `format`; fields are only known once yt opens them.
         FileFormat::CgsSnap | FileFormat::AmrYt => Ok(SimulationManifest {
             format: shard_set.format,
-            sim_code: SimCodeKind::GenericHdf5,
+            sim_code: match shard_set.format {
+                FileFormat::AmrYt
+                    if PathBuf::from(format!("{}.hierarchy", shard_set.root_path.display()))
+                        .is_file() =>
+                {
+                    SimCodeKind::EnzoGrid
+                }
+                FileFormat::AmrYt => SimCodeKind::RamsesAmr,
+                _ => SimCodeKind::GenericHdf5,
+            },
             display_name: shard_set.display_name,
             root_path: shard_set.root_path,
             shard_count: shard_set.shards.len(),
