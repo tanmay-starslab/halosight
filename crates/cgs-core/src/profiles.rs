@@ -680,7 +680,6 @@ pub fn compute_radial_profiles(
     let t_slice = &snap.temp_k;
     let met_slice = &snap.metallicity_zsun;
     let mass_slice = &snap.mass_msun;
-    let xhi_slice = &snap.x_hi;
 
     let acc = (0..n_chunks)
         .into_par_iter()
@@ -705,8 +704,7 @@ pub fn compute_radial_profiles(
                     if !nh.is_finite() || !temp.is_finite() || !mass.is_finite() || mass <= 0.0 {
                         continue;
                     }
-                    let xhi = (xhi_slice[i] as f64).clamp(0.0, 1.0);
-                    let ne = electron_density_cm3(nh, xhi);
+                    let ne = snap.electron_density(i).max(1.0e-16); // loaded n_e (ElectronAbundance) when present
                     // Cell volume proxy V_i = m_i / rho_i proportional to m_i / n_H
                     let vol = mass / nh;
 
