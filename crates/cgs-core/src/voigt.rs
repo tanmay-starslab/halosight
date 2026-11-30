@@ -353,6 +353,50 @@ impl Default for SynthesisConfig {
     }
 }
 
+/// Largest spectral grid a synthesis request may ask for. The LSF kernel can span
+/// half the grid, so the per-ion cost grows as n^2; 16k keeps a worst-case request
+/// to about a second while staying 4x above the GET endpoint's 4096 clamp.
+pub const MAX_SYNTHESIS_PIXELS: usize = 16_384;
+/// Widest velocity window a synthesis request may ask for [km/s].
+pub const MAX_SYNTHESIS_SPAN_KMS: f64 = 20_000.0;
+
+impl SynthesisConfig {
+    /// Bound user-supplied values so a request cannot exhaust memory or CPU:
+    /// pixel count, velocity window, b_turb and R are clamped to their documented
+    /// ranges and non-finite values fall back to defaults.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let span = self.v_max_kms - self.v_min_kms;
+        let window_ok = self.v_min_kms.is_finite()
+            && self.v_max_kms.is_finite()
+            && span > 0.0
+            && span <= MAX_SYNTHESIS_SPAN_KMS;
+        let (v_min_kms, v_max_kms) = if window_ok {
+            (self.v_min_kms, self.v_max_kms)
+        } else {
+            (d.v_min_kms, d.v_max_kms)
+        };
+        Self {
+            v_min_kms,
+            v_max_kms,
+            num_pixels: self.num_pixels.clamp(16, MAX_SYNTHESIS_PIXELS),
+            b_turb_kms: if self.b_turb_kms.is_finite() {
+                self.b_turb_kms.clamp(0.0, 500.0)
+            } else {
+                d.b_turb_kms
+            },
+            // R <= 10 already meant "no LSF" in the synthesis path; keep that.
+            resolving_power: self
+                .resolving_power
+                .filter(|r| r.is_finite() && *r > 10.0)
+                .map(|r| r.clamp(300.0, 150_000.0)),
+            snr: self.snr.filter(|s| s.is_finite()),
+            noise_seed: self.noise_seed,
+            run_voigt_fit: self.run_voigt_fit,
+        }
+    }
+}
+
 /// A single fitted Voigt absorption component.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtComponent {
@@ -415,8 +459,10 @@ fn synthesize_ion_spectrum_impl(
     cfg: &SynthesisConfig,
     use_batch_simd: bool,
 ) -> IonSpectrum {
+    // Every caller (HTTP, chat, live RPC) reaches this point, so bound the request here.
+    let cfg = &cfg.sanitized();
     let spec = ion.spec();
-    let n_pix = cfg.num_pixels.max(16);
+    let n_pix = cfg.num_pixels;
     let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
     let velocity_kms: Vec<f64> = (0..n_pix)
         .map(|i| cfg.v_min_kms + (i as f64) * dv)
@@ -935,6 +981,39 @@ mod tests {
         let asym = a / (PI.sqrt() * u * u);
         let rel_err = ((h - asym) / asym).abs();
         assert!(rel_err < 1e-3, "Far-wing Lorentzian relative error {rel_err}");
+    }
+
+    #[test]
+    fn synthesis_config_is_bounded_before_allocation() {
+        let hostile = SynthesisConfig {
+            v_min_kms: 5.0,
+            v_max_kms: 5.0,
+            num_pixels: usize::MAX,
+            b_turb_kms: f64::NAN,
+            resolving_power: Some(11.0),
+            snr: Some(f64::INFINITY),
+            ..SynthesisConfig::default()
+        };
+        let s = hostile.sanitized();
+        assert_eq!(s.num_pixels, MAX_SYNTHESIS_PIXELS);
+        assert_eq!((s.v_min_kms, s.v_max_kms), (-600.0, 600.0));
+        assert_eq!(s.b_turb_kms, 5.0);
+        assert_eq!(s.resolving_power, Some(300.0));
+        assert_eq!(s.snr, None);
+
+        // Defaults pass through unchanged, and R <= 10 still disables the LSF.
+        let d = SynthesisConfig::default().sanitized();
+        assert_eq!(d.num_pixels, 601);
+        assert_eq!(d.resolving_power, Some(20_000.0));
+        let off = SynthesisConfig { resolving_power: Some(0.0), ..SynthesisConfig::default() };
+        assert_eq!(off.sanitized().resolving_power, None);
+
+        // The synthesis path itself never allocates more than the cap (LSF off to keep
+        // the debug-build test fast).
+        let no_lsf = SynthesisConfig { resolving_power: None, ..hostile };
+        let spec = synthesize_ion_spectrum(IonId::CIV, &[], &no_lsf);
+        assert_eq!(spec.velocity_kms.len(), MAX_SYNTHESIS_PIXELS);
+        assert!(spec.velocity_kms.iter().all(|v| v.is_finite()));
     }
 
     #[test]
