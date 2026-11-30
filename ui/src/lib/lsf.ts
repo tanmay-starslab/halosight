@@ -17,14 +17,23 @@ const SERVER_ION_ORDER = [
   'SiIV', 'CIV', 'NV', 'OVI', 'NeVIII', 'OVII', 'OVIII', 'FeXVII',
 ];
 
-/** Rust `IonId::index()` for a server ion name, or -1 if unknown. */
+/** Rust `IonId::index()` for a server ion name or catalog id (e.g. 'OVI' or 'OVI_1032'), or -1 if unknown. */
 export function serverIonIndex(ionId: string): number {
-  return SERVER_ION_ORDER.indexOf(ionId);
+  const direct = SERVER_ION_ORDER.indexOf(ionId);
+  if (direct >= 0) return direct;
+  return SERVER_ION_ORDER.indexOf(ionId.split('_')[0]);
 }
 
 /** Seed `synthesize_ion_spectrum` uses for ion `ionIndex` (position in `ALL_IONS`). */
 export function serverIonNoiseSeed(baseSeed: bigint, ionIndex: number): bigint {
   return (baseSeed + ((BigInt(ionIndex + 1) * ION_SEED_MUL) & M64)) & M64;
+}
+
+/** Resolving power applied to a spectrum in `band` ('UV', 'EUV', or 'X-ray'). */
+export function bandResolvingPower(band: IonSpectrum['band'], controls: SpectraControls): number {
+  if (band === 'EUV') return controls.rEUV;
+  if (band === 'X-ray') return controls.rXray;
+  return controls.rUV;
 }
 
 /** Resolving power the server applies to every ion for the current band filter. */

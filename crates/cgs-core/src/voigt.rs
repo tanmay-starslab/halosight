@@ -1525,20 +1525,43 @@ mod tests {
     /// Each line is convolved at its own band's resolving power; UV lines ignore the X-ray R.
     #[test]
     fn test_per_band_resolving_power() {
-        let ions = [IonId::HI, IonId::OVI, IonId::NeVIII, IonId::OVII];
+        let ions = [IonId::HI, IonId::CIV, IonId::NV, IonId::OVI, IonId::NeVIII, IonId::OVII];
         let samples = single_cell(&ions, 14.0, 0.0);
-        let uv_only = SynthesisConfig { resolving_power: Some(18_000.0), snr: None, ..SynthesisConfig::default() };
-        let xray = SynthesisConfig { resolving_power_xray: Some(2_500.0), ..uv_only.clone() };
+        let uv_only = SynthesisConfig {
+            resolving_power: Some(18_000.0),
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let xray = SynthesisConfig {
+            resolving_power_xray: Some(2_500.0),
+            ..uv_only.clone()
+        };
         let a = synthesize_all_16_ions(&samples, &uv_only);
         let b = synthesize_all_16_ions(&samples, &xray);
         let get = |v: &[IonSpectrum], ion: IonId| v.iter().find(|s| s.ion == ion).unwrap().clone();
+        assert_eq!(get(&b, IonId::NV).band, "UV");
         assert_eq!(get(&b, IonId::OVI).band, "UV");
         assert_eq!(get(&b, IonId::NeVIII).band, "EUV");
         assert_eq!(get(&b, IonId::OVII).band, "X-ray");
         assert_eq!(get(&a, IonId::HI).flux_lsf, get(&b, IonId::HI).flux_lsf);
         let min = |f: &[f64]| f.iter().cloned().fold(f64::INFINITY, f64::min);
+        let fwhm = |s: &IonSpectrum| {
+            let half = 0.5 * (1.0 - min(&s.flux_lsf));
+            let lo = s.velocity_kms.iter().zip(&s.flux_lsf).find(|&(_, &f)| 1.0 - f >= half).unwrap().0;
+            let hi = s.velocity_kms.iter().zip(&s.flux_lsf).rev().find(|&(_, &f)| 1.0 - f >= half).unwrap().0;
+            hi - lo
+        };
         let (o7_uv, o7_x) = (get(&a, IonId::OVII), get(&b, IonId::OVII));
         assert!(min(&o7_x.flux_lsf) > min(&o7_uv.flux_lsf) + 1e-3, "O VII must be smeared by R = 2500");
+        assert!(
+            (fwhm(&o7_x) - 120.0).abs() < 25.0,
+            "O VII FWHM at R=2500 should be ~120 km/s, got {}",
+            fwhm(&o7_x)
+        );
+        assert!(
+            fwhm(&o7_x) > fwhm(&o7_uv) * 3.0,
+            "O VII at R=2500 must be much broader than at R=18000"
+        );
     }
 
     /// The UI re-convolves `flux_true` on R / S/N changes with a port of `convolve_lsf` and
