@@ -124,10 +124,62 @@ pub struct ArchiveProvidersResponse {
     pub ingested_survey_count: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TapBodyReadError {
+    TooLarge,
+    Transport(String),
+}
+
+/// Incrementally stream an upstream TAP response body up to `max_bytes`.
+/// Rejects upfront if `Content-Length > max_bytes`, and aborts mid-stream as soon
+/// as accumulated bytes would exceed `max_bytes` without buffering the full payload.
+async fn read_bounded_tap_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TapBodyReadError> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(TapBodyReadError::TooLarge);
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(64 * 1024))
+        .unwrap_or(8 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| TapBodyReadError::Transport(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(TapBodyReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn write_cached_tap_result_async(
+    cache_dir: PathBuf,
+    cache_key: String,
+    result: TapTableResult,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        write_cached_tap_result(&cache_dir, &cache_key, &result);
+    })
+    .await;
+}
+
 /// `GET /api/archive/providers`
 pub async fn archive_providers_handler(State(state): State<AppState>) -> Json<ArchiveProvidersResponse> {
     let cache_dir = tap_cache_dir(&state);
-    let cached_datasets = list_cached_tap_datasets(&cache_dir);
+    let cache_dir_for_list = cache_dir.clone();
+    let cached_datasets =
+        tokio::task::spawn_blocking(move || list_cached_tap_datasets(&cache_dir_for_list))
+            .await
+            .unwrap_or_default();
     let ingested_survey_count = state
         .custom_obs_surveys
         .read()
@@ -218,7 +270,15 @@ async fn execute_tap_query_with_cache(
     let cache_dir = tap_cache_dir(state);
 
     if !bypass_cache {
-        if let Some(mut cached) = read_cached_tap_result(&cache_dir, &cache_key) {
+        let cache_dir_for_read = cache_dir.clone();
+        let cache_key_for_read = cache_key.clone();
+        let cached_opt = tokio::task::spawn_blocking(move || {
+            read_cached_tap_result(&cache_dir_for_read, &cache_key_for_read)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(mut cached) = cached_opt {
             cached.cache_hit = true;
             cached.source_mode = "disk_cache".to_string();
             cached.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -237,7 +297,7 @@ async fn execute_tap_query_with_cache(
         .unwrap_or_else(|| provider.bibtex.clone());
 
     // Live HTTPS IVOA TAP sync execution (unless prefer_offline or offline environment)
-    let mut fallback_reason: Option<String> = None;
+    let fallback_reason: Option<String>;
     if !prefer_offline && std::env::var("CGS_TAP_OFFLINE_ONLY").ok().as_deref() != Some("1") {
         let form_params = [
             ("REQUEST", "doQuery"),
@@ -257,8 +317,8 @@ async fn execute_tap_query_with_cache(
 
         match resp_res {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(bytes) = resp.bytes().await {
-                    if bytes.len() <= MAX_LIVE_TAP_BYTES {
+                match read_bounded_tap_body(resp, MAX_LIVE_TAP_BYTES).await {
+                    Ok(bytes) => {
                         let body_text = String::from_utf8_lossy(&bytes);
                         match parse_tap_response_body(&body_text, capped_rows) {
                             Ok((columns, rows)) if !rows.is_empty() => {
@@ -282,7 +342,12 @@ async fn execute_tap_query_with_cache(
                                     notice: None,
                                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                                 };
-                                write_cached_tap_result(&cache_dir, &cache_key, &res);
+                                write_cached_tap_result_async(
+                                    cache_dir.clone(),
+                                    cache_key.clone(),
+                                    res.clone(),
+                                )
+                                .await;
                                 return Ok(res);
                             }
                             Ok(_) => {
@@ -296,11 +361,18 @@ async fn execute_tap_query_with_cache(
                                 ));
                             }
                         }
-                    } else {
+                    }
+                    Err(TapBodyReadError::TooLarge) => {
                         fallback_reason = Some(
                             "Live TAP payload exceeded 8 MiB bound; serving curated offline mirror."
                                 .to_string(),
                         );
+                    }
+                    Err(TapBodyReadError::Transport(_)) => {
+                        fallback_reason = Some(format!(
+                            "Live {} TAP stream interrupted; serving deterministic curated observational mirror.",
+                            provider.short_name
+                        ));
                     }
                 }
             }
@@ -353,7 +425,7 @@ async fn execute_tap_query_with_cache(
         notice: fallback_reason,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
-    write_cached_tap_result(&cache_dir, &cache_key, &res);
+    write_cached_tap_result_async(cache_dir, cache_key, res.clone()).await;
     Ok(res)
 }
 
@@ -886,13 +958,134 @@ pub async fn archive_ingest_handler(
 
 #[cfg(test)]
 mod tests {
+    use super::{read_bounded_tap_body, TapBodyReadError, MAX_LIVE_TAP_BYTES};
     use crate::{build_router, AppState};
     use axum::{
         body::Body,
         http::{header, Request, StatusCode},
     };
     use http_body_util::BodyExt;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    async fn read_http_request_head(stream: &mut tokio::net::TcpStream) {
+        let mut req_buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < req_buf.len() {
+            match stream.read(&mut req_buf[total..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n;
+                    if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_tap_body_accepts_payload_within_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"id,ra,dec\ngal1,142.15,40.02\n".to_vec();
+        let payload_srv = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_http_request_head(&mut stream).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&payload_srv).await;
+            let _ = stream.flush().await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client.get(format!("http://{addr}/tap")).send().await.unwrap();
+        let bytes = read_bounded_tap_body(resp, MAX_LIVE_TAP_BYTES).await.unwrap();
+        assert_eq!(bytes, payload);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_tap_body_rejects_oversized_content_length_upfront() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let declared_len = MAX_LIVE_TAP_BYTES + 1;
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_http_request_head(&mut stream).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.flush().await;
+            // Client rejects upfront from Content-Length without reading body.
+            let mut drain = [0u8; 16];
+            let _ = stream.read(&mut drain).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client.get(format!("http://{addr}/tap")).send().await.unwrap();
+        let err = read_bounded_tap_body(resp, MAX_LIVE_TAP_BYTES).await.unwrap_err();
+        assert_eq!(err, TapBodyReadError::TooLarge);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_tap_body_aborts_chunked_stream_over_8mib_without_buffering_full_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let bytes_sent_srv = Arc::clone(&bytes_sent);
+
+        // Attempt to stream 64 MiB in 64 KiB chunked-encoding frames (no Content-Length).
+        let total_chunks = 1024usize;
+        let chunk_size = 64 * 1024usize;
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_http_request_head(&mut stream).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk_header = format!("{chunk_size:x}\r\n");
+            let chunk_body = vec![b'x'; chunk_size];
+            for _ in 0..total_chunks {
+                if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk_body).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                bytes_sent_srv.fetch_add(chunk_size, Ordering::Relaxed);
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client.get(format!("http://{addr}/tap")).send().await.unwrap();
+        let err = read_bounded_tap_body(resp, MAX_LIVE_TAP_BYTES).await.unwrap_err();
+        assert_eq!(err, TapBodyReadError::TooLarge);
+        srv.await.unwrap();
+
+        // Must abort mid-stream well before the full 64 MiB payload is transmitted.
+        let sent = bytes_sent.load(Ordering::Relaxed);
+        assert!(
+            sent < 32 * 1024 * 1024,
+            "expected stream to abort well before 32 MiB, but mock upstream wrote {sent} bytes"
+        );
+    }
 
     #[tokio::test]
     async fn api_archive_all_five_routes_work_end_to_end() {
