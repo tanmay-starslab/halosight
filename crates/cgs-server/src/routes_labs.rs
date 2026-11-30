@@ -15,7 +15,7 @@ use crate::{
     neutron_star_api, obs_api, outflows_api, pdr_astrochem_api, project_api, proto_disk_api,
     radio_api, regions_api, reionization_api, selection_api, shocks_api, starforge_api,
     stellar_evo_api, stellar_wind_api, substructure_api,
-    svo_api, tap_archive_api, timeseries_api, tng_api,
+    svo_api, tap_archive_api, timeseries_api, tng_api, tng_spectra,
     transients_api, universal_import_api, vo_api, voigt_api, xray_binary_api, xray_maps_api,
     xrism_sz_api, AppState,
 };
@@ -138,6 +138,31 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/tng/batch-fetch",
             post(tng_api::tng_batch_fetch_handler),
+        )
+        // IllustrisTNG SALSA Synthetic Absorption Spectra API
+        .route(
+            "/api/tng/spectra/catalog",
+            get(tng_spectra::tng_spectra_catalog_handler),
+        )
+        .route(
+            "/api/tng/spectra/files",
+            get(tng_spectra::tng_spectra_files_handler),
+        )
+        .route(
+            "/api/tng/spectra/fetch",
+            post(tng_spectra::tng_spectra_fetch_handler),
+        )
+        .route(
+            "/api/tng/spectra/sightlines",
+            post(tng_spectra::tng_spectra_sightlines_handler),
+        )
+        .route(
+            "/api/tng/spectra/load-local",
+            post(tng_spectra::tng_spectra_load_local_handler),
+        )
+        .route(
+            "/api/tng/spectra/cache",
+            get(tng_spectra::tng_spectra_cache_handler),
         )
         .route(
             "/api/archive/providers",

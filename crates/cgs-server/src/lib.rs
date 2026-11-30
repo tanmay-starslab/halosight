@@ -59,6 +59,7 @@ pub mod svo_api;
 pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod tng_spectra;
 pub mod transients_api;
 pub mod universal_import_api;
 pub mod vo_api;
