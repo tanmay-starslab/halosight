@@ -368,6 +368,7 @@ fn synthesize_voigt_rows_from_state(
         step_kpc: None,
         num_samples: None,
         redshift: Some(redshift),
+        hubble_flow: true,
     };
     let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
     let synth_cfg = SynthesisConfig {
@@ -402,6 +403,7 @@ fn synthesize_absorber_summary_from_state(
         step_kpc: None,
         num_samples: None,
         redshift: Some(redshift),
+        hubble_flow: true,
     };
     let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
     let synth_cfg = SynthesisConfig {
@@ -941,6 +943,7 @@ pub async fn execute_samp_broadcast(
                     step_kpc: None,
                     num_samples: None,
                     redshift: Some(redshift),
+                    hubble_flow: true,
                 };
                 let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
                 let spectra = synthesize_all_16_ions(&ray_res.samples, &SynthesisConfig::default());
