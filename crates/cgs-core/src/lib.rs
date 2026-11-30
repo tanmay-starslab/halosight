@@ -615,9 +615,24 @@ pub use stellar_evo::{
     SOLAR_TAU_MS_GYR, T_EFF_SUN_K, Z_SUN,
 };
 pub use io::{
-    filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
-    load_multifile_subvolume, write_image_fits_2d, write_spectrum_fits_1d, ImageFitsMeta,
-    SpectrumExportMeta, StreamingLoadStats, SubvolumeFilter,
+    build_abs_spectra_api_path, build_abs_spectra_filename, build_integral_api_path,
+    build_integral_filename, build_local_combined_filename, build_voronoi_sightline_api_path,
+    build_voronoi_sightline_filename, ckpc_h_to_physical_kpc, filter_snapshot_subvolume,
+    format_spectrum_ascii, load_hdf5_subvolume, load_multifile_subvolume, map_temet_line_to_ion,
+    match_uniform_fullbox_rays, obs_ew_to_rest_ew_angstrom, obs_wave_grid_to_velocity_kms,
+    obs_wave_to_velocity_kms, parse_salsa_filename, parse_temet_spectrum_json,
+    periodic_impact_parameter_2d_kpc, periodic_min_image, salsa_epoch_by_redshift,
+    salsa_epoch_by_tng_snapshot, salsa_instrument_spec, salsa_integral_field_spec, salsa_ion_spec,
+    salsa_line_spec, salsa_registry_catalog, salsa_sightline_config_spec, salsa_simulation_spec,
+    temet_line_rest_wavelength_a, temet_payload_to_ion_spectra, temet_ray_to_cutout_rayspec,
+    uniform_fullbox_ray_index, uniform_fullbox_ray_pos, write_image_fits_2d, write_spectrum_fits_1d,
+    CutoutRayGeometry, ImageFitsMeta, ParsedSalsaFilename, SalsaEpochSpec, SalsaInstrumentSpec,
+    SalsaIntegralFieldSpec, SalsaIonSpec, SalsaLineSpec, SalsaRegistryCatalog,
+    SalsaSightlineConfigSpec, SalsaSimulationSpec, SpectrumExportMeta, StreamingLoadStats,
+    SubvolumeFilter, TemetConvertedLine, TemetLineRawData, TemetSingleSpectrumPayload,
+    UniformGridRayMatch, SALSA_FULLBOX_TILES_PER_DIM, SALSA_INSTRUMENTS, SALSA_INTEGRAL_FIELDS,
+    SALSA_IONS, SALSA_LINES, SALSA_REDSHIFTS, SALSA_SIGHTLINE_CONFIGS, SALSA_SIMULATIONS,
+    TNG_LITTLE_H,
 };
 pub use projections::{
     export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
