@@ -1,5 +1,6 @@
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
+import { activeResolvingPower } from '../lib/lsf';
 import {
   cleanTngApiKey,
   getTngSessionApiKey,
@@ -994,6 +995,8 @@ export interface CastSightlineResult {
   provenanceCapsule?: SightlineProvenanceCapsule | null;
   anomalies?: SightlineAnomalyFlag[];
   multiMessenger?: MultiMessengerIntegrals | null;
+  /** Server base noise seed (decimal u64), for client-side re-convolution. */
+  noiseSeed?: string;
 }
 
 interface AtomicLineData {
@@ -2190,12 +2193,7 @@ export async function castSightlineRay(params: {
       rayLengthKpc = vlen;
     }
   }
-  const rActive =
-    controls.bandFilter === 'EUV'
-      ? controls.rEUV
-      : controls.bandFilter === 'X-ray'
-        ? controls.rXray
-        : controls.rUV;
+  const rActive = activeResolvingPower(controls);
 
   try {
     const res = await fetch(endpoint, {
@@ -2310,6 +2308,7 @@ export async function castSightlineRay(params: {
           provenanceCapsule: parsedCapsule,
           anomalies: parsedAnomalies,
           multiMessenger: parsedMultiMessenger,
+          ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
         };
       }
     }

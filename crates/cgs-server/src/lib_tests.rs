@@ -415,6 +415,9 @@ use std::io::Read;
         assert_eq!(resp.status(), StatusCode::OK);
         let v: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        // The UI re-convolves with this seed, so it must be the per-object one actually used.
+        let seed = GasSnapshot::hash_object_seed("cgm-488530", "CGM", "TNG50-1");
+        assert_eq!(v["noise_seed"], seed.to_string());
         let a = &v["attribution"];
         assert_eq!(a["ion"], "HI");
         assert_eq!(a["v_lo_kms"], -600.0);
@@ -467,6 +470,8 @@ use std::io::Read;
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(v["attribution"]["ion"], "HI");
         assert!(v["attribution"]["cells"].is_array());
+        let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
+        assert_eq!(v["noise_seed"], default_seed.to_string());
     }
 
     #[tokio::test]
@@ -4347,6 +4352,56 @@ use std::io::Read;
             rparsed.get("provenance").is_some(),
             "/api/ray/cast must include provenance capsule"
         );
+    }
+
+    #[tokio::test]
+    async fn test_ray_cast_stops_when_client_aborts() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-raycast-abort");
+        let app = build_router(state.clone());
+        let body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 128
+            }
+        })
+        .to_string();
+        let cast = || {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+        };
+        let casts = || state.counters.read().unwrap().total_raycasts;
+
+        // Warm the snapshot so the aborted request reaches the blocking worker, then time a
+        // warm cast so the wait below scales with machine speed.
+        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
+        let t0 = std::time::Instant::now();
+        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
+        let warm = t0.elapsed();
+        assert_eq!(casts(), 2);
+
+        // Poll once, then drop the future: what an aborted browser fetch does to the handler.
+        let dropped = tokio::time::timeout(std::time::Duration::ZERO, cast()).await;
+        assert!(dropped.is_err(), "request must still be in flight when dropped");
+        let deadline = std::time::Instant::now() + warm * 4 + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            assert_eq!(casts(), 2, "an aborted cast must not run synthesis to completion");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(casts(), 3);
     }
 
     #[tokio::test]
