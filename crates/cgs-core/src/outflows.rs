@@ -9,8 +9,10 @@
 use crate::galaxy_props::{infer_m200c_from_rvir, orthonormal_disk_basis, G_KPC_KMS2_PER_MSUN};
 use crate::ionization::{ion_number_density, IonId};
 use crate::profiles::{nfw_concentration_c200, nfw_enclosed_fraction};
+use crate::projections::MIN_KERNEL_SUPPORT_RCELL;
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta, SplitMix64};
 use crate::voigt::faddeeva_voigt_h;
+use crate::xray::cell_volume_kpc3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, SQRT_2, TAU};
@@ -1716,8 +1718,11 @@ pub fn synthesize_down_the_barrel(
         u: f64,
         v: f64,
         s: f64,
-        hsml: f64,
-        n_ion: f64,
+        inv_h_eff2: f64,
+        /// Peak normalized 2D column density $n_{\rm ion}\,V_i\,\mathrm{CM\_PER\_KPC}\cdot\frac{9}{4\pi h_{\rm eff}^2}$ [$\mathrm{cm}^{-2}$].
+        col_peak_cm2: f64,
+        /// Cell ion number proxy $n_{\rm ion}\,V_i$ [$\mathrm{cm}^{-3}\,\mathrm{kpc}^3$] for scattered emission weighting.
+        ion_number_kpc3: f64,
         v_los: f64,
         b_kms: f64,
         r_kpc: f64,
@@ -1750,13 +1755,28 @@ pub fn synthesize_down_the_barrel(
             let u = dot3(rel, e1);
             let v = dot3(rel, e2);
             let s = dot3(rel, n_obs);
-            let hsml = (snap.hsml_kpc[i] as f64).clamp(0.45, 5.5);
+
+            // Physical cell volume $V_i = m_i / \rho_i$ [kpc^3] (matching `projections.rs` & `fits_export.rs`).
+            let vol_kpc3 = cell_volume_kpc3(snap, i);
+            let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * PI)).cbrt();
+            // Full 2D kernel support radius: respect physical `hsml_kpc`, floored at
+            // `MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc` for gap-free coverage without artificially
+            // inflating compact cold ISM/outflow cells to a fixed 0.45 kpc floor.
+            let h_eff = (snap.hsml_kpc[i] as f64)
+                .max(MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
+                .max(1.0e-3);
 
             // Only keep cells that can intersect the continuum aperture or P-Cygni scattering halo
             let r_perp = (u * u + v * v).sqrt();
-            if r_perp > r_ap_kpc * 4.5 + hsml {
+            if r_perp > r_ap_kpc * 4.5 + h_eff {
                 return None;
             }
+
+            let inv_h_eff2 = 1.0 / (h_eff * h_eff);
+            let ion_number_kpc3 = n_ion * vol_kpc3;
+            // Normalized 2D kernel prefactor so $\int_0^{h_{\rm eff}} 2\pi b\,W_{\rm 2D}(b; h_{\rm eff})\,db = 1$
+            // for $W_{\rm 2D}(b; h_{\rm eff}) = \frac{9}{4\pi h_{\rm eff}^2}(1 - b^2/h_{\rm eff}^2)^{5/4}$.
+            let col_peak_cm2 = ion_number_kpc3 * CM_PER_KPC * (9.0 / (4.0 * PI)) * inv_h_eff2;
 
             let vel = [
                 snap.vx_kms[i] as f64,
@@ -1773,8 +1793,9 @@ pub fn synthesize_down_the_barrel(
                 u,
                 v,
                 s,
-                hsml,
-                n_ion,
+                inv_h_eff2,
+                col_peak_cm2,
+                ion_number_kpc3,
                 v_los,
                 b_kms,
                 r_kpc: r,
@@ -1804,15 +1825,14 @@ pub fn synthesize_down_the_barrel(
                 let du = p.u - u0;
                 let dv_sky = p.v - v0;
                 let b2 = du * du + dv_sky * dv_sky;
-                // Effective smoothing kernel radius (compact support 2*hsml)
-                let h_eff = p.hsml * 1.45;
-                if b2 >= h_eff * h_eff {
+                let q2 = b2 * p.inv_h_eff2;
+                if q2 >= 1.0 {
                     continue;
                 }
-                let chord_kpc = 2.0 * (h_eff * h_eff - b2).sqrt();
-                // Gaussian-like transverse weight peaking at cloud center
-                let w_trans = (1.0 - b2 / (h_eff * h_eff)).powf(0.75);
-                let dn_col = p.n_ion * (chord_kpc * CM_PER_KPC) * w_trans;
+                let one_minus_q2 = 1.0 - q2;
+                // Volume-conserving 2D kernel contribution:
+                // $\Delta N_{\rm ion}(b) = n_{\rm ion}\,V_i\,\mathrm{CM\_PER\_KPC}\cdot W_{\rm 2D}(b; h_{\rm eff})$.
+                let dn_col = p.col_peak_cm2 * one_minus_q2 * one_minus_q2.sqrt().sqrt();
                 if dn_col <= 0.0 {
                     continue;
                 }
@@ -1907,7 +1927,7 @@ pub fn synthesize_down_the_barrel(
                 continue;
             }
             // Geometric dilution 1 / r^2 weighting of central UV continuum illuminating the scattering cloud
-            let illum = p.n_ion * p.hsml.powi(3) / (p.r_kpc * p.r_kpc + 4.0);
+            let illum = p.ion_number_kpc3 / (p.r_kpc * p.r_kpc + 4.0);
             if illum <= 0.0 {
                 continue;
             }
@@ -3332,6 +3352,228 @@ mod tests {
             "empty x_hi NaID EW {} vs zeroed {}",
             res_empty.dtb.ew_abs_ang,
             res_zero.dtb.ew_abs_ang
+        );
+    }
+
+    /// Build an exact uniform-density foreground gas slab of thickness `thickness_kpc`
+    /// centered transversely on the disk axis (`x, y in [-half_xy_kpc, +half_xy_kpc]`,
+    /// `z in [z_min_kpc, z_min_kpc + thickness_kpc]`) with exact physical cell masses
+    /// $m_i = \rho\,V_i$ so `cell_volume_kpc3` equals `dx * dy * dz` identically.
+    #[allow(clippy::too_many_arguments)]
+    fn build_uniform_foreground_slab(
+        nh: f64,
+        temp_k: f64,
+        z_zsun: f64,
+        v_out_kms: f64,
+        half_xy_kpc: f64,
+        z_min_kpc: f64,
+        thickness_kpc: f64,
+        n_xy: usize,
+        n_z: usize,
+        hsml_kpc_val: f64,
+    ) -> GasSnapshot {
+        use crate::xray::{KPC3_TO_CM3, MSUN_G, M_P_G, X_HYDROGEN};
+
+        let dx = (2.0 * half_xy_kpc) / (n_xy as f64);
+        let dz = thickness_kpc / (n_z as f64);
+        let vol_cell_kpc3 = dx * dx * dz;
+        let rho_cgs = nh * M_P_G / X_HYDROGEN;
+        let mass_cell_msun = (rho_cgs * vol_cell_kpc3 * KPC3_TO_CM3) / MSUN_G;
+        let total = n_xy * n_xy * n_z;
+
+        let mut x_kpc = Vec::with_capacity(total);
+        let mut y_kpc = Vec::with_capacity(total);
+        let mut z_kpc = Vec::with_capacity(total);
+        let mut vx_kms = Vec::with_capacity(total);
+        let mut vy_kms = Vec::with_capacity(total);
+        let mut vz_kms = Vec::with_capacity(total);
+        let mut nh_cm3 = Vec::with_capacity(total);
+        let mut temp = Vec::with_capacity(total);
+        let mut met = Vec::with_capacity(total);
+        let mut hsml = Vec::with_capacity(total);
+        let mut mass = Vec::with_capacity(total);
+        let mut xhi = Vec::with_capacity(total);
+
+        for iz in 0..n_z {
+            let z = z_min_kpc + ((iz as f64) + 0.5) * dz;
+            for iy in 0..n_xy {
+                let y = -half_xy_kpc + ((iy as f64) + 0.5) * dx;
+                for ix in 0..n_xy {
+                    let x = -half_xy_kpc + ((ix as f64) + 0.5) * dx;
+                    x_kpc.push(x as f32);
+                    y_kpc.push(y as f32);
+                    z_kpc.push(z as f32);
+                    vx_kms.push(0.0);
+                    vy_kms.push(0.0);
+                    vz_kms.push(v_out_kms as f32);
+                    nh_cm3.push(nh as f32);
+                    temp.push(temp_k as f32);
+                    met.push(z_zsun as f32);
+                    hsml.push(hsml_kpc_val as f32);
+                    mass.push(mass_cell_msun as f32);
+                    xhi.push(if temp_k < 1.5e4 { 0.8 } else { 1.0e-4 });
+                }
+            }
+        }
+
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: "Analytical Uniform Foreground Slab".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: total,
+                redshift: 0.0,
+                box_size_kpc: 80.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 150.0, // r_ap_kpc = 0.02 * 150 = 3.0 kpc
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms,
+            vy_kms,
+            vz_kms,
+            nh_cm3,
+            temp_k: temp,
+            metallicity_zsun: met,
+            hsml_kpc: hsml,
+            mass_msun: mass,
+            x_hi: xhi,
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn down_the_barrel_uniform_slab_recovers_exact_analytical_column_density() {
+        // Issue #454 regression test: a uniform-density gas slab of density n_ion and thickness L
+        // must yield EXACT down-the-barrel column density N = n_ion * L independent of particle
+        // resolution and smoothing length hsml (eliminating the 16x-3000x unnormalized overcount).
+        let nh = 1.0_f64;
+        let temp_k = 1.0e4_f64;
+        let z_zsun = 1.0_f64;
+        let thickness_kpc = 10.0_f64;
+        let n_ion_exact = dtb_ion_number_density(DtbIonId::MgII, nh, temp_k, z_zsun, 0.8, 0.0);
+        assert!(n_ion_exact > 1.0e-9, "expected active MgII density");
+        let col_exact = n_ion_exact * (thickness_kpc * CM_PER_KPC);
+
+        // Vary both particle resolution (n_xy, n_z) and smoothing length (hsml_kpc), including
+        // hsml values well below the old 0.45 kpc floor and well above the grid spacing.
+        let cases: &[(usize, usize, f64)] = &[
+            (16, 8, 0.05),
+            (24, 12, 0.50),
+            (24, 12, 2.00),
+            (32, 16, 0.10),
+            (32, 16, 3.00),
+        ];
+
+        let mut max_rel_err = 0.0_f64;
+        for &(n_xy, n_z, hsml_val) in cases {
+            let snap = build_uniform_foreground_slab(
+                nh,
+                temp_k,
+                z_zsun,
+                150.0,
+                10.0, // half_xy = 10 kpc >> r_ap (3 kpc) + h_eff (<= 3.5 kpc)
+                2.0,
+                thickness_kpc,
+                n_xy,
+                n_z,
+                hsml_val,
+            );
+            let res = synthesize_down_the_barrel(
+                &snap,
+                &OutflowAnalysisRequest {
+                    dtb_ion: Some("MgII".to_string()),
+                    inclination_deg: Some(0.0),
+                    dtb_num_rays: Some(36),
+                    r_max_kpc: Some(40.0),
+                    include_pcygni_emission: Some(false),
+                    ..Default::default()
+                },
+            );
+            let col_rec = 10.0_f64.powf(res.log10_column_density_cm2);
+            let rel_err = (col_rec - col_exact).abs() / col_exact;
+            max_rel_err = max_rel_err.max(rel_err);
+            assert!(
+                rel_err < 0.02,
+                "slab (n_xy={n_xy}, n_z={n_z}, hsml={hsml_val}): recovered N={col_rec:.4e}, exact N={col_exact:.4e} (rel_err={:.3}%)",
+                rel_err * 100.0
+            );
+
+            // Also verify integrated optical depth matches exact atomic curve-of-growth:
+            // integral tau_blue(v) dv = sigma_0 * f_blue * lambda_blue * N_ion
+            let spec = DtbIonId::MgII.spec();
+            let dv = res.velocity_kms[1] - res.velocity_kms[0];
+            let tau_int: f64 = res.tau_blue.iter().map(|&t| t * dv).sum();
+            let tau_int_exact =
+                VOIGT_SIGMA_V_PREFACTOR * spec.f_osc_blue * spec.lambda_blue_ang * col_exact;
+            let tau_rel_err = (tau_int - tau_int_exact).abs() / tau_int_exact;
+            assert!(
+                tau_rel_err < 0.03,
+                "slab (n_xy={n_xy}, n_z={n_z}, hsml={hsml_val}): tau integral {tau_int:.4e} vs exact {tau_int_exact:.4e} (rel_err={:.3}%)",
+                tau_rel_err * 100.0
+            );
+        }
+        eprintln!(
+            "[Issue #454] Uniform slab analytical column recovery max rel err across {} cases: {:.4}%",
+            cases.len(),
+            max_rel_err * 100.0
+        );
+    }
+
+    #[test]
+    fn down_the_barrel_dense_compact_slab_eliminates_3000x_overcount() {
+        // Dense cold ISM/outflow regime (n_H = 5 cm^-3, thin L = 1.0 kpc slab, small hsml = 0.08 kpc)
+        // where the old unnormalized sphere splatting + hsml >= 0.45 kpc floor inflated N_ion by
+        // ~300x-3000x. With volume-conserving 2D kernel normalization, N_ion = n_ion * L is exact.
+        let nh = 5.0_f64;
+        let temp_k = 8.0e3_f64;
+        let z_zsun = 1.0_f64;
+        let thickness_kpc = 1.0_f64;
+        let n_ion_exact = dtb_ion_number_density(DtbIonId::SiII, nh, temp_k, z_zsun, 0.8, 0.0);
+        let col_exact = n_ion_exact * (thickness_kpc * CM_PER_KPC);
+
+        let snap = build_uniform_foreground_slab(
+            nh,
+            temp_k,
+            z_zsun,
+            120.0,
+            7.5,
+            2.0,
+            thickness_kpc,
+            30, // dx = 0.5 kpc, dz = 0.25 kpc, small cell volume
+            4,
+            0.08, // far below old 0.45 kpc floor
+        );
+        let res = synthesize_down_the_barrel(
+            &snap,
+            &OutflowAnalysisRequest {
+                dtb_ion: Some("SiII".to_string()),
+                inclination_deg: Some(0.0),
+                dtb_num_rays: Some(36),
+                r_max_kpc: Some(40.0),
+                include_pcygni_emission: Some(false),
+                ..Default::default()
+            },
+        );
+        let col_rec = 10.0_f64.powf(res.log10_column_density_cm2);
+        let rel_err = (col_rec - col_exact).abs() / col_exact;
+        assert!(
+            rel_err < 0.02,
+            "dense compact slab: recovered N={col_rec:.4e} vs exact N={col_exact:.4e} (ratio={:.3}x, rel_err={:.3}%)",
+            col_rec / col_exact,
+            rel_err * 100.0
         );
     }
 }
