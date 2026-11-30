@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use cgs_core::atlas::{DiskCache, DiskCacheEntryStatus};
+use cgs_core::atlas::{DiskCache, DiskCacheEntryStatus, DiskCacheRead};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -25,7 +25,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = resolve_confined_hf_url(state, &proxy_path)?;
     let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
+    if let Some(read) = cache_read(&state.cache, state.cache.safe_path(entry.scale, &rel)).await {
         match read.status {
             DiskCacheEntryStatus::Fresh => {
                 state.inc_disk_cache_hit();
@@ -74,7 +74,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
         }
         return None;
     }
-    let bytes = match resp.bytes().await {
+    let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(_) => {
             state.circuit_breaker.record_failure(&host);
@@ -87,9 +87,11 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     };
     state.circuit_breaker.record_success(&host);
     state.inc_disk_cache_miss();
-    let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
+    if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
+        atomic_write_disk_cache(&state.cache, &p, &bytes).await;
+    }
     state.invalidate_stats_cache();
-    Some(bytes.to_vec())
+    Some(bytes)
 }
 
 /// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
@@ -175,7 +177,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate)
     let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
+    if let Some(read) = cache_read(&state.cache, state.cache.safe_path(entry.scale, &rel)).await {
         match read.status {
             DiskCacheEntryStatus::Fresh => {
                 state.inc_disk_cache_hit();
@@ -252,7 +254,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             .into_response();
     }
 
-    let bytes = match resp.bytes().await {
+    let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
             state.circuit_breaker.record_failure(&host);
@@ -273,7 +275,9 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     state.circuit_breaker.record_success(&host);
     state.inc_disk_cache_miss();
-    let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
+    if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
+        atomic_write_disk_cache(&state.cache, &p, &bytes).await;
+    }
     state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
@@ -287,7 +291,35 @@ pub(crate) struct HfCacheQuery {
     url: String,
 }
 
-async fn atomic_write_disk_cache(cache: &Arc<DiskCache>, dest: &std::path::Path, bytes: &[u8]) {
+/// Largest upstream HF body the proxy will buffer (the biggest published cube is well under this).
+pub(crate) const MAX_HF_BODY_BYTES: usize = 512 * 1024 * 1024;
+
+/// Read an upstream body, refusing anything over `MAX_HF_BODY_BYTES` instead of buffering it.
+async fn read_body_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > MAX_HF_BODY_BYTES as u64) {
+        return Err(format!("upstream body exceeds {MAX_HF_BODY_BYTES} bytes"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len() + chunk.len() > MAX_HF_BODY_BYTES {
+            return Err(format!("upstream body exceeds {MAX_HF_BODY_BYTES} bytes"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Cache reads can be tens of MB, so keep the file I/O off the async worker threads.
+async fn cache_read(cache: &Arc<DiskCache>, path: Option<PathBuf>) -> Option<DiskCacheRead> {
+    let path = path?;
+    let cache = Arc::clone(cache);
+    tokio::task::spawn_blocking(move || cache.read_path_checked(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(crate) async fn atomic_write_disk_cache(cache: &Arc<DiskCache>, dest: &std::path::Path, bytes: &[u8]) {
     let cache_clone = Arc::clone(cache);
     let dest_owned = dest.to_path_buf();
     let payload = bytes.to_vec();
@@ -364,7 +396,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired
     let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = state.cache.read_path_checked(&cache_path) {
+    if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
         match read.status {
             DiskCacheEntryStatus::Fresh => {
                 state.inc_disk_cache_hit();
@@ -449,7 +481,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
             .into_response();
     }
 
-    let bytes = match resp.bytes().await {
+    let bytes = match read_body_capped(resp).await {
         Ok(b) => b,
         Err(e) => {
             state.circuit_breaker.record_failure(&host);
@@ -702,7 +734,7 @@ pub(crate) async fn portals_asset_handler(
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
             let mut stale_fallback: Option<Vec<u8>> = None;
-            if let Some(read) = state.cache.read_path_checked(&cache_path) {
+            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                 match read.status {
                     DiskCacheEntryStatus::Fresh => {
                         state.inc_disk_cache_hit();
@@ -1336,7 +1368,7 @@ async fn fetch_hosted_asset_bytes(
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
         let mut stale_fallback: Option<Vec<u8>> = None;
-        if let Some(read) = state.cache.read_path_checked(&cache_path) {
+        if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
             match read.status {
                 DiskCacheEntryStatus::Fresh => {
                     state.inc_disk_cache_hit();
@@ -1421,7 +1453,7 @@ async fn fetch_hosted_asset_bytes(
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
             let mut stale_fallback: Option<Vec<u8>> = None;
-            if let Some(read) = state.cache.read_path_checked(&cache_path) {
+            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
                 match read.status {
                     DiskCacheEntryStatus::Fresh => {
                         state.inc_disk_cache_hit();
@@ -1744,5 +1776,37 @@ fn guess_content_type(path: &str) -> &'static str {
         "text/csv"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve one raw HTTP response and return its URL.
+    async fn one_shot(head: &'static str, body: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn upstream_body_over_cap_is_refused_before_buffering() {
+        // Claims 1 TB; must be rejected from the header, not allocated.
+        let url = one_shot("HTTP/1.1 200 OK\r\nContent-Length: 1000000000000\r\n\r\n", b"").await;
+        let resp = reqwest::get(&url).await.unwrap();
+        assert!(read_body_capped(resp).await.is_err());
+
+        let url = one_shot("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"hello").await;
+        let resp = reqwest::get(&url).await.unwrap();
+        assert_eq!(read_body_capped(resp).await.unwrap(), b"hello");
     }
 }
