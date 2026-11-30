@@ -1321,7 +1321,7 @@ export class ProjectBundleModal {
       ? formatHumanLabel(b.active_lab.lab_id, LAB_LABELS)
       : 'Main 3D Stage';
     const modeLabel = b.ui_mode === 'explorer' ? 'Explorer' : 'Research';
-    const themeLabel = b.theme === 'light' ? 'Light Alabaster' : 'Dark Obsidian';
+    const themeLabel = b.theme === 'light' ? 'Light' : 'Dark';
 
     const items = [
       { label: 'Active Dataset', val: `${b.dataset.halo_id} (${b.dataset.simulation_code})` },

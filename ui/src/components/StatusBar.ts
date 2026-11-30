@@ -1,7 +1,6 @@
 import { store } from '../state/store';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { formatMathHtml } from '../utils/mathFormat';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 function escapeHtml(raw: string): string {
@@ -73,11 +72,8 @@ export class StatusBar {
   readonly el: HTMLElement;
   private dotEl!: HTMLElement;
   private snapshotEl!: HTMLElement;
-  private cellsEl!: HTMLElement;
-  private rayLatEl!: HTMLElement;
-  private voxLatEl!: HTMLElement;
-  private memEl!: HTMLElement;
   private engineEl!: HTMLElement;
+  private remoteHost: string | null = null;
 
   constructor() {
     ensureStatusBarStyles();
@@ -88,32 +84,19 @@ export class StatusBar {
     store.subscribe((state) => this.sync(state));
   }
 
+  setRemoteHost(host: string | null): void {
+    const normalized = host && host.trim() ? host.trim() : null;
+    if (this.remoteHost === normalized) return;
+    this.remoteHost = normalized;
+    this.sync(store.get());
+  }
+
   private render(): void {
     this.el.innerHTML = `
       <div class="status-group status-group-left">
         <span class="status-item status-snapshot-item">
           <span class="status-dot" data-slot="engine-dot"></span>
           <span class="status-val status-snapshot-val sb-inline-group" data-slot="snapshot"></span>
-        </span>
-        <span class="status-sep sb-sep" aria-hidden="true"></span>
-        <span class="status-item">
-          <span>Cells:</span>
-          <span class="status-val" data-slot="cells"></span>
-        </span>
-        <span class="status-sep sb-sep" aria-hidden="true"></span>
-        <span class="status-item">
-          <span>Ray:</span>
-          <span class="status-val" data-slot="ray-lat"></span>
-        </span>
-        <span class="status-sep sb-sep" aria-hidden="true"></span>
-        <span class="status-item">
-          <span>Vox:</span>
-          <span class="status-val" data-slot="vox-lat"></span>
-        </span>
-        <span class="status-sep sb-sep" aria-hidden="true"></span>
-        <span class="status-item">
-          <span>Mem:</span>
-          <span class="status-val" data-slot="mem"></span>
         </span>
       </div>
 
@@ -140,10 +123,6 @@ export class StatusBar {
 
     this.dotEl = this.el.querySelector('[data-slot="engine-dot"]')!;
     this.snapshotEl = this.el.querySelector('[data-slot="snapshot"]')!;
-    this.cellsEl = this.el.querySelector('[data-slot="cells"]')!;
-    this.rayLatEl = this.el.querySelector('[data-slot="ray-lat"]')!;
-    this.voxLatEl = this.el.querySelector('[data-slot="vox-lat"]')!;
-    this.memEl = this.el.querySelector('[data-slot="mem"]')!;
     this.engineEl = this.el.querySelector('[data-slot="engine-label"]')!;
 
     this.el.querySelector('[data-action="open-credits"]')?.addEventListener('click', () => {
@@ -162,17 +141,15 @@ export class StatusBar {
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
 
     this.dotEl.classList.toggle('connected', t.connected);
+    this.engineEl.textContent = t.connected
+      ? this.remoteHost
+        ? `Remote: ${this.remoteHost}`
+        : 'Connected'
+      : 'Offline preview';
 
     if (!isLocal) {
-      this.snapshotEl.innerHTML = renderSegments([obj.scale, obj.name, 'HF SSD Proxy']);
-      this.snapshotEl.title = `${obj.scale} — ${obj.name} (256³ × 5 LOD, HF SSD Proxy)`;
-      this.cellsEl.innerHTML = formatMathHtml('256^3 × 5 LOD');
-      this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
-      this.voxLatEl.textContent = '< 2 ms SSD';
-      this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
-      this.engineEl.innerHTML = t.connected
-        ? renderSegments(['Local SSD HF Proxy', `${t.cores} cores`])
-        : renderSegments(['Hosted Atlas', '901 objects']);
+      this.snapshotEl.innerHTML = renderSegments([obj.scale, obj.name]);
+      this.snapshotEl.title = `${obj.scale}: ${obj.name}`;
       return;
     }
 
@@ -183,13 +160,6 @@ export class StatusBar {
         ? 'Local NPZ'
         : 'Local HDF5';
     this.snapshotEl.innerHTML = renderSegments([localTag, t.snapshotLabel]);
-    this.snapshotEl.title = `${localTag} — ${t.snapshotLabel}`;
-    this.cellsEl.textContent = t.activeCells.toLocaleString();
-    this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
-    this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;
-    this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
-    this.engineEl.innerHTML = t.connected
-      ? renderSegments(['Rust SALSA + CLOUDY c17.03', `${t.cores} cores`])
-      : renderSegments(['Local Preview', '901 objects']);
+    this.snapshotEl.title = `${localTag}: ${t.snapshotLabel}`;
   }
 }

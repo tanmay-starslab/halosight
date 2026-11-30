@@ -369,9 +369,10 @@ export class StudioStore {
       telemetry: {
         connected: false,
         cores: (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 0) || 16,
-        rayLatencyMs: 4.2,
-        voxelizeLatencyMs: 14.8,
-        memoryMb: 312,
+        // 0 = not measured yet; never show invented numbers
+        rayLatencyMs: 0,
+        voxelizeLatencyMs: 0,
+        memoryMb: 0,
         activeCells: initial.object.cells,
         snapshotLabel: initial.object.name,
         lastError: null,

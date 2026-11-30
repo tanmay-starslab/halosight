@@ -41,7 +41,8 @@ class UiSoundEngine {
     } catch {
       // ignore storage errors
     }
-    return true;
+    // UI sounds are opt-in
+    return false;
   }
 
   private bindLifecycle(): void {

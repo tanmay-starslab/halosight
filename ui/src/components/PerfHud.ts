@@ -88,12 +88,16 @@ export class PerfHud {
   private fpsEl!: HTMLElement;
   private frameMsEl!: HTMLElement;
   private rendererEl!: HTMLElement;
+  private rayEl!: HTMLElement;
+  private voxEl!: HTMLElement;
   private memEl!: HTMLElement;
 
   private visible = false;
   private fps = 60;
   private frameMs = 16.7;
   private rawRenderer = '';
+  private rayLatencyMs = 0;
+  private voxelizeLatencyMs = 0;
   private memoryMb = 0;
 
   private lastIframeUpdateMs = 0;
@@ -129,7 +133,11 @@ export class PerfHud {
       <span class="perf-hud-sep" aria-hidden="true"></span>
       <div class="perf-hud-item perf-hud-renderer mono" data-slot="perf-renderer" title="Active WebGL2 Renderer">WebGL2</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
-      <div class="perf-hud-item mono" data-slot="perf-mem" title="Embedded Rust server RSS memory">-- MB</div>
+      <div class="perf-hud-item mono" data-slot="perf-ray" title="Sightline ray-casting latency">Ray —</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item mono" data-slot="perf-vox" title="Volume voxelization latency">Vox —</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item mono" data-slot="perf-mem" title="Embedded Rust server RSS memory">Mem —</div>
       <button
         type="button"
         class="perf-hud-close"
@@ -142,6 +150,8 @@ export class PerfHud {
     this.fpsEl = this.el.querySelector('[data-slot="perf-fps"]')!;
     this.frameMsEl = this.el.querySelector('[data-slot="perf-framems"]')!;
     this.rendererEl = this.el.querySelector('[data-slot="perf-renderer"]')!;
+    this.rayEl = this.el.querySelector('[data-slot="perf-ray"]')!;
+    this.voxEl = this.el.querySelector('[data-slot="perf-vox"]')!;
     this.memEl = this.el.querySelector('[data-slot="perf-mem"]')!;
 
     this.el.querySelector('[data-action="close-perf-hud"]')?.addEventListener('click', () => {
@@ -211,8 +221,15 @@ export class PerfHud {
   }
 
   updateMemoryMb(mb: number): void {
-    if (!Number.isFinite(mb) || mb < 0) return;
-    this.memoryMb = mb;
+    this.memoryMb = Number.isFinite(mb) && mb > 0 ? mb : 0;
+    if (this.visible) {
+      this.syncDisplay();
+    }
+  }
+
+  updateServerLatencies(rayMs: number, voxMs: number): void {
+    this.rayLatencyMs = Number.isFinite(rayMs) && rayMs > 0 ? rayMs : 0;
+    this.voxelizeLatencyMs = Number.isFinite(voxMs) && voxMs > 0 ? voxMs : 0;
     if (this.visible) {
       this.syncDisplay();
     }
@@ -307,6 +324,17 @@ export class PerfHud {
     this.rendererEl.textContent = trimRendererString(fullRenderer);
     this.rendererEl.title = `WebGL2 Renderer: ${fullRenderer}`;
 
-    this.memEl.textContent = this.memoryMb > 0 ? `${Math.round(this.memoryMb)} MB` : '-- MB';
+    this.rayEl.textContent =
+      Number.isFinite(this.rayLatencyMs) && this.rayLatencyMs > 0
+        ? `Ray ${this.rayLatencyMs.toFixed(1)} ms`
+        : 'Ray —';
+    this.voxEl.textContent =
+      Number.isFinite(this.voxelizeLatencyMs) && this.voxelizeLatencyMs > 0
+        ? `Vox ${this.voxelizeLatencyMs.toFixed(1)} ms`
+        : 'Vox —';
+    this.memEl.textContent =
+      Number.isFinite(this.memoryMb) && this.memoryMb > 0
+        ? `Mem ${Math.round(this.memoryMb)} MB`
+        : 'Mem —';
   }
 }

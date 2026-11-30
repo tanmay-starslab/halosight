@@ -25,7 +25,7 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
   {
     id: 'spectroscopy-lab',
     name: 'Spectroscopy Lab',
-    description: 'Split 3D + 16-Ion Voigt Spectra in Dark Obsidian with isometric camera',
+    description: 'Split 3D + 16-Ion Voigt Spectra in the dark theme with isometric camera',
     builtIn: true,
     layoutMode: 'split',
     splitRatio: 0.44,
@@ -54,7 +54,7 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
   {
     id: 'catalog-explorer',
     name: 'Catalog Explorer',
-    description: 'Light Alabaster analysis layout with object rail and radial/phase plots',
+    description: 'Light-theme analysis layout with object rail and radial/phase plots',
     builtIn: true,
     layoutMode: 'split',
     splitRatio: 0.38,

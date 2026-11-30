@@ -3301,7 +3301,6 @@ export class SpectraPane {
                 type="button"
                 data-action="prev-sightline"
                 data-tip-title="Previous Sightline"
-                data-tip="Step backward through the catalog sightlines for this object."
                 data-tip-shortcut="["
                 aria-label="Previous hosted sightline"
               >←</button>
@@ -3321,7 +3320,6 @@ export class SpectraPane {
                 type="button"
                 data-action="next-sightline"
                 data-tip-title="Next Sightline"
-                data-tip="Step forward through the catalog sightlines for this object."
                 data-tip-shortcut="]"
                 aria-label="Next hosted sightline"
               >→</button>
