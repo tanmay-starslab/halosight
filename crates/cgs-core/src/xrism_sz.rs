@@ -1121,14 +1121,20 @@ pub fn synthesize_xrism_fe_k_spectrum(
     // Effective photon normalization scaled by exposure time and cluster flux brightness.
     // Calibrated so a 100 ks XRISM Resolve Perseus core exposure yields ~14,000 total Fe-K counts
     // and ~1,800 counts in the peak 1 eV bin around Fe XXV w (matching Hitomi 2016 S/N).
-    let flux_scale = (exposure_ks / 100.0)
-        * (spec.lx_erg_s / 8.4e44).powf(0.28).clamp(0.45, 2.2)
-        * (bin_width_ev / 1.0);
-    let line_counts_norm = 14_500.0 * flux_scale;
-    let cont_counts_norm = 26.0 * flux_scale;
+    // `line_counts_norm` is total integrated counts per line (bin-width independent because the
+    // Gaussian profile multiplies by `de_kev`), whereas `cont_counts_norm` is counts per bin and
+    // scales linearly with `bin_width_ev`.
+    let exposure_scale = (exposure_ks / 100.0)
+        * (spec.lx_erg_s / 8.4e44).powf(0.28).clamp(0.45, 2.2);
+    let line_counts_norm = 14_500.0 * exposure_scale;
+    let cont_counts_norm = 26.0 * exposure_scale * (bin_width_ev / 1.0);
 
-    let sigma_lsf_kev = (fwhm_lsf_ev * 1e-3) * XRISM_FWHM_TO_SIGMA;
-    let sigma_ccd_kev = (130.0 * 1e-3) * XRISM_FWHM_TO_SIGMA; // Chandra ACIS 130 eV comparison
+    // Instrumental LSF is specified in the observed (detector) frame; since E_rest = (1 + z) E_obs,
+    // its rest-frame width on `energy_rest_kev` is sigma_lsf_rest = (1 + z) * sigma_lsf_obs.
+    let sigma_lsf_obs_kev = (fwhm_lsf_ev * 1e-3) * XRISM_FWHM_TO_SIGMA;
+    let sigma_lsf_rest_kev = sigma_lsf_obs_kev * (1.0 + redshift);
+    let sigma_ccd_obs_kev = (130.0 * 1e-3) * XRISM_FWHM_TO_SIGMA; // Chandra ACIS 130 eV comparison
+    let sigma_ccd_rest_kev = sigma_ccd_obs_kev * (1.0 + redshift);
     let doppler = 1.0 - v_bulk_kms / XRISM_C_KMS;
     let th_frac = (kt_kev / XRISM_FE_MASS_KEV).max(0.0).sqrt();
     let turb_frac = sigma_turb_kms / XRISM_C_KMS;
@@ -1168,15 +1174,15 @@ pub fn synthesize_xrism_fe_k_spectrum(
         };
         let sigma_intr_kev = (sigma_th_kev * sigma_th_kev + sigma_turb_kev * sigma_turb_kev).sqrt();
         let sigma_tot_kev =
-            ((sigma_intr_kev * rs_broaden).powi(2) + sigma_lsf_kev * sigma_lsf_kev)
+            ((sigma_intr_kev * rs_broaden).powi(2) + sigma_lsf_rest_kev * sigma_lsf_rest_kev)
                 .sqrt()
                 .max(1e-6);
         let sigma_thin_kev =
-            (sigma_intr_kev * sigma_intr_kev + sigma_lsf_kev * sigma_lsf_kev)
+            (sigma_intr_kev * sigma_intr_kev + sigma_lsf_rest_kev * sigma_lsf_rest_kev)
                 .sqrt()
                 .max(1e-6);
         let sigma_ccd_tot =
-            (sigma_intr_kev * sigma_intr_kev + sigma_ccd_kev * sigma_ccd_kev).sqrt();
+            (sigma_intr_kev * sigma_intr_kev + sigma_ccd_rest_kev * sigma_ccd_rest_kev).sqrt();
 
         // Total integrated counts in this component (normalized over bin width de_kev)
         let total_comp_counts = line_counts_norm * em * escape;
@@ -1212,7 +1218,7 @@ pub fn synthesize_xrism_fe_k_spectrum(
             escape_fraction: escape,
             thermal_sigma_ev: sigma_th_kev * 1000.0,
             turb_sigma_ev: sigma_turb_kev * 1000.0,
-            lsf_sigma_ev: sigma_lsf_kev * 1000.0,
+            lsf_sigma_ev: sigma_lsf_rest_kev * 1000.0,
             total_fwhm_ev: sigma_tot_kev * XRISM_SIGMA_TO_FWHM * 1000.0,
             integrated_counts: total_comp_counts,
         });
@@ -1267,7 +1273,7 @@ pub fn synthesize_xrism_fe_k_spectrum(
     let sigma_th_z_kev = fit_e_z * th_frac;
     let sigma_turb_z_kev = (fit_sigma_z_kev * fit_sigma_z_kev
         - sigma_th_z_kev * sigma_th_z_kev
-        - sigma_lsf_kev * sigma_lsf_kev)
+        - sigma_lsf_rest_kev * sigma_lsf_rest_kev)
         .max(0.0)
         .sqrt();
     let recovered_sigma_turb_kms = (sigma_turb_z_kev / fit_e_z.max(1.0)) * XRISM_C_KMS;
@@ -2386,5 +2392,210 @@ mod tests {
         let tex = format_xrism_sz_apj_latex(Some(&spec), Some(&sz));
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_fe_k_counts_and_ew_invariant_to_bin_width() {
+        // e_max - e_min = 0.70 keV = 700 eV -> num_bins = 1401, 701, 351 give
+        // exact bin_width_ev = 0.5, 1.0, 2.0 eV.
+        let configs = [(1401_usize, 0.5_f64), (701, 1.0), (351, 2.0)];
+        let results: Vec<XrismSpectrumResult> = configs
+            .iter()
+            .map(|&(num_bins, expected_bw)| {
+                let req = XrismSpectrumRequest {
+                    preset: XrismClusterPreset::Perseus,
+                    kt_kev: Some(4.05),
+                    sigma_turb_kms: Some(164.0),
+                    v_bulk_kms: Some(0.0),
+                    z_fe_solar: Some(0.65),
+                    tau_w: Some(2.2),
+                    redshift: Some(0.0179),
+                    exposure_ks: 100.0,
+                    fwhm_lsf_ev: 5.0,
+                    e_min_kev: 6.40,
+                    e_max_kev: 7.10,
+                    num_bins,
+                    seed: 42,
+                };
+                let res = synthesize_xrism_fe_k_spectrum(None, &req);
+                assert!(
+                    (res.bin_width_ev - expected_bw).abs() < 1e-9,
+                    "Expected bin_width_ev={expected_bw}, got {}",
+                    res.bin_width_ev
+                );
+                res
+            })
+            .collect();
+
+        let ref_res = &results[1]; // 1.0 eV baseline
+        let ref_cont: f64 = ref_res.continuum_counts.iter().sum();
+        let ref_ratio = ref_res.fe_k_line_counts / ref_cont;
+
+        for res in &results {
+            let cont_sum: f64 = res.continuum_counts.iter().sum();
+            let line_to_cont = res.fe_k_line_counts / cont_sum;
+
+            let rel_line =
+                (res.fe_k_line_counts - ref_res.fe_k_line_counts).abs() / ref_res.fe_k_line_counts;
+            assert!(
+                rel_line < 0.01,
+                "fe_k_line_counts varied by {:.3}% at bin_width_ev={} ({:.2} vs {:.2})",
+                rel_line * 100.0,
+                res.bin_width_ev,
+                res.fe_k_line_counts,
+                ref_res.fe_k_line_counts
+            );
+
+            let rel_tot = (res.total_counts - ref_res.total_counts).abs() / ref_res.total_counts;
+            assert!(
+                rel_tot < 0.01,
+                "total_counts varied by {:.3}% at bin_width_ev={} ({:.2} vs {:.2})",
+                rel_tot * 100.0,
+                res.bin_width_ev,
+                res.total_counts,
+                ref_res.total_counts
+            );
+
+            let rel_ratio = (line_to_cont - ref_ratio).abs() / ref_ratio;
+            assert!(
+                rel_ratio < 0.01,
+                "line/continuum ratio varied by {:.3}% at bin_width_ev={} ({:.5} vs {:.5})",
+                rel_ratio * 100.0,
+                res.bin_width_ev,
+                line_to_cont,
+                ref_ratio
+            );
+
+            // Analytic integrated counts per line must be strictly bin-width invariant
+            for (l, l_ref) in res.lines.iter().zip(ref_res.lines.iter()) {
+                let rel_int = (l.integrated_counts - l_ref.integrated_counts).abs()
+                    / l_ref.integrated_counts.max(1e-12);
+                assert!(
+                    rel_int < 1e-12,
+                    "Line {} integrated_counts changed at bin_width_ev={}: {} vs {}",
+                    l.id,
+                    res.bin_width_ev,
+                    l.integrated_counts,
+                    l_ref.integrated_counts
+                );
+            }
+
+            // Summed discrete profile of Fe XXV w must match its analytic integrated_counts
+            let w_sum: f64 = res.comp_w.iter().sum();
+            let rel_w = (w_sum - res.lines[0].integrated_counts).abs()
+                / res.lines[0].integrated_counts;
+            assert!(
+                rel_w < 0.01,
+                "Summed comp_w ({w_sum:.2}) differs from integrated_counts ({:.2}) by {:.3}% at bin_width_ev={}",
+                res.lines[0].integrated_counts,
+                rel_w * 100.0,
+                res.bin_width_ev
+            );
+        }
+    }
+
+    fn measure_profile_fwhm_ev(energy_kev: &[f64], profile: &[f64]) -> f64 {
+        let (peak_idx, &peak_val) = profile
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        let half = 0.5 * peak_val;
+
+        let mut left_e = energy_kev[0];
+        for i in (0..peak_idx).rev() {
+            if profile[i] <= half {
+                let frac = (half - profile[i]) / (profile[i + 1] - profile[i]).max(1e-30);
+                left_e = energy_kev[i] + frac * (energy_kev[i + 1] - energy_kev[i]);
+                break;
+            }
+        }
+
+        let mut right_e = energy_kev[energy_kev.len() - 1];
+        for i in (peak_idx + 1)..profile.len() {
+            if profile[i] <= half {
+                let frac = (half - profile[i]) / (profile[i - 1] - profile[i]).max(1e-30);
+                right_e = energy_kev[i] + frac * (energy_kev[i - 1] - energy_kev[i]);
+                break;
+            }
+        }
+
+        (right_e - left_e) * 1000.0
+    }
+
+    #[test]
+    fn test_observed_frame_lsf_fwhm_redshift_scaling() {
+        let z = 1.0_f64;
+
+        // (a) Large instrumental LSF (30 eV) at z = 1.0 with zero turbulence and minimal kT (0.8 keV),
+        // where thermal broadening is negligible (<0.1%): observed-frame FWHM must equal fwhm_lsf_ev
+        // (30 eV), NOT fwhm_lsf_ev / 2 (15 eV).
+        let req_lsf_dom = XrismSpectrumRequest {
+            preset: XrismClusterPreset::Perseus,
+            kt_kev: Some(0.8),
+            sigma_turb_kms: Some(0.0),
+            v_bulk_kms: Some(0.0),
+            z_fe_solar: Some(0.65),
+            tau_w: Some(0.0),
+            redshift: Some(z),
+            exposure_ks: 100.0,
+            fwhm_lsf_ev: 30.0,
+            e_min_kev: 6.40,
+            e_max_kev: 7.10,
+            num_bins: 1401,
+            seed: 42,
+        };
+        let res_dom = synthesize_xrism_fe_k_spectrum(None, &req_lsf_dom);
+        let obs_fwhm_dom = measure_profile_fwhm_ev(&res_dom.energy_obs_kev, &res_dom.comp_z);
+        assert!(
+            (obs_fwhm_dom - 30.0).abs() / 30.0 < 0.005,
+            "At z=1.0 with 30 eV LSF, observed-frame FWHM should be ~30.0 eV (not 15.0 eV), got {obs_fwhm_dom:.3} eV"
+        );
+
+        // (b) Nominal XRISM Resolve 5 eV LSF at z = 1.0 with zero turbulence:
+        // Verify rest-frame LSF sigma scales by (1 + z), observed-frame FWHM matches quadrature
+        // with residual thermal width, and deconvolved observed-frame LSF equals 5.0 eV (not 2.5 eV).
+        let req_5ev = XrismSpectrumRequest {
+            fwhm_lsf_ev: 5.0,
+            ..req_lsf_dom.clone()
+        };
+        let res_5ev = synthesize_xrism_fe_k_spectrum(None, &req_5ev);
+        let z_line = &res_5ev.lines[3];
+        let expected_lsf_sigma_rest_ev = 5.0 * (1.0 + z) * XRISM_FWHM_TO_SIGMA;
+        assert!(
+            (z_line.lsf_sigma_ev - expected_lsf_sigma_rest_ev).abs() < 1e-9,
+            "Rest-frame lsf_sigma_ev mismatch: got {}, expected {}",
+            z_line.lsf_sigma_ev,
+            expected_lsf_sigma_rest_ev
+        );
+
+        let obs_fwhm_5ev = measure_profile_fwhm_ev(&res_5ev.energy_obs_kev, &res_5ev.comp_z);
+        let th_fwhm_obs_ev = (z_line.thermal_sigma_ev * XRISM_SIGMA_TO_FWHM) / (1.0 + z);
+        let expected_obs_fwhm_ev = (5.0_f64.powi(2) + th_fwhm_obs_ev.powi(2)).sqrt();
+        assert!(
+            (obs_fwhm_5ev - expected_obs_fwhm_ev).abs() / expected_obs_fwhm_ev < 0.005,
+            "Observed-frame FWHM at z=1.0 (5 eV LSF) mismatch: got {obs_fwhm_5ev:.3} eV, expected {expected_obs_fwhm_ev:.3} eV"
+        );
+        let deconv_lsf_obs_ev = (obs_fwhm_5ev.powi(2) - th_fwhm_obs_ev.powi(2)).max(0.0).sqrt();
+        assert!(
+            (deconv_lsf_obs_ev - 5.0).abs() / 5.0 < 0.005,
+            "Deconvolved observed-frame LSF FWHM at z=1.0 should be 5.0 eV (not 2.5 eV), got {deconv_lsf_obs_ev:.3} eV"
+        );
+
+        // (c) Verify turbulent velocity deconvolution remains accurate at z = 1.0
+        let req_turb_z1 = XrismSpectrumRequest {
+            kt_kev: Some(5.0),
+            sigma_turb_kms: Some(200.0),
+            fwhm_lsf_ev: 5.0,
+            redshift: Some(z),
+            ..req_lsf_dom
+        };
+        let res_turb_z1 = synthesize_xrism_fe_k_spectrum(None, &req_turb_z1);
+        let rel_turb_err = (res_turb_z1.recovered_sigma_turb_kms - 200.0).abs() / 200.0;
+        assert!(
+            rel_turb_err < 0.02,
+            "sigma_turb recovery at z=1.0 failed: got {:.2} vs 200.0 km/s",
+            res_turb_z1.recovered_sigma_turb_kms
+        );
     }
 }
