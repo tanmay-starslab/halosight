@@ -1,6 +1,28 @@
 import { API_BASE } from '../api/client';
+import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+
+export type ContourAutoMode = 'sigma' | 'linear' | 'log';
+
+export interface IsoContourLevelPayload {
+  level: number;
+  polylines: Array<Array<[number, number]>>;
+  closed: boolean[];
+  segment_count: number;
+}
+
+export interface ContoursResponsePayload {
+  status: string;
+  width: number;
+  height: number;
+  mode: string;
+  smooth_sigma_px: number;
+  levels: IsoContourLevelPayload[];
+  total_polylines: number;
+  total_points: number;
+  elapsed_ms: number;
+}
 
 export type InspectorStretchMode =
   | 'linear'
@@ -800,6 +822,12 @@ export class Observatory2DInspector {
   private contrast = 1.0;
   private bias = 0.5;
   private showWcsGrid = false;
+  private showContours = false;
+  private contourMode: ContourAutoMode = 'sigma';
+  private contourLevels: IsoContourLevelPayload[] = [];
+  private contourMapShape: [number, number] = [0, 0];
+  private contourReqSeq = 0;
+  private contourAbort: AbortController | null = null;
   private drawerCollapsed = false;
 
   private regions: Region2D[] = [];
@@ -829,6 +857,8 @@ export class Observatory2DInspector {
   private biasInputEl!: HTMLInputElement;
   private biasValEl!: HTMLElement;
   private wcsBtnEl!: HTMLButtonElement;
+  private contoursBtnEl!: HTMLButtonElement;
+  private contourModeSelectEl!: HTMLSelectElement;
   private freezeBtnEl!: HTMLButtonElement;
   private profMetaEl!: HTMLElement;
   private xSparkCanvas!: HTMLCanvasElement;
@@ -910,6 +940,30 @@ export class Observatory2DInspector {
 
   isWcsGridVisible(): boolean {
     return this.showWcsGrid;
+  }
+
+  isContoursVisible(): boolean {
+    return this.showContours;
+  }
+
+  getContourMode(): ContourAutoMode {
+    return this.contourMode;
+  }
+
+  setContours(enabled: boolean, mode?: ContourAutoMode): void {
+    this.showContours = enabled;
+    if (mode) {
+      this.contourMode = mode;
+      this.contourModeSelectEl.value = mode;
+    }
+    this.syncToolbarButtons();
+    if (enabled) {
+      void this.fetchContours();
+    } else {
+      this.contourAbort?.abort();
+      this.contourLevels = [];
+      this.opts.onRedraw();
+    }
   }
 
   isFrozen(): boolean {
@@ -1005,6 +1059,9 @@ export class Observatory2DInspector {
   /** Notify inspector when the underlying map changes (e.g., new band/source/slab). */
   onMapDataUpdated(): void {
     this.redrawProfiler();
+    if (this.showContours) {
+      void this.fetchContours();
+    }
     if (this.activeRegionIdx >= 0 && this.regions[this.activeRegionIdx]) {
       const active = this.regions[this.activeRegionIdx];
       void this.fetchRegionStats(active);
@@ -1184,6 +1241,10 @@ export class Observatory2DInspector {
       this.drawWcsGridOverlay(ctx, mapRect, map);
     }
 
+    if (this.showContours && this.contourLevels.length > 0) {
+      this.drawContourOverlay(ctx, mapRect, map, isLight);
+    }
+
     // Frozen reference crosshair in gold
     if (this.frozen && this.frozenPix) {
       const fx = x + this.frozenPix.nx * w;
@@ -1359,6 +1420,92 @@ export class Observatory2DInspector {
     ctx.font = `500 7.5px ${UI_MONO}`;
     ctx.textBaseline = 'top';
     ctx.fillText(`Planck18 ${zTag}`, bx + boxW - 5, by + 2);
+
+    ctx.restore();
+  }
+
+  private drawContourOverlay(
+    ctx: CanvasRenderingContext2D,
+    mapRect: MapRect,
+    map: Map2DDescriptor,
+    isLight: boolean,
+  ): void {
+    const { x, y, w, h } = mapRect;
+    const [cw, ch] = this.contourMapShape;
+    const gridW = Math.max(1, cw || map.width);
+    const gridH = Math.max(1, ch || map.height);
+
+    const toCanvas = (px: number, py: number): [number, number] => {
+      const cx = x + (px / gridW) * w;
+      const cy = map.yUp ? y + (1 - py / gridH) * h : y + (py / gridH) * h;
+      return [cx, cy];
+    };
+
+    const haloColor = isLight ? 'rgba(255, 255, 255, 0.82)' : 'rgba(7, 10, 17, 0.78)';
+    const paletteDark = ['#38bdf8', '#f8fafc', '#fde047', '#fb923c', '#f472b6'];
+    const paletteLight = ['#0369a1', '#0f172a', '#b45309', '#be123c', '#6d28d9'];
+    const palette = isLight ? paletteLight : paletteDark;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    this.contourLevels.forEach((lv, lvIdx) => {
+      if (lv.polylines.length === 0) return;
+      const strokeColor = palette[lvIdx % palette.length];
+      const baseWidth = 1.15 + Math.min(0.65, lvIdx * 0.14);
+
+      const traceAll = () => {
+        ctx.beginPath();
+        for (let pIdx = 0; pIdx < lv.polylines.length; pIdx++) {
+          const poly = lv.polylines[pIdx];
+          if (poly.length < 2) continue;
+          const [sx, sy] = toCanvas(poly[0][0], poly[0][1]);
+          ctx.moveTo(sx, sy);
+          for (let i = 1; i < poly.length; i++) {
+            const [px, py] = toCanvas(poly[i][0], poly[i][1]);
+            ctx.lineTo(px, py);
+          }
+          if (lv.closed[pIdx]) {
+            ctx.closePath();
+          }
+        }
+      };
+
+      // High-contrast halo underneath for legibility across both dark and light colormaps
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = baseWidth + 1.6;
+      traceAll();
+      ctx.stroke();
+
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = baseWidth;
+      traceAll();
+      ctx.stroke();
+    });
+
+    // Compact top-left contour level legend pill (WCAG 2.2 AA contrast, zero dot separators)
+    const activeCount = this.contourLevels.filter((lv) => lv.polylines.length > 0).length;
+    if (activeCount > 0) {
+      const modeLabel =
+        this.contourMode === 'sigma' ? '3/5/10σ' : this.contourMode === 'log' ? 'Log' : 'Linear';
+      const txt = `Contours ${modeLabel} (${activeCount})`;
+      ctx.font = `600 9px ${UI_MONO}`;
+      const tw = ctx.measureText(txt).width;
+      const bx = x + 6;
+      const by = y + (this.showWcsGrid ? 18 : 6);
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(7, 10, 17, 0.82)';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw + 12, 16, 4);
+      ctx.fill();
+      ctx.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.25)' : 'rgba(248, 250, 252, 0.28)';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+      ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(txt, bx + 6, by + 8.5);
+    }
 
     ctx.restore();
   }
@@ -1563,6 +1710,12 @@ export class Observatory2DInspector {
         </div>
 
         <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" title="Toggle Planck18 physical WCS grid, kpc/arcsec scalebar, and N/E compass">WCS Grid</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-contours aria-pressed="false" title="Toggle Marching-Squares iso-contour overlay">Contours</button>
+        <select class="obs2d-select" data-obs2d-contour-mode aria-label="Iso-contour level preset" style="display:none">
+          <option value="sigma">3/5/10σ</option>
+          <option value="linear">Linear</option>
+          <option value="log">Log</option>
+        </select>
         <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" title="Freeze X/Y cursor profile as gold reference (hotkey F)">Freeze (F)</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 title="Import or Export SAOImage DS9 v4.1 .reg region files">DS9 .reg</button>
         <button type="button" class="obs2d-chip-btn" data-obs2d-export-fits title="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy)">Export FITS (WCS)</button>
@@ -1602,6 +1755,9 @@ export class Observatory2DInspector {
     this.biasInputEl = bar.querySelector('[data-obs2d-bias]')!;
     this.biasValEl = bar.querySelector('[data-obs2d-bias-val]')!;
     this.wcsBtnEl = bar.querySelector('[data-obs2d-wcs]')!;
+    this.contoursBtnEl = bar.querySelector('[data-obs2d-contours]')!;
+    this.contourModeSelectEl = bar.querySelector('[data-obs2d-contour-mode]')!;
+    this.contourModeSelectEl.value = this.contourMode;
     this.freezeBtnEl = bar.querySelector('[data-obs2d-freeze]')!;
     return bar;
   }
@@ -1744,6 +1900,20 @@ export class Observatory2DInspector {
       this.opts.onRedraw();
     });
 
+    this.contoursBtnEl.addEventListener('click', () => {
+      const next = !this.showContours;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      this.setContours(next);
+    });
+
+    this.contourModeSelectEl.addEventListener('change', () => {
+      this.contourMode = this.contourModeSelectEl.value as ContourAutoMode;
+      uisfx.play('select');
+      if (this.showContours) {
+        void this.fetchContours();
+      }
+    });
+
     this.freezeBtnEl.addEventListener('click', () => {
       this.toggleFreeze();
     });
@@ -1816,6 +1986,9 @@ export class Observatory2DInspector {
     });
     this.wcsBtnEl.classList.toggle('active', this.showWcsGrid);
     this.wcsBtnEl.setAttribute('aria-pressed', String(this.showWcsGrid));
+    this.contoursBtnEl.classList.toggle('active', this.showContours);
+    this.contoursBtnEl.setAttribute('aria-pressed', String(this.showContours));
+    this.contourModeSelectEl.style.display = this.showContours ? '' : 'none';
     this.freezeBtnEl.classList.toggle('frozen', this.frozen);
     this.freezeBtnEl.setAttribute('aria-pressed', String(this.frozen));
     this.freezeBtnEl.textContent = this.frozen ? 'Frozen (F)' : 'Freeze (F)';
@@ -1932,19 +2105,30 @@ export class Observatory2DInspector {
 
     const plotCurve = (arr: number[], color: string, dashed: boolean, lineW: number) => {
       const n = Math.max(1, arr.length - 1);
+      const maxBuckets = Math.max(64, Math.floor(pw));
+      let xs: number[] | null = null;
+      let ys: number[] = arr;
+      if (arr.length > maxBuckets * 2) {
+        const idxArr = new Float64Array(arr.length);
+        for (let i = 0; i < arr.length; i++) idxArr[i] = i;
+        const dec = decimateMinMaxEnvelope(idxArr, arr, maxBuckets);
+        xs = dec.x;
+        ys = dec.y;
+      }
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = lineW;
       if (dashed) ctx.setLineDash([4, 3]);
       ctx.beginPath();
       let started = false;
-      for (let i = 0; i < arr.length; i++) {
-        const v = arr[i];
+      for (let i = 0; i < ys.length; i++) {
+        const v = ys[i];
         if (!Number.isFinite(v)) {
           started = false;
           continue;
         }
-        const px = padX + (i / n) * pw;
+        const xIdx = xs ? xs[i] : i;
+        const px = padX + (xIdx / n) * pw;
         const py = padT + (1 - mapY(v)) * ph;
         if (!started) {
           ctx.moveTo(px, py);
@@ -2454,10 +2638,57 @@ export class Observatory2DInspector {
     }
   }
 
+  private async fetchContours(): Promise<void> {
+    const map = this.opts.getActiveMap();
+    if (!map || map.width < 2 || map.height < 2) {
+      this.contourLevels = [];
+      this.opts.onRedraw();
+      return;
+    }
+    const seq = ++this.contourReqSeq;
+    this.contourAbort?.abort();
+    const controller = new AbortController();
+    this.contourAbort = controller;
+
+    try {
+      const payloadData = new Array<number | null>(map.values.length);
+      for (let i = 0; i < map.values.length; i++) {
+        const v = map.values[i];
+        payloadData[i] = v !== null && Number.isFinite(v) ? v : null;
+      }
+      const res = await fetch(`${API_BASE}/api/regions/contours`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          data: payloadData,
+          width: map.width,
+          height: map.height,
+          map_source: map.label,
+          auto_levels: this.contourMode,
+          num_levels: this.contourMode === 'sigma' ? 3 : 5,
+          smooth_sigma_px: 0.8,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as ContoursResponsePayload;
+      if (seq !== this.contourReqSeq || !this.showContours) return;
+      this.contourLevels = json.levels ?? [];
+      this.contourMapShape = [json.width, json.height];
+      this.opts.onRedraw();
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      if (seq !== this.contourReqSeq) return;
+      this.contourLevels = [];
+      this.opts.onRedraw();
+    }
+  }
+
   destroy(): void {
     window.removeEventListener('keydown', this.keydownHandler);
     this.unsubStore?.();
     this.statsAbort?.abort();
     this.pvAbort?.abort();
+    this.contourAbort?.abort();
   }
 }

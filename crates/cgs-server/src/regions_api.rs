@@ -2,6 +2,7 @@
 //! - `POST /api/regions/stats` — Exact 2D aperture/region statistics, 64-bin histogram, and radial profile
 //! - `POST /api/regions/pv-slice` — Bilinearly interpolated Position-Velocity (PV) slit diagram on 3D IFU cube
 //! - `POST /api/regions/ds9-io` — Lossless SAOImage DS9 v4.1 `.reg` parser and serializer
+//! - `POST /api/regions/contours` — Pure-Rust Marching-Squares iso-contour extraction (linear / log / σ levels)
 
 use crate::AppState;
 use axum::{
@@ -13,8 +14,9 @@ use axum::{
 use cgs_core::{
     io::ifu::IfuCube,
     regions::{
-        compute_region_stats, extract_pv_slice, format_ds9_regions, parse_ds9_regions,
-        wcs_scale_info, PvSliceResult, PvSlit, Region2D, RegionStats, WcsScaleInfo,
+        compute_auto_contour_levels, compute_region_stats, extract_iso_contours, extract_pv_slice,
+        format_ds9_regions, parse_ds9_regions, wcs_scale_info, IsoContourLevel, PvSliceResult,
+        PvSlit, Region2D, RegionStats, WcsScaleInfo,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const MAX_REGION_PIXELS: usize = 2048 * 2048;
+const MAX_CONTOUR_PIXELS: usize = 1024 * 1024;
+const MAX_CONTOUR_LEVELS: usize = 32;
 
 static DEMO_PV_IFU: OnceLock<Arc<IfuCube>> = OnceLock::new();
 
@@ -357,6 +361,180 @@ pub async fn regions_ds9_io_handler(Json(req): Json<Ds9IoRequest>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ContoursRequest {
+    /// Optional inline 2D field map (row-major `y * width + x`, `null` treated as `NaN`).
+    #[serde(default)]
+    pub data: Option<Vec<Option<f64>>>,
+    #[serde(default)]
+    pub width: Option<usize>,
+    #[serde(default)]
+    pub height: Option<usize>,
+    /// Optional field/source identifier (e.g. `N_HI`, `T`, `SB`, `ifu_m0`, `ifu_m1`, `ifu_m2`).
+    #[serde(default)]
+    pub map_source: Option<String>,
+    /// Explicit contour threshold levels (at most 32 finite values).
+    #[serde(default)]
+    pub levels: Option<Vec<f64>>,
+    /// Automatic level strategy when `levels` is omitted: `"sigma"` (default), `"log"`, or `"linear"`.
+    #[serde(default)]
+    pub auto_levels: Option<String>,
+    /// Number of automatic contour levels (1..=32, default 5 for linear/log, 3 for sigma).
+    #[serde(default)]
+    pub num_levels: Option<usize>,
+    /// Optional NaN-safe Gaussian pre-smoothing sigma in pixels (clamped to `[0.0, 12.0]`).
+    #[serde(default)]
+    pub smooth_sigma_px: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContoursResponse {
+    pub status: &'static str,
+    pub width: usize,
+    pub height: usize,
+    pub mode: String,
+    pub smooth_sigma_px: f64,
+    pub levels: Vec<IsoContourLevel>,
+    pub total_polylines: usize,
+    pub total_points: usize,
+    pub elapsed_ms: f64,
+}
+
+/// `POST /api/regions/contours` — Extract Marching-Squares iso-contour polylines for any 2D field map.
+pub async fn regions_contours_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ContoursRequest>,
+) -> Response {
+    let active_ifu = state.active_ifu.read().ok().and_then(|g| g.clone());
+    let res = tokio::task::spawn_blocking(move || -> Result<ContoursResponse, String> {
+        let t0 = Instant::now();
+
+        let (grid_f32, width, height) = if let Some(raw_data) = req.data {
+            let w = req.width.unwrap_or(0);
+            let h = req.height.unwrap_or(0);
+            if w < 2 || h < 2 {
+                return Err("Provide 'width' >= 2 and 'height' >= 2 with 'data'".to_string());
+            }
+            let total = w
+                .checked_mul(h)
+                .ok_or_else(|| "Contour grid dimensions overflow".to_string())?;
+            if total > MAX_CONTOUR_PIXELS {
+                return Err(format!(
+                    "Contour grid pixel count {total} exceeds limit {MAX_CONTOUR_PIXELS}"
+                ));
+            }
+            if raw_data.len() != total {
+                return Err(format!(
+                    "Contour data length {} does not match width*height = {total}",
+                    raw_data.len()
+                ));
+            }
+            let vals: Vec<f32> = raw_data
+                .into_iter()
+                .map(|opt| opt.map(|v| v as f32).unwrap_or(f32::NAN))
+                .collect();
+            (vals, w, h)
+        } else {
+            let cube = active_ifu.unwrap_or_else(demo_pv_ifu_cube);
+            let (m0, m1, m2) =
+                cube.compute_moments_raw(cube.default_ch_min, cube.default_ch_max, 2.5);
+            let grid_f64 = match req
+                .map_source
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("ifu_m1") | Some("m1") => m1,
+                Some("ifu_m2") | Some("m2") => m2,
+                _ => m0,
+            };
+            let vals: Vec<f32> = grid_f64.into_iter().map(|v| v as f32).collect();
+            (vals, cube.cube.nx, cube.cube.ny)
+        };
+
+        let smooth_sigma = req
+            .smooth_sigma_px
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 12.0);
+
+        let (resolved_levels, mode_label) = if let Some(explicit) = req.levels {
+            if explicit.is_empty() {
+                return Err("Explicit 'levels' array must not be empty".to_string());
+            }
+            if explicit.len() > MAX_CONTOUR_LEVELS {
+                return Err(format!(
+                    "Requested {} contour levels exceeds limit {MAX_CONTOUR_LEVELS}",
+                    explicit.len()
+                ));
+            }
+            if explicit.iter().any(|v| !v.is_finite()) {
+                return Err("All explicit contour 'levels' must be finite numbers".to_string());
+            }
+            (explicit, "explicit".to_string())
+        } else {
+            let raw_mode = req
+                .auto_levels
+                .as_deref()
+                .unwrap_or("sigma")
+                .trim()
+                .to_ascii_lowercase();
+            let mode = match raw_mode.as_str() {
+                "sigma" | "log" | "linear" => raw_mode,
+                other => {
+                    return Err(format!(
+                        "Unsupported auto_levels '{other}' (expected 'sigma', 'log', or 'linear')"
+                    ));
+                }
+            };
+            let default_count = if mode == "sigma" { 3 } else { 5 };
+            let count = req.num_levels.unwrap_or(default_count);
+            if count == 0 || count > MAX_CONTOUR_LEVELS {
+                return Err(format!(
+                    "num_levels {count} must be between 1 and {MAX_CONTOUR_LEVELS}"
+                ));
+            }
+            let auto = compute_auto_contour_levels(&grid_f32, &mode, count);
+            (auto, mode)
+        };
+
+        let levels = extract_iso_contours(&grid_f32, width, height, &resolved_levels, smooth_sigma);
+        let total_polylines: usize = levels.iter().map(|lv| lv.polylines.len()).sum();
+        let total_points: usize = levels
+            .iter()
+            .flat_map(|lv| lv.polylines.iter())
+            .map(|p| p.len())
+            .sum();
+
+        Ok(ContoursResponse {
+            status: "ok",
+            width,
+            height,
+            mode: mode_label,
+            smooth_sigma_px: smooth_sigma,
+            levels,
+            total_polylines,
+            total_points,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(body)) => (StatusCode::OK, Json(body)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Contour worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{build_router, AppState};
@@ -507,5 +685,98 @@ mod tests {
         assert_eq!(parse_json["regions"][0]["kind"], "circle");
         assert_eq!(parse_json["regions"][1]["kind"], "box");
         assert_eq!(parse_json["regions"][2]["kind"], "slit");
+    }
+
+    #[tokio::test]
+    async fn test_api_regions_contours_explicit_and_auto_levels() {
+        let app = test_router();
+        let w = 32usize;
+        let h = 32usize;
+        let mut data = vec![0.0_f64; w * h];
+        for iy in 0..h {
+            for ix in 0..w {
+                let dx = ix as f64 + 0.5 - 16.0;
+                let dy = iy as f64 + 0.5 - 16.0;
+                data[iy * w + ix] = 10.0 * (-(dx * dx + dy * dy) / 36.0).exp();
+            }
+        }
+
+        // 1. Explicit levels
+        let body_explicit = serde_json::json!({
+            "data": data,
+            "width": w,
+            "height": h,
+            "levels": [2.0, 5.0, 8.0],
+            "smooth_sigma_px": 0.0
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/contours")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_explicit.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["mode"], "explicit");
+        assert_eq!(json["levels"].as_array().unwrap().len(), 3);
+        assert!(json["total_polylines"].as_u64().unwrap() >= 3);
+        assert!(json["total_points"].as_u64().unwrap() >= 30);
+
+        // 2. Auto sigma levels on demo IFU map (no inline data)
+        let body_sigma = serde_json::json!({
+            "map_source": "ifu_m0",
+            "auto_levels": "sigma",
+            "smooth_sigma_px": 0.8
+        });
+        let resp_sig = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/contours")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_sigma.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sig.status(), StatusCode::OK);
+        let sig_json: serde_json::Value = serde_json::from_slice(
+            &resp_sig.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sig_json["mode"], "sigma");
+        assert!(sig_json["total_polylines"].as_u64().unwrap() > 0);
+
+        // 3. Reject > MAX_CONTOUR_LEVELS with 400 Bad Request
+        let too_many_levels: Vec<f64> = (0..40).map(|i| i as f64).collect();
+        let body_bad = serde_json::json!({
+            "data": data,
+            "width": w,
+            "height": h,
+            "levels": too_many_levels
+        });
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/contours")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_bad.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

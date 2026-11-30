@@ -356,6 +356,10 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             post(regions_api::regions_ds9_io_handler),
         )
         .route(
+            "/api/regions/contours",
+            post(regions_api::regions_contours_handler),
+        )
+        .route(
             "/api/selection/evaluate",
             post(selection_api::selection_evaluate_handler),
         )
