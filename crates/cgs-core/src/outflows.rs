@@ -207,8 +207,8 @@ impl DtbIonId {
                 label: "Si II",
                 transition_label: "Si II 1260 + Si II* 1265",
                 lambda_blue_ang: 1260.4221,
-                f_osc_blue: 1.22,
-                gamma_blue_s: 2.57e9,
+                f_osc_blue: 1.18, // Morton (2003, ApJS 149, 205) Table 2
+                gamma_blue_s: 2.95e9, // Morton (2003, ApJS 149, 205) Table 2
                 lambda_red_ang: 1264.7377,
                 f_osc_red: 1.09,
                 gamma_red_s: 2.54e9,
@@ -223,7 +223,7 @@ impl DtbIonId {
                 code: "CIV",
                 label: "C IV",
                 transition_label: "C IV 1548 / 1551",
-                lambda_blue_ang: 1548.2041,
+                lambda_blue_ang: 1548.2040, // Morton (2003, ApJS 149, 205) Table 2
                 f_osc_blue: 0.1899,
                 gamma_blue_s: 2.643e8,
                 lambda_red_ang: 1550.7785,

@@ -333,7 +333,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "SiII 1260",
         lambda_a: 1260.4221,
         f_osc: 1.180,
-        gamma_s: 2.57e9,
+        gamma_s: 2.95e9, // Morton (2003, ApJS 149, 205) Table 2
         mass_amu: 28.0855,
         solar_abundance: 3.24e-5,
         scales_with_z: true,
@@ -371,7 +371,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "SiIII 1207",
         lambda_a: 1206.5000,
         f_osc: 1.630,
-        gamma_s: 2.55e9,
+        gamma_s: 2.48e9, // Morton (2003, ApJS 149, 205) Table 2
         mass_amu: 28.0855,
         solar_abundance: 3.24e-5,
         scales_with_z: true,
@@ -390,7 +390,7 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
         label: "CIII 977",
         lambda_a: 977.0201,
         f_osc: 0.7570,
-        gamma_s: 1.77e9,
+        gamma_s: 1.76e9, // Morton (2003, ApJS 149, 205) Table 2
         mass_amu: 12.0107,
         solar_abundance: 2.69e-4,
         scales_with_z: true,
@@ -1582,15 +1582,33 @@ mod tests {
         assert_eq!(IonId::CIV.spec().gamma_s, 2.643e8);
         assert_eq!(IonId::SiIV.spec().lambda_a, 1393.7602);
         assert_eq!(IonId::CIII.spec().lambda_a, 977.0201);
+        assert_eq!(IonId::CIII.spec().gamma_s, 1.76e9);
         assert_eq!(IonId::OVI.spec().gamma_s, 4.149e8);
         assert_eq!(IonId::SiII.spec().f_osc, 1.18);
+        assert_eq!(IonId::SiII.spec().gamma_s, 2.95e9);
         assert_eq!(IonId::SiIII.spec().f_osc, 1.63);
+        assert_eq!(IonId::SiIII.spec().gamma_s, 2.48e9);
         assert_eq!(IonId::OI.spec().f_osc, 0.0480);
         assert_eq!(IonId::OI.spec().gamma_s, 5.65e8);
         // O VIII Ly-alpha doublet blend, Verner, Verner & Ferland (1996, ADNDT 64, 1):
         // 18.9671 A (f = 0.277) + 18.9725 A (f = 0.139); f-weighted centroid, summed f.
         assert_eq!(IonId::OVIII.spec().lambda_a, 18.9689);
         assert_eq!(IonId::OVIII.spec().f_osc, 0.416);
+
+        // Down-the-barrel outflow probe blue transitions must also match ION_SPECS.
+        let dtb_pairs = [
+            (IonId::MgII, crate::outflows::DtbIonId::MgII),
+            (IonId::SiII, crate::outflows::DtbIonId::SiII),
+            (IonId::CIV, crate::outflows::DtbIonId::CIV),
+            (IonId::OVI, crate::outflows::DtbIonId::OVI),
+        ];
+        for (ion, dtb) in dtb_pairs {
+            let spec = ion.spec();
+            let d = dtb.spec();
+            assert_eq!(d.lambda_blue_ang, spec.lambda_a, "{} lambda", spec.name);
+            assert_eq!(d.f_osc_blue, spec.f_osc, "{} f_osc", spec.name);
+            assert_eq!(d.gamma_blue_s, spec.gamma_s, "{} gamma_s", spec.name);
+        }
     }
 
     #[test]
