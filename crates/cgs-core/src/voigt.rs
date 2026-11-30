@@ -1136,6 +1136,11 @@ mod tests {
         tol_v: f64,
     ) {
         let mut got = fit.components.clone();
+        assert_eq!(
+            got.len(),
+            truth.len(),
+            "component count mismatch: got {got:?} vs truth {truth:?}"
+        );
         got.sort_by(|a, b| a.v_center_kms.total_cmp(&b.v_center_kms));
         for (g, t) in got.iter().zip(truth) {
             assert!(

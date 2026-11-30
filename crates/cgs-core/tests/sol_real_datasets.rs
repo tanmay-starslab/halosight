@@ -428,10 +428,12 @@ fn sol_simba_31gb_fullbox_fast_inspect() {
         manifest.total_bytes
     );
     assert_eq!(manifest.recommended_mode, RecommendedLoadMode::StreamingSubbox);
-    assert!(
+    perf_check(
         manifest.inspect_ms < 1500.0,
-        "SIMBA 31 GB header-only inspect must stay < 1500 ms under Lustre load, took {:.2} ms",
-        manifest.inspect_ms
+        &format!(
+            "SIMBA 31 GB header-only inspect must stay < 1500 ms under Lustre load, took {:.2} ms",
+            manifest.inspect_ms
+        ),
     );
 }
 
@@ -454,9 +456,11 @@ fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
     assert_eq!(hdr.unit, "Jy/beam");
     assert_eq!(hdr.ctype, ["RA---SIN", "DEC--SIN", "VOPT"]);
     assert_eq!(hdr.cunit, ["deg", "deg", "m/s"]);
-    assert!(
+    perf_check(
         hdr_ms < 1500.0,
-        "FITS header inspect should be fast (< 1500 ms under Lustre load), took {hdr_ms:.2} ms"
+        &format!(
+            "FITS header inspect should be fast (< 1500 ms under Lustre load), took {hdr_ms:.2} ms"
+        ),
     );
 
     // 2) Unified manifest fast inspection
