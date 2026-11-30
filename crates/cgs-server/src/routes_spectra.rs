@@ -37,7 +37,7 @@ use cgs_core::{
         RoiBox, RoiHistogramResult,
     },
     snapshot::GasSnapshot,
-    voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
+    voigt::{snr_per_pixel, synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1183,20 +1183,24 @@ pub struct IonSpectrumWithKinematics {
     pub kinematics: SpectrumKinematics,
 }
 
+/// `snr` is S/N per resolution element (FWHM = c / `resolving_power`), as in [`SynthesisConfig`].
 pub(crate) fn attach_kinematics(
     spectra: Vec<IonSpectrum>,
     snr: f64,
+    synthesis: &SynthesisConfig,
 ) -> Vec<IonSpectrumWithKinematics> {
     spectra
         .into_iter()
         .map(|spectrum| {
             let spec = spectrum.ion.spec();
+            let v = &spectrum.velocity_kms;
+            let dv = if v.len() > 1 { (v[1] - v[0]).abs() } else { 0.0 };
             let kinematics = compute_kinematics(
-                &spectrum.velocity_kms,
+                v,
                 &spectrum.flux_lsf,
                 spec.lambda_a,
                 spec.f_osc,
-                snr,
+                snr_per_pixel(snr, dv, synthesis.resel_resolving_power(spec.lambda_a)),
             );
             IonSpectrumWithKinematics {
                 spectrum,
@@ -1327,7 +1331,7 @@ pub(crate) async fn ray_cast_handler(
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, snr);
+        let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
         let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
         let kin_refs: Vec<SpectrumKinematics> =
             spectra.iter().map(|s| s.kinematics.clone()).collect();
@@ -1552,9 +1556,10 @@ pub(crate) async fn compound_ray_cast_handler(
         }
 
         let spectra = if req.include_spectra {
-            let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
+            let sanitized = req.synthesis.sanitized();
+            let snr = sanitized.snr.unwrap_or(30.0);
             let raw = synthesize_all_16_ions(&compound.ray.samples, &req.synthesis);
-            Some(attach_kinematics(raw, snr))
+            Some(attach_kinematics(raw, snr, &sanitized))
         } else {
             None
         };
@@ -2116,8 +2121,13 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             return None;
         }
         let t_voigt = std::time::Instant::now();
-        let snr = synthesis.sanitized().snr.unwrap_or(30.0);
-        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
+        let sanitized = synthesis.sanitized();
+        let snr = sanitized.snr.unwrap_or(30.0);
+        let spectra = attach_kinematics(
+            synthesize_all_16_ions(&rc.samples, &synthesis),
+            snr,
+            &sanitized,
+        );
         let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
         let kin_refs: Vec<SpectrumKinematics> =
             spectra.iter().map(|s| s.kinematics.clone()).collect();

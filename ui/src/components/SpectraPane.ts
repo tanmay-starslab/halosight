@@ -41,6 +41,7 @@ import {
   copyTextToClipboard,
   formatLatexTable,
   getIonAtomicLine,
+  snrPerPixel,
   type LatexKinematicsRow,
 } from '../lib/kinematics';
 import {
@@ -731,6 +732,15 @@ function interpolateFluxAtVelocity(
   return getF(lo) + frac * (getF(hi) - getF(lo));
 }
 
+/** Per-pixel S/N on the spectrum's grid; the S/N control is per resolution element at the band's R. */
+function pixelSnrFor(spec: IonSpectrum, snrRes: number): number {
+  const c = store.get().spectraControls;
+  const R = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
+  const v = spec.velocity;
+  const dv = v.length > 1 ? Math.abs(v[1] - v[0]) : 0;
+  return snrPerPixel(snrRes, dv, R);
+}
+
 function computeWindowedKinematicsForIon(
   spec: IonSpectrum,
   vMinRaw: number,
@@ -780,7 +790,7 @@ function computeWindowedKinematicsForIon(
   fSlice.push(interpolateFluxAtVelocity(vel, fluxSource, clampHi, ascending));
 
   const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
-  const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, snr);
+  const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, pixelSnrFor(spec, snr));
   return {
     ewMa: kin.ewMa,
     ewErrMa: kin.ewErrMa,
@@ -3840,7 +3850,7 @@ export class SpectraPane {
                 aria-expanded="false"
                 data-tip-title="Instrument LSF, S/N &amp; Ray Controls"
                 data-tip="Adjust resolving power R (UV/EUV/X-ray), signal-to-noise S/N, velocity window, and sightline geometry."
-                data-tip-physics="Δv_LSF = c / R  |  Gaussian photon noise 1/(S/N)"
+                data-tip-physics="Δv_LSF = c / R  |  Gaussian photon noise 1/(S/N) per resolution element"
               >
                 ${iconSvg('sliders', 12)}
                 <span class="mono spectra-telemetry-content" data-slot="telemetry-pill"><span>R 18k</span><span class="v-sep" aria-hidden="true"></span><span>S/N 25</span></span>
@@ -3926,7 +3936,7 @@ export class SpectraPane {
                       <input type="range" class="studio-range" min="0" max="1000" data-slider="rXray" />
                     </label>
                     <label class="slider-control">
-                      <span class="slider-header"><span>S/N</span><span class="slider-val mono" data-val="snr">25</span></span>
+                      <span class="slider-header"><span>S/N per res. elem.</span><span class="slider-val mono" data-val="snr">25</span></span>
                       <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
                     </label>
                     <label class="slider-control">
@@ -7458,7 +7468,7 @@ export class SpectraPane {
         fluxSource,
         atom.lambda0A,
         atom.fOsc,
-        st.spectraControls.snr,
+        pixelSnrFor(spec, st.spectraControls.snr),
       );
       return {
         ion: spec.label,
@@ -7781,6 +7791,8 @@ export class SpectraPane {
         const mapDiffY = (df: number) =>
           plotY + (1 - (Math.max(-diffLim, Math.min(diffLim, df)) + diffLim) / (2 * diffLim)) * plotH;
         const yZeroDiff = mapDiffY(0);
+        // Per resolution element on purpose: the difference is between noise-free models, so the
+        // envelope marks a 3 sigma difference resolvable per resel, not the per-pixel scatter.
         const sigma3 = Math.min(0.45, (3.0 * Math.SQRT2) / Math.max(2, c.snr));
 
         ctx.save();

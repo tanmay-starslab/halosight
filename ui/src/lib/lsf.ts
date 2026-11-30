@@ -6,7 +6,7 @@
  * Keep in sync with crates/cgs-core/src/voigt.rs; `server_lsf_noise.json` pins both sides.
  */
 import type { IonSpectrum, SpectraControls } from '../types';
-import { C_KMS } from './kinematics';
+import { C_KMS, snrPerPixel } from './kinematics';
 
 const M64 = (1n << 64n) - 1n;
 const GOLDEN = 0x9e3779b97f4a7c15n;
@@ -113,7 +113,7 @@ export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: big
     z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & M64;
     return Number((z ^ (z >> 31n)) >> 11n) / 2 ** 53;
   };
-  const s = Math.min(Math.max(snr, 1), 1e4);
+  const s = Math.min(Math.max(snr, 1e-3), 1e4);
   const out = new Float64Array(flux.length);
   for (let i = 0; i < flux.length; i++) {
     const f = flux[i];
@@ -140,7 +140,9 @@ export function reconvolveServerSpectrum(
   if (n < 2) return sp;
   const flux = sp.intrinsic.subarray(0, n);
   const dv = (sp.velocity[n - 1] - sp.velocity[0]) / (n - 1);
-  const lsf = resolvingPower > 10 ? convolveLsf(flux, dv, resolvingPower) : Float64Array.from(flux);
-  const noisy = snr > 0 ? applyPhotonNoise(lsf, snr, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;
+  const r = resolvingPower > 10 ? resolvingPower : 0;
+  const lsf = r > 0 ? convolveLsf(flux, dv, r) : Float64Array.from(flux);
+  const snrPix = snr > 0 ? snrPerPixel(Math.min(Math.max(snr, 1), 1e4), dv, r) : 0;
+  const noisy = snrPix > 0 ? applyPhotonNoise(lsf, snrPix, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;
   return { ...sp, voigtFit: Float32Array.from(lsf), noisy: Float32Array.from(noisy) };
 }

@@ -27,7 +27,7 @@ pub struct SpectrumExportMeta {
     pub redshift: f64,
     /// Spectral resolving power $R = \lambda / \Delta\lambda$ (`RESOLV` card).
     pub resolving_power: f64,
-    /// Continuum signal-to-noise ratio per pixel (`SNR` card).
+    /// Continuum signal-to-noise ratio per resolution element (`SNR` card).
     pub snr: f64,
 }
 
@@ -220,7 +220,8 @@ fn resolve_pixel_arrays(
         0.0
     };
     let default_err = if meta.snr.is_finite() && meta.snr > 0.0 {
-        1.0 / meta.snr
+        let dv = if n > 1 { (vel_kms[1] - vel_kms[0]).abs() } else { 0.0 };
+        1.0 / crate::voigt::snr_per_pixel(meta.snr, dv, Some(meta.resolving_power))
     } else {
         0.04
     };
@@ -353,7 +354,7 @@ pub fn write_spectrum_fits_1d(
         card_float("LAMREST", lam_rest_card, "[Angstrom] Rest-frame transition wavelength"),
         card_float("REDSHIFT", z_card, "Absorber systemic redshift"),
         card_float("RESOLV", r_card, "Spectral resolving power R = lambda / dlambda"),
-        card_float("SNR", snr_card, "Continuum signal-to-noise ratio per pixel"),
+        card_float("SNR", snr_card, "Continuum S/N per resolution element"),
         card_string("CTYPE1", "VELO", "Velocity coordinate along dispersion axis"),
         card_string("CUNIT1", "km/s", "Velocity unit"),
         card_float("CRPIX1", 1.0, "Reference pixel (1-indexed)"),

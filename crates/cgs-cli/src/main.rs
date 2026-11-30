@@ -6,10 +6,10 @@
 
 use cgs_core::{
     compute_kinematics, compute_radial_ensemble_stats, format_radial_ensemble_csv,
-    format_radial_ensemble_latex, synthesize_all_16_ions, synthesize_all_16_ions_scalar,
-    voxelize_cube, DerivedCacheKey, DerivedDiskCache, EnsembleSightlineSample, GasSnapshot, IonId,
-    RadialEnsembleStats, RaySpec, SpatialIndex, SpectrumKinematics, SynthesisConfig, VolumeField,
-    VolumeRequest, ENGINE_VERSION,
+    format_radial_ensemble_latex, snr_per_pixel, synthesize_all_16_ions,
+    synthesize_all_16_ions_scalar, voxelize_cube, DerivedCacheKey, DerivedDiskCache,
+    EnsembleSightlineSample, GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex,
+    SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
 };
 use cgs_server::{serve, AppState};
 use clap::{Parser, Subcommand};
@@ -80,7 +80,7 @@ enum Commands {
         /// Resolving power R (e.g. 20000 for COS/FUV, 45000 for HIRES).
         #[arg(short = 'r', long, default_value_t = 20_000.0)]
         resolving_power: f64,
-        /// Signal-to-noise ratio per pixel.
+        /// Continuum signal-to-noise ratio per resolution element (FWHM = c/R).
         #[arg(long, default_value_t = 30.0)]
         snr: f64,
         /// Run multi-component Voigt fitting.
@@ -627,7 +627,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .map(|sp| {
                     let spec = sp.ion.spec();
-                    compute_kinematics(&sp.velocity_kms, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr)
+                    let v = &sp.velocity_kms;
+                    let dv = if v.len() > 1 { (v[1] - v[0]).abs() } else { 0.0 };
+                    let snr_pix = snr_per_pixel(snr, dv, cfg.resel_resolving_power(spec.lambda_a));
+                    compute_kinematics(v, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr_pix)
                 })
                 .collect();
 

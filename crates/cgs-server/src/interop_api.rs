@@ -225,7 +225,7 @@ pub async fn trident_load_lightray_handler(
         let t_voigt = Instant::now();
         let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, snr);
+        let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
 
         Ok(TridentLoadResponse {
