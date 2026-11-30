@@ -10,7 +10,7 @@ use crate::ionization::{
 };
 use crate::kinematics::SpectrumKinematics;
 use crate::raycast::RayCellSample;
-use crate::snapshot::{GasSnapshot, EEOS_NH_THRESHOLD_CM3, EEOS_SF_NH_FLOOR_CM3, EEOS_TCOLD_K};
+use crate::snapshot::{GasSnapshot, EEOS_NH_THRESHOLD_CM3, EEOS_TCOLD_K};
 use crate::voigt::IonSpectrum;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -141,7 +141,8 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
             .get(cell.cell_index)
             .copied()
             .unwrap_or(0.0);
-        sfr > 0.0 && nh >= (EEOS_SF_NH_FLOOR_CM3 as f64)
+        let nh_floor = snapshot.meta.format.eeos_sf_nh_floor_cm3(cell.z_zsun);
+        sfr > 0.0 && nh >= nh_floor
     } else {
         nh >= (EEOS_NH_THRESHOLD_CM3 as f64)
             || (eeos_applied
@@ -655,5 +656,26 @@ mod tests {
         tng.sfr_msun_yr.clear();
         assert!(is_eeos_cell(&tng, &dense_sample(0, 0.25, 1000.0), true));
         assert!(!is_eeos_cell(&tng, &dense_sample(3, 1e-3, 1.0e6), true));
+
+        // 4. EAGLE / SWIFT-EAGLE metallicity-dependent threshold (Schaye 2004):
+        //    metal-rich star-forming gas (Z = 1.5 Z_sun, n_H*(Z) ~ 0.024 cm^-3) at n_H = 0.03
+        //    is star-forming eEOS, while dense gas with sfr = 0 (e.g. clamped SWIFT negative SFR)
+        //    is not eEOS.
+        let mut eagle = GasSnapshot::generate_synthetic_cgm(2, 33);
+        eagle.meta.format = crate::snapshot::SimFormat::Eagle;
+        eagle.nh_cm3.copy_from_slice(&[0.03, 0.5]);
+        eagle.temp_k.copy_from_slice(&[1.5e4, 2.0e4]);
+        eagle.metallicity_zsun.copy_from_slice(&[1.5, 1.5]);
+        eagle.sfr_msun_yr.copy_from_slice(&[0.02, 0.0]);
+        assert_eq!(eagle.apply_eeos_cold_phase(), 1);
+        assert_eq!(eagle.temp_k[0], crate::snapshot::EEOS_TCOLD_K);
+        assert_eq!(eagle.temp_k[1], 2.0e4);
+
+        let mut metal_rich_sf = dense_sample(0, 0.03, 1000.0);
+        metal_rich_sf.z_zsun = 1.5;
+        let mut dense_zero_sfr = dense_sample(1, 0.5, 2.0e4);
+        dense_zero_sfr.z_zsun = 1.5;
+        assert!(is_eeos_cell(&eagle, &metal_rich_sf, true));
+        assert!(!is_eeos_cell(&eagle, &dense_zero_sfr, true));
     }
 }

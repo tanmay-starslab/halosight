@@ -1697,7 +1697,12 @@ def load_parttype0_multifile(
                     ne_parts.append(ne_sel)
                 if has_sfr:
                     sfr_raw = read_field(sfr_key)
-                    sfr_sel = np.maximum(sfr_raw, 0.0) if sfr_raw is not None else np.zeros(ns, dtype=np.float64)
+                    if sfr_raw is not None:
+                        # SWIFT encodes non-SF gas that previously formed stars as -a_last_sf (< 0);
+                        # treat all negative and non-finite entries cleanly as 0.0 Msun/yr.
+                        sfr_sel = np.where(np.isfinite(sfr_raw) & (sfr_raw > 0.0), sfr_raw, 0.0)
+                    else:
+                        sfr_sel = np.zeros(ns, dtype=np.float64)
                     sfr_parts.append(sfr_sel)
                 if has_dust:
                     dust_raw = read_field(dust_key)

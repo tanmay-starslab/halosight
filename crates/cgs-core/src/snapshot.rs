@@ -117,6 +117,25 @@ impl SimFormat {
             Self::AthenaPP | Self::Ramses | Self::Enzo => false,
         }
     }
+
+    /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` to be classified as
+    /// eEOS star-forming gas.
+    ///
+    /// - Most SPH/AREPO formats use [`EEOS_SF_NH_FLOOR_CM3`] (`0.085 cm^-3`).
+    /// - EAGLE / SWIFT-EAGLE uses the Schaye (2004) / Schaye et al. (2015) metallicity-dependent
+    ///   threshold `n_H*(Z) = min(0.1 * (Z / 0.002)^-0.64, 10) cm^-3`, which drops below `0.085`
+    ///   in metal-rich gas (e.g. `~0.024 cm^-3` at `Z = 1.5 Z_sun`).
+    pub fn eeos_sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
+        let base = EEOS_SF_NH_FLOOR_CM3 as f64;
+        if matches!(self, Self::Eagle) && metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
+            const Z_SOLAR_EAGLE: f64 = 0.0127;
+            let z_mass_frac = (metallicity_zsun * Z_SOLAR_EAGLE).max(1.0e-6);
+            let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
+            (0.85 * eagle_thresh).clamp(1.0e-3, base)
+        } else {
+            base
+        }
+    }
 }
 
 fn default_xhat() -> [f64; 3] {
@@ -482,7 +501,11 @@ impl GasSnapshot {
         for i in 0..self.len() {
             let nh = self.nh_cm3[i];
             let star_forming = if has_sfr {
-                self.sfr_msun_yr[i] > 0.0 && nh >= EEOS_SF_NH_FLOOR_CM3
+                let nh_floor = self
+                    .meta
+                    .format
+                    .eeos_sf_nh_floor_cm3(self.metallicity_zsun[i] as f64);
+                self.sfr_msun_yr[i] > 0.0 && (nh as f64) >= nh_floor
             } else {
                 nh >= EEOS_NH_THRESHOLD_CM3
             };
