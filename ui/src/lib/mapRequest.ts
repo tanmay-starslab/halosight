@@ -41,7 +41,7 @@ const ionLabel = (ion: string): string => ion.replace(/^([A-Z][a-z]?)([IVX]+)$/,
 export function buildMapFields(ions: readonly string[]): MapFieldOption[] {
   const unique = Array.from(new Set(ions));
   return [
-    { value: 'nH', label: 'Gas', extensive: true },
+    { value: 'nH', label: 'Hydrogen', extensive: true },
     ...unique.map((ion) => ({ value: ion, label: ionLabel(ion), extensive: true })),
     { value: 'T', label: 'Temperature', extensive: false },
     { value: 'Z', label: 'Metallicity', extensive: false },

@@ -373,8 +373,16 @@ export class MapPanel {
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
     } catch (err) {
-      this.error = mapErrorText(err);
+      // a failed download only flashes its error; the map stays usable
+      const msg = mapErrorText(err);
+      this.error = msg;
       this.draw();
+      window.setTimeout(() => {
+        if (this.error === msg && this.data) {
+          this.error = null;
+          this.draw();
+        }
+      }, 4000);
     }
   }
 }
