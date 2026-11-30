@@ -291,12 +291,16 @@ impl GasSnapshot {
             c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
         let inv = 1.0 / (count as f64);
         let centroid = [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv];
-        let local_scale = self
-            .meta
-            .box_size_kpc
-            .max(2.0 * self.meta.rvir_kpc)
-            .max(1.0);
-        let zero_in_local_frame = is_zero && centroid.iter().all(|v| v.abs() <= local_scale);
+        let max_half_span = 0.5
+            * (max_c[0] - min_c[0])
+                .abs()
+                .max((max_c[1] - min_c[1]).abs())
+                .max((max_c[2] - min_c[2]).abs());
+        let local_scale = (2.0 * self.meta.rvir_kpc).max(max_half_span).max(1.0);
+        let centroid_dist =
+            (centroid[0] * centroid[0] + centroid[1] * centroid[1] + centroid[2] * centroid[2])
+                .sqrt();
+        let zero_in_local_frame = is_zero && centroid_dist <= local_scale;
         if in_bbox(c_meta) || zero_in_local_frame {
             c_meta
         } else if in_bbox([0.0, 0.0, 0.0]) {
@@ -1854,6 +1858,7 @@ mod tests {
             snap.y_kpc[i] += shift[1];
             snap.z_kpc[i] += shift[2];
         }
+        snap.meta.box_size_kpc = 50_000.0;
         snap.meta.center_kpc = [0.0, 0.0, 0.0];
         let eff = snap.effective_center_kpc();
         for k in 0..3 {

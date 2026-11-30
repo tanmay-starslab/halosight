@@ -320,7 +320,7 @@ pub async fn export_fits_2d_handler(
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
         {
             meta.comments.push(format!(
-                "BOXCENTER_KPC: [{:.3}, {:.3}, {:.3}] (original snapshot meta.center_kpc)",
+                "BOXCENTER_KPC: [{:.2}, {:.2}, {:.2}] (meta.center_kpc)",
                 box_center[0], box_center[1], box_center[2]
             ));
         }
@@ -443,7 +443,7 @@ pub async fn export_fits_cube_handler(
             && (0..3).any(|k| (box_center[k] - center[k]).abs() > 1.0e-6)
         {
             meta.comments.push(format!(
-                "BOXCENTER_KPC: [{:.3}, {:.3}, {:.3}] (original snapshot meta.center_kpc)",
+                "BOXCENTER_KPC: [{:.2}, {:.2}, {:.2}] (meta.center_kpc)",
                 box_center[0], box_center[1], box_center[2]
             ));
         }
@@ -660,8 +660,8 @@ mod tests {
         assert!(hdr_2d.crval.iter().all(|v| v.abs() < 1e-6));
         let raw_2d = String::from_utf8_lossy(&bytes_2d[..FITS_BLOCK_BYTES * 2]);
         assert!(
-            raw_2d.contains("BOXCENTER_KPC: [25000.000, 12000.000, 31000.000]"),
-            "2D FITS header should preserve bridge meta.center_kpc provenance"
+            raw_2d.contains("BOXCENTER_KPC: [25000.00, 12000.00, 31000.00] (meta.center_kpc)"),
+            "2D FITS header should preserve bridge meta.center_kpc provenance on a single card"
         );
 
         // 3D FITS cube export
@@ -684,8 +684,8 @@ mod tests {
         assert!(hdr_3d.crval.iter().all(|v| v.abs() < 1e-6));
         let raw_3d = String::from_utf8_lossy(&bytes_3d[..FITS_BLOCK_BYTES * 2]);
         assert!(
-            raw_3d.contains("BOXCENTER_KPC: [25000.000, 12000.000, 31000.000]"),
-            "3D FITS header should preserve bridge meta.center_kpc provenance"
+            raw_3d.contains("BOXCENTER_KPC: [25000.00, 12000.00, 31000.00] (meta.center_kpc)"),
+            "3D FITS header should preserve bridge meta.center_kpc provenance on a single card"
         );
     }
 

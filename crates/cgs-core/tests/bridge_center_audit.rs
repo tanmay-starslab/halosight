@@ -14,7 +14,7 @@ use cgs_core::hih2::{compute_hih2_and_ks, HiH2Request};
 use cgs_core::lya_mcrt::{run_lya_snapshot_mcrt, LyaSnapshotRequest};
 use cgs_core::mhd_topology::{analyze_mhd_topology, MhdAnalysisRequest};
 use cgs_core::ml_phase_space::extract_samples_from_snapshot;
-use cgs_core::mock_sps::{synthesize_mock_sps, MockSpsRequest};
+use cgs_core::mock_sps::{synthesize_mock_sps, MockSpsRequest, SpsGalaxyPreset};
 use cgs_core::outflows::{analyze_outflows, OutflowAnalysisRequest};
 use cgs_core::radio::{compute_synchrotron_maps, SynchrotronRequest};
 use cgs_core::raycast::SpatialIndex;
@@ -66,7 +66,7 @@ fn attach_synthetic_stars(snap: &mut GasSnapshot) {
         vy.push((180.0 * theta.cos()) as f32);
         vz.push(5.0_f32);
         mass.push(1.0e7_f32);
-        age.push(4.5_f32);
+        age.push(0.05_f32);
         metal.push(1.0_f32);
         hsml.push(0.5_f32);
     }
@@ -172,14 +172,45 @@ fn galaxy_props_and_hih2_center_on_bridge_snapshot() {
 
     let kin_local = compute_galaxy_kinematics(&local, &GalaxyKinematicsRequest::default());
     let kin_bridged = compute_galaxy_kinematics(&bridged, &GalaxyKinematicsRequest::default());
+    assert!(kin_bridged.r_half_star_kpc > 0.0);
     for k in 0..3 {
         assert!((kin_local.center_kpc[k] - kin_bridged.center_kpc[k]).abs() < 1e-6);
+    }
+    assert!((kin_local.r_half_star_kpc - kin_bridged.r_half_star_kpc).abs() < 1e-9);
+    assert!((kin_local.circ_above_07_frac - kin_bridged.circ_above_07_frac).abs() < 1e-9);
+    assert!((kin_local.kappa_rot - kin_bridged.kappa_rot).abs() < 1e-9);
+
+    // Missing-stars path must also center near [0, 0, 0] and match local parity
+    let mut local_no_stars = local.clone();
+    local_no_stars.stars = None;
+    let mut bridged_no_stars = bridged.clone();
+    bridged_no_stars.stars = None;
+    let kin_local_ns = compute_galaxy_kinematics(&local_no_stars, &GalaxyKinematicsRequest::default());
+    let kin_bridged_ns =
+        compute_galaxy_kinematics(&bridged_no_stars, &GalaxyKinematicsRequest::default());
+    for k in 0..3 {
+        assert!(kin_bridged_ns.center_kpc[k].abs() < 1.0);
+        assert!((kin_local_ns.center_kpc[k] - kin_bridged_ns.center_kpc[k]).abs() < 1e-9);
     }
 
     let hih2_local = compute_hih2_and_ks(&local, &HiH2Request::default());
     let hih2_bridged = compute_hih2_and_ks(&bridged, &HiH2Request::default());
+    assert!(hih2_bridged.m_hi_msun + hih2_bridged.m_h2_msun > 0.0);
     assert!((hih2_local.m_hi_msun - hih2_bridged.m_hi_msun).abs() < 1e-6);
     assert!((hih2_local.m_h2_msun - hih2_bridged.m_h2_msun).abs() < 1e-6);
+    assert!(!hih2_bridged.radial_profile.is_empty());
+    assert_eq!(
+        hih2_local.radial_profile.len(),
+        hih2_bridged.radial_profile.len()
+    );
+    for (a, b) in hih2_local
+        .radial_profile
+        .iter()
+        .zip(hih2_bridged.radial_profile.iter())
+    {
+        assert!((a.sigma_gas_msun_pc2 - b.sigma_gas_msun_pc2).abs() <= 1e-9 * a.sigma_gas_msun_pc2.abs().max(1.0));
+        assert!((a.f_h2 - b.f_h2).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -227,11 +258,25 @@ fn mock_sps_centers_on_bridge_snapshot() {
     let (mut local, mut bridged) = make_local_and_bridge_pair(512, 111);
     attach_synthetic_stars(&mut local);
     attach_synthetic_stars(&mut bridged);
-    let req = MockSpsRequest::default();
+    let req = MockSpsRequest {
+        preset: SpsGalaxyPreset::ActiveSnapshot,
+        image_size: 24,
+        ..MockSpsRequest::default()
+    };
     let res_local = synthesize_mock_sps(&req, Some(&local));
     let res_bridged = synthesize_mock_sps(&req, Some(&bridged));
+    assert!(res_bridged.used_active_snapshot);
     assert_eq!(res_local.used_active_snapshot, res_bridged.used_active_snapshot);
-    assert!((res_local.sfr_100myr_msun_yr - res_bridged.sfr_100myr_msun_yr).abs() < 1e-9);
+    assert!(
+        res_bridged.sfr_100myr_msun_yr > 0.0,
+        "young snapshot stars (age=0.05 Gyr) must contribute non-zero SFR_100Myr"
+    );
+    assert!(res_bridged.total_mstar_msun > 0.0);
+    assert!((res_local.total_mstar_msun - res_bridged.total_mstar_msun).abs() <= 1e-6 * res_local.total_mstar_msun.max(1.0));
+    assert!((res_local.sfr_100myr_msun_yr - res_bridged.sfr_100myr_msun_yr).abs() <= 1e-9 * res_local.sfr_100myr_msun_yr.max(1.0));
+    assert_eq!(res_local.radial_bins.len(), res_bridged.radial_bins.len());
+    assert!(!res_bridged.radial_bins.is_empty());
+    assert_eq!(res_local.rgb_observed, res_bridged.rgb_observed);
 }
 
 #[test]
@@ -242,6 +287,32 @@ fn outflows_centers_on_bridge_snapshot() {
     let res_bridged = analyze_outflows(&bridged, &req, "bridged");
     assert!((res_local.loading.sfr_msun_yr - res_bridged.loading.sfr_msun_yr).abs() < 1e-9);
     assert!((res_local.loading.m_star_msun - res_bridged.loading.m_star_msun).abs() < 1e-6);
+    assert!(!res_bridged.loading.bins.is_empty());
+    assert_eq!(res_local.loading.bins.len(), res_bridged.loading.bins.len());
+    assert!(
+        res_bridged
+            .loading
+            .bins
+            .iter()
+            .any(|b| b.v_out_mass_weighted_kms > 0.0 || b.edot_out_total_erg_s > 0.0),
+        "bridge snapshot must populate outflow shells around effective center"
+    );
+    assert!(
+        (res_local.loading.ref_mdot_out_msun_yr - res_bridged.loading.ref_mdot_out_msun_yr).abs()
+            <= 1e-9 * res_local.loading.ref_mdot_out_msun_yr.abs().max(1.0)
+    );
+    for (a, b) in res_local
+        .loading
+        .bins
+        .iter()
+        .zip(res_bridged.loading.bins.iter())
+    {
+        assert!((a.v_out_mass_weighted_kms - b.v_out_mass_weighted_kms).abs() < 1e-9);
+        assert!(
+            (a.edot_out_total_erg_s - b.edot_out_total_erg_s).abs()
+                <= 1e-9 * a.edot_out_total_erg_s.abs().max(1.0)
+        );
+    }
 }
 
 #[test]
@@ -314,6 +385,36 @@ fn shocks_rps_and_cavities_center_on_bridge_snapshot() {
     let r_local = analyze_rps(&local, &rps_req, "local");
     let r_bridged = analyze_rps(&bridged, &rps_req, "bridged");
     assert!((r_local.r_strip_kpc - r_bridged.r_strip_kpc).abs() < 1e-9);
+    assert!(!r_bridged.radial_profile.is_empty());
+    assert_eq!(
+        r_local.radial_profile.len(),
+        r_bridged.radial_profile.len()
+    );
+    assert!(
+        r_bridged
+            .radial_profile
+            .iter()
+            .any(|b| b.gas_mass_msun > 0.0 && b.p_rest_dyn_cm2 > 0.0),
+        "bridge snapshot must populate RPS radial profile around effective center"
+    );
+    for (a, b) in r_local
+        .radial_profile
+        .iter()
+        .zip(r_bridged.radial_profile.iter())
+    {
+        assert!(
+            (a.sigma_gas_msun_kpc2 - b.sigma_gas_msun_kpc2).abs()
+                <= 1e-9 * a.sigma_gas_msun_kpc2.abs().max(1.0)
+        );
+        assert!(
+            (a.p_rest_dyn_cm2 - b.p_rest_dyn_cm2).abs()
+                <= 1e-9 * a.p_rest_dyn_cm2.abs().max(1.0)
+        );
+        assert!(
+            (a.p_ram_over_p_rest - b.p_ram_over_p_rest).abs()
+                <= 1e-9 * a.p_ram_over_p_rest.abs().max(1.0)
+        );
+    }
 
     let cav_req = XrayCavityRequest {
         map_size: Some(24),
