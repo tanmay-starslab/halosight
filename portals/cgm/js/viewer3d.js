@@ -781,11 +781,13 @@ async function create(app, opts = {}) {
   RM.uniforms.uDust = {value: 1.0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
+  /* the dust patch must land, or macrocells in the analytic dust disk would be skipped silently */
+  const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
   RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; in vec3 vPos;")
     /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
        that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
-    .replace("bool starEmpty = !starsOn || m.g < 0.5;",
+    .replace(mustHave("bool starEmpty = !starsOn || m.g < 0.5;"),
       "bool starEmpty = !starsOn || (m.g < 0.5 && !(uDust > 0.0 && lo.z < 0.6 && hi.z > -0.6 && length(clamp(vec2(0.0), lo.xy, hi.xy)) < 22.0));")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
