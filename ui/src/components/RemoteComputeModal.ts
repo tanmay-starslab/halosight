@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { queuedJobLabel } from '../lib/remoteQueue';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -105,6 +106,8 @@ export interface RemoteStatusResponse {
   allocated_gpus?: number | null;
   connected_since?: number | null;
   error?: string | null;
+  /** Scheduler state while a batch job waits in the queue (for example PENDING). */
+  job_state?: string | null;
   local_hardware: LocalHardwareSummary;
 }
 
@@ -1168,8 +1171,15 @@ export class RemoteComputeModal {
       this.headerBadgeEl.classList.remove('is-remote');
       this.hudStripEl.hidden = true;
       this.hudStripEl.innerHTML = '';
-      this.disconnectBtn.hidden = true;
-      this.connectBtn.textContent = this.connecting ? 'Connecting & Forwarding…' : 'Connect & Forward';
+      // A queued batch job can be cancelled before it starts.
+      const queued = queuedJobLabel(st);
+      this.disconnectBtn.hidden = !queued;
+      if (queued && st?.job_id) {
+        this.disconnectBtn.disabled = this.disconnecting;
+        this.disconnectBtn.textContent = this.disconnecting ? 'Cancelling…' : `Cancel Job ${st.job_id}`;
+      }
+      this.connectBtn.textContent =
+        this.connecting && queued ? `${queued}…` : this.connecting ? 'Connecting & Forwarding…' : 'Connect & Forward';
     }
     this.connectBtn.disabled = this.connecting || this.disconnecting;
     this.probeBtn.disabled = this.probing;
@@ -1375,6 +1385,8 @@ export class RemoteComputeModal {
     this.renderErrorBanner();
     this.syncHeaderAndFooter();
     uisfx.play('click');
+    // Batch jobs can queue for minutes; poll status so queued is distinguishable from hung.
+    const poll = window.setInterval(() => void this.syncStatusSilently(), 3000);
 
     try {
       const res = await fetch(`${API_BASE}/api/remote/connect`, {
@@ -1397,7 +1409,9 @@ export class RemoteComputeModal {
     } catch {
       this.formError = 'Network error while launching remote compute tunnel';
     } finally {
+      window.clearInterval(poll);
       this.connecting = false;
+      if (this.formError) void this.syncStatusSilently();
       this.renderErrorBanner();
       this.syncHeaderAndFooter();
     }
