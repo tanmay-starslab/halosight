@@ -118,6 +118,9 @@ pub struct RemoteClusterProfile {
     pub remote_binary: String,
     #[serde(default)]
     pub remote_cache_dir: Option<String>,
+    /// Optional remote HDF5/snapshot path or preset ID exported as `CGS_SNAPSHOT` on launch.
+    #[serde(default)]
+    pub remote_snapshot: Option<String>,
 }
 
 /// Request body for creating/updating a saved cluster profile.
@@ -153,6 +156,9 @@ pub struct UpsertProfileRequest {
     pub remote_binary: String,
     #[serde(default)]
     pub remote_cache_dir: Option<String>,
+    /// Optional remote HDF5/snapshot path or preset ID exported as `CGS_SNAPSHOT` on launch.
+    #[serde(default)]
+    pub remote_snapshot: Option<String>,
 }
 
 /// Auto-discovered non-wildcard `Host` entry from `~/.ssh/config`.
@@ -270,6 +276,9 @@ pub struct LaunchConfigRequest {
     pub remote_binary: String,
     #[serde(default)]
     pub remote_cache_dir: Option<String>,
+    /// Optional remote HDF5/snapshot path or preset ID exported as `CGS_SNAPSHOT` on launch.
+    #[serde(default)]
+    pub remote_snapshot: Option<String>,
     #[serde(default)]
     pub local_port: Option<u16>,
     #[serde(default)]
@@ -676,6 +685,8 @@ pub fn validate_profile(profile: &RemoteClusterProfile) -> Result<RemoteClusterP
     let remote_binary = validate_remote_path(&profile.remote_binary, "remote_binary")?;
     let remote_cache_dir =
         validate_optional_remote_path(profile.remote_cache_dir.as_deref(), "remote_cache_dir")?;
+    let remote_snapshot =
+        validate_optional_remote_path(profile.remote_snapshot.as_deref(), "remote_snapshot")?;
 
     Ok(RemoteClusterProfile {
         id,
@@ -693,6 +704,7 @@ pub fn validate_profile(profile: &RemoteClusterProfile) -> Result<RemoteClusterP
         walltime,
         remote_binary,
         remote_cache_dir,
+        remote_snapshot,
     })
 }
 
@@ -725,6 +737,7 @@ fn validate_launch_config(req: &LaunchConfigRequest) -> Result<RemoteClusterProf
         walltime: req.walltime.clone(),
         remote_binary: req.remote_binary.clone(),
         remote_cache_dir: req.remote_cache_dir.clone(),
+        remote_snapshot: req.remote_snapshot.clone(),
     };
     validate_profile(&raw_profile)
 }
@@ -1231,6 +1244,12 @@ pub fn generate_launch_preview(
         .as_deref()
         .map(|d| format!("export CGS_CACHE_DIR='{d}'\n"))
         .unwrap_or_default();
+    let snapshot_export = profile
+        .remote_snapshot
+        .as_deref()
+        .map(|s| format!("export CGS_SNAPSHOT='{s}'\n"))
+        .unwrap_or_default();
+    let extra_exports = format!("{cache_dir_export}{snapshot_export}");
 
     match effective {
         SchedulerKind::Direct | SchedulerKind::Auto => {
@@ -1242,6 +1261,9 @@ pub fn generate_launch_preview(
             ];
             if let Some(ref cache_dir) = profile.remote_cache_dir {
                 env_parts.push(format!("CGS_CACHE_DIR='{cache_dir}'"));
+            }
+            if let Some(ref snap) = profile.remote_snapshot {
+                env_parts.push(format!("CGS_SNAPSHOT='{snap}'"));
             }
             // Piped to `sh -s` on stdin so the token and env vars never appear in argv / `ps`.
             let script = format!(
@@ -1303,7 +1325,7 @@ pub fn generate_launch_preview(
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
-                cache_dir_export,
+                extra_exports,
                 remote_port,
                 auth_token,
                 remote_port,
@@ -1370,7 +1392,7 @@ pub fn generate_launch_preview(
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
-                cache_dir_export,
+                extra_exports,
                 remote_port,
                 auth_token,
                 remote_port,
@@ -1427,7 +1449,7 @@ pub fn generate_launch_preview(
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
-                cache_dir_export,
+                extra_exports,
                 remote_port,
                 auth_token,
                 remote_port,
@@ -1894,6 +1916,7 @@ impl RemoteSshManager {
             walltime: req.walltime,
             remote_binary: req.remote_binary,
             remote_cache_dir: req.remote_cache_dir,
+            remote_snapshot: req.remote_snapshot,
         };
         let validated = validate_profile(&candidate)?;
 
@@ -1944,6 +1967,44 @@ impl RemoteSshManager {
             discovered_hosts,
             local_hardware,
             ssh_config_path,
+        }
+    }
+
+    /// Returns `(local_port, auth_token)` when a remote session is `Connected` and its SSH
+    /// tunnel process is alive. If the tunnel has exited unexpectedly, transitions the session
+    /// to `Error` and returns `None` so requests fall back to local compute.
+    pub fn active_tunnel_target(&self) -> Option<(u16, String)> {
+        let mut guard = self.session.lock().ok()?;
+        let sess = guard.as_mut()?;
+        if sess.state != ConnectionStateKind::Connected {
+            return None;
+        }
+        let tunnel_alive = sess
+            .tunnel
+            .as_mut()
+            .map(|t| t.is_alive())
+            .unwrap_or(false);
+        if !tunnel_alive {
+            sess.state = ConnectionStateKind::Error;
+            sess.error = Some("SSH tunnel exited unexpectedly".into());
+            return None;
+        }
+        Some((sess.local_port, sess.auth_token.clone()))
+    }
+
+    /// Mark an active connected session as lost when a proxied request fails to connect to the
+    /// local tunnel port, so subsequent requests immediately route locally and status reflects it.
+    pub fn mark_tunnel_lost(&self, reason: &str) {
+        if let Ok(mut guard) = self.session.lock() {
+            if let Some(sess) = guard.as_mut() {
+                if sess.state == ConnectionStateKind::Connected {
+                    sess.state = ConnectionStateKind::Error;
+                    sess.error = Some(reason.to_string());
+                    if let Some(mut tunnel) = sess.tunnel.take() {
+                        tunnel.terminate();
+                    }
+                }
+            }
         }
     }
 
@@ -2699,6 +2760,214 @@ pub async fn status_handler(State(state): State<AppState>) -> Response {
 }
 
 // ============================================================================
+// Remote Tunnel Reverse Proxy Middleware (/api/* -> 127.0.0.1:<local_port>)
+// ============================================================================
+
+const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const PROXY_LOOP_HEADER: &str = "x-cgs-proxied";
+const COMPUTE_TARGET_HEADER: &str = "x-cgs-compute-target";
+
+/// Returns `true` when an `/api/*` request should be forwarded through the active remote SSH
+/// tunnel. Control-plane, local workstation telemetry/filesystem, external-internet archive
+/// proxies, and non-API routes always stay on the local server.
+pub fn is_remote_proxyable_api_path(path: &str) -> bool {
+    if !path.starts_with("/api/") {
+        return false;
+    }
+    const LOCAL_ONLY_EXACT: &[&str] = &[
+        "/api/health",
+        "/api/check-update",
+        "/api/stats",
+        "/api/telemetry",
+        "/api/perf/telemetry",
+        "/api/cache/clear",
+        "/api/hf-cache",
+        "/api/chat",
+        "/api/chat/status",
+    ];
+    if LOCAL_ONLY_EXACT.contains(&path) {
+        return false;
+    }
+    const LOCAL_ONLY_PREFIXES: &[&str] = &[
+        "/api/remote/",
+        "/api/notebook/",
+        "/api/fs/",
+        "/api/hf/",
+        "/api/hosted/",
+        "/api/tng/",
+        "/api/tap/",
+        "/api/vo/",
+    ];
+    !LOCAL_ONLY_PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+fn is_hop_by_hop_or_stripped_req_header(name: &str) -> bool {
+    matches!(
+        name,
+        "host"
+            | "authorization"
+            | "cookie"
+            | "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "accept-encoding"
+            | "content-length"
+    )
+}
+
+fn is_hop_by_hop_resp_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "content-length"
+            | "content-encoding"
+    )
+}
+
+/// Axum middleware that transparently proxies compute `/api/*` requests to the active remote
+/// SSH tunnel (`http://127.0.0.1:<local_port>`) with `Authorization: Bearer <auth_token>` while
+/// a remote cluster session is `Connected`, and falls back to local handlers when disconnected
+/// or if the tunnel drops.
+pub async fn remote_tunnel_proxy_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if !is_remote_proxyable_api_path(path) || req.headers().contains_key(PROXY_LOOP_HEADER) {
+        return next.run(req).await;
+    }
+
+    let Some((local_port, auth_token)) = state.remote_ssh.active_tunnel_target() else {
+        return next.run(req).await;
+    };
+
+    let (parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, MAX_PROXY_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds remote tunnel proxy limit (64 MiB)",
+            );
+        }
+    };
+
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| parts.uri.path());
+    let upstream_url = format!("http://127.0.0.1:{local_port}{path_and_query}");
+
+    let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => {
+            let fallback = axum::extract::Request::from_parts(parts, axum::body::Body::from(body_bytes));
+            return next.run(fallback).await;
+        }
+    };
+
+    let mut builder = state
+        .http_client
+        .request(method, &upstream_url)
+        .bearer_auth(&auth_token)
+        .header(PROXY_LOOP_HEADER, "1");
+
+    for (name, value) in &parts.headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_or_stripped_req_header(&lower) {
+            continue;
+        }
+        if let (Ok(r_name), Ok(r_val)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            builder = builder.header(r_name, r_val);
+        }
+    }
+
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes.clone());
+    }
+
+    let upstream_resp = match builder.send().await {
+        Ok(resp) => resp,
+        Err(err) if err.is_connect() => {
+            tracing::warn!(
+                "Remote SSH tunnel on 127.0.0.1:{local_port} dropped ({err}); falling back to local compute"
+            );
+            state
+                .remote_ssh
+                .mark_tunnel_lost("SSH tunnel connection lost");
+            let fallback =
+                axum::extract::Request::from_parts(parts, axum::body::Body::from(body_bytes));
+            return next.run(fallback).await;
+        }
+        Err(err) if err.is_timeout() => {
+            return json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("Remote compute worker timed out: {err}"),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("Remote compute tunnel error: {err}"),
+            );
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_headers = upstream_resp.headers().clone();
+    let resp_bytes = match upstream_resp.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed reading remote compute response: {err}"),
+            );
+        }
+    };
+
+    let mut out = Response::builder().status(status);
+    for (name, value) in &resp_headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_resp_header(&lower) {
+            continue;
+        }
+        if let (Ok(a_name), Ok(a_val)) = (
+            axum::http::HeaderName::from_bytes(name.as_str().as_bytes()),
+            axum::http::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out = out.header(a_name, a_val);
+        }
+    }
+    out = out.header(COMPUTE_TARGET_HEADER, "remote");
+
+    out.body(axum::body::Body::from(resp_bytes))
+        .unwrap_or_else(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed constructing proxied response",
+            )
+        })
+}
+
+// ============================================================================
 // Comprehensive Unit & Integration Tests
 // ============================================================================
 
@@ -3004,6 +3273,7 @@ Host raven
             walltime: "04:00:00".into(),
             remote_binary: "/home/tsingh65/.cargo/bin/cgs-server".into(),
             remote_cache_dir: Some("/scratch/tsingh65/cgs-cache".into()),
+            remote_snapshot: None,
         };
 
         let slurm = generate_launch_preview(
@@ -3137,6 +3407,7 @@ Host raven
             walltime: "01:00:00".into(),
             remote_binary: "cgs-server".into(),
             remote_cache_dir: None,
+            remote_snapshot: None,
             local_port: Some(local_port),
             remote_port: Some(18890),
         }
@@ -3347,6 +3618,7 @@ Host raven
                 walltime: "02:00:00".into(),
                 remote_binary: "cgs-server".into(),
                 remote_cache_dir: None,
+                remote_snapshot: None,
                 local_port: Some(19101),
                 remote_port: Some(18890),
             })
@@ -3409,6 +3681,7 @@ Host raven
                 walltime: "01:00:00".into(),
                 remote_binary: "cgs-server".into(),
                 remote_cache_dir: None,
+                remote_snapshot: None,
                 local_port: Some(19102),
                 remote_port: Some(18891),
             })
@@ -3638,6 +3911,406 @@ Host raven
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_remote_snapshot_validation_and_script_export() {
+        let profile = RemoteClusterProfile {
+            id: "sol-snap".into(),
+            name: "Sol Snap".into(),
+            ssh_host: "sol".into(),
+            user: None,
+            port: None,
+            scheduler: SchedulerKind::Slurm,
+            cpus: 8,
+            ram_gb: 32,
+            gpus: 0,
+            gpu_type: None,
+            partition: Some("general".into()),
+            account: None,
+            walltime: "02:00:00".into(),
+            remote_binary: "cgs-server".into(),
+            remote_cache_dir: None,
+            remote_snapshot: Some("/scratch/user/tng50/snap_099.hdf5".into()),
+        };
+        let validated = validate_profile(&profile).unwrap();
+        assert_eq!(
+            validated.remote_snapshot.as_deref(),
+            Some("/scratch/user/tng50/snap_099.hdf5")
+        );
+
+        for sched in [SchedulerKind::Slurm, SchedulerKind::Pbs, SchedulerKind::Lsf] {
+            let preview = generate_launch_preview(
+                &validated,
+                sched,
+                18790,
+                18890,
+                ".cgs/run/rdv-1.txt",
+                "<generated-per-session>",
+            );
+            assert!(
+                preview
+                    .script
+                    .contains("export CGS_SNAPSHOT='/scratch/user/tng50/snap_099.hdf5'"),
+                "missing CGS_SNAPSHOT export for {sched:?}"
+            );
+            assert!(
+                preview
+                    .script
+                    .contains("export CGS_AUTH_TOKEN='<generated-per-session>'"),
+                "preview token redaction must be preserved for {sched:?}"
+            );
+        }
+
+        let direct = generate_launch_preview(
+            &validated,
+            SchedulerKind::Direct,
+            18790,
+            18890,
+            "",
+            "<generated-per-session>",
+        );
+        assert!(direct
+            .script
+            .contains("CGS_SNAPSHOT='/scratch/user/tng50/snap_099.hdf5'"));
+
+        // Injection and traversal rejected
+        for bad in [
+            "/scratch/snap.hdf5; rm -rf /",
+            "/scratch/$(whoami)/snap.hdf5",
+            "../etc/passwd",
+            "-flag",
+        ] {
+            let mut p = profile.clone();
+            p.remote_snapshot = Some(bad.into());
+            assert!(validate_profile(&p).is_err(), "expected error for {bad}");
+        }
+
+        // Resource bounds rejected
+        assert!(validate_resources(0, 32, 0).is_err());
+        assert!(validate_resources(2048, 32, 0).is_err());
+        assert!(validate_resources(8, 0, 0).is_err());
+        assert!(validate_resources(8, 9000, 0).is_err());
+        assert!(validate_walltime("00:00:00").is_err());
+        assert!(validate_optional_partition(Some("general;id")).is_err());
+    }
+
+    #[test]
+    fn test_is_remote_proxyable_api_path_classification() {
+        for compute in [
+            "/api/ray/cast",
+            "/api/raycast",
+            "/api/ray/bundle",
+            "/api/spectrum",
+            "/api/volume/voxelize",
+            "/api/volume/multilevel",
+            "/api/local-viz/superres",
+            "/api/simulation/inspect",
+            "/api/simulation/open",
+            "/api/snapshot/open",
+            "/api/maps/render",
+            "/api/cloudy/models",
+            "/api/voigt/fit",
+        ] {
+            assert!(
+                is_remote_proxyable_api_path(compute),
+                "expected compute route {compute} to proxy"
+            );
+        }
+
+        for local_only in [
+            "/api/remote/status",
+            "/api/remote/connect",
+            "/api/remote/disconnect",
+            "/api/remote/profiles",
+            "/api/health",
+            "/api/stats",
+            "/api/telemetry",
+            "/api/perf/telemetry",
+            "/api/cache/clear",
+            "/api/check-update",
+            "/api/chat",
+            "/api/chat/status",
+            "/api/notebook/status",
+            "/api/fs/list",
+            "/api/hf-cache",
+            "/api/hf/tng50/snap.bin",
+            "/api/hosted/catalog",
+            "/api/tng/simulations",
+            "/api/tap/query",
+            "/api/vo/cone",
+            "/ws/live",
+            "/",
+        ] {
+            assert!(
+                !is_remote_proxyable_api_path(local_only),
+                "expected local route {local_only} NOT to proxy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remote_tunnel_reverse_proxy_routes_compute_and_falls_back_on_disconnect_or_drop() {
+        use axum::routing::any;
+
+        type RecordedProxyReq = (String, String, Option<String>, String);
+        let seen_requests: Arc<Mutex<Vec<RecordedProxyReq>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_requests.clone();
+
+        let upstream = axum::Router::new().fallback(any(
+            move |req: axum::extract::Request| {
+                let seen = seen_clone.clone();
+                async move {
+                    let method = req.method().to_string();
+                    let path = req
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str().to_string())
+                        .unwrap_or_else(|| req.uri().path().to_string());
+                    let auth = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                    seen.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), auth.clone(), body_str.clone()));
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "proxied_upstream": true,
+                            "method": method,
+                            "path": path,
+                            "auth_present": auth.is_some(),
+                            "echo_body": body_str,
+                        })),
+                    )
+                }
+            },
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-proxy-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mock_runner = Arc::new(MockSshRunner::slurm_cluster());
+        let stdins = mock_runner.stdin_seen.clone();
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone()).with_remote_ssh_manager(
+            RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock_runner),
+        );
+        let app = crate::build_router(state);
+
+        // 1. Before connect: compute route hits local handler
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(COMPUTE_TARGET_HEADER).is_none());
+        assert!(seen_requests.lock().unwrap().is_empty());
+
+        // 2. Connect pointing tunnel to mock_port with remote_snapshot
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/connect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ssh_host": "sol",
+                            "scheduler": "slurm",
+                            "cpus": 16,
+                            "ram_gb": 64,
+                            "gpus": 0,
+                            "partition": "general",
+                            "walltime": "02:00:00",
+                            "remote_binary": "cgs-server",
+                            "remote_snapshot": "/scratch/sim/snap_099.hdf5",
+                            "local_port": mock_port
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let conn: RemoteStatusResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(conn.mode, "remote");
+        let expected_auth = format!("Bearer {}", conn.auth_token.as_deref().unwrap());
+        assert!(
+            stdins
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("export CGS_SNAPSHOT='/scratch/sim/snap_099.hdf5'")),
+            "submitted script must export CGS_SNAPSHOT"
+        );
+
+        // 3. While connected: compute routes forward to 127.0.0.1:<mock_port> with Bearer token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?mode=test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"b_kpc":25.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(COMPUTE_TARGET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("remote")
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["proxied_upstream"], true);
+        assert_eq!(body["path"], "/api/ray/cast?mode=test");
+        assert_eq!(body["echo_body"], r#"{"b_kpc":25.0}"#);
+
+        {
+            let recorded = seen_requests.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "POST");
+            assert_eq!(recorded[0].1, "/api/ray/cast?mode=test");
+            assert_eq!(recorded[0].2.as_deref(), Some(expected_auth.as_str()));
+        }
+
+        // 4. Local control-plane routes MUST stay local even while connected
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(COMPUTE_TARGET_HEADER).is_none());
+        assert_eq!(seen_requests.lock().unwrap().len(), 1);
+
+        // 5. Disconnect -> compute route immediately reverts to local handler
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/disconnect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(COMPUTE_TARGET_HEADER).is_none());
+        assert_eq!(seen_requests.lock().unwrap().len(), 1);
+
+        // 6. Tunnel drop mid-session -> connect to dead port, request falls back locally & marks lost
+        server_handle.abort();
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/connect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ssh_host": "sol",
+                            "scheduler": "slurm",
+                            "cpus": 8,
+                            "ram_gb": 32,
+                            "walltime": "01:00:00",
+                            "remote_binary": "cgs-server",
+                            "local_port": dead_port
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Compute request hits connection refused on dead_port -> falls back to local handler
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(COMPUTE_TARGET_HEADER).is_none());
+
+        // Remote status now reports local mode + error state
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/remote/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st: RemoteStatusResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(st.mode, "local");
+        assert_eq!(st.state, ConnectionStateKind::Error);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
