@@ -28,7 +28,6 @@ pub const C_KMS: f64 = 299_792.458;
 /// $m_e c / (\pi e^2) \times 10^{13} = 3.76846 \times 10^{14}\;\mathrm{cm}^{-2}\,(\mathrm{km\,s^{-1}}\,\text{\AA})^{-1}$.
 pub const AOD_CONST: f64 = 3.76846e14;
 
-
 /// Default minimum $\log_{10}(N / \mathrm{cm}^{-2})$ for Curve-of-Growth grids.
 pub const COG_LOG_N_MIN: f64 = 11.5;
 
