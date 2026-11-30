@@ -4462,25 +4462,57 @@ use std::io::Read;
         };
         let casts = || state.counters.read().unwrap().total_raycasts;
 
-        // Warm the snapshot so the aborted request reaches the blocking worker, then time a
-        // warm cast so the wait below scales with machine speed.
+        // Warm the snapshot so the aborted request enters the blocking worker directly.
         assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
-        let t0 = std::time::Instant::now();
+        assert_eq!(casts(), 1);
+
+        // Install a one-shot synchronization gate so the blocking worker pauses right
+        // before the pre-synthesis cancellation check. This eliminates the OS-scheduler
+        // race between `spawn_blocking` dispatch and `CancelOnDrop` under heavy CPU load,
+        // while still exercising the real HTTP handler, `CancelOnDrop`, and blocking worker.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let worker_done = Arc::new(tokio::sync::Notify::new());
+        let synthesis_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *state.ray_cast_test_gate.lock().unwrap() = Some(routes_spectra::RayCastTestGate {
+            entered_before_synthesis: Arc::clone(&entered),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            worker_done: Arc::clone(&worker_done),
+            synthesis_reached: Arc::clone(&synthesis_reached),
+        });
+
+        let req_task = tokio::spawn(cast());
+        // Wait until the blocking worker is genuinely in flight right before synthesis.
+        entered.notified().await;
+
+        // Abort the client request (same as an aborted browser fetch dropping the handler
+        // future) and wait until the task — and its `CancelOnDrop` guard — have dropped.
+        req_task.abort();
+        let join_err = req_task
+            .await
+            .expect_err("aborted request task must not complete normally");
+        assert!(
+            join_err.is_cancelled(),
+            "aborted request task must report cancellation"
+        );
+
+        // Release the blocking worker and wait deterministically for it to exit.
+        let _ = release_tx.send(());
+        worker_done.notified().await;
+
+        assert!(
+            !synthesis_reached.load(std::sync::atomic::Ordering::Acquire),
+            "an aborted cast must bail out before Voigt synthesis"
+        );
+        assert_eq!(
+            casts(),
+            1,
+            "an aborted cast must not run synthesis to completion"
+        );
+
+        // Subsequent normal casts must still succeed and increment the counter.
         assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
-        let warm = t0.elapsed();
         assert_eq!(casts(), 2);
-
-        // Poll once, then drop the future: what an aborted browser fetch does to the handler.
-        let dropped = tokio::time::timeout(std::time::Duration::ZERO, cast()).await;
-        assert!(dropped.is_err(), "request must still be in flight when dropped");
-        let deadline = std::time::Instant::now() + warm * 4 + std::time::Duration::from_millis(200);
-        while std::time::Instant::now() < deadline {
-            assert_eq!(casts(), 2, "an aborted cast must not run synthesis to completion");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
-        assert_eq!(casts(), 3);
     }
 
     #[tokio::test]
