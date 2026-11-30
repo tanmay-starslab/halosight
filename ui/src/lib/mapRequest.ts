@@ -29,7 +29,12 @@ export interface MapRenderBody {
   view: MapViewUi;
   width_rvir: number;
   n_pix: number;
+  /** Selected object's scale; the server picks the matching demo when no snapshot is loaded. */
+  scale?: string;
 }
+
+/** Server-side map cap, as for projections. */
+export const MAX_MAP_PIX = 512;
 
 const ionLabel = (ion: string): string => ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
 
@@ -42,9 +47,9 @@ export function buildMapFields(ions: readonly string[]): MapFieldOption[] {
     { value: 'Z', label: 'Metallicity', extensive: false },
     { value: 'K', label: 'Entropy', extensive: false },
     { value: 'Pth', label: 'Pressure', extensive: false },
-    { value: 'vrad', label: 'v_rad', extensive: false, signed: true },
-    { value: 'vel_los', label: 'v_los', extensive: false, signed: true },
-    { value: 'velsigma_los', label: 'σ_los', extensive: false },
+    { value: 'vrad', label: 'Radial velocity', extensive: false, signed: true },
+    { value: 'vel_los', label: 'LOS velocity', extensive: false, signed: true },
+    { value: 'velsigma_los', label: 'LOS dispersion', extensive: false },
   ];
 }
 
@@ -58,7 +63,11 @@ export const DEFAULT_MAP_STATE: MapUiState = {
 };
 
 /** `proj` becomes a column for densities and a weighted mean otherwise (temet `sphMap`). */
-export function buildMapRequest(s: MapUiState, fields: readonly MapFieldOption[]): MapRenderBody {
+export function buildMapRequest(
+  s: MapUiState,
+  fields: readonly MapFieldOption[],
+  scale?: string,
+): MapRenderBody {
   const opt = fields.find((f) => f.value === s.field);
   const extensive = opt?.extensive ?? false;
   let method: MapRenderBody['method'] =
@@ -71,8 +80,15 @@ export function buildMapRequest(s: MapUiState, fields: readonly MapFieldOption[]
     weight: s.weight,
     view: s.view,
     width_rvir: Math.min(20, Math.max(0.05, s.widthRvir)),
-    n_pix: Math.min(1024, Math.max(16, Math.round(s.nPix))),
+    n_pix: Math.min(MAX_MAP_PIX, Math.max(16, Math.round(s.nPix))),
+    ...(scale ? { scale } : {}),
   };
+}
+
+/** Network failures and non-JSON replies (static hosting) mean there is no map server. */
+export function mapErrorText(err: unknown): string {
+  if (err instanceof TypeError || err instanceof SyntaxError) return 'Maps need the local server';
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** Weight only changes weighted, slice and dispersion maps. */

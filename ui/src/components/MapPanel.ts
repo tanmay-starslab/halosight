@@ -6,6 +6,7 @@ import {
   buildMapFields,
   buildMapRequest,
   lutOffset,
+  mapErrorText,
   weightApplies,
   type MapMethodUi,
   type MapRenderBody,
@@ -17,6 +18,7 @@ import { iconSvg } from './IconSprite';
 
 /** Subset of the `FieldMap` JSON returned by `POST /api/maps/render`. */
 interface FieldMapResponse {
+  snapshot_name: string;
   field: string;
   unit: string;
   log: boolean;
@@ -30,6 +32,8 @@ interface FieldMapResponse {
 
 export interface MapPanelUpdate {
   objectId: string;
+  /** Object scale (ISM/CGM/ICM/IGM), used to pick the demo snapshot. */
+  scale: string;
   lastSource: string;
   theme: string;
 }
@@ -137,7 +141,7 @@ export class MapPanel {
         <span class="map-panel-spacer"></span>
         <button type="button" class="analysis-chip" aria-label="About maps"
           data-tip-title="Field maps"
-          data-tip="Densities project to columns, other fields to weighted means. Slice keeps a layer 10% of the width thick; Max and Min keep the extreme value along the line of sight. Width is in virial radii."
+          data-tip="Densities project to columns, other fields to weighted means. Slice keeps a layer 10% of the width thick, counting cells that straddle its edges in full; Max and Min keep the extreme value along the line of sight. Width is in virial radii."
         >${iconSvg('help', 12)}</button>
         <button type="button" class="analysis-chip" data-map="fits" aria-label="Download FITS"
           data-tip-title="Download FITS" data-tip="Current map as a 2D FITS image with kpc offset axes."
@@ -177,12 +181,12 @@ export class MapPanel {
   }
 
   private body(): MapRenderBody {
-    return buildMapRequest(this.state, FIELDS);
+    return buildMapRequest(this.state, FIELDS, this.last?.scale);
   }
 
   private syncControls(): void {
     this.weightSel.disabled = !weightApplies(this.body());
-    this.widthVal.textContent = `${this.state.widthRvir.toFixed(2)} R_vir`;
+    this.widthVal.innerHTML = `${this.state.widthRvir.toFixed(2)} R<sub>vir</sub>`;
   }
 
   setVisible(visible: boolean): void {
@@ -229,7 +233,7 @@ export class MapPanel {
       })
       .catch((err: unknown) => {
         if (ctrl.signal.aborted) return;
-        this.error = err instanceof Error ? err.message : String(err);
+        this.error = mapErrorText(err);
         this.fetchKey = '';
       })
       .finally(() => {
@@ -319,6 +323,8 @@ export class MapPanel {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.fillText(`${Math.round(2 * this.data.half_extent_kpc)} kpc`, x0, y0 + side + 3);
+    ctx.textAlign = 'right';
+    ctx.fillText(this.data.snapshot_name, x0 + side, y0 + side + 3);
 
     // colorbar
     const cbX = x0 + side + 12;
@@ -367,7 +373,7 @@ export class MapPanel {
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
     } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err);
+      this.error = mapErrorText(err);
       this.draw();
     }
   }

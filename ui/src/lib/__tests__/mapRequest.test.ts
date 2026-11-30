@@ -6,12 +6,24 @@ import {
   buildMapFields,
   buildMapRequest,
   lutOffset,
+  mapErrorText,
   weightApplies,
 } from '../mapRequest';
 
 const fields = buildMapFields(['HI', 'MgII', 'OVI', 'OVI']);
 
 describe('map request builder', () => {
+  it('passes the object scale only when known', () => {
+    assert.equal(buildMapRequest(DEFAULT_MAP_STATE, fields, 'ICM').scale, 'ICM');
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields), false);
+  });
+
+  it('turns network and non-JSON failures into an offline message', () => {
+    assert.equal(mapErrorText(new TypeError('Failed to fetch')), 'Maps need the local server');
+    assert.equal(mapErrorText(new SyntaxError('Unexpected token <')), 'Maps need the local server');
+    assert.equal(mapErrorText(new Error('bad field')), 'bad field');
+  });
+
   it('lists each ion once with spaced labels', () => {
     const ions = fields.filter((f) => f.extensive && f.value !== 'nH');
     assert.deepEqual(
@@ -46,7 +58,7 @@ describe('map request builder', () => {
   it('clamps width and pixel count to server caps', () => {
     const body = buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: 99, nPix: 5000 }, fields);
     assert.equal(body.width_rvir, 20);
-    assert.equal(body.n_pix, 1024);
+    assert.equal(body.n_pix, 512);
   });
 
   it('indexes the RGBA colormap on a 4-byte stride', () => {

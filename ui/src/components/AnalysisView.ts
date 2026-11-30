@@ -2928,6 +2928,7 @@ export class AnalysisView {
     if (!u) return;
     this.mapPanel.update({
       objectId: u.state.activeObject.id,
+      scale: u.state.activeObject.scale,
       lastSource: u.lastSource,
       theme: u.state.theme,
     });
