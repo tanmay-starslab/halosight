@@ -38,7 +38,7 @@ const ME_C2_ERG: f64 = 8.187_105_776_9e-7;
 const C_CMS: f64 = 2.997_924_58e10;
 const T_CMB_K: f64 = 2.725_48;
 const RM_PREFACTOR: f64 = 0.8119;
-const MAX_KERNEL_RADIUS_PIX: i32 = 24;
+pub(crate) const MAX_KERNEL_RADIUS_PIX: i32 = 24;
 
 /// Calibrated physical sky-projection observables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -255,7 +255,7 @@ pub struct ProjectionBundleResult {
 
 /// Scale-invariant $O(N)$ percentile limits working accurately across arbitrary physical
 /// magnitudes (including X-ray surface brightness $\sim 10^{-16}\text{--}10^{-10}$).
-fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f64) -> (f64, f64) {
+pub(crate) fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f64) -> (f64, f64) {
     let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if finite.is_empty() {
         return (0.0, 0.0);
@@ -283,7 +283,7 @@ fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f64) -> (f64
 
 /// 2D M4 cubic B-spline kernel on normalized radius `q = r / r_max in [0, 1]`.
 #[inline]
-fn m4_kernel_weight(q: f64) -> f64 {
+pub(crate) fn m4_kernel_weight(q: f64) -> f64 {
     if q >= 1.0 {
         0.0
     } else if q < 0.5 {
