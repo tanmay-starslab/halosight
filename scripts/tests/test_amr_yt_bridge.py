@@ -177,6 +177,36 @@ class AmrCellsFromYtTest(unittest.TestCase):
         # step = ceil(512 / 50) = 11 -> ceil(512 / 11) = 47 cells; a per-chunk restart gives 48.
         self.assertEqual(meta["num_cells"], 47)
 
+    def test_multilevel_reads_leaf_cells_only(self):
+        """Parent cells under a refined patch must not be counted twice."""
+        rho = 1e-26
+        n = 8
+
+        def fields(shape):
+            return {
+                "density": (np.full(shape, rho), "g/cm**3"),
+                "temperature": (np.full(shape, 2e5), "K"),
+                "metallicity": (np.full(shape, 0.5 * bridge.Z_SOLAR), "dimensionless"),
+                "velocity_x": (np.zeros(shape), "km/s"),
+                "velocity_y": (np.zeros(shape), "km/s"),
+                "velocity_z": (np.zeros(shape), "km/s"),
+            }
+
+        grids = [
+            dict(left_edge=[0.0] * 3, right_edge=[80.0] * 3, level=0, dimensions=[n] * 3, **fields((n,) * 3)),
+            # Refines the [0, 40]^3 octant: 64 root cells become 512 cells of 5 kpc.
+            dict(left_edge=[0.0] * 3, right_edge=[40.0] * 3, level=1, dimensions=[n] * 3, **fields((n,) * 3)),
+        ]
+        bbox = np.array([[0.0, 80.0]] * 3)
+        ds = yt.load_amr_grids(grids, [2 * n] * 3, length_unit="kpc", bbox=bbox)
+        meta, arrays, _, _ = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertEqual(meta["num_cells"], n**3 - 64 + n**3)
+        kpc_cm = 3.0856775814913673e21
+        msun_g = 1.988409870698051e33
+        np.testing.assert_allclose(
+            float(np.sum(arrays["mass_msun"], dtype=np.float64)), rho * (80.0 * kpc_cm) ** 3 / msun_g, rtol=1e-4
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
