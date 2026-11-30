@@ -81,6 +81,9 @@ pub struct SurveyRayEntry {
     pub peak_temp_k: f64,
     /// Number of exact Voronoi cell segments traversed along the ray.
     pub num_cells: usize,
+    /// Part of the sightline inside the loaded data region [kpc]; only this path is integrated.
+    #[serde(default)]
+    pub covered_path_kpc: f64,
 }
 
 /// Complete result of a parallel stratified sightline survey.
@@ -604,6 +607,7 @@ pub fn cast_sightline_survey(
                 peak_nh_cm3,
                 peak_temp_k,
                 num_cells: segments.len(),
+                covered_path_kpc: segments.iter().map(|s| s.2).sum(),
             }
         })
         .collect();

@@ -311,6 +311,7 @@ pub fn trident_lightray_to_raycast(
         ksz_dt_uk: ksz_b_acc * T_CMB_K * 1.0e6,
         has_bfield,
         path_length_kpc,
+        covered_path_kpc: path_length_kpc,
     };
 
     Ok(RayCastResult {
