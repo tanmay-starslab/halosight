@@ -1,6 +1,6 @@
 """Tests for the RAMSES/Enzo yt path of hdf5_mmap_bridge.py.
 
-Run: python3 -m unittest scripts/test_amr_yt_bridge.py
+Run: python3 -m pytest -q scripts/tests/test_amr_yt_bridge.py
 """
 
 import io
@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import hdf5_mmap_bridge as bridge  # noqa: E402
 
 
