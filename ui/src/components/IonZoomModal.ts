@@ -41,6 +41,20 @@ import {
   observedWavelengthA,
   subscribeObservatory,
 } from '../lib/observatories';
+import {
+  LINE_LIST_PRESETS,
+  effectiveLineRedshift,
+  formatDeltaVelocityKms,
+  formatRedshiftReadout,
+  getLineListPreset,
+  layoutLineTickLabels,
+  projectPresetLinesInWindow,
+  recommendedPresetForBand,
+  snapBackAccumulateRedshift,
+  velocityOffsetFromRedshiftKms,
+  type LineListAnchorMode,
+  type LineListPresetId,
+} from '../lib/lineListOverlay';
 import { store } from '../state/store';
 import type {
   IonSpectrum,
@@ -185,6 +199,12 @@ interface ZoomPalette {
   dv90Stroke: string;
   dv90Text: string;
   lsfCompareStroke: string;
+  lineTickStroke: string;
+  lineTickActiveStroke: string;
+  lineLabelBg: string;
+  lineLabelBorder: string;
+  lineLabelActiveBorder: string;
+  lineLabelText: string;
   bandColor: Record<SpectralBand, string>;
   compColors: string[];
   cogTrackColors: [string, string, string];
@@ -1440,6 +1460,185 @@ function ensureZoomStyles(): void {
       gap: 5px;
       flex-shrink: 0;
     }
+    .ion-zoom-card [data-zoom-lines] {
+      border-color: var(--border-strong);
+      font-weight: 600;
+    }
+    .ion-zoom-card [data-zoom-lines].active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(125, 211, 252, 0.68);
+      color: #e0f2fe;
+    }
+    [data-theme='light'] .ion-zoom-card [data-zoom-lines].active {
+      background: rgba(37, 99, 235, 0.14);
+      border-color: rgba(37, 99, 235, 0.56);
+      color: #1e3a8a;
+    }
+    .ion-zoom-lines-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 10px;
+      padding: 5px 14px;
+      border-bottom: 1px solid rgba(125, 211, 252, 0.30);
+      background: rgba(14, 116, 144, 0.12);
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+    .ion-zoom-lines-bar::-webkit-scrollbar {
+      display: none;
+    }
+    .ion-zoom-lines-bar[hidden] {
+      display: none !important;
+    }
+    [data-theme='light'] .ion-zoom-lines-bar {
+      background: rgba(239, 246, 255, 0.88);
+      border-bottom-color: rgba(37, 99, 235, 0.26);
+      color: #1e3a8a;
+    }
+    .ion-zoom-lines-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .ion-zoom-lines-select {
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .ion-zoom-lines-select:focus-visible,
+    .ion-zoom-lines-z-input:focus-visible,
+    .ion-zoom-lines-slider:focus-visible,
+    .ion-zoom-lines-pill:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+    [data-theme='light'] .ion-zoom-lines-select {
+      background: #ffffff;
+      border-color: rgba(30, 58, 138, 0.28);
+      color: #0f172a;
+    }
+    .ion-zoom-lines-pills {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .ion-zoom-lines-pill {
+      height: 21px;
+      padding: 0 7px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .ion-zoom-lines-pill {
+        transition: none;
+      }
+    }
+    .ion-zoom-lines-pill + .ion-zoom-lines-pill {
+      border-left: 1px solid var(--border-hairline);
+    }
+    .ion-zoom-lines-pill.active {
+      background: rgba(56, 189, 248, 0.22);
+      color: #e0f2fe;
+    }
+    [data-theme='light'] .ion-zoom-lines-pills {
+      background: #ffffff;
+      border-color: rgba(30, 58, 138, 0.26);
+    }
+    [data-theme='light'] .ion-zoom-lines-pill {
+      color: #334155;
+    }
+    [data-theme='light'] .ion-zoom-lines-pill.active {
+      background: rgba(37, 99, 235, 0.16);
+      color: #1e3a8a;
+    }
+    .ion-zoom-lines-z-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    [data-theme='light'] .ion-zoom-lines-z-label {
+      color: #1e3a8a;
+    }
+    .ion-zoom-lines-z-input {
+      width: 76px;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      -moz-appearance: textfield;
+    }
+    .ion-zoom-lines-z-input::-webkit-outer-spin-button,
+    .ion-zoom-lines-z-input::-webkit-inner-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+    [data-theme='light'] .ion-zoom-lines-z-input {
+      background: #ffffff;
+      border-color: rgba(30, 58, 138, 0.28);
+      color: #0f172a;
+    }
+    .ion-zoom-lines-slider-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .ion-zoom-lines-slider {
+      width: 112px;
+      height: 18px;
+      margin: 0;
+      accent-color: #38bdf8;
+      cursor: ew-resize;
+    }
+    [data-theme='light'] .ion-zoom-lines-slider {
+      accent-color: #2563eb;
+    }
+    .ion-zoom-lines-readout {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+    }
+    .ion-zoom-lines-readout strong {
+      color: #e0f2fe;
+      font-weight: 650;
+    }
+    [data-theme='light'] .ion-zoom-lines-readout {
+      color: #334155;
+    }
+    [data-theme='light'] .ion-zoom-lines-readout strong {
+      color: #1e3a8a;
+    }
     .ion-zoom-canvas.is-measuring {
       cursor: col-resize;
     }
@@ -1616,6 +1815,12 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     dv90Stroke: isLight ? 'rgba(3, 105, 161, 0.60)' : 'rgba(56, 189, 248, 0.62)',
     dv90Text: isLight ? '#0369a1' : '#38bdf8',
     lsfCompareStroke: isLight ? '#008663' : '#14d9b0',
+    lineTickStroke: isLight ? 'rgba(37, 99, 235, 0.40)' : 'rgba(125, 211, 252, 0.34)',
+    lineTickActiveStroke: isLight ? 'rgba(29, 78, 216, 0.78)' : 'rgba(56, 189, 248, 0.76)',
+    lineLabelBg: isLight ? 'rgba(239, 246, 255, 0.96)' : 'rgba(15, 23, 42, 0.92)',
+    lineLabelBorder: isLight ? 'rgba(37, 99, 235, 0.48)' : 'rgba(125, 211, 252, 0.46)',
+    lineLabelActiveBorder: isLight ? '#1d4ed8' : '#38bdf8',
+    lineLabelText: isLight ? '#1e3a8a' : '#e0f2fe',
     bandColor: isLight
       ? { UV: '#0369a1', EUV: '#6d28d9', 'X-ray': '#b45309' }
       : { UV: '#38bdf8', EUV: '#c084fc', 'X-ray': '#f59e0b' },
@@ -2169,6 +2374,13 @@ export class IonZoomModal {
   private continuumBarEl!: HTMLElement;
   private continuumMetricsEl!: HTMLElement;
   private continuumNormBtn!: HTMLButtonElement;
+  private linesBtn!: HTMLButtonElement;
+  private linesBarEl!: HTMLElement;
+  private linesPresetSelectEl!: HTMLSelectElement;
+  private linesZInputEl!: HTMLInputElement;
+  private linesSliderEl!: HTMLInputElement;
+  private linesReadoutEl!: HTMLElement;
+  private linesResetBtn!: HTMLButtonElement;
   private statusPillEl!: HTMLElement;
   private refitBtn!: HTMLButtonElement;
   private copyLatexBtn!: HTMLButtonElement;
@@ -2227,6 +2439,12 @@ export class IonZoomModal {
   private compareLsfPresetId = 'off';
   private compareLsfFlux: Float32Array = new Float32Array(0);
   private compareLsfStats: LsfCompareStats | null = null;
+  private lineOverlayEnabled = false;
+  private lineOverlayPresetId: LineListPresetId = 'cgm-uv';
+  private lineOverlayAnchor: LineListAnchorMode = 'host';
+  private lineOverlayZList = 0;
+  private lineOverlayScrubDvKms = 0;
+  private lineOverlayCountInWindow = 0;
 
   private zoomRange: [number, number] | null = null;
   private hoverVel: number | null = null;
@@ -2284,7 +2502,16 @@ export class IonZoomModal {
 
     this.unsubscribeObservatory = subscribeObservatory(() => {
       if (!this.openState || !this.context) return;
+      if (this.lineOverlayAnchor === 'host') {
+        this.lineOverlayZList = this.getHostRedshift();
+        this.lineOverlayScrubDvKms = 0;
+        if (this.linesSliderEl) this.linesSliderEl.value = '0';
+      }
       this.syncHeaderAndTable();
+      if (this.lineOverlayEnabled && this.viewMode === 'voigt') {
+        this.syncLineOverlayControls();
+        this.draw();
+      }
     });
   }
 
@@ -2536,6 +2763,14 @@ export class IonZoomModal {
               aria-pressed="false"
               title="Fit local Legendre continuum (order 0-4) with Sembach &amp; Savage (1992) error propagation"
             >Continuum</button>
+            <button
+              type="button"
+              class="toggle-chip"
+              data-zoom-lines
+              data-voigt-only
+              aria-pressed="false"
+              title="Overlay curated rest-frame spectral line lists with snap-back redshift slider"
+            >Lines</button>
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
               <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
               <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
@@ -2654,6 +2889,59 @@ export class IonZoomModal {
           </div>
         </div>
 
+        <div class="ion-zoom-lines-bar mono" data-zoom-lines-bar hidden>
+          <div class="ion-zoom-lines-group">
+            <select
+              class="ion-zoom-lines-select mono"
+              data-zoom-lines-preset
+              aria-label="Rest-frame spectral line-list preset"
+            >
+              ${LINE_LIST_PRESETS.map(
+                (p) => `<option value="${p.id}">${p.label}</option>`,
+              ).join('')}
+            </select>
+            <div class="ion-zoom-lines-pills" role="group" aria-label="Line-list redshift anchor">
+              <button type="button" class="ion-zoom-lines-pill active" data-lines-anchor="host" aria-pressed="true">Host z</button>
+              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="mw" aria-pressed="false">MW z=0</button>
+              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="custom" aria-pressed="false">Custom z</button>
+            </div>
+            <label class="ion-zoom-lines-z-label">
+              <span>z</span>
+              <input
+                type="number"
+                class="ion-zoom-lines-z-input mono"
+                data-zoom-lines-z
+                step="0.0005"
+                min="0"
+                max="15"
+                value="0.0000"
+                aria-label="Line-list redshift z"
+              />
+            </label>
+          </div>
+          <div class="ion-zoom-lines-slider-wrap">
+            <span class="ion-zoom-lines-z-label">Δv</span>
+            <input
+              type="range"
+              class="ion-zoom-lines-slider"
+              data-zoom-lines-slider
+              min="-500"
+              max="500"
+              step="5"
+              value="0"
+              aria-label="Snap-back velocity offset slider (km/s)"
+              title="Drag to shift line markers; releases back to center while updating z_list"
+            />
+            <span class="ion-zoom-lines-readout" data-slot="lines-readout"></span>
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-zoom-lines-reset
+              title="Reset line-list shift back to 0 km/s"
+            >0 km/s</button>
+          </div>
+        </div>
+
         <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
           <canvas
             class="ion-zoom-canvas"
@@ -2727,6 +3015,13 @@ export class IonZoomModal {
     this.continuumBarEl = this.el.querySelector('[data-zoom-continuum-bar]')!;
     this.continuumMetricsEl = this.el.querySelector('[data-slot="continuum-metrics"]')!;
     this.continuumNormBtn = this.el.querySelector('[data-cont-norm]')!;
+    this.linesBtn = this.el.querySelector('[data-zoom-lines]')!;
+    this.linesBarEl = this.el.querySelector('[data-zoom-lines-bar]')!;
+    this.linesPresetSelectEl = this.el.querySelector('[data-zoom-lines-preset]')!;
+    this.linesZInputEl = this.el.querySelector('[data-zoom-lines-z]')!;
+    this.linesSliderEl = this.el.querySelector('[data-zoom-lines-slider]')!;
+    this.linesReadoutEl = this.el.querySelector('[data-slot="lines-readout"]')!;
+    this.linesResetBtn = this.el.querySelector('[data-zoom-lines-reset]')!;
     this.statusPillEl = this.el.querySelector('[data-slot="status-pill"]')!;
     this.refitBtn = this.el.querySelector('[data-action="refit-voigt"]')!;
     this.copyLatexBtn = this.el.querySelector('[data-zoom-copy-latex]')!;
@@ -2852,6 +3147,59 @@ export class IonZoomModal {
     this.el.querySelector('[data-cont-clear]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.clearContinuum();
+    });
+
+    this.linesBtn.addEventListener('click', () => {
+      this.setLineOverlayEnabled(!this.lineOverlayEnabled);
+      uisfx.play(this.lineOverlayEnabled ? 'toggle-on' : 'toggle-off');
+    });
+
+    this.linesPresetSelectEl.addEventListener('change', () => {
+      this.setLineOverlayPreset(this.linesPresetSelectEl.value as LineListPresetId);
+      uisfx.play('select');
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-lines-anchor]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const anchor = btn.dataset.linesAnchor as LineListAnchorMode;
+        if (!anchor) return;
+        this.setLineOverlayAnchor(anchor);
+        uisfx.play('select');
+      });
+    });
+
+    this.linesZInputEl.addEventListener('input', () => {
+      const parsed = Number.parseFloat(this.linesZInputEl.value);
+      if (!Number.isFinite(parsed)) return;
+      this.lineOverlayAnchor = 'custom';
+      this.lineOverlayZList = Math.max(0, Math.min(15, parsed));
+      this.lineOverlayScrubDvKms = 0;
+      this.linesSliderEl.value = '0';
+      this.syncLineOverlayControls();
+      this.draw();
+    });
+
+    this.linesSliderEl.addEventListener('input', () => {
+      const dv = Number.parseFloat(this.linesSliderEl.value);
+      this.lineOverlayScrubDvKms = Number.isFinite(dv) ? dv : 0;
+      this.syncLineOverlayControls();
+      this.draw();
+    });
+
+    const commitScrub = () => {
+      this.commitLineOverlayScrub();
+    };
+    this.linesSliderEl.addEventListener('pointerup', commitScrub);
+    this.linesSliderEl.addEventListener('change', commitScrub);
+    this.linesSliderEl.addEventListener('keyup', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        commitScrub();
+      }
+    });
+
+    this.linesResetBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.resetLineOverlayShift();
     });
 
     this.copyCaliperBtn.addEventListener('click', () => {
@@ -3319,6 +3667,13 @@ export class IonZoomModal {
       this.continuumBtn.setAttribute('aria-pressed', 'false');
       this.continuumNormBtn.classList.remove('active');
       this.continuumNormBtn.setAttribute('aria-pressed', 'false');
+      this.lineOverlayPresetId = recommendedPresetForBand(ctx.spec.band);
+      this.lineOverlayAnchor = 'host';
+      this.lineOverlayZList = this.getHostRedshift();
+      this.lineOverlayScrubDvKms = 0;
+      this.linesSliderEl.value = '0';
+    } else if (this.lineOverlayAnchor === 'host') {
+      this.lineOverlayZList = this.getHostRedshift();
     }
     this.cogHover = null;
     this.lastCogLayout = null;
@@ -3379,7 +3734,15 @@ export class IonZoomModal {
       this.zoomRange = null;
       this.caliperWindow = null;
       this.caliperKinematics = null;
+      this.lineOverlayPresetId = recommendedPresetForBand(ctx.spec.band);
+      this.lineOverlayAnchor = 'host';
+      this.lineOverlayZList = this.getHostRedshift();
+      this.lineOverlayScrubDvKms = 0;
+      this.linesSliderEl.value = '0';
+    } else if (this.lineOverlayAnchor === 'host') {
+      this.lineOverlayZList = this.getHostRedshift();
     }
+    this.syncLineOverlayControls();
     if (!sameIon) {
       this.cogHover = null;
       this.cogDataset = null;
@@ -3469,6 +3832,106 @@ export class IonZoomModal {
     this.resetZoomBtn.hidden = !isVoigt || this.zoomRange === null;
     this.syncCaliperReadout();
     this.syncCompareLsfReadout();
+    this.syncLineOverlayControls();
+  }
+
+  private getHostRedshift(): number {
+    const obsState = getObservatoryState();
+    if (obsState.zObs > 0) return obsState.zObs;
+    return this.context?.state.activeObject.redshift || 0;
+  }
+
+  private setLineOverlayEnabled(enabled: boolean): void {
+    this.lineOverlayEnabled = enabled;
+    if (enabled && this.context && this.lineOverlayAnchor === 'host' && this.lineOverlayScrubDvKms === 0) {
+      this.lineOverlayZList = this.getHostRedshift();
+    }
+    this.syncLineOverlayControls();
+    this.resizeCanvas();
+  }
+
+  private setLineOverlayPreset(presetId: LineListPresetId): void {
+    this.lineOverlayPresetId = presetId;
+    const preset = getLineListPreset(presetId);
+    if (preset.defaultAnchor === 'mw') {
+      this.lineOverlayAnchor = 'mw';
+      this.lineOverlayZList = 0;
+      this.lineOverlayScrubDvKms = 0;
+      this.linesSliderEl.value = '0';
+    } else if (this.lineOverlayAnchor === 'mw') {
+      this.lineOverlayAnchor = 'host';
+      this.lineOverlayZList = this.getHostRedshift();
+      this.lineOverlayScrubDvKms = 0;
+      this.linesSliderEl.value = '0';
+    }
+    this.syncLineOverlayControls();
+    this.draw();
+  }
+
+  private setLineOverlayAnchor(anchor: LineListAnchorMode): void {
+    this.lineOverlayAnchor = anchor;
+    this.lineOverlayScrubDvKms = 0;
+    this.linesSliderEl.value = '0';
+    if (anchor === 'host') {
+      this.lineOverlayZList = this.getHostRedshift();
+    } else if (anchor === 'mw') {
+      this.lineOverlayZList = 0;
+    } else if (anchor === 'custom') {
+      this.linesZInputEl.focus();
+      this.linesZInputEl.select();
+    }
+    this.syncLineOverlayControls();
+    this.draw();
+  }
+
+  private commitLineOverlayScrub(): void {
+    if (this.lineOverlayScrubDvKms === 0) return;
+    this.lineOverlayZList = snapBackAccumulateRedshift(
+      this.lineOverlayZList,
+      this.lineOverlayScrubDvKms,
+    );
+    this.lineOverlayScrubDvKms = 0;
+    this.linesSliderEl.value = '0';
+    this.syncLineOverlayControls();
+    this.draw();
+  }
+
+  private resetLineOverlayShift(): void {
+    this.lineOverlayScrubDvKms = 0;
+    this.linesSliderEl.value = '0';
+    this.lineOverlayZList = this.lineOverlayAnchor === 'mw' ? 0 : this.getHostRedshift();
+    this.syncLineOverlayControls();
+    this.draw();
+  }
+
+  private syncLineOverlayControls(): void {
+    const showBar = this.viewMode === 'voigt' && this.lineOverlayEnabled;
+    this.linesBtn.classList.toggle('active', this.lineOverlayEnabled);
+    this.linesBtn.setAttribute('aria-pressed', String(this.lineOverlayEnabled));
+    this.linesBarEl.hidden = !showBar;
+    this.linesPresetSelectEl.value = this.lineOverlayPresetId;
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-lines-anchor]').forEach((btn) => {
+      const active = btn.dataset.linesAnchor === this.lineOverlayAnchor;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    const zEff = effectiveLineRedshift(this.lineOverlayZList, this.lineOverlayScrubDvKms);
+    if (document.activeElement !== this.linesZInputEl) {
+      this.linesZInputEl.value = zEff.toFixed(4);
+    }
+
+    const anchorZ = this.lineOverlayAnchor === 'mw' ? 0 : this.getHostRedshift();
+    const totalDv = velocityOffsetFromRedshiftKms(zEff, anchorZ);
+    const dvText = formatDeltaVelocityKms(totalDv);
+    const zText = formatRedshiftReadout(zEff);
+    const countLabel =
+      this.lineOverlayCountInWindow === 1
+        ? '1 line'
+        : `${this.lineOverlayCountInWindow} lines`;
+    this.linesReadoutEl.innerHTML = `<strong>${dvText}</strong><span>${zText}</span><span>${countLabel}</span>`;
+    this.linesResetBtn.disabled = Math.abs(totalDv) < 0.05 && this.lineOverlayScrubDvKms === 0;
   }
 
   private ensureCogDataForActiveIon(): void {
@@ -6502,6 +6965,9 @@ export class IonZoomModal {
 
     const fMin = -0.08;
     const fMax = 1.24;
+    const lineBandH = this.lineOverlayEnabled ? 42 : 0;
+    const fluxTopY = topY + lineBandH;
+    const fluxH = Math.max(80, topH - lineBandH);
 
     // Determine symmetric residual range comfortably framing ±1σ and ±3σ
     let maxAbsRes = 3.2;
@@ -6515,8 +6981,27 @@ export class IonZoomModal {
     const rLim = Math.max(4.0, Math.min(8.5, Math.ceil(maxAbsRes * 1.12)));
 
     const mapX = (vel: number) => plotX + ((vel - vMin) / Math.max(1e-6, vMax - vMin)) * plotW;
-    const mapF = (flux: number) => topY + (1 - (flux - fMin) / (fMax - fMin)) * topH;
+    const mapF = (flux: number) => fluxTopY + (1 - (flux - fMin) / (fMax - fMin)) * fluxH;
     const mapR = (res: number) => botY + (1 - (res + rLim) / (2 * rLim)) * botH;
+
+    const projectedLines = this.lineOverlayEnabled
+      ? projectPresetLinesInWindow(this.lineOverlayPresetId, {
+          activeIonLambda0A: lam0A,
+          zSys: this.getHostRedshift(),
+          zList: this.lineOverlayZList,
+          dvKms: this.lineOverlayScrubDvKms,
+          vMin,
+          vMax,
+        })
+      : [];
+    if (
+      this.lineOverlayEnabled &&
+      !opts.forExport &&
+      this.lineOverlayCountInWindow !== projectedLines.length
+    ) {
+      this.lineOverlayCountInWindow = projectedLines.length;
+      this.syncLineOverlayControls();
+    }
 
     // Clear full canvas
     ctx.save();
@@ -6613,10 +7098,28 @@ export class IonZoomModal {
     }
     for (const tk of xTicks) {
       const gx = Math.round(mapX(tk.vel)) + 0.5;
-      ctx.moveTo(gx, topY);
+      ctx.moveTo(gx, fluxTopY);
       ctx.lineTo(gx, topY + topH);
     }
     ctx.stroke();
+
+    // Specviz-style vertical rest-frame line-list tick lines (behind flux curves)
+    if (this.lineOverlayEnabled && projectedLines.length > 0) {
+      ctx.save();
+      for (const tick of projectedLines) {
+        const tx = Math.round(mapX(tick.vRelKms)) + 0.5;
+        if (tx < plotX || tx > plotX + plotW) continue;
+        ctx.strokeStyle = tick.isActiveIonMatch ? pal.lineTickActiveStroke : pal.lineTickStroke;
+        ctx.lineWidth = tick.isActiveIonMatch ? 1.5 : 1.15;
+        ctx.setLineDash(tick.isActiveIonMatch ? [] : [4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(tx, fluxTopY);
+        ctx.lineTo(tx, topY + topH);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
 
     // Prochaska & Wolfe (1997) Δv_90 [v05, v95] shaded interval + vertical dashed markers
     if (this.activeKinematics && this.activeKinematics.dv90Kms > 0.5) {
@@ -6914,7 +7417,7 @@ export class IonZoomModal {
             plotX + 6,
             Math.min(plotX + plotW - pillW - 6, (rx0 + rx1) * 0.5 - pillW * 0.5),
           );
-          const py = this.hoverVel !== null && !opts.forExport ? topY + 34 : topY + 7;
+          const py = this.hoverVel !== null && !opts.forExport ? fluxTopY + 34 : fluxTopY + 7;
           ctx.fillStyle = pal.caliperLabelBg;
           ctx.strokeStyle = pal.caliperStroke;
           ctx.lineWidth = 1;
@@ -7077,6 +7580,87 @@ export class IonZoomModal {
     }
     ctx.restore();
 
+    // Specviz-style dedicated top line-list annotation strip (collision-avoided 2-row pills)
+    if (this.lineOverlayEnabled) {
+      ctx.save();
+      ctx.fillStyle = pal.isLight ? 'rgba(239, 246, 255, 0.72)' : 'rgba(12, 18, 30, 0.76)';
+      ctx.fillRect(plotX, topY, plotW, lineBandH);
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(plotX, Math.round(fluxTopY) + 0.5);
+      ctx.lineTo(plotX + plotW, Math.round(fluxTopY) + 0.5);
+      ctx.stroke();
+
+      if (projectedLines.length === 0) {
+        const preset = getLineListPreset(this.lineOverlayPresetId);
+        ctx.font = `500 10.5px ${UI_MONO}`;
+        ctx.fillStyle = pal.textMuted;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(
+          `No ${preset.shortLabel} transitions in [${Math.round(vMin)}, ${Math.round(vMax)}] km/s`,
+          plotX + plotW * 0.5,
+          topY + lineBandH * 0.5,
+        );
+      } else {
+        ctx.font = `600 10px ${UI_MONO}`;
+        const layoutItems = projectedLines.map((tick) => {
+          const textW = Math.ceil(ctx.measureText(tick.entry.shortLabel).width);
+          return {
+            id: tick.entry.id,
+            label: tick.entry.shortLabel,
+            tickX: mapX(tick.vRelKms),
+            widthPx: textW + 10,
+            priority: tick.isActiveIonMatch ? (1 as const) : tick.entry.priority,
+            tick,
+          };
+        });
+
+        const positioned = layoutLineTickLabels(layoutItems, plotX, plotW, {
+          maxRows: 2,
+          minGapPx: 6,
+          edgePadPx: 4,
+        });
+
+        const pillH = 16;
+        const rowY = [topY + 4, topY + 22];
+
+        for (const p of positioned) {
+          const tx = Math.round(p.item.tickX) + 0.5;
+          if (tx < plotX || tx > plotX + plotW) continue;
+          const isMatch = p.item.tick.isActiveIonMatch;
+          const py = rowY[p.row] ?? rowY[0];
+
+          // Short tick stem down to fluxTopY
+          ctx.strokeStyle = isMatch ? pal.lineLabelActiveBorder : pal.lineLabelBorder;
+          ctx.lineWidth = isMatch ? 1.5 : 1.0;
+          ctx.beginPath();
+          ctx.moveTo(tx, p.visible ? py + pillH : fluxTopY - 6);
+          ctx.lineTo(tx, fluxTopY);
+          ctx.stroke();
+
+          if (!p.visible) continue;
+
+          const pw = p.item.widthPx;
+          const px = p.labelX - pw * 0.5;
+          ctx.fillStyle = pal.lineLabelBg;
+          ctx.strokeStyle = isMatch ? pal.lineLabelActiveBorder : pal.lineLabelBorder;
+          ctx.lineWidth = isMatch ? 1.4 : 1.0;
+          ctx.beginPath();
+          ctx.roundRect(px, py, pw, pillH, 4);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = pal.lineLabelText;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(p.item.label, p.labelX, py + pillH * 0.5 + 0.5);
+        }
+      }
+      ctx.restore();
+    }
+
     ctx.restore(); // end top panel clip
 
     // ==================== BOTTOM PANEL (30%): O - C RESIDUALS ====================
@@ -7115,6 +7699,24 @@ export class IonZoomModal {
       ctx.lineTo(gx, botY + botH);
     }
     ctx.stroke();
+
+    // Subtle vertical line-list guides in residual panel to spot blend residuals
+    if (this.lineOverlayEnabled && projectedLines.length > 0) {
+      ctx.save();
+      for (const tick of projectedLines) {
+        const tx = Math.round(mapX(tick.vRelKms)) + 0.5;
+        if (tx < plotX || tx > plotX + plotW) continue;
+        ctx.strokeStyle = tick.isActiveIonMatch ? pal.lineTickActiveStroke : pal.lineTickStroke;
+        ctx.lineWidth = tick.isActiveIonMatch ? 1.25 : 1.0;
+        ctx.setLineDash(tick.isActiveIonMatch ? [] : [3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(tx, botY);
+        ctx.lineTo(tx, botY + botH);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
 
     // ±3σ dotted lines
     ctx.strokeStyle = pal.band3Stroke;
