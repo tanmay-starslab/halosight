@@ -3014,6 +3014,8 @@ export async function fetchAzimuthalProfile(params: {
 
 /** Pixel statistics of a full-precision ion column map (`POST /api/projections/column-stats`). */
 export interface ColumnStatsResponse {
+  /** `active` for the loaded snapshot; `demo-*` for a built-in demo. */
+  source: string;
   ion: string;
   rvir_kpc: number;
   redshift: number;

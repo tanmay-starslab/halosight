@@ -3689,6 +3689,8 @@ export class AnalysisView {
     this.mapFcToggleBtn.addEventListener('click', () => {
       uisfx.play('select');
       this.showMapFc = !this.showMapFc;
+      // Re-enabling retries a request that failed or was dropped.
+      if (this.showMapFc && this.mapFcStatsKey !== this.currentMapFcKey()) this.mapFcRequestKey = '';
       this.mapFcToggleBtn.classList.toggle('active', this.showMapFc);
       this.mapFcToggleBtn.setAttribute('aria-pressed', this.showMapFc ? 'true' : 'false');
       this.ensureMapFcLoaded();
@@ -4039,6 +4041,11 @@ export class AnalysisView {
       fetchColumnStats({ ion: this.selectedIon, thresholds: [this.fcThreshold], signal: ctrl.signal })
         .then((res) => {
           if (ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
+          // Only the loaded snapshot belongs on this object's plot, never a demo halo.
+          if (res.source !== 'active') {
+            this.mapFcStats = null;
+            return;
+          }
           this.mapFcStats = res;
           this.mapFcStatsKey = key;
           this.draw();
@@ -7153,6 +7160,7 @@ export class AnalysisView {
       ctx.setLineDash([0.5, 4]);
       ctx.beginPath();
       let penDown = false;
+      let firstPt: { x: number; y: number } | null = null;
       for (const p of mapFc) {
         if (p.fc === null) {
           penDown = false;
@@ -7163,8 +7171,18 @@ export class AnalysisView {
         if (penDown) ctx.lineTo(x, y);
         else ctx.moveTo(x, y);
         penDown = true;
+        firstPt ??= { x, y };
       }
       ctx.stroke();
+      // Name the curve so it is not read as the dashed pinned-reference overlay.
+      if (firstPt) {
+        ctx.setLineDash([]);
+        ctx.font = `500 11px ${UI_SANS}`;
+        ctx.fillStyle = pal.accentText;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('Map pixels', firstPt.x + 6, Math.max(firstPt.y - 4, 12));
+      }
       ctx.restore();
     }
 

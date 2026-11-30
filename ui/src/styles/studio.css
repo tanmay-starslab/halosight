@@ -8775,14 +8775,7 @@ input[type='range'].studio-range:focus-visible {
 .analysis-root .analysis-toolbar-row.is-secondary {
   flex-wrap: nowrap;
   gap: 5px 6px;
-  /* Narrow panes: controls past the edge stay reachable by horizontal scroll, no scrollbar. */
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.analysis-root .analysis-toolbar-row.is-secondary::-webkit-scrollbar {
-  display: none;
+  overflow: hidden;
 }
 
 .analysis-root .analysis-toolbar-row.is-secondary > .analysis-toolbar-group {
