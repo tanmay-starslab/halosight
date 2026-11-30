@@ -1829,6 +1829,76 @@ mod tests {
     }
 
     #[test]
+    fn test_non_parallel_per_ray_impact_parameter_and_cutout_geometry() {
+        let box_size = 35_000.0;
+        let z = 0.5;
+        let h = TNG_LITTLE_H;
+        let scale = 1.0 / ((1.0 + z) * h);
+        let sub_pos = [10_000.0, 10_000.0, 10_000.0];
+        let cutout_half = 250.0;
+
+        // Ray A: along +x, offset +20 ckpc/h in y, short ray_total_dl = 300 ckpc/h (< 2 * cutout_half)
+        let geom_x = temet_ray_to_cutout_rayspec(
+            [0.0, 10_020.0, 10_000.0],
+            [1.0, 0.0, 0.0],
+            300.0,
+            sub_pos,
+            box_size,
+            z,
+            h,
+            cutout_half,
+        );
+        let expected_bx = 20.0 * scale;
+        let expected_half_x = 0.5 * 300.0 * scale;
+        assert!((geom_x.b_kpc - expected_bx).abs() < 1e-9);
+        assert!((geom_x.full_ray_length_kpc - 300.0 * scale).abs() < 1e-9);
+        assert!((geom_x.ray_spec.length_kpc - 300.0 * scale).abs() < 1e-9);
+        assert!((geom_x.ray_spec.direction[0] - 1.0).abs() < 1e-12);
+        assert!(geom_x.ray_spec.direction[1].abs() < 1e-12);
+        assert!(geom_x.ray_spec.direction[2].abs() < 1e-12);
+        assert!((geom_x.p0_kpc[0] - (-expected_half_x)).abs() < 1e-9);
+        assert!((geom_x.p0_kpc[1] - expected_bx).abs() < 1e-9);
+        assert!((geom_x.p1_kpc[0] - expected_half_x).abs() < 1e-9);
+        assert!((geom_x.p1_kpc[1] - expected_bx).abs() < 1e-9);
+
+        // Ray B: unnormalized +y direction [0, 3, 0], offset +40 ckpc/h in z, long dl = 10000 ckpc/h
+        let geom_y = temet_ray_to_cutout_rayspec(
+            [10_000.0, 0.0, 10_040.0],
+            [0.0, 3.0, 0.0],
+            10_000.0,
+            sub_pos,
+            box_size,
+            z,
+            h,
+            cutout_half,
+        );
+        let expected_by = 40.0 * scale;
+        assert!((geom_y.b_kpc - expected_by).abs() < 1e-9);
+        assert!((geom_y.ray_spec.length_kpc - 2.0 * cutout_half).abs() < 1e-9);
+        assert!(geom_y.ray_spec.direction[0].abs() < 1e-12);
+        assert!((geom_y.ray_spec.direction[1] - 1.0).abs() < 1e-12);
+        assert!(geom_y.ray_spec.direction[2].abs() < 1e-12);
+        assert!((geom_y.p0_kpc[1] - (-cutout_half)).abs() < 1e-9);
+        assert!((geom_y.p0_kpc[2] - expected_by).abs() < 1e-9);
+        assert!((geom_y.p1_kpc[1] - cutout_half).abs() < 1e-9);
+        assert!((geom_y.p1_kpc[2] - expected_by).abs() < 1e-9);
+
+        // Ray C: diagonal (1, 1, 0), offset (10, 10, 500) -> parallel (10, 10, 0), perp (0, 0, 500)
+        let (b_diag, perp_diag) = periodic_impact_parameter_2d_kpc(
+            [10_010.0, 10_010.0, 10_500.0],
+            sub_pos,
+            [1.0, 1.0, 0.0],
+            box_size,
+            z,
+            h,
+        );
+        assert!((b_diag - 500.0 * scale).abs() < 1e-9);
+        assert!(perp_diag[0].abs() < 1e-9);
+        assert!(perp_diag[1].abs() < 1e-9);
+        assert!((perp_diag[2] - 500.0 * scale).abs() < 1e-9);
+    }
+
+    #[test]
     fn test_o1_uniform_fullbox_matches_bruteforce_across_periodic_boundary() {
         // Use N=64 grid so brute force over all 4096 rays is instant, testing both:
         // - n_tiles_per_dim = 4 (SALSA 16-chunk 4x4 spatial tile concatenation)

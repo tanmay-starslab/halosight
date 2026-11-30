@@ -225,6 +225,8 @@ export interface TngSightlineEntry {
   b_kpc: number;
   azimuth_deg: number;
   ray_pos_ckpc_h: [number, number, number];
+  ray_dir?: [number, number, number] | null;
+  ray_total_dl_ckpc_h?: number | null;
   cutout_geometry: CutoutRayGeometry;
   cached: boolean;
   lines: Record<string, SightlineLineMetrics>;
