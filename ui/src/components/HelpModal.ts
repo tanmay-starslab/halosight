@@ -879,7 +879,7 @@ export class HelpModal {
           <table class="help-table">
             <thead><tr><th>Key</th><th>Action</th></tr></thead>
             <tbody>
-              <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search 901 objects, fields, lines)</td></tr>
+              <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search objects, fields, lines)</td></tr>
               <tr><td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
               <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
               <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
@@ -888,7 +888,7 @@ export class HelpModal {
               <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
               <tr><td><kbd>H</kbd></td><td>Toggle Hands-Free Webcam Head &amp; Hand Tracking</td></tr>
               <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
-              <tr><td><kbd>T</kbd></td><td>Toggle Obsidian Dark / Warm Alabaster Light Theme</td></tr>
+              <tr><td><kbd>T</kbd></td><td>Toggle dark/light theme</td></tr>
               <tr><td><kbd>Tab</kbd> / <kbd>⇧Tab</kbd></td><td>Keyboard navigation with focus rings (focus trapped inside open modals)</td></tr>
               <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover and restore focus to trigger</td></tr>
             </tbody>

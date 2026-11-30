@@ -2614,7 +2614,7 @@ export class ExportModal {
     const favoritesStr = `${favCount} ${favCount === 1 ? 'object' : 'objects'}`;
 
     const themeRaw = typeof serialized.theme === 'string' ? serialized.theme : ctx.theme;
-    const themeStr = themeRaw === 'light' ? 'Light Alabaster' : 'Dark Obsidian';
+    const themeStr = themeRaw === 'light' ? 'Light' : 'Dark';
 
     let splitStr = '50% / 50%';
     const splitRaw = Number(serialized.splitRatio);

@@ -220,7 +220,7 @@ export class CommandPalette {
           <input
             type="text"
             class="palette-input"
-            placeholder="Fuzzy search 901 objects, ISM/CGM/ICM/IGM, TEMET fields, CLOUDY lines…"
+            placeholder="Fuzzy search objects, ISM/CGM/ICM/IGM, TEMET fields, CLOUDY lines…"
             autocomplete="off"
             spellcheck="false"
           />
@@ -319,7 +319,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Switch to Research Mode (Full Observatory)',
-      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'Shift+E — Full observatory, analysis labs, Voigt/MCMC fitting & multi-panel spectra',
       'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
       33,
       () => {
@@ -898,7 +898,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Open Catalog Scaling Explorer (901 objects)',
+      'Open Catalog Scaling Explorer',
       'Interactive cross-suite scatter explorer: SHMR, R₂₀₀c, SFMS, z & sightlines',
       'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 901 catalog suites cross-suite',
       29,
@@ -1284,8 +1284,8 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Toggle Dark Obsidian / Light Alabaster Theme',
-      'T — Instant Liquid-Glass Theme Switch',
+      'Toggle dark/light theme',
+      'T',
       'theme dark light alabaster obsidian mode appearance',
       25,
       () => store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' }),

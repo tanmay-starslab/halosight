@@ -12,6 +12,8 @@ export interface StudioSettings {
   tooltipDelayMs: TooltipDelayMs;
   tooltipShowShortcuts: boolean;
   tooltipShowPhysics: boolean;
+  /** Show the explanatory body text on hover, not just the title. */
+  tooltipShowDetails: boolean;
   // Appearance & Accessibility
   theme: ThemeMode;
   colorblindSafe: boolean;
@@ -74,13 +76,14 @@ export function getDefaultSettings(): StudioSettings {
     tooltipsEnabled: true,
     tooltipDelayMs: 350,
     tooltipShowShortcuts: true,
-    tooltipShowPhysics: true,
+    tooltipShowPhysics: false,
+    tooltipShowDetails: false,
     theme: 'dark',
     colorblindSafe: false,
     mathTypography: 'latex',
     uiDensity: 'standard',
     reducedMotion: detectPrefersReducedMotion(),
-    soundEnabled: true,
+    soundEnabled: false,
     defaultScale: 'CGM',
     showPerfFooter: true,
   };
@@ -103,6 +106,9 @@ function readPersistedSettings(): Partial<StudioSettings> {
     }
     if (typeof parsed.tooltipShowPhysics === 'boolean') {
       out.tooltipShowPhysics = parsed.tooltipShowPhysics;
+    }
+    if (typeof parsed.tooltipShowDetails === 'boolean') {
+      out.tooltipShowDetails = parsed.tooltipShowDetails;
     }
     if (isValidTheme(parsed.theme)) out.theme = parsed.theme;
     if (typeof parsed.colorblindSafe === 'boolean') out.colorblindSafe = parsed.colorblindSafe;

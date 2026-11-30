@@ -1,4 +1,4 @@
-import { settingsStore } from '../state/settings';
+import { settingsStore, type StudioSettings } from '../state/settings';
 
 const TOOLTIP_SELECTOR = '[data-tip], [data-tip-title], [data-native-title], [title]';
 const VIEWPORT_MARGIN = 10;
@@ -10,6 +10,21 @@ interface ParsedTooltipPayload {
   physics: string;
   shortcut: string;
   placement: 'top' | 'bottom' | 'left' | 'right' | 'auto';
+}
+
+/** Which tooltip parts to render on hover for the current settings. */
+export function tooltipSlots(
+  payload: Pick<ParsedTooltipPayload, 'title' | 'body' | 'physics' | 'shortcut'>,
+  settings: Pick<StudioSettings, 'tooltipShowShortcuts' | 'tooltipShowPhysics' | 'tooltipShowDetails'>,
+): { showTitle: boolean; showBody: boolean; showPhysics: boolean; showShortcut: boolean } {
+  const showTitle = payload.title.length > 0;
+  return {
+    showTitle,
+    // Body text is opt-in, except when there is no title to show instead.
+    showBody: payload.body.length > 0 && (settings.tooltipShowDetails || !showTitle),
+    showPhysics: settings.tooltipShowPhysics && payload.physics.length > 0,
+    showShortcut: settings.tooltipShowShortcuts && payload.shortcut.length > 0,
+  };
 }
 
 function shouldStashTitle(el: Element): el is HTMLElement {
@@ -268,7 +283,9 @@ export class TooltipManager {
       if (
         this.visible &&
         this.activeAnchor &&
-        (changed.has('tooltipShowShortcuts') || changed.has('tooltipShowPhysics'))
+        (changed.has('tooltipShowShortcuts') ||
+          changed.has('tooltipShowPhysics') ||
+          changed.has('tooltipShowDetails'))
       ) {
         this.renderForAnchor(this.activeAnchor);
       }
@@ -375,10 +392,7 @@ export class TooltipManager {
       return;
     }
 
-    const showShortcut = settings.tooltipShowShortcuts && payload.shortcut.length > 0;
-    const showPhysics = settings.tooltipShowPhysics && payload.physics.length > 0;
-    const showTitle = payload.title.length > 0;
-    const showBody = payload.body.length > 0;
+    const { showShortcut, showPhysics, showTitle, showBody } = tooltipSlots(payload, settings);
 
     if (!showTitle && !showBody && !showPhysics) {
       this.hide();
