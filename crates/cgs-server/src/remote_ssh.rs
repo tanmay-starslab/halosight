@@ -37,10 +37,11 @@ const SUBMIT_COMMAND_TIMEOUT_SECS: u64 = 30;
 const CANCEL_COMMAND_TIMEOUT_SECS: u64 = 15;
 const HEALTH_POLL_ATTEMPTS: usize = 24;
 const HEALTH_POLL_INTERVAL_MS: u64 = 250;
-const RENDEZVOUS_POLL_INTERVAL_MS: u64 = 3000;
+/// Gentle on slurmctld/pbs_server: one squeue/qstat every 10 s while the job queues.
+const RENDEZVOUS_POLL_INTERVAL_MS: u64 = 10_000;
 /// How long a batch job may sit in the queue before connect gives up and cancels it.
 const QUEUE_TIMEOUT_SECS: u64 = 1800;
-/// Consecutive polls with no scheduler state before the job is treated as gone.
+/// Consecutive successful polls with no scheduler state before the job is treated as gone.
 const MAX_EMPTY_STATE_POLLS: usize = 5;
 /// Rendezvous file and job logs live under `$HOME` because `/tmp` is node-local on HPC systems
 /// (the compute node's write never reaches the login node) and is world-writable.
@@ -1346,8 +1347,9 @@ pub fn generate_launch_preview(
             headers.push("#PBS -j oe".to_string());
             headers.push(format!("#PBS -o {REMOTE_RUN_DIR}/cgs-pbs.log"));
 
+            // `#PBS -o` cannot hold the job id, so the job redirects into its own log file.
             let script = format!(
-                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
+                "{}\n\nset -euo pipefail\nexec >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-pbs-${{PBS_JOBID}}.log\" 2>&1\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
                 headers.join("\n"),
                 profile.cpus,
                 cache_max_mb,
@@ -1485,6 +1487,8 @@ pub fn is_terminal_job_state(state: &str) -> bool {
             | "BOOT_FAIL"
             | "DEADLINE"
             | "PREEMPTED"
+            | "SPECIAL_EXIT"
+            | "REVOKED"
             | "EXIT"
             | "DONE"
             | "C"
@@ -1495,7 +1499,7 @@ pub fn is_terminal_job_state(state: &str) -> bool {
 
 pub fn job_log_path(scheduler: SchedulerKind, job_id: &str) -> String {
     match scheduler {
-        SchedulerKind::Pbs => format!("{REMOTE_RUN_DIR}/cgs-pbs.log"),
+        SchedulerKind::Pbs => format!("{REMOTE_RUN_DIR}/cgs-pbs-{job_id}.log"),
         SchedulerKind::Lsf => format!("{REMOTE_RUN_DIR}/cgs-lsf-{job_id}.log"),
         _ => format!("{REMOTE_RUN_DIR}/cgs-slurm-{job_id}.log"),
     }
@@ -1782,7 +1786,12 @@ pub struct RemoteSshManager {
     profiles_lock: Arc<Mutex<()>>,
     /// Only one connect runs at a time, so a second connect cannot leak the first one's job.
     connect_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Wakes a queue-waiting connect as soon as Disconnect cancels its job.
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
+
+/// Error returned when a connect is requested while another one is still running.
+pub const CONNECT_IN_PROGRESS: &str = "Another connect is already in progress";
 
 impl RemoteSshManager {
     pub fn new(cache_dir: PathBuf, http_client: reqwest::Client) -> Self {
@@ -1793,6 +1802,7 @@ impl RemoteSshManager {
             session: Arc::new(Mutex::new(None)),
             profiles_lock: Arc::new(Mutex::new(())),
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -2059,7 +2069,11 @@ impl RemoteSshManager {
 
     pub async fn connect(&self, req: LaunchConfigRequest) -> Result<RemoteStatusResponse, String> {
         let profile = validate_launch_config(&req)?;
-        let _connect_guard = self.connect_lock.lock().await;
+        // A second connect would otherwise wait up to the queue timeout behind a queued job.
+        let _connect_guard = self
+            .connect_lock
+            .try_lock()
+            .map_err(|_| CONNECT_IN_PROGRESS.to_string())?;
         let target = SshTarget {
             host: profile.ssh_host.clone(),
             user: profile.user.clone(),
@@ -2093,9 +2107,9 @@ impl RemoteSshManager {
                 })
                 .await?;
             if !probe.reachable {
-                return Err(probe
-                    .error
-                    .unwrap_or_else(|| format!("Host '{}' is unreachable via SSH", profile.ssh_host)));
+                return Err(probe.error.unwrap_or_else(|| {
+                    format!("Host '{}' is unreachable via SSH", profile.ssh_host)
+                }));
             }
             probe.scheduler
         } else {
@@ -2191,22 +2205,29 @@ impl RemoteSshManager {
                     let deadline = Instant::now() + Duration::from_secs(QUEUE_TIMEOUT_SECS);
                     let mut empty_polls = 0;
                     let (node, node_port) = loop {
+                        // Registered before the check so a Disconnect during the poll still wakes us.
+                        let cancelled = self.cancel_notify.notified();
+                        tokio::pin!(cancelled);
+                        cancelled.as_mut().enable();
                         if !self.session_holds_job(&jid) {
                             return Err(format!("Connect cancelled; job {jid} was cancelled"));
                         }
-                        let poll_out = match self
+                        let poll = self
                             .runner
                             .run_remote_command(&target, &poll_cmd, None, Duration::from_secs(20))
-                            .await
-                        {
-                            Ok(out) => out,
-                            Err(err) => {
-                                return Err(self
-                                    .abort_job(&target, resolved_scheduler, &jid, &rdv_path, err)
-                                    .await)
+                            .await;
+                        // ssh exits 255 when it cannot reach the login node; a missing `---`
+                        // marker means the remote command never ran. Both are transient: retry
+                        // until the queue deadline instead of cancelling a healthy job.
+                        let (endpoint, state, transient) = match &poll {
+                            Ok(out) => {
+                                let (endpoint, state) = parse_rendezvous_poll(&out.stdout);
+                                let transient =
+                                    out.status_code == 255 || !out.stdout.contains("---");
+                                (endpoint, state, transient)
                             }
+                            Err(_) => (None, None, true),
                         };
-                        let (endpoint, state) = parse_rendezvous_poll(&poll_out.stdout);
                         if let Some(ep) = endpoint {
                             break ep;
                         }
@@ -2219,6 +2240,7 @@ impl RemoteSshManager {
                                 self.set_job_state(&jid, st);
                                 None
                             }
+                            None if transient => None,
                             None => {
                                 empty_polls += 1;
                                 (empty_polls >= MAX_EMPTY_STATE_POLLS).then(|| {
@@ -2227,22 +2249,10 @@ impl RemoteSshManager {
                             }
                         };
                         if let Some(msg) = failure {
-                            let log = job_log_path(resolved_scheduler, &jid);
-                            let tail = self
-                                .runner
-                                .run_remote_command(
-                                    &target,
-                                    &format!("tail -n 40 '{log}' 2>/dev/null; true"),
-                                    None,
-                                    Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
-                                )
-                                .await
-                                .map(|o| o.stdout)
-                                .unwrap_or_default();
                             let msg = format!(
-                                "{} {msg}; log ~/{log}:\n{}",
+                                "{} {msg}{}",
                                 resolved_scheduler.as_str(),
-                                tail.trim()
+                                self.job_log_tail(&target, resolved_scheduler, &jid).await
                             );
                             return Err(self
                                 .abort_job(&target, resolved_scheduler, &jid, &rdv_path, msg)
@@ -2259,7 +2269,10 @@ impl RemoteSshManager {
                                 .abort_job(&target, resolved_scheduler, &jid, &rdv_path, msg)
                                 .await);
                         }
-                        tokio::time::sleep(self.runner.rendezvous_interval()).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(self.runner.rendezvous_interval()) => {}
+                            _ = cancelled => {}
+                        }
                     };
 
                     (node, node_port, Some(jid), None, Some(rdv_path))
@@ -2303,7 +2316,14 @@ impl RemoteSshManager {
                 remote_node, active_remote_port, local_port
             );
             if let (Some(jid), Some(rdv)) = (&job_id, &rendezvous_file) {
-                return Err(self.abort_job(&target, resolved_scheduler, jid, rdv, msg).await);
+                // A missing or crashing binary only shows up here; the job log says why.
+                let msg = format!(
+                    "{msg}{}",
+                    self.job_log_tail(&target, resolved_scheduler, jid).await
+                );
+                return Err(self
+                    .abort_job(&target, resolved_scheduler, jid, rdv, msg)
+                    .await);
             } else if let Some(pid) = remote_pid {
                 let _ = self
                     .runner
@@ -2328,14 +2348,15 @@ impl RemoteSshManager {
             remote_node
         };
 
-        if let Some(ref jid) = job_id {
-            if !self.session_holds_job(jid) {
-                // Disconnect ran while the tunnel came up and already cancelled the job.
-                tunnel.terminate();
-                return Err(format!("Connect cancelled; job {jid} was cancelled"));
-            }
-        }
         if let Ok(mut guard) = self.session.lock() {
+            // Checked under the same lock as the write, so a Disconnect cannot slip in between.
+            if let Some(ref jid) = job_id {
+                if guard.as_ref().and_then(|s| s.job_id.as_deref()) != Some(jid.as_str()) {
+                    // Disconnect ran while the tunnel came up and already cancelled the job.
+                    tunnel.terminate();
+                    return Err(format!("Connect cancelled; job {jid} was cancelled"));
+                }
+            }
             *guard = Some(ActiveRemoteSession {
                 state: ConnectionStateKind::Connected,
                 scheduler: resolved_scheduler,
@@ -2361,6 +2382,28 @@ impl RemoteSshManager {
             .lock()
             .map(|g| g.as_ref().and_then(|s| s.job_id.as_deref()) == Some(jid))
             .unwrap_or(false)
+    }
+
+    /// `"; log ~/<path>:\n<last 40 lines>"` for a batch job, for connect error messages.
+    async fn job_log_tail(
+        &self,
+        target: &SshTarget,
+        scheduler: SchedulerKind,
+        jid: &str,
+    ) -> String {
+        let log = job_log_path(scheduler, jid);
+        let tail = self
+            .runner
+            .run_remote_command(
+                target,
+                &format!("tail -n 40 '{log}' 2>/dev/null; true"),
+                None,
+                Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+            )
+            .await
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        format!("; log ~/{log}:\n{}", tail.trim())
     }
 
     fn set_job_state(&self, jid: &str, state: String) {
@@ -2429,6 +2472,8 @@ impl RemoteSshManager {
             .lock()
             .map_err(|_| "session lock poisoned".to_string())?
             .take();
+        // A connect waiting on this job's queue stops right away instead of after its next poll.
+        self.cancel_notify.notify_waiters();
 
         let Some(mut sess) = taken else {
             return Ok(DisconnectResponse {
@@ -2586,6 +2631,7 @@ pub async fn connect_handler(
     let manager = state.remote_ssh.clone();
     match tokio::spawn(async move { manager.connect(req).await }).await {
         Ok(Ok(status)) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(Err(err)) if err == CONNECT_IN_PROGRESS => json_error(StatusCode::CONFLICT, err),
         Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err),
         Err(e) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2651,7 +2697,10 @@ mod tests {
         commands_seen: Arc<Mutex<Vec<String>>>,
         next_pid: AtomicU32,
         healthy: bool,
-        fail_rendezvous_poll: bool,
+        /// The first N polls fail like a dropped ssh link (alternating Err and exit 255).
+        flaky_polls: AtomicU32,
+        /// The next N good polls report the job as PENDING.
+        pending_polls: AtomicU32,
     }
 
     impl MockSshRunner {
@@ -2683,7 +2732,8 @@ publicgpu|64|515000|gpu:a100:4|2-00:00:00
                 commands_seen: Arc::new(Mutex::new(Vec::new())),
                 next_pid: AtomicU32::new(42001),
                 healthy: true,
-                fail_rendezvous_poll: false,
+                flaky_polls: AtomicU32::new(0),
+                pending_polls: AtomicU32::new(0),
             }
         }
 
@@ -2710,7 +2760,8 @@ NVIDIA RTX 4090, 24564
                 commands_seen: Arc::new(Mutex::new(Vec::new())),
                 next_pid: AtomicU32::new(43001),
                 healthy: true,
-                fail_rendezvous_poll: false,
+                flaky_polls: AtomicU32::new(0),
+                pending_polls: AtomicU32::new(0),
             }
         }
     }
@@ -2732,10 +2783,33 @@ NVIDIA RTX 4090, 24564
             } else if cmd.starts_with("mkdir -p -m 700 .cgs/run && ") {
                 self.submit_stdout.clone()
             } else if cmd.starts_with("cat '.cgs/run/rdv-") {
-                if self.fail_rendezvous_poll {
-                    return Box::pin(async { Err("ssh connection reset".to_string()) });
+                // Returns the pre-decrement count, or Err once the counter is used up.
+                let take = |n: &AtomicU32| {
+                    let v = n.load(Ordering::SeqCst);
+                    n.store(v.saturating_sub(1), Ordering::SeqCst);
+                    if v > 0 {
+                        Ok(v)
+                    } else {
+                        Err(())
+                    }
+                };
+                if let Ok(n) = take(&self.flaky_polls) {
+                    if n % 2 == 1 {
+                        return Box::pin(async { Err("ssh connection reset".to_string()) });
+                    }
+                    return Box::pin(async {
+                        Ok(SshCommandOutput {
+                            status_code: 255,
+                            stdout: String::new(),
+                            stderr: "ssh: connect to host sol port 22: Connection refused".into(),
+                        })
+                    });
                 }
-                self.rendezvous_stdout.clone()
+                if take(&self.pending_polls).is_ok() {
+                    "---\nPENDING\n".to_string()
+                } else {
+                    self.rendezvous_stdout.clone()
+                }
             } else if cmd.starts_with("tail -n 40 '.cgs/run/") {
                 "error: cgs-server: command not found\n".to_string()
             } else if cmd.starts_with("nohup env ") {
@@ -2928,6 +3002,13 @@ Host raven
         assert!(pbs.script.contains("#PBS -l walltime=04:00:00"));
         assert!(pbs.script.contains("#PBS -q publicgpu"));
         assert_eq!(pbs.cancel_command.as_deref(), Some("qdel <job_id>"));
+        assert!(pbs
+            .script
+            .contains("exec >\"${HOME}/.cgs/run/cgs-pbs-${PBS_JOBID}.log\" 2>&1"));
+        assert_eq!(
+            job_log_path(SchedulerKind::Pbs, "123.pbs01"),
+            ".cgs/run/cgs-pbs-123.pbs01.log"
+        );
 
         let lsf = generate_launch_preview(
             &profile,
@@ -3064,35 +3145,98 @@ Host raven
     }
 
     #[tokio::test]
-    async fn test_poll_error_after_submit_cancels_the_job() {
+    async fn test_transient_ssh_failures_while_queued_do_not_cancel_the_job() {
+        // More failed polls than MAX_EMPTY_STATE_POLLS: they must not count as "left the queue".
         let (mgr, commands) = test_manager(MockSshRunner {
-            fail_rendezvous_poll: true,
+            flaky_polls: AtomicU32::new(MAX_EMPTY_STATE_POLLS as u32 + 1),
             ..MockSshRunner::slurm_cluster()
         });
-        assert!(mgr.connect(slurm_request(19112)).await.is_err());
+        let status = mgr.connect(slurm_request(19112)).await.unwrap();
+        assert_eq!(status.state, ConnectionStateKind::Connected);
+        assert_eq!(status.job_id.as_deref(), Some("9876543"));
+        assert!(!commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("scancel")));
+    }
+
+    #[tokio::test]
+    async fn test_failed_health_check_reports_job_log_tail_and_cancels() {
+        let (mgr, commands) = test_manager(MockSshRunner {
+            healthy: false,
+            ..MockSshRunner::slurm_cluster()
+        });
+        let err = mgr.connect(slurm_request(19117)).await.unwrap_err();
+        assert!(
+            err.contains("/api/health") && err.contains("command not found"),
+            "{err}"
+        );
         assert!(commands
             .lock()
             .unwrap()
             .iter()
             .any(|c| c.starts_with("scancel '9876543'")));
-        assert_eq!(mgr.current_status().job_id, None);
+    }
+
+    #[tokio::test]
+    async fn test_queued_job_reports_state_and_disconnect_cancels_it() {
+        let (mgr, commands) = test_manager(MockSshRunner {
+            pending_polls: AtomicU32::new(u32::MAX),
+            ..MockSshRunner::slurm_cluster()
+        });
+        let watcher = async {
+            loop {
+                let st = mgr.current_status();
+                if st.job_state.is_some() {
+                    assert_eq!(st.state, ConnectionStateKind::Connecting);
+                    assert_eq!(st.job_state.as_deref(), Some("PENDING"));
+                    assert_eq!(
+                        mgr.connect(slurm_request(19116)).await.unwrap_err(),
+                        CONNECT_IN_PROGRESS
+                    );
+                    mgr.disconnect().await.unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (res, ()) = tokio::join!(mgr.connect(slurm_request(19115)), watcher);
+        assert!(res.unwrap_err().contains("cancelled"));
+        let seen = commands.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter()
+                .filter(|c| c.starts_with("scancel '9876543'"))
+                .count(),
+            1
+        );
+        assert_eq!(seen.iter().filter(|c| c.contains("sbatch")).count(), 1);
+        assert_eq!(
+            mgr.current_status().state,
+            ConnectionStateKind::Disconnected
+        );
     }
 
     #[tokio::test]
     async fn test_concurrent_connects_leave_exactly_one_live_job() {
-        let (mgr, commands) = test_manager(MockSshRunner::slurm_cluster());
+        // One PENDING poll makes the first connect yield while it holds the connect lock.
+        let (mgr, commands) = test_manager(MockSshRunner {
+            pending_polls: AtomicU32::new(1),
+            ..MockSshRunner::slurm_cluster()
+        });
         let (a, b) = tokio::join!(
             mgr.connect(slurm_request(19113)),
             mgr.connect(slurm_request(19114))
         );
-        assert!(a.is_ok() && b.is_ok());
+        assert!(a.is_ok());
+        assert_eq!(b.unwrap_err(), CONNECT_IN_PROGRESS);
         let seen = commands.lock().unwrap().clone();
         let submits = seen
             .iter()
             .filter(|c| c.contains("sbatch --parsable"))
             .count();
         let cancels = seen.iter().filter(|c| c.starts_with("scancel")).count();
-        assert_eq!((submits, cancels), (2, 1), "{seen:?}");
+        assert_eq!((submits, cancels), (1, 0), "{seen:?}");
         assert_eq!(mgr.current_status().state, ConnectionStateKind::Connected);
     }
 
