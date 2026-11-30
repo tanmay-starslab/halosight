@@ -103,6 +103,9 @@ pub struct SimulationInspectResponse {
     pub bh_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arrays: Option<serde_json::Value>,
+    /// Problems found during inspection (bridge failure, missing shards, no gas).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -691,6 +694,7 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
     let mut dm_fields: Vec<String> = Vec::new();
     let mut bh_fields: Vec<String> = Vec::new();
     let mut arrays: Option<serde_json::Value> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     match manifest.format {
         FileFormat::Fits => {
@@ -706,7 +710,17 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
                 .first()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| path.clone());
-            if let Ok(bridge_json) = run_bridge_inspect(&inspect_target, true) {
+            if let Some(reason) = resolve_snapshot_shards(&path)
+                .ok()
+                .and_then(|set| set.incomplete_reason())
+            {
+                warnings.push(reason);
+            }
+            let bridge = run_bridge_inspect(&inspect_target, true);
+            if let Err(e) = &bridge {
+                warnings.push(format!("Header inspection failed: {e}"));
+            }
+            if let Ok(bridge_json) = bridge {
                 if let Some(z) = bridge_json.get("redshift").and_then(|v| v.as_f64()) {
                     manifest.redshift = Some(z);
                 }
@@ -779,6 +793,21 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
                     let table = FieldAliasTable::new();
                     manifest.fields = table.discover_fields(&gas_refs);
                 }
+                if manifest.part_types.gas == 0 {
+                    warnings.push(format!(
+                        "No gas (PartType0) found; top-level groups: {top_groups:?}"
+                    ));
+                }
+                let num_files_header = bridge_json
+                    .get("num_files_header")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                if num_files_header > manifest.shard_count {
+                    warnings.push(format!(
+                        "Header expects {num_files_header} files but only {} found",
+                        manifest.shard_count
+                    ));
+                }
             }
         }
         FileFormat::Npz | FileFormat::Npy => {
@@ -810,6 +839,7 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
         dm_fields,
         bh_fields,
         arrays,
+        warnings,
     })
 }
 
@@ -886,6 +916,10 @@ fn open_simulation_blocking(
     // 2. Generalized disk path resolution via pure-Rust multi-file shard discovery
     let path = PathBuf::from(&clean);
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    // Checked here, not only in load_hdf5_subvolume, because the bbox path goes to the bridge.
+    if let Some(reason) = shard_set.incomplete_reason() {
+        return Err(reason);
+    }
     let shard_count = shard_set.shards.len();
 
     let (snap, format_label, fits_dims, streaming_stats) = match shard_set.format {

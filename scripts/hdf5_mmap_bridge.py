@@ -141,23 +141,21 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
                 else:
                     singles.append((entry.path, sz))
 
-        if groups:
-            # Prefer the largest shard group (tie-break: has index 0, then prefix name)
-            best_key = max(
-                groups.keys(),
-                key=lambda k: (
-                    len(groups[k]),
-                    any(idx == 0 for idx, _, _ in groups[k]),
-                    k[0],
-                ),
-            )
-            ordered = sorted(groups[best_key], key=lambda item: item[0])
+        # Same rule as resolve_directory_shards in crates/cgs-core/src/io/multifile.rs:
+        # largest group of >= 2 shards, ties to the lexicographically first (prefix, ext).
+        multi = {k: v for k, v in groups.items() if len(v) >= 2}
+        if multi:
+            best_key = min(multi.keys(), key=lambda k: (-len(multi[k]), k))
+            ordered = sorted(multi[best_key], key=lambda item: item[0])
             shards = [p for _, p, _ in ordered]
             total_bytes = sum(sz for _, _, sz in ordered)
             return shards, total_bytes
 
+        singles += [(p, sz) for v in groups.values() for _, p, sz in v]
+        if len(singles) > 1:
+            names = sorted(os.path.basename(p) for p, _ in singles)
+            raise ValueError(f"{abs_path} holds several snapshots, pick one file: {names}")
         if singles:
-            singles.sort(key=lambda item: item[0])
             return [singles[0][0]], singles[0][1]
 
         return [], 0
@@ -2055,6 +2053,18 @@ def write_cgs1(
                 stream.write(memoryview(black_holes[key]).tobytes())
 
 
+def _describe_error(exc: Exception, target: str) -> str:
+    """Turn the common bridge failures into an actionable one-line message."""
+    msg = str(exc)
+    if isinstance(exc, ImportError):
+        return f"h5py is not installed for {sys.executable}; pip install h5py or set CGS_PYTHON ({msg})"
+    if isinstance(exc, KeyError) and "Header" in msg:
+        return f"not a Gadget/Arepo/GIZMO/SWIFT snapshot (no Header group): {target}"
+    if isinstance(exc, KeyError) and "PartType0" in msg:
+        return f"no gas (PartType0) in {target}"
+    return msg
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Cosmic Gas Studio zero-copy multi-file HDF5/NPZ simulation bridge"
@@ -2141,6 +2151,7 @@ def main() -> int:
             line = raw_line.strip()
             if not line:
                 continue
+            req_path = ""
             try:
                 req = json.loads(line)
                 if isinstance(req, dict):
@@ -2155,7 +2166,7 @@ def main() -> int:
                     manifest = inspect_path(req_path, primary_only=primary_only)
                     resp = {"ok": True, "manifest": manifest}
             except Exception as exc:
-                resp = {"ok": False, "error": str(exc)}
+                resp = {"ok": False, "error": _describe_error(exc, req_path)}
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         return 0
@@ -2179,7 +2190,7 @@ def main() -> int:
         try:
             manifest = inspect_path(target)
         except Exception as exc:
-            sys.stderr.write(f"ERROR: inspect failed for {target}: {exc}\n")
+            sys.stderr.write(f"ERROR: inspect failed for {target}: {_describe_error(exc, target)}\n")
             return 1
         sys.stdout.write(json.dumps(manifest))
         sys.stdout.write("\n")
@@ -2202,7 +2213,7 @@ def main() -> int:
             chunk_rows=args.chunk_rows,
         )
     except Exception as exc:
-        sys.stderr.write(f"ERROR: failed to load snapshot {target}: {exc}\n")
+        sys.stderr.write(f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}\n")
         return 1
 
     if args.emit_stats:

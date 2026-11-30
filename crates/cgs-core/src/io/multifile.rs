@@ -163,24 +163,62 @@ pub struct SnapshotShardSet {
     pub is_contiguous_from_zero: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ShardSep {
-    Dot,
-    Underscore,
+impl SnapshotShardSet {
+    /// First (at most 16) shard indices absent from `0..=max(shard_indices)`; empty for complete
+    /// sets. Capped because the max index comes from a file name and can be ~4e9.
+    pub fn missing_shard_indices(&self) -> Vec<u32> {
+        const CAP: usize = 16;
+        let mut sorted = self.shard_indices.clone();
+        sorted.sort_unstable();
+        let mut missing = Vec::new();
+        let mut next = 0u32;
+        for i in sorted {
+            while next < i && missing.len() < CAP {
+                missing.push(next);
+                next += 1;
+            }
+            if missing.len() >= CAP {
+                break;
+            }
+            next = next.max(i.saturating_add(1));
+        }
+        missing
+    }
+
+    /// Why this shard set cannot be loaded as one volume (repeated or interior-missing shard
+    /// indices), or `None`. Trailing shards past the largest present index cannot be seen here.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        let mut sorted = self.shard_indices.clone();
+        sorted.sort_unstable();
+        if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
+            return Some(format!(
+                "multi-file snapshot '{}' has two files for shard {} (e.g. .1 and .01); keep one",
+                self.display_name, w[0]
+            ));
+        }
+        let missing = self.missing_shard_indices();
+        (!missing.is_empty()).then(|| {
+            format!(
+                "multi-file snapshot '{}' is missing shard(s) {missing:?}; loading it would leave holes in the volume",
+                self.display_name
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedShardName {
     prefix: String,
-    sep: ShardSep,
     index: u32,
     ext_lower: String,
 }
 
-/// Parse `<prefix>.<digits>.<ext>` or `<prefix>_<digits>.<ext>` from a file name.
+/// Parse `<prefix>.<digits>.<ext>` from a file name.
 ///
 /// Only accepts HDF5 extensions (`.hdf5`, `.h5`) so sidecars like `snapshot_600.0.hdf5.ewah`
-/// are rejected immediately.
+/// are rejected immediately. `<prefix>_<digits>.hdf5` is deliberately NOT a shard: that is the
+/// single-file snapshot series naming of GIZMO, Gadget-4 and Arepo (`snapshot_000.hdf5`, ...),
+/// and the HDF5 bridge only reads `.N.hdf5` multi-file sets.
 fn parse_hdf5_shard_filename(file_name: &str) -> Option<ParsedShardName> {
     let dot_ext = file_name.rfind('.')?;
     let ext_lower = file_name[dot_ext + 1..].to_ascii_lowercase();
@@ -189,39 +227,17 @@ fn parse_hdf5_shard_filename(file_name: &str) -> Option<ParsedShardName> {
     }
     let stem = &file_name[..dot_ext];
 
-    // Prefer dot-separated shard index: e.g. "snapshot_600.0" or "snap_099.12"
-    if let Some(dot_idx) = stem.rfind('.') {
-        let prefix = &stem[..dot_idx];
-        let digits = &stem[dot_idx + 1..];
-        if !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(index) = digits.parse::<u32>() {
-                return Some(ParsedShardName {
-                    prefix: prefix.to_string(),
-                    sep: ShardSep::Dot,
-                    index,
-                    ext_lower,
-                });
-            }
-        }
+    let dot_idx = stem.rfind('.')?;
+    let prefix = &stem[..dot_idx];
+    let digits = &stem[dot_idx + 1..];
+    if prefix.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-
-    // Secondary: underscore-separated shard index: e.g. "snap_099_0"
-    if let Some(us_idx) = stem.rfind('_') {
-        let prefix = &stem[..us_idx];
-        let digits = &stem[us_idx + 1..];
-        if !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(index) = digits.parse::<u32>() {
-                return Some(ParsedShardName {
-                    prefix: prefix.to_string(),
-                    sep: ShardSep::Underscore,
-                    index,
-                    ext_lower,
-                });
-            }
-        }
-    }
-
-    None
+    Some(ParsedShardName {
+        prefix: prefix.to_string(),
+        index: digits.parse::<u32>().ok()?,
+        ext_lower,
+    })
 }
 
 fn check_contiguous_from_zero(indices: &[u32]) -> bool {
@@ -270,7 +286,6 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
                         if let Some(efname) = ep.file_name().and_then(|s| s.to_str()) {
                             if let Some(other) = parse_hdf5_shard_filename(efname) {
                                 if other.prefix == parsed.prefix
-                                    && other.sep == parsed.sep
                                     && other.ext_lower == parsed.ext_lower
                                 {
                                     siblings.push((other.index, ep));
@@ -283,15 +298,8 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
                 siblings.sort_by_key(|(idx, _)| *idx);
                 let indices: Vec<u32> = siblings.iter().map(|(i, _)| *i).collect();
 
-                // Dot-separated siblings (>= 2) are unambiguously multi-file shards (e.g. snap.0.hdf5..snap.7.hdf5).
-                // Underscore-separated siblings (e.g. snap_0.hdf5..snap_7.hdf5) require contiguous 0..N-1
-                // so distinct single-file cutouts (cutout_590218.hdf5, cutout_590219.hdf5) are NEVER merged.
-                let is_valid_group = match parsed.sep {
-                    ShardSep::Dot => siblings.len() >= 2,
-                    ShardSep::Underscore => {
-                        siblings.len() >= 2 && check_contiguous_from_zero(&indices)
-                    }
-                };
+                // Dot-separated siblings (>= 2) are multi-file shards (e.g. snap.0.hdf5..snap.7.hdf5).
+                let is_valid_group = siblings.len() >= 2;
 
                 if is_valid_group {
                     let shards: Vec<PathBuf> = siblings.into_iter().map(|(_, p)| p).collect();
@@ -333,8 +341,8 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
 }
 
 fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
-    // Group candidate HDF5 shards by (sep_priority, prefix, ext)
-    type GroupKey = (ShardSep, String, String);
+    // Group candidate HDF5 shards by (prefix, ext)
+    type GroupKey = (String, String);
     let mut groups: BTreeMap<GroupKey, Vec<(u32, PathBuf)>> = BTreeMap::new();
     let mut standalone_files: Vec<(FileFormat, PathBuf)> = Vec::new();
 
@@ -352,7 +360,7 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
             if let Some(fname) = ep.file_name().and_then(|s| s.to_str()) {
                 if let Some(parsed) = parse_hdf5_shard_filename(fname) {
                     groups
-                        .entry((parsed.sep, parsed.prefix, parsed.ext_lower))
+                        .entry((parsed.prefix, parsed.ext_lower))
                         .or_default()
                         .push((parsed.index, ep.clone()));
                 }
@@ -361,39 +369,18 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
         standalone_files.push((fmt, ep));
     }
 
-    // Pick best multi-file shard group:
-    // 1. Prefer dot-separated groups with >= 2 shards (largest count wins, deterministic tiebreak)
-    // 2. Otherwise underscore-separated groups with >= 2 shards contiguous from 0
-    let mut best_dot: Option<(String, Vec<(u32, PathBuf)>)> = None;
-    let mut best_us: Option<(String, Vec<(u32, PathBuf)>)> = None;
-
-    for ((sep, prefix, _ext), mut entries) in groups {
-        entries.sort_by_key(|(idx, _)| *idx);
-        let indices: Vec<u32> = entries.iter().map(|(i, _)| *i).collect();
-        match sep {
-            ShardSep::Dot if entries.len() >= 2 => {
-                let replace = best_dot
-                    .as_ref()
-                    .is_none_or(|(_, cur)| entries.len() > cur.len());
-                if replace {
-                    best_dot = Some((prefix, entries));
-                }
-            }
-            ShardSep::Underscore
-                if entries.len() >= 2 && check_contiguous_from_zero(&indices) =>
-            {
-                let replace = best_us
-                    .as_ref()
-                    .is_none_or(|(_, cur)| entries.len() > cur.len());
-                if replace {
-                    best_us = Some((prefix, entries));
-                }
-            }
-            _ => {}
+    // Pick the largest group with >= 2 shards; ties go to the lexicographically first prefix
+    // (BTreeMap order + strict `>`), which `discover_hdf5_shards` in the bridge mirrors.
+    let mut best: Option<(String, Vec<(u32, PathBuf)>)> = None;
+    for ((prefix, _ext), mut entries) in groups {
+        if entries.len() < 2 || best.as_ref().is_some_and(|(_, cur)| entries.len() <= cur.len()) {
+            continue;
         }
+        entries.sort_by_key(|(idx, _)| *idx);
+        best = Some((prefix, entries));
     }
 
-    if let Some((prefix, entries)) = best_dot.or(best_us) {
+    if let Some((prefix, entries)) = best {
         let indices: Vec<u32> = entries.iter().map(|(i, _)| *i).collect();
         let shards: Vec<PathBuf> = entries.into_iter().map(|(_, p)| p).collect();
         let total_bytes = sum_file_bytes(&shards)?;
@@ -429,6 +416,12 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
             is_multifile: false,
             is_contiguous_from_zero: true,
         });
+    }
+
+    if standalone_files.len() > 1 {
+        let mut candidates: Vec<PathBuf> = standalone_files.into_iter().map(|(_, p)| p).collect();
+        candidates.sort();
+        return Err(IoError::AmbiguousDirectory(dir.to_path_buf(), candidates));
     }
 
     Err(IoError::NoShardsFound(dir.to_path_buf()))
@@ -1187,6 +1180,9 @@ pub fn load_hdf5_subvolume(
             shard_set.format
         )));
     }
+    if let Some(reason) = shard_set.incomplete_reason() {
+        return Err(SnapshotError::InvalidFormat(reason));
+    }
 
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
@@ -1410,6 +1406,70 @@ mod tests {
         assert_eq!(set.display_name, "cutout_590218");
         assert_eq!(set.total_bytes, 512);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_single_file_snapshot_series_is_not_one_multifile_snapshot() {
+        // GIZMO / Gadget-4 / Arepo single-file output: snapshot_000.hdf5 .. snapshot_003.hdf5
+        let dir = make_temp_dir("series");
+        for idx in 0..4usize {
+            write_dummy(&dir.join(format!("snapshot_{idx:03}.hdf5")), 100 + idx);
+        }
+
+        let set = resolve_snapshot_shards(&dir.join("snapshot_002.hdf5")).unwrap();
+        assert!(!set.is_multifile);
+        assert_eq!(set.shards, vec![dir.join("snapshot_002.hdf5")]);
+        assert_eq!(set.display_name, "snapshot_002");
+        assert_eq!(set.total_bytes, 102);
+
+        match resolve_snapshot_shards(&dir) {
+            Err(IoError::AmbiguousDirectory(_, candidates)) => assert_eq!(candidates.len(), 4),
+            other => panic!("expected AmbiguousDirectory, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multifile_snapshot_with_missing_shard_is_rejected() {
+        let dir = make_temp_dir("gappy");
+        for idx in [0u32, 1, 3] {
+            write_dummy(&dir.join(format!("snap_099.{idx}.hdf5")), 64);
+        }
+        let set = resolve_snapshot_shards(&dir).unwrap();
+        assert!(set.is_multifile);
+        assert_eq!(set.shards.len(), 3);
+        assert_eq!(set.missing_shard_indices(), vec![2]);
+
+        let err = load_hdf5_subvolume(&dir, &SubvolumeFilter::default()).unwrap_err();
+        assert!(err.to_string().contains("missing shard(s) [2]"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_shards_with_huge_index_are_capped() {
+        let dir = make_temp_dir("huge_gap");
+        for idx in [0u32, 4_000_000_000] {
+            write_dummy(&dir.join(format!("x.{idx}.hdf5")), 64);
+        }
+        let set = resolve_snapshot_shards(&dir).unwrap();
+        assert_eq!(set.missing_shard_indices(), (1..=16).collect::<Vec<u32>>());
+        assert!(set.incomplete_reason().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_duplicate_shard_index_is_rejected() {
+        let dir = make_temp_dir("dup_shard");
+        for name in ["snap.0.hdf5", "snap.1.hdf5", "snap.01.hdf5"] {
+            write_dummy(&dir.join(name), 64);
+        }
+        let set = resolve_snapshot_shards(&dir).unwrap();
+        assert!(set.missing_shard_indices().is_empty());
+        let err = load_hdf5_subvolume(&dir, &SubvolumeFilter::default()).unwrap_err();
+        assert!(err.to_string().contains("two files for shard 1"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
