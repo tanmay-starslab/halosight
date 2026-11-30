@@ -634,6 +634,82 @@ pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
 }
 
 
+/// Host part of an `authority` (`host[:port]` or `[v6]:port`), lowercased and without the port.
+fn authority_host(authority: &str) -> String {
+    let a = authority.trim().to_ascii_lowercase();
+    if a.starts_with('[') {
+        return a.split_inclusive(']').next().unwrap_or_default().to_string();
+    }
+    a.split(':').next().unwrap_or_default().to_string()
+}
+
+/// DNS-rebinding and cross-site guard applied to every route (API, WebSockets, static files).
+///
+/// 1. A request carrying an `Origin` header must come from an allowed origin
+///    ([`is_cors_origin_allowed`]). This blocks cross-site POSTs and `/ws/live` hijacking,
+///    which CORS alone cannot: CORS hides responses but never stops the request.
+/// 2. On a loopback bind the `Host` header must name a loopback/Tauri host or the host of a
+///    `CGS_CORS_ORIGINS` entry, so a rebound attacker domain cannot reach the API.
+///    A request without `Host` is let through: browsers always send it, so only
+///    non-browser clients (CLI, tests) omit it. Non-loopback binds skip rule 2 because
+///    they are reached by arbitrary hostnames and already refuse notebook execution.
+pub fn is_request_host_origin_allowed(
+    host: Option<&str>,
+    origin: Option<&str>,
+    loopback_bind: bool,
+    extra_origins: &[String],
+) -> bool {
+    if origin.is_some_and(|o| !is_cors_origin_allowed(o, extra_origins)) {
+        return false;
+    }
+    let Some(host) = host.filter(|_| loopback_bind) else {
+        return true;
+    };
+    let host = authority_host(host);
+    matches!(
+        host.as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost"
+    ) || extra_origins.iter().any(|o| {
+        let authority = o.split_once("://").map_or(o.as_str(), |(_, rest)| rest);
+        authority_host(authority.split('/').next().unwrap_or_default()) == host
+    })
+}
+
+async fn host_origin_guard(
+    axum::extract::State((state, extra_origins)): axum::extract::State<(
+        AppState,
+        Arc<Vec<String>>,
+    )>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Scoped so no borrow of `req` is held across the await (keeps the future `Send`).
+    let allowed = {
+        // Non-UTF-8 values map to "\0", which no allowlist entry matches.
+        let header = |name| {
+            req.headers()
+                .get(name)
+                .map(|v: &HeaderValue| v.to_str().unwrap_or("\0"))
+        };
+        let loopback = jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr());
+        let host = header(axum::http::header::HOST);
+        let origin = header(axum::http::header::ORIGIN);
+        is_request_host_origin_allowed(host, origin, loopback, &extra_origins)
+    };
+    if allowed {
+        return next.run(req).await;
+    }
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "Forbidden: Host or Origin not allowed (add the origin to CGS_CORS_ORIGINS)"
+        })),
+    )
+        .into_response()
+}
+
+
 /// Build the complete Axum router with explicit extra CORS origin allowlist entries.
 pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String>) -> Router {
     let ui_dir = state.ui_dir.clone();
@@ -806,6 +882,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler));
 
+    let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -832,7 +909,13 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .allow_headers(Any)
         .expose_headers(Any);
 
-    router.layer(CompressionLayer::new()).layer(cors)
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            guard_state,
+            host_origin_guard,
+        ))
+        .layer(CompressionLayer::new())
+        .layer(cors)
 }
 
 /// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,

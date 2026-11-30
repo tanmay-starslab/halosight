@@ -23,7 +23,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
 ) -> Option<Vec<u8>> {
     let scale_slug = scale?.trim().to_ascii_lowercase();
     let proxy_path = format!("{scale_slug}/{rel_path}");
-    let (entry, rel, upstream_url) = state.registry.resolve_hf_url(&proxy_path)?;
+    let (entry, rel, upstream_url) = resolve_confined_hf_url(state, &proxy_path)?;
     let mut stale_fallback: Option<Vec<u8>> = None;
     if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
         match read.status {
@@ -92,13 +92,76 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     Some(bytes.to_vec())
 }
 
+/// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
+/// when the upstream URL stays inside that atlas's dataset after URL normalisation.
+fn resolve_confined_hf_url<'a>(
+    state: &'a AppState,
+    proxy_path: &str,
+) -> Option<(&'a cgs_core::atlas::AtlasEntry, String, String)> {
+    let (entry, rel, url) = state.registry.resolve_hf_url(proxy_path)?;
+    let url = confined_upstream_url(&url, &entry.hf_base_url)?;
+    Some((entry, rel, url))
+}
+
+/// Return the normalised form of `url` only if it still lies under `base/` once the URL parser
+/// has resolved dot segments (`..`, `%2e%2e`, `\\`). Any `%` in the path is refused so
+/// double-encoded segments cannot be decoded into traversal further upstream.
+pub(crate) fn confined_upstream_url(url: &str, base: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    let suffix = url.strip_prefix(base)?.strip_prefix('/')?;
+    if suffix
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .contains('%')
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    parsed
+        .as_str()
+        .starts_with(&format!("{base}/"))
+        .then(|| parsed.into())
+}
+
+/// The proxies relay third-party bytes from the app origin, so they must never be rendered
+/// as an active document: no HTML/JS/SVG content types, no sniffing, and a sandboxed CSP.
+fn proxy_content_type(path: &str) -> &'static str {
+    match guess_content_type(path) {
+        ct if ct.starts_with("text/html")
+            || ct.starts_with("application/javascript")
+            || ct.starts_with("image/svg") =>
+        {
+            "application/octet-stream"
+        }
+        ct => ct,
+    }
+}
+
+fn harden_proxy_response(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    resp
+}
+
 /// Local-disk-cached Hugging Face streaming proxy for all 4 public atlases:
 /// `GET /api/hf/{scale}/{rel_path}` (e.g. `/api/hf/cgm/catalog.json`).
 pub(crate) async fn hf_proxy_handler(
     State(state): State<AppState>,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
-    let Some((entry, rel, upstream_url)) = state.registry.resolve_hf_url(&path) else {
+    harden_proxy_response(hf_proxy(state, path).await)
+}
+
+async fn hf_proxy(state: AppState, path: String) -> Response {
+    let Some((entry, rel, upstream_url)) = resolve_confined_hf_url(&state, &path) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -108,7 +171,7 @@ pub(crate) async fn hf_proxy_handler(
             .into_response();
     };
 
-    let content_type = guess_content_type(&rel);
+    let content_type = proxy_content_type(&rel);
 
     // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate)
     let mut stale_fallback: Option<Vec<u8>> = None;
@@ -269,12 +332,14 @@ pub(crate) async fn hf_cache_query_handler(
     State(state): State<AppState>,
     Query(q): Query<HfCacheQuery>,
 ) -> Response {
+    harden_proxy_response(hf_cache_query(state, q).await)
+}
+
+async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     let raw_url = q.url.trim();
-    if !raw_url.starts_with(HF_ALLOWED_PREFIX)
-        || raw_url.contains('\r')
-        || raw_url.contains('\n')
-        || raw_url.contains('\0')
-    {
+    let Some(upstream_url) = confined_upstream_url(raw_url, HF_ALLOWED_PREFIX)
+        .filter(|_| !raw_url.contains(['\r', '\n', '\0']))
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -282,7 +347,7 @@ pub(crate) async fn hf_cache_query_handler(
             })),
         )
             .into_response();
-    }
+    };
 
     let suffix = &raw_url[HF_ALLOWED_PREFIX.len()..];
     let path_part = suffix.split(['?', '#']).next().unwrap_or("");
@@ -295,7 +360,7 @@ pub(crate) async fn hf_cache_query_handler(
             .into_response();
     };
 
-    let content_type = guess_content_type(path_part);
+    let content_type = proxy_content_type(path_part);
 
     // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired
     let mut stale_fallback: Option<Vec<u8>> = None;
@@ -343,7 +408,7 @@ pub(crate) async fn hf_cache_query_handler(
     }
 
     // 3. Cache miss or stale revalidation: fetch from Hugging Face and persist atomically
-    let resp = match state.http_client.get(raw_url).send().await {
+    let resp = match state.http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
             state.circuit_breaker.record_failure(&host);
@@ -420,9 +485,10 @@ pub(crate) async fn hf_cache_query_handler(
 
 /// Resolve an upstream fallback URL for large optional portal assets not bundled inside
 /// `portals/` (e.g. `vendor/mediapipe/*` weights or static `data/s/*.bin` sightline files).
-fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<String> {
+pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<String> {
     if let Some(mp) = rel_inside_portal.strip_prefix("vendor/mediapipe/") {
-        return Some(format!("https://galaxies.tanmaysingh.uk/vendor/mediapipe/{mp}"));
+        let base = "https://galaxies.tanmaysingh.uk/vendor/mediapipe";
+        return confined_upstream_url(&format!("{base}/{mp}"), base);
     }
     if rel_inside_portal.starts_with("data/s/")
         || rel_inside_portal.starts_with("data/c/")
@@ -432,9 +498,9 @@ fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<
     {
         if portal == "ism" {
             if let Some(after_data) = rel_inside_portal.strip_prefix("data/") {
-                return Some(format!(
-                    "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc/{after_data}"
-                ));
+                let base =
+                    "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc";
+                return confined_upstream_url(&format!("{base}/{after_data}"), base);
             }
         }
         let base = match portal {
@@ -443,7 +509,7 @@ fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<
             "igm" => "https://tanmay-starslab.github.io/igm-atlas/igm",
             _ => return None,
         };
-        return Some(format!("{base}/{rel_inside_portal}"));
+        return confined_upstream_url(&format!("{base}/{rel_inside_portal}"), base);
     }
     None
 }

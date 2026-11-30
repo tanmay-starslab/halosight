@@ -3348,7 +3348,7 @@ use std::io::Read;
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
             let acao = resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
             assert!(
                 acao.is_none(),
@@ -5016,4 +5016,126 @@ use std::io::Read;
         assert!(!is_cors_origin_allowed("http://127.0.0.1:abc", &[]));
         assert!(!is_cors_origin_allowed("", &[]));
         assert!(!is_cors_origin_allowed("http://tauri.localhost evil", &[]));
+    }
+
+    #[test]
+    fn test_request_host_origin_allowlist() {
+        let extra = parse_cors_origins_env("https://lab.example.org");
+        // Loopback bind: Host must be loopback, Tauri or a CGS_CORS_ORIGINS host.
+        for host in [
+            "127.0.0.1:8790",
+            "localhost:5173",
+            "[::1]:8790",
+            "tauri.localhost",
+            "lab.example.org:443",
+        ] {
+            assert!(is_request_host_origin_allowed(Some(host), None, true, &extra), "{host}");
+        }
+        for host in ["evil.example:8790", "localhost.evil.com", "127.0.0.1.nip.io:8790", "\0"] {
+            assert!(!is_request_host_origin_allowed(Some(host), None, true, &extra), "{host}");
+        }
+        // Non-browser clients send no Host; non-loopback binds accept any Host.
+        assert!(is_request_host_origin_allowed(None, None, true, &[]));
+        assert!(is_request_host_origin_allowed(Some("node123.cluster:8790"), None, false, &[]));
+        // A foreign Origin is refused on every bind, even with a good Host.
+        let evil = Some("https://evil.example");
+        assert!(!is_request_host_origin_allowed(Some("127.0.0.1:8790"), evil, true, &[]));
+        assert!(!is_request_host_origin_allowed(Some("node123.cluster"), Some("null"), false, &[]));
+        let dev = Some("http://localhost:5173");
+        assert!(is_request_host_origin_allowed(Some("127.0.0.1:8790"), dev, true, &[]));
+    }
+
+    #[tokio::test]
+    async fn test_host_origin_guard_blocks_rebinding_and_cross_site_requests() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-host-guard");
+        let app = build_router_with_cors_origins(state.clone(), Vec::new());
+        let send = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut req = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            app.clone().oneshot(req.body(Body::from("{}")).unwrap())
+        };
+
+        // DNS rebinding: a hostname resolving to 127.0.0.1 cannot reach notebook execution.
+        let rebound = [("host", "evil.example:8790")];
+        let resp = send("POST", "/api/notebook/execute", &rebound).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let local = [("host", "127.0.0.1:8790")];
+        let resp = send("POST", "/api/notebook/execute", &local).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Cross-site bodiless POSTs are refused; same-machine and non-browser clients pass.
+        let evil = [("origin", "https://evil.example")];
+        let resp = send("POST", "/api/cache/clear", &evil).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let dev = [("origin", "http://localhost:5173")];
+        let resp = send("POST", "/api/cache/clear", &dev).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = send("POST", "/api/cache/clear", &[]).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Cross-site WebSocket hijacking of /ws/live is refused before the upgrade.
+        let ws = [
+            ("host", "127.0.0.1:8790"),
+            ("origin", "https://evil.example"),
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ];
+        let resp = send("GET", "/ws/live", &ws).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Non-loopback binds (HPC jobs) are reached by their own hostname.
+        state.notebook.set_bind_addr("0.0.0.0:8790");
+        let node = [("host", "node123.cluster:8790")];
+        let resp = send("GET", "/api/health", &node).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_upstream_urls_stay_inside_their_namespace() {
+        use crate::routes_hosted::{confined_upstream_url, resolve_portal_fallback_url};
+        let base = "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main";
+        assert_eq!(
+            confined_upstream_url(&format!("{base}/catalog.json"), base),
+            Some(format!("{base}/catalog.json"))
+        );
+        for rel in [
+            "../../../attacker/x/resolve/main/p.html",
+            "%2e%2e/%2e%2e/%2e%2e/attacker/p.html",
+            "%252e%252e/p.html",
+            "..\\..\\..\\attacker\\p.html",
+            ".\t./.\t./.\t./attacker/p.html",
+        ] {
+            assert_eq!(confined_upstream_url(&format!("{base}/{rel}"), base), None, "{rel}");
+        }
+        assert_eq!(confined_upstream_url("https://evil.example/x", base), None);
+        assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
+        assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
+        assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_hf_proxies_refuse_encoded_traversal_and_neuter_active_content() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-hf-confine");
+        let app = build_router(state);
+        for uri in [
+            "/api/hf/cgm/%2e%2e/%2e%2e/%2e%2e/attacker/x/resolve/main/p.html",
+            "/api/hf/cgm/%252e%252e/%252e%252e/p.html",
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/%252e%252e/attacker/p.html",
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/a/%252e%252e/%252e%252e/x.html",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let csp = resp.headers().get(header::CONTENT_SECURITY_POLICY);
+            assert_eq!(csp.unwrap(), "sandbox");
+            let nosniff = resp.headers().get(header::X_CONTENT_TYPE_OPTIONS);
+            assert_eq!(nosniff.unwrap(), "nosniff");
+        }
     }
