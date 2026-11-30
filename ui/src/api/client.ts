@@ -968,6 +968,8 @@ export interface CastSightlineResult {
   /** Server base noise seed (decimal u64), for client-side re-convolution. */
   noiseSeed?: string;
   absorbers?: SpiceAbsorber[];
+  /** Why the server was not used, when `source` is 'synthetic'. */
+  error?: string;
 }
 
 interface AtomicLineData {
@@ -1762,7 +1764,7 @@ function sampleLineWithLsf(
 
 function buildVoigtFineFlux(
   atom: AtomicLineData,
-  comps: HostedComponentDetail[],
+  comps: Pick<HostedComponentDetail, 'v' | 'logN' | 'b'>[],
   vMin: number,
   vMax: number,
   du: number,
@@ -2096,6 +2098,7 @@ export async function castSightlineRay(params: {
   const t0 = performance.now();
   const isLocalSnapshot =
     engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
+  let lastError: string | undefined;
 
   // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
   if (!isLocalSnapshot && !customRay) {
@@ -2113,6 +2116,7 @@ export async function castSightlineRay(params: {
       }
     } catch (err) {
       if (signal?.aborted) throw err;
+      lastError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -2284,24 +2288,32 @@ export async function castSightlineRay(params: {
           absorbers: parseSpiceAbsorbers(json.absorbers),
         };
       }
+      lastError = 'Server returned no spectra';
+    } else {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      lastError = `HTTP ${res.status}: ${body.error ?? res.statusText}`;
     }
   } catch (err) {
     if (signal?.aborted) throw err;
+    lastError = err instanceof Error ? err.message : String(err);
   }
 
   const spectra = synthesize16IonSpectra(object, ray, controls);
-  const latencyMs = Math.max(1.8, performance.now() - t0);
   return {
     spectra,
-    latencyMs,
+    latencyMs: performance.now() - t0,
     source: 'synthetic',
-    provenance: 'Live Rust SALSA + CLOUDY',
+    provenance: OFFLINE_PREVIEW_PROVENANCE,
+    error: lastError,
   };
 }
 
+/** Label for client-side procedural spectra: no backend was reached, so this is not simulation data. */
+export const OFFLINE_PREVIEW_PROVENANCE = 'Offline procedural preview (not simulation data)';
+
 /**
- * Multi-component Voigt absorption line synthesizer with instrumental LSF convolution
- * and Gaussian photon noise scaled by S/N.
+ * Offline procedural preview used only when no backend answers: toy cloud columns, exact Voigt
+ * profiles, Gaussian LSF applied to the flux, and Gaussian noise of sigma = 1/(S/N).
  */
 function synthesize16IonSpectra(
   object: CosmicObject,
@@ -2353,7 +2365,6 @@ function synthesize16IonSpectra(
       ion.band === 'UV' ? controls.rUV :
       ion.band === 'EUV' ? controls.rEUV : controls.rXray;
 
-    const sigmaLsfKmS = (cKmS / Math.max(300, R)) / 2.35482;
     const rng = mulberry32(objSeed ^ (ionIdx * 2654435761) ^ Math.round(ray.impactB * 1000) ^ Math.round(ray.azimuthDeg * 10));
 
     const components: VoigtComponent[] = [];
@@ -2381,54 +2392,28 @@ function synthesize16IonSpectra(
       }
     }
 
-    const intrinsic = new Float32Array(nPix);
-    const voigtFit = new Float32Array(nPix);
+    // Exact Voigt tau on a fine grid, then the instrument LSF is applied to the flux (not to tau).
+    const pad = 5 * (cKmS / Math.max(300, R)) + 3 * Math.max(0, ...components.map((c) => c.bDoppler));
+    const fine = buildVoigtFineFlux(
+      { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
+      components.map((c) => ({ v: c.vCenter, logN: c.logN, b: c.bDoppler })),
+      -vMax - pad,
+      vMax + pad,
+      0.5,
+    );
+    const intrinsic = sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, 0, 0);
+    const voigtFit = sampleLineWithLsf(velocity, fine.flux, fine.u0, fine.du, 0, Math.max(300, R), 0);
+    let ewKmS = 0;
+    for (let i = 0; i < fine.flux.length; i++) ewKmS += (1 - fine.flux[i]) * fine.du;
 
-    // Cross-section constant: sqrt(pi) * e^2 / (m_e * c) = 0.01497 cm^2 Hz
-    const lamCm = ion.wavelengthA * 1e-8;
-
-    for (let i = 0; i < nPix; i++) {
-      const v = velocity[i];
-      let tauInt = 0;
-      let tauFit = 0;
-
-      for (const comp of components) {
-        const N = Math.pow(10, comp.logN);
-        const bEff = comp.bDoppler;
-        const bConv = Math.hypot(bEff, sigmaLsfKmS * 1.41421);
-        const uInt = (v - comp.vCenter) / bEff;
-        const uConv = (v - comp.vCenter) / bConv;
-
-        // Pseudo-Voigt approximation with Lorentzian damping wing
-        const aDamp = (ion.gamma * lamCm) / (4 * Math.PI * bEff * 1e5);
-        const coreInt = Math.exp(-uInt * uInt);
-        const wingInt = aDamp / (Math.sqrt(Math.PI) * (uInt * uInt + 0.55));
-        const coreConv = Math.exp(-uConv * uConv);
-        const wingConv = (aDamp * 0.85) / (Math.sqrt(Math.PI) * (uConv * uConv + 0.75));
-
-        const tau0 = 0.01497 * ion.fOsc * lamCm * N / (bEff * 1e5);
-        const tau0Conv = 0.01497 * ion.fOsc * lamCm * N / (bConv * 1e5);
-
-        tauInt += tau0 * (coreInt + wingInt);
-        tauFit += tau0Conv * (coreConv + wingConv);
-      }
-
-      intrinsic[i] = Math.exp(-Math.min(40, tauInt));
-      voigtFit[i] = Math.exp(-Math.min(40, tauFit));
-    }
-
-    // Add realistic Gaussian noise according to S/N
     const noisy = new Float32Array(nPix);
     const sigmaNoise = 1 / Math.max(2, controls.snr);
-    let ewKmS = 0;
     for (let i = 0; i < nPix; i++) {
       // Box-Muller
       const u1 = Math.max(1e-6, rng());
       const u2 = rng();
       const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-      const flux = voigtFit[i] + g * sigmaNoise * (0.7 + 0.3 * voigtFit[i]);
-      noisy[i] = Math.max(-0.15, Math.min(1.35, flux));
-      ewKmS += (1 - voigtFit[i]) * dv;
+      noisy[i] = Math.max(-0.15, Math.min(1.35, voigtFit[i] + g * sigmaNoise));
     }
 
     const ewMilliA = Math.max(0, (ewKmS / cKmS) * ion.wavelengthA * 1000);
