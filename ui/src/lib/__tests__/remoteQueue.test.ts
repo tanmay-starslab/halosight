@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { queuedJobLabel } from '../remoteQueue';
+import { queuedJobLabel, resolveRemoteDisplayTarget, validateRemoteResources } from '../remoteQueue';
 
 describe('queuedJobLabel', () => {
   it('shows the scheduler state while a batch job queues', () => {
@@ -19,5 +19,92 @@ describe('queuedJobLabel', () => {
     assert.equal(queuedJobLabel(null), null);
     assert.equal(queuedJobLabel({ state: 'connected', job_id: '42' }), null);
     assert.equal(queuedJobLabel({ state: 'connecting', job_id: null }), null);
+  });
+});
+
+describe('validateRemoteResources', () => {
+  it('accepts valid cores, memory, partition, walltime, and remote_snapshot', () => {
+    assert.equal(
+      validateRemoteResources({
+        cpus: 16,
+        ram_gb: 64,
+        gpus: 1,
+        partition: 'publicgpu',
+        walltime: '02:00:00',
+        remote_snapshot: '/scratch/user/tng50/snap_099.hdf5',
+      }),
+      null,
+    );
+    assert.equal(
+      validateRemoteResources({
+        cpus: 1,
+        ram_gb: 4,
+        walltime: '00:30:00',
+        remote_snapshot: 'tng50_halo_mw',
+      }),
+      null,
+    );
+  });
+
+  it('rejects out-of-bounds resource counts and bad walltime', () => {
+    assert.ok(validateRemoteResources({ cpus: 0, ram_gb: 32, walltime: '02:00:00' }));
+    assert.ok(validateRemoteResources({ cpus: 2048, ram_gb: 32, walltime: '02:00:00' }));
+    assert.ok(validateRemoteResources({ cpus: 8, ram_gb: 0, walltime: '02:00:00' }));
+    assert.ok(validateRemoteResources({ cpus: 8, ram_gb: 9000, walltime: '02:00:00' }));
+    assert.ok(validateRemoteResources({ cpus: 8, ram_gb: 32, walltime: '00:00:00' }));
+    assert.ok(validateRemoteResources({ cpus: 8, ram_gb: 32, walltime: '2h' }));
+  });
+
+  it('rejects shell metacharacters and traversal in partition and remote_snapshot', () => {
+    assert.ok(
+      validateRemoteResources({
+        cpus: 8,
+        ram_gb: 32,
+        walltime: '02:00:00',
+        partition: 'general; rm -rf /',
+      }),
+    );
+    assert.ok(
+      validateRemoteResources({
+        cpus: 8,
+        ram_gb: 32,
+        walltime: '02:00:00',
+        remote_snapshot: '/scratch/$(whoami)/snap.hdf5',
+      }),
+    );
+    assert.ok(
+      validateRemoteResources({
+        cpus: 8,
+        ram_gb: 32,
+        walltime: '02:00:00',
+        remote_snapshot: '../etc/passwd',
+      }),
+    );
+  });
+});
+
+describe('resolveRemoteDisplayTarget', () => {
+  it('returns remote host only when mode is remote and state is connected', () => {
+    assert.deepEqual(
+      resolveRemoteDisplayTarget({
+        mode: 'remote',
+        state: 'connected',
+        remote_node: 'c042.sol.asu.edu',
+        profile: { ssh_host: 'sol' },
+      }),
+      { mode: 'remote', host: 'c042.sol.asu.edu' },
+    );
+    assert.deepEqual(
+      resolveRemoteDisplayTarget({
+        mode: 'remote',
+        state: 'error',
+        remote_node: 'c042.sol.asu.edu',
+      }),
+      { mode: 'local', host: null },
+    );
+    assert.deepEqual(resolveRemoteDisplayTarget({ mode: 'local', state: 'disconnected' }), {
+      mode: 'local',
+      host: null,
+    });
   });
 });

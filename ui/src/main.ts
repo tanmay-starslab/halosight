@@ -40,6 +40,7 @@ import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
 import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
 import { createLazyModal } from './lib/lazyModal';
+import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
   formatObservatoryWindow,
@@ -1429,15 +1430,15 @@ function bootstrap(): void {
       new m.RemoteComputeModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onStatusChange: (st) => {
-          const remoteHost = st.remote_node || st.profile?.ssh_host || null;
+          const target = resolveRemoteDisplayTarget(st);
           header.setComputeTarget({
-            mode: st.mode,
-            host: remoteHost,
+            mode: target.mode,
+            host: target.host,
             cpus: st.allocated_cpus,
             ramGb: st.allocated_ram_gb,
             jobId: st.job_id,
           });
-          statusBar.setRemoteHost(st.mode === 'remote' ? remoteHost : null);
+          statusBar.setRemoteHost(target.mode === 'remote' ? target.host : null);
         },
       }),
     lazyModalBase,
@@ -4493,6 +4494,7 @@ function bootstrap(): void {
       (
         st: {
           mode?: 'local' | 'remote';
+          state?: string;
           remote_node?: string | null;
           profile?: { ssh_host?: string | null } | null;
           allocated_cpus?: number | null;
@@ -4501,15 +4503,15 @@ function bootstrap(): void {
         } | null,
       ) => {
         if (!st || !st.mode) return;
-        const remoteHost = st.remote_node || st.profile?.ssh_host || null;
+        const target = resolveRemoteDisplayTarget(st);
         header.setComputeTarget({
-          mode: st.mode,
-          host: remoteHost,
+          mode: target.mode,
+          host: target.host,
           cpus: st.allocated_cpus,
           ramGb: st.allocated_ram_gb,
           jobId: st.job_id,
         });
-        statusBar.setRemoteHost(st.mode === 'remote' ? remoteHost : null);
+        statusBar.setRemoteHost(target.mode === 'remote' ? target.host : null);
       },
     )
     .catch(() => {
