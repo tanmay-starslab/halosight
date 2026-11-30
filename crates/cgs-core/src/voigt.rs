@@ -329,6 +329,12 @@ pub struct SynthesisConfig {
     /// Tabulated instrument LSF (HST/COS); when set it replaces the Gaussian `resolving_power` kernel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lsf: Option<crate::cos_lsf::CosLsf>,
+    /// Resolving power for EUV lines (100--912 A); None falls back to `resolving_power`.
+    #[serde(default)]
+    pub resolving_power_euv: Option<f64>,
+    /// Resolving power for X-ray lines (< 100 A); None falls back to `resolving_power`.
+    #[serde(default)]
+    pub resolving_power_xray: Option<f64>,
     /// Signal-to-noise ratio per pixel (2 -- 100; None disables noise).
     pub snr: Option<f64>,
     /// Deterministic RNG seed for photon noise.
@@ -346,6 +352,8 @@ impl Default for SynthesisConfig {
             b_turb_kms: 5.0,
             resolving_power: Some(20_000.0),
             lsf: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
             snr: Some(30.0),
             noise_seed: 2026,
             run_voigt_fit: false,
@@ -374,6 +382,15 @@ pub const COS_LSF_HALF_WIDTH_KMS: f64 = 435.0;
 pub const MAX_COS_LSF_RADIUS: f64 = 1024.0;
 
 impl SynthesisConfig {
+    /// Resolving power applied to a line in `band` ("UV", "EUV" or "X-ray").
+    pub fn resolving_power_for(&self, band: &str) -> Option<f64> {
+        match band {
+            "EUV" => self.resolving_power_euv.or(self.resolving_power),
+            "X-ray" => self.resolving_power_xray.or(self.resolving_power),
+            _ => self.resolving_power,
+        }
+    }
+
     /// Bound user-supplied values so a request cannot exhaust memory or CPU:
     /// pixel count, velocity window, b_turb and R are clamped to their documented
     /// ranges and non-finite values fall back to defaults.
@@ -390,13 +407,21 @@ impl SynthesisConfig {
             (d.v_min_kms, d.v_max_kms)
         };
         // R <= 10 already meant "no LSF" in the synthesis path; keep that.
-        let resolving_power = self
-            .resolving_power
-            .filter(|r| r.is_finite() && *r > 10.0)
-            .map(|r| r.clamp(300.0, 150_000.0));
+        let sanitize_r = |opt: Option<f64>| {
+            opt.filter(|r| r.is_finite() && *r > 10.0)
+                .map(|r| r.clamp(300.0, 150_000.0))
+        };
+        let resolving_power = sanitize_r(self.resolving_power);
+        let resolving_power_euv = sanitize_r(self.resolving_power_euv);
+        let resolving_power_xray = sanitize_r(self.resolving_power_xray);
         let mut max_pix = if self.run_voigt_fit { MAX_FIT_PIXELS } else { MAX_SYNTHESIS_PIXELS };
-        if let Some(r) = resolving_power {
-            // Coarsen grids that oversample the LSF so its kernel stays bounded.
+        if let Some(r) = [resolving_power, resolving_power_euv, resolving_power_xray]
+            .into_iter()
+            .flatten()
+            .reduce(f64::max)
+        {
+            // Coarsen grids that oversample the finest requested LSF so high-R UV lines keep
+            // their full grid while broader per-band LSFs are bounded inside `convolve_lsf`.
             let sigma_kms = C_KMS / r / 2.354_820_045;
             let n_lsf = 1.0 + (v_max_kms - v_min_kms) * MAX_LSF_PIXELS_PER_SIGMA / sigma_kms;
             max_pix = max_pix.min(n_lsf as usize);
@@ -415,6 +440,8 @@ impl SynthesisConfig {
                 d.b_turb_kms
             },
             resolving_power,
+            resolving_power_euv,
+            resolving_power_xray,
             lsf: self.lsf,
             snr: self.snr.filter(|s| s.is_finite()),
             noise_seed: self.noise_seed,
@@ -445,10 +472,17 @@ pub struct IonSpectrum {
     pub ion: IonId,
     pub name: String,
     pub label: String,
+    /// Observing band ("UV", "EUV" or "X-ray") that selected the resolving power.
+    #[serde(default)]
+    pub band: String,
     pub lambda_a: f64,
     pub velocity_kms: Vec<f64>,
+    /// Pixel-mean optical depth (tau on the sub-sampled grid, box-averaged). For lines
+    /// narrower than a pixel the peak is lower than the line-centre tau.
     pub tau: Vec<f64>,
+    /// Pixel-mean exp(-tau); not exp(-`tau`) where a line is narrower than a pixel.
     pub flux_true: Vec<f64>,
+    /// `flux_true` convolved with the LSF on the output grid.
     pub flux_lsf: Vec<f64>,
     pub flux_observed: Vec<f64>,
     pub flux_err: Vec<f64>,
@@ -466,7 +500,7 @@ pub fn synthesize_ion_spectrum(
     samples: &[RayCellSample],
     cfg: &SynthesisConfig,
 ) -> IonSpectrum {
-    synthesize_ion_spectrum_impl(ion, samples, cfg, true)
+    synthesize_ion_spectrum_impl(ion, samples, cfg, true, None)
 }
 
 /// Scalar reference version of [`synthesize_ion_spectrum`] calling `faddeeva_voigt_h` per pixel.
@@ -476,32 +510,22 @@ pub fn synthesize_ion_spectrum_scalar(
     samples: &[RayCellSample],
     cfg: &SynthesisConfig,
 ) -> IonSpectrum {
-    synthesize_ion_spectrum_impl(ion, samples, cfg, false)
+    synthesize_ion_spectrum_impl(ion, samples, cfg, false, None)
 }
 
-fn synthesize_ion_spectrum_impl(
+/// Line parameters `(v0 [km/s], b [km/s], a, tau_0)` of every cell that absorbs in `ion`,
+/// plus the total column of the ion along the ray [cm^-2].
+fn ion_lines(
     ion: IonId,
     samples: &[RayCellSample],
     cfg: &SynthesisConfig,
-    use_batch_simd: bool,
-) -> IonSpectrum {
-    // Every caller (HTTP, chat, live RPC) reaches this point, so bound the request here.
-    let cfg = &cfg.sanitized();
+) -> (Vec<(f64, f64, f64, f64)>, f64) {
     let spec = ion.spec();
-    let n_pix = cfg.num_pixels;
-    let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
-    let velocity_kms: Vec<f64> = (0..n_pix)
-        .map(|i| cfg.v_min_kms + (i as f64) * dv)
-        .collect();
-
     let lambda_cm = spec.lambda_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
-
-    let mut tau = vec![0.0_f64; n_pix];
-    let mut u_buf = vec![0.0_f64; n_pix];
-    let mut h_buf = vec![0.0_f64; n_pix];
+    let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
     let mut total_col = 0.0_f64;
-
+    let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
     for cell in samples {
         let n_ion = cell.ion_densities[ion.index()];
         if n_ion <= 0.0 {
@@ -515,12 +539,9 @@ fn synthesize_ion_spectrum_impl(
 
         // Thermal + turbulent Doppler parameter b [km/s]
         let b_therm_cms = (2.0 * K_B_ERG * cell.temp_k.max(10.0) / (spec.mass_amu * AMU_G)).sqrt();
-        let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
         let b_cms = (b_therm_cms * b_therm_cms + b_turb_cms * b_turb_cms)
             .sqrt()
             .max(1e4);
-        let b_kms = b_cms * 1e-5;
-        let inv_b_kms = 1.0 / b_kms;
 
         // Damping parameter a = Gamma * lambda / (4 * pi * b)
         let a_damp = (spec.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
@@ -530,19 +551,97 @@ fn synthesize_ion_spectrum_impl(
         if tau_0 < 1e-7 {
             continue;
         }
+        lines.push((cell.v_los_kms, b_cms * 1e-5, a_damp, tau_0));
+    }
+    (lines, total_col)
+}
+
+/// Odd sub-sampling factor k for tau: fine enough to resolve the narrowest line (b/3), with
+/// the fine grid capped at `MAX_SYNTHESIS_PIXELS` so the Voigt work stays within the bound
+/// `sanitized()` documents. shortcut: k = 1 on grids already at the cap, so lines narrower
+/// than ~3 px are undersampled there; raise the budget if such grids need exact EWs.
+fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize {
+    let b_min = lines.iter().map(|l| l.1).fold(f64::INFINITY, f64::min);
+    if !b_min.is_finite() || dv <= 0.0 {
+        return 1;
+    }
+    // Largest odd k with (n_pix - 1) * k + 1 <= MAX_SYNTHESIS_PIXELS, and at most 31.
+    let k_max = ((MAX_SYNTHESIS_PIXELS / n_pix.max(1)).clamp(1, 31) - 1) | 1;
+    (((dv / (b_min / 3.0)).ceil() as usize).max(1) | 1).min(k_max)
+}
+
+/// Sub-sampling factor [`synthesize_ion_spectrum`] uses for `ion` over all of `samples`.
+/// Per-cell syntheses must reuse it so their tau sums to the full spectrum's tau.
+pub(crate) fn oversample_factor(
+    ion: IonId,
+    samples: &[RayCellSample],
+    cfg: &SynthesisConfig,
+) -> usize {
+    let cfg = cfg.sanitized();
+    let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((cfg.num_pixels - 1) as f64);
+    oversample_k(&ion_lines(ion, samples, &cfg).0, dv, cfg.num_pixels)
+}
+
+/// [`synthesize_ion_spectrum`] with a fixed sub-sampling factor `k` (odd), for callers that
+/// synthesise subsets of a ray and need the same fine grid as the whole ray.
+pub(crate) fn synthesize_ion_spectrum_with_k(
+    ion: IonId,
+    samples: &[RayCellSample],
+    cfg: &SynthesisConfig,
+    k: usize,
+) -> IonSpectrum {
+    synthesize_ion_spectrum_impl(ion, samples, cfg, true, Some(k | 1))
+}
+
+fn synthesize_ion_spectrum_impl(
+    ion: IonId,
+    samples: &[RayCellSample],
+    cfg: &SynthesisConfig,
+    use_batch_simd: bool,
+    k_fixed: Option<usize>,
+) -> IonSpectrum {
+    // Every caller (HTTP, chat, live RPC) reaches this point, so bound the request here.
+    let cfg = &cfg.sanitized();
+    let spec = ion.spec();
+    let band = spec.band();
+    let r_ion = cfg.resolving_power_for(band);
+    let n_pix = cfg.num_pixels;
+    let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
+    let velocity_kms: Vec<f64> = (0..n_pix)
+        .map(|i| cfg.v_min_kms + (i as f64) * dv)
+        .collect();
+
+    // Pass 1: line parameters (v0, b [km/s], a, tau_0) of every cell that contributes.
+    let (lines, total_col) = ion_lines(ion, samples, cfg);
+
+    // tau is evaluated on a grid k times finer than the output and box-averaged onto the
+    // output pixels; k is odd so each output pixel averages exactly k centred fine samples.
+    let k = k_fixed.unwrap_or_else(|| oversample_k(&lines, dv, n_pix));
+    let half_k = (k - 1) / 2;
+    let n_fine = (n_pix - 1) * k + 1;
+    let dv_f = dv / k as f64;
+    let velocity_f: Vec<f64> = (0..n_fine)
+        .map(|j| cfg.v_min_kms + (j as f64) * dv_f)
+        .collect();
+
+    let mut tau_f = vec![0.0_f64; n_fine];
+    let mut u_buf = vec![0.0_f64; n_fine];
+    let mut h_buf = vec![0.0_f64; n_fine];
+
+    for &(v0, b_kms, a_damp, tau_0) in &lines {
+        let inv_b_kms = 1.0 / b_kms;
 
         // Evaluate Voigt profile (full wing for strong lines, ±12*b window for weak lines)
         let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
-        let v0 = cell.v_los_kms;
         let (p_start, p_end) = if use_full {
-            (0usize, n_pix - 1)
+            (0usize, n_fine - 1)
         } else {
             let half_w = 12.0 * b_kms;
-            let p_min = (((v0 - half_w) - cfg.v_min_kms) / dv).floor().max(0.0) as usize;
-            let p_max = (((v0 + half_w) - cfg.v_min_kms) / dv)
+            let p_min = (((v0 - half_w) - cfg.v_min_kms) / dv_f).floor().max(0.0) as usize;
+            let p_max = (((v0 + half_w) - cfg.v_min_kms) / dv_f)
                 .ceil()
-                .min((n_pix - 1) as f64) as usize;
-            if p_min > p_max || p_min >= n_pix {
+                .min((n_fine - 1) as f64) as usize;
+            if p_min > p_max || p_min >= n_fine {
                 continue;
             }
             (p_min, p_max)
@@ -550,34 +649,56 @@ fn synthesize_ion_spectrum_impl(
 
         if use_batch_simd {
             let span = p_end - p_start + 1;
-            let v_slice = &velocity_kms[p_start..=p_end];
+            let v_slice = &velocity_f[p_start..=p_end];
             let u_slice = &mut u_buf[..span];
             let h_slice = &mut h_buf[..span];
             for k in 0..span {
                 u_slice[k] = (v_slice[k] - v0) * inv_b_kms;
             }
             voigt_profile_slice(u_slice, a_damp, h_slice);
-            let tau_slice = &mut tau[p_start..=p_end];
+            let tau_slice = &mut tau_f[p_start..=p_end];
             for k in 0..span {
                 tau_slice[k] += tau_0 * h_slice[k];
             }
         } else {
             for p in p_start..=p_end {
-                let u = (velocity_kms[p] - v0) * inv_b_kms;
-                tau[p] += tau_0 * faddeeva_voigt_h(a_damp, u);
+                let u = (velocity_f[p] - v0) * inv_b_kms;
+                tau_f[p] += tau_0 * faddeeva_voigt_h(a_damp, u);
             }
         }
     }
 
-    let flux_true: Vec<f64> = tau.iter().map(|&t| (-t.min(500.0)).exp()).collect();
+    let flux_true_f: Vec<f64> = tau_f.iter().map(|&t| (-t.min(500.0)).exp()).collect();
 
-    // LSF convolution: tabulated instrument kernel if chosen and the line is in COS FUV,
-    // otherwise Gaussian c/R
-    let flux_lsf = match (cfg.lsf, cfg.resolving_power) {
-        (Some(lsf), _) if crate::cos_lsf::CosLsf::covers(spec.lambda_a) => {
-            lsf.convolve(&flux_true, dv, spec.lambda_a)
-        }
-        (_, Some(r)) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
+    // Equivalent width W_r = (lambda_0 / c) * integral (1 - F) dv [Angstrom], on the fine grid
+    let ew_angstrom: f64 = flux_true_f
+        .iter()
+        .map(|&f| (1.0 - f).max(0.0) * dv_f)
+        .sum::<f64>()
+        * (spec.lambda_a / C_KMS);
+
+    // Box-average onto the output pixels (ends clamped to the grid); k == 1 is zero-copy.
+    let (tau, flux_true) = if k == 1 {
+        (tau_f, flux_true_f)
+    } else {
+        let bin = |fine: &[f64]| -> Vec<f64> {
+            (0..n_pix)
+                .map(|i| {
+                    let lo = (i * k).saturating_sub(half_k);
+                    let hi = (i * k + half_k).min(n_fine - 1);
+                    fine[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64
+                })
+                .collect()
+        };
+        (bin(&tau_f), bin(&flux_true_f))
+    };
+
+    // The LSF runs on the output grid, as in Trident: its cost stays within the `sanitized()`
+    // bounds and the UI's re-convolution of `flux_true` (ui/src/lib/lsf.ts) reproduces it exactly.
+    let cos_lsf = cfg.lsf.filter(|_| crate::cos_lsf::CosLsf::covers(spec.lambda_a));
+    let flux_lsf = match (cos_lsf, r_ion) {
+        (Some(lsf), _) => lsf.convolve(&flux_true, dv, spec.lambda_a),
+        (None, Some(r)) if r > 10.0 => convolve_lsf(&flux_true, dv, r),
         _ => flux_true.clone(),
     };
 
@@ -592,13 +713,6 @@ fn synthesize_ion_spectrum_impl(
         _ => (flux_lsf.clone(), vec![0.01; n_pix]),
     };
 
-    // Equivalent width W_r = (lambda_0 / c) * integral (1 - F) dv [Angstrom]
-    let ew_angstrom: f64 = flux_true
-        .iter()
-        .map(|&f| (1.0 - f).max(0.0) * dv)
-        .sum::<f64>()
-        * (spec.lambda_a / C_KMS);
-
     // Optical-depth-weighted velocity centroid and Delta v_90
     let (v_centroid_kms, dv90_kms) = compute_kinematics(&velocity_kms, &tau);
 
@@ -608,7 +722,7 @@ fn synthesize_ion_spectrum_impl(
             &velocity_kms,
             &flux_observed,
             &flux_err,
-            cfg.resolving_power,
+            r_ion,
             6,
         ))
     } else {
@@ -619,6 +733,7 @@ fn synthesize_ion_spectrum_impl(
         ion,
         name: spec.name.to_string(),
         label: spec.label.to_string(),
+        band: band.to_string(),
         lambda_a: spec.lambda_a,
         velocity_kms,
         tau,
@@ -672,7 +787,41 @@ pub fn convolve_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec<f64>
     if sigma_pix < 0.15 {
         return flux.to_vec();
     }
+    if sigma_pix > MAX_LSF_PIXELS_PER_SIGMA {
+        // When a low-R band (e.g. X-ray) shares a fine UV velocity grid, box-average onto a
+        // grid with <= MAX_LSF_PIXELS_PER_SIGMA px/sigma, convolve there in O(n), and linearly
+        // interpolate back (smooth over >= 16 coarse pixels per sigma).
+        let stride = (sigma_pix / MAX_LSF_PIXELS_PER_SIGMA).ceil() as usize;
+        let m = ((n - 1) as f64 / stride as f64).ceil() as usize + 1;
+        if m >= 3 && m < n {
+            let step = (n - 1) as f64 / (m - 1) as f64;
+            let coarse: Vec<f64> = (0..m)
+                .map(|j| {
+                    let lo = ((j as f64 - 0.5) * step).ceil().max(0.0) as usize;
+                    let hi = ((j as f64 + 0.5) * step).floor().min((n - 1) as f64) as usize;
+                    if lo <= hi {
+                        flux[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64
+                    } else {
+                        flux[((j as f64) * step).round().clamp(0.0, (n - 1) as f64) as usize]
+                    }
+                })
+                .collect();
+            let coarse_lsf = convolve_lsf_direct(&coarse, sigma_pix / step);
+            return (0..n)
+                .map(|i| {
+                    let t = (i as f64) / step;
+                    let j0 = (t.floor() as usize).min(m - 2);
+                    let frac = (t - j0 as f64).clamp(0.0, 1.0);
+                    coarse_lsf[j0] * (1.0 - frac) + coarse_lsf[j0 + 1] * frac
+                })
+                .collect();
+        }
+    }
+    convolve_lsf_direct(flux, sigma_pix)
+}
 
+fn convolve_lsf_direct(flux: &[f64], sigma_pix: f64) -> Vec<f64> {
+    let n = flux.len();
     let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, n / 2);
     let mut kernel = Vec::with_capacity(2 * radius + 1);
     let mut ksum = 0.0;
@@ -1027,6 +1176,13 @@ mod tests {
         assert_eq!(s.b_turb_kms, 5.0);
         assert_eq!(s.resolving_power, Some(300.0));
         assert_eq!(s.snr, None);
+        let bands = SynthesisConfig {
+            resolving_power_euv: Some(1e9),
+            resolving_power_xray: Some(f64::NAN),
+            ..SynthesisConfig::default()
+        }
+        .sanitized();
+        assert_eq!((bands.resolving_power_euv, bands.resolving_power_xray), (Some(150_000.0), None));
 
         // Defaults pass through unchanged, and R <= 10 still disables the LSF.
         let d = SynthesisConfig::default().sanitized();
@@ -1175,6 +1331,8 @@ mod tests {
             num_pixels: 2401, // 0.5 km/s
             b_turb_kms: 5.0,
             resolving_power: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
             snr: None,
             noise_seed: 0,
             run_voigt_fit: false,
@@ -1388,6 +1546,251 @@ mod tests {
         assert!((dv - 0.0).abs() < 1e-12);
     }
 
+    /// One cell holding `log_n` of each listed ion at velocity `v0`, b = sqrt(b_th(10 K)^2 + 4^2).
+    fn single_cell(ions: &[IonId], log_n: f64, v0: f64) -> Vec<RayCellSample> {
+        let mut ion_densities = [0.0; crate::ionization::NUM_IONS];
+        for ion in ions {
+            ion_densities[ion.index()] = 10f64.powf(log_n) / KPC_TO_CM;
+        }
+        vec![RayCellSample {
+            s_kpc: 0.0,
+            dl_kpc: 1.0,
+            v_los_kms: v0,
+            nh_cm3: 1e-3,
+            temp_k: 10.0,
+            z_zsun: 1.0,
+            cell_index: 0,
+            ion_densities,
+        }]
+    }
+
+    /// A b = 4 km/s Mg II line on 10 km/s output pixels: tau must be resolved on a finer grid,
+    /// so the EW matches the curve of growth and does not depend on where the line falls.
+    #[test]
+    fn test_narrow_line_ew_independent_of_pixel_phase() {
+        let cfg = SynthesisConfig {
+            v_min_kms: -1200.0,
+            v_max_kms: 1200.0,
+            num_pixels: 241,
+            b_turb_kms: 4.0,
+            resolving_power: None,
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let ion = IonId::MgII;
+        let spec = ion.spec();
+        let b_kms = ((2.0 * K_B_ERG * 10.0 / (spec.mass_amu * AMU_G)).sqrt() * 1e-5).hypot(4.0);
+        let log_n = 12.7; // tau_0 ~ 3, near saturation
+        let cog = crate::kinematics::curve_of_growth_ew_ma(log_n, b_kms, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let ew_mid = synthesize_ion_spectrum(ion, &single_cell(&[ion], log_n, 5.0), &cfg).ew_angstrom * 1e3;
+        let ew_ctr = synthesize_ion_spectrum(ion, &single_cell(&[ion], log_n, 0.0), &cfg).ew_angstrom * 1e3;
+        assert!((ew_mid / cog - 1.0).abs() < 0.01, "EW {ew_mid} mA vs curve of growth {cog} mA");
+        assert!((ew_mid / ew_ctr - 1.0).abs() < 0.005, "EW depends on pixel phase: {ew_mid} vs {ew_ctr}");
+    }
+
+    /// The UI rebuilds `flux_lsf` from the binned `flux_true` with a port of `convolve_lsf`
+    /// (ui/src/lib/lsf.ts); with a sub-sampled tau grid (k > 1) the server must still match it.
+    #[test]
+    fn test_flux_lsf_is_output_grid_convolution_of_flux_true() {
+        let cfg = SynthesisConfig {
+            v_min_kms: -600.0,
+            v_max_kms: 600.0,
+            num_pixels: 121, // 10 km/s pixels
+            b_turb_kms: 0.0,
+            resolving_power: Some(18_000.0),
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let mut samples = single_cell(&[IonId::MgII], 12.7, 3.0);
+        samples[0].temp_k = 1e4;
+        assert!(oversample_factor(IonId::MgII, &samples, &cfg) > 1);
+        let s = synthesize_ion_spectrum(IonId::MgII, &samples, &cfg);
+        assert_eq!(s.flux_lsf, convolve_lsf(&s.flux_true, 10.0, 18_000.0));
+        assert_ne!(s.flux_lsf, s.flux_true);
+    }
+
+    /// The sub-sampled grid never exceeds MAX_SYNTHESIS_PIXELS, so the cold-gas worst case
+    /// (b at its 0.1 km/s floor) costs no more Voigt work than an uncapped grid did.
+    #[test]
+    fn oversampling_is_bounded_for_cold_gas_on_large_grids() {
+        let mut samples = single_cell(&[IonId::MgII, IonId::CIV, IonId::OVI], 14.0, 0.0);
+        samples[0].temp_k = 10.0;
+        for n in [16, 241, 601, 4_097, 8_193, MAX_SYNTHESIS_PIXELS] {
+            for lsf in [None, Some(crate::cos_lsf::CosLsf::CosG130mLp4)] {
+                let cfg = SynthesisConfig {
+                    v_min_kms: -MAX_SYNTHESIS_SPAN_KMS / 2.0,
+                    v_max_kms: MAX_SYNTHESIS_SPAN_KMS / 2.0,
+                    num_pixels: n,
+                    b_turb_kms: 0.0,
+                    lsf,
+                    resolving_power: None,
+                    ..SynthesisConfig::default()
+                };
+                let n_pix = cfg.sanitized().num_pixels;
+                for ion in [IonId::MgII, IonId::CIV, IonId::OVI] {
+                    let k = oversample_factor(ion, &samples, &cfg);
+                    assert!(k % 2 == 1 && (n_pix - 1) * k < MAX_SYNTHESIS_PIXELS, "n={n_pix} k={k}");
+                }
+            }
+        }
+        // The review probe's grid (16k px over 20,000 km/s) gets no sub-sampling at all.
+        let full = SynthesisConfig {
+            v_min_kms: -10_000.0,
+            v_max_kms: 10_000.0,
+            num_pixels: MAX_SYNTHESIS_PIXELS,
+            b_turb_kms: 0.0,
+            ..SynthesisConfig::default()
+        };
+        assert_eq!(oversample_factor(IonId::MgII, &samples, &full), 1);
+    }
+
+    /// A damped H I line (log N = 19) on 10 km/s pixels: the b/3 sub-grid gives the same EW as
+    /// a 1 km/s grid that resolves b directly (k = 1), at any pixel phase. (The curve of growth
+    /// is not the reference here: the window clips ~2% of the damping wings on both grids.)
+    #[test]
+    fn test_damped_line_ew_on_coarse_pixels() {
+        let coarse = SynthesisConfig {
+            v_min_kms: -5000.0,
+            v_max_kms: 5000.0,
+            num_pixels: 1001,
+            b_turb_kms: 4.0,
+            resolving_power: None,
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let fine = SynthesisConfig { num_pixels: 10_001, ..coarse.clone() };
+        let ion = IonId::HI;
+        let at = |cfg: &SynthesisConfig, v0: f64| {
+            let cell = single_cell(&[ion], 19.0, v0);
+            (oversample_factor(ion, &cell, cfg), synthesize_ion_spectrum(ion, &cell, cfg).ew_angstrom)
+        };
+        let ((k_c, ew_c), (k_f, ew_f), (_, ew_ctr)) = (at(&coarse, 5.0), at(&fine, 5.0), at(&coarse, 0.0));
+        assert!(k_c > 1 && k_f == 1);
+        assert!((ew_c / ew_f - 1.0).abs() < 1e-3, "EW {ew_c} A vs fine-grid {ew_f} A");
+        assert!((ew_c / ew_ctr - 1.0).abs() < 1e-3, "EW depends on pixel phase: {ew_c} vs {ew_ctr}");
+    }
+
+    /// Each line is convolved at its own band's resolving power; UV lines ignore EUV/X-ray R.
+    #[test]
+    fn test_per_band_resolving_power() {
+        let ions = [IonId::HI, IonId::CIV, IonId::NV, IonId::OVI, IonId::NeVIII, IonId::OVII];
+        let samples = single_cell(&ions, 14.0, 0.0);
+        let uv_only = SynthesisConfig {
+            resolving_power: Some(18_000.0),
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let per_band = SynthesisConfig {
+            resolving_power_euv: Some(5_000.0),
+            resolving_power_xray: Some(2_500.0),
+            ..uv_only.clone()
+        };
+        let a = synthesize_all_16_ions(&samples, &uv_only);
+        let b = synthesize_all_16_ions(&samples, &per_band);
+        let get = |v: &[IonSpectrum], ion: IonId| v.iter().find(|s| s.ion == ion).unwrap().clone();
+        assert_eq!(get(&b, IonId::NV).band, "UV");
+        assert_eq!(get(&b, IonId::OVI).band, "UV");
+        assert_eq!(get(&b, IonId::NeVIII).band, "EUV");
+        assert_eq!(get(&b, IonId::OVII).band, "X-ray");
+        assert_eq!(get(&a, IonId::HI).flux_lsf, get(&b, IonId::HI).flux_lsf);
+        assert_eq!(get(&a, IonId::OVI).flux_lsf, get(&b, IonId::OVI).flux_lsf);
+        let min = |f: &[f64]| f.iter().cloned().fold(f64::INFINITY, f64::min);
+        let fwhm = |s: &IonSpectrum| {
+            let half = 0.5 * (1.0 - min(&s.flux_lsf));
+            let lo = s.velocity_kms.iter().zip(&s.flux_lsf).find(|&(_, &f)| 1.0 - f >= half).unwrap().0;
+            let hi = s.velocity_kms.iter().zip(&s.flux_lsf).rev().find(|&(_, &f)| 1.0 - f >= half).unwrap().0;
+            hi - lo
+        };
+        let (ne8_uv, ne8_euv) = (get(&a, IonId::NeVIII), get(&b, IonId::NeVIII));
+        assert!(
+            min(&ne8_euv.flux_lsf) > min(&ne8_uv.flux_lsf) + 1e-3,
+            "Ne VIII must be smeared by R_euv = 5000"
+        );
+        assert!(
+            (fwhm(&ne8_euv) - 60.0).abs() < 15.0,
+            "Ne VIII FWHM at R=5000 should be ~60 km/s, got {}",
+            fwhm(&ne8_euv)
+        );
+        assert!(
+            fwhm(&ne8_euv) > fwhm(&ne8_uv) * 2.0,
+            "Ne VIII at R=5000 must be broader than at R=18000"
+        );
+        let (o7_uv, o7_x) = (get(&a, IonId::OVII), get(&b, IonId::OVII));
+        assert!(min(&o7_x.flux_lsf) > min(&o7_uv.flux_lsf) + 1e-3, "O VII must be smeared by R = 2500");
+        assert!(
+            (fwhm(&o7_x) - 120.0).abs() < 25.0,
+            "O VII FWHM at R=2500 should be ~120 km/s, got {}",
+            fwhm(&o7_x)
+        );
+        assert!(
+            fwhm(&o7_x) > fwhm(&o7_uv) * 3.0,
+            "O VII at R=2500 must be much broader than at R=18000"
+        );
+    }
+
+    #[test]
+    fn test_low_xray_r_does_not_crush_uv_num_pixels() {
+        let cfg = SynthesisConfig {
+            resolving_power: Some(18_000.0),
+            resolving_power_xray: Some(500.0),
+            v_min_kms: -200.0,
+            v_max_kms: 200.0,
+            num_pixels: 241,
+            ..SynthesisConfig::default()
+        };
+        assert_eq!(cfg.sanitized().num_pixels, 241);
+    }
+
+    /// A narrow cold line (b = 4 km/s) with a broad X-ray LSF (R = 1000, dv = 5 km/s):
+    /// tau is subsampled (k > 1), then box-averaged before coarse-grid LSF convolution,
+    /// matching a fine-grid reference profile and EW within 1%.
+    #[test]
+    fn test_narrow_line_with_broad_xray_lsf_matches_reference() {
+        let ion = IonId::OVII;
+        let samples = single_cell(&[ion], 15.5, 0.0);
+        let coarse_cfg = SynthesisConfig {
+            v_min_kms: -1000.0,
+            v_max_kms: 1000.0,
+            num_pixels: 401, // dv = 5 km/s
+            b_turb_kms: 4.0,
+            resolving_power: Some(18_000.0),
+            resolving_power_xray: Some(1_000.0),
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let fine_cfg = SynthesisConfig {
+            num_pixels: 4_001, // dv = 0.5 km/s (resolves b = 4 km/s directly with k = 1)
+            ..coarse_cfg.clone()
+        };
+        let coarse = synthesize_ion_spectrum(ion, &samples, &coarse_cfg);
+        let fine = synthesize_ion_spectrum(ion, &samples, &fine_cfg);
+
+        assert_eq!(coarse.velocity_kms.len(), 401);
+        assert!(
+            (coarse.ew_angstrom / fine.ew_angstrom - 1.0).abs() < 0.01,
+            "EW mismatch: coarse={} vs fine={}",
+            coarse.ew_angstrom,
+            fine.ew_angstrom
+        );
+        // Every coarse pixel (dv = 5 km/s) aligns with every 10th fine pixel (dv = 0.5 km/s).
+        let max_depth = fine
+            .flux_lsf
+            .iter()
+            .map(|&f| 1.0 - f)
+            .fold(0.0_f64, f64::max);
+        assert!(max_depth > 1e-3, "expected visible O VII absorption");
+        let max_diff = coarse
+            .flux_lsf
+            .iter()
+            .enumerate()
+            .map(|(i, &fc)| (fc - fine.flux_lsf[i * 10]).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 0.01 * max_depth,
+            "coarse LSF profile max_diff={max_diff:.3e} exceeds 1% of line depth {max_depth:.3e}"
+        );
+    }
+
     /// The UI re-convolves `flux_true` on R / S/N changes with a port of `convolve_lsf` and
     /// `apply_photon_noise` (ui/src/lib/lsf.ts). This fixture is the shared reference for both
     /// sides; if this test fails, update the TS port too, then rerun with
@@ -1411,7 +1814,9 @@ mod tests {
                 (-tau).exp()
             })
             .collect();
-        let cases: Vec<serde_json::Value> = [(20_000.0, 30.0, IonId::CIV), (3_000.0, 8.0, IonId::OVI)]
+        // R = 300 puts sigma above MAX_LSF_PIXELS_PER_SIGMA, exercising the coarse-grid branch.
+        let cases: Vec<serde_json::Value> =
+            [(20_000.0, 30.0, IonId::CIV), (3_000.0, 8.0, IonId::OVI), (300.0, 10.0, IonId::OVII)]
             .iter()
             .map(|&(r, snr, ion)| {
                 // Same seed derivation as synthesize_ion_spectrum.

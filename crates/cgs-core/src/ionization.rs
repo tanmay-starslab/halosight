@@ -561,6 +561,20 @@ pub const ION_SPECS: [IonSpec; NUM_IONS] = [
     },
 ];
 
+impl IonSpec {
+    /// Observing band of the transition ("UV", "EUV" or "X-ray"), split at 100 A and the
+    /// 912 A Lyman limit; the same rule the UI catalogue uses.
+    pub fn band(&self) -> &'static str {
+        if self.lambda_a < 100.0 {
+            "X-ray"
+        } else if self.lambda_a < 912.0 {
+            "EUV"
+        } else {
+            "UV"
+        }
+    }
+}
+
 impl IonId {
     #[inline]
     pub fn spec(self) -> &'static IonSpec {

@@ -1,7 +1,6 @@
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
-import { activeResolvingPower } from '../lib/lsf';
 import {
   cleanTngApiKey,
   getTngSessionApiKey,
@@ -1982,16 +1981,16 @@ async function fetchRealHostedSightlineSpectrum(params: {
   };
 }
 
-function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>): IonSpectrum[] {
+export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>): IonSpectrum[] {
   return rawSpectra.map((s, idx) => {
-    const meta = IONS_16[idx];
+    const meta = IONS_16.find((m) => m.ion === s.name);
     const fitObj = s.voigt_fit as
       | { model_flux?: number[]; components?: Array<Record<string, number>> }
       | null
       | undefined;
     const fluxLsf = (s.flux_lsf as number[]) ?? (s.voigt_fit as number[]) ?? [];
     return {
-      ionId: String(s.name ?? s.ion_id ?? s.ionId ?? meta?.id ?? `ion-${idx}`),
+      ionId: String(meta?.id ?? s.name ?? s.ion_id ?? s.ionId ?? `ion-${idx}`),
       label: String(s.label ?? meta?.label ?? `Ion ${idx}`),
       band: (s.band ?? meta?.band ?? 'UV') as IonSpectrum['band'],
       wavelengthA: Number(
@@ -2168,8 +2167,6 @@ export async function castSightlineRay(params: {
       rayLengthKpc = vlen;
     }
   }
-  const rActive = activeResolvingPower(controls);
-
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -2187,7 +2184,9 @@ export async function castSightlineRay(params: {
           v_max_kms: controls.velWindow,
           num_pixels: 241,
           b_turb_kms: 5.0,
-          resolving_power: rActive,
+          resolving_power: controls.rUV,
+          resolving_power_euv: controls.rEUV,
+          resolving_power_xray: controls.rXray,
           ...(controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
             ? { lsf: controls.uvLsf }
             : {}),

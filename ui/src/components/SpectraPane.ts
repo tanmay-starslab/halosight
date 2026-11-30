@@ -70,7 +70,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { activeResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
 import { modelChangeRecasts } from '../lib/castModel';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import {
@@ -3281,9 +3281,9 @@ export class SpectraPane {
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
   private reconvolveSpectra(st: StudioState): void {
     const c = st.spectraControls;
-    const r = activeResolvingPower(c);
     this.spectra = this.spectra.map((sp, i) => {
       const idx = serverIonIndex(sp.ionId);
+      const r = bandResolvingPower(sp.band, c);
       return reconvolveServerSpectrum(sp, idx >= 0 ? idx : i, r, c.snr, this.lastNoiseSeed);
     });
     if (this.anomaliesDerived) this.lastAnomalies = this.deriveClientAnomalies(this.spectra);

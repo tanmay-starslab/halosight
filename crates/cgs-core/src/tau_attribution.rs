@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ionization::IonId;
 use crate::raycast::RayCellSample;
-use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
+use crate::voigt::{oversample_factor, synthesize_ion_spectrum, synthesize_ion_spectrum_with_k, SynthesisConfig};
 
 /// Maximum number of cells returned in [`TauAttribution::cells`] (largest tau first).
 pub const MAX_ATTRIBUTED_CELLS: usize = 64;
@@ -80,11 +80,16 @@ pub fn attribute_tau(
     };
     let cell_cfg = SynthesisConfig {
         resolving_power: None,
+        resolving_power_euv: None,
+        resolving_power_xray: None,
         snr: None,
         run_voigt_fit: false,
-        ..cfg.clone()
+        // Sanitise with R first so the grid matches the spectrum's (R caps num_pixels).
+        ..cfg.sanitized()
     };
     let grid = synthesize_ion_spectrum(ion, &[], &cell_cfg).velocity_kms;
+    // One sub-sampling factor for the whole ray, as in the spectrum, so per-cell tau sums to it.
+    let k = oversample_factor(ion, samples, &cell_cfg);
     let pix: Vec<usize> = (0..grid.len())
         .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
         .collect();
@@ -100,7 +105,7 @@ pub fn attribute_tau(
         if n == 0 || cell.ion_densities[ion.index()] <= 0.0 {
             continue;
         }
-        let t_cell = synthesize_ion_spectrum(ion, std::slice::from_ref(cell), &cell_cfg).tau;
+        let t_cell = synthesize_ion_spectrum_with_k(ion, std::slice::from_ref(cell), &cell_cfg, k).tau;
         // Same log floors as the LOS profile (raycast.rs).
         let log_t = cell.temp_k.max(1.0).log10();
         let log_nh = cell.nh_cm3.max(1e-30).log10();
@@ -228,20 +233,39 @@ mod tests {
         );
     }
 
+    /// Cold + warm Mg II on 10 km/s pixels with b_turb = 0: the cold cloud needs a finer tau
+    /// sub-grid than the warm one alone would get, so both must share the ray's k.
+    fn cold_and_warm_mg2() -> (IonId, Vec<RayCellSample>, SynthesisConfig) {
+        let ion = IonId::MgII;
+        let samples = vec![
+            slab(ion, 3, -20.0, 2.0, 1.0e4, 1e-3, 1.6e-9),
+            slab(ion, 5, 30.0, 40.0, 1.0e6, 1e-4, 1.6e-9),
+        ];
+        let cfg = SynthesisConfig {
+            num_pixels: 121,
+            b_turb_kms: 0.0,
+            ..SynthesisConfig::default()
+        };
+        (ion, samples, cfg)
+    }
+
     #[test]
     fn attributed_tau_sums_to_spectrum_tau() {
-        let (ion, samples, cfg) = two_slabs();
-        let a = attribute_tau(ion, &samples, &cfg, 600.0, -600.0);
-        let full = synthesize_ion_spectrum(ion, &samples, &cfg);
-        assert_eq!(a.tau.len(), full.tau.len());
-        for (x, y) in a.tau.iter().zip(&full.tau) {
-            assert!((x - y).abs() <= 1e-12 * y.abs().max(1e-30));
+        for (ion, samples, cfg) in [two_slabs(), cold_and_warm_mg2()] {
+            let a = attribute_tau(ion, &samples, &cfg, 600.0, -600.0);
+            let full = synthesize_ion_spectrum(ion, &samples, &cfg);
+            assert_eq!(a.tau.len(), full.tau.len());
+            for (x, y) in a.tau.iter().zip(&full.tau) {
+                assert!((x - y).abs() <= 1e-12 * y.abs().max(1e-30), "{ion:?}: {x} vs {y}");
+            }
+            let cell_sum: f64 = a.cells.iter().map(|c| c.tau_sum).sum();
+            assert!((cell_sum - a.tau_total).abs() <= 1e-12 * a.tau_total);
+            let frac: f64 = a.cells.iter().map(|c| c.fraction).sum();
+            assert!((frac - 1.0).abs() < 1e-12);
+            assert_eq!(a.num_contributing, 2);
         }
-        let cell_sum: f64 = a.cells.iter().map(|c| c.tau_sum).sum();
-        assert!((cell_sum - a.tau_total).abs() <= 1e-12 * a.tau_total);
-        let frac: f64 = a.cells.iter().map(|c| c.fraction).sum();
-        assert!((frac - 1.0).abs() < 1e-12);
-        assert_eq!(a.num_contributing, 2);
+        let (ion, samples, cfg) = cold_and_warm_mg2();
+        assert!(oversample_factor(ion, &samples, &cfg) > oversample_factor(ion, &samples[1..], &cfg));
     }
 
     #[test]

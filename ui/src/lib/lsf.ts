@@ -1,7 +1,8 @@
 /**
  * Client-side ports of the server's R- and S/N-dependent spectrum steps
  * (`cgs_core::voigt::convolve_lsf` and `apply_photon_noise`), so an R or S/N change
- * re-uses the last `flux_true` instead of re-running the whole raycast.
+ * re-uses the last `flux_true` instead of re-running the whole raycast. The server convolves
+ * the pixel-binned `flux_true` on the output grid, so this reproduces its `flux_lsf` exactly.
  * Keep in sync with crates/cgs-core/src/voigt.rs; `server_lsf_noise.json` pins both sides.
  */
 import type { IonSpectrum, SpectraControls } from '../types';
@@ -17,9 +18,11 @@ const SERVER_ION_ORDER = [
   'SiIV', 'CIV', 'NV', 'OVI', 'NeVIII', 'OVII', 'OVIII', 'FeXVII',
 ];
 
-/** Rust `IonId::index()` for a server ion name, or -1 if unknown. */
+/** Rust `IonId::index()` for a server ion name or catalog id (e.g. 'OVI' or 'OVI_1032'), or -1 if unknown. */
 export function serverIonIndex(ionId: string): number {
-  return SERVER_ION_ORDER.indexOf(ionId);
+  const direct = SERVER_ION_ORDER.indexOf(ionId);
+  if (direct >= 0) return direct;
+  return SERVER_ION_ORDER.indexOf(ionId.split('_')[0]);
 }
 
 /** Seed `synthesize_ion_spectrum` uses for ion `ionIndex` (position in `ALL_IONS`). */
@@ -27,20 +30,59 @@ export function serverIonNoiseSeed(baseSeed: bigint, ionIndex: number): bigint {
   return (baseSeed + ((BigInt(ionIndex + 1) * ION_SEED_MUL) & M64)) & M64;
 }
 
-/** Resolving power the server applies to every ion for the current band filter. */
-export function activeResolvingPower(controls: SpectraControls): number {
-  if (controls.bandFilter === 'EUV') return controls.rEUV;
-  if (controls.bandFilter === 'X-ray') return controls.rXray;
+/** Resolving power applied to a spectrum in `band` ('UV', 'EUV', or 'X-ray'). */
+export function bandResolvingPower(band: IonSpectrum['band'], controls: SpectraControls): number {
+  if (band === 'EUV') return controls.rEUV;
+  if (band === 'X-ray') return controls.rXray;
   return controls.rUV;
 }
 
-/** Exact port of `convolve_lsf`: Gaussian kernel, radius ceil(4 sigma), edge clamping. */
+/** `MAX_LSF_PIXELS_PER_SIGMA` in voigt.rs. */
+const MAX_LSF_PIXELS_PER_SIGMA = 32;
+
+/**
+ * Exact port of `convolve_lsf`: Gaussian kernel, radius ceil(4 sigma), edge clamping; LSFs wider
+ * than MAX_LSF_PIXELS_PER_SIGMA px/sigma run on a box-averaged coarse grid, interpolated back.
+ */
 export function convolveLsf(flux: ArrayLike<number>, dvKms: number, resolvingPower: number): Float64Array {
   const n = flux.length;
-  const out = Float64Array.from(flux);
-  if (n < 3 || !(dvKms > 0) || !(resolvingPower > 0)) return out;
+  if (n < 3 || !(dvKms > 0) || !(resolvingPower > 0)) return Float64Array.from(flux);
   const sigmaPix = C_KMS / resolvingPower / 2.354820045 / dvKms;
-  if (sigmaPix < 0.15) return out;
+  if (sigmaPix < 0.15) return Float64Array.from(flux);
+  if (sigmaPix > MAX_LSF_PIXELS_PER_SIGMA) {
+    const stride = Math.ceil(sigmaPix / MAX_LSF_PIXELS_PER_SIGMA);
+    const m = Math.ceil((n - 1) / stride) + 1;
+    if (m >= 3 && m < n) {
+      const step = (n - 1) / (m - 1);
+      const coarse = new Float64Array(m);
+      for (let j = 0; j < m; j++) {
+        const lo = Math.max(Math.ceil((j - 0.5) * step), 0);
+        const hi = Math.min(Math.floor((j + 0.5) * step), n - 1);
+        if (lo <= hi) {
+          let acc = 0;
+          for (let i = lo; i <= hi; i++) acc += flux[i];
+          coarse[j] = acc / (hi - lo + 1);
+        } else {
+          coarse[j] = flux[Math.min(Math.max(Math.round(j * step), 0), n - 1)];
+        }
+      }
+      const coarseLsf = convolveLsfDirect(coarse, sigmaPix / step);
+      const out = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / step;
+        const j0 = Math.min(Math.floor(t), m - 2);
+        const frac = Math.min(Math.max(t - j0, 0), 1);
+        out[i] = coarseLsf[j0] * (1 - frac) + coarseLsf[j0 + 1] * frac;
+      }
+      return out;
+    }
+  }
+  return convolveLsfDirect(flux, sigmaPix);
+}
+
+function convolveLsfDirect(flux: ArrayLike<number>, sigmaPix: number): Float64Array {
+  const n = flux.length;
+  const out = new Float64Array(n);
   const radius = Math.min(Math.max(Math.ceil(4 * sigmaPix), 1), Math.floor(n / 2));
   const kernel = new Float64Array(2 * radius + 1);
   let ksum = 0;

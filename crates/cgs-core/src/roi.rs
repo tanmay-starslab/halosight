@@ -927,6 +927,8 @@ mod tests {
             b_turb_kms: 8.0,
             resolving_power: None,
             lsf: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
             snr: None,
             noise_seed: 42,
             run_voigt_fit: false,
