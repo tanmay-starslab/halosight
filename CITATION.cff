@@ -58,8 +58,8 @@ abstract: >-
   and CMB regimes. Without compile-time Python or C-extension dependencies,
   cgs-core unifies simulation-driven adaptive SVO LOD streaming (203x
   ray-traversal speedup), off-thread WebWorker 3D decoding, exact SALSA
-  Voronoi sightline ray-stepping, embedded CLOUDY c17.03/FG11 and
-  c23.01/FG20 4D ionization tables, FP64 Weideman Voigt synthesis and
+  Voronoi sightline ray-stepping, embedded CLOUDY c17.03/FG11 4D
+  ionization tables (with an approximate FG20 option), FP64 Weideman Voigt synthesis and
   Levenberg-Marquardt fitting, Bayesian MCMC and Skilling nested-sampling
   absorber inference, IGM Lyman-alpha forest and 21 cm EoR power spectra,
   FRB Macquart tomography, Lyman-alpha resonant MCRT, 3D MHD Fast-LIC,
