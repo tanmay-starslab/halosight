@@ -698,10 +698,53 @@ export function filterLabsHubEntries(
   });
 }
 
+export const LABS_HUB_PANEL_ID = 'labs-hub-panel';
+
+export function labsHubTabId(category: LabsHubCategoryId): string {
+  return `labs-hub-tab-${category}`;
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+export function resolveFocusTrapTarget<T>(
+  focusables: readonly T[],
+  active: T | null,
+  containsActive: boolean,
+  shiftKey: boolean,
+): T | 'container' | null {
+  if (focusables.length === 0) {
+    return 'container';
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (!active || !containsActive) {
+    return shiftKey ? last : first;
+  }
+  if (focusables.length === 1) {
+    return first;
+  }
+  if (shiftKey && active === first) {
+    return last;
+  }
+  if (!shiftKey && active === last) {
+    return first;
+  }
+  return null;
+}
+
 export class LabsHubModal {
   readonly el: HTMLElement;
+  private windowEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private tabsWrap!: HTMLElement;
+  private bodyEl!: HTMLElement;
   private gridEl!: HTMLElement;
   private countBadgeEl!: HTMLElement;
   private emptyEl!: HTMLElement;
@@ -732,9 +775,11 @@ export class LabsHubModal {
       return `
         <button
           type="button"
+          id="${labsHubTabId(cat.id)}"
           class="labs-hub-tab${isSelected ? ' active' : ''}"
           role="tab"
           aria-selected="${isSelected ? 'true' : 'false'}"
+          aria-controls="${LABS_HUB_PANEL_ID}"
           tabindex="${isSelected ? '0' : '-1'}"
           data-category="${cat.id}"
         >
@@ -750,11 +795,12 @@ export class LabsHubModal {
         role="dialog"
         aria-modal="true"
         aria-labelledby="labs-hub-title"
+        tabindex="-1"
       >
         <div class="labs-hub-header">
           <div class="labs-hub-title-group">
             <h2 id="labs-hub-title" class="labs-hub-title">Labs &amp; Tools</h2>
-            <span class="labs-hub-count" data-slot="count">${LABS_HUB_CATALOG.length} tools</span>
+            <span class="labs-hub-count" data-slot="count" aria-live="polite" aria-atomic="true">${LABS_HUB_CATALOG.length} tools</span>
           </div>
           <div class="labs-hub-controls">
             <div class="labs-hub-search-wrap">
@@ -785,7 +831,13 @@ export class LabsHubModal {
           ${tabsHtml}
         </div>
 
-        <div class="labs-hub-body" data-slot="body">
+        <div
+          id="${LABS_HUB_PANEL_ID}"
+          class="labs-hub-body"
+          role="tabpanel"
+          aria-labelledby="${labsHubTabId(this.activeCategory)}"
+          data-slot="body"
+        >
           <div class="labs-hub-grid" data-slot="grid"></div>
           <div class="labs-hub-empty" data-slot="empty" hidden>
             <p class="labs-hub-empty-msg">No labs match your filter.</p>
@@ -795,8 +847,10 @@ export class LabsHubModal {
       </div>
     `;
 
+    this.windowEl = this.el.querySelector<HTMLElement>('.labs-hub-window')!;
     this.searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
     this.tabsWrap = this.el.querySelector<HTMLElement>('[data-slot="tabs"]')!;
+    this.bodyEl = this.el.querySelector<HTMLElement>('[data-slot="body"]')!;
     this.gridEl = this.el.querySelector<HTMLElement>('[data-slot="grid"]')!;
     this.countBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="count"]')!;
     this.emptyEl = this.el.querySelector<HTMLElement>('[data-slot="empty"]')!;
@@ -873,6 +927,7 @@ export class LabsHubModal {
   private syncTabs(): void {
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     syncRovingTablistState(tabButtons, (btn) => btn.dataset.category === this.activeCategory);
+    this.bodyEl.setAttribute('aria-labelledby', labsHubTabId(this.activeCategory));
   }
 
   private renderGrid(): void {
@@ -915,7 +970,36 @@ export class LabsHubModal {
       e.preventDefault();
       e.stopPropagation();
       this.close();
+      return;
     }
+
+    if (e.key === 'Tab') {
+      const focusables = this.getFocusableElements();
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const target = resolveFocusTrapTarget(
+        focusables,
+        active,
+        active !== null && this.windowEl.contains(active),
+        e.shiftKey,
+      );
+      if (target === 'container') {
+        e.preventDefault();
+        this.windowEl.focus({ preventScroll: true });
+      } else if (target !== null) {
+        e.preventDefault();
+        target.focus();
+      }
+    }
+  }
+
+  private getFocusableElements(): HTMLElement[] {
+    return Array.from(this.windowEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+      (el) => {
+        if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
+        const style = window.getComputedStyle(el);
+        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
+      },
+    );
   }
 
   open(): void {

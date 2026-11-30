@@ -5,7 +5,10 @@ import { describe, it } from 'node:test';
 import {
   LABS_HUB_CATALOG,
   LABS_HUB_CATEGORIES,
+  LABS_HUB_PANEL_ID,
   filterLabsHubEntries,
+  labsHubTabId,
+  resolveFocusTrapTarget,
 } from '../LabsHubModal';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -142,5 +145,59 @@ describe('Left Sidebar Quick Shortcuts', () => {
     ]) {
       assert.ok(railSrc.includes(label), `Missing sidebar quick shortcut "${label}"`);
     }
+  });
+});
+
+describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
+  it('wires tablist <-> tabpanel ARIA linkage and polite live region on count badge', () => {
+    assert.equal(LABS_HUB_PANEL_ID, 'labs-hub-panel');
+    for (const cat of LABS_HUB_CATEGORIES) {
+      assert.equal(labsHubTabId(cat.id), `labs-hub-tab-${cat.id}`);
+    }
+
+    const modalSrc = src('components/LabsHubModal.ts');
+    assert.ok(modalSrc.includes('id="${labsHubTabId(cat.id)}"'), 'Category tabs must have id="labs-hub-tab-<cat>"');
+    assert.ok(modalSrc.includes('aria-controls="${LABS_HUB_PANEL_ID}"'), 'Category tabs must reference aria-controls="labs-hub-panel"');
+    assert.ok(modalSrc.includes('id="${LABS_HUB_PANEL_ID}"'), 'Body panel must have id="labs-hub-panel"');
+    assert.ok(modalSrc.includes('role="tabpanel"'), 'Body panel must have role="tabpanel"');
+    assert.ok(
+      modalSrc.includes('aria-labelledby="${labsHubTabId(this.activeCategory)}"'),
+      'Body panel must initialize aria-labelledby to active tab id',
+    );
+    assert.ok(
+      modalSrc.includes("this.bodyEl.setAttribute('aria-labelledby', labsHubTabId(this.activeCategory))"),
+      'syncTabs() must update aria-labelledby on category switch',
+    );
+    assert.ok(
+      modalSrc.includes('data-slot="count" aria-live="polite" aria-atomic="true"'),
+      'Count badge must declare aria-live="polite" aria-atomic="true"',
+    );
+  });
+
+  it('traps Tab and Shift+Tab focus within .labs-hub-window', () => {
+    const items = ['search', 'close', 'tab-all', 'card-1'];
+
+    // Forward Tab on last element wraps to first
+    assert.equal(resolveFocusTrapTarget(items, 'card-1', true, false), 'search');
+    // Shift+Tab on first element wraps to last
+    assert.equal(resolveFocusTrapTarget(items, 'search', true, true), 'card-1');
+    // Interior elements allow normal browser tab traversal
+    assert.equal(resolveFocusTrapTarget(items, 'close', true, false), null);
+    assert.equal(resolveFocusTrapTarget(items, 'tab-all', true, true), null);
+    // Focus outside modal or null is pulled back inside
+    assert.equal(resolveFocusTrapTarget(items, 'outside', false, false), 'search');
+    assert.equal(resolveFocusTrapTarget(items, 'outside', false, true), 'card-1');
+    assert.equal(resolveFocusTrapTarget(items, null, false, false), 'search');
+    // Single focusable stays pinned
+    assert.equal(resolveFocusTrapTarget(['only'], 'only', true, false), 'only');
+    assert.equal(resolveFocusTrapTarget(['only'], 'only', true, true), 'only');
+    // Empty focusables fall back to dialog container
+    assert.equal(resolveFocusTrapTarget([], null, false, false), 'container');
+
+    const modalSrc = src('components/LabsHubModal.ts');
+    assert.ok(modalSrc.includes("if (e.key === 'Tab')"), 'handleKeydown must trap Tab key');
+    assert.ok(modalSrc.includes('resolveFocusTrapTarget('), 'handleKeydown must delegate to resolveFocusTrapTarget');
+    assert.ok(modalSrc.includes('this.windowEl.contains(active)'), 'Focus trap must check containment in .labs-hub-window');
+    assert.ok(modalSrc.includes('tabindex="-1"'), '.labs-hub-window must be programmatically focusable as fallback');
   });
 });
