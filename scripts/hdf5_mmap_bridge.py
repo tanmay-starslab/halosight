@@ -198,7 +198,7 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     Identify simulation code & CGS1 code_type_id from HDF5 metadata ONLY (zero data read).
     Returns `(sim_code_name, cgs1_code_type_id)`:
       0 = ArepoTng, 1 = Gadget4/SWIFT/Generic, 2 = GizmoFire, 3 = Simba,
-      4 = Eagle, 5 = AthenaPP, 6 = Ramses
+      4 = Eagle, 5 = AthenaPP, 6 = Ramses, 10 = Enzo
     """
     header = f["Header"].attrs if "Header" in f else {}
     h_keys = set(header.keys())
@@ -265,6 +265,8 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         return "Athena++", 5
     if "hydro" in f:
         return "RAMSES", 6
+    if any(k.startswith("Grid0000") for k in f.keys()):
+        return "Enzo", 10
 
     # Gadget-4 check
     if "PartType0" in f and (
@@ -1984,6 +1986,16 @@ def _find_amr_output(path: str) -> Optional[str]:
     return enzo_param(path)
 
 
+def _amr_code_type_from_yt_dataset(ds) -> int:
+    """Map a yt dataset's `dataset_type` to a CGS1 code_type_id (6=RAMSES, 10=Enzo, 5=Athena++)."""
+    dtype = str(getattr(ds, "dataset_type", "")).lower()
+    if dtype.startswith("ramses"):
+        return 6
+    if dtype.startswith("enzo"):
+        return 10
+    return 5
+
+
 def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
     """Open a native RAMSES or Enzo output with yt and return its leaf cells as CGS1."""
     try:
@@ -1992,7 +2004,7 @@ def load_amr_via_yt(path: str, **kwargs) -> tuple[dict, dict, None, dict]:
         raise RuntimeError("RAMSES/Enzo import requires yt (pip install yt)") from exc
     yt.set_log_level(40)
     ds = yt.load(path)
-    code_type = 6 if str(ds.dataset_type).lower().startswith("ramses") else 5
+    code_type = _amr_code_type_from_yt_dataset(ds)
     return amr_cells_from_yt(ds, code_type, **kwargs)
 
 
