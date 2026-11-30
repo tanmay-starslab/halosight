@@ -448,9 +448,26 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     if flag is not None:
         comoving = bool(_attr_float(flag, 1.0))
     else:
-        comoving = lookup("HubbleParam", "Omega0") is not None or "Cosmology" in f
-        if not comoving:
-            warnings.append("ComovingIntegrationOn not found and no cosmology, assuming physical units")
+        omega0_raw = lookup("Omega0")
+        omega_l_raw = lookup("OmegaLambda")
+        has_nonzero_omega = (
+            (omega0_raw is not None and _attr_float(omega0_raw, 0.0) > 0.0)
+            or (omega_l_raw is not None and _attr_float(omega_l_raw, 0.0) > 0.0)
+        )
+        has_cosmo_group = "Cosmology" in f
+        if has_cosmo_group or has_nonzero_omega or z > 0.0:
+            comoving = True
+            if not has_cosmo_group:
+                warnings.append(
+                    "ComovingIntegrationOn not found; assuming comoving units from header cosmology "
+                    "(set ComovingIntegrationOn=0 for isolated runs)"
+                )
+        else:
+            comoving = False
+            warnings.append(
+                "ComovingIntegrationOn not found and no positive Omega0/OmegaLambda or Cosmology group; "
+                "assuming physical units"
+            )
 
     return {
         "h": h, "z": z, "a": a, "comoving": comoving,
@@ -460,11 +477,16 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     }
 
 
-def _extract_cosmology_and_box(f, sim_code: str) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
+def _extract_cosmology_and_box(
+    f,
+    sim_code: str,
+    units: Optional[dict[str, Any]] = None,
+) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
     """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Cosmology."""
     header = f["Header"].attrs if "Header" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
-    units = _resolve_units_and_cosmology(f, sim_code)
+    if units is None:
+        units = _resolve_units_and_cosmology(f, sim_code)
     z, a, h = units["z"], units["a"], units["h"]
     # Non-comoving (isolated) runs are already physical: no a or 1/h scaling.
     a_s, h_s = (a, h) if units["comoving"] else (1.0, 1.0)
@@ -1342,9 +1364,11 @@ def load_parttype0_multifile(
     primary = shards[0]
     with _open_h5(primary) as f0:
         sim_code, code_type = detect_sim_code(f0, primary)
-        z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f0, sim_code)
-        header0 = f0["Header"].attrs if "Header" in f0 else {}
         units_info = _resolve_units_and_cosmology(f0, sim_code)
+        z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(
+            f0, sim_code, units=units_info
+        )
+        header0 = f0["Header"].attrs if "Header" in f0 else {}
         unit_len_cm = units_info["unit_len_cm"]
         unit_mass_g = units_info["unit_mass_g"]
         unit_vel_cms = units_info["unit_vel_cms"]

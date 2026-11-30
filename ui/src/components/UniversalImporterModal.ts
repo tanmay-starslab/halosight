@@ -877,10 +877,26 @@ export class UniversalImporterModal {
     this.mappingBodyEl.querySelectorAll<HTMLSelectElement>('[data-map-key]').forEach((sel) => {
       sel.addEventListener('change', () => {
         const key = sel.dataset.mapKey as keyof SchemaMapping;
+        const nextVal = sel.value ? sel.value : null;
         this.currentMapping = {
           ...this.currentMapping,
-          [key]: sel.value ? sel.value : null,
+          [key]: nextVal,
         };
+        if (
+          key === 'temperature' &&
+          nextVal &&
+          this.currentUnits &&
+          (this.currentUnits.preset === 'gadget4' || this.currentUnits.preset === 'swift')
+        ) {
+          const leaf = (nextVal.split('/').pop() ?? nextVal).toLowerCase();
+          if (leaf.includes('temperature')) {
+            this.currentUnits = { ...this.currentUnits, thermal_unit: 'kelvin' };
+            this.thermalUnitEl.value = 'kelvin';
+          } else if (leaf.includes('internalenerg')) {
+            this.currentUnits = { ...this.currentUnits, thermal_unit: 'code_unit' };
+            this.thermalUnitEl.value = 'code_unit';
+          }
+        }
         void this.runInspect(true);
       });
     });

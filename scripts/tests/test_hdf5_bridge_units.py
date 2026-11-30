@@ -133,6 +133,66 @@ def test_per_cell_hydrogen_fraction_from_gfm_metals():
         np.testing.assert_allclose(arr["temp_k"], T_TRUE, rtol=1e-3)
 
 
+def test_gadget2_comoving_fallback_zero_omega_is_physical_and_nonzero_warns():
+    # Issue #332 item 2: GADGET-2/3 headers always write HubbleParam & Omega0.
+    # Omega0 == 0 without ComovingIntegrationOn must be physical; Omega0 > 0 without the
+    # flag still defaults to comoving for TNG/AREPO compatibility, but must warn.
+    with tempfile.TemporaryDirectory() as d:
+        p_iso = os.path.join(d, "g2_iso.hdf5")
+        hdr_iso = {
+            "BoxSize": 100.0, "Redshift": 0.0, "Time": 0.25,
+            "HubbleParam": 0.7, "Omega0": 0.0, "OmegaLambda": 0.0,
+            "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1e5,
+        }
+        _write(p_iso, hdr_iso, pt0=_gas(coord=10.0))
+        with h5py.File(p_iso) as f:
+            u_iso = br._resolve_units_and_cosmology(f, "Gadget-2")
+            assert u_iso["comoving"] is False
+            assert any("ComovingIntegrationOn" in w for w in u_iso["warnings"])
+            _z, _a, _h, box_iso, _om, _ol = br._extract_cosmology_and_box(f, "Gadget-2", units=u_iso)
+        np.testing.assert_allclose(box_iso, 100.0, rtol=1e-9)
+
+        p_cosmo = os.path.join(d, "g2_cosmo.hdf5")
+        hdr_cosmo = {
+            "BoxSize": 100.0, "Redshift": 0.0, "Time": 1.0,
+            "HubbleParam": 0.7, "Omega0": 0.3,
+            "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1e5,
+        }
+        _write(p_cosmo, hdr_cosmo, pt0=_gas(coord=10.0))
+        with h5py.File(p_cosmo) as f:
+            u_cosmo = br._resolve_units_and_cosmology(f, "Gadget-2")
+            assert u_cosmo["comoving"] is True
+            assert any("ComovingIntegrationOn" in w for w in u_cosmo["warnings"])
+
+
+def test_resolve_units_and_cosmology_called_once_per_load():
+    # Issue #332 item 5: load_parttype0_multifile must not resolve units/cosmology twice.
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "once.hdf5")
+        hdr = {
+            "BoxSize": 100.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 0.7,
+            "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1e5,
+        }
+        _write(p, hdr, params={"ComovingIntegrationOn": 1}, pt0=_gas())
+        calls = 0
+        orig = br._resolve_units_and_cosmology
+
+        def counting_resolve(f, sim_code):
+            nonlocal calls
+            calls += 1
+            return orig(f, sim_code)
+
+        br._resolve_units_and_cosmology = counting_resolve
+        try:
+            _load(p)
+        finally:
+            br._resolve_units_and_cosmology = orig
+        assert calls == 1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
