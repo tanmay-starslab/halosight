@@ -94,7 +94,7 @@ pub struct Absorber {
     pub log_n: f64,
     /// Column-weighted line-of-sight velocity [km/s].
     pub v_los_kms: f64,
-    /// Column-weighted velocity dispersion [km/s].
+    /// Column-weighted spread of the bulk v_los only, no thermal part (not a b-value) [km/s].
     pub sigma_v_kms: f64,
     /// Column-weighted mean log10 T [K].
     pub log_t: f64,
@@ -167,14 +167,16 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
 
     let mut masked: Vec<bool> = col.iter().map(|&c| c <= 0.0).collect();
     let mut pieces: Vec<(usize, usize)> = Vec::new();
+    // Sort once, densest first; `retain` keeps the order, so each pass is O(n).
+    let mut free: Vec<usize> = (0..n).filter(|&i| !masked[i]).collect();
+    free.sort_unstable_by(|&a, &b| dens(b).total_cmp(&dens(a)));
     // Every pass masks at least the densest free cell, so n passes always suffice.
     for _ in 0..n {
-        let mut free: Vec<usize> = (0..n).filter(|&i| !masked[i]).collect();
+        free.retain(|&i| !masked[i]);
         let remaining: f64 = free.iter().map(|&i| col[i]).sum();
         if free.is_empty() || remaining < n_min {
             break;
         }
-        free.sort_unstable_by(|&a, &b| dens(b).total_cmp(&dens(a)));
         let target = cfg.frac * remaining;
         let mut acc = 0.0;
         let mut cutoff = dens(free[0]);
