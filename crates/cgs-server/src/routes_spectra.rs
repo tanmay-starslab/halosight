@@ -1422,6 +1422,8 @@ pub struct SpectrumQueryRequest {
     #[serde(default)]
     pub resolving_power: Option<f64>,
     #[serde(default)]
+    pub lsf: Option<cgs_core::cos_lsf::CosLsf>,
+    #[serde(default)]
     pub snr: Option<f64>,
     #[serde(default)]
     pub run_voigt_fit: Option<bool>,
@@ -1718,6 +1720,7 @@ pub(crate) async fn spectrum_get_handler(
     if let Some(r) = q.resolving_power {
         synth.resolving_power = Some(r);
     }
+    synth.lsf = q.lsf;
     if let Some(snr) = q.snr {
         synth.snr = Some(snr);
     }
