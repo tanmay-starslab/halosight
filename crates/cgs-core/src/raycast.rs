@@ -122,7 +122,8 @@ impl SpatialIndex {
 
     /// Clip the ray interval `[0, length_kpc]` to the loaded data support. Returns `None` when
     /// the ray misses the data, so path outside the cutout is never booked to its boundary cells.
-    pub fn clip_to_support(
+    /// `dir` must be unit length (the ray-sphere quadratic and `length_kpc` assume it).
+    fn clip_to_support(
         &self,
         origin: [f64; 3],
         dir: [f64; 3],
@@ -447,6 +448,7 @@ impl SpatialIndex {
                 total_nh_cm2: 0.0,
                 multi_messenger: MultiMessengerIntegrals {
                     has_bfield,
+                    path_length_kpc: spec.length_kpc.max(0.0),
                     ..Default::default()
                 },
                 elapsed_ms: 0.0,
