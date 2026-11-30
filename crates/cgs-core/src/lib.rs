@@ -90,6 +90,7 @@ pub mod stellar_wind;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
+pub mod tau_attribution;
 pub mod tap_archive;
 pub mod timeseries;
 pub mod transients;
