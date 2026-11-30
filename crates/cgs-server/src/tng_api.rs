@@ -3986,7 +3986,7 @@ async fn fetch_single_cutout_inner(
     }
 
     if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
-        let _ = state.cache.write_path_atomic(&meta_path, &meta_bytes);
+        crate::routes_hosted::atomic_write_disk_cache(&state.cache, &meta_path, meta_bytes.into()).await;
     }
 
     state.inc_disk_cache_miss();

@@ -1118,7 +1118,7 @@ pub(crate) async fn ray_cast_handler(
             return None;
         }
         let t_voigt = std::time::Instant::now();
-        let snr = req.synthesis.snr.unwrap_or(30.0);
+        let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
         let spectra = attach_kinematics(raw_spectra, snr);
         let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
@@ -1673,7 +1673,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             return None;
         }
         let t_voigt = std::time::Instant::now();
-        let snr = synthesis.snr.unwrap_or(30.0);
+        let snr = synthesis.sanitized().snr.unwrap_or(30.0);
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
         let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
         let kin_refs: Vec<SpectrumKinematics> =

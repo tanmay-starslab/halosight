@@ -353,6 +353,76 @@ impl Default for SynthesisConfig {
     }
 }
 
+/// Largest spectral grid a synthesis request may ask for. The LSF kernel can span
+/// half the grid, so the per-ion cost grows as n^2; 16k keeps a worst-case request
+/// to about a second while staying 4x above the GET endpoint's 4096 clamp.
+pub const MAX_SYNTHESIS_PIXELS: usize = 16_384;
+/// Widest velocity window a synthesis request may ask for [km/s].
+pub const MAX_SYNTHESIS_SPAN_KMS: f64 = 20_000.0;
+/// Most pixels per LSF sigma a synthesis grid may use. The direct-sum LSF kernel spans
+/// 8 sigma, so this caps it at 257 taps and keeps `convolve_lsf` O(n); 32 px/sigma is
+/// ~75 px per FWHM, far beyond Nyquist, so no physical resolution is lost.
+pub const MAX_LSF_PIXELS_PER_SIGMA: f64 = 32.0;
+/// Pixel cap when `run_voigt_fit` is on: the fitter evaluates the convolved model
+/// ~180 times per ion, so it gets the GET endpoint's 4096 limit.
+pub const MAX_FIT_PIXELS: usize = 4096;
+/// Upper bound on the tabulated COS kernel half-width [km/s]: 160.5 COS pixels of at most
+/// 2.64 km/s (G130M at its 1134 A table edge), i.e. <= 423 km/s, plus margin.
+pub const COS_LSF_HALF_WIDTH_KMS: f64 = 435.0;
+/// Most grid pixels the tabulated COS kernel may span on each side, so `CosLsf::convolve`
+/// stays O(n): 1024 px over 435 km/s is 0.42 km/s per pixel, ~35 px per COS FWHM.
+pub const MAX_COS_LSF_RADIUS: f64 = 1024.0;
+
+impl SynthesisConfig {
+    /// Bound user-supplied values so a request cannot exhaust memory or CPU:
+    /// pixel count, velocity window, b_turb and R are clamped to their documented
+    /// ranges and non-finite values fall back to defaults.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let span = self.v_max_kms - self.v_min_kms;
+        let window_ok = self.v_min_kms.is_finite()
+            && self.v_max_kms.is_finite()
+            && span > 0.0
+            && span <= MAX_SYNTHESIS_SPAN_KMS;
+        let (v_min_kms, v_max_kms) = if window_ok {
+            (self.v_min_kms, self.v_max_kms)
+        } else {
+            (d.v_min_kms, d.v_max_kms)
+        };
+        // R <= 10 already meant "no LSF" in the synthesis path; keep that.
+        let resolving_power = self
+            .resolving_power
+            .filter(|r| r.is_finite() && *r > 10.0)
+            .map(|r| r.clamp(300.0, 150_000.0));
+        let mut max_pix = if self.run_voigt_fit { MAX_FIT_PIXELS } else { MAX_SYNTHESIS_PIXELS };
+        if let Some(r) = resolving_power {
+            // Coarsen grids that oversample the LSF so its kernel stays bounded.
+            let sigma_kms = C_KMS / r / 2.354_820_045;
+            let n_lsf = 1.0 + (v_max_kms - v_min_kms) * MAX_LSF_PIXELS_PER_SIGMA / sigma_kms;
+            max_pix = max_pix.min(n_lsf as usize);
+        }
+        if self.lsf.is_some() {
+            let n_cos = 1.0 + (v_max_kms - v_min_kms) * MAX_COS_LSF_RADIUS / COS_LSF_HALF_WIDTH_KMS;
+            max_pix = max_pix.min(n_cos as usize);
+        }
+        Self {
+            v_min_kms,
+            v_max_kms,
+            num_pixels: self.num_pixels.min(max_pix).max(16),
+            b_turb_kms: if self.b_turb_kms.is_finite() {
+                self.b_turb_kms.clamp(0.0, 500.0)
+            } else {
+                d.b_turb_kms
+            },
+            resolving_power,
+            lsf: self.lsf,
+            snr: self.snr.filter(|s| s.is_finite()),
+            noise_seed: self.noise_seed,
+            run_voigt_fit: self.run_voigt_fit,
+        }
+    }
+}
+
 /// A single fitted Voigt absorption component.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtComponent {
@@ -415,8 +485,10 @@ fn synthesize_ion_spectrum_impl(
     cfg: &SynthesisConfig,
     use_batch_simd: bool,
 ) -> IonSpectrum {
+    // Every caller (HTTP, chat, live RPC) reaches this point, so bound the request here.
+    let cfg = &cfg.sanitized();
     let spec = ion.spec();
-    let n_pix = cfg.num_pixels.max(16);
+    let n_pix = cfg.num_pixels;
     let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
     let velocity_kms: Vec<f64> = (0..n_pix)
         .map(|i| cfg.v_min_kms + (i as f64) * dv)
@@ -935,6 +1007,94 @@ mod tests {
         let asym = a / (PI.sqrt() * u * u);
         let rel_err = ((h - asym) / asym).abs();
         assert!(rel_err < 1e-3, "Far-wing Lorentzian relative error {rel_err}");
+    }
+
+    #[test]
+    fn synthesis_config_is_bounded_before_allocation() {
+        let hostile = SynthesisConfig {
+            v_min_kms: 5.0,
+            v_max_kms: 5.0,
+            num_pixels: usize::MAX,
+            b_turb_kms: f64::NAN,
+            resolving_power: Some(11.0),
+            snr: Some(f64::INFINITY),
+            ..SynthesisConfig::default()
+        };
+        let s = hostile.sanitized();
+        // R = 300 over 1200 km/s at 32 px per LSF sigma (424 km/s): 1 + 1200 * 32 / 424.
+        assert_eq!(s.num_pixels, 91);
+        assert_eq!((s.v_min_kms, s.v_max_kms), (-600.0, 600.0));
+        assert_eq!(s.b_turb_kms, 5.0);
+        assert_eq!(s.resolving_power, Some(300.0));
+        assert_eq!(s.snr, None);
+
+        // Defaults pass through unchanged, and R <= 10 still disables the LSF.
+        let d = SynthesisConfig::default().sanitized();
+        assert_eq!(d.num_pixels, 601);
+        assert_eq!(d.resolving_power, Some(20_000.0));
+        let off = SynthesisConfig { resolving_power: Some(0.0), ..SynthesisConfig::default() };
+        assert_eq!(off.sanitized().resolving_power, None);
+
+        // The synthesis path itself never allocates more than the cap (LSF off to keep
+        // the debug-build test fast).
+        let no_lsf = SynthesisConfig { resolving_power: None, ..hostile };
+        let spec = synthesize_ion_spectrum(IonId::CIV, &[], &no_lsf);
+        assert_eq!(spec.velocity_kms.len(), MAX_SYNTHESIS_PIXELS);
+        assert!(spec.velocity_kms.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn synthesis_work_is_bounded_with_lsf_and_fit() {
+        // Direct-sum LSF taps per convolve_lsf call, mirroring its kernel radius.
+        fn lsf_taps(c: &SynthesisConfig) -> usize {
+            let n = c.num_pixels;
+            let Some(r) = c.resolving_power else { return n };
+            let dv = (c.v_max_kms - c.v_min_kms) / (n - 1) as f64;
+            let sigma_pix = C_KMS / r / 2.354_820_045 / dv;
+            let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, n / 2);
+            n * (2 * radius + 1)
+        }
+        let kernel = 2 * (4.0 * MAX_LSF_PIXELS_PER_SIGMA) as usize + 1;
+        // Review case: 16k px, R = 300, 3000 km/s window (was 0.5 s per LSF call, 69 s per fit).
+        for r in [300.0, 2_000.0, 20_000.0, 150_000.0] {
+            for span in [100.0, 3_000.0, MAX_SYNTHESIS_SPAN_KMS] {
+                for fit in [false, true] {
+                    let c = SynthesisConfig {
+                        v_min_kms: -span / 2.0,
+                        v_max_kms: span / 2.0,
+                        num_pixels: usize::MAX,
+                        resolving_power: Some(r),
+                        run_voigt_fit: fit,
+                        ..SynthesisConfig::default()
+                    }
+                    .sanitized();
+                    let cap = if fit { MAX_FIT_PIXELS } else { MAX_SYNTHESIS_PIXELS };
+                    assert!(c.num_pixels <= cap, "R={r} span={span} fit={fit}: {}", c.num_pixels);
+                    let taps = lsf_taps(&c);
+                    assert!(taps <= cap * kernel, "R={r} span={span} fit={fit}: {taps} taps");
+                }
+            }
+        }
+        // Tabulated COS kernel: same bound, measured on the real kernel at the coarsest
+        // COS pixel scale (lines below the table edge use the 1134 A column).
+        for cos in [crate::cos_lsf::CosLsf::CosG130mLp4, crate::cos_lsf::CosLsf::CosG160mLp4] {
+            for span in [100.0, 3_000.0, MAX_SYNTHESIS_SPAN_KMS] {
+                let c = SynthesisConfig {
+                    v_min_kms: -span / 2.0,
+                    v_max_kms: span / 2.0,
+                    num_pixels: usize::MAX,
+                    lsf: Some(cos),
+                    ..SynthesisConfig::default()
+                }
+                .sanitized();
+                let dv = (c.v_max_kms - c.v_min_kms) / (c.num_pixels - 1) as f64;
+                let k = cos.kernel(1032.0, dv, c.num_pixels).len();
+                assert!(k <= 2 * MAX_COS_LSF_RADIUS as usize + 1, "{cos:?} span={span}: {k} taps");
+            }
+        }
+        // Grids that resolve the LSF sensibly are untouched.
+        let hi_res = SynthesisConfig { num_pixels: 4_000, ..SynthesisConfig::default() };
+        assert_eq!(hi_res.sanitized().num_pixels, 4_000);
     }
 
     #[test]
