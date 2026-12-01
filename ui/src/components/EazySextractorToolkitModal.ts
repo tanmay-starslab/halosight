@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
@@ -1132,10 +1133,9 @@ export class EazySextractorToolkitModal {
 
     const copyBtn = this.bodyEl.querySelector('#ezs-copy-btn') as HTMLButtonElement;
     copyBtn.addEventListener('click', () => {
-      if (navigator.clipboard) {
-        void navigator.clipboard.writeText(content);
-      }
-      this.onNotify?.(`Copied ${activeMeta.filename}`);
+      void copyTextToClipboard(content).then((ok) => {
+        this.onNotify?.(ok ? `Copied ${activeMeta.filename}` : 'Copy unavailable');
+      });
     });
 
     const dlBtn = this.bodyEl.querySelector('#ezs-dl-btn') as HTMLButtonElement;

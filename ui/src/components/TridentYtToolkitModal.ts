@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -1218,8 +1219,9 @@ export class TridentYtToolkitModal {
     `;
 
     panel.querySelector('[data-act="copy-code"]')?.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(content);
-      this.opts.onNotify?.(`Copied ${filename}`);
+      void copyTextToClipboard(content).then((ok) => {
+        this.opts.onNotify?.(ok ? `Copied ${filename}` : 'Copy unavailable');
+      });
     });
     panel.querySelector('[data-act="dl-code"]')?.addEventListener('click', () => {
       downloadTextFile(filename, content);

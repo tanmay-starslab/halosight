@@ -5,8 +5,18 @@
  */
 
 declare module 'node:test' {
+  export interface MockTimers {
+    enable(options?: { apis?: Array<'setTimeout' | 'setInterval' | 'setImmediate' | 'Date'>; now?: number | Date }): void;
+    tick(milliseconds?: number): void;
+    reset(): void;
+  }
+  export interface MockTracker {
+    readonly timers: MockTimers;
+    reset(): void;
+  }
   export interface TestContext {
     readonly name: string;
+    readonly mock: MockTracker;
   }
   export type TestFn = (t: TestContext) => void | Promise<void>;
   export function describe(name: string, fn: () => void | Promise<void>): void;

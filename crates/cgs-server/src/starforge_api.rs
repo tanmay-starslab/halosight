@@ -173,7 +173,7 @@ mod tests {
     async fn test_starforge_http_endpoints_and_no_nan_inf() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w52b-starforge-test"),
+            crate::test_temp::unique_test_dir("cgs-w52b-starforge-test"),
         );
         let app = build_router(state);
 

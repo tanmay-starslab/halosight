@@ -383,7 +383,7 @@ mod tests {
     async fn test_igm_eor_all_four_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w43a-igm-eor-test"),
+            crate::test_temp::unique_test_dir("cgs-w43a-igm-eor-test"),
         );
         let app = build_router(state);
 

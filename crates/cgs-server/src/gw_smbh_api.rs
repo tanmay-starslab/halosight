@@ -223,7 +223,7 @@ mod tests {
     async fn test_gw_smbh_all_three_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w54b-gw-smbh-test"),
+            crate::test_temp::unique_test_dir("cgs-w54b-gw-smbh-test"),
         );
         let app = build_router(state);
 

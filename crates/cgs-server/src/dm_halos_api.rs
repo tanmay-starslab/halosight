@@ -337,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dm_halos_http_endpoints() {
-        let state = AppState::new("nonexistent-ui-dir", std::env::temp_dir().join("cgs-w45a-test"));
+        let state = AppState::new("nonexistent-ui-dir", crate::test_temp::unique_test_dir("cgs-w45a-test"));
         let app = build_router(state);
 
         // 1. Unified POST /api/dm-halos/analyze on FIRE-2 Cored Dwarf

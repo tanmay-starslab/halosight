@@ -297,11 +297,94 @@ pub struct ColossusToolkitResponse {
     pub elapsed_ms: f64,
 }
 
+/// Precomputed cosmology-only constants for Eisenstein & Hu (1998) transfer functions.
+#[derive(Debug, Clone, Copy)]
+struct Eh98Params {
+    f_b: f64,
+    f_c: f64,
+    theta_27_sq: f64,
+    // No-wiggle constants
+    s_nw: f64,
+    alpha_gamma: f64,
+    // Full BAO constants
+    inv_13_41_k_eq: f64,
+    s_bao: f64,
+    inv_k_silk: f64,
+    alpha_c: f64,
+    beta_c: f64,
+    alpha_b: f64,
+    beta_node: f64,
+    beta_b: f64,
+}
+
+impl Eh98Params {
+    fn new(omega_m: f64, omega_b: f64, h: f64) -> Self {
+        let omh2 = omega_m * h * h;
+        let obh2 = omega_b * h * h;
+        let f_b = (omega_b / omega_m).clamp(1e-4, 0.5);
+        let f_c = (1.0 - f_b).max(1e-4);
+        let theta_27 = T_CMB_K / 2.7;
+        let theta_27_sq = theta_27 * theta_27;
+        let theta_27_m4 = theta_27.powi(-4);
+
+        let s_nw = 44.5 * (9.83 / omh2).ln() / (1.0 + 10.0 * obh2.powf(0.75)).sqrt();
+        let alpha_gamma =
+            1.0 - 0.328 * (431.0 * omh2).ln() * f_b + 0.38 * (22.3 * omh2).ln() * f_b * f_b;
+
+        let z_eq = 2.50e4 * omh2 * theta_27_m4;
+        let k_eq = 7.46e-2 * omh2 * theta_27.powi(-2);
+
+        let b1 = 0.313 * omh2.powf(-0.419) * (1.0 + 0.607 * omh2.powf(0.674));
+        let b2 = 0.238 * omh2.powf(0.223);
+        let z_d = 1291.0 * omh2.powf(0.251) / (1.0 + 0.659 * omh2.powf(0.828))
+            * (1.0 + b1 * obh2.powf(b2));
+
+        let r_d = 31.5 * obh2 * theta_27_m4 * (1000.0 / z_d);
+        let r_eq = 31.5 * obh2 * theta_27_m4 * (1000.0 / z_eq);
+
+        let s_bao = (2.0 / (3.0 * k_eq))
+            * (6.0 / r_eq).sqrt()
+            * (((1.0 + r_d).sqrt() + (r_d + r_eq).sqrt()) / (1.0 + r_eq.sqrt())).ln();
+
+        let k_silk = 1.6 * obh2.powf(0.52) * omh2.powf(0.73) * (1.0 + (10.4 * omh2).powf(-0.95));
+
+        let a1 = (46.9 * omh2).powf(0.670) * (1.0 + (32.1 * omh2).powf(-0.532));
+        let a2 = (12.0 * omh2).powf(0.424) * (1.0 + (45.0 * omh2).powf(-0.582));
+        let alpha_c = a1.powf(-f_b) * a2.powf(-f_b.powi(3));
+
+        let bb1 = 0.944 / (1.0 + (458.0 * omh2).powf(-0.708));
+        let bb2 = (0.395 * omh2).powf(-0.0266);
+        let beta_c = 1.0 / (1.0 + bb1 * (f_c.powf(bb2) - 1.0));
+
+        let y = (1.0 + z_eq) / (1.0 + z_d);
+        let sqrt_1py = (1.0 + y).sqrt();
+        let g_y = y * (-6.0 * sqrt_1py + (2.0 + 3.0 * y) * ((sqrt_1py + 1.0) / (sqrt_1py - 1.0)).ln());
+        let alpha_b = 2.07 * k_eq * s_bao * (1.0 + r_d).powf(-0.75) * g_y;
+        let beta_node = 8.41 * omh2.powf(0.435);
+        let beta_b = 0.5 + f_b + (3.0 - 2.0 * f_b) * ((17.2 * omh2).powi(2) + 1.0).sqrt();
+
+        Self {
+            f_b,
+            f_c,
+            theta_27_sq,
+            s_nw,
+            alpha_gamma,
+            inv_13_41_k_eq: 1.0 / (13.41 * k_eq),
+            s_bao,
+            inv_k_silk: 1.0 / k_silk,
+            alpha_c,
+            beta_c,
+            alpha_b,
+            beta_node,
+            beta_b,
+        }
+    }
+}
+
 /// Internal validated flat-LambdaCDM cosmology parameters.
 #[derive(Debug, Clone)]
 struct Cosmo {
     omega_m: f64,
-    omega_b: f64,
     omega_lambda: f64,
     h: f64,
     sigma8: f64,
@@ -309,6 +392,12 @@ struct Cosmo {
     include_bao: bool,
     /// Precomputed normalization factor A_s so sigma(8 h^-1 Mpc, z=0) == sigma8.
     pk_norm: f64,
+    /// Precomputed cosmology-only EH98 transfer constants.
+    eh98: Eh98Params,
+    /// Precomputed quadrature wavenumber grid k_i in h Mpc^-1.
+    k_grid: [f64; K_INT_STEPS + 1],
+    /// Precomputed normalized quadrature weights `weight * k^3 * P(k, z=0) * dlnk`.
+    k3_pk_w: [f64; K_INT_STEPS + 1],
 }
 
 fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
@@ -378,19 +467,39 @@ fn validate_and_sanitize(req: &ColossusToolkitRequest) -> Result<ColossusToolkit
 
 impl Cosmo {
     fn new(req: &ColossusToolkitRequest) -> Self {
+        let eh98 = Eh98Params::new(req.omega_m, req.omega_b, req.h);
         let mut c = Self {
             omega_m: req.omega_m,
-            omega_b: req.omega_b,
             omega_lambda: (1.0 - req.omega_m).max(0.0),
             h: req.h,
             sigma8: req.sigma8,
             n_s: req.n_s,
             include_bao: req.include_bao,
             pk_norm: 1.0,
+            eh98,
+            k_grid: [0.0; K_INT_STEPS + 1],
+            k3_pk_w: [0.0; K_INT_STEPS + 1],
         };
+
+        let ln_k_min = K_INT_MIN.ln();
+        let ln_k_max = K_INT_MAX.ln();
+        let dlnk = (ln_k_max - ln_k_min) / (K_INT_STEPS as f64);
+
+        for i in 0..=K_INT_STEPS {
+            let lnk = ln_k_min + (i as f64) * dlnk;
+            let k = lnk.exp();
+            let pk_raw = c.pk_z0(k, c.include_bao);
+            let weight = if i == 0 || i == K_INT_STEPS { 0.5 } else { 1.0 };
+            c.k_grid[i] = k;
+            c.k3_pk_w[i] = weight * (k * k * k * pk_raw) * dlnk;
+        }
+
         let raw_s8 = c.sigma_r_z0(8.0);
         if raw_s8 > 0.0 && raw_s8.is_finite() {
             c.pk_norm = (c.sigma8 / raw_s8).powi(2);
+            for slot in &mut c.k3_pk_w {
+                *slot *= c.pk_norm;
+            }
         }
         c
     }
@@ -463,19 +572,12 @@ impl Cosmo {
 
     /// Eisenstein & Hu (1998) no-wiggle transfer function T_nw(k), k in h Mpc^-1.
     fn transfer_eh98_no_wiggle(&self, k_h_mpc: f64) -> f64 {
+        let p = &self.eh98;
         let k_mpc = k_h_mpc * self.h;
-        let omh2 = self.omega_m * self.h * self.h;
-        let obh2 = self.omega_b * self.h * self.h;
-        let f_b = (self.omega_b / self.omega_m).clamp(1e-4, 0.5);
-        let theta_27 = T_CMB_K / 2.7;
-
-        let s = 44.5 * (9.83 / omh2).ln() / (1.0 + 10.0 * obh2.powf(0.75)).sqrt();
-        let alpha_gamma =
-            1.0 - 0.328 * (431.0 * omh2).ln() * f_b + 0.38 * (22.3 * omh2).ln() * f_b * f_b;
         let gamma_eff = self.omega_m
             * self.h
-            * (alpha_gamma + (1.0 - alpha_gamma) / (1.0 + (0.43 * k_mpc * s).powi(4)));
-        let q = k_h_mpc * theta_27 * theta_27 / gamma_eff.max(1e-6);
+            * (p.alpha_gamma + (1.0 - p.alpha_gamma) / (1.0 + (0.43 * k_mpc * p.s_nw).powi(4)));
+        let q = k_h_mpc * p.theta_27_sq / gamma_eff.max(1e-6);
         let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
         let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
         (l0 / (l0 + c0 * q * q)).clamp(1e-12, 1.0)
@@ -483,38 +585,9 @@ impl Cosmo {
 
     /// Eisenstein & Hu (1998) full BAO-wiggle transfer function T(k), k in h Mpc^-1.
     fn transfer_eh98_bao(&self, k_h_mpc: f64) -> f64 {
+        let p = &self.eh98;
         let k_mpc = k_h_mpc * self.h;
-        let omh2 = self.omega_m * self.h * self.h;
-        let obh2 = self.omega_b * self.h * self.h;
-        let f_b = (self.omega_b / self.omega_m).clamp(1e-4, 0.5);
-        let f_c = (1.0 - f_b).max(1e-4);
-        let theta_27 = T_CMB_K / 2.7;
-
-        let z_eq = 2.50e4 * omh2 * theta_27.powi(-4);
-        let k_eq = 7.46e-2 * omh2 * theta_27.powi(-2);
-
-        let b1 = 0.313 * omh2.powf(-0.419) * (1.0 + 0.607 * omh2.powf(0.674));
-        let b2 = 0.238 * omh2.powf(0.223);
-        let z_d = 1291.0 * omh2.powf(0.251) / (1.0 + 0.659 * omh2.powf(0.828))
-            * (1.0 + b1 * obh2.powf(b2));
-
-        let r_d = 31.5 * obh2 * theta_27.powi(-4) * (1000.0 / z_d);
-        let r_eq = 31.5 * obh2 * theta_27.powi(-4) * (1000.0 / z_eq);
-
-        let s = (2.0 / (3.0 * k_eq))
-            * (6.0 / r_eq).sqrt()
-            * (((1.0 + r_d).sqrt() + (r_d + r_eq).sqrt()) / (1.0 + r_eq.sqrt())).ln();
-
-        let k_silk = 1.6 * obh2.powf(0.52) * omh2.powf(0.73) * (1.0 + (10.4 * omh2).powf(-0.95));
-        let q = k_mpc / (13.41 * k_eq);
-
-        let a1 = (46.9 * omh2).powf(0.670) * (1.0 + (32.1 * omh2).powf(-0.532));
-        let a2 = (12.0 * omh2).powf(0.424) * (1.0 + (45.0 * omh2).powf(-0.582));
-        let alpha_c = a1.powf(-f_b) * a2.powf(-f_b.powi(3));
-
-        let bb1 = 0.944 / (1.0 + (458.0 * omh2).powf(-0.708));
-        let bb2 = (0.395 * omh2).powf(-0.0266);
-        let beta_c = 1.0 / (1.0 + bb1 * (f_c.powf(bb2) - 1.0));
+        let q = k_mpc * p.inv_13_41_k_eq;
 
         let t0_tilde = |q_val: f64, a_c: f64, b_c: f64| -> f64 {
             let c_val = 14.2 / a_c + 386.0 / (1.0 + 69.9 * q_val.powf(1.08));
@@ -522,18 +595,13 @@ impl Cosmo {
             l_val / (l_val + c_val * q_val * q_val)
         };
 
-        let f_weight = 1.0 / (1.0 + (k_mpc * s / 5.4).powi(4));
-        let t_c = f_weight * t0_tilde(q, 1.0, beta_c) + (1.0 - f_weight) * t0_tilde(q, alpha_c, beta_c);
+        let ks = k_mpc * p.s_bao;
+        let f_weight = 1.0 / (1.0 + (ks / 5.4).powi(4));
+        let t_c =
+            f_weight * t0_tilde(q, 1.0, p.beta_c) + (1.0 - f_weight) * t0_tilde(q, p.alpha_c, p.beta_c);
 
-        let y = (1.0 + z_eq) / (1.0 + z_d);
-        let g_y = y * (-6.0 * (1.0 + y).sqrt()
-            + (2.0 + 3.0 * y) * (((1.0 + y).sqrt() + 1.0) / ((1.0 + y).sqrt() - 1.0)).ln());
-        let alpha_b = 2.07 * k_eq * s * (1.0 + r_d).powf(-0.75) * g_y;
-        let beta_node = 8.41 * omh2.powf(0.435);
-        let beta_b = 0.5 + f_b + (3.0 - 2.0 * f_b) * ((17.2 * omh2).powi(2) + 1.0).sqrt();
-
-        let ks = k_mpc * s;
-        let s_tilde = s / (1.0 + (beta_node / ks.max(1e-8)).powi(3)).cbrt();
+        let ks_safe = ks.max(1e-8);
+        let s_tilde = p.s_bao / (1.0 + (p.beta_node / ks_safe).powi(3)).cbrt();
         let ks_tilde = k_mpc * s_tilde;
         let j0 = if ks_tilde < 1e-4 {
             1.0 - ks_tilde * ks_tilde / 6.0
@@ -541,10 +609,11 @@ impl Cosmo {
             ks_tilde.sin() / ks_tilde
         };
         let t_b = (t0_tilde(q, 1.0, 1.0) / (1.0 + (ks / 5.2).powi(2))
-            + alpha_b / (1.0 + (beta_b / ks.max(1e-8)).powi(3)) * (-(k_mpc / k_silk).powf(1.4)).exp())
+            + p.alpha_b / (1.0 + (p.beta_b / ks_safe).powi(3))
+                * (-(k_mpc * p.inv_k_silk).powf(1.4)).exp())
             * j0;
 
-        (f_b * t_b + f_c * t_c).abs().clamp(1e-12, 1.0)
+        (p.f_b * t_b + p.f_c * t_c).abs().clamp(1e-12, 1.0)
     }
 
     /// Linear matter power spectrum P(k, z=0) in (h^-1 Mpc)^3.
@@ -569,19 +638,10 @@ impl Cosmo {
 
     /// RMS matter variance sigma(R, z=0) for Lagrangian radius R in h^-1 Mpc.
     fn sigma_r_z0(&self, r_mpc_h: f64) -> f64 {
-        let ln_k_min = K_INT_MIN.ln();
-        let ln_k_max = K_INT_MAX.ln();
-        let dlnk = (ln_k_max - ln_k_min) / (K_INT_STEPS as f64);
-
         let mut integral = 0.0;
         for i in 0..=K_INT_STEPS {
-            let lnk = ln_k_min + (i as f64) * dlnk;
-            let k = lnk.exp();
-            let w = Self::tophat_window(k * r_mpc_h);
-            let pk = self.pk_z0(k, self.include_bao);
-            let integrand = k * k * k * pk * w * w;
-            let weight = if i == 0 || i == K_INT_STEPS { 0.5 } else { 1.0 };
-            integral += weight * integrand * dlnk;
+            let w = Self::tophat_window(self.k_grid[i] * r_mpc_h);
+            integral += self.k3_pk_w[i] * w * w;
         }
         (integral / (2.0 * PI * PI)).max(1e-30).sqrt()
     }
@@ -1759,5 +1819,37 @@ mod tests {
             c_cluster_z15 < 5.0,
             "z=15 cluster c200c should be < 5.0, got {c_cluster_z15}"
         );
+    }
+
+    #[test]
+    fn precomputed_sigma_r_z0_matches_direct_quadrature_within_1e12() {
+        for include_bao in [true, false] {
+            let req = ColossusToolkitRequest {
+                include_bao,
+                ..ColossusToolkitRequest::default()
+            };
+            let cosmo = Cosmo::new(&req);
+            let ln_k_min = K_INT_MIN.ln();
+            let ln_k_max = K_INT_MAX.ln();
+            let dlnk = (ln_k_max - ln_k_min) / (K_INT_STEPS as f64);
+
+            for &r in &[0.05, 0.5, 2.5, 8.0, 25.0] {
+                let fast = cosmo.sigma_r_z0(r);
+                let mut integral = 0.0;
+                for i in 0..=K_INT_STEPS {
+                    let k = (ln_k_min + (i as f64) * dlnk).exp();
+                    let w = Cosmo::tophat_window(k * r);
+                    let pk = cosmo.pk_z0(k, include_bao);
+                    let weight = if i == 0 || i == K_INT_STEPS { 0.5 } else { 1.0 };
+                    integral += weight * k * k * k * pk * w * w * dlnk;
+                }
+                let direct = (integral / (2.0 * PI * PI)).max(1e-30).sqrt();
+                let rel_err = (fast - direct).abs() / direct.abs().max(1e-30);
+                assert!(
+                    rel_err <= 1e-12,
+                    "sigma_r_z0 parity mismatch (bao={include_bao}, r={r}): fast={fast}, direct={direct}, rel_err={rel_err}"
+                );
+            }
+        }
     }
 }
