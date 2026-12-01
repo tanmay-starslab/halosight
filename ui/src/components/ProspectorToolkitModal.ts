@@ -3,6 +3,7 @@ import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
+import { safeFixed, safeSciThreshold } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
@@ -822,7 +823,7 @@ export class ProspectorToolkitModal {
     } else if (this.errorMsg) {
       this.statusEl.textContent = `Error: ${this.errorMsg}`;
     } else if (this.result) {
-      this.statusEl.textContent = `Ready (${this.result.photometry.length} bands, z = ${this.result.derived.redshift.toFixed(2)})`;
+      this.statusEl.textContent = `Ready (${this.result.photometry.length} bands, z = ${safeFixed(this.result.derived?.redshift, 2)})`;
     }
   }
 
@@ -834,23 +835,23 @@ export class ProspectorToolkitModal {
       this.kpiStripEl.innerHTML = `
         <div class="prospector-kpi">
           <span class="prospector-kpi-label">log<sub>10</sub>(M<sub>*</sub> / M<sub>&#9737;</sub>)</span>
-          <span class="prospector-kpi-value">${d.log_mass_msun.toFixed(2)}</span>
+          <span class="prospector-kpi-value">${safeFixed(d?.log_mass_msun, 2)}</span>
         </div>
         <div class="prospector-kpi">
           <span class="prospector-kpi-label">SFR<sub>100</sub> (M<sub>&#9737;</sub> yr<sup>&minus;1</sup>)</span>
-          <span class="prospector-kpi-value">${d.sfr_100myr_msun_yr < 0.01 ? d.sfr_100myr_msun_yr.toExponential(1) : d.sfr_100myr_msun_yr.toFixed(2)}</span>
+          <span class="prospector-kpi-value">${safeSciThreshold(d?.sfr_100myr_msun_yr, 0.01, 1, 2)}</span>
         </div>
         <div class="prospector-kpi">
           <span class="prospector-kpi-label">A<sub>V</sub> (mag)</span>
-          <span class="prospector-kpi-value">${d.av_mag.toFixed(2)}</span>
+          <span class="prospector-kpi-value">${safeFixed(d?.av_mag, 2)}</span>
         </div>
         <div class="prospector-kpi">
           <span class="prospector-kpi-label">Mass-Weighted Age</span>
-          <span class="prospector-kpi-value">${d.mass_weighted_age_gyr.toFixed(2)} Gyr</span>
+          <span class="prospector-kpi-value">${safeFixed(d?.mass_weighted_age_gyr, 2)} Gyr</span>
         </div>
         <div class="prospector-kpi">
           <span class="prospector-kpi-label">&chi;<sup>2</sup><sub>&nu;</sub></span>
-          <span class="prospector-kpi-value">${d.reduced_chi2.toFixed(2)}</span>
+          <span class="prospector-kpi-value">${safeFixed(d?.reduced_chi2, 2)}</span>
         </div>
       `;
     }
@@ -861,9 +862,9 @@ export class ProspectorToolkitModal {
           (p) => `
           <tr>
             <td>${formatParamLabelHtml(p.name)}</td>
-            <td class="num">${p.p50.toFixed(3)}</td>
-            <td class="num">[${p.p16.toFixed(3)}, ${p.p84.toFixed(3)}]</td>
-            <td class="num">&plusmn;${p.sigma.toFixed(3)}</td>
+            <td class="num">${safeFixed(p.p50, 3)}</td>
+            <td class="num">[${safeFixed(p.p16, 3)}, ${safeFixed(p.p84, 3)}]</td>
+            <td class="num">&plusmn;${safeFixed(p.sigma, 3)}</td>
           </tr>
         `,
         )
@@ -890,10 +891,10 @@ export class ProspectorToolkitModal {
           <tr>
             <td>${escapeHtml(b.survey)}</td>
             <td>${escapeHtml(b.band_name)}</td>
-            <td class="num">${b.lambda_eff_um.toFixed(3)} &mu;m</td>
-            <td class="num">${b.model_ab_mag.toFixed(2)}</td>
-            <td class="num">${b.model_flux_ujy < 0.1 ? b.model_flux_ujy.toExponential(2) : b.model_flux_ujy.toFixed(2)}</td>
-            <td class="num">${b.is_observed === false ? '&mdash;' : `${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}&sigma;`}</td>
+            <td class="num">${safeFixed(b.lambda_eff_um, 3)} &mu;m</td>
+            <td class="num">${safeFixed(b.model_ab_mag, 2)}</td>
+            <td class="num">${safeSciThreshold(b.model_flux_ujy, 0.1, 2, 2)}</td>
+            <td class="num">${b.is_observed === false || !Number.isFinite(b.residual_sigma) ? '&mdash;' : `${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}&sigma;`}</td>
           </tr>
         `,
         )
