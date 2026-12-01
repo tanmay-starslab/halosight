@@ -10,6 +10,7 @@ import {
   MAP_2D_FIELDS,
   mapStoreFieldTo2DField,
   projectRayTo2DMap,
+  resolveBackendMapIdentity,
 } from '../fitsWorkspaceSync';
 
 test('Live2DSyncController starts synced to 3D with XY projection and tracks store field updates', () => {
@@ -112,30 +113,73 @@ test('buildLive2DMapRequest & mapStoreFieldTo2DField map 3D fields to backend /a
   assert.equal(colReq.method, 'column');
   assert.equal(colReq.view, 'xy');
   assert.equal(colReq.scale, 'CGM');
+  assert.equal(colReq.demo_scale, 'cgm');
 
   const velReq = buildLive2DMapRequest('vel_los', 'xz', 'ICM');
   assert.equal(velReq.field, 'vel_los');
   assert.equal(velReq.method, 'weighted');
   assert.equal(velReq.view, 'xz');
   assert.equal(velReq.scale, 'ICM');
+  assert.equal(velReq.demo_scale, 'icm');
+
+  // Local HDF5 snapshots omit demo_scale so the backend renders the loaded snapshot
+  const localReq = buildLive2DMapRequest('OVI', 'xy', 'CGM', 256, 2.0, true);
+  assert.equal(localReq.demo_scale, undefined);
 
   assert.ok(MAP_2D_FIELDS.length >= 10, 'expanded 2D Maps field catalog must cover backend fields');
   assert.equal(formatMapUnitUnicode('log10(cm^-2)'), 'log₁₀(cm⁻²)');
 });
 
-test('projectRayTo2DMap projects 3D sightline impact parameter cleanly across xy, xz, yz', () => {
+test('resolveBackendMapIdentity prevents mislabeling demo or stale snapshots as catalog objects', () => {
+  const catalogObj = { id: 'tng50_0', name: 'TNG50-1 Halo 0' };
+  const demoId = resolveBackendMapIdentity(catalogObj, 'demo-cgm-halo', false);
+  assert.equal(demoId.dataSource, 'backend-demo');
+  assert.equal(demoId.displayObjectName, 'demo-cgm-halo (Demo)');
+
+  const exactId = resolveBackendMapIdentity(catalogObj, 'TNG50-1 Halo 0', false);
+  assert.equal(exactId.dataSource, 'live-backend');
+  assert.equal(exactId.displayObjectName, 'TNG50-1 Halo 0');
+
+  const localId = resolveBackendMapIdentity(
+    { id: 'native-0', name: 'Local HDF5', hdf5Path: '/data/snap_099.hdf5' },
+    'snap_099.hdf5',
+    true,
+  );
+  assert.equal(localId.dataSource, 'live-backend');
+  assert.equal(localId.displayObjectName, 'snap_099.hdf5');
+});
+
+test('projectRayTo2DMap projects the orthogonal ray impact vector and normalizes by map half-extent', () => {
+  // At azimuth=0°, inclination=60°, ray direction is in the XY plane so the orthogonal
+  // impact vector from api/client.ts lies purely along +Z: (0, 0, b).
   const xy = projectRayTo2DMap({ impactB: 0.5, azimuthDeg: 0, inclinationDeg: 60 }, 'xy');
-  assert.ok(Math.abs(xy.nx - 0.5) < 1e-6);
+  assert.ok(Math.abs(xy.nx) < 1e-6);
   assert.ok(Math.abs(xy.ny) < 1e-6);
   assert.equal(xy.bNorm, 0.5);
+  assert.equal(xy.inBounds, true);
 
-  const xz = projectRayTo2DMap({ impactB: 0.6, azimuthDeg: 90, inclinationDeg: 90 }, 'xz');
+  const xz = projectRayTo2DMap({ impactB: 0.5, azimuthDeg: 0, inclinationDeg: 60 }, 'xz');
   assert.ok(Math.abs(xz.nx) < 1e-6);
-  assert.ok(Math.abs(xz.ny - 0.6) < 1e-6);
+  assert.ok(Math.abs(xz.ny - 0.5) < 1e-6);
+  assert.equal(xz.inBounds, true);
 
-  const yz = projectRayTo2DMap({ impactB: 2.5, azimuthDeg: 90, inclinationDeg: 0 }, 'yz');
-  assert.equal(yz.bNorm, 0.95);
-  assert.ok(Math.abs(yz.nx - 0.95) < 1e-6);
+  // At azimuth=90°, inclination=90°, ray is along +Z so orthogonal impact vector is (-b, 0, 0)
+  const xy90 = projectRayTo2DMap({ impactB: 0.6, azimuthDeg: 90, inclinationDeg: 90 }, 'xy');
+  assert.ok(Math.abs(xy90.nx - -0.6) < 1e-6);
+  assert.ok(Math.abs(xy90.ny) < 1e-6);
+  assert.equal(xy90.inBounds, true);
+
+  // ICM cluster box half-extent (4000 kpc) larger than map half-extent (1000 kpc):
+  // impactB=0.5 -> bKpc=2000 -> bNorm=2.0 -> off-map (inBounds=false, not clamped inside map)
+  const offMap = projectRayTo2DMap(
+    { impactB: 0.5, azimuthDeg: 90, inclinationDeg: 90 },
+    'xy',
+    4000,
+    1000,
+  );
+  assert.ok(Math.abs(offMap.bNorm - 2.0) < 1e-6);
+  assert.ok(Math.abs(offMap.nx - -2.0) < 1e-6);
+  assert.equal(offMap.inBounds, false);
 });
 
 test('FitsWorkspace wires enablePvSlit: true, pvPanelEl, backend /api/maps/render, and AbortController cleanup', () => {

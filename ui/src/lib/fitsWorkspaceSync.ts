@@ -134,8 +134,10 @@ export function buildLive2DMapRequest(
   scale?: ScaleId,
   nPix = 256,
   widthRvir = 2.0,
+  isLocalSnapshot = false,
 ): MapRenderBody {
   const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
+  const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
   return {
     field: meta.id,
     method: meta.extensive ? 'column' : 'weighted',
@@ -144,43 +146,119 @@ export function buildLive2DMapRequest(
     width_rvir: Math.min(20, Math.max(0.05, widthRvir)),
     n_pix: Math.min(512, Math.max(32, Math.round(nPix))),
     ...(scale ? { scale } : {}),
+    ...(demoScale ? { demo_scale: demoScale } : {}),
   };
 }
 
+export interface BackendMapIdentity {
+  displayObjectName: string;
+  dataSource: 'live-backend' | 'backend-demo';
+  snapshotName: string | null;
+}
+
 /**
- * Project the active 3D sightline geometry onto the active 2D projection plane.
- * Returns normalized coordinates `(nx, ny)` in `[-1, 1]` relative to map half-extent.
+ * Resolve truthful object labeling and data-source provenance for a `/api/maps/render` response.
+ * Prevents a built-in CGM/ICM demo snapshot (or a previously loaded local HDF5 snapshot) from
+ * being mislabeled as an unrelated catalog galaxy.
+ */
+export function resolveBackendMapIdentity(
+  obj: { id: string; name: string; hdf5Path?: string },
+  respSnapshotName: string | undefined,
+  isLocalSnapshot: boolean,
+): BackendMapIdentity {
+  const snapName = typeof respSnapshotName === 'string' && respSnapshotName.trim().length > 0
+    ? respSnapshotName.trim()
+    : null;
+  if (isLocalSnapshot) {
+    return {
+      displayObjectName: snapName ?? obj.name,
+      dataSource: 'live-backend',
+      snapshotName: snapName,
+    };
+  }
+  const normSnap = snapName?.toLowerCase() ?? '';
+  const matchesObj =
+    normSnap.length > 0 &&
+    (normSnap === obj.name.trim().toLowerCase() || normSnap === obj.id.trim().toLowerCase());
+  if (matchesObj) {
+    return {
+      displayObjectName: obj.name,
+      dataSource: 'live-backend',
+      snapshotName: snapName,
+    };
+  }
+  return {
+    displayObjectName: snapName ? `${snapName} (Demo)` : `${obj.name} (Backend Demo)`,
+    dataSource: 'backend-demo',
+    snapshotName: snapName,
+  };
+}
+
+export interface ProjectedRay2D {
+  /** Normalized horizontal coordinate relative to map half-extent (may exceed [-1, 1] if off-map). */
+  nx: number;
+  /** Normalized vertical coordinate relative to map half-extent (may exceed [-1, 1] if off-map). */
+  ny: number;
+  /** Normalized impact-parameter ring radius (`bKpc / mapHalfExtentKpc`). */
+  bNorm: number;
+  /** True when `(nx, ny)` falls within `[-1, 1] x [-1, 1]` of the rendered map. */
+  inBounds: boolean;
+}
+
+/**
+ * Project the active 3D sightline's orthogonal impact point onto the active 2D projection plane.
+ * Uses the exact same ray direction and orthogonal impact vector `(px, py, pz)` as `api/client.ts`,
+ * scaled by physical `bKpc = impactB * objectHalfBoxKpc` and normalized by `mapHalfExtentKpc`.
  */
 export function projectRayTo2DMap(
   ray: RayGeometry,
   axis: Map2DAxisId,
-): { nx: number; ny: number; bNorm: number } {
-  const bNorm = Math.max(0, Math.min(0.95, Number.isFinite(ray.impactB) ? ray.impactB : 0));
-  const az = ((Number.isFinite(ray.azimuthDeg) ? ray.azimuthDeg : 0) * Math.PI) / 180;
-  const inc = ((Number.isFinite(ray.inclinationDeg) ? ray.inclinationDeg : 60) * Math.PI) / 180;
+  objectHalfBoxKpc?: number,
+  mapHalfExtentKpc?: number,
+): ProjectedRay2D {
+  const impactFrac = Math.max(0, Math.min(0.95, Number.isFinite(ray.impactB) ? ray.impactB : 0));
+  const phi = ((Number.isFinite(ray.azimuthDeg) ? ray.azimuthDeg : 0) * Math.PI) / 180;
+  const theta = ((Number.isFinite(ray.inclinationDeg) ? ray.inclinationDeg : 60) * Math.PI) / 180;
 
-  if (axis === 'xy') {
-    return {
-      nx: bNorm * Math.cos(az),
-      ny: bNorm * Math.sin(az),
-      bNorm,
-    };
-  }
-  if (axis === 'xz') {
-    return {
-      nx: bNorm * Math.cos(az),
-      ny: bNorm * Math.sin(az) * Math.sin(inc),
-      bNorm,
-    };
-  }
-  return {
-    nx: bNorm * Math.sin(az) * Math.cos(inc),
-    ny: bNorm * Math.sin(az) * Math.sin(inc),
-    bNorm,
-  };
+  const dx = Math.sin(theta) * Math.cos(phi);
+  const dy = Math.cos(theta);
+  const dz = Math.sin(theta) * Math.sin(phi);
+
+  const rx = Math.abs(dy) > 0.9 ? 1 : 0;
+  const ry = Math.abs(dy) > 0.9 ? 0 : 1;
+  const rz = 0;
+
+  let px = dy * rz - dz * ry;
+  let py = dz * rx - dx * rz;
+  let pz = dx * ry - dy * rx;
+  const plen = Math.hypot(px, py, pz) || 1;
+  px /= plen;
+  py /= plen;
+  pz /= plen;
+
+  const extentRatio =
+    objectHalfBoxKpc !== undefined &&
+    mapHalfExtentKpc !== undefined &&
+    Number.isFinite(objectHalfBoxKpc) &&
+    objectHalfBoxKpc > 0 &&
+    Number.isFinite(mapHalfExtentKpc) &&
+    mapHalfExtentKpc > 0
+      ? objectHalfBoxKpc / mapHalfExtentKpc
+      : 1;
+  const bNorm = impactFrac * extentRatio;
+
+  const bx = px * bNorm;
+  const by = py * bNorm;
+  const bz = pz * bNorm;
+
+  const nx = axis === 'yz' ? by : bx;
+  const ny = axis === 'xy' ? by : bz;
+  const inBounds = Math.abs(nx) <= 1 && Math.abs(ny) <= 1;
+
+  return { nx, ny, bNorm, inBounds };
 }
 
-export type Map2DDataSource = 'live-backend' | 'procedural-fallback' | 'local-fits';
+export type Map2DDataSource = 'live-backend' | 'backend-demo' | 'procedural-fallback' | 'local-fits';
 
 export interface Live2DSyncSnapshot {
   syncWith3D: boolean;

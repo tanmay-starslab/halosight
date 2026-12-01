@@ -19,6 +19,7 @@ import {
   MAP_2D_FIELD_BY_ID,
   MAP_2D_FIELDS,
   projectRayTo2DMap,
+  resolveBackendMapIdentity,
   type Map2DAxisId,
   type Map2DFieldId,
 } from '../lib/fitsWorkspaceSync';
@@ -378,6 +379,9 @@ export class FitsWorkspace {
   private fetchAbort: AbortController | null = null;
   private fetchGen = 0;
   private loading = false;
+  private needsRefresh = true;
+  private rafId: number | null = null;
+  private destroyed = false;
 
   constructor(opts: FitsWorkspaceOptions = {}) {
     ensureFitsWorkspaceStyles();
@@ -401,7 +405,6 @@ export class FitsWorkspace {
 
     this.render();
     this.syncToolbarUi();
-    this.refreshFromActiveObject();
 
     this.unsubStore = store.subscribe((st, changed) => {
       if (this.syncCtrl.isLiveSynced()) {
@@ -417,12 +420,15 @@ export class FitsWorkspace {
           needsFetch = true;
         }
         if (needsFetch) {
-          this.refreshFromActiveObject();
+          if (this.active) {
+            this.refreshFromActiveObject();
+          } else {
+            this.needsRefresh = true;
+          }
           return;
         }
         if (changed.has('ray') && this.active) {
           this.redrawCanvas();
-          return;
         }
       }
 
@@ -623,13 +629,33 @@ export class FitsWorkspace {
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
-      if (this.syncCtrl.isLiveSynced()) {
+      if (
+        (this.syncCtrl.isLiveSynced() && (this.needsRefresh || !this.currentMap)) ||
+        (!this.currentMap && !this.loadedFits)
+      ) {
         this.refreshFromActiveObject();
       }
-      requestAnimationFrame(() => {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+      }
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        if (this.destroyed || !this.active) return;
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
       });
+    } else {
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      if (this.loading) {
+        this.fetchAbort?.abort();
+        this.fetchAbort = null;
+        ++this.fetchGen;
+        this.setLoading(false);
+        this.needsRefresh = true;
+      }
     }
   }
 
@@ -713,7 +739,9 @@ export class FitsWorkspace {
       }
       this.fetchAbort?.abort();
       this.fetchAbort = null;
+      ++this.fetchGen;
       this.setLoading(false);
+      this.needsRefresh = false;
       this.loadedFits = parsed;
       this.syncCtrl.onFitsLoaded(file.name);
       this.syncToolbarUi();
@@ -773,6 +801,7 @@ export class FitsWorkspace {
 
   private refreshFromActiveObject(): void {
     if (this.loadedFits) return;
+    this.needsRefresh = false;
     const st = store.get();
     const obj = st.activeObject;
     const snap = this.syncCtrl.getSnapshot();
@@ -796,7 +825,9 @@ export class FitsWorkspace {
     this.fetchAbort = ctrl;
     this.setLoading(true);
 
-    const reqBody = buildLive2DMapRequest(field, axis, obj.scale, 256, 2.0);
+    const isLocalSnapshot =
+      st.engineMode === 'rust-local' || Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const reqBody = buildLive2DMapRequest(field, axis, obj.scale, 256, 2.0, isLocalSnapshot);
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
 
     void fetch(`${API_BASE}/api/maps/render`, {
@@ -815,7 +846,16 @@ export class FitsWorkspace {
         if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
         const w = Number(resp.width);
         const h = Number(resp.height);
-        if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0 || !Array.isArray(resp.values)) {
+        if (
+          !Number.isInteger(w) ||
+          !Number.isInteger(h) ||
+          w <= 0 ||
+          h <= 0 ||
+          w > 4096 ||
+          h > 4096 ||
+          !Array.isArray(resp.values) ||
+          resp.values.length < w * h
+        ) {
           throw new Error('Invalid backend 2D map payload');
         }
         const halfExtent =
@@ -823,15 +863,16 @@ export class FitsWorkspace {
             ? (resp.half_extent_kpc as number)
             : Math.max(10, obj.boxSize * 0.5);
         const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
+        const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
 
-        this.syncCtrl.setDataSource('live-backend');
+        this.syncCtrl.setDataSource(identity.dataSource);
         this.currentMap = {
           width: w,
           height: h,
           values: resp.values,
           yUp: true,
           unit: unitLabel,
-          label: `${obj.name} | ${meta.label} (${axis.toUpperCase()})`,
+          label: `${identity.displayObjectName} | ${meta.label} (${axis.toUpperCase()})`,
           halfExtentKpc: halfExtent,
           redshift: obj.redshift,
           diverging: meta.signed,
@@ -864,13 +905,15 @@ export class FitsWorkspace {
   private updateHeaderMeta(): void {
     if (!this.currentMap) return;
     const snap = this.syncCtrl.getSnapshot();
-    this.titleEl.innerHTML = escapeHtml(this.currentMap.label);
+    this.titleEl.textContent = this.currentMap.label;
     const sourceBadge =
       snap.dataSource === 'local-fits'
         ? `FITS: ${snap.loadedFitsPath ?? 'local'}`
         : snap.dataSource === 'live-backend'
           ? 'Live Backend Projection'
-          : 'Procedural Projection';
+          : snap.dataSource === 'backend-demo'
+            ? 'Backend Demo Projection'
+            : 'Procedural Projection';
     const metaParts = [
       sourceBadge,
       `${this.currentMap.width} x ${this.currentMap.height}`,
@@ -905,10 +948,13 @@ export class FitsWorkspace {
     ctx: CanvasRenderingContext2D,
     mapRect: { x: number; y: number; w: number; h: number },
   ): void {
-    if (!this.syncCtrl.isLiveSynced()) return;
+    if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
     const st = store.get();
     const axis = this.syncCtrl.getSnapshot().axis;
-    const proj = projectRayTo2DMap(st.ray, axis);
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const objectHalfBoxKpc = bounds.halfBox * bounds.toKpc;
+    const mapHalfExtentKpc = this.currentMap.halfExtentKpc;
+    const proj = projectRayTo2DMap(st.ray, axis, objectHalfBoxKpc, mapHalfExtentKpc);
 
     const cx = mapRect.x + mapRect.w * 0.5;
     const cy = mapRect.y + mapRect.h * 0.5;
@@ -956,40 +1002,45 @@ export class FitsWorkspace {
     ctx.lineTo(cx, cy + 4);
     ctx.stroke();
 
-    // High-contrast sightline crosshair reticle
-    ctx.strokeStyle = 'rgba(6, 9, 17, 0.85)';
-    ctx.lineWidth = 3.2;
-    ctx.beginPath();
-    ctx.arc(rx, ry, 6.5, 0, Math.PI * 2);
-    ctx.stroke();
+    // High-contrast sightline crosshair reticle (only when piercing point is within map bounds)
+    if (proj.inBounds) {
+      ctx.strokeStyle = 'rgba(6, 9, 17, 0.85)';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 6.5, 0, Math.PI * 2);
+      ctx.stroke();
 
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(rx, ry, 6.5, 0, Math.PI * 2);
-    ctx.moveTo(rx - 11, ry);
-    ctx.lineTo(rx - 3.5, ry);
-    ctx.moveTo(rx + 3.5, ry);
-    ctx.lineTo(rx + 11, ry);
-    ctx.moveTo(rx, ry - 11);
-    ctx.lineTo(rx, ry - 3.5);
-    ctx.moveTo(rx, ry + 3.5);
-    ctx.lineTo(rx, ry + 11);
-    ctx.stroke();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 6.5, 0, Math.PI * 2);
+      ctx.moveTo(rx - 11, ry);
+      ctx.lineTo(rx - 3.5, ry);
+      ctx.moveTo(rx + 3.5, ry);
+      ctx.lineTo(rx + 11, ry);
+      ctx.moveTo(rx, ry - 11);
+      ctx.lineTo(rx, ry - 3.5);
+      ctx.moveTo(rx, ry + 3.5);
+      ctx.lineTo(rx, ry + 11);
+      ctx.stroke();
+    }
 
     // Compact physical impact-parameter tag
-    const bounds = getPhysicalRayBounds(st.activeObject);
     const bPhys = st.ray.impactB * bounds.halfBox;
-    const tag = `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
+    const tag = proj.inBounds
+      ? `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`
+      : `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)} (off-map)`;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
     const textW = ctx.measureText(tag).width;
     const padX = 6;
     const boxW = textW + padX * 2;
     const boxH = 18;
-    let tx = rx + 12;
-    let ty = ry - 22;
+    let tx = proj.inBounds ? rx + 12 : mapRect.x + 8;
+    let ty = proj.inBounds ? ry - 22 : mapRect.y + 8;
     if (tx + boxW > mapRect.x + mapRect.w - 6) tx = rx - boxW - 12;
-    if (ty < mapRect.y + 6) ty = ry + 10;
+    if (tx < mapRect.x + 6) tx = mapRect.x + 6;
+    if (ty < mapRect.y + 6) ty = proj.inBounds ? ry + 10 : mapRect.y + 8;
+    if (ty + boxH > mapRect.y + mapRect.h - 6) ty = mapRect.y + mapRect.h - boxH - 6;
 
     ctx.fillStyle = 'rgba(6, 11, 20, 0.82)';
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
@@ -1102,6 +1153,12 @@ export class FitsWorkspace {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    ++this.fetchGen;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
     this.detachCanvas?.();
