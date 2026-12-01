@@ -17,6 +17,44 @@ function listComponentFiles(): Array<{ name: string; fullPath: string }> {
     .map((name) => ({ name, fullPath: resolve(COMPONENTS_DIR, name) }));
 }
 
+function extractFillTextCalls(source: string): Array<{ line: number; call: string }> {
+  const results: Array<{ line: number; call: string }> = [];
+  const callRe = /\bfillText\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = callRe.exec(source)) !== null) {
+    const startIdx = match.index;
+    const openParenIdx = source.indexOf('(', startIdx);
+    let pos = openParenIdx + 1;
+    let depth = 1;
+    let quote: string | null = null;
+    let escaped = false;
+    while (pos < source.length && depth > 0) {
+      const ch = source[pos];
+      if (quote !== null) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === quote) {
+          quote = null;
+        }
+      } else {
+        if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+        } else if (ch === '(') {
+          depth += 1;
+        } else if (ch === ')') {
+          depth -= 1;
+        }
+      }
+      pos += 1;
+    }
+    const line = source.slice(0, startIdx).split(/\r?\n/).length;
+    results.push({ line, call: source.slice(startIdx, pos) });
+  }
+  return results;
+}
+
 describe('math typography audit & regression guard', () => {
   it('formats all canonical astrophysics subscripts and unit exponents in HTML and Canvas runs', () => {
     const htmlCases: Array<[string, string]> = [
@@ -48,6 +86,17 @@ describe('math typography audit & regression guard', () => {
       assert.equal(html.includes('\u2022'), false, `forbidden U+2022 in "${html}"`);
     }
 
+    // Regression checks for STARFORGE readout typography
+    const sfgReadout = formatMathHtml('Mean $\\log_{10} N_{\\rm H₂}$ = 21.50 cm^-2');
+    assert.ok(sfgReadout.includes('<sub>H₂</sub>'), `expected <sub>H₂</sub> in "${sfgReadout}"`);
+    assert.ok(sfgReadout.includes('<sup>−2</sup>'), `expected <sup>−2</sup> in "${sfgReadout}"`);
+    assert.equal(sfgReadout.includes('_'), false, `literal underscore leaked in "${sfgReadout}"`);
+    assert.equal(sfgReadout.includes('&lt;sup&gt;'), false, `escaped <sup> leaked in "${sfgReadout}"`);
+
+    const sfgTime = formatMathHtml('$t = 0.42\\,t_{\\rm ff}$');
+    assert.equal(sfgTime.includes(','), false, `literal comma leaked in "${sfgTime}"`);
+    assert.ok(sfgTime.includes('<sub>ff</sub>'), `expected <sub>ff</sub> in "${sfgTime}"`);
+
     const canvasRuns = parseMathRuns('log_10(n_H / cm^-3) M_halo R_vir f_esc tau_V sigma_8 Omega_m L_bol');
     assert.ok(canvasRuns.some((r) => r.kind === 'sub' && r.text === '10'));
     assert.ok(canvasRuns.some((r) => r.kind === 'sub' && r.text === 'halo'));
@@ -57,17 +106,16 @@ describe('math typography audit & regression guard', () => {
     assert.ok(canvasRuns.some((r) => r.kind === 'sup' && r.text.includes('3')));
   });
 
-  it('contains zero raw log_10, M_sun, cm^-2, cm^-3, s^-1, or 10^ strings inside canvas fillText() calls', () => {
+  it('contains zero raw log_10, M_sun, cm^-2, cm^-3, s^-1, or 10^ strings inside single- or multi-line canvas fillText() calls', () => {
     const violations: string[] = [];
     for (const { name, fullPath } of listComponentFiles()) {
-      const lines = readFileSync(fullPath, 'utf8').split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (!line.includes('fillText(')) continue;
+      const source = readFileSync(fullPath, 'utf8');
+      for (const { line, call } of extractFillTextCalls(source)) {
         // Allow explicit `.replace('10^', '')` or `supDigits[...] ??` fallbacks
-        if (line.includes(".replace('10^'") || line.includes('supDigits[')) continue;
-        if (RAW_UI_MATH_RE.test(line) || RAW_FILLTEXT_POW10_RE.test(line)) {
-          violations.push(`components/${name}:${i + 1}: ${line.trim().slice(0, 110)}`);
+        if (call.includes(".replace('10^'") || call.includes('supDigits[')) continue;
+        if (RAW_UI_MATH_RE.test(call) || RAW_FILLTEXT_POW10_RE.test(call)) {
+          const preview = call.replace(/\s+/g, ' ').trim().slice(0, 110);
+          violations.push(`components/${name}:${line}: ${preview}`);
         }
       }
     }

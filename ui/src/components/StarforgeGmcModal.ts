@@ -458,7 +458,7 @@ export class StarforgeGmcModal {
               <div class="sfg-panel sfg-panel-canvas">
                 <div class="sfg-panel-head">
                   <div class="sfg-panel-head-left">
-                    <span class="sfg-panel-title">${formatMathHtml('Projected Molecular Gas $\\log_{10} N_{\\rm H_2}$ & PartType5 Sinks')}</span>
+                    <span class="sfg-panel-title">${formatMathHtml('Projected Molecular Gas $\\log_{10} N_{\\rm H₂}$ & PartType5 Sinks')}</span>
                     <div class="sfg-inline-toggles">
                       <label class="sfg-check-pill">
                         <input type="checkbox" data-sfg-toggle="sinks" checked />
@@ -661,7 +661,7 @@ export class StarforgeGmcModal {
     this.mapCanvasEl.addEventListener('mousemove', (e) => this.handleMapHover(e));
     this.mapCanvasEl.addEventListener('mouseleave', () => {
       if (!this.data) return;
-      this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H_2}$ = ${this.data.column_map.mean_log10_nh2.toFixed(2)} cm<sup>−2</sup> | ${this.data.sinks.length} PartType5 sinks shown`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${this.data.column_map.mean_log10_nh2.toFixed(2)} cm^-2 | ${this.data.sinks.length} PartType5 sinks shown`);
     });
 
     this.ro = new ResizeObserver(() => {
@@ -946,7 +946,7 @@ export class StarforgeGmcModal {
         <div class="sfg-kv"><span>${formatMathHtml('Sonic Mach $M_s$ ($c_s$)')}</span><strong class="mono">${v.mach_sonic.toFixed(1)} (${v.c_s_kms.toFixed(2)} km/s)</strong></div>
         <div class="sfg-kv"><span>${formatMathHtml('Alfvén Mach $M_A$ ($v_A$)')}</span><strong class="mono">${v.mach_alfven.toFixed(2)} (${v.v_alfven_kms.toFixed(2)} km/s)</strong></div>
         <div class="sfg-kv"><span>${formatMathHtml('$t_{\\rm ff}$ / $t_{\\rm cross}$')}</span><strong class="mono">${v.t_ff_myr.toFixed(2)} / ${v.t_cross_myr.toFixed(2)} Myr</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('Jeans Mass $M_J$ / $\\bar{n}_{\\rm H_2}$')}</span><strong class="mono">${v.jeans_mass_msun.toFixed(1)} Msun / ${v.mean_nh2_cm3.toFixed(0)} cm^-3</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('Jeans Mass $M_J$ / $\\bar{n}_{\\rm H₂}$')}</span><strong class="mono">${v.jeans_mass_msun.toFixed(1)} Msun / ${v.mean_nh2_cm3.toFixed(0)} cm<sup>−3</sup></strong></div>
         <div class="sfg-kv"><span>${formatMathHtml('Turbulent Width $\\sigma_{\\ln\\Sigma}$')}</span><strong class="mono">${d.npdf.sigma_ln_sigma.toFixed(3)}</strong></div>
         <div class="sfg-kv"><span>${formatMathHtml('Power-Law Tail $\\alpha_{\\rm tail}$')}</span><strong class="mono">${d.npdf.powerlaw_alpha.toFixed(2)} (at log N = ${d.npdf.transition_log10_nh2.toFixed(2)})</strong></div>
       </div>
@@ -1037,7 +1037,7 @@ export class StarforgeGmcModal {
       });
     });
 
-    this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H_2}$ = ${d.column_map.mean_log10_nh2.toFixed(2)} cm<sup>−2</sup> | ${d.sinks.length} PartType5 sinks shown`);
+    this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${d.column_map.mean_log10_nh2.toFixed(2)} cm^-2 | ${d.sinks.length} PartType5 sinks shown`);
   }
 
   private redrawActiveCanvas(): void {
@@ -1352,9 +1352,9 @@ export class StarforgeGmcModal {
       }
     }
     if (best) {
-      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc | $\\log N_{\\rm H_2}$ = ${logNh2.toFixed(2)} | Sink #${best.particle_id}: ${best.mass_msun.toFixed(2)} $M_\\odot$ (${best.stage.replace(/_/g, ' ')})`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc | $\\log N_{\\rm H₂}$ = ${logNh2.toFixed(2)} | Sink #${best.particle_id}: ${best.mass_msun.toFixed(2)} $M_\\odot$ (${best.stage.replace(/_/g, ' ')})`);
     } else {
-      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc | $\\log_{10} N_{\\rm H_2}$ = ${logNh2.toFixed(2)} cm<sup>−2</sup>`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc | $\\log_{10} N_{\\rm H₂}$ = ${logNh2.toFixed(2)} cm^-2`);
     }
   }
 
@@ -1869,6 +1869,6 @@ export class StarforgeGmcModal {
     });
     ctx.restore();
 
-    this.sfeReadoutEl.innerHTML = formatMathHtml(`$t = ${d.t_over_tff.toFixed(2)}\,t_{\\rm ff}$ (${d.t_myr.toFixed(2)} Myr) | SFE = ${(d.sfe_current * 100).toFixed(2)}% | $\\alpha_{\\rm vir}$ = ${d.virial.alpha_vir.toFixed(2)}`);
+    this.sfeReadoutEl.innerHTML = formatMathHtml(`$t = ${d.t_over_tff.toFixed(2)}\\,t_{\\rm ff}$ (${d.t_myr.toFixed(2)} Myr) | SFE = ${(d.sfe_current * 100).toFixed(2)}% | $\\alpha_{\\rm vir}$ = ${d.virial.alpha_vir.toFixed(2)}`);
   }
 }

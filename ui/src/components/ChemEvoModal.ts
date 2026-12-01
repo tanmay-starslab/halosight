@@ -431,7 +431,7 @@ export class ChemEvoModal {
               data-ce-tab="alpha_fe"
               data-tip-title="[alpha/Fe] vs [Fe/H] Knee &amp; APOGEE DR17"
               data-tip="Track core-collapse alpha plateau to SN Ia iron enrichment knee overlaid on APOGEE DR17 high- and low-alpha sequences."
-              data-tip-physics="CCSN prompt O, Mg, Si  |  Maoz &amp; Mannucci (2012) t⁻¹.1 SN Ia DTD"
+              data-tip-physics="CCSN prompt O, Mg, Si  |  Maoz &amp; Mannucci (2012) t⁻¹˙¹ SN Ia DTD"
             >${formatMathHtml('$[\\alpha/\\mathrm{Fe}]$ & APOGEE')}</button>
             <button
               type="button"
@@ -491,8 +491,8 @@ export class ChemEvoModal {
             <label
               class="ce-slider-ctrl"
               data-tip-title="SN Ia Delay Time"
-              data-tip="Minimum delay time τ(Ia) [Myr] for Maoz &amp; Mannucci (2012) t⁻¹.1 SN Ia iron enrichment onset."
-              data-tip-physics="DTD(Ia)(Δt) ∝ Δt⁻¹.1 for Δt ≥ τ(Ia)"
+              data-tip="Minimum delay time τ(Ia) [Myr] for Maoz &amp; Mannucci (2012) t⁻¹˙¹ SN Ia iron enrichment onset."
+              data-tip-physics="DTD(Ia)(Δt) ∝ Δt⁻¹˙¹ for Δt ≥ τ(Ia)"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\tau_{\\rm Ia}$')}</span>
               <input type="range" class="ce-slider" data-slot="ce-tau-slider" min="30" max="250" step="5" value="80" />

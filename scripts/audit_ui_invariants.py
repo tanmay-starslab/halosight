@@ -100,12 +100,52 @@ def check_no_raw_latex_in_filltext(root: Path) -> Tuple[int, List[str]]:
     return len(files), violations
 
 
+def _inside_math_helper_call(lines: List[str], idx: int, col: int, max_lookback: int = 12) -> bool:
+    """Return True iff (idx, col) sits inside an unclosed MATH_HELPER_RE(...) call."""
+    start_idx = max(0, idx - max_lookback)
+    prefix = "\n".join(lines[start_idx:idx])
+    if prefix:
+        prefix += "\n"
+    target_offset = len(prefix) + col
+    window = prefix + lines[idx][:col]
+
+    for m in MATH_HELPER_RE.finditer(window):
+        # Scan from the opening '(' of this helper call to target_offset
+        pos = m.end() - 1  # points at '('
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        while pos < target_offset:
+            ch = window[pos]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ("'", '"', "`"):
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            pos += 1
+        if depth > 0:
+            return True
+    return False
+
+
 def check_no_raw_math_in_ui_strings(root: Path) -> Tuple[int, List[str]]:
     """Catch raw log_10, M_sun, cm^-2, cm^-3, s^-1, Mpc^-3, yr^-1 in user-visible UI strings.
 
     Allows:
-    - Input strings passed directly to HaloSight's math formatters (formatMathHtml, drawMathText,
-      formatInlineLatexHtml, measureMathText, formatCatalogMassHtml, drawLogAxes).
+    - Input strings passed directly inside an open HaloSight math formatter call
+      (formatMathHtml, drawMathText, formatInlineLatexHtml, measureMathText,
+      formatCatalogMassHtml, drawLogAxes, drawPanelFrame, drawLegend).
     - AskChatDrawer.ts knowledge-base text (rendered through formatInlineLatexHtml).
     - LaTeX table export lines and Python code snippet strings.
     - Pure comments and unit test files under __tests__/.
@@ -138,20 +178,32 @@ def check_no_raw_math_in_ui_strings(root: Path) -> Tuple[int, List[str]]:
             if LATEX_EXPORT_RE.search(line):
                 continue
             code_part = re.sub(r"(?<!:)//.*$", "", line)
-            match = RAW_MATH_UI_RE.search(code_part)
-            if not match:
-                continue
-            # Allow when inside a math helper call (same line or up to 12 lines above for multi-line drawLogAxes/drawMathText)
-            ctx_window = "\n".join(lines[max(0, idx - 12) : idx + 1])
-            if MATH_HELPER_RE.search(ctx_window) and "fillText(" not in line and ".textContent" not in line and "data-tip" not in line:
-                continue
-            # Also allow xTitle variable immediately passed to drawMathText on next 3 lines
-            fwd_window = "\n".join(lines[idx : min(len(lines), idx + 4)])
-            if "drawMathText(" in fwd_window and "fillText(" not in line and ".textContent" not in line and "data-tip" not in line:
-                continue
-            violations.append(
-                f"{rel}:{idx + 1}: raw math token '{match.group(0)}' in UI string: {stripped[:110]}"
-            )
+            for match in RAW_MATH_UI_RE.finditer(code_part):
+                # Allow only when the token actually sits inside an open math helper call
+                if (
+                    "fillText(" not in line
+                    and ".textContent" not in line
+                    and "data-tip" not in line
+                    and _inside_math_helper_call(lines, idx, match.start())
+                ):
+                    continue
+                # Also allow a local label variable immediately passed to drawMathText on next 3 lines
+                assign_window = "\n".join(lines[max(0, idx - 3) : idx + 1])
+                fwd_window = "\n".join(lines[idx : min(len(lines), idx + 4)])
+                var_matches = list(re.finditer(r"\b(?:const|let)\s+(\w+)\s*=", assign_window))
+                if (
+                    var_matches
+                    and "fillText(" not in line
+                    and ".textContent" not in line
+                    and "data-tip" not in line
+                ):
+                    var_name = var_matches[-1].group(1)
+                    if re.search(rf"drawMathText\([^;]*\b{re.escape(var_name)}\b", fwd_window):
+                        continue
+                violations.append(
+                    f"{rel}:{idx + 1}: raw math token '{match.group(0)}' in UI string: {stripped[:110]}"
+                )
+                break
     return len(targets), violations
 
 
