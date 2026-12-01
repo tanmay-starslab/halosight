@@ -42,6 +42,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
@@ -62,19 +63,28 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenBagpipesToolkit'
+  | 'onOpenPpxfToolkit'
+  | 'onOpenProspectorToolkit'
+  | 'onOpenCigaleToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
   | 'onOpenMorphEnv'
+  | 'onOpenGalfitToolkit'
   | 'onOpenMhdTopology'
   | 'onOpenDustPolarization'
+  | 'onOpenSkirtToolkit'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
+  | 'onOpenEazySextractor'
+  | 'onOpenPynebToolkit'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
   | 'onOpenXrayBinary'
+  | 'onOpenXspecToolkit'
   | 'onOpenNeutronStar'
   | 'onOpenBlazarNeutrino'
   | 'onOpenGrbAfterglow'
@@ -191,6 +201,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'explainer',
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
+  },
+  {
+    id: 'vpfit-toolkit',
+    actionKey: 'onOpenVpfitToolkit',
+    title: 'VPFIT / VoigtFit Studio',
+    description: 'Tied thermal and turbulent multi-ion Voigt modeling with .f26 and VoigtFit export.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['vpfit', 'voigtfit', 'f26', 'thermal', 'turbulent', 'tying', 'absorber'],
   },
   {
     id: 'blind-finder',
@@ -384,6 +403,42 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
   },
   {
+    id: 'bagpipes-toolkit',
+    actionKey: 'onOpenBagpipesToolkit',
+    title: 'Bagpipes Galaxy Studio',
+    description: 'Model spectro-photometric SEDs, SFHs, dust, and export run_bagpipes.py.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti'],
+  },
+  {
+    id: 'ppxf-toolkit',
+    actionKey: 'onOpenPpxfToolkit',
+    title: 'pPXF Kinematics Studio',
+    description: 'Fit Gauss-Hermite stellar LOSVD and nebular emission lines.',
+    category: 'cgm-spectroscopy',
+    icon: 'jwst-prism',
+    keywords: ['ppxf', 'losvd', 'kinematics', 'gauss-hermite', 'sigma', 'cappellari', 'emission'],
+  },
+  {
+    id: 'prospector-toolkit',
+    actionKey: 'onOpenProspectorToolkit',
+    title: 'Prospector SED Studio',
+    description: 'Dual-engine FSPS SED modeling, continuity SFH, and dynesty script export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'cigale-toolkit',
+    actionKey: 'onOpenCigaleToolkit',
+    title: 'CIGALE UV-to-Radio SED',
+    description: 'Energy-balance stellar, dust, AGN torus, and radio SEDs with pcigale.ini export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
+  },
+  {
     id: 'sed-fitter',
     actionKey: 'onOpenSedFitter',
     title: 'Broadband SED MCMC Fitter',
@@ -429,6 +484,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['morphology', 'sersic', 'gini', 'environment', 'cas'],
   },
   {
+    id: 'galfit-toolkit',
+    actionKey: 'onOpenGalfitToolkit',
+    title: 'GALFIT / statmorph Studio',
+    description: '2D Sersic and disk fitting, PSF convolution, CAS, Gini-M20, and galfit.feedme export.',
+    category: 'galaxy-ism',
+    icon: 'morph-web',
+    keywords: ['galfit', 'statmorph', 'sersic', 'morphology', 'gini', 'm20', 'cas', 'feedme'],
+  },
+  {
     id: 'mhd-topology',
     actionKey: 'onOpenMhdTopology',
     title: 'MHD Field Topology',
@@ -447,6 +511,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['dust', 'polarization', 'stokes', 'magnetic', 'planck'],
   },
   {
+    id: 'skirt-radmc3d-toolkit',
+    actionKey: 'onOpenSkirtToolkit',
+    title: 'SKIRT / RADMC-3D Studio',
+    description: '3D dust radiative transfer, UV-to-mm SED, mock ALMA maps, and .ski export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['skirt', 'radmc3d', 'dust', 'radiative transfer', 'sed', 'alma', 'attenuation', 'ski'],
+  },
+  {
     id: 'proto-disk',
     actionKey: 'onOpenProtoDisk',
     title: 'Protoplanetary Disk',
@@ -463,6 +536,24 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'shockwave',
     keywords: ['stellar wind', 'bubble', 'weaver', 'feedback', 'shock'],
+  },
+  {
+    id: 'eazy-sextractor',
+    actionKey: 'onOpenEazySextractor',
+    title: 'EAZY Photo-z & SExtractor/SEP',
+    description: 'Estimate NNLS p(z) posteriors and extract 2D Kron photometry.',
+    category: 'galaxy-ism',
+    icon: 'search',
+    keywords: ['eazy', 'photo-z', 'sextractor', 'sep', 'kron', 'deblend', 'photometry', 'catalog'],
+  },
+  {
+    id: 'pyneb-toolkit',
+    actionKey: 'onOpenPynebToolkit',
+    title: 'PyNeb Nebular Diagnostics',
+    description: 'Solve 5-level nebular diagnostics, ionic abundances, and ICFs.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'oii', 'ariv', 'abundance', 'icf'],
   },
 
   // 3. High-Energy & Clusters (12)
@@ -501,6 +592,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'high-energy',
     icon: 'explainer',
     keywords: ['xray', 'binary', 'xrb', 'accretion', 'corona', 'black hole'],
+  },
+  {
+    id: 'xspec-toolkit',
+    actionKey: 'onOpenXspecToolkit',
+    title: 'XSPEC / Sherpa Spectral Studio',
+    description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
+    category: 'high-energy',
+    icon: 'explainer',
+    keywords: ['xspec', 'sherpa', 'xray', 'phabs', 'apec', 'diskbb', 'cstat', 'chandra', 'xmm', 'xrism'],
   },
   {
     id: 'neutron-star',
