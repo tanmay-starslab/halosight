@@ -19,7 +19,11 @@ if str(SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(SDK_ROOT))
 
 from cgs_client import CgsClient, CgsError  # noqa: E402
-from cgs_client.client import _decode_f32_le_b64, _encode_f32_le_b64  # noqa: E402
+from cgs_client.client import (  # noqa: E402
+    _StdlibWebSocket,
+    _decode_f32_le_b64,
+    _encode_f32_le_b64,
+)
 
 
 def test_encode_decode_f32_roundtrip_pure_python_and_numpy() -> None:
@@ -178,3 +182,250 @@ def test_live_server_end_to_end_sdk(tmp_path: Path) -> None:
         frame = cgs.get_frame(nx=24, ny=24, as_numpy=True)
         assert "value" in frame
         assert frame["value"].shape == (24, 24)
+
+
+def test_client_url_validation_and_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad_url in [
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:8790",
+        "javascript:alert(1)",
+        "http://",
+        "not-a-url",
+    ]:
+        with pytest.raises(ValueError):
+            CgsClient(bad_url)
+
+    monkeypatch.delenv("CGS_URL", raising=False)
+    monkeypatch.delenv("CGS_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("CGS_LIVE_TOKEN", raising=False)
+    c_default = CgsClient()
+    assert c_default.base_url == "http://127.0.0.1:8790"
+    assert c_default.token is None
+
+    monkeypatch.setenv("CGS_URL", "http://127.0.0.1:9999/")
+    monkeypatch.setenv("CGS_LIVE_TOKEN", "live-tok")
+    c_live = CgsClient()
+    assert c_live.base_url == "http://127.0.0.1:9999"
+    assert c_live.token == "live-tok"
+
+    monkeypatch.setenv("CGS_AUTH_TOKEN", "auth-tok")
+    c_auth = CgsClient()
+    assert c_auth.token == "auth-tok"
+
+
+def test_client_redirect_blocked_size_capped_and_errors_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.server
+    import threading
+    from cgs_client import client as client_mod
+
+    monkeypatch.setattr(client_mod, "MAX_RESPONSE_BYTES", 1024)
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/redirect-evil":
+                self.send_response(302)
+                self.send_header("Location", "http://example.invalid/steal-token")
+                self.end_headers()
+            elif self.path == "/oversized":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"x" * 2048)
+            elif self.path == "/bad-json":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{not-json")
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok"}')
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        c = CgsClient(f"http://127.0.0.1:{port}", token="secret-bearer", timeout=5.0)
+
+        with pytest.raises(CgsError) as exc_redir:
+            c._request_json("GET", "/redirect-evil")
+        assert exc_redir.value.status == 302
+        assert "Blocked cross-origin redirect" in exc_redir.value.message
+
+        with pytest.raises(CgsError, match="exceeded"):
+            c._request_json("GET", "/oversized")
+
+        with pytest.raises(CgsError, match="Invalid JSON"):
+            c._request_json("GET", "/bad-json")
+
+        # Transport errors (URLError / OSError / TimeoutError) are wrapped in CgsError
+        with mock.patch.object(c._opener, "open", side_effect=TimeoutError("timed out")):
+            with pytest.raises(CgsError, match="Transport error"):
+                c.health()
+
+        with mock.patch.object(c._opener, "open", side_effect=OSError("boom")):
+            with pytest.raises(CgsError, match="Transport error"):
+                c.health()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_websocket_crlf_handshake_cap_frame_cap_and_socket_cleanup() -> None:
+    import struct
+
+    # 1. CRLF injection rejected in path and token before opening any socket
+    ws_bad_path = _StdlibWebSocket("ws://127.0.0.1:8790/ws/live")
+    ws_bad_path.path = "/ws/live\r\nX-Injected: 1"
+    with pytest.raises(ValueError, match="CR or LF"):
+        ws_bad_path.connect()
+
+    ws_bad_tok = _StdlibWebSocket("ws://127.0.0.1:8790/ws/live", token="abc\r\nEvil: 1")
+    with pytest.raises(ValueError, match="CR or LF"):
+        ws_bad_tok.connect()
+
+    # 2. Handshake header buffer cap closes socket (no leak)
+    class _FakeSock:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self.closed = False
+
+        def settimeout(self, t: float) -> None:
+            return
+
+        def sendall(self, data: bytes) -> None:
+            return
+
+        def recv(self, n: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def close(self) -> None:
+            self.closed = True
+
+    oversized_sock = _FakeSock([b"X" * 8192] * 12)
+    ws_hdr = _StdlibWebSocket("ws://127.0.0.1:8790/ws/live")
+    with mock.patch("socket.create_connection", return_value=oversized_sock):
+        with pytest.raises(ConnectionError, match="handshake headers exceeded"):
+            ws_hdr.connect()
+    assert oversized_sock.closed is True
+    assert ws_hdr._sock is None
+
+    # 3. Failed status code closes socket cleanly
+    reject_sock = _FakeSock([b"HTTP/1.1 403 Forbidden\r\n\r\n"])
+    ws_rej = _StdlibWebSocket("ws://127.0.0.1:8790/ws/live")
+    with mock.patch("socket.create_connection", return_value=reject_sock):
+        with pytest.raises(PermissionError, match="403"):
+            ws_rej.connect()
+    assert reject_sock.closed is True
+    assert ws_rej._sock is None
+
+    # 4. Oversized frame payload length rejected before reading payload
+    ws_frame = _StdlibWebSocket("ws://127.0.0.1:8790/ws/live")
+    frame_sock = _FakeSock([])
+    ws_frame._sock = frame_sock
+    # FIN=1, opcode=1 (text), unmasked, length=127 -> 8-byte extended length = 64 MiB
+    ws_frame._buf.extend(bytes([0x81, 127]) + struct.pack("!Q", 64 * 1024 * 1024))
+    with pytest.raises(ConnectionError, match="exceeds"):
+        ws_frame.recv_text()
+    assert frame_sock.closed is True
+    assert ws_frame._sock is None
+
+
+def test_rpc_resets_ws_on_transport_error_and_bounds_notifications() -> None:
+    import collections
+
+    c = CgsClient("http://127.0.0.1:8790")
+    assert isinstance(c.notifications, collections.deque)
+    assert c.notifications.maxlen == 1000
+    for i in range(1200):
+        c.notifications.append({"i": i})
+    assert len(c.notifications) == 1000
+    assert c.notifications[0] == {"i": 200}
+
+    closed_flags: list[bool] = []
+
+    class _FlakyWs:
+        def __init__(self, fail: bool) -> None:
+            self.fail = fail
+
+        def connect(self) -> None:
+            return
+
+        def send_text(self, text: str) -> None:
+            self._last_id = json.loads(text)["id"]
+
+        def recv_text(self) -> str:
+            if self.fail:
+                raise ConnectionError("broken pipe")
+            return json.dumps({"jsonrpc": "2.0", "id": self._last_id, "result": {"ok": True}})
+
+        def close(self) -> None:
+            closed_flags.append(True)
+
+    ws_instances = [_FlakyWs(fail=True), _FlakyWs(fail=False)]
+    with mock.patch("cgs_client.client._StdlibWebSocket", side_effect=ws_instances):
+        with pytest.raises(ConnectionError, match="broken pipe"):
+            c.get_live_state()
+        assert c._ws is None
+        assert len(closed_flags) == 1
+
+        # Next call reconnects cleanly using second instance
+        res = c.get_live_state()
+        assert res == {"ok": True}
+        assert c._ws is not None
+
+
+def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True, "path": path}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.agent_plan_and_run("Measure OVI", tool_policy="auto_readonly", confirmed=True, max_steps=3)
+        c.ai_tools()
+        c.ai_execute("raycast", {"impact_kpc": 50.0}, policy="auto_readonly", confirmed=False)
+        c.ai_tasks()
+        c.cancel_ai_task("task-123")
+        c.camels_analyze({"set_kind": "LH", "a_agn1": 2.0})
+        c.camels_export(format="csv")
+        c.obs_archive_catalog()
+        c.obs_archive_fetch(target_id="cos-halos-01")
+        c.jwst_nebular_analyze(preset="ceers_z8")
+        c.toolkit_status("cloudy")
+        c.toolkit_run("rebound", {"n_steps": 100})
+
+    assert [(m, p) for m, p, _ in calls] == [
+        ("POST", "/api/ai/agent/plan-and-run"),
+        ("GET", "/api/ai/tools"),
+        ("POST", "/api/ai/execute"),
+        ("GET", "/api/ai/tasks"),
+        ("POST", "/api/ai/tasks/task-123/cancel"),
+        ("POST", "/api/camels/analyze"),
+        ("POST", "/api/camels/export"),
+        ("GET", "/api/obs-archive/catalog"),
+        ("POST", "/api/obs-archive/fetch"),
+        ("POST", "/api/jwst-nebular/analyze"),
+        ("GET", "/api/toolkits/cloudy/status"),
+        ("POST", "/api/toolkits/rebound/run"),
+    ]
+    assert calls[0][2]["goal"] == "Measure OVI"
+    assert calls[0][2]["confirmed"] is True
+
+    # Slug / path traversal rejection
+    for bad_slug in ["../health", "cloudy/../x", "CLOUDY", "bad slug", "", "a.b"]:
+        with pytest.raises(ValueError, match="Invalid toolkit_id"):
+            c.toolkit_status(bad_slug)
+        with pytest.raises(ValueError, match="Invalid toolkit_id"):
+            c.toolkit_run(bad_slug, {})
+
+    for bad_task in ["../admin", "a/b", ""]:
+        with pytest.raises(ValueError, match="Invalid task_id"):
+            c.cancel_ai_task(bad_task)

@@ -1821,9 +1821,10 @@ fn deposit_stars_gri_slab_into(
 
 /// Low-memory single-pass `stars_gri` deposition + RGBA8 quantization for known per-level bounds
 /// (`STARS_LEVEL_BOUNDS`). Avoids the 268 MB intermediate `Vec<f32>` at `256^3` while producing
-/// bit-exact identical RGBA8 voxels to `deposit_stars_gri_level` + `quantize_stars_level`.
+/// bit-exact identical RGBA8 voxels and `(lo, hi)` log10 bounds to `deposit_stars_gri_level` +
+/// `quantize_stars_level`.
 #[allow(clippy::too_many_arguments)]
-fn deposit_stars_gri_level_quantized(
+fn deposit_stars_gri_level_quantized_with_minmax(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
     center_kpc: [f64; 3],
@@ -1833,9 +1834,7 @@ fn deposit_stars_gri_level_quantized(
     level_index: usize,
     lvl_lo: f32,
     lvl_hi: f32,
-) -> MultilevelLevel {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+) -> (MultilevelLevel, f32, f32) {
     let n2 = n * n;
     let total_voxels = n * n2;
     let hw = half_width_kpc.max(1e-3);
@@ -1864,12 +1863,12 @@ fn deposit_stars_gri_level_quantized(
     let half_n = 0.5 * n as f64;
     let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
     let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
-    let non_empty_total = AtomicUsize::new(0);
 
     let mut out = vec![0u8; total_voxels * 4];
-    out.par_chunks_mut(n2 * 4)
+    let (non_empty_total, min_ch, max_ch) = out
+        .par_chunks_mut(n2 * 4)
         .enumerate()
-        .for_each_init(
+        .map_init(
             || {
                 (
                     vec![0.0_f64; n2],
@@ -1894,6 +1893,8 @@ fn deposit_stars_gri_level_quantized(
                 let dz_c = (iz as f64 + 0.5) - half_n;
                 let dz_c2 = dz_c * dz_c;
                 let mut slab_non_empty = 0usize;
+                let mut slab_min = f32::INFINITY;
+                let mut slab_max = f32::NEG_INFINITY;
                 for iy in 0..n {
                     let dy_c = (iy as f64 + 0.5) - half_n;
                     let dyz_c2 = dz_c2 + dy_c * dy_c;
@@ -1919,6 +1920,16 @@ fn deposit_stars_gri_level_quantized(
                         let vr = (r_slab[j] * st) as f32;
                         let vg = (g_slab[j] * st) as f32;
                         let vd = (d_slab[j] * dt) as f32;
+                        for ch in [vi, vr, vg] {
+                            if ch > 1e-12 && ch.is_finite() {
+                                if ch < slab_min {
+                                    slab_min = ch;
+                                }
+                                if ch > slab_max {
+                                    slab_max = ch;
+                                }
+                            }
+                        }
                         let qi = if vi >= star_floor {
                             quantize_log10_raymarch(vi.log10(), lvl_lo, lvl_hi)
                         } else {
@@ -1949,12 +1960,27 @@ fn deposit_stars_gri_level_quantized(
                         }
                     }
                 }
-                non_empty_total.fetch_add(slab_non_empty, Ordering::Relaxed);
+                (slab_non_empty, slab_min, slab_max)
             },
+        )
+        .reduce(
+            || (0usize, f32::INFINITY, f32::NEG_INFINITY),
+            |(c1, mn1, mx1), (c2, mn2, mx2)| (c1 + c2, mn1.min(mn2), mx1.max(mx2)),
         );
 
+    let raw_lo = if min_ch.is_finite() {
+        min_ch.log10()
+    } else {
+        f32::INFINITY
+    };
+    let raw_hi = if max_ch.is_finite() {
+        max_ch.log10()
+    } else {
+        f32::NEG_INFINITY
+    };
+
     let byte_length = out.len();
-    MultilevelLevel {
+    let level = MultilevelLevel {
         level_index,
         label: format!("S{level_index}"),
         half_width_kpc: hw,
@@ -1962,10 +1988,37 @@ fn deposit_stars_gri_level_quantized(
         lo: lvl_lo,
         hi: lvl_hi,
         active_cells_used,
-        non_empty_voxels: non_empty_total.load(Ordering::Relaxed),
+        non_empty_voxels: non_empty_total,
         byte_length,
         data: out,
-    }
+    };
+    (level, raw_lo, raw_hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deposit_stars_gri_level_quantized(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    center_kpc: [f64; 3],
+    half_width_kpc: f64,
+    full_half_width_kpc: f64,
+    n: usize,
+    level_index: usize,
+    lvl_lo: f32,
+    lvl_hi: f32,
+) -> MultilevelLevel {
+    deposit_stars_gri_level_quantized_with_minmax(
+        snapshot,
+        index,
+        center_kpc,
+        half_width_kpc,
+        full_half_width_kpc,
+        n,
+        level_index,
+        lvl_lo,
+        lvl_hi,
+    )
+    .0
 }
 
 fn deposit_stars_gri_level(
@@ -2005,12 +2058,13 @@ fn deposit_stars_gri_level(
     let half_n = 0.5 * n as f64;
     let taper_dust_edge = level_index == 1;
 
-    // Deposit in x-fastest order: slab[iy * n + ix] corresponds to ix + n*(iy + n*iz)
+    // Deposit in x-fastest order: slab[iy * n + ix] corresponds to ix + n*(iy + n*iz).
+    // Track linear min/max in parallel per slab and apply monotonic log10 once at the end.
     let mut rgba_linear = vec![0.0_f32; total_voxels * 4];
-    rgba_linear
+    let (min_ch, max_ch) = rgba_linear
         .par_chunks_mut(n2 * 4)
         .enumerate()
-        .for_each_init(
+        .map_init(
             || {
                 (
                     vec![0.0_f64; n2],
@@ -2035,6 +2089,8 @@ fn deposit_stars_gri_level(
 
                 let dz_c = (iz as f64 + 0.5) - half_n;
                 let dz_c2 = dz_c * dz_c;
+                let mut slab_min = f32::INFINITY;
+                let mut slab_max = f32::NEG_INFINITY;
                 for iy in 0..n {
                     let dy_c = (iy as f64 + 0.5) - half_n;
                     let dyz_c2 = dz_c2 + dy_c * dy_c;
@@ -2057,30 +2113,44 @@ fn deposit_stars_gri_level(
                         let o = j * 4;
                         let st = star_taper * inv_v_vox;
                         let dt = dust_taper * inv_v_vox;
-                        slab[o] = (i_slab[j] * st) as f32;
-                        slab[o + 1] = (r_slab[j] * st) as f32;
-                        slab[o + 2] = (g_slab[j] * st) as f32;
-                        slab[o + 3] = (d_slab[j] * dt) as f32;
+                        let vi = (i_slab[j] * st) as f32;
+                        let vr = (r_slab[j] * st) as f32;
+                        let vg = (g_slab[j] * st) as f32;
+                        let vd = (d_slab[j] * dt) as f32;
+                        slab[o] = vi;
+                        slab[o + 1] = vr;
+                        slab[o + 2] = vg;
+                        slab[o + 3] = vd;
+                        for ch in [vi, vr, vg] {
+                            if ch > 1e-12 && ch.is_finite() {
+                                if ch < slab_min {
+                                    slab_min = ch;
+                                }
+                                if ch > slab_max {
+                                    slab_max = ch;
+                                }
+                            }
+                        }
                     }
                 }
+                (slab_min, slab_max)
             },
+        )
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |(mn1, mx1), (mn2, mx2)| (mn1.min(mn2), mx1.max(mx2)),
         );
 
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for chunk in rgba_linear.as_chunks::<4>().0 {
-        for &ch in &chunk[..3] {
-            if ch > 1e-12 && ch.is_finite() {
-                let lv = ch.log10();
-                if lv < lo {
-                    lo = lv;
-                }
-                if lv > hi {
-                    hi = lv;
-                }
-            }
-        }
-    }
+    let lo = if min_ch.is_finite() {
+        min_ch.log10()
+    } else {
+        f32::INFINITY
+    };
+    let hi = if max_ch.is_finite() {
+        max_ch.log10()
+    } else {
+        f32::NEG_INFINITY
+    };
 
     RawStarsLevel {
         level_index,
@@ -2095,45 +2165,54 @@ fn deposit_stars_gri_level(
 
 fn quantize_stars_level(rl: RawStarsLevel, lvl_lo: f32, lvl_hi: f32) -> MultilevelLevel {
     let mut out = vec![0u8; rl.rgba_linear.len()];
-    let mut non_empty = 0usize;
     let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
     let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
-    for (dst, src) in out
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(rl.rgba_linear.as_chunks::<4>().0)
-    {
-        // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
-        // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
-        let qi = if src[0] >= star_floor {
-            quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
-        } else {
-            0
-        };
-        let qr = if src[1] >= star_floor {
-            quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
-        } else {
-            0
-        };
-        let qg = if src[2] >= star_floor {
-            quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
-        } else {
-            0
-        };
-        let qa = if src[3] >= dust_floor {
-            quantize_dust_raymarch(src[3].log10())
-        } else {
-            0
-        };
-        dst[0] = qi;
-        dst[1] = qr;
-        dst[2] = qg;
-        dst[3] = qa;
-        if qi > 0 || qr > 0 || qg > 0 || qa > 0 {
-            non_empty += 1;
-        }
-    }
+    // Parallelize log10 + quantization across voxel chunks (65,536 RGBA voxels per chunk).
+    let chunk_elems = 65_536 * 4;
+    let non_empty: usize = out
+        .par_chunks_mut(chunk_elems)
+        .zip(rl.rgba_linear.par_chunks(chunk_elems))
+        .map(|(dst_chunk, src_chunk)| {
+            let mut local_non_empty = 0usize;
+            for (dst, src) in dst_chunk
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_chunk.as_chunks::<4>().0)
+            {
+                // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
+                // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
+                let qi = if src[0] >= star_floor {
+                    quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
+                } else {
+                    0
+                };
+                let qr = if src[1] >= star_floor {
+                    quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
+                } else {
+                    0
+                };
+                let qg = if src[2] >= star_floor {
+                    quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
+                } else {
+                    0
+                };
+                let qa = if src[3] >= dust_floor {
+                    quantize_dust_raymarch(src[3].log10())
+                } else {
+                    0
+                };
+                dst[0] = qi;
+                dst[1] = qr;
+                dst[2] = qg;
+                dst[3] = qa;
+                if qi > 0 || qr > 0 || qg > 0 || qa > 0 {
+                    local_non_empty += 1;
+                }
+            }
+            local_non_empty
+        })
+        .sum();
     let byte_length = out.len();
     MultilevelLevel {
         level_index: rl.level_index,
@@ -2343,11 +2422,16 @@ pub fn voxelize_multilevel_with_stretch(
     let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
 
     if req.field == VolumeField::StarsGri {
-        let raw_levels: Vec<RawStarsLevel> = MULTILEVEL_HALF_FRACTIONS
-            .par_iter()
-            .enumerate()
-            .map(|(li, &frac)| {
-                deposit_stars_gri_level(
+        let mut global_lo = f32::INFINITY;
+        let mut global_hi = f32::NEG_INFINITY;
+
+        let levels: Vec<MultilevelLevel> = if let Some(bounds) = fixed_star_bounds {
+            // Single-pass quantized deposition per level: eliminates 5 * 268 MB = 1.34 GB
+            // intermediate `Vec<f32>` buffers at 256^3 while saturating Rayon across slabs.
+            let mut out_levels = Vec::with_capacity(MULTILEVEL_HALF_FRACTIONS.len());
+            for (li, &frac) in MULTILEVEL_HALF_FRACTIONS.iter().enumerate() {
+                let (lvl_lo, lvl_hi) = bounds[li];
+                let (lvl, raw_lo, raw_hi) = deposit_stars_gri_level_quantized_with_minmax(
                     snapshot,
                     index,
                     req.center_kpc,
@@ -2355,44 +2439,78 @@ pub fn voxelize_multilevel_with_stretch(
                     hw_full,
                     n,
                     li,
-                )
-            })
-            .collect();
-
-        let mut global_lo = f32::INFINITY;
-        let mut global_hi = f32::NEG_INFINITY;
-        for rl in &raw_levels {
-            if rl.lo.is_finite() && rl.lo < global_lo {
-                global_lo = rl.lo;
+                    lvl_lo,
+                    lvl_hi,
+                );
+                if raw_lo.is_finite() && raw_lo < global_lo {
+                    global_lo = raw_lo;
+                }
+                if raw_hi.is_finite() && raw_hi > global_hi {
+                    global_hi = raw_hi;
+                }
+                out_levels.push(lvl);
             }
-            if rl.hi.is_finite() && rl.hi > global_hi {
-                global_hi = rl.hi;
+            if !global_lo.is_finite() || !global_hi.is_finite() {
+                global_lo = STARS_LEVEL_BOUNDS[0].0;
+                global_hi = STARS_LEVEL_BOUNDS[4].1;
+            } else if (global_hi - global_lo) < 1e-4 {
+                global_hi = global_lo + 1.0;
             }
-        }
-        if !global_lo.is_finite() || !global_hi.is_finite() {
-            global_lo = STARS_LEVEL_BOUNDS[0].0;
-            global_hi = STARS_LEVEL_BOUNDS[4].1;
-        } else if (global_hi - global_lo) < 1e-4 {
-            global_hi = global_lo + 1.0;
-        }
-
-        let levels: Vec<MultilevelLevel> = raw_levels
-            .into_par_iter()
-            .map(|rl| {
-                let (lvl_lo, lvl_hi) = if let Some(bounds) = fixed_star_bounds {
-                    bounds[rl.level_index]
+            out_levels
+        } else {
+            // Deposit and immediately quantize each non-degenerate level one at a time
+            // (each level internally parallelizes across slabs and voxel chunks), dropping
+            // its 268 MB intermediate `rgba_linear` buffer before moving to the next level.
+            let n_levels = MULTILEVEL_HALF_FRACTIONS.len();
+            let mut ready: Vec<Option<MultilevelLevel>> = (0..n_levels).map(|_| None).collect();
+            let mut deferred: Vec<Option<RawStarsLevel>> = (0..n_levels).map(|_| None).collect();
+            for (li, &frac) in MULTILEVEL_HALF_FRACTIONS.iter().enumerate() {
+                let rl = deposit_stars_gri_level(
+                    snapshot,
+                    index,
+                    req.center_kpc,
+                    hw_full * frac,
+                    hw_full,
+                    n,
+                    li,
+                );
+                if rl.lo.is_finite() && rl.lo < global_lo {
+                    global_lo = rl.lo;
+                }
+                if rl.hi.is_finite() && rl.hi > global_hi {
+                    global_hi = rl.hi;
+                }
+                if rl.lo.is_finite() && rl.hi.is_finite() && (rl.hi - rl.lo) >= 1e-4 {
+                    let (lvl_lo, lvl_hi) = (rl.lo, rl.hi);
+                    ready[li] = Some(quantize_stars_level(rl, lvl_lo, lvl_hi));
                 } else {
-                    let lo = if rl.lo.is_finite() { rl.lo } else { global_lo };
-                    let hi = if rl.hi.is_finite() && (rl.hi - lo) >= 1e-4 {
-                        rl.hi
-                    } else {
-                        (lo + 1.0).max(global_hi)
-                    };
-                    (lo, hi)
-                };
-                quantize_stars_level(rl, lvl_lo, lvl_hi)
-            })
-            .collect();
+                    deferred[li] = Some(rl);
+                }
+            }
+            if !global_lo.is_finite() || !global_hi.is_finite() {
+                global_lo = STARS_LEVEL_BOUNDS[0].0;
+                global_hi = STARS_LEVEL_BOUNDS[4].1;
+            } else if (global_hi - global_lo) < 1e-4 {
+                global_hi = global_lo + 1.0;
+            }
+            ready
+                .into_iter()
+                .zip(deferred)
+                .map(|(r, d)| match r {
+                    Some(lvl) => lvl,
+                    None => {
+                        let rl = d.expect("either ready or deferred level must be populated");
+                        let lo = if rl.lo.is_finite() { rl.lo } else { global_lo };
+                        let hi = if rl.hi.is_finite() && (rl.hi - lo) >= 1e-4 {
+                            rl.hi
+                        } else {
+                            (lo + 1.0).max(global_hi)
+                        };
+                        quantize_stars_level(rl, lo, hi)
+                    }
+                })
+                .collect()
+        };
 
         return MultilevelVolume {
             resolution: n,
@@ -3026,5 +3144,154 @@ mod tests {
         snap.x_hi.clear();
         let n_h2_empty = evaluate_cell_linear_snapshot(VolumeField::H2, &snap, 0, 0.0);
         assert!((n_h2_empty - n_h2_zero).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn test_stars_gri_multilevel_exact_quantization_equivalence() {
+        use crate::snapshot::StarParticles;
+
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_000)).unwrap();
+        let n_stars = 192usize;
+        let mut x = Vec::with_capacity(n_stars);
+        let mut y = Vec::with_capacity(n_stars);
+        let mut z = Vec::with_capacity(n_stars);
+        let mut lum_g = Vec::with_capacity(n_stars);
+        let mut lum_r = Vec::with_capacity(n_stars);
+        let mut lum_i = Vec::with_capacity(n_stars);
+        for i in 0..n_stars {
+            let t = (i as f32 + 0.5) / (n_stars as f32);
+            let r = 0.5 + 35.0 * t * t;
+            let phi = i as f32 * 0.83;
+            x.push(r * phi.cos());
+            y.push(r * phi.sin());
+            z.push((t - 0.5) * 1.5);
+            lum_g.push(1.4e7 * (1.0 + 0.2 * (i % 5) as f32));
+            lum_r.push(1.0e7 * (1.0 + 0.1 * (i % 3) as f32));
+            lum_i.push(0.8e7 * (1.0 + 0.15 * (i % 4) as f32));
+        }
+        let hsml = estimate_adaptive_star_hsml_kpc(&x, &y, &z);
+        snap.stars = Some(StarParticles {
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            hsml_kpc: hsml,
+            lum_g,
+            lum_r,
+            lum_i,
+            ..Default::default()
+        });
+
+        let idx = SpatialIndex::build(&snap);
+        let req = MultilevelVolumeRequest {
+            center_kpc: [0.0, 0.0, 0.0],
+            half_width_kpc: 200.0,
+            resolution: 24,
+            field: VolumeField::StarsGri,
+            redshift: None,
+        };
+
+        // Reference sequential log10 min/max + sequential quantization from raw linear levels
+        let raw_levels: Vec<RawStarsLevel> = MULTILEVEL_HALF_FRACTIONS
+            .iter()
+            .enumerate()
+            .map(|(li, &frac)| {
+                deposit_stars_gri_level(
+                    &snap,
+                    &idx,
+                    req.center_kpc,
+                    req.half_width_kpc * frac,
+                    req.half_width_kpc,
+                    req.resolution,
+                    li,
+                )
+            })
+            .collect();
+
+        let mut ref_global_lo = f32::INFINITY;
+        let mut ref_global_hi = f32::NEG_INFINITY;
+        for rl in &raw_levels {
+            let mut seq_lo = f32::INFINITY;
+            let mut seq_hi = f32::NEG_INFINITY;
+            for chunk in rl.rgba_linear.as_chunks::<4>().0 {
+                for &ch in &chunk[..3] {
+                    if ch > 1e-12 && ch.is_finite() {
+                        let lv = ch.log10();
+                        seq_lo = seq_lo.min(lv);
+                        seq_hi = seq_hi.max(lv);
+                    }
+                }
+            }
+            assert_eq!(rl.lo.to_bits(), seq_lo.to_bits(), "linear min/max log10 must be bit-exact");
+            assert_eq!(rl.hi.to_bits(), seq_hi.to_bits(), "linear min/max log10 must be bit-exact");
+            if seq_lo.is_finite() {
+                ref_global_lo = ref_global_lo.min(seq_lo);
+            }
+            if seq_hi.is_finite() {
+                ref_global_hi = ref_global_hi.max(seq_hi);
+            }
+        }
+
+        // 1. Fixed-bounds path (zero intermediate Vec<f32> buffers)
+        let fixed_vol =
+            voxelize_multilevel_with_bounds(&snap, &idx, &req, None, Some(&STARS_LEVEL_BOUNDS));
+        assert_eq!(fixed_vol.lo.to_bits(), ref_global_lo.to_bits());
+        assert_eq!(fixed_vol.hi.to_bits(), ref_global_hi.to_bits());
+        for (li, (rl, lvl)) in raw_levels.iter().zip(fixed_vol.levels.iter()).enumerate() {
+            let (lvl_lo, lvl_hi) = STARS_LEVEL_BOUNDS[li];
+            let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
+            let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
+            let mut expected = vec![0u8; rl.rgba_linear.len()];
+            let mut exp_non_empty = 0usize;
+            for (dst, src) in expected
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rl.rgba_linear.as_chunks::<4>().0)
+            {
+                dst[0] = if src[0] >= star_floor {
+                    quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
+                } else {
+                    0
+                };
+                dst[1] = if src[1] >= star_floor {
+                    quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
+                } else {
+                    0
+                };
+                dst[2] = if src[2] >= star_floor {
+                    quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
+                } else {
+                    0
+                };
+                dst[3] = if src[3] >= dust_floor {
+                    quantize_dust_raymarch(src[3].log10())
+                } else {
+                    0
+                };
+                if dst[0] > 0 || dst[1] > 0 || dst[2] > 0 || dst[3] > 0 {
+                    exp_non_empty += 1;
+                }
+            }
+            assert_eq!(lvl.data, expected, "fixed-bounds S{li} RGBA8 mismatch");
+            assert_eq!(lvl.non_empty_voxels, exp_non_empty);
+        }
+
+        // 2. Dynamic-bounds path (immediate per-level quantization & drop)
+        let dyn_vol = voxelize_multilevel_with_bounds(&snap, &idx, &req, None, None);
+        assert_eq!(dyn_vol.lo.to_bits(), ref_global_lo.to_bits());
+        assert_eq!(dyn_vol.hi.to_bits(), ref_global_hi.to_bits());
+        for (li, (rl, lvl)) in raw_levels.into_iter().zip(dyn_vol.levels.iter()).enumerate() {
+            let lo = if rl.lo.is_finite() { rl.lo } else { ref_global_lo };
+            let hi = if rl.hi.is_finite() && (rl.hi - lo) >= 1e-4 {
+                rl.hi
+            } else {
+                (lo + 1.0).max(ref_global_hi)
+            };
+            let ref_lvl = quantize_stars_level(rl, lo, hi);
+            assert_eq!(lvl.data, ref_lvl.data, "dynamic-bounds S{li} RGBA8 mismatch");
+            assert_eq!(lvl.non_empty_voxels, ref_lvl.non_empty_voxels);
+            assert_eq!(lvl.lo.to_bits(), ref_lvl.lo.to_bits());
+            assert_eq!(lvl.hi.to_bits(), ref_lvl.hi.to_bits());
+        }
     }
 }

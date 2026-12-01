@@ -248,53 +248,140 @@ impl LocalVoronoiIndex {
 
         if let Some(half_ext) = half_extent_kpc {
             let h = half_ext.max(1e-9);
-            // Determine maximum hsml inside or near the region to keep an accurate Voronoi ghost halo.
-            let mut region_max_hsml = 0.0_f64;
-            for i in 0..n {
-                let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
-                let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
-                let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
-                if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
-                    let hi = snapshot.hsml_kpc[i] as f64;
-                    if hi.is_finite() && hi > region_max_hsml {
-                        region_max_hsml = hi;
+            // Pass 1: Determine maximum hsml inside or near the region to keep an accurate Voronoi ghost halo.
+            let region_max_hsml = if n >= 16_384 {
+                (0..n)
+                    .into_par_iter()
+                    .fold(
+                        || 0.0_f64,
+                        |mut acc, i| {
+                            let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                            let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                            let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                            if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
+                                let hi = snapshot.hsml_kpc[i] as f64;
+                                if hi.is_finite() && hi > acc {
+                                    acc = hi;
+                                }
+                            }
+                            acc
+                        },
+                    )
+                    .reduce(|| 0.0_f64, f64::max)
+            } else {
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                    let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                    let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                    if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
+                        let hi = snapshot.hsml_kpc[i] as f64;
+                        if hi.is_finite() && hi > acc {
+                            acc = hi;
+                        }
                     }
                 }
-            }
+                acc
+            };
             let ghost = (region_max_hsml * 2.5).max(h * 0.35);
             let select_bound = h + ghost;
 
-            for i in 0..n {
-                let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
-                let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
-                let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
-                if lx.abs() <= select_bound && ly.abs() <= select_bound && lz.abs() <= select_bound
-                {
-                    let hs = snapshot.hsml_kpc[i];
+            // Pass 2: Select all cells inside target_kpc ± select_bound in deterministic ascending cell order.
+            if n >= 16_384 {
+                let selected: Vec<([f32; 3], f32, u32)> = (0..n)
+                    .into_par_iter()
+                    .filter_map(|i| {
+                        let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                        let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                        let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                        if lx.abs() <= select_bound
+                            && ly.abs() <= select_bound
+                            && lz.abs() <= select_bound
+                        {
+                            Some(([lx as f32, ly as f32, lz as f32], snapshot.hsml_kpc[i], i as u32))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                local_positions.reserve(selected.len());
+                local_hsml.reserve(selected.len());
+                cell_ids.reserve(selected.len());
+                for (pos, hs, cid) in selected {
                     if hs > max_hsml {
                         max_hsml = hs;
                     }
-                    local_positions.push([lx as f32, ly as f32, lz as f32]);
+                    local_positions.push(pos);
                     local_hsml.push(hs);
-                    cell_ids.push(i as u32);
+                    cell_ids.push(cid);
+                }
+            } else {
+                for i in 0..n {
+                    let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                    let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                    let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                    if lx.abs() <= select_bound
+                        && ly.abs() <= select_bound
+                        && lz.abs() <= select_bound
+                    {
+                        let hs = snapshot.hsml_kpc[i];
+                        if hs > max_hsml {
+                            max_hsml = hs;
+                        }
+                        local_positions.push([lx as f32, ly as f32, lz as f32]);
+                        local_hsml.push(hs);
+                        cell_ids.push(i as u32);
+                    }
                 }
             }
 
             // If no cells fell inside the tight zoom box (e.g., sparse outer halo), include the
             // nearest cell so the domain still has a valid Voronoi partition.
             if local_positions.is_empty() {
-                let mut best_i = 0usize;
-                let mut best_d2 = f64::INFINITY;
-                for i in 0..n {
-                    let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
-                    let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
-                    let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
-                    let d2 = lx * lx + ly * ly + lz * lz;
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_i = i;
+                let best_i = if n >= 16_384 {
+                    (0..n)
+                        .into_par_iter()
+                        .fold(
+                            || (f64::INFINITY, usize::MAX),
+                            |(mut best_d2, mut best_idx), i| {
+                                let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                                let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                                let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                                let d2 = lx * lx + ly * ly + lz * lz;
+                                if d2 < best_d2 || (d2 == best_d2 && i < best_idx) {
+                                    best_d2 = d2;
+                                    best_idx = i;
+                                }
+                                (best_d2, best_idx)
+                            },
+                        )
+                        .reduce(
+                            || (f64::INFINITY, usize::MAX),
+                            |a, b| {
+                                if a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1) {
+                                    a
+                                } else {
+                                    b
+                                }
+                            },
+                        )
+                        .1
+                        .min(n - 1)
+                } else {
+                    let mut best_i = 0usize;
+                    let mut best_d2 = f64::INFINITY;
+                    for i in 0..n {
+                        let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                        let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                        let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                        let d2 = lx * lx + ly * ly + lz * lz;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_i = i;
+                        }
                     }
-                }
+                    best_i
+                };
                 let lx = snapshot.x_kpc[best_i] as f64 - target_kpc[0];
                 let ly = snapshot.y_kpc[best_i] as f64 - target_kpc[1];
                 let lz = snapshot.z_kpc[best_i] as f64 - target_kpc[2];
@@ -1508,5 +1595,86 @@ mod tests {
             &mut acc_den_empty,
         );
         assert!((acc_num_empty - acc_num).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn test_local_voronoi_index_zoomed_parallel_equivalence() {
+        // n = 20_000 >= 16_384 exercises the Rayon parallel zoomed-cache-miss path
+        let n = 20_000usize;
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(n)).unwrap();
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_f32 = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        for i in 0..n {
+            snap.x_kpc[i] = (next_f32() - 0.5) * 400.0;
+            snap.y_kpc[i] = (next_f32() - 0.5) * 400.0;
+            snap.z_kpc[i] = (next_f32() - 0.5) * 400.0;
+            snap.hsml_kpc[i] = 0.5 + next_f32() * 6.0;
+        }
+
+        // Case 1: populated zoomed region
+        let target = [15.25, -22.75, 8.5];
+        let h = 25.0_f64;
+        let idx = LocalVoronoiIndex::build(&snap, target, Some(h));
+
+        let mut ref_region_max = 0.0_f64;
+        for i in 0..n {
+            let lx = snap.x_kpc[i] as f64 - target[0];
+            let ly = snap.y_kpc[i] as f64 - target[1];
+            let lz = snap.z_kpc[i] as f64 - target[2];
+            if lx.abs() <= h && ly.abs() <= h && lz.abs() <= h {
+                let hi = snap.hsml_kpc[i] as f64;
+                if hi.is_finite() && hi > ref_region_max {
+                    ref_region_max = hi;
+                }
+            }
+        }
+        let select_bound = h + (ref_region_max * 2.5).max(h * 0.35);
+        let mut ref_pos = Vec::new();
+        let mut ref_hsml = Vec::new();
+        let mut ref_ids = Vec::new();
+        let mut ref_max_hsml = 0.0_f32;
+        for i in 0..n {
+            let lx = snap.x_kpc[i] as f64 - target[0];
+            let ly = snap.y_kpc[i] as f64 - target[1];
+            let lz = snap.z_kpc[i] as f64 - target[2];
+            if lx.abs() <= select_bound && ly.abs() <= select_bound && lz.abs() <= select_bound {
+                let hs = snap.hsml_kpc[i];
+                if hs > ref_max_hsml {
+                    ref_max_hsml = hs;
+                }
+                ref_pos.push([lx as f32, ly as f32, lz as f32]);
+                ref_hsml.push(hs);
+                ref_ids.push(i as u32);
+            }
+        }
+
+        assert_eq!(idx.num_cells, ref_ids.len());
+        assert_eq!(idx.cell_ids, ref_ids);
+        assert_eq!(idx.local_hsml, ref_hsml);
+        assert_eq!(idx.local_positions, ref_pos);
+        assert!((idx.max_hsml_kpc as f64 - ref_max_hsml as f64).abs() < 1e-11);
+
+        // Case 2: empty zoomed region (nearest-cell parallel fallback)
+        let far_target = [5000.0, 5000.0, 5000.0];
+        let far_idx = LocalVoronoiIndex::build(&snap, far_target, Some(0.1));
+        let mut best_i = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for i in 0..n {
+            let lx = snap.x_kpc[i] as f64 - far_target[0];
+            let ly = snap.y_kpc[i] as f64 - far_target[1];
+            let lz = snap.z_kpc[i] as f64 - far_target[2];
+            let d2 = lx * lx + ly * ly + lz * lz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_i = i;
+            }
+        }
+        assert_eq!(far_idx.num_cells, 1);
+        assert_eq!(far_idx.cell_ids[0], best_i as u32);
     }
 }

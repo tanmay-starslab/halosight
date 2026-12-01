@@ -117,15 +117,30 @@ pub(crate) fn is_upstream_circuit_failure(status: reqwest::StatusCode) -> bool {
 }
 
 pub(crate) async fn check_update_handler(State(state): State<AppState>) -> Json<CheckUpdateResponse> {
-    let host = cache::extract_url_host(GITHUB_RELEASES_API_URL);
+    Json(
+        check_update_from_url(
+            &state,
+            GITHUB_RELEASES_API_URL,
+            crate::bounded_http::MAX_UPSTREAM_METADATA_BYTES,
+        )
+        .await,
+    )
+}
+
+async fn check_update_from_url(
+    state: &AppState,
+    releases_api_url: &str,
+    max_body_bytes: usize,
+) -> CheckUpdateResponse {
+    let host = cache::extract_url_host(releases_api_url);
     if !state.circuit_breaker.allow_request(&host) {
         state.inc_circuit_open_skip();
-        return Json(fallback_update_response());
+        return fallback_update_response();
     }
 
     let mut req = state
         .http_client
-        .get(GITHUB_RELEASES_API_URL)
+        .get(releases_api_url)
         .timeout(Duration::from_secs(5))
         .header(header::USER_AGENT, "Cosmic-Gas-Studio")
         .header(header::ACCEPT, "application/vnd.github+json");
@@ -141,7 +156,7 @@ pub(crate) async fn check_update_handler(State(state): State<AppState>) -> Json<
         Ok(r) => r,
         Err(_) => {
             state.circuit_breaker.record_failure(&host);
-            return Json(fallback_update_response());
+            return fallback_update_response();
         }
     };
 
@@ -150,20 +165,20 @@ pub(crate) async fn check_update_handler(State(state): State<AppState>) -> Json<
             state.circuit_breaker.record_failure(&host);
         }
         // 401/403/404 (e.g. private repo without token) or rate limit -> graceful fallback
-        return Json(fallback_update_response());
+        return fallback_update_response();
     }
 
-    let bytes = match resp.bytes().await {
+    let bytes = match crate::bounded_http::read_bounded_bytes(resp, max_body_bytes).await {
         Ok(b) => b,
         Err(_) => {
             state.circuit_breaker.record_failure(&host);
-            return Json(fallback_update_response());
+            return fallback_update_response();
         }
     };
     state.circuit_breaker.record_success(&host);
 
     let Ok(release) = serde_json::from_slice::<GitHubReleasePayload>(&bytes) else {
-        return Json(fallback_update_response());
+        return fallback_update_response();
     };
 
     let latest_version = release
@@ -193,7 +208,7 @@ pub(crate) async fn check_update_handler(State(state): State<AppState>) -> Json<
         "up_to_date".to_string()
     };
 
-    Json(CheckUpdateResponse {
+    CheckUpdateResponse {
         current_version: ENGINE_VERSION.to_string(),
         latest_version,
         update_available,
@@ -203,7 +218,7 @@ pub(crate) async fn check_update_handler(State(state): State<AppState>) -> Json<
         platform: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         status,
-    })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1236,5 +1251,79 @@ pub(crate) async fn fs_list_handler(Query(query): Query<FsListQuery>) -> Respons
             Json(serde_json::json!({ "error": format!("Filesystem list worker failed: {e}") })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod bounded_http_tests {
+    use super::*;
+    use axum::routing::get;
+
+    #[tokio::test]
+    async fn check_update_from_url_enforces_bounded_response_size() {
+        let app = axum::Router::new()
+            .route(
+                "/releases/valid",
+                get(|| async {
+                    serde_json::json!({
+                        "tag_name": "v99.1.0",
+                        "html_url": "https://example.invalid/releases/v99.1.0",
+                        "body": "Release notes",
+                        "assets": []
+                    })
+                    .to_string()
+                }),
+            )
+            .route(
+                "/releases/oversized",
+                get(|| async {
+                    serde_json::json!({
+                        "tag_name": "v99.2.0",
+                        "body": "A".repeat(2048),
+                        "assets": []
+                    })
+                    .to_string()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-routes-system-bounded-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+
+        // 1. Valid bounded JSON response parses latest version cleanly
+        let ok = check_update_from_url(
+            &state,
+            &format!("http://{addr}/releases/valid"),
+            1024,
+        )
+        .await;
+        assert!(ok.update_available);
+        assert_eq!(ok.latest_version, "99.1.0");
+        assert_eq!(ok.status, "update_available");
+
+        // 2. Oversized JSON response is rejected and falls back gracefully
+        let oversized = check_update_from_url(
+            &state,
+            &format!("http://{addr}/releases/oversized"),
+            256,
+        )
+        .await;
+        assert!(!oversized.update_available);
+        assert_eq!(oversized.status, "releases_page");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
