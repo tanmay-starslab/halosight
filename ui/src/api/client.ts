@@ -4294,17 +4294,31 @@ export async function fetchRadialProfiles(
   return buildOfflineVirialRadialProfile(req);
 }
 
+function positiveFiniteOr(value: number | undefined | null, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
 function buildOfflineVirialRadialProfile(req: RadialProfilesRequest): RadialProfilesResponse {
-  const nBins = Math.max(8, Math.min(64, req.n_bins ?? 24));
+  const rawNBins =
+    typeof req.n_bins === 'number' && Number.isFinite(req.n_bins) ? Math.round(req.n_bins) : 24;
+  const nBins = Math.max(8, Math.min(64, rawNBins));
   const sector: RadialProfileSector = req.sector ?? 'all_sky';
   const scale = req.halo_meta?.scale ?? 'CGM';
-  const isCluster = scale === 'ICM' || (req.halo_meta?.m200c ?? 0) >= 5e13;
-  const r200 = req.r200c_kpc ?? req.halo_meta?.r200c ?? (isCluster ? 1500 : 220);
-  const r500 = req.r500c_kpc ?? 0.65 * r200;
-  const m200 = req.m200c_msun ?? req.halo_meta?.m200c ?? (isCluster ? 4.2e14 : 1.2e12);
-  const redshift = req.halo_meta?.redshift ?? 0;
-  const rMin = req.r_min_kpc ?? Math.max(0.5, 0.01 * r200);
-  const rMax = req.r_max_kpc ?? 1.5 * r200;
+  const metaM200 = req.halo_meta?.m200c;
+  const isCluster =
+    scale === 'ICM' || (typeof metaM200 === 'number' && Number.isFinite(metaM200) && metaM200 >= 5e13);
+  const defaultR200 = isCluster ? 1500 : 220;
+  const defaultM200 = isCluster ? 4.2e14 : 1.2e12;
+  const r200 = positiveFiniteOr(req.r200c_kpc, positiveFiniteOr(req.halo_meta?.r200c, defaultR200));
+  const r500 = positiveFiniteOr(req.r500c_kpc, 0.65 * r200);
+  const m200 = positiveFiniteOr(req.m200c_msun, positiveFiniteOr(req.halo_meta?.m200c, defaultM200));
+  const redshift =
+    typeof req.halo_meta?.redshift === 'number' && Number.isFinite(req.halo_meta.redshift)
+      ? req.halo_meta.redshift
+      : 0;
+  const defaultRMin = Math.max(0.5, 0.01 * r200);
+  const rMin = Math.max(1e-3, positiveFiniteOr(req.r_min_kpc, defaultRMin));
+  const rMax = Math.max(rMin * 1.1, positiveFiniteOr(req.r_max_kpc, 1.5 * r200));
   const lnMin = Math.log(rMin);
   const lnMax = Math.log(rMax);
   const dln = (lnMax - lnMin) / nBins;
@@ -4428,7 +4442,7 @@ function buildOfflineVirialRadialProfile(req: RadialProfilesRequest): RadialProf
       relaxedness_label: 'Relaxed',
     },
     csv: `${csvRows.join('\n')}\n`,
-    latex: `% Cosmic Gas Studio Virial Reference Table\n\\begin{deluxetable}{rrrr}\n\\startdata\n${bins
+    latex: `% HaloSight Virial Reference Table\n\\begin{deluxetable}{rrrr}\n\\startdata\n${bins
       .slice(0, 12)
       .map(
         (b) =>

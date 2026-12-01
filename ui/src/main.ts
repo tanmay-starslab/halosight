@@ -996,6 +996,7 @@ function bootstrap(): void {
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
@@ -1574,6 +1575,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const lenstronomyToolkitModal = createLazyModal(
+    'lenstronomyToolkit',
+    () => import('./components/LenstronomyToolkitModal'),
+    (m) => new m.LenstronomyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const arepoSublinkToolkitModal = createLazyModal(
@@ -2783,6 +2790,10 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'lenstronomy':
+      case 'lenstronomy-toolkit':
+        openLenstronomyToolkit({ presetId: presetId ?? undefined });
+        return true;
       case 'arepo-sublink':
       case 'arepo-sublink-toolkit':
       case 'arepo':
@@ -3968,6 +3979,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openLenstronomyToolkit = (opts?: { presetId?: string | null }) => {
+    void lenstronomyToolkitModal.open(opts);
+  };
+
   openArepoSublinkToolkit = (opts?: { presetId?: string | null }) => {
     void arepoSublinkToolkitModal.open(opts);
   };
@@ -4987,6 +5002,7 @@ function bootstrap(): void {
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
     onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),

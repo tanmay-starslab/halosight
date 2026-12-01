@@ -74,6 +74,7 @@ pub mod ionization;
 pub mod jwst_nebular;
 pub mod kinematics;
 pub mod lensing;
+pub mod lenstronomy_toolkit;
 pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
@@ -495,6 +496,12 @@ pub use kinematics::{
     RadialEnsembleBin, RadialEnsembleStats, SpectrumKinematics, ThermalDecompResult,
     ThermalRegime, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN,
     C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS, TWO_KB_OVER_MP_KMS2_PER_K,
+};
+pub use lenstronomy_toolkit::{
+    detect_local_lenstronomy_bridge, q_pa_to_e1_e2, run_lenstronomy_toolkit, CurvePoint2D,
+    H0DelayPoint, LensEval, LensedImageSolution, LensingCosmologySummary,
+    LenstronomyExternalBridgeStatus, LenstronomyPreset, LenstronomySummary,
+    LenstronomyToolkitRequest, LenstronomyToolkitResponse, LENSTRONOMY_BIBTEX,
 };
 pub use lensing::{
     build_analytical_sis_sigma, comoving_distance_mpc, compute_lensing_cosmology,
