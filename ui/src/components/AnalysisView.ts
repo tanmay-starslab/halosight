@@ -1837,9 +1837,9 @@ function phaseColor(logT: number, pal: AnalysisPalette): string {
 }
 
 function phaseName(logT: number): string {
-  if (logT < 4.5) return 'Cold (<10^4.5 K)';
-  if (logT <= 5.5) return 'Cool/Warm (10^4.5–10^5.5 K)';
-  return 'Hot (>10^5.5 K)';
+  if (logT < 4.5) return 'Cold (<10⁴.⁵ K)';
+  if (logT <= 5.5) return 'Cool/Warm (10⁴.⁵–10⁵.⁵ K)';
+  return 'Hot (>10⁵.⁵ K)';
 }
 
 /**
@@ -3011,9 +3011,9 @@ export class AnalysisView {
                 aria-selected="true"
                 tabindex="0"
                 data-analysis-mode="radial-phase"
-                data-tip-title="Radial Column &amp; T–n_H Phase"
+                data-tip-title="Radial Column &amp; T–nₕ Phase"
                 data-tip="Plot radial ion column density N_ion(b) alongside the sightline temperature-density phase diagram."
-                data-tip-physics="log N(b) [cm⁻²]  |  T [K] vs n_H [cm⁻³] + CLOUDY f_ion"
+                data-tip-physics="log N(b) [cm⁻²]  |  T [K] vs nₕ [cm⁻³] + CLOUDY f(ion)"
               >Radial &amp; Phase</button>
               <button
                 type="button"
@@ -3023,8 +3023,8 @@ export class AnalysisView {
                 tabindex="-1"
                 data-analysis-mode="fc-ion"
                 data-tip-title="Covering Fraction &amp; Ion Ratios"
-                data-tip="Compute radial covering fraction f_c(&gt;N_thresh) with Wilson 68% CI and ion-to-ion CIE/PIE diagnostics."
-                data-tip-physics="f_c(b) = k / n  |  log(N_Y / N_X) vs CLOUDY CIE &amp; PIE"
+                data-tip="Compute radial covering fraction fc(&gt;N(thresh)) with Wilson 68% CI and ion-to-ion CIE/PIE diagnostics."
+                data-tip-physics="fc(b) = k / n  |  log(N(Y) / N(X)) vs CLOUDY CIE &amp; PIE"
               >Covering &amp; Ratios</button>
               <button
                 type="button"
@@ -3035,7 +3035,7 @@ export class AnalysisView {
                 data-analysis-mode="los"
                 data-tip-title="1D Line-of-Sight Gas Profile"
                 data-tip="Inspect density, temperature, metallicity, and Doppler velocity along the 3D ray path s [kpc]."
-                data-tip-physics="n_H(s), T(s), Z(s), v_los(s)  |  Linked to 3D ray parcel"
+                data-tip-physics="nₕ(s), T(s), Z(s), vₗₒₛ(s)  |  Linked to 3D ray parcel"
               >LOS Profile</button>
               <button
                 type="button"
@@ -3056,8 +3056,8 @@ export class AnalysisView {
                 tabindex="-1"
                 data-analysis-mode="profiles"
                 data-tip-title="3D Thermodynamic Radial Profiles"
-                data-tip="Spherical/sector profiles of electron density, T_sl, entropy K(r), precipitation t_cool/t_ff, and mass flux."
-                data-tip-physics="K = k_B T n_e⁻²/³ [keV cm²]  |  Voit+15 t_cool / t_ff"
+                data-tip="Spherical/sector profiles of electron density, T(sl), entropy K(r), precipitation t(cool)/t(ff), and mass flux."
+                data-tip-physics="K = kB T nₑ⁻²/³ [keV cm²]  |  Voit+15 t(cool) / t(ff)"
               >Profiles</button>
               <button
                 type="button"
@@ -3147,7 +3147,7 @@ export class AnalysisView {
                 class="segmented-btn active"
                 data-phase-color="metallicity"
                 data-tip-title="Color by Gas Metallicity Z"
-                data-tip="Shade T–n_H phase parcels by solar-normalized metallicity to distinguish enriched outflows from pristine inflows."
+                data-tip="Shade T–nₕ phase parcels by solar-normalized metallicity to distinguish enriched outflows from pristine inflows."
                 data-tip-physics="log₁₀(Z / Z_☉)"
               >${formatMathHtml('Metallicity Z')}</button>
               <button
@@ -3162,9 +3162,9 @@ export class AnalysisView {
                 type="button"
                 class="segmented-btn"
                 data-phase-color="fion"
-                data-tip-title="Color by CLOUDY f_ion"
+                data-tip-title="Color by CLOUDY f(ion)"
                 data-tip="Shade parcels by the exact CLOUDY equilibrium ionization fraction for the selected ion."
-                data-tip-physics="f_ion(n_H, T, z) ∈ [0, 1]"
+                data-tip-physics="f(ion)(nₕ, T, z) ∈ [0, 1]"
               >${formatMathHtml('f_ion')}</button>
             </div>
             <button
@@ -3173,8 +3173,8 @@ export class AnalysisView {
               data-cloudy-contour-toggle
               aria-pressed="true"
               data-tip-title="CLOUDY Ionization Contours"
-              data-tip="Overlay 5%, 25%, and 50% peak f_ion contours from the active CLOUDY photo+collisional ionization grid."
-              data-tip-physics="CIE (T-driven) &amp; PIE (n_H-driven) ionization loci"
+              data-tip="Overlay 5%, 25%, and 50% peak f(ion) contours from the active CLOUDY photo+collisional ionization grid."
+              data-tip-physics="CIE (T-driven) &amp; PIE (nₕ-driven) ionization loci"
             >
               <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
               <span>${formatMathHtml('CLOUDY f_ion')}</span>
@@ -3241,7 +3241,7 @@ export class AnalysisView {
                 data-fc-map-toggle
                 aria-pressed="false"
                 aria-label="Covering fraction from the full-precision ion column map"
-                data-tip-title="Column Map f_c"
+                data-tip-title="Column Map fc"
                 data-tip="Dotted curve: f_c(R) from every pixel of a full-precision ion column map of the loaded snapshot, one sightline per pixel."
                 data-tip-physics="Needs a snapshot loaded in the local server"
               >
@@ -7352,7 +7352,7 @@ export class AnalysisView {
         ctx.fillStyle = pal.activeCompareText;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
-        ctx.fillText('Δf_c(b) = Active − Ref  [-1.0 .. +1.0]', plot.x + 8, plot.y + 6);
+        drawMathText(ctx, 'Δf_{c}(b) = Active − Ref  [−1.0 .. +1.0]', plot.x + 8, plot.y + 6, { align: 'left', baseline: 'top', color: pal.activeCompareText });
         ctx.restore();
       } else if (refScreenBins.length >= 1 && (fcCmpMode === 'overlay' || (fcCmpMode === 'blink' && this.blinkSide === 'ref'))) {
         ctx.save();
@@ -8732,7 +8732,7 @@ export class AnalysisView {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillStyle = pal.losNhText;
     ctx.textAlign = 'center';
-    ctx.fillText('log₁₀ n_H  [cm⁻³]', 0, 0);
+    drawMathText(ctx, 'log₁₀ n_{H}  [cm⁻³]', 0, 0, { align: 'center', color: pal.losNhText, size: 12, weight: 600 });
     ctx.restore();
 
     // Right Y-axis ticks & rotated title (log10 T in cyan/teal)
@@ -9695,7 +9695,7 @@ export class AnalysisView {
       ctx.fillStyle = pal.accentText;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'bottom';
-      ctx.fillText(`N_th ${this.fcThreshold.toFixed(1)}`, topRect.x + topRect.w - 5, yThresh - 2);
+      drawMathText(ctx, `N_{th} ${this.fcThreshold.toFixed(1)}`, topRect.x + topRect.w - 5, yThresh - 2, { align: 'right', baseline: 'bottom', color: pal.accentText });
     }
 
     const validBins = result.bins.filter(

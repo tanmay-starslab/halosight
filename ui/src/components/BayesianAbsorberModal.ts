@@ -1598,7 +1598,7 @@ export class BayesianAbsorberModal {
               <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" title="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
             </td>
             <td>
-              <button type="button" class="ba-del-btn" data-col="del" title="Remove ion constraint">&times;</button>
+              <button type="button" class="ba-del-btn" data-col="del" aria-label="Remove ion constraint" title="Remove ion constraint">&times;</button>
             </td>
           </tr>
         `;

@@ -191,7 +191,7 @@ const PRESET_DEFAULTS: Record<
     spin: 0.7,
     tilt: 22,
     fGas: 0.22,
-    label: 'LISA Golden 10^6 M_sun (z = 1)',
+    label: 'LISA Golden 10⁶ M☉ (z = 1)',
   },
   nanograv_pta: {
     logM1: 9.0,
@@ -201,7 +201,7 @@ const PRESET_DEFAULTS: Record<
     spin: 0.55,
     tilt: 48,
     fGas: 0.035,
-    label: 'NANOGrav PTA 10^9 M_sun (OJ 287-like)',
+    label: 'NANOGrav PTA 10⁹ M☉ (OJ 287-like)',
   },
   jwst_seed: {
     logM1: 5.0,
@@ -211,7 +211,7 @@ const PRESET_DEFAULTS: Record<
     spin: 0.85,
     tilt: 35,
     fGas: 0.48,
-    label: 'High-z JWST Seed (10^5 M_sun, z = 7)',
+    label: 'High-z JWST Seed (10⁵ M☉, z = 7)',
   },
   tng50_merger: {
     logM1: 7.4,
@@ -231,7 +231,7 @@ const PRESET_DEFAULTS: Record<
     spin: 0.32,
     tilt: 18,
     fGas: 0.12,
-    label: 'GW150914 Stellar BBH Anchor (36 + 29 M_sun)',
+    label: 'GW150914 Stellar BBH Anchor (36 + 29 M☉)',
   },
 };
 
@@ -469,7 +469,7 @@ export class GwSmbhModal {
         <nav class="gw-tabs" role="tablist" aria-label="Gravitational-Wave Analysis Views">
           <button type="button" class="gw-tab-btn active" role="tab" aria-selected="true" data-tab="strain"
             data-tip-title="Characteristic Strain Spectrum"
-            data-tip="Multi-decade log-log h_c(f) from 10^-9 to 10^3 Hz across NANOGrav PTA, LISA Robson+19, and LVK O4.">
+            data-tip="Multi-decade log-log hc(f) from 10⁻⁹ to 10³ Hz across NANOGrav PTA, LISA Robson+19, and LVK O4.">
             ${formatMathHtml('1. Strain $h_c(f)$ vs LISA / PTA / LVK')}
           </button>
           <button type="button" class="gw-tab-btn" role="tab" aria-selected="false" data-tab="hardening"
@@ -479,12 +479,12 @@ export class GwSmbhModal {
           </button>
           <button type="button" class="gw-tab-btn" role="tab" aria-selected="false" data-tab="sgwb"
             data-tip-title="PTA Stochastic Background & LISA Horizon"
-            data-tip="Compare SGWB h_c(f) = A_yr (f/yr^-1)^(-2/3) against NANOGrav 15-yr, EPTA, PPTA, and inspect the LISA mass-redshift SNR horizon.">
+            data-tip="Compare SGWB hc(f) = Ayr (f / yr⁻¹)⁻²/³ against NANOGrav 15-yr, EPTA, PPTA, and inspect the LISA mass-redshift SNR horizon.">
             ${formatMathHtml('3. NANOGrav 15-yr SGWB & Merger Population')}
           </button>
           <button type="button" class="gw-tab-btn" role="tab" aria-selected="false" data-tab="recoil"
             data-tip-title="GW Recoil Kick & EM/CGM Counterpart"
-            data-tip="Compare Campanelli+07 / Lousto+12 numerical-relativity recoil velocity against host v_esc and predict X-ray/UV/Radio flare cadence.">
+            data-tip="Compare Campanelli+07 / Lousto+12 numerical-relativity recoil velocity against host v(esc) and predict X-ray/UV/Radio flare cadence.">
             ${formatMathHtml('4. GW Recoil Kick & EM/CGM Counterpart')}
           </button>
         </nav>
@@ -493,7 +493,7 @@ export class GwSmbhModal {
           <aside class="gw-sidebar" aria-label="Binary and Host Parameters">
             <div class="gw-section-head">Binary Parameters</div>
 
-            <div class="gw-slider-row" data-tip-title="Primary Black Hole Mass" data-tip="Primary SMBH or BBH mass log10(M_1 / M_sun). Sets ISCO frequency and detector band.">
+            <div class="gw-slider-row" data-tip-title="Primary Black Hole Mass" data-tip="Primary SMBH or BBH mass log₁₀(M₁ / M☉). Sets ISCO frequency and detector band.">
               <div class="gw-slider-head">
                 <span>${formatMathHtml('$\\log_{10}(M_1 / M_\\odot)$')}</span>
                 <span class="mono" data-val="logm1">6.00</span>
@@ -543,7 +543,7 @@ export class GwSmbhModal {
               <input type="range" data-slider="tilt" min="0" max="90" step="1" value="22" aria-label="Spin tilt angle" />
             </div>
 
-            <div class="gw-slider-row" data-tip-title="Nuclear Gas Fraction f_gas" data-tip="Circumbinary gas fraction driving viscous Type-II migration to overcome the Final Parsec Problem and powering post-merger X-ray flares.">
+            <div class="gw-slider-row" data-tip-title="Nuclear Gas Fraction" data-tip="Circumbinary gas fraction driving viscous Type-II migration to overcome the Final Parsec Problem and powering post-merger X-ray flares.">
               <div class="gw-slider-head">
                 <span>${formatMathHtml('Host Gas Fraction $f_{\\rm gas}$')}</span>
                 <span class="mono" data-val="fgas">0.22</span>
@@ -951,17 +951,17 @@ export class GwSmbhModal {
     }
     const eccBadge = this.el.querySelector('[data-slot="ecc-badge"]');
     if (eccBadge) {
-      eccBadge.textContent = `e_0 = ${d.eccentricity.toFixed(2)} | ${d.hardening.eccentric_speedup_factor.toFixed(1)}x Peters speedup`;
+      eccBadge.innerHTML = formatMathHtml(`$e_0 = ${d.eccentricity.toFixed(2)}$ | ${d.hardening.eccentric_speedup_factor.toFixed(1)}× Peters speedup`);
     }
     const recoilBadge = this.el.querySelector('[data-slot="recoil-badge"]');
     if (recoilBadge) {
-      recoilBadge.textContent = `v_kick / v_esc = ${d.recoil.kick_to_esc_ratio.toFixed(2)}`;
+      recoilBadge.innerHTML = formatMathHtml(`$v_{\\rm kick} / v_{\\rm esc} = ${d.recoil.kick_to_esc_ratio.toFixed(2)}$`);
       recoilBadge.classList.toggle('is-warn', d.recoil.kick_to_esc_ratio >= 1.0);
       recoilBadge.classList.toggle('is-ok', d.recoil.kick_to_esc_ratio < 0.4);
     }
     const flareBadge = this.el.querySelector('[data-slot="flare-badge"]');
     if (flareBadge) {
-      flareBadge.textContent = `Peak Delay ${d.recoil.flare_delay_days.toFixed(1)} d | M_shock = ${d.recoil.cgm_shock_mach.toFixed(1)}`;
+      flareBadge.innerHTML = formatMathHtml(`Peak Delay ${d.recoil.flare_delay_days.toFixed(1)} d | $M_{\\rm shock} = ${d.recoil.cgm_shock_mach.toFixed(1)}$`);
     }
   }
 
@@ -992,17 +992,17 @@ export class GwSmbhModal {
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('Total Hardening $t_{\\rm tot}$')}</span>
         <span class="gw-kpi-val mono">${escapeHtml(fmtGyr(d.hardening.t_total_gyr))}</span>
-        <span class="gw-kpi-sub">${escapeHtml(d.hardening.merges_within_hubble ? 'Merges < t_H' : 'Stalled > t_H')}</span>
+        <span class="gw-kpi-sub">${formatMathHtml(d.hardening.merges_within_hubble ? 'Merges $< t_H$' : 'Stalled $> t_H$')}</span>
       </div>
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('GW Recoil $v_{\\rm kick}$')}</span>
         <span class="gw-kpi-val mono">${escapeHtml(Math.round(d.recoil.v_kick_kms).toString())} km/s</span>
-        <span class="gw-kpi-sub mono">v_esc ${escapeHtml(Math.round(d.recoil.v_esc_kms).toString())} km/s</span>
+        <span class="gw-kpi-sub mono">${formatMathHtml('$v_{\\rm esc}$')} ${escapeHtml(Math.round(d.recoil.v_esc_kms).toString())} km s<sup>−1</sup></span>
       </div>
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('Distance $D_L(z)$')}</span>
         <span class="gw-kpi-val mono">${escapeHtml(fmtSci(d.luminosity_distance_mpc, 1))} Mpc</span>
-        <span class="gw-kpi-sub mono">t_LB ${escapeHtml(d.lookback_time_gyr.toFixed(2))} Gyr</span>
+        <span class="gw-kpi-sub mono">${formatMathHtml('$t_{\\rm LB}$')} ${escapeHtml(d.lookback_time_gyr.toFixed(2))} Gyr</span>
       </div>
     `;
   }
@@ -1280,12 +1280,12 @@ export class GwSmbhModal {
     ctx.textAlign = 'center';
     for (let lx = -9; lx <= 3; lx += 2) {
       const x = padL + ((lx - xMin) / (xMax - xMin)) * plotW;
-      ctx.fillText(`10^${lx}`, x, padT + plotH + 15);
+      drawMathText(ctx, `10^{${lx}}`, x, padT + plotH + 15, { align: 'center', size: 10, color: th.textMuted });
     }
     ctx.textAlign = 'right';
     for (let ly = -24; ly <= -13; ly += 2) {
       const y = padT + plotH - ((ly - yMin) / (yMax - yMin)) * plotH;
-      ctx.fillText(`10^${ly}`, padL - 7, y + 3);
+      drawMathText(ctx, `10^{${ly}}`, padL - 7, y + 3, { align: 'right', size: 10, color: th.textMuted });
     }
 
     drawMathText(ctx, 'Observed GW Frequency f [Hz]', padL + plotW / 2, padT + plotH + 33, {
@@ -1447,12 +1447,12 @@ export class GwSmbhModal {
     for (let lt = -4; lt <= Math.floor(logTMax); lt++) {
       const x = toX(Math.pow(10, lt));
       if (x >= padL && x <= padL + plotW) {
-        ctx.fillText(`10^${lt}`, x, padT + plotH + 14);
+        drawMathText(ctx, `10^{${lt}}`, x, padT + plotH + 14, { align: 'center', size: 10, color: th.textMuted });
       }
     }
     ctx.textAlign = 'right';
     for (let la = logAMin; la <= logAMax; la += 2) {
-      ctx.fillText(`10^${la}`, padL - 6, toY(Math.pow(10, la)) + 3);
+      drawMathText(ctx, `10^{${la}}`, padL - 6, toY(Math.pow(10, la)) + 3, { align: 'right', size: 10, color: th.textMuted });
     }
 
     drawMathText(ctx, 'Elapsed Merger Time t [Gyr]', padL + plotW / 2, padT + plotH + 32, {
@@ -1598,11 +1598,11 @@ export class GwSmbhModal {
     ctx.font = `10px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let la = logAMin; la <= logAMax; la += 2) {
-      ctx.fillText(`10^${la}`, toX(Math.pow(10, la)), padT + plotH + 14);
+      drawMathText(ctx, `10^{${la}}`, toX(Math.pow(10, la)), padT + plotH + 14, { align: 'center', size: 10, color: th.textMuted });
     }
     ctx.textAlign = 'right';
     for (let lt = -6; lt <= 4; lt += 2) {
-      ctx.fillText(`10^${lt}`, padL - 6, toY(Math.pow(10, lt)) + 3);
+      drawMathText(ctx, `10^{${lt}}`, padL - 6, toY(Math.pow(10, lt)) + 3, { align: 'right', size: 10, color: th.textMuted });
     }
 
     drawMathText(ctx, 'Binary Separation a [pc]', padL + plotW / 2, padT + plotH + 32, {
@@ -1772,7 +1772,7 @@ export class GwSmbhModal {
     ctx.textAlign = 'right';
     for (const ly of [-15.5, -15.0, -14.5, -14.0, -13.5]) {
       const y = padT + plotH - ((ly - yMin) / (yMax - yMin)) * plotH;
-      ctx.fillText(`10^${ly.toFixed(1)}`, padL - 6, y + 3);
+      drawMathText(ctx, `10^{${ly.toFixed(1)}}`, padL - 6, y + 3, { align: 'right', size: 10, color: th.textMuted });
     }
 
     drawMathText(ctx, 'GW Frequency f [nHz]', padL + plotW / 2, padT + plotH + 31, {
@@ -1882,7 +1882,7 @@ export class GwSmbhModal {
     ctx.font = `10px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (const lm of [4, 5, 6, 7, 8, 9]) {
-      ctx.fillText(`10^${lm}`, toX(lm), padT + plotH + 14);
+      drawMathText(ctx, `10^{${lm}}`, toX(lm), padT + plotH + 14, { align: 'center', size: 10, color: th.textMuted });
     }
     ctx.textAlign = 'right';
     for (const zt of [0.1, 0.5, 1, 3, 10]) {

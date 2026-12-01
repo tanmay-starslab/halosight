@@ -298,6 +298,14 @@ export class RadioObservatoryModal {
   private btfrBadgeEl!: HTMLElement;
 
   private ro: ResizeObserver | null = null;
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.openState) {
+      if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.close();
+    }
+  };
   private unsubStore: (() => void) | null = null;
   private inspector!: Observatory2DInspector;
   private detachCanvas: (() => void) | null = null;
@@ -606,14 +614,7 @@ export class RadioObservatoryModal {
       return { x: m.x, y: m.y, w: m.size, h: m.size };
     });
 
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.openState) {
-        if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        this.close();
-      }
-    });
+    window.addEventListener('keydown', this.onWindowKeyDown);
 
     this.ro = new ResizeObserver(() => {
       if (!this.openState) return;
@@ -1321,8 +1322,8 @@ export class RadioObservatoryModal {
 
     const w50Color = cvd ? '#e69f00' : isLight ? '#b06a00' : '#f4c152';
     const w20Color = cvd ? '#d55e00' : isLight ? '#b83c24' : '#f28268';
-    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W_50 ${d.w50_kms.toFixed(0)} km s^-1`, w50Color);
-    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W_20 ${d.w20_kms.toFixed(0)} km s^-1`, w20Color);
+    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W₅₀ ${d.w50_kms.toFixed(0)} km s⁻¹`, w50Color);
+    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W₂₀ ${d.w20_kms.toFixed(0)} km s⁻¹`, w20Color);
 
     // Axes & labels
     const axisStroke = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.22)';
@@ -1567,6 +1568,7 @@ export class RadioObservatoryModal {
   }
 
   destroy(): void {
+    window.removeEventListener('keydown', this.onWindowKeyDown);
     this.detachCanvas?.();
     this.inspector.destroy();
     this.syncAbort?.abort();

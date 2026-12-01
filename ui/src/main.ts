@@ -29,10 +29,14 @@ import { SpectraPane } from './components/SpectraPane';
 import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
+import { BackgroundActivityDrawer } from './components/BackgroundActivityDrawer';
+import { activityStore } from './state/activityStore';
 import { StudioWorkspace } from './components/StudioWorkspace';
+import { ToolkitPopoutView } from './components/ToolkitPopoutView';
+import { getToolkitById } from './lib/toolkitRegistry';
 import { installUnifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
-import { WorkspaceBar } from './components/WorkspaceBar';
+import { PopoutToolbar } from './components/WorkspaceBar';
 import {
   Viewport3D,
   type CameraPreset,
@@ -53,7 +57,12 @@ import {
   pickPrimaryDroppedFile,
 } from './lib/fileDropRouter';
 import { createLazyModal } from './lib/lazyModal';
-import { type WorkspaceId, workspaceRouter } from './state/workspaceRouter';
+import {
+  buildMainWindowUrl,
+  isPopoutSearch,
+  type WorkspaceId,
+  workspaceRouter,
+} from './state/workspaceRouter';
 import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
@@ -949,6 +958,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
+  let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
@@ -970,10 +980,12 @@ function bootstrap(): void {
   let openProtoDisk = (): void => {};
   let openExoplanetSpec = (): void => {};
   let openLssBao = (): void => {};
+  let openCamelsSuite = (): void => {};
   let openCmbSpectra = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
+  let openJwstNebular = (): void => {};
   let openGwSmbh = (): void => {};
   let openTransients = (): void => {};
   let openRemoteCompute = (): void => {};
@@ -993,6 +1005,8 @@ function bootstrap(): void {
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
   let activateWorkspace = (_ws: WorkspaceId, _opts?: { updateUrl?: boolean }): void => {};
   let popOutWorkspace = (_ws?: WorkspaceId): void => {};
+  let popOutToolkit = (_toolkitId: string): void => {};
+  let activateToolkitPopout = (_toolkitId: string | null, _opts?: { updateUrl?: boolean }): void => {};
 
   const openIonZoomFromHub = (): void => {
     const st = store.get();
@@ -1110,7 +1124,8 @@ function bootstrap(): void {
     onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
-    onPopOutWorkspace: () => popOutWorkspace(),
+    onSelectWorkspace: (ws) => activateWorkspace(ws),
+    onPopOutWorkspace: (ws) => popOutWorkspace(ws),
   });
 
   const showToast = createToastController(root);
@@ -1198,7 +1213,11 @@ function bootstrap(): void {
   viewport.el.appendChild(explorerHud.el);
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
+  activityStore.setApiBase(API_BASE);
   const statusBar = new StatusBar();
+  const bgActivityDrawer = new BackgroundActivityDrawer(activityStore);
+  bgActivityDrawer.attachTrigger(statusBar.getActivityTriggerEl());
+  root.appendChild(bgActivityDrawer.el);
   mountIconSprite();
   const lazyModalBase = {
     modalManager,
@@ -1284,6 +1303,12 @@ function bootstrap(): void {
     'xrismSz',
     () => import('./components/XrismSzModal'),
     (m) => new m.XrismSzModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const jwstNebularModal = createLazyModal(
+    'jwstNebular',
+    () => import('./components/JwstNebularModal'),
+    (m) => new m.JwstNebularModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const gwSmbhModal = createLazyModal(
@@ -1402,6 +1427,12 @@ function bootstrap(): void {
     (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const sedFitterModal = createLazyModal(
+    'sedFitter',
+    () => import('./components/SedFitterModal'),
+    (m) => new m.SedFitterModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const substructureLabModal = createLazyModal(
     'substructureLab',
     () => import('./components/SubstructureLabModal'),
@@ -1464,6 +1495,12 @@ function bootstrap(): void {
     'lssBao',
     () => import('./components/LssBaoModal'),
     (m) => new m.LssBaoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const camelsSuiteModal = createLazyModal(
+    'camelsSuite',
+    () => import('./components/CamelsSuiteModal'),
+    (m) => new m.CamelsSuiteModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cmbSpectraModal = createLazyModal(
@@ -1579,7 +1616,17 @@ function bootstrap(): void {
   const archiveCollectorModal = createLazyModal(
     'archiveCollector',
     () => import('./components/ArchiveCollectorModal'),
-    (m) => new m.ArchiveCollectorModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.ArchiveCollectorModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onLoadObservedSpectrum: (payload) => {
+          spectra.loadObservedArchiveSpectrum(payload);
+          showToast(
+            'Loaded Observed Spectrum',
+            `${payload.name} (${payload.instrument}, ${payload.spectrum.n_pixels} px)`,
+          );
+        },
+      }),
     lazyModalBase,
   );
   const shortcutsModal = new ShortcutsModal();
@@ -2324,6 +2371,10 @@ function bootstrap(): void {
       case 'xrism':
         openXrismSz();
         return true;
+      case 'jwst-nebular':
+      case 'jwst-bpt':
+        openJwstNebular();
+        return true;
       case 'dust-polarization':
       case 'dust-pol':
         openDustPolarization();
@@ -2403,6 +2454,14 @@ function bootstrap(): void {
       case 'galactic-dynamics':
       case 'mw-orbits':
         openGalacticDynamics();
+        return true;
+      case 'spectrum-explainer':
+      case 'explainer':
+        openSpectrumExplainer();
+        return true;
+      case 'morph-env':
+      case 'morph':
+        openMorphEnv();
         return true;
       default:
         return false;
@@ -3469,6 +3528,10 @@ function bootstrap(): void {
     void xrismSzModal.open();
   };
 
+  openJwstNebular = () => {
+    void jwstNebularModal.open();
+  };
+
   openGwSmbh = () => {
     void gwSmbhModal.open();
   };
@@ -3481,6 +3544,10 @@ function bootstrap(): void {
     void mockSpsModal.open();
   };
 
+  openSedFitter = () => {
+    void sedFitterModal.open();
+  };
+
   openProtoDisk = () => {
     void protoDiskModal.open();
   };
@@ -3491,6 +3558,10 @@ function bootstrap(): void {
 
   openLssBao = () => {
     void lssBaoModal.open();
+  };
+
+  openCamelsSuite = () => {
+    void camelsSuiteModal.open();
   };
 
   openCmbSpectra = () => {
@@ -4063,7 +4134,7 @@ function bootstrap(): void {
     viewport.setDopplerRayEnabled(next);
     showToast(
       next ? '3D Doppler Sightline Ribbon enabled' : '3D Doppler Sightline Ribbon hidden',
-      'v_los blue-to-amber velocity ribbon with absorber beads',
+      'vₗₒₛ blue-to-amber velocity ribbon with absorber beads',
     );
   };
 
@@ -4439,6 +4510,7 @@ function bootstrap(): void {
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenJwstNebular: () => openJwstNebular(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenDiskIsm: () => openDiskIsmLab(),
@@ -4447,6 +4519,7 @@ function bootstrap(): void {
     onOpenPdrAstrochem: () => openPdrAstrochem(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
+    onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),
@@ -4468,6 +4541,7 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenLssBao: () => openLssBao(),
+    onOpenCamelsSuite: () => openCamelsSuite(),
     onOpenCmbSpectra: () => openCmbSpectra(),
     onOpenReionization: () => openReionization(),
     onOpenIgmEor: () => openIgmEor(),
@@ -4504,6 +4578,16 @@ function bootstrap(): void {
     onStartMissionFitsGalaxy: () => {
       activateWorkspace('fits');
       showToast('2D FITS Workspace', 'Inspect WCS coordinates, zscale stretch, and aperture photometry');
+    },
+    onPopOutToolkit: (toolkitId: string) => {
+      popOutToolkit(toolkitId);
+    },
+    onOpenToolkit: (toolkitId: string) => {
+      const spec = getToolkitById(toolkitId);
+      if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
+        return;
+      }
+      activateToolkitPopout(toolkitId);
     },
   });
   Object.assign(labsHubActions, labsHubModal.getActions());
@@ -4752,9 +4836,20 @@ function bootstrap(): void {
     perfHud.updateGpuTelemetry(data);
   });
 
+  let activeFitsPath: string | null = null;
+  let syncActiveFitsPath = (fitsPath: string | null): void => {
+    activeFitsPath = fitsPath;
+  };
+
   const fitsWorkspace = new FitsWorkspace({
-    onOpenIfuViewer: (initialPath) => openIfuViewer(initialPath),
+    onOpenIfuViewer: (initialPath) => {
+      if (initialPath && initialPath.trim().length > 0) {
+        syncActiveFitsPath(initialPath.trim());
+      }
+      openIfuViewer(initialPath);
+    },
     onNotify: (msg, sub) => showToast(msg, sub),
+    onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
   });
   const studioWorkspace = new StudioWorkspace({
     actions: labsHubModal.getActions(),
@@ -4772,7 +4867,11 @@ function bootstrap(): void {
       prevCgmLayoutMode = store.get().layoutMode;
     }
 
-    workspaceRouter.setActive(ws, opts);
+    const isPopoutActive = document.documentElement.dataset.popout === 'true';
+    workspaceRouter.setActive(ws, {
+      updateUrl: opts?.updateUrl,
+      popout: isPopoutActive,
+    });
     document.documentElement.dataset.workspace = ws;
 
     const showSplit = ws === 'cgm' || ws === 'spectra';
@@ -4808,9 +4907,97 @@ function bootstrap(): void {
     }
   };
 
-  const workspaceBar = new WorkspaceBar({
-    onSelectWorkspace: (ws) => activateWorkspace(ws),
-    onPopOutWorkspace: (ws) => popOutWorkspace(ws),
+  const toolkitPopoutView = new ToolkitPopoutView({
+    onLaunchNativeLab: (deepLinkLabId) => {
+      openLabByDeepLinkId(deepLinkLabId);
+    },
+    onSelectToolkit: (nextToolkitId) => {
+      activateToolkitPopout(nextToolkitId);
+    },
+    onExitPopout: () => {
+      activateToolkitPopout(null);
+    },
+    onToggleTheme: () => {
+      const nextTheme: ThemeMode = store.get().theme === 'dark' ? 'light' : 'dark';
+      store.patch({ theme: nextTheme });
+    },
+    onCopyText: (text, label) => {
+      void copyTextReliable(text);
+      showToast(`Copied ${label}`, 'Ready to paste');
+    },
+  });
+
+  syncActiveFitsPath = (fitsPath: string | null) => {
+    activeFitsPath = fitsPath;
+    toolkitPopoutView.setFitsPath(fitsPath);
+    if (fitsPath && !workspaceRouter.isApplyingRemoteSync()) {
+      workspaceRouter.broadcastState({ fitsPath });
+    }
+  };
+
+  activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
+    const spec = toolkitId ? getToolkitById(toolkitId) : null;
+    workspaceRouter.setActiveToolkit(spec?.id ?? null, opts);
+    if (spec) {
+      document.documentElement.dataset.toolkit = spec.id;
+      shell.style.display = 'none';
+      toolkitPopoutView.setFitsPath(activeFitsPath);
+      toolkitPopoutView.setToolkit(spec.id);
+    } else {
+      delete document.documentElement.dataset.toolkit;
+      toolkitPopoutView.setToolkit(null);
+      shell.style.display = '';
+      requestAnimationFrame(() => {
+        handleResize();
+      });
+    }
+  };
+
+  popOutToolkit = (toolkitId: string) => {
+    const spec = getToolkitById(toolkitId);
+    const res = workspaceRouter.popOutToolkit(spec?.id ?? toolkitId);
+    if (res.opened) {
+      showToast(`Opened ${spec?.name ?? toolkitId} toolkit`, `?toolkit=${spec?.id ?? toolkitId}`);
+    } else {
+      void copyTextReliable(res.url);
+      showToast('Pop-up blocked, toolkit URL copied', res.url);
+    }
+  };
+
+  const initialPopoutMode = isPopoutSearch(window.location.search);
+  document.documentElement.dataset.popout = initialPopoutMode ? 'true' : 'false';
+
+  const returnToMainWindow = () => {
+    const params = new URLSearchParams(window.location.search);
+    const spawnedPopout = (params.get('popout') ?? '').trim().toLowerCase() === '1';
+    document.documentElement.dataset.popout = 'false';
+    try {
+      const cleanUrl = buildMainWindowUrl(window.location.href);
+      if (cleanUrl !== window.location.href && window.history?.replaceState) {
+        window.history.replaceState(window.history.state, '', cleanUrl);
+      }
+    } catch {
+      // ignore history errors
+    }
+    if (spawnedPopout && workspaceRouter.getPeerCount() > 0) {
+      try {
+        window.opener?.focus?.();
+      } catch {
+        // ignore cross-window focus errors
+      }
+      try {
+        window.close();
+      } catch {
+        // fallback to in-place main window mode below
+      }
+    }
+    requestAnimationFrame(() => {
+      handleResize();
+    });
+  };
+
+  const popoutToolbar = new PopoutToolbar({
+    onReturnToMain: () => returnToMainWindow(),
   });
 
   // Live BroadcastChannel sync across popped-out workspace windows
@@ -4822,6 +5009,7 @@ function bootstrap(): void {
       theme?: typeof state.theme;
       colorblindSafe?: boolean;
       ray?: typeof state.ray;
+      fitsPath?: string;
     } = {};
     let shouldSend = false;
     if (changed.has('activeObject') || changed.has('activeScale')) {
@@ -4842,12 +5030,18 @@ function bootstrap(): void {
       shouldSend = true;
     }
     if (shouldSend) {
+      if (activeFitsPath) {
+        payload.fitsPath = activeFitsPath;
+      }
       workspaceRouter.broadcastState(payload);
     }
   });
 
   workspaceRouter.onRemoteSync((payload) => {
     const cur = store.get();
+    if (payload.fitsPath) {
+      activeFitsPath = payload.fitsPath;
+    }
     if (payload.theme && payload.theme !== cur.theme) {
       store.patch({ theme: payload.theme });
     }
@@ -4886,6 +5080,7 @@ function bootstrap(): void {
       theme: st.theme,
       colorblindSafe: st.colorblindSafe,
       ray: { ...st.ray },
+      ...(activeFitsPath ? { fitsPath: activeFitsPath } : {}),
     };
   });
   workspaceRouter.announcePresence();
@@ -4894,9 +5089,10 @@ function bootstrap(): void {
   body.className = 'studio-body';
   body.append(rail.el, split.el, fitsWorkspace.el, studioWorkspace.el);
 
-  shell.append(header.el, workspaceBar.el, body, statusBar.el);
+  shell.append(header.el, popoutToolbar.el, body, statusBar.el);
   root.append(
     shell,
+    toolkitPopoutView.el,
     palette.el,
     labsHubModal.el,
     shortcutsModal.el,
@@ -5659,6 +5855,12 @@ function bootstrap(): void {
     activateWorkspace(initialWs, { updateUrl: false });
   } else {
     document.documentElement.dataset.workspace = 'cgm';
+  }
+
+  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) on boot
+  const initialToolkit = workspaceRouter.getActiveToolkit();
+  if (initialToolkit) {
+    activateToolkitPopout(initialToolkit, { updateUrl: false });
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
