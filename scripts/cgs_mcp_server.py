@@ -67,15 +67,31 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "halosight_camels_analyze": {
         "name": "halosight_camels_analyze",
-        "description": "Run a CAMELS cosmological suite analysis via POST /api/camels/analyze.",
+        "description": (
+            "Run a CAMELS cosmological suite analysis (evaluating IllustrisTNG, SIMBA, and Astrid together) "
+            "via POST /api/camels/analyze."
+        ),
         "read_only": False,
         "requires_confirmation": True,
         "executable": True,
         "input_schema": {
             "type": "object",
             "properties": {
-                "suite": {"type": "string", "description": "CAMELS suite identifier (e.g., IllustrisTNG, SIMBA)."},
-                "set": {"type": "string", "description": "CAMELS parameter set (e.g., 1P, LH, CV)."},
+                "set_kind": {
+                    "type": "string",
+                    "enum": ["1P", "LH"],
+                    "description": "CAMELS parameter set kind ('1P' or 'LH').",
+                },
+                "omega_m": {"type": "number", "description": "Matter density parameter Omega_m."},
+                "sigma_8": {"type": "number", "description": "Power spectrum normalization sigma_8."},
+                "a_sn1": {"type": "number", "description": "Supernova feedback energy factor A_SN1 (> 0)."},
+                "a_sn2": {"type": "number", "description": "Supernova wind speed factor A_SN2 (> 0)."},
+                "a_agn1": {"type": "number", "description": "AGN feedback energy factor A_AGN1 (> 0)."},
+                "a_agn2": {"type": "number", "description": "AGN jet/heating factor A_AGN2 (> 0)."},
+                "log10_m_halo": {"type": "number", "description": "Halo mass log10(M_halo / M_sun)."},
+                "z": {"type": "number", "description": "Redshift z (>= 0)."},
+                "n_radial": {"type": "integer", "description": "Number of radial profile bins (16..96)."},
+                "n_k": {"type": "integer", "description": "Number of power spectrum k-bins (24..128)."},
                 "payload": {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/camels/analyze.",
@@ -680,6 +696,11 @@ class CgsMcpServer:
                         payload[k] = v
             else:
                 payload = dict(arguments)
+            # Translate legacy `set` alias -> backend `set_kind` so callers never silently default to 1P.
+            if "set" in payload:
+                alias_set = payload.pop("set")
+                if "set_kind" not in payload and alias_set is not None:
+                    payload["set_kind"] = alias_set
         elif tool_name == "halosight_obs_archive_catalog":
             http_method = "GET"
             path = "/api/obs-archive/catalog"

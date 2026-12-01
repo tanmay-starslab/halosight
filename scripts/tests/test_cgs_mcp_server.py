@@ -938,7 +938,7 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
     calls_before = len(mock.calls)
     for gated_call in [
         {"name": "halosight_agent_plan_and_run", "arguments": {"goal": "Measure OVI"}},
-        {"name": "halosight_camels_analyze", "arguments": {"suite": "IllustrisTNG"}},
+        {"name": "halosight_camels_analyze", "arguments": {"set_kind": "LH"}},
         {"name": "halosight_obs_archive_fetch", "arguments": {"target_id": "cos-halos-01"}},
         {"name": "halosight_toolkit_run", "arguments": {"toolkit_id": "cloudy", "payload": {}}},
     ]:
@@ -971,11 +971,28 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
             "method": "tools/call",
             "params": {
                 "name": "halosight_camels_analyze",
-                "arguments": {"suite": "IllustrisTNG", "confirmed": True},
+                "arguments": {"set_kind": "LH", "a_agn1": 2.0, "confirmed": True},
             },
         }
     )
     assert cam is not None and cam["result"]["isError"] is False
+    assert mock.calls[-1][2] == {"set_kind": "LH", "a_agn1": 2.0}
+
+    # Legacy `set` alias is translated to backend `set_kind` rather than silently defaulting to 1P
+    cam_alias = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_camels_analyze",
+                "arguments": {"set": "LH", "confirmed": True},
+            },
+        }
+    )
+    assert cam_alias is not None and cam_alias["result"]["isError"] is False
+    assert mock.calls[-1][2] == {"set_kind": "LH"}
+    assert "set" not in mock.calls[-1][2]
 
     ft = server.handle_message(
         {

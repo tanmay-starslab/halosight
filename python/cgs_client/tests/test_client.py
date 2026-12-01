@@ -394,7 +394,7 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
         c.ai_execute("raycast", {"impact_kpc": 50.0}, policy="auto_readonly", confirmed=False)
         c.ai_tasks()
         c.cancel_ai_task("task-123")
-        c.camels_analyze({"suite": "IllustrisTNG"})
+        c.camels_analyze({"set_kind": "LH", "a_agn1": 2.0})
         c.camels_export(format="csv")
         c.obs_archive_catalog()
         c.obs_archive_fetch(target_id="cos-halos-01")
