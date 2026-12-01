@@ -62,7 +62,10 @@ export class SplitPane {
     this.el.className = 'split-workspace';
 
     this.leftPane = document.createElement('section');
+    this.leftPane.id = 'cgs-ws-panel-cgm';
     this.leftPane.className = 'split-pane';
+    this.leftPane.setAttribute('role', 'tabpanel');
+    this.leftPane.setAttribute('aria-labelledby', 'cgs-ws-tab-cgm');
     this.leftPane.dataset.pane = '3d';
     this.leftPane.appendChild(leftChild);
 
@@ -77,7 +80,10 @@ export class SplitPane {
     this.divider.title = 'Drag to resize panes (double-click to reset to default 42/58 split)';
 
     this.rightPane = document.createElement('section');
+    this.rightPane.id = 'cgs-ws-panel-spectra';
     this.rightPane.className = 'split-pane';
+    this.rightPane.setAttribute('role', 'tabpanel');
+    this.rightPane.setAttribute('aria-labelledby', 'cgs-ws-tab-spectra');
     this.rightPane.dataset.pane = 'spectra';
     this.rightPane.appendChild(rightChild);
 
@@ -213,17 +219,41 @@ export class SplitPane {
       this.rightPane.classList.add('hidden');
       this.divider.classList.add('hidden');
       this.leftPane.style.flex = '1 1 100%';
+      this.leftPane.setAttribute('role', 'tabpanel');
+      this.leftPane.setAttribute('aria-labelledby', 'cgs-ws-tab-cgm');
+      this.leftPane.removeAttribute?.('aria-label');
+      this.leftPane.removeAttribute?.('aria-hidden');
+      this.rightPane.setAttribute('role', 'tabpanel');
+      this.rightPane.setAttribute('aria-labelledby', 'cgs-ws-tab-spectra');
+      this.rightPane.removeAttribute?.('aria-label');
+      this.rightPane.setAttribute('aria-hidden', 'true');
     } else if (mode === 'spectra') {
       this.leftPane.classList.add('hidden');
       this.rightPane.classList.remove('hidden');
       this.divider.classList.add('hidden');
       this.rightPane.style.flex = '1 1 100%';
+      this.leftPane.setAttribute('role', 'tabpanel');
+      this.leftPane.setAttribute('aria-labelledby', 'cgs-ws-tab-cgm');
+      this.leftPane.removeAttribute?.('aria-label');
+      this.leftPane.setAttribute('aria-hidden', 'true');
+      this.rightPane.setAttribute('role', 'tabpanel');
+      this.rightPane.setAttribute('aria-labelledby', 'cgs-ws-tab-spectra');
+      this.rightPane.removeAttribute?.('aria-label');
+      this.rightPane.removeAttribute?.('aria-hidden');
     } else {
       this.leftPane.classList.remove('hidden');
       this.rightPane.classList.remove('hidden');
       this.divider.classList.remove('hidden');
       this.leftPane.style.flex = `0 0 ${(this.ratio * 100).toFixed(2)}%`;
       this.rightPane.style.flex = '1 1 0%';
+      this.leftPane.setAttribute('role', 'tabpanel');
+      this.leftPane.setAttribute('aria-labelledby', 'cgs-ws-tab-cgm');
+      this.leftPane.removeAttribute?.('aria-label');
+      this.leftPane.removeAttribute?.('aria-hidden');
+      this.rightPane.setAttribute('role', 'region');
+      this.rightPane.removeAttribute?.('aria-labelledby');
+      this.rightPane.setAttribute('aria-label', 'Spectra Pane');
+      this.rightPane.removeAttribute?.('aria-hidden');
     }
   }
 }

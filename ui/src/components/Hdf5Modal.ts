@@ -2499,6 +2499,7 @@ export class Hdf5Modal {
 
   destroy(): void {
     this.close({ silent: true });
+    this.tngTab?.destroy();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();

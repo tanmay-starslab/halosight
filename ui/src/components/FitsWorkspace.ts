@@ -382,6 +382,11 @@ export class FitsWorkspace {
   private needsRefresh = true;
   private rafId: number | null = null;
   private destroyed = false;
+  private rasterCache: {
+    map: Map2DDescriptor;
+    key: string;
+    canvas: HTMLCanvasElement;
+  } | null = null;
 
   constructor(opts: FitsWorkspaceOptions = {}) {
     ensureFitsWorkspaceStyles();
@@ -389,7 +394,10 @@ export class FitsWorkspace {
     this.syncCtrl = new Live2DSyncController(store.get().activeField, 'xy');
 
     this.el = document.createElement('section');
+    this.el.id = 'cgs-ws-panel-fits';
     this.el.className = 'cgs-fits-workspace';
+    this.el.setAttribute('role', 'tabpanel');
+    this.el.setAttribute('aria-labelledby', 'cgs-ws-tab-fits');
     this.el.setAttribute('aria-label', '2D Maps Workspace');
     this.el.dataset.workspacePanel = 'fits';
 
@@ -778,11 +786,10 @@ export class FitsWorkspace {
         return false;
       }
       const text = await file.text();
-      const textarea = this.inspector.ds9OverlayEl.querySelector<HTMLTextAreaElement>('textarea');
-      if (textarea) {
-        textarea.value = text;
-        const importBtn = this.inspector.ds9OverlayEl.querySelector<HTMLButtonElement>('[data-action="import-ds9"]');
-        importBtn?.click();
+      const imported = this.inspector.importDs9Text(text, { notify: false });
+      if (!imported) {
+        this.opts.onNotify?.('No valid DS9 regions found', file.name);
+        return false;
       }
       this.opts.onNotify?.('Imported DS9 Regions', file.name);
       return true;
@@ -1080,65 +1087,81 @@ export class FitsWorkspace {
     const mapRect = this.computeMapRect(cssW, cssH);
     const { width, height, values } = desc;
 
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (let i = 0; i < values.length; i++) {
-      const v = values[i];
-      if (v === null || !Number.isFinite(v)) continue;
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
-    }
-    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
-      lo = 0;
-      hi = 1;
-    }
-
-    const sctx = prepareStretchContext(
-      values,
-      lo,
-      hi,
-      this.inspector.getStretch(),
-      Boolean(desc.diverging),
-      false,
-      this.inspector.getContrast(),
-      this.inspector.getBias(),
-    );
-
     const cmapName = st.colorblindSafe
       ? 'cividis'
       : desc.diverging
         ? 'coolwarm'
         : st.transfer.colormap || 'inferno';
-    const table = lut(cmapName);
+    const cacheKey = `${this.inspector.getStretchCacheKey()}|${cmapName}`;
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = width;
-    offscreen.height = height;
-    const octx = offscreen.getContext('2d');
-    if (octx) {
-      const img = octx.createImageData(width, height);
-      const data = img.data;
-      for (let iy = 0; iy < height; iy++) {
-        const srcRow = desc.yUp ? height - 1 - iy : iy;
-        for (let ix = 0; ix < width; ix++) {
-          const val = values[srcRow * width + ix];
-          const pxIdx = (iy * width + ix) * 4;
-          if (val === null || !Number.isFinite(val)) {
-            data[pxIdx] = 12;
-            data[pxIdx + 1] = 16;
-            data[pxIdx + 2] = 24;
-            data[pxIdx + 3] = 255;
-          } else {
-            const u = evalStretchValue(sctx, val);
-            const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
-            data[pxIdx] = table[lutIdx];
-            data[pxIdx + 1] = table[lutIdx + 1];
-            data[pxIdx + 2] = table[lutIdx + 2];
-            data[pxIdx + 3] = 255;
+    let offscreen: HTMLCanvasElement | null = null;
+    if (
+      this.rasterCache &&
+      this.rasterCache.map === desc &&
+      this.rasterCache.key === cacheKey
+    ) {
+      offscreen = this.rasterCache.canvas;
+    } else {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (v === null || !Number.isFinite(v)) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+        lo = 0;
+        hi = 1;
+      }
+
+      const sctx = prepareStretchContext(
+        values,
+        lo,
+        hi,
+        this.inspector.getStretch(),
+        Boolean(desc.diverging),
+        false,
+        this.inspector.getContrast(),
+        this.inspector.getBias(),
+      );
+
+      const table = lut(cmapName);
+
+      const nextCanvas = document.createElement('canvas');
+      nextCanvas.width = width;
+      nextCanvas.height = height;
+      const octx = nextCanvas.getContext('2d');
+      if (octx) {
+        const img = octx.createImageData(width, height);
+        const data = img.data;
+        for (let iy = 0; iy < height; iy++) {
+          const srcRow = desc.yUp ? height - 1 - iy : iy;
+          for (let ix = 0; ix < width; ix++) {
+            const val = values[srcRow * width + ix];
+            const pxIdx = (iy * width + ix) * 4;
+            if (val === null || !Number.isFinite(val)) {
+              data[pxIdx] = 12;
+              data[pxIdx + 1] = 16;
+              data[pxIdx + 2] = 24;
+              data[pxIdx + 3] = 255;
+            } else {
+              const u = evalStretchValue(sctx, val);
+              const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+              data[pxIdx] = table[lutIdx];
+              data[pxIdx + 1] = table[lutIdx + 1];
+              data[pxIdx + 2] = table[lutIdx + 2];
+              data[pxIdx + 3] = 255;
+            }
           }
         }
+        octx.putImageData(img, 0, 0);
+        offscreen = nextCanvas;
+        this.rasterCache = { map: desc, key: cacheKey, canvas: nextCanvas };
       }
-      octx.putImageData(img, 0, 0);
+    }
+
+    if (offscreen) {
       ctx.imageSmoothingEnabled = true;
       ctx.drawImage(offscreen, mapRect.x, mapRect.y, mapRect.w, mapRect.h);
     }
@@ -1154,6 +1177,7 @@ export class FitsWorkspace {
 
   destroy(): void {
     this.destroyed = true;
+    this.rasterCache = null;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;

@@ -1333,55 +1333,75 @@ pub fn raytrace_mock_source(
     let clump2 = [-0.55 * re, -0.30 * re];
     let clump_sig2 = (0.32 * re).powi(2);
 
+    let inv_re = 1.0 / re;
+    let inv_2_clump_sig2 = 1.0 / (2.0 * clump_sig2);
+    let inv_2_core_re2 = 1.0 / (2.0 * core_re * core_re);
+
     let eval_source = |dbx: f64, dby: f64| -> (f64, f64) {
         let xr = dbx * cos_p + dby * sin_p;
         let yr = -dbx * sin_p + dby * cos_p;
-        let r_ell = (xr * xr + (yr * inv_q) * (yr * inv_q)).sqrt();
-        // Smooth Sérsic disk + H II knots
-        let disk = (-bn * ((r_ell / re).powf(inv_n) - 1.0)).exp() * (-bn).exp();
-        let c1 = 0.42
-            * clump_weight
-            * (-((xr - clump1[0]).powi(2) + (yr - clump1[1]).powi(2)) / (2.0 * clump_sig2)).exp();
-        let c2 = 0.34
-            * clump_weight
-            * (-((xr - clump2[0]).powi(2) + (yr - clump2[1]).powi(2)) / (2.0 * clump_sig2)).exp();
+        let yr_q = yr * inv_q;
+        let r_ell2 = xr * xr + yr_q * yr_q;
+        let r_ell = r_ell2.sqrt();
+        // Smooth Sérsic disk: exp(-b_n * ((r/r_e)^(1/n) - 1)) * exp(-b_n) == exp(-b_n * (r/r_e)^(1/n))
+        let disk = (-bn * (r_ell * inv_re).powf(inv_n)).exp();
+        let clumps = if clump_weight > 0.0 {
+            let dx1 = xr - clump1[0];
+            let dy1 = yr - clump1[1];
+            let c1 = 0.42 * clump_weight * (-(dx1 * dx1 + dy1 * dy1) * inv_2_clump_sig2).exp();
+            let dx2 = xr - clump2[0];
+            let dy2 = yr - clump2[1];
+            let c2 = 0.34 * clump_weight * (-(dx2 * dx2 + dy2 * dy2) * inv_2_clump_sig2).exp();
+            c1 + c2
+        } else {
+            0.0
+        };
         // Compact warm golden bulge core
-        let core = 0.85 * (-(r_ell * r_ell) / (2.0 * core_re * core_re)).exp();
-        let total_i = disk + c1 + c2 + 0.55 * core;
+        let core = 0.85 * (-r_ell2 * inv_2_core_re2).exp();
+        let total_i = disk + clumps + 0.55 * core;
         (total_i, core)
     };
 
     let mut lensed_flux = vec![0.0f32; total];
     let mut lensed_core = vec![0.0f32; total];
-    let mut sum_lensed = 0.0_f64;
-    let mut sum_unlensed = 0.0_f64;
-    let mut peak_flux = 0.0_f64;
 
-    for iy in 0..grid_n {
-        let ty = ((iy as f64 + 0.5) - half_n) * pixel_arcsec;
-        let row = iy * grid_n;
-        for ix in 0..grid_n {
-            let tx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec;
-            let idx = row + ix;
+    let (sum_lensed, sum_unlensed, peak_flux) = lensed_flux
+        .par_chunks_mut(grid_n)
+        .zip(lensed_core.par_chunks_mut(grid_n))
+        .enumerate()
+        .map(|(iy, (flux_row, core_row))| {
+            let ty = ((iy as f64 + 0.5) - half_n) * pixel_arcsec;
+            let row = iy * grid_n;
+            let mut row_lensed = 0.0_f64;
+            let mut row_unlensed = 0.0_f64;
+            let mut row_peak = 0.0_f64;
+            for ix in 0..grid_n {
+                let tx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec;
+                let idx = row + ix;
 
-            let ax = alpha_x_arcsec[idx] as f64;
-            let ay = alpha_y_arcsec[idx] as f64;
-            let dbx = (tx - ax) - bx0;
-            let dby = (ty - ay) - by0;
-            let (i_tot, i_core) = eval_source(dbx, dby);
+                let ax = alpha_x_arcsec[idx] as f64;
+                let ay = alpha_y_arcsec[idx] as f64;
+                let dbx = (tx - ax) - bx0;
+                let dby = (ty - ay) - by0;
+                let (i_tot, i_core) = eval_source(dbx, dby);
 
-            lensed_flux[idx] = i_tot as f32;
-            lensed_core[idx] = i_core as f32;
-            sum_lensed += i_tot;
-            if i_tot > peak_flux {
-                peak_flux = i_tot;
+                flux_row[ix] = i_tot as f32;
+                core_row[ix] = i_core as f32;
+                row_lensed += i_tot;
+                if i_tot > row_peak {
+                    row_peak = i_tot;
+                }
+
+                // Unlensed flux on the same grid for exact total magnification ratio
+                let (u_tot, _) = eval_source(tx - bx0, ty - by0);
+                row_unlensed += u_tot;
             }
-
-            // Unlensed flux on the same grid for exact total magnification ratio
-            let (u_tot, _) = eval_source(tx - bx0, ty - by0);
-            sum_unlensed += u_tot;
-        }
-    }
+            (row_lensed, row_unlensed, row_peak)
+        })
+        .reduce(
+            || (0.0_f64, 0.0_f64, 0.0_f64),
+            |(sl1, su1, p1), (sl2, su2, p2)| (sl1 + sl2, su1 + su2, p1.max(p2)),
+        );
 
     // Normalize maps to [0, 1] relative to peak for clean rendering while preserving exact magnification ratio
     if peak_flux > 1e-12 {
@@ -2335,5 +2355,125 @@ mod tests {
         let mut inf_sigma = valid_sigma;
         inf_sigma[10] = f64::INFINITY;
         assert!(compute_lensing_from_sigma(inf_sigma, 32, 500.0, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
+    }
+
+    #[test]
+    fn raytrace_mock_source_parallel_simplified_sersic_parity() {
+        let grid_n = 32usize;
+        let half_extent = 6.0_f64;
+        let pixel_arcsec = (2.0 * half_extent) / (grid_n as f64);
+        let half_n = 0.5 * (grid_n as f64);
+        let mut alpha_x = vec![0.0_f32; grid_n * grid_n];
+        let mut alpha_y = vec![0.0_f32; grid_n * grid_n];
+        for iy in 0..grid_n {
+            let ty = ((iy as f64 + 0.5) - half_n) * pixel_arcsec;
+            for ix in 0..grid_n {
+                let tx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec;
+                let r = (tx * tx + ty * ty + 0.04).sqrt();
+                alpha_x[iy * grid_n + ix] = (1.5 * tx / r) as f32;
+                alpha_y[iy * grid_n + ix] = (1.5 * ty / r) as f32;
+            }
+        }
+
+        for ellip in [0.0_f64, 0.45_f64] {
+            let params = MockSourceParams {
+                beta_x_arcsec: 0.25,
+                beta_y_arcsec: -0.18,
+                source_re_arcsec: 0.65,
+                source_ellip: ellip,
+                source_pa_deg: 37.0,
+                source_sersic_n: 1.8,
+                source_color: "blue_spiral".to_string(),
+            };
+            let fast = raytrace_mock_source(&alpha_x, &alpha_y, grid_n, half_extent, &params);
+
+            // Naive sequential reference with original (-bn).exp() and unguarded clumps
+            let re = params.source_re_arcsec.max(0.5 * pixel_arcsec);
+            let q = (1.0 - ellip.clamp(0.0, 0.75)).max(0.25);
+            let inv_q = 1.0 / q;
+            let (sin_p, cos_p) = params.source_pa_deg.to_radians().sin_cos();
+            let sersic_n = params.source_sersic_n.clamp(0.5, 4.0);
+            let bn = 2.0 * sersic_n - (1.0 / 3.0) + 4.0 / (405.0 * sersic_n);
+            let inv_n = 1.0 / sersic_n;
+            let core_re = (0.42 * re).max(0.35 * pixel_arcsec);
+            let clump_weight = if ellip > 1.0e-3 { 1.0 } else { 0.0 };
+            let clump1 = [0.68 * re, 0.22 * re];
+            let clump2 = [-0.55 * re, -0.30 * re];
+            let clump_sig2 = (0.32 * re).powi(2);
+
+            let eval_ref = |dbx: f64, dby: f64| -> (f64, f64) {
+                let xr = dbx * cos_p + dby * sin_p;
+                let yr = -dbx * sin_p + dby * cos_p;
+                let r_ell = (xr * xr + (yr * inv_q) * (yr * inv_q)).sqrt();
+                let disk = (-bn * ((r_ell / re).powf(inv_n) - 1.0)).exp() * (-bn).exp();
+                let c1 = 0.42
+                    * clump_weight
+                    * (-((xr - clump1[0]).powi(2) + (yr - clump1[1]).powi(2))
+                        / (2.0 * clump_sig2))
+                        .exp();
+                let c2 = 0.34
+                    * clump_weight
+                    * (-((xr - clump2[0]).powi(2) + (yr - clump2[1]).powi(2))
+                        / (2.0 * clump_sig2))
+                        .exp();
+                let core = 0.85 * (-(r_ell * r_ell) / (2.0 * core_re * core_re)).exp();
+                (disk + c1 + c2 + 0.55 * core, core)
+            };
+
+            let mut ref_flux = vec![0.0_f32; grid_n * grid_n];
+            let mut ref_core = vec![0.0_f32; grid_n * grid_n];
+            let mut sum_l = 0.0_f64;
+            let mut sum_u = 0.0_f64;
+            let mut peak = 0.0_f64;
+            for iy in 0..grid_n {
+                let ty = ((iy as f64 + 0.5) - half_n) * pixel_arcsec;
+                for ix in 0..grid_n {
+                    let tx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec;
+                    let idx = iy * grid_n + ix;
+                    let (i_tot, i_core) = eval_ref(
+                        (tx - alpha_x[idx] as f64) - params.beta_x_arcsec,
+                        (ty - alpha_y[idx] as f64) - params.beta_y_arcsec,
+                    );
+                    ref_flux[idx] = i_tot as f32;
+                    ref_core[idx] = i_core as f32;
+                    sum_l += i_tot;
+                    if i_tot > peak {
+                        peak = i_tot;
+                    }
+                    let (u_tot, _) =
+                        eval_ref(tx - params.beta_x_arcsec, ty - params.beta_y_arcsec);
+                    sum_u += u_tot;
+                }
+            }
+            let inv_peak = (1.0 / peak) as f32;
+            for v in &mut ref_flux {
+                *v *= inv_peak;
+            }
+            for v in &mut ref_core {
+                *v *= inv_peak;
+            }
+            let ref_mag = (sum_l / sum_u).clamp(1.0, 250.0);
+
+            assert!(
+                (fast.total_magnification - ref_mag).abs() <= 1.0e-12 * ref_mag.abs().max(1.0),
+                "ellip={ellip}: mag {} vs {}",
+                fast.total_magnification,
+                ref_mag
+            );
+            for idx in 0..(grid_n * grid_n) {
+                assert!(
+                    (fast.lensed_flux[idx] - ref_flux[idx]).abs() <= 1.0e-6,
+                    "ellip={ellip} flux[{idx}]: {} vs {}",
+                    fast.lensed_flux[idx],
+                    ref_flux[idx]
+                );
+                assert!(
+                    (fast.lensed_core_flux[idx] - ref_core[idx]).abs() <= 1.0e-6,
+                    "ellip={ellip} core[{idx}]: {} vs {}",
+                    fast.lensed_core_flux[idx],
+                    ref_core[idx]
+                );
+            }
+        }
     }
 }

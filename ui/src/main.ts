@@ -5489,6 +5489,22 @@ function bootstrap(): void {
     });
   };
 
+  store.subscribe((st) => {
+    const activeWs = workspaceRouter.getActive();
+    const isPopoutActive = document.documentElement.dataset.popout === 'true';
+    if (activeWs === 'cgm' && st.layoutMode === 'spectra') {
+      if (prevCgmLayoutMode === 'spectra') {
+        prevCgmLayoutMode = 'split';
+      }
+      workspaceRouter.setActive('spectra', { updateUrl: false, popout: isPopoutActive });
+      document.documentElement.dataset.workspace = 'spectra';
+    } else if (activeWs === 'spectra' && st.layoutMode !== 'spectra') {
+      prevCgmLayoutMode = st.layoutMode;
+      workspaceRouter.setActive('cgm', { updateUrl: false, popout: isPopoutActive });
+      document.documentElement.dataset.workspace = 'cgm';
+    }
+  });
+
   popOutWorkspace = (ws?: WorkspaceId) => {
     const target = ws ?? workspaceRouter.getActive();
     const res = workspaceRouter.popOut(target);
