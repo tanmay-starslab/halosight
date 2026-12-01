@@ -961,6 +961,7 @@ export class MacroRecorderModal {
   }
 
   destroy(): void {
+    this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.openState = false;
@@ -1683,12 +1684,5 @@ export class MacroRecorderModal {
       this.replayBtn.disabled = false;
       this.replayBtn.textContent = 'Replay Pipeline';
     }
-  }
-
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.el.remove();
   }
 }
