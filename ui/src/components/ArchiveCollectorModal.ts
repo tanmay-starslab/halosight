@@ -3,13 +3,46 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import type { ObsArchiveSpectrumPayload } from './SpectraPane';
 
-export type ArchiveCollectorTabId = 'cone' | 'adql' | 'crossmatch' | 'cache';
+export type ArchiveCollectorTabId = 'cone' | 'adql' | 'crossmatch' | 'cache' | 'spectra';
 
 export interface ArchiveCollectorModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onIngested?: (surveyId: string, surveyName: string, points: number) => void;
+  onLoadObservedSpectrum?: (payload: ObsArchiveSpectrumPayload) => void;
   onClose?: () => void;
+}
+
+interface ObsArchiveTarget {
+  id: string;
+  name: string;
+  survey: string;
+  archive: string;
+  ra_deg: number;
+  dec_deg: number;
+  z_qso: number;
+  z_abs: number;
+  instrument: string;
+  grating: string;
+  resolution_r: number;
+  snr_median: number;
+  wavelength_min_a: number;
+  wavelength_max_a: number;
+  featured_line: string;
+  rest_wavelength_a: number;
+  band: string;
+  fetch_url: string;
+  citation: string;
+  bibcode: string;
+  description: string;
+}
+
+interface ObsArchiveCatalogResponse {
+  targets: ObsArchiveTarget[];
+  allowlisted_hosts: string[];
+  max_fetch_bytes: number;
+  cache_dir: string;
 }
 
 interface TapProviderSpec {
@@ -668,6 +701,15 @@ export class ArchiveCollectorModal {
   private activeTable: TapTableResult | null = null;
   private crossmatchResult: GalaxyQsoCrossmatchResult | null = null;
   private lastIngest: ArchiveIngestResponse | null = null;
+  private obsTargets: ObsArchiveTarget[] = [];
+  private obsAllowlistedHosts: string[] = [];
+  private obsSurveyFilter = 'ALL';
+  private obsSearchQuery = '';
+  private obsCustomUrl = '';
+  private obsCustomZAbs = 0.0;
+  private obsCustomRestWave = 1215.6701;
+  private obsPreferOffline = false;
+  private obsFetchedSpectrum: ObsArchiveSpectrumPayload | null = null;
   private busy = false;
   private errorMsg: string | null = null;
 
@@ -752,6 +794,15 @@ export class ArchiveCollectorModal {
             data-tip-title="Cached Datasets & Ingest"
             data-tip="Inspect SHA-256 disk-cached TAP tables, ingest into CGS Scaling Explorer, export VOTable/CSV, and copy ADS BibTeX."
           >4. Cached Datasets &amp; Ingest</button>
+          <button
+            type="button"
+            class="arch-tab"
+            role="tab"
+            data-arch-tab="spectra"
+            aria-selected="false"
+            data-tip-title="Fetch Observed Spectrum"
+            data-tip="Fetch public quasar/galaxy absorption spectra from MAST (HST/COS), KOA (Keck HIRES), ESO (VLT UVES), and SDSS DR17 directly into the 1D Spectra workspace."
+          >5. Fetch Observed Spectrum</button>
         </div>
 
         <div class="arch-body" data-slot="body"></div>
@@ -833,6 +884,10 @@ export class ArchiveCollectorModal {
       }
     } else if (tab === 'cache') {
       void this.refreshProviders();
+    } else if (tab === 'spectra') {
+      if (this.obsTargets.length === 0) {
+        void this.refreshObsCatalog();
+      }
     }
   }
 
@@ -845,12 +900,66 @@ export class ArchiveCollectorModal {
   }
 
   private async bootstrapData(): Promise<void> {
+    if (this.activeTab === 'spectra' && this.obsTargets.length === 0) {
+      await this.refreshObsCatalog();
+    }
     if (this.providers.length === 0) {
       await this.refreshProviders();
     }
-    if (!this.activeTable) {
+    if (!this.activeTable && this.activeTab !== 'spectra') {
       // Auto-load initial COS-Halos sample via offline mirror for immediate zero-wait inspection
       await this.runConeSearch({ forceOfflineOnInitial: true });
+    }
+  }
+
+  private async refreshObsCatalog(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/obs-archive/catalog`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as ObsArchiveCatalogResponse;
+      this.obsTargets = data.targets ?? [];
+      this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
+      this.renderBody();
+    } catch (err) {
+      this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/obs-archive/catalog';
+      this.renderBody();
+    }
+  }
+
+  private async fetchObsSpectrum(opts: { targetId?: string; url?: string }): Promise<void> {
+    this.busy = true;
+    this.errorMsg = null;
+    this.statusEl.textContent = 'Fetching observed 1D spectrum...';
+    this.renderBody();
+    try {
+      const body: Record<string, unknown> = {
+        prefer_offline: this.obsPreferOffline,
+      };
+      if (opts.targetId) {
+        body.target_id = opts.targetId;
+      } else if (opts.url) {
+        body.url = opts.url.trim();
+        body.z_abs = this.obsCustomZAbs;
+        body.rest_wavelength_a = this.obsCustomRestWave;
+      }
+      const resp = await fetch(`${API_BASE}/api/obs-archive/fetch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = (await resp.json()) as ObsArchiveSpectrumPayload & { error?: string };
+      if (!resp.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      this.obsFetchedSpectrum = data;
+      this.statusEl.textContent = `Loaded ${data.name} (${data.spectrum.n_pixels} px, ${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
+      this.opts.onLoadObservedSpectrum?.(data);
+    } catch (err) {
+      this.errorMsg = err instanceof Error ? err.message : 'Observed spectrum fetch failed';
+      this.statusEl.textContent = 'Spectrum fetch error';
+    } finally {
+      this.busy = false;
+      this.renderBody();
     }
   }
 
@@ -1382,6 +1491,168 @@ export class ArchiveCollectorModal {
         </div>
         ${pairsHtml}
       `;
+    } else if (this.activeTab === 'spectra') {
+      const surveys = ['ALL', ...Array.from(new Set(this.obsTargets.map((t) => t.survey)))];
+      const q = this.obsSearchQuery.trim().toLowerCase();
+      const filtered = this.obsTargets.filter((t) => {
+        if (this.obsSurveyFilter !== 'ALL' && t.survey !== this.obsSurveyFilter) return false;
+        if (!q) return true;
+        return (
+          t.name.toLowerCase().includes(q) ||
+          t.survey.toLowerCase().includes(q) ||
+          t.instrument.toLowerCase().includes(q) ||
+          t.featured_line.toLowerCase().includes(q) ||
+          t.archive.toLowerCase().includes(q)
+        );
+      });
+
+      const targetRows =
+        filtered.length > 0
+          ? filtered
+              .map(
+                (t) => `
+              <tr>
+                <td>
+                  <div style="font-weight:600;color:var(--text-primary);">${escapeHtml(t.name)}</div>
+                  <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.survey)} | ${escapeHtml(t.archive)}</div>
+                </td>
+                <td>${t.ra_deg.toFixed(3)}&deg;, ${t.dec_deg >= 0 ? '+' : ''}${t.dec_deg.toFixed(3)}&deg;</td>
+                <td>${t.z_qso.toFixed(3)} / ${t.z_abs.toFixed(4)}</td>
+                <td>${escapeHtml(t.instrument)}<div style="font-size:11px;color:var(--text-muted);"><i>R</i> = ${Math.round(t.resolution_r).toLocaleString()}</div></td>
+                <td>${escapeHtml(t.featured_line)}</td>
+                <td>
+                  <button
+                    type="button"
+                    class="arch-btn primary"
+                    style="height:26px;padding:0 10px;font-size:11.5px;"
+                    data-fetch-obs-target="${escapeHtml(t.id)}"
+                    ${this.busy ? 'disabled' : ''}
+                  >Fetch &amp; Load</button>
+                </td>
+              </tr>
+            `,
+              )
+              .join('')
+          : `<tr><td colspan="6" style="color:var(--text-muted);">No matching curated targets.</td></tr>`;
+
+      const fetched = this.obsFetchedSpectrum;
+      const fetchedHtml = fetched
+        ? `
+        <div class="arch-section">
+          <div class="arch-section-head">
+            <div class="arch-actions-group">
+              <h3 class="arch-section-title">${escapeHtml(fetched.name)}</h3>
+              <span class="arch-badge ${fetched.source_mode === 'live_archive' ? 'ok' : ''}">${escapeHtml(fetched.source_mode.replace('_', ' '))}</span>
+              <span class="arch-badge">${fetched.spectrum.n_pixels} px</span>
+              <span class="arch-badge"><span class="cgs-math"><i>W</i><sub>r</sub></span> = ${fetched.spectrum.ew_milli_a.toFixed(1)} m&Aring;</span>
+              <span class="arch-badge">S/N = ${fetched.spectrum.snr_median.toFixed(1)}</span>
+            </div>
+            <button type="button" class="arch-btn primary" data-action="open-fetched-in-spectra">Open in 1D Spectra</button>
+          </div>
+          ${fetched.notice ? `<div class="arch-notice">${escapeHtml(fetched.notice)}</div>` : ''}
+          <div style="font-size:11.5px;color:var(--text-muted);">
+            ${escapeHtml(fetched.citation)} | ${escapeHtml(fetched.instrument)} (<span class="cgs-math"><i>R</i></span> = ${Math.round(fetched.resolution_r).toLocaleString()})
+          </div>
+        </div>
+      `
+        : '';
+
+      const hostList =
+        this.obsAllowlistedHosts.length > 0
+          ? this.obsAllowlistedHosts.join(' | ')
+          : 'skyserver.sdss.org | mast.stsci.edu | archive.eso.org | koa.ipac.caltech.edu';
+
+      this.bodyEl.innerHTML = `
+        ${errHtml}
+        <div class="arch-section">
+          <div class="arch-section-head">
+            <h3 class="arch-section-title">Curated Public Quasar &amp; Galaxy Spectra</h3>
+            <label class="arch-check-label">
+              <input type="checkbox" data-bind="obs-prefer-offline" ${this.obsPreferOffline ? 'checked' : ''} />
+              <span>Offline Curated Mode</span>
+            </label>
+          </div>
+          <div class="arch-actions-bar">
+            <div class="arch-actions-group">
+              ${surveys
+                .map(
+                  (sv) => `
+                <button
+                  type="button"
+                  class="arch-btn ${this.obsSurveyFilter === sv ? 'primary' : ''}"
+                  style="height:26px;padding:0 10px;font-size:11.5px;"
+                  data-obs-survey="${escapeHtml(sv)}"
+                >${escapeHtml(sv === 'ALL' ? 'All Surveys' : sv)}</button>
+              `,
+                )
+                .join('')}
+            </div>
+            <input
+              class="arch-input"
+              style="width:210px;"
+              type="search"
+              placeholder="Filter target, ion, instrument..."
+              value="${escapeHtml(this.obsSearchQuery)}"
+              data-bind="obs-search"
+              aria-label="Filter curated spectra"
+            />
+          </div>
+          <div class="arch-table-wrap">
+            <table class="arch-table">
+              <thead>
+                <tr>
+                  <th>Target</th>
+                  <th>ICRS (RA, Dec)</th>
+                  <th><span class="cgs-math"><i>z</i><sub>QSO</sub> / <i>z</i><sub>abs</sub></span></th>
+                  <th>Instrument</th>
+                  <th>Line</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>${targetRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="arch-section">
+          <div class="arch-section-head">
+            <h3 class="arch-section-title">Direct Allowlisted HTTPS Fetch (FITS / CSV / JSON)</h3>
+            <span class="arch-badge ok">16 MiB Cap</span>
+          </div>
+          <div class="arch-actions-bar">
+            <div class="arch-field" style="flex:1;min-width:240px;">
+              <label for="arch-obs-url">Allowlisted HTTPS URL</label>
+              <input
+                id="arch-obs-url"
+                class="arch-input"
+                type="url"
+                placeholder="https://mast.stsci.edu/... or https://skyserver.sdss.org/..."
+                value="${escapeHtml(this.obsCustomUrl)}"
+                data-bind="obs-custom-url"
+              />
+            </div>
+            <div class="arch-field" style="width:105px;">
+              <label for="arch-obs-z"><span class="cgs-math"><i>z</i><sub>abs</sub></span></label>
+              <input id="arch-obs-z" class="arch-input" type="number" step="0.001" min="0" max="14" value="${this.obsCustomZAbs}" data-bind="obs-custom-z" />
+            </div>
+            <div class="arch-field" style="width:120px;">
+              <label for="arch-obs-wave"><span class="cgs-math">&lambda;<sub>0</sub></span> [&Aring;]</label>
+              <input id="arch-obs-wave" class="arch-input" type="number" step="0.1" min="10" max="100000" value="${this.obsCustomRestWave}" data-bind="obs-custom-wave" />
+            </div>
+            <button
+              type="button"
+              class="arch-btn primary"
+              style="margin-top:16px;"
+              data-action="fetch-obs-custom-url"
+              ${this.busy || !this.obsCustomUrl.trim() ? 'disabled' : ''}
+            >Fetch URL</button>
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);">
+            Allowed hosts: <code>${escapeHtml(hostList)}</code>
+          </div>
+        </div>
+        ${fetchedHtml}
+      `;
     } else {
       const bibtexText =
         this.lastIngest?.bibtex ||
@@ -1603,6 +1874,72 @@ export class ArchiveCollectorModal {
         this.syncTabs();
         void this.runAdqlQuery();
       });
+    });
+
+    this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-obs-survey]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sv = btn.dataset.obsSurvey;
+        if (sv && sv !== this.obsSurveyFilter) {
+          uisfx.play('select');
+          this.obsSurveyFilter = sv;
+          this.renderBody();
+        }
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-search"]')?.addEventListener('input', (e) => {
+      this.obsSearchQuery = (e.target as HTMLInputElement).value;
+      this.renderBody();
+      const input = this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-search"]');
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-prefer-offline"]')?.addEventListener('change', (e) => {
+      this.obsPreferOffline = (e.target as HTMLInputElement).checked;
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-custom-url"]')?.addEventListener('input', (e) => {
+      this.obsCustomUrl = (e.target as HTMLInputElement).value;
+      const btn = this.bodyEl.querySelector<HTMLButtonElement>('[data-action="fetch-obs-custom-url"]');
+      if (btn) btn.disabled = this.busy || !this.obsCustomUrl.trim();
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-custom-z"]')?.addEventListener('change', (e) => {
+      const v = Number((e.target as HTMLInputElement).value);
+      if (Number.isFinite(v)) this.obsCustomZAbs = v;
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-custom-wave"]')?.addEventListener('change', (e) => {
+      const v = Number((e.target as HTMLInputElement).value);
+      if (Number.isFinite(v) && v > 10) this.obsCustomRestWave = v;
+    });
+
+    this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-fetch-obs-target]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tid = btn.dataset.fetchObsTarget;
+        if (tid) {
+          uisfx.play('select');
+          void this.fetchObsSpectrum({ targetId: tid });
+        }
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLButtonElement>('[data-action="fetch-obs-custom-url"]')?.addEventListener('click', () => {
+      if (this.obsCustomUrl.trim()) {
+        uisfx.play('click');
+        void this.fetchObsSpectrum({ url: this.obsCustomUrl.trim() });
+      }
+    });
+
+    this.bodyEl.querySelector<HTMLButtonElement>('[data-action="open-fetched-in-spectra"]')?.addEventListener('click', () => {
+      if (this.obsFetchedSpectrum) {
+        uisfx.play('select');
+        this.opts.onLoadObservedSpectrum?.(this.obsFetchedSpectrum);
+        this.close();
+      }
     });
   }
 
