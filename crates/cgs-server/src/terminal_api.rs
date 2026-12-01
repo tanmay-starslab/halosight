@@ -536,7 +536,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_state() -> AppState {
-        let tmp = std::env::temp_dir().join("cgs-terminal-tests");
+        let tmp = crate::test_temp::unique_test_dir("cgs-terminal-tests");
         let _ = std::fs::create_dir_all(&tmp);
         AppState::new(tmp.join("ui-nonexistent"), tmp.join("cache"))
     }

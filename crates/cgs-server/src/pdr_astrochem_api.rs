@@ -227,7 +227,7 @@ mod tests {
     async fn test_pdr_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w64b-pdr-astrochem-test"),
+            crate::test_temp::unique_test_dir("cgs-w64b-pdr-astrochem-test"),
         );
         let app = build_router(state);
 

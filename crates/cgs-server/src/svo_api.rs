@@ -774,8 +774,8 @@ mod tests {
 
     fn test_state() -> AppState {
         AppState::new(
-            std::env::temp_dir().join("cgs-svo-api-test-ui"),
-            std::env::temp_dir().join("cgs-svo-api-test-cache"),
+            crate::test_temp::unique_test_dir("cgs-svo-api-test-ui"),
+            crate::test_temp::unique_test_dir("cgs-svo-api-test-cache"),
         )
     }
 

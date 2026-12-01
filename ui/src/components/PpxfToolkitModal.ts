@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import {
   handleRovingTablistKeydown,
   syncRovingTablistState,
@@ -1182,8 +1183,12 @@ export class PpxfToolkitModal {
     `;
 
     body.querySelector('[data-copy-py]')?.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(pyCode);
-      this.opts.onNotify?.('Copied run_ppxf.py', 'Ready to paste into Python');
+      void copyTextToClipboard(pyCode).then((ok) => {
+        this.opts.onNotify?.(
+          ok ? 'Copied run_ppxf.py' : 'Copy unavailable',
+          ok ? 'Ready to paste into Python' : 'Clipboard access denied',
+        );
+      });
     });
     body.querySelector('[data-dl-py]')?.addEventListener('click', () => {
       const blob = new Blob([pyCode], { type: 'text/x-python;charset=utf-8' });
@@ -1191,8 +1196,12 @@ export class PpxfToolkitModal {
       this.opts.onNotify?.('Downloaded run_ppxf.py');
     });
     body.querySelector('[data-copy-bib]')?.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(bibCode);
-      this.opts.onNotify?.('Copied BibTeX', 'Cappellari2023MNRAS.526.3273C');
+      void copyTextToClipboard(bibCode).then((ok) => {
+        this.opts.onNotify?.(
+          ok ? 'Copied BibTeX' : 'Copy unavailable',
+          ok ? 'Cappellari2023MNRAS.526.3273C' : 'Clipboard access denied',
+        );
+      });
     });
   }
 

@@ -226,7 +226,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app() -> axum::Router {
-        let tmp = std::env::temp_dir().join("cgs-obs-api-test");
+        let tmp = crate::test_temp::unique_test_dir("cgs-obs-api-test");
         let state = AppState::new(&tmp, &tmp);
         build_router(state)
     }

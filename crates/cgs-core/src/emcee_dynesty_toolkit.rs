@@ -14,6 +14,7 @@
 //! - Reproducible `run_emcee_dynesty.py` exporter, BibTeX exporter, and cached (60s TTL,
 //!   <= 2.5s shared-deadline) path-free local `emcee`/`dynesty` Python bridge probe.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_10, PI};
 use std::process::{Command, Stdio};
@@ -815,39 +816,63 @@ fn run_emcee_sampler(
     let mut best_lp = f64::NEG_INFINITY;
     let mut map_theta = pos[0];
 
+    let mut walker_rngs: Vec<Rng> = (0..n_walkers)
+        .map(|w| {
+            let s = seed
+                ^ 0x1a2b_3c4d_5e6f_7788
+                ^ ((w as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            Rng::from_seed(s)
+        })
+        .collect();
+
     for step in 0..n_steps {
-        // Two-group red-black Goodman-Weare stretch update
+        // Two-group red-black Goodman-Weare stretch update (parallel across independent walkers
+        // in each half-ensemble using deterministic per-walker RNGs).
         for group in 0..2 {
-            let (active_start, active_end, comp_start, comp_end) = if group == 0 {
-                (0, half, half, n_walkers)
+            let (pos_lo, pos_hi) = pos.split_at_mut(half);
+            let (lp_lo, lp_hi) = logp.split_at_mut(half);
+            let (rng_lo, rng_hi) = walker_rngs.split_at_mut(half);
+
+            let (active_pos, comp_pos, active_lp, active_rngs) = if group == 0 {
+                (pos_lo, &*pos_hi, lp_lo, rng_lo)
             } else {
-                (half, n_walkers, 0, half)
+                (pos_hi, &*pos_lo, lp_hi, rng_hi)
             };
-            let comp_len = comp_end - comp_start;
+            let comp_len = comp_pos.len();
+            proposed += active_pos.len();
 
-            for w in active_start..active_end {
-                let partner = comp_start + rng.usize_below(comp_len);
-                let u = rng.uniform();
-                let z = ((stretch_a - 1.0) * u + 1.0).powi(2) / stretch_a;
+            let group_accepted: usize = active_pos
+                .par_iter_mut()
+                .zip(active_lp.par_iter_mut())
+                .zip(active_rngs.par_iter_mut())
+                .map(|((w_pos, w_lp), w_rng)| {
+                    let partner = w_rng.usize_below(comp_len);
+                    let u = w_rng.uniform();
+                    let z = ((stretch_a - 1.0) * u + 1.0).powi(2) / stretch_a;
 
-                let mut proposal = [0.0; 3];
-                for d in 0..3 {
-                    proposal[d] = pos[partner][d] + z * (pos[w][d] - pos[partner][d]);
-                }
-                proposed += 1;
-
-                if in_prior_bounds(&proposal, specs) {
-                    let new_lp = log_likelihood(model, data, &proposal) + lp_const;
-                    let log_alpha = 2.0 * z.ln() + (new_lp - logp[w]); // (ndim - 1) = 2
-                    if log_alpha >= 0.0 || rng.uniform().ln() < log_alpha {
-                        pos[w] = proposal;
-                        logp[w] = new_lp;
-                        accepted += 1;
+                    let mut proposal = [0.0; 3];
+                    for d in 0..3 {
+                        proposal[d] = comp_pos[partner][d] + z * (w_pos[d] - comp_pos[partner][d]);
                     }
-                }
-                if logp[w] > best_lp {
-                    best_lp = logp[w];
-                    map_theta = pos[w];
+
+                    if in_prior_bounds(&proposal, specs) {
+                        let new_lp = log_likelihood(model, data, &proposal) + lp_const;
+                        let log_alpha = 2.0 * z.ln() + (new_lp - *w_lp); // (ndim - 1) = 2
+                        if log_alpha >= 0.0 || w_rng.uniform().ln() < log_alpha {
+                            *w_pos = proposal;
+                            *w_lp = new_lp;
+                            return 1usize;
+                        }
+                    }
+                    0usize
+                })
+                .sum();
+            accepted += group_accepted;
+
+            for (w_pos, &w_lp) in active_pos.iter().zip(active_lp.iter()) {
+                if w_lp > best_lp {
+                    best_lp = w_lp;
+                    map_theta = *w_pos;
                 }
             }
         }
@@ -1120,8 +1145,41 @@ fn run_nested_pass(
     let log_shrink = -1.0 / (n_live as f64);
     let mut iterations = 0usize;
 
+    // Maintain O(1) running shifted sum & sum-of-squares for live_std_dev
+    // (re-anchored periodically every 256 iterations to eliminate any floating-point drift).
+    let n_live_f = (n_live as f64).max(1.0);
+    let recompute_moments = |pts: &[[f64; 3]]| -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let mut ref_mean = [0.0_f64; 3];
+        for p in pts {
+            for d in 0..3 {
+                ref_mean[d] += p[d];
+            }
+        }
+        for m in &mut ref_mean {
+            *m /= n_live_f;
+        }
+        let mut sum_x = [0.0_f64; 3];
+        let mut sum_x2 = [0.0_f64; 3];
+        for p in pts {
+            for d in 0..3 {
+                let x = p[d] - ref_mean[d];
+                sum_x[d] += x;
+                sum_x2[d] += x * x;
+            }
+        }
+        (ref_mean, sum_x, sum_x2)
+    };
+    let (mut ref_mean, mut sum_x, mut sum_x2) = recompute_moments(&live_pos);
+
     for iter in 0..max_iter {
         iterations = iter + 1;
+
+        if iter > 0 && iter % 256 == 0 {
+            let (rm, sx, sx2) = recompute_moments(&live_pos);
+            ref_mean = rm;
+            sum_x = sx;
+            sum_x2 = sx2;
+        }
 
         let mut worst_idx = 0usize;
         let mut worst_ll = live_ll[0];
@@ -1143,15 +1201,22 @@ fn run_nested_pass(
         pass_log_x = log_x_next;
 
         // Record the discarded worst live point as a dead point
+        let old_p = live_pos[worst_idx];
         points.push(NestedPoint {
-            pos: live_pos[worst_idx],
+            pos: old_p,
             ll: worst_ll,
             is_final: false,
         });
 
         // Always replace worst_idx before stopping so the final live set never
         // double-counts the discarded point.
-        let std_dev = live_std_dev(&live_pos, specs);
+        let mut std_dev = [0.0_f64; 3];
+        for d in 0..3 {
+            let mean_shift = sum_x[d] / n_live_f;
+            let var = (sum_x2[d] / n_live_f - mean_shift * mean_shift).max(0.0);
+            let prior_span = specs[d].prior_max - specs[d].prior_min;
+            std_dev[d] = var.sqrt().clamp(1e-4 * prior_span, prior_span);
+        }
         let mut clone_idx = rng.usize_below(n_live);
         if clone_idx == worst_idx {
             clone_idx = (worst_idx + 1) % n_live;
@@ -1167,6 +1232,12 @@ fn run_nested_pass(
             14,
             rng,
         );
+        for d in 0..3 {
+            let ox = old_p[d] - ref_mean[d];
+            let nx = new_p[d] - ref_mean[d];
+            sum_x[d] += nx - ox;
+            sum_x2[d] += nx * nx - ox * ox;
+        }
         live_pos[worst_idx] = new_p;
         live_ll[worst_idx] = new_ll;
         if new_ll > best_ll {
@@ -1731,6 +1802,7 @@ fn interpret_bayes_factor(delta_log_z: f64) -> &'static str {
 // Quantiles, Histograms, and 2D Corner Contours
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 fn weighted_quantile(values: &[f64], weights: &[f64], q: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -1758,6 +1830,72 @@ fn weighted_quantile(values: &[f64], weights: &[f64], q: f64) -> f64 {
         }
     }
     pairs.last().map_or(0.0, |&(v, _)| v)
+}
+
+/// Compute `(q16, q50, q84)` for unweighted samples in O(N) using `select_nth_unstable_by`
+/// without allocating a weight vector or sorting the entire array.
+fn unweighted_quantiles_16_50_84(values: &[f64]) -> (f64, f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return (values[0], values[0], values[0]);
+    }
+    let n = finite.len();
+    let idx_for = |q: f64| -> usize {
+        ((q * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1)
+    };
+    let i16 = idx_for(0.16);
+    let i50 = idx_for(0.50);
+    let i84 = idx_for(0.84);
+
+    let (_, &mut q84, _) = finite.select_nth_unstable_by(i84, |a, b| a.total_cmp(b));
+    let (_, &mut q50, _) = finite[..=i84].select_nth_unstable_by(i50, |a, b| a.total_cmp(b));
+    let (_, &mut q16, _) = finite[..=i50].select_nth_unstable_by(i16, |a, b| a.total_cmp(b));
+    (q16, q50, q84)
+}
+
+/// Compute `(q16, q50, q84)` for weighted samples in a single sort and single scan.
+fn weighted_quantiles_16_50_84(values: &[f64], weights: &[f64]) -> (f64, f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut pairs: Vec<(f64, f64)> = values
+        .iter()
+        .copied()
+        .zip(weights.iter().copied())
+        .filter(|(v, w)| v.is_finite() && w.is_finite() && *w > 0.0)
+        .collect();
+    if pairs.is_empty() {
+        return (values[0], values[0], values[0]);
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total_w: f64 = pairs.iter().map(|(_, w)| *w).sum();
+    if total_w <= 0.0 {
+        let mid = pairs[pairs.len() / 2].0;
+        return (mid, mid, mid);
+    }
+    let targets = [0.16 * total_w, 0.50 * total_w, 0.84 * total_w];
+    let last_v = pairs.last().map_or(0.0, |&(v, _)| v);
+    let mut out = [last_v; 3];
+    let mut found = [false; 3];
+    let mut acc = 0.0;
+    for &(v, w) in &pairs {
+        acc += w;
+        for k in 0..3 {
+            if !found[k] && acc >= targets[k] {
+                out[k] = v;
+                found[k] = true;
+            }
+        }
+        if found[2] {
+            break;
+        }
+    }
+    (out[0], out[1], out[2])
 }
 
 fn compute_1d_histogram(
@@ -2198,7 +2336,6 @@ pub fn run_emcee_dynesty_toolkit(
     let delta_log_z = nested.log_z - null_log_z;
 
     // Parameter posteriors and convergence diagnostics
-    let mcmc_unit_weights = vec![1.0_f64; mcmc.samples.len()];
     let mut parameters = Vec::with_capacity(3);
     let mut max_r_hat = 1.0_f64;
     let mut sum_tau = 0.0_f64;
@@ -2209,13 +2346,8 @@ pub fn run_emcee_dynesty_toolkit(
         let mcmc_vals: Vec<f64> = mcmc.samples.iter().map(|s| s[d]).collect();
         let nested_vals: Vec<f64> = nested.samples.iter().map(|s| s[d]).collect();
 
-        let q16_m = weighted_quantile(&mcmc_vals, &mcmc_unit_weights, 0.16);
-        let q50_m = weighted_quantile(&mcmc_vals, &mcmc_unit_weights, 0.50);
-        let q84_m = weighted_quantile(&mcmc_vals, &mcmc_unit_weights, 0.84);
-
-        let q16_n = weighted_quantile(&nested_vals, &nested.weights, 0.16);
-        let q50_n = weighted_quantile(&nested_vals, &nested.weights, 0.50);
-        let q84_n = weighted_quantile(&nested_vals, &nested.weights, 0.84);
+        let (q16_m, q50_m, q84_m) = unweighted_quantiles_16_50_84(&mcmc_vals);
+        let (q16_n, q50_n, q84_n) = weighted_quantiles_16_50_84(&nested_vals, &nested.weights);
 
         let r_hat = compute_split_r_hat(&mcmc.chains, d);
         let tau_int = compute_tau_int(&mcmc.chains, d);
@@ -2845,5 +2977,98 @@ mod tests {
         assert!(status.native_available);
         assert!(!status.message.contains("/usr/"));
         assert!(!status.message.contains("/home/"));
+    }
+
+    #[test]
+    fn fast_quantiles_and_running_live_std_dev_preserve_1e12_parity() {
+        let mut rng = Rng::from_seed(0xCAFE_BABE_1234_5678);
+        let n = 1025usize;
+        let values: Vec<f64> = (0..n).map(|_| rng.normal() * 3.5 + 1.2).collect();
+        let unit_weights = vec![1.0_f64; n];
+        let weights: Vec<f64> = (0..n).map(|_| rng.uniform() + 0.01).collect();
+
+        let (u16, u50, u84) = unweighted_quantiles_16_50_84(&values);
+        let r16 = weighted_quantile(&values, &unit_weights, 0.16);
+        let r50 = weighted_quantile(&values, &unit_weights, 0.50);
+        let r84 = weighted_quantile(&values, &unit_weights, 0.84);
+        assert!((u16 - r16).abs() <= 1e-12, "unweighted q16 mismatch: {u16} vs {r16}");
+        assert!((u50 - r50).abs() <= 1e-12, "unweighted q50 mismatch: {u50} vs {r50}");
+        assert!((u84 - r84).abs() <= 1e-12, "unweighted q84 mismatch: {u84} vs {r84}");
+
+        let (w16, w50, w84) = weighted_quantiles_16_50_84(&values, &weights);
+        let rw16 = weighted_quantile(&values, &weights, 0.16);
+        let rw50 = weighted_quantile(&values, &weights, 0.50);
+        let rw84 = weighted_quantile(&values, &weights, 0.84);
+        assert!((w16 - rw16).abs() <= 1e-12, "weighted q16 mismatch: {w16} vs {rw16}");
+        assert!((w50 - rw50).abs() <= 1e-12, "weighted q50 mismatch: {w50} vs {rw50}");
+        assert!((w84 - rw84).abs() <= 1e-12, "weighted q84 mismatch: {w84} vs {rw84}");
+
+        // Verify O(1) running shifted-moment updates match full live_std_dev over 100 replacements.
+        let specs = model_param_specs(EmceeDynestyPreset::ExoplanetRv);
+        let n_live = 64usize;
+        let mut live_pos: Vec<[f64; 3]> = (0..n_live)
+            .map(|_| {
+                [
+                    specs[0].prior_min + rng.uniform() * (specs[0].prior_max - specs[0].prior_min),
+                    specs[1].prior_min + rng.uniform() * (specs[1].prior_max - specs[1].prior_min),
+                    specs[2].prior_min + rng.uniform() * (specs[2].prior_max - specs[2].prior_min),
+                ]
+            })
+            .collect();
+        let n_f = n_live as f64;
+        let mut ref_mean = [0.0_f64; 3];
+        for p in &live_pos {
+            for d in 0..3 {
+                ref_mean[d] += p[d] / n_f;
+            }
+        }
+        let mut sum_x = [0.0_f64; 3];
+        let mut sum_x2 = [0.0_f64; 3];
+        for p in &live_pos {
+            for d in 0..3 {
+                let x = p[d] - ref_mean[d];
+                sum_x[d] += x;
+                sum_x2[d] += x * x;
+            }
+        }
+        for step in 0..100 {
+            let idx = step % n_live;
+            let old_p = live_pos[idx];
+            let new_p = [
+                specs[0].prior_min + rng.uniform() * (specs[0].prior_max - specs[0].prior_min),
+                specs[1].prior_min + rng.uniform() * (specs[1].prior_max - specs[1].prior_min),
+                specs[2].prior_min + rng.uniform() * (specs[2].prior_max - specs[2].prior_min),
+            ];
+            for d in 0..3 {
+                let ox = old_p[d] - ref_mean[d];
+                let nx = new_p[d] - ref_mean[d];
+                sum_x[d] += nx - ox;
+                sum_x2[d] += nx * nx - ox * ox;
+            }
+            live_pos[idx] = new_p;
+            let direct = live_std_dev(&live_pos, &specs);
+            for d in 0..3 {
+                let ms = sum_x[d] / n_f;
+                let var = (sum_x2[d] / n_f - ms * ms).max(0.0);
+                let span = specs[d].prior_max - specs[d].prior_min;
+                let fast = var.sqrt().clamp(1e-4 * span, span);
+                let rel = (fast - direct[d]).abs() / direct[d].abs().max(1e-30);
+                assert!(rel <= 1e-12, "live_std_dev parity mismatch at step {step} dim {d}: rel={rel}");
+            }
+        }
+
+        // Verify parallel red-black MCMC is strictly deterministic for a fixed seed.
+        let req = EmceeDynestyRequest {
+            n_walkers: 24,
+            n_steps: 120,
+            seed: 4242,
+            ..EmceeDynestyPreset::ExoplanetRv.default_request()
+        };
+        let data = generate_synthetic_data(req.model, req.n_data, req.noise_scale, req.seed);
+        let run1 = run_emcee_sampler(&req, &data, &specs);
+        let run2 = run_emcee_sampler(&req, &data, &specs);
+        assert_eq!(run1.map_theta, run2.map_theta);
+        assert_eq!(run1.acceptance_fraction, run2.acceptance_fraction);
+        assert_eq!(run1.samples, run2.samples);
     }
 }

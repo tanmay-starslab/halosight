@@ -2969,7 +2969,7 @@ mod tests {
     async fn stream_projection_rejects_bad_parameters_and_dos_resolutions() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-thor-bad-params-test"),
+            crate::test_temp::unique_test_dir("cgs-thor-bad-params-test"),
         );
 
         let bad_cases = [
@@ -3012,7 +3012,7 @@ mod tests {
     async fn stream_projection_matches_http_maps_render_physically() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-thor-consistency-test"),
+            crate::test_temp::unique_test_dir("cgs-thor-consistency-test"),
         );
 
         for (field, weight, method, view) in [

@@ -485,7 +485,7 @@ mod tests {
     fn test_router() -> axum::Router {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w65a-fits-test"),
+            crate::test_temp::unique_test_dir("cgs-w65a-fits-test"),
         );
         build_router(state)
     }
@@ -631,7 +631,7 @@ mod tests {
     async fn test_api_export_fits_bridge_records_box_center_provenance() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-i335-fits-bridge-test"),
+            crate::test_temp::unique_test_dir("cgs-i335-fits-bridge-test"),
         );
         let mut snap = cgs_core::snapshot::GasSnapshot::generate_synthetic_cgm(512, 19);
         snap.meta.center_kpc = [25_000.0, 12_000.0, 31_000.0];
