@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "cosmic-gas-studio-mcp"
@@ -230,6 +230,7 @@ class CgsMcpServer:
             except ValueError:
                 self.timeout_s = 60.0
         self._http = http_request
+        self._backend_tool_names: Optional[Set[str]] = None
 
         if user_tools_registry is not None:
             for spec in user_tools_registry.list_tools():
@@ -261,6 +262,30 @@ class CgsMcpServer:
         if data is not None:
             err_obj["data"] = data
         return {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
+
+    def _resolve_backend_tool_names(self) -> Set[str]:
+        """Return live executable backend tool names (cached from `/api/ai/tools`) plus static allowlist."""
+        if self._backend_tool_names is not None:
+            return self._backend_tool_names | set(EXECUTABLE_TOOL_NAMES)
+        try:
+            status, body = self._http(
+                "GET",
+                f"{self.base_url}/api/ai/tools",
+                None,
+                self._headers(),
+                self.timeout_s,
+            )
+        except Exception:  # noqa: BLE001
+            return set(EXECUTABLE_TOOL_NAMES)
+        if status < 400 and isinstance(body, dict) and isinstance(body.get("tools"), list):
+            live_names = {
+                str(t["name"])
+                for t in body["tools"]
+                if isinstance(t, dict) and t.get("name") and _is_executable_tool(t)
+            }
+            self._backend_tool_names = live_names
+            return live_names | set(EXECUTABLE_TOOL_NAMES)
+        return set(EXECUTABLE_TOOL_NAMES)
 
     def handle_message(self, msg: Any) -> Optional[Dict[str, Any]]:
         """Process one decoded JSON-RPC 2.0 request/notification.
@@ -318,8 +343,9 @@ class CgsMcpServer:
                 for t in raw_tools
                 if isinstance(t, dict) and t.get("name") and _is_executable_tool(t)
             ]
+            server_names = {t["name"] for t in mcp_tools}
+            self._backend_tool_names = server_names
             if self.user_tools is not None:
-                server_names = {t["name"] for t in mcp_tools}
                 for user_spec in self.user_tools.list_tools():
                     if user_spec.name not in server_names:
                         mcp_tools.append(_convert_manifest_tool(user_spec.to_manifest_spec(), self.policy))
@@ -349,7 +375,10 @@ class CgsMcpServer:
                 confirmed = bool(params.get("confirmed", False))
 
             tool_name_clean = tool_name.strip()
-            user_spec = self.user_tools.get(tool_name_clean) if self.user_tools is not None else None
+            user_spec = None
+            if self.user_tools is not None and self.user_tools.has(tool_name_clean):
+                if tool_name_clean not in self._resolve_backend_tool_names():
+                    user_spec = self.user_tools.get(tool_name_clean)
             if user_spec is not None:
                 manifest_spec = user_spec.to_manifest_spec()
                 if _tool_needs_confirmation(manifest_spec, self.policy) and not confirmed:

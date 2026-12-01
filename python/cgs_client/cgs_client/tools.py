@@ -11,6 +11,7 @@ Zero external dependencies: Python 3.9+ stdlib only.
 
 from __future__ import annotations
 
+import builtins
 import concurrent.futures
 import enum
 import importlib
@@ -18,9 +19,12 @@ import inspect
 import json
 import math
 import re
+import threading
 import types
+import typing
 from dataclasses import dataclass, field
 from typing import (
+    Annotated,
     Any,
     Callable,
     Dict,
@@ -40,6 +44,10 @@ from typing import (
 DEFAULT_TOOL_TIMEOUT_S = 10.0
 MAX_TOOL_TIMEOUT_S = 300.0
 DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024  # 1 MiB cap on serialized JSON output
+MAX_CONCURRENT_TOOL_CALLS = 16
+RESERVED_PARAM_NAMES = frozenset({"confirmed"})
+
+_EXECUTION_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_TOOL_CALLS)
 
 _TOOL_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
 _MODULE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$")
@@ -201,9 +209,31 @@ def _is_union_type(origin: Any) -> bool:
     return union_type is not None and origin is union_type
 
 
+_BASIC_STRING_ANNOTATIONS: Dict[str, Any] = {
+    "None": type(None),
+    "NoneType": type(None),
+    "bool": bool,
+    "int": int,
+    "float": float,
+    "str": str,
+    "list": list,
+    "tuple": tuple,
+    "set": set,
+    "frozenset": frozenset,
+    "dict": dict,
+    "Any": Any,
+}
+
+
 def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
     """Convert a Python type annotation into a JSON Schema fragment."""
     if annotation is inspect.Parameter.empty or annotation is Any:
+        return {}
+
+    if isinstance(annotation, str):
+        stripped = annotation.strip()
+        if stripped in _BASIC_STRING_ANNOTATIONS:
+            return _python_type_to_json_schema(_BASIC_STRING_ANNOTATIONS[stripped])
         return {}
 
     if annotation is type(None):
@@ -226,12 +256,26 @@ def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
         schema: Dict[str, Any] = {"enum": values}
         if values and all(isinstance(v, str) for v in values):
             schema["type"] = "string"
+        elif values and all(isinstance(v, bool) for v in values):
+            schema["type"] = "boolean"
         elif values and all(isinstance(v, int) and not isinstance(v, bool) for v in values):
             schema["type"] = "integer"
+        elif values and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+            schema["type"] = "number"
         return schema
 
     origin = get_origin(annotation)
     args = get_args(annotation)
+
+    if origin is Annotated and args:
+        base_schema = _python_type_to_json_schema(args[0])
+        if "description" not in base_schema:
+            for meta in args[1:]:
+                if isinstance(meta, str) and meta.strip():
+                    base_schema = dict(base_schema)
+                    base_schema["description"] = meta.strip()
+                    break
+        return base_schema
 
     if origin is Literal:
         values = list(args)
@@ -259,6 +303,8 @@ def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
 
     if origin in (list, Sequence, tuple, set, frozenset):
         if args:
+            if origin is tuple and args == ((),):
+                return {"type": "array", "minItems": 0, "maxItems": 0}
             if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
                 return {"type": "array", "items": _python_type_to_json_schema(args[0])}
             if origin is tuple and len(args) >= 1 and args[-1] is not Ellipsis:
@@ -289,21 +335,68 @@ def _is_json_serializable_scalar_or_container(value: Any) -> bool:
         return False
 
 
-def _build_input_schema(func: Callable[..., Any]) -> Tuple[Dict[str, Any], str]:
+def _resolve_type_hints(func: Callable[..., Any]) -> Dict[str, Any]:
+    """Resolve parameter type hints, supporting ``Annotated``, closures, and partial fallback."""
+    localns: Dict[str, Any] = {}
+    closure = getattr(func, "__closure__", None)
+    code = getattr(func, "__code__", None)
+    if closure and code:
+        for var_name, cell in zip(code.co_freevars, closure):
+            try:
+                localns[var_name] = cell.cell_contents
+            except ValueError:
+                pass
+
+    try:
+        return get_type_hints(func, localns=localns or None, include_extras=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+    raw_annotations = dict(getattr(func, "__annotations__", {}) or {})
+    if not raw_annotations:
+        return {}
+
+    eval_ns: Dict[str, Any] = {}
+    eval_ns.update(vars(builtins))
+    for attr in dir(typing):
+        if not attr.startswith("_"):
+            eval_ns[attr] = getattr(typing, attr)
+    func_globals = getattr(func, "__globals__", None)
+    if isinstance(func_globals, dict):
+        eval_ns.update(func_globals)
+
+    resolved: Dict[str, Any] = {}
+    for param_name, raw_ann in raw_annotations.items():
+        if param_name == "return":
+            continue
+        if isinstance(raw_ann, str):
+            try:
+                resolved[param_name] = eval(raw_ann, eval_ns, localns)  # noqa: S307
+            except Exception:  # noqa: BLE001
+                resolved[param_name] = raw_ann
+        else:
+            resolved[param_name] = raw_ann
+    return resolved
+
+
+def _build_input_schema(func: Callable[..., Any]) -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
     """Introspect ``func`` signature, type annotations, and docstring into JSON Schema."""
     sig = inspect.signature(func)
-    try:
-        hints = get_type_hints(func)
-    except Exception:  # noqa: BLE001
-        hints = dict(getattr(func, "__annotations__", {}) or {})
+    hints = _resolve_type_hints(func)
 
     summary, param_docs = _parse_docstring(func.__doc__)
 
     properties: Dict[str, Any] = {}
     required: List[str] = []
+    param_types: Dict[str, Any] = {}
     allow_additional = False
 
     for param_name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            raise ToolRegistrationError(
+                f"Tool '{func.__name__}' cannot use positional-only parameter '{param_name}'; "
+                "MCP tool calls require named JSON object parameters."
+            )
         if param.kind == inspect.Parameter.VAR_POSITIONAL:
             raise ToolRegistrationError(
                 f"Tool '{func.__name__}' cannot use *args ({param_name}); "
@@ -312,15 +405,24 @@ def _build_input_schema(func: Callable[..., Any]) -> Tuple[Dict[str, Any], str]:
         if param.kind == inspect.Parameter.VAR_KEYWORD:
             allow_additional = True
             continue
+        if param_name in RESERVED_PARAM_NAMES:
+            raise ToolRegistrationError(
+                f"Tool '{func.__name__}' cannot declare reserved parameter '{param_name}'; "
+                "'confirmed' is reserved for MCP policy confirmation metadata."
+            )
 
         ann = hints.get(param_name, param.annotation)
+        if ann is not inspect.Parameter.empty:
+            param_types[param_name] = ann
         prop_schema = _python_type_to_json_schema(ann)
         if param_name in param_docs:
             prop_schema["description"] = param_docs[param_name]
         if param.default is inspect.Parameter.empty:
             required.append(param_name)
-        elif _is_json_serializable_scalar_or_container(param.default):
-            prop_schema["default"] = param.default
+        else:
+            default_val = param.default.value if isinstance(param.default, enum.Enum) else param.default
+            if _is_json_serializable_scalar_or_container(default_val):
+                prop_schema["default"] = default_val
 
         properties[param_name] = prop_schema
 
@@ -331,7 +433,75 @@ def _build_input_schema(func: Callable[..., Any]) -> Tuple[Dict[str, Any], str]:
     }
     if required:
         schema["required"] = required
-    return schema, summary
+    return schema, summary, param_types
+
+
+def _enum_contains(allowed: Sequence[Any], value: Any) -> bool:
+    """Membership test for JSON Schema ``enum`` that prevents ``bool``/``int`` confusion."""
+    for item in allowed:
+        if isinstance(item, bool) != isinstance(value, bool):
+            continue
+        if value == item:
+            return True
+    return False
+
+
+def _coerce_value_for_annotation(value: Any, annotation: Any) -> Any:
+    """Coerce a validated JSON argument into Python runtime types (e.g., ``Enum`` members, ``tuple``)."""
+    if annotation is inspect.Parameter.empty or annotation is Any or isinstance(annotation, str):
+        return value
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+
+    if origin is Annotated and args:
+        return _coerce_value_for_annotation(value, args[0])
+
+    if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
+        if isinstance(value, annotation):
+            return value
+        for member in annotation:
+            if isinstance(member.value, bool) == isinstance(value, bool) and member.value == value:
+                return member
+        return value
+
+    if _is_union_type(origin):
+        if value is None and type(None) in args:
+            return None
+        for branch in args:
+            if branch is type(None):
+                continue
+            unwrapped = branch
+            while get_origin(unwrapped) is Annotated and get_args(unwrapped):
+                unwrapped = get_args(unwrapped)[0]
+            if isinstance(unwrapped, type) and issubclass(unwrapped, enum.Enum):
+                for member in unwrapped:
+                    if isinstance(member.value, bool) == isinstance(value, bool) and member.value == value:
+                        return member
+        for branch in args:
+            if branch is type(None):
+                continue
+            branch_origin = get_origin(branch)
+            if branch_origin in (dict, Mapping) and isinstance(value, dict):
+                return _coerce_value_for_annotation(value, branch)
+            if branch_origin in (list, Sequence, tuple, set, frozenset) and isinstance(value, (list, tuple)):
+                return _coerce_value_for_annotation(value, branch)
+        return value
+
+    if origin in (list, Sequence, set, frozenset) and args and isinstance(value, (list, tuple)):
+        return [_coerce_value_for_annotation(item, args[0]) for item in value]
+
+    if origin is tuple and args and isinstance(value, (list, tuple)):
+        if args == ((),):
+            return ()
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_coerce_value_for_annotation(item, args[0]) for item in value)
+        return tuple(_coerce_value_for_annotation(item, item_ann) for item, item_ann in zip(value, args))
+
+    if origin in (dict, Mapping) and len(args) == 2 and isinstance(value, dict):
+        return {k: _coerce_value_for_annotation(v, args[1]) for k, v in value.items()}
+
+    return value
 
 
 def _validate_value_against_schema(name: str, value: Any, schema: Dict[str, Any]) -> None:
@@ -348,7 +518,7 @@ def _validate_value_against_schema(name: str, value: Any, schema: Dict[str, Any]
                 continue
         raise ToolValidationError(f"Argument '{name}' does not match any allowed type.")
 
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not _enum_contains(schema["enum"], value):
         raise ToolValidationError(f"Argument '{name}' must be one of {schema['enum']!r}, got {value!r}.")
 
     expected_type = schema.get("type")
@@ -375,13 +545,38 @@ def _validate_value_against_schema(name: str, value: Any, schema: Dict[str, Any]
     elif expected_type == "array":
         if not isinstance(value, (list, tuple)):
             raise ToolValidationError(f"Argument '{name}' must be an array, got {type(value).__name__}.")
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            raise ToolValidationError(
+                f"Argument '{name}' must have at least {min_items} item(s), got {len(value)}."
+            )
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(value) > max_items:
+            raise ToolValidationError(
+                f"Argument '{name}' must have at most {max_items} item(s), got {len(value)}."
+            )
+        prefix_items = schema.get("prefixItems")
+        start_idx = 0
+        if isinstance(prefix_items, list):
+            for idx, item_schema in enumerate(prefix_items):
+                if idx < len(value) and isinstance(item_schema, dict):
+                    _validate_value_against_schema(f"{name}[{idx}]", value[idx], item_schema)
+            start_idx = len(prefix_items)
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
-            for idx, item in enumerate(value):
-                _validate_value_against_schema(f"{name}[{idx}]", item, item_schema)
+            for idx in range(start_idx, len(value)):
+                _validate_value_against_schema(f"{name}[{idx}]", value[idx], item_schema)
     elif expected_type == "object":
         if not isinstance(value, dict):
             raise ToolValidationError(f"Argument '{name}' must be an object, got {type(value).__name__}.")
+        addl = schema.get("additionalProperties")
+        if isinstance(addl, dict):
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise ToolValidationError(
+                        f"Argument '{name}' keys must be strings, got {type(k).__name__}."
+                    )
+                _validate_value_against_schema(f"{name}.{k}", v, addl)
 
 
 @dataclass(frozen=True)
@@ -397,6 +592,7 @@ class UserToolSpec:
     timeout_s: float = DEFAULT_TOOL_TIMEOUT_S
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     module: str = field(default="")
+    param_types: Dict[str, Any] = field(default_factory=dict)
 
     def to_manifest_spec(self) -> Dict[str, Any]:
         """Return a CGS ``/api/ai/tools``-compatible tool descriptor."""
@@ -433,7 +629,7 @@ class UserToolSpec:
         }
 
     def validate_arguments(self, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Validate ``arguments`` against the tool's JSON Schema and Python signature."""
+        """Validate ``arguments`` against the tool's JSON Schema and coerce annotated types."""
         args = {} if arguments is None else arguments
         if not isinstance(args, dict):
             raise ToolValidationError("Tool arguments must be a JSON object (dict).")
@@ -455,11 +651,14 @@ class UserToolSpec:
                     f"Tool '{self.name}' received unexpected argument(s): {', '.join(unexpected)}."
                 )
 
+        coerced: Dict[str, Any] = {}
         for key, val in args.items():
             if key in props:
                 _validate_value_against_schema(key, val, props[key])
+            ann = self.param_types.get(key, inspect.Parameter.empty)
+            coerced[key] = _coerce_value_for_annotation(val, ann)
 
-        return dict(args)
+        return coerced
 
     def invoke(
         self,
@@ -469,22 +668,48 @@ class UserToolSpec:
     ) -> Any:
         """Validate arguments, execute with bounded timeout, and enforce JSON-serializable output."""
         validated = self.validate_arguments(arguments)
-        effective_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
-        if effective_timeout <= 0:
-            raise ToolValidationError("timeout_s must be positive.")
-
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(self.func, **validated)
-        try:
-            result = future.result(timeout=effective_timeout)
-        except concurrent.futures.TimeoutError as exc:
-            future.cancel()
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise ToolTimeoutError(
-                f"Tool '{self.name}' timed out after {effective_timeout:.2f}s."
-            ) from exc
+        if timeout_s is None:
+            effective_timeout = float(self.timeout_s)
         else:
-            executor.shutdown(wait=False)
+            if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+                raise ToolValidationError("timeout_s must be a finite positive number.")
+            effective_timeout = float(timeout_s)
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0 or effective_timeout > MAX_TOOL_TIMEOUT_S:
+            raise ToolValidationError(
+                f"timeout_s must be finite and in (0, {MAX_TOOL_TIMEOUT_S}], got {effective_timeout!r}."
+            )
+
+        if not _EXECUTION_SEMAPHORE.acquire(blocking=False):
+            raise ToolTimeoutError(
+                f"Tool '{self.name}' rejected: maximum concurrent/in-flight tool executions "
+                f"({MAX_CONCURRENT_TOOL_CALLS}) reached."
+            )
+
+        def _run_with_release() -> Any:
+            try:
+                return self.func(**validated)
+            finally:
+                _EXECUTION_SEMAPHORE.release()
+
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="halosight-tool",
+        )
+        submitted = False
+        try:
+            future = executor.submit(_run_with_release)
+            submitted = True
+            try:
+                result = future.result(timeout=effective_timeout)
+            except concurrent.futures.TimeoutError as exc:
+                future.cancel()
+                raise ToolTimeoutError(
+                    f"Tool '{self.name}' timed out after {effective_timeout:.2f}s."
+                ) from exc
+        finally:
+            if not submitted:
+                _EXECUTION_SEMAPHORE.release()
+            executor.shutdown(wait=False, cancel_futures=True)
 
         try:
             encoded = json.dumps(result, allow_nan=False).encode("utf-8")
@@ -578,19 +803,40 @@ def halosight_tool(
     Schema (``inputSchema``), enforces bounded execution and JSON-serializable
     output, and registers the tool into ``registry`` (defaults to ``DEFAULT_REGISTRY``).
     """
-    if timeout_s <= 0 or timeout_s > MAX_TOOL_TIMEOUT_S:
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
         raise ToolRegistrationError(
-            f"timeout_s must be in (0, {MAX_TOOL_TIMEOUT_S}], got {timeout_s!r}."
+            f"timeout_s must be finite and in (0, {MAX_TOOL_TIMEOUT_S}], got {timeout_s!r}."
         )
-    if max_output_bytes <= 0:
+    timeout_f = float(timeout_s)
+    if not math.isfinite(timeout_f) or timeout_f <= 0 or timeout_f > MAX_TOOL_TIMEOUT_S:
+        raise ToolRegistrationError(
+            f"timeout_s must be finite and in (0, {MAX_TOOL_TIMEOUT_S}], got {timeout_s!r}."
+        )
+    if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
         raise ToolRegistrationError(f"max_output_bytes must be positive, got {max_output_bytes!r}.")
 
     def _decorator(target: F) -> F:
         if not callable(target):
             raise ToolRegistrationError("@halosight_tool must decorate a callable.")
 
+        call_attr = (
+            None
+            if inspect.isfunction(target) or inspect.ismethod(target)
+            else getattr(target, "__call__", None)
+        )
+        if (
+            inspect.iscoroutinefunction(target)
+            or inspect.isasyncgenfunction(target)
+            or inspect.iscoroutinefunction(call_attr)
+            or inspect.isasyncgenfunction(call_attr)
+        ):
+            raise ToolRegistrationError(
+                f"Tool '{getattr(target, '__name__', type(target).__name__)}' cannot be an async function; "
+                "define a synchronous function instead."
+            )
+
         tool_name = _validate_tool_name(name or getattr(target, "__name__", ""))
-        input_schema, doc_summary = _build_input_schema(target)
+        input_schema, doc_summary, param_types = _build_input_schema(target)
         tool_desc = (description if description is not None else doc_summary).strip()
 
         spec = UserToolSpec(
@@ -600,9 +846,10 @@ def halosight_tool(
             input_schema=input_schema,
             read_only=bool(read_only),
             requires_confirmation=bool(requires_confirmation),
-            timeout_s=float(timeout_s),
+            timeout_s=timeout_f,
             max_output_bytes=int(max_output_bytes),
             module=str(getattr(target, "__module__", "")),
+            param_types=param_types,
         )
         target_registry = DEFAULT_REGISTRY if registry is None else registry
         target_registry.register(spec, replace=replace)
@@ -797,7 +1044,9 @@ __all__ = [
     "DEFAULT_MAX_OUTPUT_BYTES",
     "DEFAULT_REGISTRY",
     "DEFAULT_TOOL_TIMEOUT_S",
+    "MAX_CONCURRENT_TOOL_CALLS",
     "MAX_TOOL_TIMEOUT_S",
+    "RESERVED_PARAM_NAMES",
     "ToolError",
     "ToolRegistrationError",
     "ToolRegistry",

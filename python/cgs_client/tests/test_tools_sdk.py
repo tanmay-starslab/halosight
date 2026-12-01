@@ -7,7 +7,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 
 import pytest
 
@@ -305,3 +305,176 @@ def test_load_user_tools_module_and_security_validation(tmp_path: Path, monkeypa
     # Reserved built-in server tool name cannot be shadowed
     with pytest.raises(ToolRegistrationError, match="cannot shadow"):
         load_user_tools_module("custom_astro_plugin", reserved_names=["double_impact"])
+
+    # Comma-separated module paths load tools from all requested modules
+    mod_file_b = tmp_path / "custom_astro_plugin_b.py"
+    mod_file_b.write_text(
+        "from cgs_client.tools import halosight_tool\n"
+        "@halosight_tool(description='Triple impact parameter', read_only=True)\n"
+        "def triple_impact(b_kpc: float) -> dict:\n"
+        "    return {'b3_kpc': 3.0 * b_kpc}\n",
+        encoding="utf-8",
+    )
+    multi_reg = load_user_tools_module("custom_astro_plugin, custom_astro_plugin_b")
+    assert set(multi_reg.names()) == {"double_impact", "triple_impact"}
+    assert multi_reg.call("triple_impact", {"b_kpc": 10.0}) == {"b3_kpc": 30.0}
+
+
+def test_nested_mapping_and_fixed_tuple_validation() -> None:
+    reg = ToolRegistry()
+
+    @halosight_tool(registry=reg)
+    def container_tool(
+        metadata: Dict[str, float],
+        pair: Tuple[int, str],
+        opt_meta: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, object]:
+        return {
+            "metadata": metadata,
+            "pair_is_tuple": isinstance(pair, tuple),
+            "pair": list(pair),
+            "opt_meta": opt_meta,
+        }
+
+    # Valid call succeeds and coerces fixed tuple to Python tuple
+    out = reg.call(
+        "container_tool",
+        {"metadata": {"mass": 12.0, "z": 0.5}, "pair": [42, "OVI"], "opt_meta": {"ew": 0.1}},
+    )
+    assert out == {
+        "metadata": {"mass": 12.0, "z": 0.5},
+        "pair_is_tuple": True,
+        "pair": [42, "OVI"],
+        "opt_meta": {"ew": 0.1},
+    }
+
+    # Invalid mapping value type is rejected via additionalProperties validation
+    with pytest.raises(ToolValidationError, match="metadata\\.mass"):
+        reg.call("container_tool", {"metadata": {"mass": "not-a-number"}, "pair": [1, "a"]})
+
+    # Invalid optional mapping value type is rejected
+    with pytest.raises(ToolValidationError, match="opt_meta"):
+        reg.call(
+            "container_tool",
+            {"metadata": {"mass": 12.0}, "pair": [1, "a"], "opt_meta": {"ew": "bad"}},
+        )
+
+    # Tuple length violations (minItems / maxItems) are rejected
+    with pytest.raises(ToolValidationError, match="at least 2"):
+        reg.call("container_tool", {"metadata": {"mass": 12.0}, "pair": [1]})
+    with pytest.raises(ToolValidationError, match="at most 2"):
+        reg.call("container_tool", {"metadata": {"mass": 12.0}, "pair": [1, "a", "extra"]})
+
+    # Tuple prefixItems element type mismatch is rejected
+    with pytest.raises(ToolValidationError, match="pair\\[0\\]"):
+        reg.call("container_tool", {"metadata": {"mass": 12.0}, "pair": ["wrong", "a"]})
+    with pytest.raises(ToolValidationError, match="pair\\[1\\]"):
+        reg.call("container_tool", {"metadata": {"mass": 12.0}, "pair": [1, 999]})
+
+
+def test_positional_only_async_and_reserved_confirmed_rejected() -> None:
+    reg = ToolRegistry()
+
+    with pytest.raises(ToolRegistrationError, match="positional-only"):
+        @halosight_tool(registry=reg)
+        def pos_only(x: int, /) -> dict:
+            return {"x": x}
+
+    with pytest.raises(ToolRegistrationError, match="async"):
+        @halosight_tool(registry=reg)
+        async def async_tool(x: int) -> dict:
+            return {"x": x}
+
+    with pytest.raises(ToolRegistrationError, match="reserved parameter 'confirmed'"):
+        @halosight_tool(registry=reg)
+        def bad_confirmed(confirmed: bool = False) -> dict:
+            return {"confirmed": confirmed}
+
+
+def test_mixed_literal_bool_vs_int_and_enum_coercion_and_annotated() -> None:
+    reg = ToolRegistry()
+
+    @halosight_tool(registry=reg)
+    def mixed_tool(
+        choice: Literal[1, "a"],
+        ion: Annotated[_IonChoice, "Target ion species"],
+        ions: List[_IonChoice],
+        opt_ion: Optional[_IonChoice] = _IonChoice.HI,
+    ) -> Dict[str, object]:
+        assert isinstance(ion, _IonChoice)
+        assert all(isinstance(i, _IonChoice) for i in ions)
+        assert opt_ion is None or isinstance(opt_ion, _IonChoice)
+        return {
+            "choice": choice,
+            "ion_name": ion.name,
+            "ions": [i.name for i in ions],
+            "opt_ion": opt_ion.name if opt_ion is not None else None,
+        }
+
+    spec = reg.get("mixed_tool")
+    assert spec is not None
+    assert spec.input_schema["properties"]["ion"]["description"] == "Target ion species"
+    assert spec.input_schema["properties"]["ion"]["enum"] == ["OVI", "CIV", "HI"]
+    assert spec.input_schema["properties"]["opt_ion"]["default"] == "HI"
+
+    # Valid call coerces Enum values to actual Enum members
+    out = reg.call("mixed_tool", {"choice": 1, "ion": "OVI", "ions": ["CIV", "HI"]})
+    assert out == {"choice": 1, "ion_name": "OVI", "ions": ["CIV", "HI"], "opt_ion": "HI"}
+
+    # bool True must NOT match Literal[1, "a"]
+    with pytest.raises(ToolValidationError, match="must be one of"):
+        reg.call("mixed_tool", {"choice": True, "ion": "OVI", "ions": ["HI"]})
+
+
+def test_stringified_annotation_fallback_with_unresolvable_return() -> None:
+    reg = ToolRegistry()
+
+    # Unresolvable return annotation forces get_type_hints() to fail;
+    # per-parameter resolution must still resolve x: int and label: Optional[str].
+    @halosight_tool(registry=reg)
+    def partial_hints(x: int, label: Optional[str] = None) -> "NonExistentReturnType":  # type: ignore[name-defined]
+        return {"x": x, "label": label}
+
+    spec = reg.get("partial_hints")
+    assert spec is not None
+    assert spec.input_schema["properties"]["x"] == {"type": "integer"}
+    assert "anyOf" in spec.input_schema["properties"]["label"]
+    with pytest.raises(ToolValidationError, match="integer"):
+        reg.call("partial_hints", {"x": "not-an-int"})
+
+
+def test_executor_cleanup_on_exception_and_timeout_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    import concurrent.futures
+
+    reg = ToolRegistry()
+    shutdown_calls: List[bool] = []
+    real_executor = concurrent.futures.ThreadPoolExecutor
+
+    class _TrackingExecutor(real_executor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append(cancel_futures)
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", _TrackingExecutor)
+
+    @halosight_tool(registry=reg)
+    def failing_tool() -> dict:
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        reg.call("failing_tool")
+
+    # Executor must have been shut down even though the tool raised a normal exception
+    assert len(shutdown_calls) == 1
+
+    # Non-finite or out-of-range timeout_s rejected in invoke() and registration
+    with pytest.raises(ToolValidationError, match="finite"):
+        reg.call("failing_tool", timeout_s=float("nan"))
+    with pytest.raises(ToolValidationError, match="finite"):
+        reg.call("failing_tool", timeout_s=float("inf"))
+    with pytest.raises(ToolValidationError, match="finite"):
+        reg.call("failing_tool", timeout_s=9999.0)
+    with pytest.raises(ToolRegistrationError, match="timeout_s"):
+        @halosight_tool(timeout_s=float("nan"), registry=reg)
+        def bad_nan_timeout() -> dict:
+            return {}

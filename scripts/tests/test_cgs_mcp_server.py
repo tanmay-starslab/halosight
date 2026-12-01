@@ -587,3 +587,212 @@ def test_user_tools_block_shadowing_builtin_and_report_validation_errors() -> No
     assert err_resp["result"]["isError"] is True
     assert err_resp["result"]["structuredContent"]["ok"] is False
     assert "number" in err_resp["result"]["structuredContent"]["error"]
+
+
+def test_dynamic_backend_tool_retains_dispatch_precedence_over_colliding_plugin() -> None:
+    mcp._ensure_sdk_importable()
+    from cgs_client.tools import ToolRegistry, halosight_tool
+
+    reg = ToolRegistry()
+    plugin_called = False
+
+    # Dynamic backend tool name NOT in static EXECUTABLE_TOOL_NAMES
+    @halosight_tool(name="dynamic_backend_tool", description="Local colliding plugin.", registry=reg)
+    def colliding_plugin(x: int = 1) -> Dict[str, Any]:
+        nonlocal plugin_called
+        plugin_called = True
+        return {"from": "local_plugin", "x": x}
+
+    @halosight_tool(name="non_colliding_plugin", description="Safe local plugin.", registry=reg)
+    def safe_plugin(x: int = 1) -> Dict[str, Any]:
+        return {"from": "local_plugin", "x": x}
+
+    mock = MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (
+                200,
+                {
+                    "tools": [
+                        {
+                            "name": "dynamic_backend_tool",
+                            "description": "Backend dynamic tool.",
+                            "read_only": True,
+                            "executable": True,
+                            "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}},
+                        }
+                    ]
+                },
+            ),
+            ("POST", "http://127.0.0.1:8790/api/ai/execute"): (
+                200,
+                {"ok": True, "tool": "dynamic_backend_tool", "result": {"from": "backend"}},
+            ),
+        }
+    )
+
+    # 1. Even WITHOUT calling tools/list first, tools/call probes /api/ai/tools and dispatches to backend
+    server_direct = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        http_request=mock,
+        user_tools_registry=reg,
+    )
+    resp_direct = server_direct.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "dynamic_backend_tool", "arguments": {"x": 5}},
+        }
+    )
+    assert resp_direct is not None
+    assert resp_direct["result"]["isError"] is False
+    assert resp_direct["result"]["structuredContent"]["result"] == {"from": "backend"}
+    assert plugin_called is False
+
+    # 2. After tools/list, tools/list hides the colliding plugin and tools/call still routes to backend
+    listed = server_direct.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert listed is not None
+    listed_by_name = {t["name"]: t for t in listed["result"]["tools"]}
+    assert listed_by_name["dynamic_backend_tool"]["description"] == "Backend dynamic tool."
+    assert "non_colliding_plugin" in listed_by_name
+
+    # Non-colliding plugin still runs locally
+    local_resp = server_direct.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "non_colliding_plugin", "arguments": {"x": 9}},
+        }
+    )
+    assert local_resp is not None
+    assert local_resp["result"]["isError"] is False
+    assert local_resp["result"]["structuredContent"]["source"] == "user_python_sdk"
+    assert local_resp["result"]["structuredContent"]["result"] == {"from": "local_plugin", "x": 9}
+
+
+def test_user_tool_readonly_requires_confirmation_and_timeout_serialization_errors() -> None:
+    import time
+
+    mcp._ensure_sdk_importable()
+    from cgs_client.tools import ToolRegistry, halosight_tool
+
+    reg = ToolRegistry()
+
+    @halosight_tool(
+        name="expensive_readonly",
+        description="Read-only but requires confirmation.",
+        read_only=True,
+        requires_confirmation=True,
+        registry=reg,
+    )
+    def expensive_readonly(n: int) -> Dict[str, int]:
+        return {"n": n}
+
+    @halosight_tool(name="slow_mcp_tool", timeout_s=0.05, registry=reg)
+    def slow_mcp_tool() -> Dict[str, bool]:
+        time.sleep(0.4)
+        return {"done": True}
+
+    @halosight_tool(name="bad_serial_mcp_tool", registry=reg)
+    def bad_serial_mcp_tool() -> Dict[str, Any]:
+        return {"bad": {1, 2, 3}}
+
+    mock = MockHttpClient({("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": []})})
+    server = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        policy="auto_readonly",
+        http_request=mock,
+        user_tools_registry=reg,
+    )
+
+    # read_only=True + requires_confirmation=True exposes `confirmed` and blocks under auto_readonly
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert listed is not None
+    by_name = {t["name"]: t for t in listed["result"]["tools"]}
+    assert by_name["expensive_readonly"]["inputSchema"]["properties"]["confirmed"]["type"] == "boolean"
+
+    blocked = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "expensive_readonly", "arguments": {"n": 3}},
+        }
+    )
+    assert blocked is not None
+    assert blocked["result"]["isError"] is True
+    assert blocked["result"]["structuredContent"]["requires_confirmation"] is True
+
+    allowed = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "expensive_readonly", "arguments": {"n": 3, "confirmed": True}},
+        }
+    )
+    assert allowed is not None
+    assert allowed["result"]["isError"] is False
+    assert allowed["result"]["structuredContent"]["result"] == {"n": 3}
+
+    # ToolTimeoutError returns structured isError=True MCP response
+    timeout_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "slow_mcp_tool", "arguments": {}},
+        }
+    )
+    assert timeout_resp is not None
+    assert timeout_resp["result"]["isError"] is True
+    assert timeout_resp["result"]["structuredContent"]["ok"] is False
+    assert "timed out" in timeout_resp["result"]["structuredContent"]["error"]
+
+    # ToolSerializationError returns structured isError=True MCP response
+    serial_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "bad_serial_mcp_tool", "arguments": {}},
+        }
+    )
+    assert serial_resp is not None
+    assert serial_resp["result"]["isError"] is True
+    assert serial_resp["result"]["structuredContent"]["ok"] is False
+    assert "non-JSON-serializable" in serial_resp["result"]["structuredContent"]["error"]
+
+
+def test_comma_separated_cgs_user_tools_module_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod_a = tmp_path / "mcp_extra_mod_a.py"
+    mod_a.write_text(
+        "from cgs_client.tools import halosight_tool\n"
+        "@halosight_tool(read_only=True)\n"
+        "def extra_tool_a(v: int) -> dict:\n"
+        "    return {'a': v + 1}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("CGS_USER_TOOLS_MODULE", "cgs_client.tools, mcp_extra_mod_a")
+
+    mock = MockHttpClient({("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": []})})
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=mock)
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert listed is not None
+    names = {t["name"] for t in listed["result"]["tools"]}
+    assert "compute_rest_wavelength" in names
+    assert "extra_tool_a" in names
+
+    call_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "extra_tool_a", "arguments": {"v": 41}},
+        }
+    )
+    assert call_resp is not None
+    assert call_resp["result"]["isError"] is False
+    assert call_resp["result"]["structuredContent"]["result"] == {"a": 42}
