@@ -58,6 +58,7 @@ pub mod hih2;
 pub mod igm_eor;
 pub mod io;
 pub mod ionization;
+pub mod jwst_nebular;
 pub mod kinematics;
 pub mod lensing;
 pub mod lss_bao;
@@ -714,6 +715,22 @@ pub use xray_binary::{
     BhxrbRadialPoint, FeLineBin, FundamentalPlaneAnchor, HidTrackPoint, KerrSpinPoint,
     XrayBinaryBenchmarksBundle, XrayBinaryBibtexRef, XrayBinaryRequest, XrayBinaryResult,
     BHXRB_L_EDD_PER_MSUN, DISK_COLOR_FACTOR_FCOL, FE_KA_REST_KEV, HID_JET_LINE_HR,
+};
+pub use jwst_nebular::{
+    analyze_jwst_nebular, balmer_decrement_ebv, calzetti00_k_lambda, cardelli89_k_lambda,
+    classify_bpt_nii as jwst_classify_bpt_nii, classify_vo87_oi, classify_vo87_sii,
+    classify_whan as jwst_classify_whan, compute_direct_te_metallicity,
+    compute_strong_line_metallicity, deredden_flux, direct_te_oiii_k, doublet_electron_density,
+    dust_k_lambda, electron_density_oii, electron_density_sii, format_jwst_nebular_apj_latex,
+    format_jwst_nebular_csv, get_jwst_nebular_presets, jwst_highz_bpt_nii_curve,
+    jwst_highz_bpt_shift, kauffmann03_bpt_nii, kewley01_bpt_nii, kewley01_vo87_oi,
+    kewley01_vo87_sii, kewley06_sy_liner_oi, kewley06_sy_liner_sii, oii_ratio_from_ne,
+    sample_diagnostic_curves, schawinski07_sy_liner_nii, sii_ratio_from_ne, BenchmarkPlotPoint,
+    BptNiiClass, CurvePoint, DensityRegime, DiagnosticClassification, DiagnosticCurves,
+    DirectTeResult, DustExtinctionResult, DustLaw as JwstDustLaw, ElectronDensityEstimate,
+    JwstNebularAnalysisResult, JwstNebularPresetId, JwstNebularPresetSpec, JwstNebularRequest,
+    NebularLineFluxes, StrongLineMetallicity, Vo87Class, WhanClass, BALMER_CASE_B_HA_HB,
+    OIII_5007_4959_RATIO,
 };
 pub use xrism_sz::{
     analytical_beta_model_compton_y, cie_fe_k_emissivities, compute_hse_mass_profile,

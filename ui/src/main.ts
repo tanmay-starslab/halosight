@@ -973,6 +973,7 @@ function bootstrap(): void {
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
+  let openJwstNebular = (): void => {};
   let openGwSmbh = (): void => {};
   let openTransients = (): void => {};
   let openRemoteCompute = (): void => {};
@@ -1283,6 +1284,12 @@ function bootstrap(): void {
     'xrismSz',
     () => import('./components/XrismSzModal'),
     (m) => new m.XrismSzModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const jwstNebularModal = createLazyModal(
+    'jwstNebular',
+    () => import('./components/JwstNebularModal'),
+    (m) => new m.JwstNebularModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const gwSmbhModal = createLazyModal(
@@ -2316,6 +2323,10 @@ function bootstrap(): void {
       case 'xrism-sz':
       case 'xrism':
         openXrismSz();
+        return true;
+      case 'jwst-nebular':
+      case 'jwst-bpt':
+        openJwstNebular();
         return true;
       case 'dust-polarization':
       case 'dust-pol':
@@ -3453,6 +3464,10 @@ function bootstrap(): void {
     void xrismSzModal.open();
   };
 
+  openJwstNebular = () => {
+    void jwstNebularModal.open();
+  };
+
   openGwSmbh = () => {
     void gwSmbhModal.open();
   };
@@ -4422,6 +4437,7 @@ function bootstrap(): void {
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenJwstNebular: () => openJwstNebular(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenDiskIsm: () => openDiskIsmLab(),
