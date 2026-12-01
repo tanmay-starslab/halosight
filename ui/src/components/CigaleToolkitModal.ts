@@ -477,7 +477,7 @@ export class CigaleToolkitModal {
                   <label for="cigale-sfr">SFR (M<sub>☉</sub> yr<sup>&minus;1</sup>)</label>
                   <span data-val="sfr">8.5</span>
                 </div>
-                <input id="cigale-sfr" type="range" min="0.1" max="500" step="0.5" value="8.5" data-param="sfr" />
+                <input id="cigale-sfr" type="range" min="0.0" max="500" step="0.5" value="8.5" data-param="sfr" />
               </div>
 
               <div class="cigale-slider">

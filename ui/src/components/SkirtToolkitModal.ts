@@ -612,6 +612,7 @@ export class SkirtToolkitModal {
                 <option value="starburst_ulirg">Arp 220 Starburst ULIRG</option>
                 <option value="high_z_submm">z = 2.5 Dusty Sub-mm Galaxy</option>
                 <option value="compact_quiescent">Face-On Early Spiral (15°)</option>
+                <option value="custom" disabled hidden>Custom</option>
               </select>
             </div>
             <div class="skirt-field">
@@ -646,7 +647,7 @@ export class SkirtToolkitModal {
                 <label for="skirt-sfr">SFR (M<sub>⊙</sub> yr<sup>−1</sup>)</label>
                 <span class="skirt-val" data-readout="sfr">2.5</span>
               </div>
-              <input id="skirt-sfr" type="range" min="0.2" max="250" step="0.5" value="2.5" data-input="sfr" />
+              <input id="skirt-sfr" type="range" min="0.1" max="500" step="0.1" value="2.5" data-input="sfr" />
             </div>
             <div class="skirt-field">
               <div class="skirt-label-row">
@@ -846,15 +847,15 @@ export class SkirtToolkitModal {
       else if (key === 'log10_mstar') {
         this.log10Mstar = Number(el.value);
         this.log10Mdust = null;
-        this.preset = 'custom';
+        this.setCustomPreset();
       } else if (key === 'sfr') {
         this.sfr = Number(el.value);
         this.log10Mdust = null;
-        this.preset = 'custom';
+        this.setCustomPreset();
       } else if (key === 'dtm') {
         this.dustToMetal = Number(el.value);
         this.log10Mdust = null;
-        this.preset = 'custom';
+        this.setCustomPreset();
       } else if (key === 'scale_radius_kpc') this.scaleRadiusKpc = Number(el.value);
       else if (key === 'dust_scale_height_kpc') this.dustScaleHeightKpc = Number(el.value);
       else if (key === 'dust_beta') this.dustBeta = Number(el.value);
@@ -872,7 +873,14 @@ export class SkirtToolkitModal {
     }
   }
 
+  private setCustomPreset(): void {
+    this.preset = 'custom';
+    const select = this.el.querySelector<HTMLSelectElement>('[data-input="preset"]');
+    if (select) select.value = 'custom';
+  }
+
   private applyPreset(presetId: string): void {
+    if (presetId === 'custom') return;
     this.preset = presetId;
     const found = this.data?.presets.find((p) => p.id === presetId);
     if (found) {
@@ -899,6 +907,7 @@ export class SkirtToolkitModal {
       const el = this.el.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-input="${key}"]`);
       if (el) el.value = String(val);
     };
+    setVal('preset', this.preset);
     setVal('inclination_deg', this.inclinationDeg);
     setVal('dust_mix', this.dustMix);
     setVal('log10_mstar', this.log10Mstar);
