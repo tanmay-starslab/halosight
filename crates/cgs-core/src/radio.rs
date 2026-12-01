@@ -683,17 +683,6 @@ struct PreparedRadioCell {
     py1: usize,
 }
 
-#[derive(Clone, Copy)]
-struct ColumnCellContrib {
-    los_kpc: f32,
-    di_150: f64,
-    di_1400: f64,
-    di_10g: f64,
-    drm: f64,
-    p0: f64,
-    chi0: f64,
-}
-
 /// Compute 2D calibrated radio synchrotron continuum, polarized Stokes $Q/U$ with exact LOS
 /// internal Faraday depolarization, 2-band spectral index $\alpha_{150}^{1400}$, and sky-plane
 /// $\mathbf{B}_\perp$ quiver vectors in `rayon`-parallel.
@@ -789,7 +778,7 @@ pub fn compute_synchrotron_maps(
     let scale_10g_base = ratio_10g_1400.powf(alpha_theory);
 
     // Stage 1 (rayon-parallel): prepare visible emitting/rotating cells and their pixel footprints.
-    let prepared: Vec<PreparedRadioCell> = (0..snapshot.len())
+    let mut prepared: Vec<PreparedRadioCell> = (0..snapshot.len())
         .into_par_iter()
         .filter_map(|i| {
             let dx = snapshot.x_kpc[i] as f64 - center[0];
@@ -935,6 +924,12 @@ pub fn compute_synchrotron_maps(
         })
         .collect();
 
+    // Single global front-to-back LOS sort (observer at +infinity, so descending los_kpc).
+    // Stable sort ensures deterministic ordering on equal-LOS ties, and guarantees every row's
+    // CSR slice `row_cell_indices[start..end]` is already strictly front-to-back without any
+    // per-pixel Vec<ColumnCellContrib> buckets or per-pixel sorts.
+    prepared.par_sort_by(|a, b| b.los_kpc.total_cmp(&a.los_kpc));
+
     // Stage 2: Build lightweight per-row CSR index so each image row can run in parallel lock-free.
     let mut row_counts = vec![0usize; size];
     for c in &prepared {
@@ -957,21 +952,14 @@ pub fn compute_synchrotron_maps(
         }
     }
 
-    // Stage 3 (rayon-parallel over rows): sort LOS depth per pixel column & integrate exact Stokes I/Q/U
-    // with internal Faraday depolarization across band, 150 MHz, 1.4 GHz, and 10 GHz simultaneously!
+    // Stage 3 (rayon-parallel over rows): single-pass front-to-back streaming LOS Faraday
+    // integration across 150 MHz, 1.4 GHz, and 10 GHz simultaneously with zero per-pixel Vecs.
+    // Flat buffer layout per row: 9 contiguous slices of length `size`:
+    //   [0]=i_150, [1]=q_150, [2]=u_150,
+    //   [3]=i_1400, [4]=q_1400, [5]=u_1400,
+    //   [6]=i_10g, [7]=q_10g, [8]=u_10g
     struct RowOutput {
-        i_band_cgs: Vec<f64>,
-        q_band_cgs: Vec<f64>,
-        u_band_cgs: Vec<f64>,
-        i_150_cgs: Vec<f64>,
-        q_150_cgs: Vec<f64>,
-        u_150_cgs: Vec<f64>,
-        i_1400_cgs: Vec<f64>,
-        q_1400_cgs: Vec<f64>,
-        u_1400_cgs: Vec<f64>,
-        i_10g_cgs: Vec<f64>,
-        q_10g_cgs: Vec<f64>,
-        u_10g_cgs: Vec<f64>,
+        stokes: Vec<f64>,
         max_abs_rm: f64,
     }
 
@@ -984,8 +972,19 @@ pub fn compute_synchrotron_maps(
     let row_outputs: Vec<RowOutput> = (0..size)
         .into_par_iter()
         .map_init(
-            || (0..size).map(|_| Vec::<ColumnCellContrib>::new()).collect::<Vec<_>>(),
-            |buckets, y| {
+            || vec![0.0_f64; size],
+            |rm_fore, y| {
+                rm_fore.fill(0.0);
+                let mut stokes = vec![0.0_f64; 9 * size];
+                let (s150, rest) = stokes.split_at_mut(3 * size);
+                let (s1400, s10g) = rest.split_at_mut(3 * size);
+                let (i_150_row, qu_150) = s150.split_at_mut(size);
+                let (q_150_row, u_150_row) = qu_150.split_at_mut(size);
+                let (i_1400_row, qu_1400) = s1400.split_at_mut(size);
+                let (q_1400_row, u_1400_row) = qu_1400.split_at_mut(size);
+                let (i_10g_row, qu_10g) = s10g.split_at_mut(size);
+                let (q_10g_row, u_10g_row) = qu_10g.split_at_mut(size);
+
                 let start = row_offsets[y];
                 let end = row_offsets[y + 1];
                 let yf = y as f64;
@@ -993,11 +992,12 @@ pub fn compute_synchrotron_maps(
                 for &ci_u32 in &row_cell_indices[start..end] {
                     let c = &prepared[ci_u32 as usize];
                     let dpy = yf - c.py_f;
+                    let dpy2 = dpy * dpy;
                     let inv_r = c.inv_r_pix;
 
-                    for (px, bucket) in buckets.iter_mut().enumerate().take(c.px1 + 1).skip(c.px0) {
+                    for px in c.px0..=c.px1 {
                         let dpx = px as f64 - c.px_f;
-                        let q = (dpx * dpx + dpy * dpy).sqrt() * inv_r;
+                        let q = (dpx * dpx + dpy2).sqrt() * inv_r;
                         if q >= 1.0 {
                             continue;
                         }
@@ -1005,110 +1005,56 @@ pub fn compute_synchrotron_maps(
                         if w <= 0.0 {
                             continue;
                         }
+                        let drm = c.drm_rad_m2 * w;
+                        let rm_mid = rm_fore[px] + 0.5 * drm;
                         let di_1400 = c.di_1400_cgs * w;
-                        bucket.push(ColumnCellContrib {
-                            los_kpc: c.los_kpc as f32,
-                            di_150: di_1400 * c.s_150,
-                            di_1400,
-                            di_10g: di_1400 * c.s_10g,
-                            drm: c.drm_rad_m2 * w,
-                            p0: c.p0_cell,
-                            chi0: c.chi0_rad,
-                        });
-                    }
-                }
 
-                let mut out = RowOutput {
-                    i_band_cgs: vec![0.0; size],
-                    q_band_cgs: vec![0.0; size],
-                    u_band_cgs: vec![0.0; size],
-                    i_150_cgs: vec![0.0; size],
-                    q_150_cgs: vec![0.0; size],
-                    u_150_cgs: vec![0.0; size],
-                    i_1400_cgs: vec![0.0; size],
-                    q_1400_cgs: vec![0.0; size],
-                    u_1400_cgs: vec![0.0; size],
-                    i_10g_cgs: vec![0.0; size],
-                    q_10g_cgs: vec![0.0; size],
-                    u_10g_cgs: vec![0.0; size],
-                    max_abs_rm: 0.0,
-                };
+                        if di_1400 > 0.0 {
+                            let di_150 = di_1400 * c.s_150;
+                            let di_10g = di_1400 * c.s_10g;
 
-                for (px, col) in buckets.iter_mut().enumerate() {
-                    if col.is_empty() {
-                        continue;
-                    }
-                    // Sort front-to-back along LOS (observer at +infinity, so descending los_kpc)
-                    col.sort_unstable_by(|a, b| b.los_kpc.total_cmp(&a.los_kpc));
-
-                    let mut rm_fore = 0.0_f64;
-                    let (mut i150, mut q150, mut u150) = (0.0_f64, 0.0_f64, 0.0_f64);
-                    let (mut i1400, mut q1400, mut u1400) = (0.0_f64, 0.0_f64, 0.0_f64);
-                    let (mut i10g, mut q10g, mut u10g) = (0.0_f64, 0.0_f64, 0.0_f64);
-
-                    for cell in col.iter() {
-                        let rm_mid = rm_fore + 0.5 * cell.drm;
-
-                        if cell.di_1400 > 0.0 {
                             // 150 MHz LOFAR reference
-                            let dphi_150 = cell.drm * lam2_150;
-                            let amp_150 = cell.di_150 * cell.p0 * sinc_rad(dphi_150);
-                            let (s150, c150) = (2.0 * (cell.chi0 + rm_mid * lam2_150)).sin_cos();
-                            i150 += cell.di_150;
-                            q150 += amp_150 * c150;
-                            u150 += amp_150 * s150;
+                            let dphi_150 = drm * lam2_150;
+                            let amp_150 = di_150 * c.p0_cell * sinc_rad(dphi_150);
+                            let (sin150, cos150) = (2.0 * (c.chi0_rad + rm_mid * lam2_150)).sin_cos();
+                            i_150_row[px] += di_150;
+                            q_150_row[px] += amp_150 * cos150;
+                            u_150_row[px] += amp_150 * sin150;
 
                             // 1.4 GHz VLA/MeerKAT reference
-                            let dphi_1400 = cell.drm * lam2_1400;
-                            let amp_1400 = cell.di_1400 * cell.p0 * sinc_rad(dphi_1400);
-                            let (s1400, c1400) = (2.0 * (cell.chi0 + rm_mid * lam2_1400)).sin_cos();
-                            i1400 += cell.di_1400;
-                            q1400 += amp_1400 * c1400;
-                            u1400 += amp_1400 * s1400;
+                            let dphi_1400 = drm * lam2_1400;
+                            let amp_1400 = di_1400 * c.p0_cell * sinc_rad(dphi_1400);
+                            let (sin1400, cos1400) = (2.0 * (c.chi0_rad + rm_mid * lam2_1400)).sin_cos();
+                            i_1400_row[px] += di_1400;
+                            q_1400_row[px] += amp_1400 * cos1400;
+                            u_1400_row[px] += amp_1400 * sin1400;
 
                             // 10 GHz SKA reference
-                            let dphi_10g = cell.drm * lam2_10g;
-                            let amp_10g = cell.di_10g * cell.p0 * sinc_rad(dphi_10g);
-                            let (s10g, c10g) = (2.0 * (cell.chi0 + rm_mid * lam2_10g)).sin_cos();
-                            i10g += cell.di_10g;
-                            q10g += amp_10g * c10g;
-                            u10g += amp_10g * s10g;
+                            let dphi_10g = drm * lam2_10g;
+                            let amp_10g = di_10g * c.p0_cell * sinc_rad(dphi_10g);
+                            let (sin10g, cos10g) = (2.0 * (c.chi0_rad + rm_mid * lam2_10g)).sin_cos();
+                            i_10g_row[px] += di_10g;
+                            q_10g_row[px] += amp_10g * cos10g;
+                            u_10g_row[px] += amp_10g * sin10g;
                         }
 
-                        rm_fore += cell.drm;
+                        rm_fore[px] += drm;
                     }
-
-                    let (ib_out, qb_out, ub_out) = match band_ref_match {
-                        0 => (i150, q150, u150),
-                        1 => (i1400, q1400, u1400),
-                        _ => (i10g, q10g, u10g),
-                    };
-                    out.i_band_cgs[px] = ib_out;
-                    out.q_band_cgs[px] = qb_out;
-                    out.u_band_cgs[px] = ub_out;
-                    out.i_150_cgs[px] = i150;
-                    out.q_150_cgs[px] = q150;
-                    out.u_150_cgs[px] = u150;
-                    out.i_1400_cgs[px] = i1400;
-                    out.q_1400_cgs[px] = q1400;
-                    out.u_1400_cgs[px] = u1400;
-                    out.i_10g_cgs[px] = i10g;
-                    out.q_10g_cgs[px] = q10g;
-                    out.u_10g_cgs[px] = u10g;
-                    if rm_fore.abs() > out.max_abs_rm {
-                        out.max_abs_rm = rm_fore.abs();
-                    }
-                    col.clear();
                 }
-                out
+
+                let mut max_abs_rm = 0.0_f64;
+                for &rm in rm_fore.iter() {
+                    let a = rm.abs();
+                    if a > max_abs_rm {
+                        max_abs_rm = a;
+                    }
+                }
+                RowOutput { stokes, max_abs_rm }
             },
         )
         .collect();
 
-    // Flatten rows into 2D FP64 grids
-    let mut i_band = vec![0.0_f64; n_pix];
-    let mut q_band = vec![0.0_f64; n_pix];
-    let mut u_band = vec![0.0_f64; n_pix];
+    // Flatten rows into 2D FP64 grids (9 reference grids; requested band aliases the matching reference)
     let mut i_150 = vec![0.0_f64; n_pix];
     let mut q_150 = vec![0.0_f64; n_pix];
     let mut u_150 = vec![0.0_f64; n_pix];
@@ -1122,18 +1068,16 @@ pub fn compute_synchrotron_maps(
 
     for (y, row) in row_outputs.into_iter().enumerate() {
         let off = y * size;
-        i_band[off..off + size].copy_from_slice(&row.i_band_cgs);
-        q_band[off..off + size].copy_from_slice(&row.q_band_cgs);
-        u_band[off..off + size].copy_from_slice(&row.u_band_cgs);
-        i_150[off..off + size].copy_from_slice(&row.i_150_cgs);
-        q_150[off..off + size].copy_from_slice(&row.q_150_cgs);
-        u_150[off..off + size].copy_from_slice(&row.u_150_cgs);
-        i_1400[off..off + size].copy_from_slice(&row.i_1400_cgs);
-        q_1400[off..off + size].copy_from_slice(&row.q_1400_cgs);
-        u_1400[off..off + size].copy_from_slice(&row.u_1400_cgs);
-        i_10g[off..off + size].copy_from_slice(&row.i_10g_cgs);
-        q_10g[off..off + size].copy_from_slice(&row.q_10g_cgs);
-        u_10g[off..off + size].copy_from_slice(&row.u_10g_cgs);
+        let s = &row.stokes;
+        i_150[off..off + size].copy_from_slice(&s[0..size]);
+        q_150[off..off + size].copy_from_slice(&s[size..2 * size]);
+        u_150[off..off + size].copy_from_slice(&s[2 * size..3 * size]);
+        i_1400[off..off + size].copy_from_slice(&s[3 * size..4 * size]);
+        q_1400[off..off + size].copy_from_slice(&s[4 * size..5 * size]);
+        u_1400[off..off + size].copy_from_slice(&s[5 * size..6 * size]);
+        i_10g[off..off + size].copy_from_slice(&s[6 * size..7 * size]);
+        q_10g[off..off + size].copy_from_slice(&s[7 * size..8 * size]);
+        u_10g[off..off + size].copy_from_slice(&s[8 * size..9 * size]);
         if row.max_abs_rm > max_abs_rm {
             max_abs_rm = row.max_abs_rm;
         }
@@ -1156,24 +1100,13 @@ pub fn compute_synchrotron_maps(
         to_convolve.into_par_iter().for_each(|grid| {
             *grid = convolve_gaussian_2d(grid, size, sigma_beam_pix);
         });
-        match band_ref_match {
-            0 => {
-                i_band = i_150.clone();
-                q_band = q_150.clone();
-                u_band = u_150.clone();
-            }
-            1 => {
-                i_band = i_1400.clone();
-                q_band = q_1400.clone();
-                u_band = u_1400.clone();
-            }
-            _ => {
-                i_band = i_10g.clone();
-                q_band = q_10g.clone();
-                u_band = u_10g.clone();
-            }
-        }
     }
+
+    let (i_band, q_band, u_band): (&[f64], &[f64], &[f64]) = match band_ref_match {
+        0 => (&i_150, &q_150, &u_150),
+        1 => (&i_1400, &q_1400, &u_1400),
+        _ => (&i_10g, &q_10g, &u_10g),
+    };
 
     // Compute final physical observable maps & global polarization/depolarization summaries
     let mut stokes_i_jy_beam = vec![0.0_f32; n_pix];
@@ -2636,5 +2569,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn synchrotron_maps_batch8_global_los_sort_faraday_parity() {
+        // Place two overlapping cells at the same sky (x, y) = (0, 0) but different LOS z:
+        // Cell 0 (background, z = -5 kpc): pure synchrotron emitter (B_perp = 10 uG, B_par = 0)
+        // Cell 1 (foreground, z = +5 kpc): strong Faraday screen (B_par = 25 uG, B_perp = 0)
+        // Because Cell 1 is in front (larger z along +Z LOS), it must Faraday-rotate Cell 0's EVPA.
+        // We intentionally insert the background cell BEFORE the foreground cell to prove the
+        // single global LOS sort orders them front-to-back identically to per-pixel sorting.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(2, 11);
+        snap.meta.rvir_kpc = 20.0;
+        snap.meta.box_size_kpc = 40.0;
+        snap.meta.redshift = 0.0;
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        // Cell 0: background emitter
+        snap.x_kpc[0] = 0.0;
+        snap.y_kpc[0] = 0.0;
+        snap.z_kpc[0] = -5.0;
+        snap.vx_kms[0] = 0.0;
+        snap.vy_kms[0] = 0.0;
+        snap.vz_kms[0] = 0.0;
+        snap.nh_cm3[0] = 0.05;
+        snap.temp_k[0] = 1.0e4;
+        snap.hsml_kpc[0] = 1.0;
+        snap.mass_msun[0] = 1.0e6;
+        snap.bx_ug = vec![10.0, 0.0];
+        snap.by_ug = vec![0.0, 0.0];
+        snap.bz_ug = vec![0.0, 25.0];
+        snap.ne_cm3 = vec![0.05, 0.10];
+
+        // Cell 1: foreground Faraday screen (closer to +Z observer)
+        snap.x_kpc[1] = 0.0;
+        snap.y_kpc[1] = 0.0;
+        snap.z_kpc[1] = 5.0;
+        snap.vx_kms[1] = 0.0;
+        snap.vy_kms[1] = 0.0;
+        snap.vz_kms[1] = 0.0;
+        snap.nh_cm3[1] = 0.10;
+        snap.temp_k[1] = 1.0e4;
+        snap.hsml_kpc[1] = 1.0;
+        snap.mass_msun[1] = 2.0e6;
+
+        let req = SynchrotronRequest {
+            band: RadioBand::VlaMeerkat1400MHz,
+            view: "xy".into(),
+            size: 16,
+            half_extent_kpc: Some(8.0),
+            convolve_beam: false,
+            enable_aging: false,
+            ..Default::default()
+        };
+        let res_fg_rotates = compute_synchrotron_maps(&snap, &req);
+
+        // Swap the cell order in the snapshot: result must be bit-identical
+        let mut snap_swapped = snap.clone();
+        snap_swapped.x_kpc.swap(0, 1);
+        snap_swapped.y_kpc.swap(0, 1);
+        snap_swapped.z_kpc.swap(0, 1);
+        snap_swapped.nh_cm3.swap(0, 1);
+        snap_swapped.mass_msun.swap(0, 1);
+        snap_swapped.bx_ug.swap(0, 1);
+        snap_swapped.by_ug.swap(0, 1);
+        snap_swapped.bz_ug.swap(0, 1);
+        snap_swapped.ne_cm3.swap(0, 1);
+        let res_swapped = compute_synchrotron_maps(&snap_swapped, &req);
+
+        assert_eq!(res_fg_rotates.stokes_i_jy_beam, res_swapped.stokes_i_jy_beam);
+        assert_eq!(res_fg_rotates.stokes_q_jy_beam, res_swapped.stokes_q_jy_beam);
+        assert_eq!(res_fg_rotates.stokes_u_jy_beam, res_swapped.stokes_u_jy_beam);
+        assert!(
+            (res_fg_rotates.max_abs_rm_rad_m2 - res_swapped.max_abs_rm_rad_m2).abs() <= 1.0e-12,
+            "RM mismatch across input order"
+        );
+        // Foreground screen must produce non-zero Faraday rotation of the background emitter's U
+        let max_abs_u = res_fg_rotates
+            .stokes_u_jy_beam
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_abs_u > 0.0, "expected foreground screen to rotate EVPA into Stokes U");
     }
 }

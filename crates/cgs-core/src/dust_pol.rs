@@ -760,6 +760,43 @@ pub fn wrap_axial_rad(angle: f64) -> f64 {
     a
 }
 
+/// Precomputed frequency-dependent opacity and Planck radiation constants for a single observing band.
+#[derive(Debug, Clone, Copy)]
+struct PlanckNuContext {
+    kappa: f64,
+    prefactor_2hnu3_c2: f64,
+    hnu_over_kb: f64,
+}
+
+impl PlanckNuContext {
+    #[inline]
+    fn new(nu_hz: f64) -> Self {
+        let nu = nu_hz.max(1.0e6);
+        Self {
+            kappa: dust_opacity_cgs(nu_hz),
+            prefactor_2hnu3_c2: 2.0 * H_PLANCK_CGS * nu * nu * nu / (C_CGS * C_CGS),
+            hnu_over_kb: (H_PLANCK_CGS * nu) / K_B_CGS,
+        }
+    }
+
+    #[inline]
+    fn b_nu(&self, temp_k: f64) -> f64 {
+        let t = temp_k.max(2.725);
+        let x = self.hnu_over_kb / t;
+        let denom = if x > 500.0 {
+            f64::INFINITY
+        } else if x < 1.0e-5 {
+            x + 0.5 * x * x
+        } else {
+            x.exp_m1()
+        };
+        if !denom.is_finite() || denom <= 0.0 {
+            return 0.0;
+        }
+        self.prefactor_2hnu3_c2 / denom
+    }
+}
+
 /// Exact line-of-sight integration of thermal dust Stokes $(I, Q, U)$:
 /// - $I = \int \kappa_\nu (1.4 m_p n_H) B_\nu(T_d)\,dl$
 /// - $Q = \int p_{\rm eff} \kappa_\nu (1.4 m_p n_H) B_\nu(T_d) \cos(2\psi)\sin^2\gamma\,dl$
@@ -774,7 +811,18 @@ pub fn integrate_stokes_los(
     alpha_rat: f64,
     n_rat_cm2: f64,
 ) -> LosStokesOutput {
-    let kappa = dust_opacity_cgs(nu_hz);
+    let ctx = PlanckNuContext::new(nu_hz);
+    integrate_stokes_los_with_ctx(samples, &ctx, p0, alpha_rat, n_rat_cm2)
+}
+
+fn integrate_stokes_los_with_ctx(
+    samples: &[LosDustSample],
+    ctx: &PlanckNuContext,
+    p0: f64,
+    alpha_rat: f64,
+    n_rat_cm2: f64,
+) -> LosStokesOutput {
+    let kappa_mu_mp = ctx.kappa * (MU_H * M_P_G);
     let mut nh_col = 0.0_f64;
     let mut total_l = 0.0_f64;
     for s in samples {
@@ -800,8 +848,8 @@ pub fn integrate_stokes_los(
         if dl <= 0.0 || nh <= 0.0 {
             continue;
         }
-        let b_nu = planck_b_nu_cgs(nu_hz, s.td_k);
-        let d_i = kappa * (MU_H * M_P_G * nh) * b_nu * dl;
+        let b_nu = ctx.b_nu(s.td_k);
+        let d_i = kappa_mu_mp * nh * b_nu * dl;
 
         let b_pos_sq = s.bu_ug * s.bu_ug + s.bv_ug * s.bv_ug;
         let b_tot_sq = b_pos_sq + s.blos_ug * s.blos_ug;
@@ -884,23 +932,35 @@ fn hash_unit_f64(seed: u64) -> f64 {
     ((hash_u64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-/// Deterministic 3D sum-of-waves solenoidal+compressible turbulent perturbation.
-fn turbulent_field_3d(x: f64, y: f64, z: f64, seed_offset: u64) -> [f64; 3] {
-    const MODES: [(f64, f64, f64, f64); 8] = [
-        (1.0, 0.4, 0.7, 1.00),
-        (-0.8, 1.3, 0.5, 0.84),
-        (1.6, -1.1, 0.9, 0.68),
-        (-1.4, -1.5, 1.3, 0.58),
-        (2.3, 1.7, -1.2, 0.46),
-        (-2.1, 2.4, 1.8, 0.40),
-        (3.1, -2.2, 2.5, 0.32),
-        (-2.8, -3.1, -2.4, 0.27),
-    ];
+const TURB_MODES: [(f64, f64, f64, f64); 8] = [
+    (1.0, 0.4, 0.7, 1.00),
+    (-0.8, 1.3, 0.5, 0.84),
+    (1.6, -1.1, 0.9, 0.68),
+    (-1.4, -1.5, 1.3, 0.58),
+    (2.3, 1.7, -1.2, 0.46),
+    (-2.1, 2.4, 1.8, 0.40),
+    (3.1, -2.2, 2.5, 0.32),
+    (-2.8, -3.1, -2.4, 0.27),
+];
+
+/// Precompute the 8x3 turbulent wave mode phase offsets once per preset seed.
+fn precompute_turb_phases(seed_offset: u64) -> [[f64; 3]; 8] {
+    std::array::from_fn(|idx| {
+        let base = seed_offset + (idx as u64) * 31;
+        [
+            hash_unit_f64(base + 1) * TAU,
+            hash_unit_f64(base + 7) * TAU,
+            hash_unit_f64(base + 13) * TAU,
+        ]
+    })
+}
+
+/// Deterministic 3D sum-of-waves solenoidal+compressible turbulent perturbation using precomputed phases.
+#[inline]
+fn turbulent_field_3d_with_phases(x: f64, y: f64, z: f64, phases: &[[f64; 3]; 8]) -> [f64; 3] {
     let mut out = [0.0_f64; 3];
-    for (idx, &(kx, ky, kz, amp)) in MODES.iter().enumerate() {
-        let p0 = hash_unit_f64(seed_offset + (idx as u64) * 31 + 1) * TAU;
-        let p1 = hash_unit_f64(seed_offset + (idx as u64) * 31 + 7) * TAU;
-        let p2 = hash_unit_f64(seed_offset + (idx as u64) * 31 + 13) * TAU;
+    for (idx, &(kx, ky, kz, amp)) in TURB_MODES.iter().enumerate() {
+        let [p0, p1, p2] = phases[idx];
         let phase = PI * (kx * x + ky * y + kz * z);
         out[0] += amp * (phase + p0).sin();
         out[1] += amp * (phase + p1).cos();
@@ -910,27 +970,60 @@ fn turbulent_field_3d(x: f64, y: f64, z: f64, seed_offset: u64) -> [f64; 3] {
     [out[0] * norm, out[1] * norm, out[2] * norm]
 }
 
-/// Evaluate one 3D magnetized ISM/GMC preset voxel at normalized coords `(nx, ny, nz) in [-1, 1]^3`.
-fn sample_preset_voxel(
+/// Precomputed preset parameters, inclination trig, and turbulent phase offsets hoisted outside
+/// the per-voxel loop in `synthesize_dust_polarization`.
+struct PresetContext {
     preset: DustPolPreset,
-    req: &DustPolRequest,
+    spec: DustPolPresetSpec,
+    sin_inc: f64,
+    cos_inc: f64,
+    t_dust_k: f64,
+    alfven_mach: f64,
+    turb_phases: [[f64; 3]; 8],
+}
+
+impl PresetContext {
+    fn new(preset: DustPolPreset, req: &DustPolRequest) -> Self {
+        let effective = if matches!(preset, DustPolPreset::ActiveSnapshot) {
+            DustPolPreset::Planck353Cloud
+        } else {
+            preset
+        };
+        let seed = match effective {
+            DustPolPreset::OrionAAlma => 5601,
+            DustPolPreset::Planck353Cloud => 5602,
+            DustPolPreset::Fire2SpiralHawc => 5603,
+            DustPolPreset::StarforgeCorePol2 => 5604,
+            DustPolPreset::ActiveSnapshot => 5605,
+        };
+        let inc = req.inclination_deg.to_radians();
+        let (sin_inc, cos_inc) = inc.sin_cos();
+        Self {
+            preset: effective,
+            spec: effective.spec(),
+            sin_inc,
+            cos_inc,
+            t_dust_k: req.t_dust_k,
+            alfven_mach: req.alfven_mach,
+            turb_phases: precompute_turb_phases(seed),
+        }
+    }
+}
+
+/// Evaluate one 3D magnetized ISM/GMC preset voxel at normalized coords `(nx, ny, nz) in [-1, 1]^3`.
+#[inline]
+fn sample_preset_voxel_with_ctx(
+    ctx: &PresetContext,
     nx: f64,
     ny: f64,
     nz: f64,
 ) -> (f64, f64, [f64; 3]) {
-    let spec = preset.spec();
-    let seed = match preset {
-        DustPolPreset::OrionAAlma => 5601,
-        DustPolPreset::Planck353Cloud => 5602,
-        DustPolPreset::Fire2SpiralHawc => 5603,
-        DustPolPreset::StarforgeCorePol2 => 5604,
-        DustPolPreset::ActiveSnapshot => 5605,
-    };
-
-    let turb = turbulent_field_3d(nx, ny, nz, seed);
-    let inc = req.inclination_deg.to_radians();
-    let sin_inc = inc.sin();
-    let cos_inc = inc.cos();
+    let spec = &ctx.spec;
+    let turb = turbulent_field_3d_with_phases(nx, ny, nz, &ctx.turb_phases);
+    let sin_inc = ctx.sin_inc;
+    let cos_inc = ctx.cos_inc;
+    let t_dust_k = ctx.t_dust_k;
+    let alfven_mach = ctx.alfven_mach;
 
     // Base geometry:
     // - Dense self-gravitating main filament running along Y (slightly curved in X) =>
@@ -938,7 +1031,7 @@ fn sample_preset_voxel(
     //   (perpendicular to the dense filament, yielding xi < 0 at high N_H!).
     // - Diffuse low-N_H outskirts contain magnetized striations aligned parallel to B_0
     //   (along X, so grad(N_H) points along Y => perpendicular to B_0 => xi > 0 at low N_H!).
-    let (nh_cm3, td_k, b_vec) = match preset {
+    let (nh_cm3, td_k, b_vec) = match ctx.preset {
         DustPolPreset::OrionAAlma => {
             let spine_x = 0.12 * (2.2 * ny).sin() - 0.04 * ny;
             let dx = nx - spine_x;
@@ -964,7 +1057,7 @@ fn sample_preset_voxel(
 
             // Dust slightly cooler inside shielded dense ridge, warmer on irradiated outskirts
             let shield = (nh / 2.0e3).clamp(0.1, 100.0).log10().max(0.0);
-            let td = (req.t_dust_k * (1.12 - 0.12 * shield)).clamp(9.0, 75.0);
+            let td = (t_dust_k * (1.12 - 0.12 * shield)).clamp(9.0, 75.0);
 
             // Hourglass pinch around hubs + flux-freezing B ~ n^0.55
             let b_scale = spec.b0_ug * (1.0 + (nh / 1.5e3).powf(0.55)).min(14.0) * 0.45;
@@ -972,7 +1065,7 @@ fn sample_preset_voxel(
             let bx0 = b_scale * sin_inc;
             let by0 = b_scale * sin_inc * (0.12 + pinch_y);
             let bz0 = b_scale * cos_inc * (1.0 + 0.35 * (2.5 * nx).sin());
-            let amp_t = b_scale * req.alfven_mach * 0.44;
+            let amp_t = b_scale * alfven_mach * 0.44;
             (
                 nh,
                 td,
@@ -983,7 +1076,7 @@ fn sample_preset_voxel(
                 ],
             )
         }
-        DustPolPreset::Planck353Cloud => {
+        DustPolPreset::Planck353Cloud | DustPolPreset::ActiveSnapshot => {
             // Molecular cloud complex with supercritical spine (along Y) and prominent diffuse striations (along X)
             let spine_x = 0.14 * (1.7 * ny + 0.4).sin();
             let dx = nx - spine_x;
@@ -999,12 +1092,12 @@ fn sample_preset_voxel(
             let bg = 28.0 * (-0.08 * nx * nx - 0.25 * ny * ny - 0.7 * nz * nz).exp();
             let nh = (ridge + striation + bg) * (1.0 + 0.18 * turb[0]).max(0.25);
 
-            let td = (req.t_dust_k * (1.08 - 0.09 * (nh / 200.0).max(1.0).log10())).clamp(9.0, 60.0);
+            let td = (t_dust_k * (1.08 - 0.09 * (nh / 200.0).max(1.0).log10())).clamp(9.0, 60.0);
             let b_scale = spec.b0_ug * (1.0 + (nh / 300.0).powf(0.55)).min(9.0) * 0.55;
             let bx0 = b_scale * sin_inc;
             let by0 = b_scale * sin_inc * (0.08 - 0.35 * dx * ny * (-r_fil2 / 0.18).exp());
             let bz0 = b_scale * cos_inc * (0.85 + 0.45 * (1.8 * nx).cos());
-            let amp_t = b_scale * req.alfven_mach * 0.42;
+            let amp_t = b_scale * alfven_mach * 0.42;
             (
                 nh,
                 td,
@@ -1027,7 +1120,7 @@ fn sample_preset_voxel(
             let diffuse = 2.4 * (-0.3 * (nx * nx + ny * ny) - 1.8 * nz * nz).exp();
             let nh = (arm + spur + diffuse) * (1.0 + 0.28 * turb[1]).max(0.2);
 
-            let td = (req.t_dust_k * (0.95 + 0.18 * (-r_arm * r_arm / 0.06).exp())).clamp(12.0, 65.0);
+            let td = (t_dust_k * (0.95 + 0.18 * (-r_arm * r_arm / 0.06).exp())).clamp(12.0, 65.0);
             // Pitch-angle ordered spiral B-field transitioning across dense molecular arm
             let b_scale = spec.b0_ug * (1.0 + (nh / 25.0).powf(0.45)).min(6.0) * 0.58;
             let dense_weight = (arm / (arm + 28.0)).clamp(0.0, 1.0);
@@ -1036,7 +1129,7 @@ fn sample_preset_voxel(
             let bx0 = b_scale * sin_inc * angle_b.cos();
             let by0 = b_scale * sin_inc * angle_b.sin();
             let bz0 = b_scale * cos_inc * (0.7 + 0.5 * (2.2 * (nx + ny)).sin());
-            let amp_t = b_scale * req.alfven_mach * 0.46;
+            let amp_t = b_scale * alfven_mach * 0.46;
             (
                 nh,
                 td,
@@ -1063,14 +1156,14 @@ fn sample_preset_voxel(
                 * (-0.1 * nx * nx - 0.3 * ny * ny - 0.9 * nz * nz).exp();
             let nh = (core + disk + striation + 120.0) * (1.0 + 0.15 * turb[0]).max(0.25);
 
-            let td = (req.t_dust_k * (0.86 + 0.32 * (-r2 / 0.03).exp())).clamp(8.5, 70.0);
+            let td = (t_dust_k * (0.86 + 0.32 * (-r2 / 0.03).exp())).clamp(8.5, 70.0);
             // Classic Mestel/Galli hourglass field: B_x uniform + strong radial pinch toward center
             let b_scale = spec.b0_ug * (1.0 + (nh / 4.0e3).powf(0.60)).min(16.0) * 0.36;
             let pinch_env = (-r2 / 0.20).exp();
             let bx0 = b_scale * sin_inc * (1.0 + 0.45 * pinch_env);
             let by0 = -b_scale * sin_inc * 1.45 * nx * ny * pinch_env;
             let bz0 = b_scale * cos_inc * (1.0 - 0.9 * nx * nz * pinch_env);
-            let amp_t = b_scale * req.alfven_mach * 0.38;
+            let amp_t = b_scale * alfven_mach * 0.38;
             (
                 nh,
                 td,
@@ -1080,10 +1173,6 @@ fn sample_preset_voxel(
                     bz0 + amp_t * turb[2],
                 ],
             )
-        }
-        DustPolPreset::ActiveSnapshot => {
-            // Fallback when ActiveSnapshot is selected without a loaded snapshot
-            sample_preset_voxel(DustPolPreset::Planck353Cloud, req, nx, ny, nz)
         }
     };
 
@@ -1155,6 +1244,10 @@ fn deposit_snapshot_for_dust(
     let nf = n as f64;
     let inc = req.inclination_deg.to_radians();
 
+    let phases_5699 = precompute_turb_phases(5699);
+    let phases_5677 = precompute_turb_phases(5677);
+    let (sin_inc, cos_inc) = inc.sin_cos();
+
     for i in 0..snap.len() {
         let ux = (snap.x_kpc[i] as f64 - cx + half_kpc) * inv_span;
         let uy = (snap.y_kpc[i] as f64 - cy + half_kpc) * inv_span;
@@ -1204,12 +1297,12 @@ fn deposit_snapshot_for_dust(
             let rz = uz * 2.0 - 1.0;
             let b_mag = crutcher12_b_max_ug(nh) * 0.45;
             let phi = ry.atan2(rx);
-            let t = turbulent_field_3d(rx, ry, rz, 5699);
+            let t = turbulent_field_3d_with_phases(rx, ry, rz, &phases_5699);
             let amp_t = b_mag * req.alfven_mach * 0.42;
             (
-                b_mag * inc.sin() * (-phi.sin() * 0.65 + 0.75) + amp_t * t[0],
-                b_mag * inc.sin() * (phi.cos() * 0.65) + amp_t * t[1],
-                b_mag * inc.cos() * (0.7 + 0.3 * rz) + amp_t * t[2],
+                b_mag * sin_inc * (-phi.sin() * 0.65 + 0.75) + amp_t * t[0],
+                b_mag * sin_inc * (phi.cos() * 0.65) + amp_t * t[1],
+                b_mag * cos_inc * (0.7 + 0.3 * rz) + amp_t * t[2],
             )
         };
 
@@ -1242,12 +1335,12 @@ fn deposit_snapshot_for_dust(
                     by_ug[idx] = by_acc[idx] * inv;
                     bz_ug[idx] = bz_acc[idx] * inv;
                 } else {
-                    let t = turbulent_field_3d(nx, ny, nz, 5677);
+                    let t = turbulent_field_3d_with_phases(nx, ny, nz, &phases_5677);
                     nh_cm3[idx] = 0.05;
                     td_k[idx] = req.t_dust_k;
-                    bx_ug[idx] = 3.0 * inc.sin() + t[0];
+                    bx_ug[idx] = 3.0 * sin_inc + t[0];
                     by_ug[idx] = 0.5 * t[1];
-                    bz_ug[idx] = 3.0 * inc.cos() + t[2];
+                    bz_ug[idx] = 3.0 * cos_inc + t[2];
                 }
             }
         }
@@ -1389,41 +1482,61 @@ pub fn synthesize_dust_polarization(
         let med_col = sc.get(sc.len() / 2).copied().unwrap_or(10.0_f64.powf(21.7));
         let n_rat = med_col.clamp(1.0e19, 1.0e23);
 
-        let rows: Vec<LosStokesOutput> = (0..total)
+        let planck_ctx = PlanckNuContext::new(nu_hz);
+        // Integrate Stokes LOS once per coarse (gn x gn) deposited grid column, reusing a per-thread
+        // scratch Vec, then upsample to the n x n output image (eliminates ~41x redundant LOS work).
+        let coarse_rows: Vec<LosStokesOutput> = (0..(gn * gn))
             .into_par_iter()
-            .map(|pidx| {
-                let ix = pidx % n;
-                let iy = pidx / n;
-                let gx = ((ix * gn) / n).min(gn - 1);
-                let gy = ((iy * gn) / n).min(gn - 1);
-                let mut samples = Vec::with_capacity(gn);
-                for iz in 0..gn {
-                    let (idx, bu, bv, blos) = match req.axis {
-                        SliceAxis::Z => {
-                            let idx = (iz * gn + gy) * gn + gx;
-                            (idx, grid.bx_ug[idx], grid.by_ug[idx], grid.bz_ug[idx])
-                        }
-                        SliceAxis::Y => {
-                            let idx = (gy * gn + iz) * gn + gx;
-                            (idx, grid.bx_ug[idx], grid.bz_ug[idx], grid.by_ug[idx])
-                        }
-                        SliceAxis::X => {
-                            let idx = (gy * gn + gx) * gn + iz;
-                            (idx, grid.by_ug[idx], grid.bz_ug[idx], grid.bx_ug[idx])
-                        }
-                    };
-                    samples.push(LosDustSample {
-                        nh_cm3: grid.nh_cm3[idx],
-                        td_k: grid.td_k[idx],
-                        bu_ug: bu,
-                        bv_ug: bv,
-                        blos_ug: blos,
-                        dl_cm,
-                    });
-                }
-                integrate_stokes_los(&samples, nu_hz, req.p0_intrinsic, req.alpha_rat, n_rat)
-            })
+            .map_init(
+                || Vec::<LosDustSample>::with_capacity(gn),
+                |samples, gidx| {
+                    samples.clear();
+                    let gx = gidx % gn;
+                    let gy = gidx / gn;
+                    for iz in 0..gn {
+                        let (idx, bu, bv, blos) = match req.axis {
+                            SliceAxis::Z => {
+                                let idx = (iz * gn + gy) * gn + gx;
+                                (idx, grid.bx_ug[idx], grid.by_ug[idx], grid.bz_ug[idx])
+                            }
+                            SliceAxis::Y => {
+                                let idx = (gy * gn + iz) * gn + gx;
+                                (idx, grid.bx_ug[idx], grid.bz_ug[idx], grid.by_ug[idx])
+                            }
+                            SliceAxis::X => {
+                                let idx = (gy * gn + gx) * gn + iz;
+                                (idx, grid.by_ug[idx], grid.bz_ug[idx], grid.bx_ug[idx])
+                            }
+                        };
+                        samples.push(LosDustSample {
+                            nh_cm3: grid.nh_cm3[idx],
+                            td_k: grid.td_k[idx],
+                            bu_ug: bu,
+                            bv_ug: bv,
+                            blos_ug: blos,
+                            dl_cm,
+                        });
+                    }
+                    integrate_stokes_los_with_ctx(
+                        samples,
+                        &planck_ctx,
+                        req.p0_intrinsic,
+                        req.alpha_rat,
+                        n_rat,
+                    )
+                },
+            )
             .collect();
+
+        let mut rows = Vec::with_capacity(total);
+        for iy in 0..n {
+            let gy = ((iy * gn) / n).min(gn - 1);
+            let gy_off = gy * gn;
+            for ix in 0..n {
+                let gx = ((ix * gn) / n).min(gn - 1);
+                rows.push(coarse_rows[gy_off + gx]);
+            }
+        }
 
         (grid.box_size_pc, grid.used_true_bfield, note, n_rat, rows)
     } else {
@@ -1432,7 +1545,9 @@ pub fn synthesize_dust_polarization(
         } else {
             req.preset
         };
-        let spec = effective_preset.spec();
+        let preset_ctx = PresetContext::new(effective_preset, &req);
+        let planck_ctx = PlanckNuContext::new(nu_hz);
+        let spec = &preset_ctx.spec;
         let dl_cm = (spec.box_size_pc / (req.los_steps as f64)) * PC_TO_CM;
         let n_rat = 10.0_f64.powf(spec.n_rat_log10_cm2);
         let note = if matches!(req.preset, DustPolPreset::ActiveSnapshot) {
@@ -1444,36 +1559,45 @@ pub fn synthesize_dust_polarization(
 
         let rows: Vec<LosStokesOutput> = (0..total)
             .into_par_iter()
-            .map(|pidx| {
-                let ix = pidx % n;
-                let iy = pidx / n;
-                let u = ((ix as f64 + 0.5) / n as f64) * 2.0 - 1.0;
-                let v = ((iy as f64 + 0.5) / n as f64) * 2.0 - 1.0;
-                let mut samples = Vec::with_capacity(req.los_steps);
-                for is in 0..req.los_steps {
-                    let w = ((is as f64 + 0.5) / req.los_steps as f64) * 2.0 - 1.0;
-                    let (nx, ny, nz) = match req.axis {
-                        SliceAxis::Z => (u, v, w),
-                        SliceAxis::Y => (u, w, v),
-                        SliceAxis::X => (w, u, v),
-                    };
-                    let (nh, td, b) = sample_preset_voxel(effective_preset, &req, nx, ny, nz);
-                    let (bu, bv, blos) = match req.axis {
-                        SliceAxis::Z => (b[0], b[1], b[2]),
-                        SliceAxis::Y => (b[0], b[2], b[1]),
-                        SliceAxis::X => (b[1], b[2], b[0]),
-                    };
-                    samples.push(LosDustSample {
-                        nh_cm3: nh,
-                        td_k: td,
-                        bu_ug: bu,
-                        bv_ug: bv,
-                        blos_ug: blos,
-                        dl_cm,
-                    });
-                }
-                integrate_stokes_los(&samples, nu_hz, req.p0_intrinsic, req.alpha_rat, n_rat)
-            })
+            .map_init(
+                || Vec::<LosDustSample>::with_capacity(req.los_steps),
+                |samples, pidx| {
+                    samples.clear();
+                    let ix = pidx % n;
+                    let iy = pidx / n;
+                    let u = ((ix as f64 + 0.5) / n as f64) * 2.0 - 1.0;
+                    let v = ((iy as f64 + 0.5) / n as f64) * 2.0 - 1.0;
+                    for is in 0..req.los_steps {
+                        let w = ((is as f64 + 0.5) / req.los_steps as f64) * 2.0 - 1.0;
+                        let (nx, ny, nz) = match req.axis {
+                            SliceAxis::Z => (u, v, w),
+                            SliceAxis::Y => (u, w, v),
+                            SliceAxis::X => (w, u, v),
+                        };
+                        let (nh, td, b) = sample_preset_voxel_with_ctx(&preset_ctx, nx, ny, nz);
+                        let (bu, bv, blos) = match req.axis {
+                            SliceAxis::Z => (b[0], b[1], b[2]),
+                            SliceAxis::Y => (b[0], b[2], b[1]),
+                            SliceAxis::X => (b[1], b[2], b[0]),
+                        };
+                        samples.push(LosDustSample {
+                            nh_cm3: nh,
+                            td_k: td,
+                            bu_ug: bu,
+                            bv_ug: bv,
+                            blos_ug: blos,
+                            dl_cm,
+                        });
+                    }
+                    integrate_stokes_los_with_ctx(
+                        samples,
+                        &planck_ctx,
+                        req.p0_intrinsic,
+                        req.alpha_rat,
+                        n_rat,
+                    )
+                },
+            )
             .collect();
 
         (spec.box_size_pc, true, note, n_rat, rows)
@@ -2637,5 +2761,67 @@ mod tests {
         let got = rat_alignment_efficiency(0.20, 1.0e22, 1.0e21, 0.6);
         let expected = 0.20 * (1.0_f64 + 100.0).powf(-0.3);
         assert!((got - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dust_pol_batch8_planck_ctx_and_preset_parity() {
+        // 1. Verify PlanckNuContext::b_nu matches planck_b_nu_cgs to <= 1e-12 across bands & temperatures
+        for &nu in &[1.0e11_f64, 3.53e11, 8.5e11, 1.9e12] {
+            let ctx = PlanckNuContext::new(nu);
+            for &td in &[8.0_f64, 15.0, 25.0, 50.0, 80.0] {
+                let fast = ctx.b_nu(td);
+                let exact = planck_b_nu_cgs(nu, td);
+                assert!(
+                    (fast - exact).abs() <= 1e-12 * exact.abs().max(1e-30),
+                    "Planck mismatch at nu={nu}, T={td}: fast={fast} vs exact={exact}"
+                );
+            }
+        }
+
+        // 2. Verify integrate_stokes_los_with_ctx matches integrate_stokes_los to <= 1e-12
+        let samples = vec![
+            LosDustSample {
+                nh_cm3: 350.0,
+                td_k: 16.0,
+                bu_ug: 18.0,
+                bv_ug: 7.0,
+                blos_ug: 5.0,
+                dl_cm: 0.2 * PC_TO_CM,
+            },
+            LosDustSample {
+                nh_cm3: 1200.0,
+                td_k: 12.5,
+                bu_ug: -12.0,
+                bv_ug: 22.0,
+                blos_ug: -9.0,
+                dl_cm: 0.2 * PC_TO_CM,
+            },
+        ];
+        let nu = 353.0e9;
+        let ref_out = integrate_stokes_los(&samples, nu, 0.20, 0.55, 1.0e21);
+        let ctx_out = integrate_stokes_los_with_ctx(
+            &samples,
+            &PlanckNuContext::new(nu),
+            0.20,
+            0.55,
+            1.0e21,
+        );
+        assert!((ctx_out.stokes_i_mjy_sr - ref_out.stokes_i_mjy_sr).abs() <= 1e-12 * ref_out.stokes_i_mjy_sr.abs().max(1.0));
+        assert!((ctx_out.stokes_q_mjy_sr - ref_out.stokes_q_mjy_sr).abs() <= 1e-12 * ref_out.stokes_q_mjy_sr.abs().max(1.0));
+        assert!((ctx_out.stokes_u_mjy_sr - ref_out.stokes_u_mjy_sr).abs() <= 1e-12 * ref_out.stokes_u_mjy_sr.abs().max(1.0));
+
+        // 3. Verify snapshot-mode coarse-grid upsampling produces identical pixels across repeated runs
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 77);
+        let req = DustPolRequest {
+            preset: DustPolPreset::ActiveSnapshot,
+            map_size: 80,
+            ..DustPolRequest::from_preset(DustPolPreset::ActiveSnapshot)
+        };
+        let s1 = synthesize_dust_polarization(Some(&snap), &req);
+        let s2 = synthesize_dust_polarization(Some(&snap), &req);
+        assert_eq!(s1.stokes_i_mjy_sr, s2.stokes_i_mjy_sr);
+        assert_eq!(s1.stokes_q_mjy_sr, s2.stokes_q_mjy_sr);
+        assert_eq!(s1.stokes_u_mjy_sr, s2.stokes_u_mjy_sr);
+        assert!(s1.stokes_i_mjy_sr.iter().any(|&v| v > 0.0));
     }
 }
