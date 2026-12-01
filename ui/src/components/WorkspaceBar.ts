@@ -345,6 +345,15 @@ function ensureWorkspaceBarStyles(): void {
   document.head.appendChild(style);
 }
 
+export function resolveEffectiveWorkspaceTab(
+  active: WorkspaceId,
+  layoutMode: StudioState['layoutMode'],
+): WorkspaceId {
+  if (active === 'cgm' && layoutMode === 'spectra') return 'spectra';
+  if (active === 'spectra' && layoutMode !== 'spectra') return 'cgm';
+  return active;
+}
+
 export class WorkspaceBar {
   readonly el: HTMLElement;
   private tablistEl!: HTMLElement;
@@ -355,6 +364,7 @@ export class WorkspaceBar {
   private readonly actions: WorkspaceBarActions;
   private unsubWs: (() => void) | null = null;
   private unsubPeers: (() => void) | null = null;
+  private unsubStore: (() => void) | null = null;
   private unbindRoving: (() => void) | null = null;
 
   constructor(actions: WorkspaceBarActions) {
@@ -364,10 +374,11 @@ export class WorkspaceBar {
     this.el.className = 'cgs-ws-nav';
     this.el.setAttribute('data-workspace-bar', 'true');
     this.render();
-    this.syncActive(workspaceRouter.getActive());
+    this.syncActive(workspaceRouter.getActive(), store.get().layoutMode);
     this.syncPeers(workspaceRouter.getPeerCount());
 
-    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws));
+    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws, store.get().layoutMode));
+    this.unsubStore = store.subscribe((st) => this.syncActive(workspaceRouter.getActive(), st.layoutMode));
     this.unsubPeers = workspaceRouter.onPeerCountChange((count) => this.syncPeers(count));
   }
 
@@ -376,9 +387,11 @@ export class WorkspaceBar {
       (ws) => `
         <button
           type="button"
+          id="cgs-ws-tab-${ws.id}"
           role="tab"
           class="cgs-ws-tab"
           data-workspace="${ws.id}"
+          aria-controls="cgs-ws-panel-${ws.id}"
           aria-selected="false"
           tabindex="-1"
           data-tip-title="${ws.label}"
@@ -433,8 +446,12 @@ export class WorkspaceBar {
     });
   }
 
-  private syncActive(active: WorkspaceId): void {
-    const activeBtn = this.tabEls.get(active) ?? null;
+  private syncActive(
+    active: WorkspaceId,
+    layoutMode: StudioState['layoutMode'] = store.get().layoutMode,
+  ): void {
+    const effective = resolveEffectiveWorkspaceTab(active, layoutMode);
+    const activeBtn = this.tabEls.get(effective) ?? null;
     syncRovingTablistState(Array.from(this.tabEls.values()), (tab) => tab === activeBtn);
   }
 
@@ -447,6 +464,7 @@ export class WorkspaceBar {
 
   destroy(): void {
     this.unsubWs?.();
+    this.unsubStore?.();
     this.unsubPeers?.();
     this.unbindRoving?.();
   }

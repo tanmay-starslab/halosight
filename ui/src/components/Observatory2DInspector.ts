@@ -823,6 +823,7 @@ export class Observatory2DInspector {
   private ds9Textarea!: HTMLTextAreaElement;
   private ds9StatusEl!: HTMLElement;
   private ds9FrameSelectEl!: HTMLSelectElement;
+  private ds9ReturnFocusEl: HTMLElement | null = null;
 
   private keydownHandler: (e: KeyboardEvent) => void;
   private unsubStore: (() => void) | null = null;
@@ -846,6 +847,12 @@ export class Observatory2DInspector {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.opts.isHostOpen()) return;
+      if (e.key === 'Escape' && this.ds9OverlayEl.classList.contains('open')) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeDs9Dialog();
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -864,10 +871,6 @@ export class Observatory2DInspector {
       } else if (e.key === 'Enter' && this.tool === 'polygon' && this.polyDraftVerts.length >= 3) {
         e.preventDefault();
         this.commitPolygonDraft();
-      } else if (e.key === 'Escape' && this.ds9OverlayEl.classList.contains('open')) {
-        e.preventDefault();
-        e.stopPropagation();
-        this.closeDs9Dialog();
       }
     };
     window.addEventListener('keydown', this.keydownHandler);
@@ -1345,7 +1348,7 @@ export class Observatory2DInspector {
       const isActive = idx === this.activeRegionIdx;
       this.strokeRegion(ctx, reg, toCanvas, scaleX, scaleY, isActive ? '#34d399' : '#60a5fa', false, isLight);
       if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
-        const phot = this.computeActivePhotometry(map, reg);
+        const phot = this.lastPhotometry ?? this.computeActivePhotometry(map, reg);
         if (phot) {
           this.drawAperturePhotometryOverlay(ctx, mapRect, reg, phot, toCanvas, scaleX, scaleY, isLight);
         }
@@ -2009,7 +2012,7 @@ export class Observatory2DInspector {
     ov.className = 'obs2d-ds9-overlay';
     ov.dataset.obs2dDs9Overlay = this.opts.scopeId;
     ov.innerHTML = `
-      <div class="obs2d-ds9-dialog" role="dialog" aria-label="DS9 Region File Import and Export">
+      <div class="obs2d-ds9-dialog" role="dialog" aria-modal="true" aria-label="DS9 Region File Import and Export">
         <div class="obs2d-card-head" style="padding:8px 12px;">
           <span class="obs2d-card-title" style="font-size:12px;">DS9 v4.1 Region File (.reg) Import / Export</span>
           <button type="button" class="obs2d-btn" data-obs2d-ds9-close>Close</button>
@@ -2043,6 +2046,13 @@ export class Observatory2DInspector {
 
     ov.addEventListener('click', (e) => {
       if (e.target === ov) this.closeDs9Dialog();
+    });
+    ov.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && ov.classList.contains('open')) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeDs9Dialog();
+      }
     });
     ov.querySelector('[data-obs2d-ds9-close]')?.addEventListener('click', () => this.closeDs9Dialog());
     ov.querySelector('[data-obs2d-ds9-copy]')?.addEventListener('click', () => {
@@ -2836,21 +2846,35 @@ export class Observatory2DInspector {
   }
 
   private async openDs9Dialog(): Promise<void> {
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const triggerBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-ds9]');
+    this.ds9ReturnFocusEl = activeEl && activeEl !== document.body ? activeEl : triggerBtn;
     this.ds9OverlayEl.classList.add('open');
     this.ds9FrameSelectEl.value = this.ds9CoordFrame;
     this.refreshDs9ExportText();
+    this.ds9Textarea.focus();
   }
 
   private closeDs9Dialog(): void {
+    const wasOpen = this.ds9OverlayEl.classList.contains('open');
     this.ds9Textarea.blur();
     this.ds9OverlayEl.classList.remove('open');
+    if (wasOpen) {
+      const target =
+        (this.ds9ReturnFocusEl && this.ds9ReturnFocusEl.isConnected ? this.ds9ReturnFocusEl : null) ??
+        this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-ds9]');
+      this.ds9ReturnFocusEl = null;
+      target?.focus();
+    }
   }
 
-  private async importDs9FromTextarea(): Promise<void> {
-    const raw = this.ds9Textarea.value.trim();
+  /** Parse and import raw DS9 v4.1 `.reg` text directly; returns true iff at least one region was imported. */
+  importDs9Text(rawInput: string, opts?: { notify?: boolean }): boolean {
+    const raw = rawInput.trim();
+    this.ds9Textarea.value = rawInput;
     if (!raw) {
       this.ds9StatusEl.textContent = 'Paste DS9 .reg text above before importing';
-      return;
+      return false;
     }
     const map = this.opts.getActiveMap();
     const wcs = map ? this.resolveMapWcs(map) : undefined;
@@ -2858,7 +2882,7 @@ export class Observatory2DInspector {
     if (parsed.regions.length === 0) {
       this.ds9StatusEl.textContent =
         parsed.warnings[0] ?? 'No valid DS9 regions found';
-      return;
+      return false;
     }
     const imported = parsed.regions.map((r) => this.fromDs9Region(r));
     this.ds9CoordFrame = parsed.frame;
@@ -2881,7 +2905,14 @@ export class Observatory2DInspector {
     if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
       void this.fetchPvSlice(active);
     }
-    this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${parsed.frame})`);
+    if (opts?.notify !== false) {
+      this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${parsed.frame})`);
+    }
+    return true;
+  }
+
+  private async importDs9FromTextarea(): Promise<void> {
+    this.importDs9Text(this.ds9Textarea.value);
   }
 
   private async fetchContours(): Promise<void> {
