@@ -123,16 +123,22 @@ fn eval_chebyshev_basis(x: f64, order: usize, out: &mut [f64]) {
     }
 }
 
-/// Solve an $m \times m$ linear system $A x = b$ via Gaussian elimination with partial pivoting.
-fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let m = b.len();
-    if m == 0 || a.len() != m {
-        return Some(Vec::new());
+const MAX_CHEB_M: usize = 11;
+
+/// Solve an $m \times m$ ($m \le 11$) linear system $A x = b$ on the stack via Gaussian elimination
+/// with partial pivoting.
+fn solve_linear_stack(
+    mut a: [[f64; MAX_CHEB_M]; MAX_CHEB_M],
+    mut b: [f64; MAX_CHEB_M],
+    m: usize,
+) -> Option<[f64; MAX_CHEB_M]> {
+    if m == 0 || m > MAX_CHEB_M {
+        return Some([0.0_f64; MAX_CHEB_M]);
     }
     for col in 0..m {
         let mut piv = col;
         let mut piv_abs = a[col][col].abs();
-        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
+        for (row, r_vals) in a.iter().enumerate().take(m).skip(col + 1) {
             let v = r_vals[col].abs();
             if v > piv_abs {
                 piv_abs = v;
@@ -159,7 +165,7 @@ fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
             b[row] -= factor * b[col];
         }
     }
-    let mut x = vec![0.0_f64; m];
+    let mut x = [0.0_f64; MAX_CHEB_M];
     for row in (0..m).rev() {
         let mut sum = b[row];
         for k in (row + 1)..m {
@@ -174,14 +180,17 @@ fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     Some(x)
 }
 
-/// Invert a small symmetric positive-definite $m \times m$ matrix via Gauss-Jordan elimination.
-fn invert_small_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let m = mat.len();
-    if m == 0 {
-        return Vec::new();
+/// Invert a small symmetric positive-definite $m \times m$ ($m \le 11$) matrix on the stack via
+/// Gauss-Jordan elimination.
+fn invert_small_stack(
+    mat: &[[f64; MAX_CHEB_M]; MAX_CHEB_M],
+    m: usize,
+) -> [[f64; MAX_CHEB_M]; MAX_CHEB_M] {
+    if m == 0 || m > MAX_CHEB_M {
+        return [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M];
     }
     for &ridge in &[0.0, 1e-11, 1e-8, 1e-5] {
-        let mut aug = vec![vec![0.0_f64; 2 * m]; m];
+        let mut aug = [[0.0_f64; 2 * MAX_CHEB_M]; MAX_CHEB_M];
         for i in 0..m {
             for j in 0..m {
                 aug[i][j] = mat[i][j];
@@ -195,7 +204,7 @@ fn invert_small_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
         for col in 0..m {
             let mut piv = col;
             let mut piv_abs = aug[col][col].abs();
-            for (row, r_vals) in aug.iter().enumerate().skip(col + 1) {
+            for (row, r_vals) in aug.iter().enumerate().take(m).skip(col + 1) {
                 let v = r_vals[col].abs();
                 if v > piv_abs {
                     piv_abs = v;
@@ -210,7 +219,7 @@ fn invert_small_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
                 aug.swap(col, piv);
             }
             let inv_d = 1.0 / aug[col][col];
-            for val in aug[col].iter_mut().skip(col) {
+            for val in aug[col].iter_mut().take(2 * m).skip(col) {
                 *val *= inv_d;
             }
             for row in 0..m {
@@ -227,7 +236,7 @@ fn invert_small_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
             }
         }
         if ok {
-            let mut inv = vec![vec![0.0_f64; m]; m];
+            let mut inv = [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M];
             for i in 0..m {
                 for j in 0..m {
                     inv[i][j] = aug[i][m + j];
@@ -236,7 +245,7 @@ fn invert_small_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
             return inv;
         }
     }
-    vec![vec![0.0_f64; m]; m]
+    [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M]
 }
 
 fn median_f64(vals: &[f64]) -> f64 {
@@ -379,28 +388,36 @@ pub fn estimate_continuum(
         return Err("Insufficient finite flux pixels for continuum polynomial fit".into());
     }
 
-    let mut basis = vec![0.0_f64; m];
-    let mut coeffs = vec![0.0_f64; m];
+    // Precompute the flat n * m Chebyshev basis table T_k(xs[i]) once before sigma-clipping
+    let mut basis_table = vec![0.0_f64; n * m];
+    for (i, &x) in xs.iter().enumerate() {
+        eval_chebyshev_basis(x, order, &mut basis_table[i * m..(i + 1) * m]);
+    }
+    let inv_err2: Vec<f64> = errs_s.iter().map(|&e| 1.0 / (e * e)).collect();
+
     let mut continuum_s = vec![1.0_f64; n];
-    let mut normal_mat = vec![vec![0.0_f64; m]; m];
+    let mut normal_mat = [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M];
+    let mut kept_res = Vec::with_capacity(n);
+    let mut next_kept = vec![false; n];
+    let mut deep_dips = vec![false; n];
     let mut iterations = 0usize;
 
     for iter in 0..max_iter {
         iterations = iter + 1;
-        let mut ata = vec![vec![0.0_f64; m]; m];
-        let mut aty = vec![0.0_f64; m];
+        let mut ata = [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M];
+        let mut aty = [0.0_f64; MAX_CHEB_M];
         for i in 0..n {
             if !kept[i] {
                 continue;
             }
-            eval_chebyshev_basis(xs[i], order, &mut basis);
-            let w = 1.0 / (errs_s[i] * errs_s[i]);
+            let b_row = &basis_table[i * m..(i + 1) * m];
+            let w = inv_err2[i];
             let y = flux_s[i];
             for r in 0..m {
-                let wr = w * basis[r];
+                let wr = w * b_row[r];
                 aty[r] += wr * y;
                 for c in r..m {
-                    ata[r][c] += wr * basis[c];
+                    ata[r][c] += wr * b_row[c];
                 }
             }
         }
@@ -411,31 +428,33 @@ pub fn estimate_continuum(
             ata[r][r] += 1e-10;
         }
 
-        if let Some(c_sol) = solve_linear(ata.clone(), aty) {
-            coeffs = c_sol;
+        let coeffs = if let Some(c_sol) = solve_linear_stack(ata, aty, m) {
             normal_mat = ata;
+            c_sol
         } else {
             break;
-        }
+        };
 
-        for i in 0..n {
-            eval_chebyshev_basis(xs[i], order, &mut basis);
+        for (i, cont_slot) in continuum_s.iter_mut().enumerate().take(n) {
+            let b_row = &basis_table[i * m..(i + 1) * m];
             let mut val = 0.0;
             for k in 0..m {
-                val += coeffs[k] * basis[k];
+                val += coeffs[k] * b_row[k];
             }
-            continuum_s[i] = val;
+            *cont_slot = val;
         }
 
         // Compute robust residual scatter across currently kept pixels (dimensionless units)
-        let kept_res: Vec<f64> = (0..n)
-            .filter(|&i| kept[i])
-            .map(|i| flux_s[i] - continuum_s[i])
-            .collect();
+        kept_res.clear();
+        for i in 0..n {
+            if kept[i] {
+                kept_res.push(flux_s[i] - continuum_s[i]);
+            }
+        }
         let scatter = mad_sigma(&kept_res).max(1e-6);
 
-        let mut next_kept = vec![false; n];
-        let mut deep_dips = vec![false; n];
+        next_kept.fill(false);
+        deep_dips.fill(false);
         for i in 0..n {
             if !wave_a[i].is_finite() || !flux_s[i].is_finite() {
                 continue;
@@ -490,7 +509,7 @@ pub fn estimate_continuum(
         if next_kept == kept {
             break;
         }
-        kept = next_kept;
+        std::mem::swap(&mut kept, &mut next_kept);
     }
 
     // Final continuum statistics & covariance uncertainty
@@ -509,7 +528,7 @@ pub fn estimate_continuum(
     let dof = n_kept.saturating_sub(m).max(1) as f64;
     let chi2_red = chi2 / dof;
     let rms = (sq_sum / (n_kept.max(1) as f64)).sqrt() * flux_scale;
-    let cov = invert_small_matrix(&normal_mat);
+    let cov = invert_small_stack(&normal_mat, m);
     let cov_scale = chi2_red.max(1.0);
 
     let mut continuum = vec![flux_scale; n];
@@ -519,14 +538,14 @@ pub fn estimate_continuum(
 
     let fallback_c_s = median_f64(&continuum_s).abs().max(1e-4);
     for i in 0..n {
-        eval_chebyshev_basis(xs[i], order, &mut basis);
+        let b_row = &basis_table[i * m..(i + 1) * m];
         let mut var_c = 0.0_f64;
         for r in 0..m {
             let mut row_dot = 0.0;
             for c in 0..m {
-                row_dot += cov[r][c] * basis[c];
+                row_dot += cov[r][c] * b_row[c];
             }
-            var_c += basis[r] * row_dot;
+            var_c += b_row[r] * row_dot;
         }
         let c_val_s = if continuum_s[i].is_finite() && continuum_s[i] > 1e-6 {
             continuum_s[i]
@@ -684,15 +703,59 @@ pub fn detect_absorption_lines(
                 g2.push(gv * gv);
             }
             let mut snr = vec![0.0_f64; n];
-            for (i, slot) in snr.iter_mut().enumerate().take(n) {
+            let left_end = radius.min(n);
+            let right_start = n.saturating_sub(radius).max(left_end);
+
+            // Left boundary: [0..left_end)
+            for (i, slot) in snr.iter_mut().enumerate().take(left_end) {
+                let hi = (i + radius).min(n - 1);
+                let k_off = radius - i;
                 let mut num = 0.0_f64;
                 let mut den = 0.0_f64;
+                for ((&gk, &g2k), (&wk, &ik)) in g[k_off..=k_off + hi]
+                    .iter()
+                    .zip(g2[k_off..=k_off + hi].iter())
+                    .zip(w_def[..=hi].iter().zip(inv_var[..=hi].iter()))
+                {
+                    num += gk * wk;
+                    den += g2k * ik;
+                }
+                if den > 1e-18 {
+                    *slot = num / den.sqrt();
+                }
+            }
+
+            // Interior: [left_end..right_start) — bounds-check-free SIMD-friendly dot products
+            for (i, slot) in snr.iter_mut().enumerate().take(right_start).skip(left_end) {
+                let wd = &w_def[i - radius..=i + radius];
+                let iv = &inv_var[i - radius..=i + radius];
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                for ((&gk, &g2k), (&wk, &ik)) in
+                    g.iter().zip(g2.iter()).zip(wd.iter().zip(iv.iter()))
+                {
+                    num += gk * wk;
+                    den += g2k * ik;
+                }
+                if den > 1e-18 {
+                    *slot = num / den.sqrt();
+                }
+            }
+
+            // Right boundary: [right_start..n)
+            for (i, slot) in snr.iter_mut().enumerate().take(n).skip(right_start) {
                 let lo = i.saturating_sub(radius);
-                let hi = (i + radius).min(n - 1);
-                for j in lo..=hi {
-                    let k = (j as isize - i as isize + radius as isize) as usize;
-                    num += g[k] * w_def[j];
-                    den += g2[k] * inv_var[j];
+                let len = n - lo;
+                let k_off = radius + lo - i;
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                for ((&gk, &g2k), (&wk, &ik)) in g[k_off..k_off + len]
+                    .iter()
+                    .zip(g2[k_off..k_off + len].iter())
+                    .zip(w_def[lo..n].iter().zip(inv_var[lo..n].iter()))
+                {
+                    num += gk * wk;
+                    den += g2k * ik;
                 }
                 if den > 1e-18 {
                     *slot = num / den.sqrt();
@@ -3462,5 +3525,110 @@ mod tests {
         let sys_dup = identify_doublet_systems(&dets_dup, 60.0);
         assert_eq!(sys_dup.len(), 1);
         assert_eq!(sys_dup[0].matched_lines.len(), 2);
+    }
+
+    #[test]
+    fn blind_finder_batch8_continuum_and_matched_filter_parity() {
+        // 1. Verify stack-allocated continuum fitter recovers a smooth quadratic continuum with
+        //    injected absorption lines cleanly and matches exact polynomial values.
+        let n = 240usize;
+        let wave: Vec<f64> = (0..n).map(|i| 4000.0 + (i as f64) * 0.25).collect();
+        let mut flux = Vec::with_capacity(n);
+        let flux_err = vec![0.02_f64; n];
+        for &w in &wave {
+            let x = (w - 4000.0) / 60.0;
+            let cont = 2.0 + 0.4 * x - 0.15 * x * x;
+            // Inject two Gaussian absorption dips (one interior, one near boundary)
+            let dip1 = 0.65 * (-((w - 4030.0) / 0.45).powi(2)).exp();
+            let dip2 = 0.50 * (-((w - 4002.0) / 0.35).powi(2)).exp();
+            flux.push(cont * (1.0 - dip1 - dip2));
+        }
+        let cfg = ContinuumConfig {
+            poly_order: 3,
+            ..Default::default()
+        };
+        let est = estimate_continuum(&wave, &flux, &flux_err, &cfg).expect("continuum fit");
+        // Check continuum accuracy away from the two dips
+        for i in 0..n {
+            if (wave[i] - 4030.0).abs() > 3.0 && (wave[i] - 4002.0).abs() > 3.0 {
+                let x = (wave[i] - 4000.0) / 60.0;
+                let true_cont = 2.0 + 0.4 * x - 0.15 * x * x;
+                assert!(
+                    (est.continuum[i] - true_cont).abs() < 1e-3,
+                    "continuum mismatch at i={i}: got {} vs {}",
+                    est.continuum[i],
+                    true_cont
+                );
+            }
+        }
+
+        // 2. Verify split interior/boundary matched filter matches direct naive loop to <= 1e-12
+        let scales = [15.0_f64, 40.0_f64];
+        let det = detect_absorption_lines(&wave, &est.flux_norm, &est.flux_norm_err, 4.0, &scales);
+        assert!(
+            det.detections.len() >= 2,
+            "expected both injected absorption dips to be detected, got {}",
+            det.detections.len()
+        );
+
+        // Compare snr_profile directly against naive O(N * radius) reference
+        let mut dvs = Vec::with_capacity(n);
+        for i in 0..n {
+            let dl = if i == 0 {
+                (wave[1] - wave[0]).abs()
+            } else if i == n - 1 {
+                (wave[n - 1] - wave[n - 2]).abs()
+            } else {
+                0.5 * (wave[i + 1] - wave[i - 1]).abs()
+            };
+            let dv = C_KMS * dl / wave[i].abs().max(1.0);
+            if dv.is_finite() && dv > 0.0 {
+                dvs.push(dv);
+            }
+        }
+        let dv_med = median_f64(&dvs).max(0.2);
+        let mut inv_var = vec![0.0_f64; n];
+        let mut w_def = vec![0.0_f64; n];
+        for i in 0..n {
+            let w = 1.0 / (est.flux_norm_err[i] * est.flux_norm_err[i]);
+            inv_var[i] = w;
+            w_def[i] = w * (1.0 - est.flux_norm[i]);
+        }
+        let mut ref_snr = vec![f64::NEG_INFINITY; n];
+        for &b_kms in &scales {
+            let b_pix = (b_kms / dv_med).max(0.6);
+            let radius = ((3.0 * b_pix).ceil() as usize).clamp(1, 140).min(n / 2);
+            let mut g = Vec::with_capacity(2 * radius + 1);
+            let mut g2 = Vec::with_capacity(2 * radius + 1);
+            for k in -(radius as isize)..=(radius as isize) {
+                let u = (k as f64) / b_pix;
+                let gv = (-u * u).exp();
+                g.push(gv);
+                g2.push(gv * gv);
+            }
+            for (i, slot) in ref_snr.iter_mut().enumerate().take(n) {
+                let mut num = 0.0_f64;
+                let mut den = 0.0_f64;
+                let lo = i.saturating_sub(radius);
+                let hi = (i + radius).min(n - 1);
+                for j in lo..=hi {
+                    let k = (j as isize - i as isize + radius as isize) as usize;
+                    num += g[k] * w_def[j];
+                    den += g2[k] * inv_var[j];
+                }
+                let s = if den > 1e-18 { num / den.sqrt() } else { 0.0 };
+                if s > *slot {
+                    *slot = s;
+                }
+            }
+        }
+        for i in 0..n {
+            assert!(
+                (det.snr_profile[i] - ref_snr[i]).abs() <= 1e-12 * ref_snr[i].abs().max(1.0),
+                "SNR profile mismatch at i={i}: fast={} vs ref={}",
+                det.snr_profile[i],
+                ref_snr[i]
+            );
+        }
     }
 }

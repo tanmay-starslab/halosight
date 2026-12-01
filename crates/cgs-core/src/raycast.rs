@@ -176,18 +176,31 @@ impl SpatialIndex {
     /// Find the `k` nearest Voronoi/gas cells `(index, distance_kpc)` to `point_kpc`.
     #[inline]
     pub fn nearest_k(&self, point_kpc: [f32; 3], k: usize) -> Vec<(usize, f32)> {
+        let mut out = Vec::with_capacity(k.min(self.num_cells));
+        self.nearest_k_into(point_kpc, k, &mut out);
+        out
+    }
+
+    /// Find the `k` nearest Voronoi/gas cells `(index, distance_kpc)` to `point_kpc`,
+    /// writing into a caller-supplied scratch buffer to avoid per-query output allocations.
+    #[inline]
+    pub fn nearest_k_into(
+        &self,
+        point_kpc: [f32; 3],
+        k: usize,
+        out: &mut Vec<(usize, f32)>,
+    ) {
+        out.clear();
         let qty = k.min(self.num_cells);
-        if qty == 0 {
-            return Vec::new();
-        }
         let Some(nz) = std::num::NonZeroUsize::new(qty) else {
-            return Vec::new();
+            return;
         };
-        self.tree
-            .nearest_n::<SquaredEuclidean>(&point_kpc, nz)
-            .into_iter()
-            .map(|nn| (nn.item as usize, nn.distance.sqrt()))
-            .collect()
+        out.extend(
+            self.tree
+                .nearest_n::<SquaredEuclidean>(&point_kpc, nz)
+                .into_iter()
+                .map(|nn| (nn.item as usize, nn.distance.sqrt())),
+        );
     }
 
     /// Return all cell indices within `radius_kpc` of `center_kpc`.
