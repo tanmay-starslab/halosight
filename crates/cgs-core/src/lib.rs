@@ -105,6 +105,7 @@ pub mod pynbody_toolkit;
 pub mod pyneb_toolkit;
 pub mod radex_toolkit;
 pub mod radio;
+pub mod ramses_toolkit;
 pub mod raycast;
 pub mod rebound_toolkit;
 pub mod regions;

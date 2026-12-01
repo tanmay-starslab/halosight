@@ -64,6 +64,7 @@ pub mod proto_disk_api;
 pub mod pynbody_toolkit_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
+pub mod ramses_toolkit_api;
 pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1254,6 +1255,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // RAMSES / Pymses AMR Octree Hydrodynamics Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/ramses/run",
+            post(ramses_toolkit_api::ramses_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/ramses/status",
+            get(ramses_toolkit_api::ramses_toolkit_status_handler),
+        )
         // CAMB / CLASS Boltzmann Cosmology Studio (Dual-Engine)
         .route(
             "/api/toolkits/camb-class/run",
