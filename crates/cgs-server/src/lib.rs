@@ -51,6 +51,7 @@ pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
 pub mod perf_api;
+pub mod phoebe_toolkit_api;
 pub mod project_api;
 pub mod proto_disk_api;
 pub mod pynbody_toolkit_api;
@@ -1114,6 +1115,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/prospector/bridge",
             get(prospector_bridge_handler),
+        )
+        // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
+        .route(
+            "/api/toolkits/phoebe/status",
+            get(phoebe_toolkit_api::phoebe_status_handler),
+        )
+        .route(
+            "/api/toolkits/phoebe/run",
+            post(phoebe_toolkit_api::phoebe_run_handler),
         )
         // SKIRT / RADMC-3D 3D Dust Radiative Transfer Studio
         .route("/api/toolkits/skirt/run", post(skirt_toolkit_run_handler))
