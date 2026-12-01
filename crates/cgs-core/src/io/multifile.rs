@@ -894,7 +894,8 @@ impl SubvolumeChunkAccumulator {
                     self.box_size_kpc,
                 );
                 if let Some(r2) = self.radius_sq_kpc {
-                    if dx * dx + dy * dy + dz * dz > r2 {
+                    let dist2 = dx * dx + dy * dy + dz * dz;
+                    if !dist2.is_finite() || dist2 > r2 {
                         self.cropped_by_radius = true;
                         continue;
                     }
@@ -1046,7 +1047,8 @@ impl SubvolumeChunkAccumulator {
                         self.box_size_kpc,
                     );
                     if let Some(r2) = self.radius_sq_kpc {
-                        if dx * dx + dy * dy + dz * dz > r2 {
+                        let dist2 = dx * dx + dy * dy + dz * dz;
+                        if !dist2.is_finite() || dist2 > r2 {
                             continue;
                         }
                     }
@@ -1103,7 +1105,8 @@ impl SubvolumeChunkAccumulator {
                         self.box_size_kpc,
                     );
                     if let Some(r2) = self.radius_sq_kpc {
-                        if dx * dx + dy * dy + dz * dz > r2 {
+                        let dist2 = dx * dx + dy * dy + dz * dz;
+                        if !dist2.is_finite() || dist2 > r2 {
                             continue;
                         }
                     }
@@ -2017,5 +2020,89 @@ mod tests {
         assert!(empty_stats.cropped_by_radius);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_subvolume_accumulator_rejects_nan_coords_in_gas_stars_and_bhs() {
+        let filter = SubvolumeFilter {
+            center_kpc: Some([0.0, 0.0, 0.0]),
+            radius_kpc: Some(10.0),
+            max_cells: None,
+        };
+        let mut acc = SubvolumeChunkAccumulator::new(&filter, 0.0);
+
+        // 4 gas cells: [in-radius, NaN x, +Inf y, out-of-radius]
+        acc.push_chunk(
+            &[1.0, f32::NAN, 0.0, 50.0],
+            &[2.0, 0.0, f32::INFINITY, 0.0],
+            &[0.0, 0.0, 0.0, 0.0],
+            &[0.0; 4],
+            &[0.0; 4],
+            &[0.0; 4],
+            &[1e-3; 4],
+            &[1e4; 4],
+            &[0.3; 4],
+            &[1.0; 4],
+            &[1e5; 4],
+            &[0.1; 4],
+        );
+
+        let stars = StarParticles {
+            x_kpc: vec![2.0, f32::NAN, 0.0],
+            y_kpc: vec![0.0, 0.0, f32::NEG_INFINITY],
+            z_kpc: vec![0.0, 0.0, 0.0],
+            hsml_kpc: vec![0.5; 3],
+            lum_g: vec![1.0; 3],
+            lum_r: vec![1.0; 3],
+            lum_i: vec![1.0; 3],
+            vx_kms: Vec::new(),
+            vy_kms: Vec::new(),
+            vz_kms: Vec::new(),
+            mass_msun: Vec::new(),
+            age_gyr: Vec::new(),
+            metallicity_zsun: Vec::new(),
+        };
+
+        let bhs = crate::snapshot::BlackHoleParticles {
+            x_kpc: vec![3.0, f32::NAN],
+            y_kpc: vec![0.0, 0.0],
+            z_kpc: vec![0.0, 0.0],
+            vx_kms: vec![0.0; 2],
+            vy_kms: vec![0.0; 2],
+            vz_kms: vec![0.0; 2],
+            mass_msun: vec![1e7; 2],
+            mdot_msun_yr: vec![1e-3; 2],
+            cum_egy_therm: vec![0.0; 2],
+            cum_egy_kin: vec![0.0; 2],
+            eddington_ratio: vec![0.01; 2],
+        };
+
+        let meta = SnapshotMeta {
+            name: "nan-crop-test".into(),
+            format: SimFormat::Synthetic,
+            num_cells: 0,
+            redshift: 0.0,
+            box_size_kpc: 100.0,
+            center_kpc: [0.0, 0.0, 0.0],
+            rvir_kpc: 10.0,
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        };
+
+        let (snap, stats) = acc.finish_with_bhs(meta, Some(stars), Some(bhs), 1, 1, 0, 0.0);
+        assert_eq!(snap.len(), 1);
+        assert!(snap.x_kpc.iter().all(|v| v.is_finite()));
+        assert!(stats.cropped_by_radius);
+
+        let st = snap.stars.expect("valid in-radius star must remain");
+        assert_eq!(st.len(), 1);
+        assert!(st.x_kpc[0].is_finite());
+
+        let bh = snap.black_holes.expect("valid in-radius BH must remain");
+        assert_eq!(bh.len(), 1);
+        assert!(bh.x_kpc[0].is_finite());
     }
 }

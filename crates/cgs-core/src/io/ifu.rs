@@ -771,7 +771,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             dv_kms,
             ctype3,
             cunit3,
-            rest_freq_hz: cube.rest_freq_hz,
+            rest_freq_hz: safe_rest_freq_hz,
             rest_wav_a,
         };
     }
@@ -818,7 +818,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             dv_kms,
             ctype3,
             cunit3,
-            rest_freq_hz: cube.rest_freq_hz,
+            rest_freq_hz: safe_rest_freq_hz,
             rest_wav_a,
         };
     }
@@ -874,7 +874,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
         dv_kms: step,
         ctype3,
         cunit3,
-        rest_freq_hz: cube.rest_freq_hz,
+        rest_freq_hz: safe_rest_freq_hz,
         rest_wav_a,
     }
 }
@@ -1255,5 +1255,38 @@ mod tests {
             mm.m0.iter().all(|opt| opt.is_none_or(|v| v.is_finite())),
             "Moment-0 must never emit Some(f32::INFINITY)"
         );
+
+        // Zero or non-finite RESTFRQ must never leak into SpectralAxis.rest_freq_hz on any axis type
+        for ctype in ["VOPT", "WAVE", "UNKNOWN"] {
+            for bad_rest in [Some(0.0), Some(-100.0), Some(f64::NAN), Some(f64::INFINITY)] {
+                let c = FitsCube3D {
+                    data: vec![1.0_f32; 4],
+                    nx: 1,
+                    ny: 1,
+                    nz: 4,
+                    ctype: ["RA---TAN".into(), "DEC--TAN".into(), ctype.into()],
+                    cunit: ["deg".into(), "deg".into(), "Angstrom".into()],
+                    crval: [0.0, 0.0, 6560.0],
+                    cdelt: [-0.001, 0.001, 1.0],
+                    crpix: [1.0, 1.0, 1.0],
+                    unit: "Jy".into(),
+                    object: "Test".into(),
+                    telescope: "UNIT".into(),
+                    rest_freq_hz: bad_rest,
+                    rest_wav_m: Some(0.0),
+                    vmin: 1.0,
+                    vmax: 1.0,
+                    finite_count: 4,
+                };
+                let ax = derive_spectral_axis(&c);
+                assert!(
+                    ax.rest_freq_hz.is_none(),
+                    "ctype={ctype} bad_rest={bad_rest:?} leaked {:?}",
+                    ax.rest_freq_hz
+                );
+                assert!(ax.velocity_kms.iter().all(|v| v.is_finite()));
+                assert!(ax.dv_kms.is_finite());
+            }
+        }
     }
 }
