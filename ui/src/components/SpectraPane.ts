@@ -1233,6 +1233,12 @@ function ensureObservatoryStyles(): void {
       flex-wrap: nowrap;
       gap: 8px 12px;
       min-height: 28px;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .spectra-row-primary::-webkit-scrollbar {
+      display: none;
     }
     .spectra-view-tabs {
       padding: 2px;
@@ -2323,13 +2329,13 @@ function ensureObservatoryStyles(): void {
     .spectra-retry-bar[hidden] {
       display: none !important;
     }
-    @media (max-width: 1180px) {
+    @media (max-width: 1360px) {
       .spectra-toolbar {
         padding: 3px 8px !important;
         gap: 3px !important;
       }
       .spectra-row-primary {
-        gap: 4px 6px;
+        gap: 4px 5px;
         min-height: 26px;
       }
       .spectra-view-tabs {
@@ -2339,7 +2345,14 @@ function ensureObservatoryStyles(): void {
         font-size: 11px;
         min-height: 24px;
         height: 24px;
+        padding: 0 5px;
+      }
+      .spectra-scrubber-group {
+        gap: 4px;
+      }
+      .spectra-bar-toggle {
         padding: 0 6px;
+        gap: 3px;
       }
       .spectra-root .sightline-scrubber {
         min-height: 26px;
