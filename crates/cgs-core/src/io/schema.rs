@@ -469,8 +469,6 @@ impl FieldAliasTable {
                 "GrackleHI",
                 "PartType0/SpeciesFractions",
                 "SpeciesFractions",
-                "PartType0/ElementAbundance/Hydrogen",
-                "ElementAbundance/Hydrogen",
                 "x_hi",
                 "xHI",
                 "HI",
@@ -882,5 +880,25 @@ mod tests {
             bh: 1,
         };
         assert_eq!(counts.total(), 125_457_922);
+    }
+
+    #[test]
+    fn test_eagle_total_hydrogen_not_aliased_as_neutral_hydrogen() {
+        // EAGLE PartType0/ElementAbundance/Hydrogen is total H mass fraction (X_H ~ 0.75),
+        // NOT neutral hydrogen fraction x_HI. It must never resolve as NeutralHydrogen.
+        let eagle_fields = [
+            "PartType0/Coordinates",
+            "PartType0/Density",
+            "PartType0/Temperature",
+            "PartType0/ElementAbundance/Hydrogen",
+            "ElementAbundance/Hydrogen",
+        ];
+        for table in [FieldAliasTable::new(), FieldAliasTable::for_code(SimCodeKind::Eagle)] {
+            let resolved = table.resolve_all(&eagle_fields);
+            assert_eq!(resolved.neutral_hydrogen, None);
+            let aliases = table.aliases_for(CanonicalField::NeutralHydrogen);
+            assert!(!aliases.contains(&"PartType0/ElementAbundance/Hydrogen"));
+            assert!(!aliases.contains(&"ElementAbundance/Hydrogen"));
+        }
     }
 }
