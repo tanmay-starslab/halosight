@@ -1,9 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   buildSalsaProvenanceLabel,
   buildSalsaSpectraOnlyProvenance,
   exportTngSightlines,
+  FALLBACK_SALSA_CATALOG,
   FALLBACK_SALSA_CONFIGS,
   FALLBACK_SALSA_INSTRUMENTS,
   FALLBACK_SALSA_IONS,
@@ -14,6 +17,8 @@ import {
   fetchTngSpectraCatalog,
   fetchTngSpectrum,
   filterConfigsForSimulation,
+  filterIntegralFieldsForSimulation,
+  filterSalsaHostedFiles,
   findMatchingCgsSpectrum,
   formatArchiveProgress,
   formatSalsaLineSummary,
@@ -21,6 +26,7 @@ import {
   parseContentDispositionFilename,
   pollTngArchiveDownload,
   resolveSalsaPickRequest,
+  resolveSimulationSelectionForLoadMode,
   salsaPayloadToIonSpectra,
   salsaPayloadToPinnedRef,
   salsaSightlinesToHostedEntries,
@@ -29,6 +35,7 @@ import {
   type TemetConvertedLine,
   type TngArchiveDownloadJob,
   type TngSightlineEntry,
+  type TngSpectraFileEntry,
   type TngSpectrumPayload,
 } from '../tngSpectraClient';
 import type { IonSpectrum } from '../../types';
@@ -709,5 +716,254 @@ describe('Phase 4 archive download polling and sightline export helpers', () => 
         ),
       /Provide either `sightlines`/,
     );
+  });
+
+  it('exposes full 4-sim, 3-config, 14-z, 9-instrument, 22-ion, and DM/FRM catalog + 404 recovery', async () => {
+    const {
+      FALLBACK_SALSA_CATALOG,
+      TngSpectraNotFoundError,
+      preferredSimulationForConfig,
+      zTagForSalsaSnapshot,
+    } = await import('../tngSpectraClient');
+
+    assert.deepEqual(
+      FALLBACK_SALSA_CATALOG.simulations.map((s) => s.name),
+      ['TNG50-1', 'Eagle100-1', 'Simba100-1', 'TNG-Cluster'],
+    );
+    assert.deepEqual(
+      FALLBACK_SALSA_CATALOG.sightline_configs.map((c) => c.key),
+      ['n1000d2-fullbox', 'n2000d2-rndfullbox', 'n50d2-rndzoomhalos'],
+    );
+    assert.equal(FALLBACK_SALSA_CATALOG.redshifts.length, 14);
+    assert.equal(FALLBACK_SALSA_CATALOG.instruments.length, 9);
+    assert.equal(FALLBACK_SALSA_CATALOG.ions.length, 22);
+    assert.deepEqual(
+      FALLBACK_SALSA_CATALOG.integral_fields.map((f) => f.key),
+      ['dm', 'frm'],
+    );
+
+    assert.equal(preferredSimulationForConfig('n50d2-rndzoomhalos', 'TNG50-1'), 'TNG-Cluster');
+    assert.equal(preferredSimulationForConfig('n2000d2-rndfullbox', 'Eagle100-1'), 'TNG50-1');
+    assert.equal(preferredSimulationForConfig('n1000d2-fullbox', 'Simba100-1'), 'Simba100-1');
+
+    assert.equal(zTagForSalsaSnapshot(99), '0.0');
+    assert.equal(zTagForSalsaSnapshot(59), '0.7');
+    assert.equal(zTagForSalsaSnapshot(13), '6.0');
+
+    const mock404Fetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: 'SALSA file not hosted',
+          requested_filename: 'abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+          available_files: [
+            {
+              filename: 'abs_spectra_TNG50-1_z0.1_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+              sim: 'TNG50-1',
+              z_tag: '0.1',
+              redshift: 0.1,
+              snapshot: 91,
+              config: 'n1000d2-fullbox',
+              instrument: 'COS-G130M',
+              ion: 'OVI',
+              ext: 'hdf5',
+              is_integral: false,
+              url: null,
+              size_bytes: null,
+              cached_locally: false,
+              local_path: null,
+            },
+          ],
+        }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        fetchTngSpectrum(
+          { sim: 'TNG50-1', snap: 99, instrument: 'COS-G130M', ion: 'OVI', index: 0 },
+          'key',
+          { apiBase: 'http://127.0.0.1:19148', fetchImpl: mock404Fetch },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof TngSpectraNotFoundError);
+        assert.equal(
+          err.requestedFilename,
+          'abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5',
+        );
+        assert.equal(err.availableFiles.length, 1);
+        assert.equal(err.availableFiles[0].z_tag, '0.1');
+        return true;
+      },
+    );
+  });
+});
+
+describe('PR #502 review fixes: simulation mode gating, integral filtering, full file browser & WCAG row target', () => {
+  it('excludes spectra-only partner simulations (Eagle100-1, Simba100-1) in cutout_only and cutout_and_spectra modes', () => {
+    const cutoutSims = [
+      { name: 'TNG50-1' },
+      { name: 'TNG100-1' },
+      { name: 'TNG300-1' },
+      { name: 'TNG-Cluster' },
+    ];
+
+    for (const mode of ['cutout_only', 'cutout_and_spectra'] as const) {
+      const fromPartner = resolveSimulationSelectionForLoadMode(
+        mode,
+        cutoutSims,
+        FALLBACK_SALSA_SIMULATIONS,
+        'Eagle100-1',
+      );
+      assert.equal(fromPartner.mode, 'cutout');
+      assert.ok(!fromPartner.allowedNames.includes('Eagle100-1'));
+      assert.ok(!fromPartner.allowedNames.includes('Simba100-1'));
+      assert.equal(fromPartner.selectedSim, 'TNG50-1');
+
+      const fromValid = resolveSimulationSelectionForLoadMode(
+        mode,
+        cutoutSims,
+        FALLBACK_SALSA_SIMULATIONS,
+        'TNG-Cluster',
+      );
+      assert.equal(fromValid.selectedSim, 'TNG-Cluster');
+    }
+
+    const spectraOnly = resolveSimulationSelectionForLoadMode(
+      'spectra_only',
+      cutoutSims,
+      FALLBACK_SALSA_SIMULATIONS,
+      'Simba100-1',
+    );
+    assert.equal(spectraOnly.mode, 'spectra_only');
+    assert.deepEqual(spectraOnly.allowedNames, [
+      'TNG50-1',
+      'Eagle100-1',
+      'Simba100-1',
+      'TNG-Cluster',
+    ]);
+    assert.equal(spectraOnly.selectedSim, 'Simba100-1');
+
+    const spectraFallback = resolveSimulationSelectionForLoadMode(
+      'spectra_only',
+      cutoutSims,
+      FALLBACK_SALSA_SIMULATIONS,
+      'TNG100-1',
+    );
+    assert.equal(spectraFallback.selectedSim, 'TNG50-1');
+  });
+
+  it('filters integral fields per simulation and returns empty when a simulation hosts no integrals', () => {
+    const allFields = FALLBACK_SALSA_CATALOG.integral_fields;
+    assert.deepEqual(
+      filterIntegralFieldsForSimulation('TNG50-1', allFields).map((f) => f.key),
+      ['dm', 'frm'],
+    );
+    assert.deepEqual(
+      filterIntegralFieldsForSimulation('Eagle100-1', allFields).map((f) => f.key),
+      ['dm'],
+    );
+    assert.deepEqual(
+      filterIntegralFieldsForSimulation('Simba100-1', allFields).map((f) => f.key),
+      ['dm'],
+    );
+    assert.deepEqual(filterIntegralFieldsForSimulation('TNG-Cluster', allFields), []);
+    assert.deepEqual(filterIntegralFieldsForSimulation('TNG100-1', allFields), []);
+
+    const tabSrc = readFileSync(resolve(process.cwd(), 'src/components/TngApiTab.ts'), 'utf8');
+    assert.ok(
+      tabSrc.includes('this.salsaIntegralFieldSelect.disabled = busy || this.archivePolling || noIntegrals'),
+      'setBusy must keep salsaIntegralFieldSelect disabled when no integrals are supported',
+    );
+    assert.ok(
+      tabSrc.includes('this.salsaDownloadIntegralBtn.disabled = busy || this.archivePolling || noIntegrals'),
+      'setBusy must keep salsaDownloadIntegralBtn disabled when no integrals are supported',
+    );
+    assert.ok(
+      tabSrc.includes('this.salsaIntegralFieldSelect.disabled = this.busy || noIntegrals'),
+      'stopArchivePolling must keep salsaIntegralFieldSelect disabled when no integrals are supported',
+    );
+    assert.ok(
+      tabSrc.includes('this.salsaDownloadIntegralBtn.disabled = this.busy || noIntegrals'),
+      'stopArchivePolling must keep salsaDownloadIntegralBtn disabled when no integrals are supported',
+    );
+  });
+
+  it('exposes all hosted SALSA files without silent 60-item truncation and supports multi-token filtering', () => {
+    const entries: TngSpectraFileEntry[] = [];
+    for (let i = 0; i < 120; i += 1) {
+      entries.push({
+        filename: `abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_ION${i}.hdf5`,
+        sim: 'TNG50-1',
+        z_tag: '0.0',
+        redshift: 0.0,
+        snapshot: 99,
+        config: 'n1000d2-fullbox',
+        instrument: 'idealized',
+        ion: `ION${i}`,
+        ext: 'hdf5',
+        is_integral: false,
+        url: null,
+        size_bytes: null,
+        cached_locally: false,
+        local_path: null,
+      });
+    }
+    entries.push({
+      filename: 'integral_dm_TNG50-1_z0.5_n1000d2-fullbox.hdf5',
+      sim: 'TNG50-1',
+      z_tag: '0.5',
+      redshift: 0.5,
+      snapshot: 67,
+      config: 'n1000d2-fullbox',
+      instrument: 'integral',
+      ion: 'dm',
+      ext: 'hdf5',
+      is_integral: true,
+      url: null,
+      size_bytes: null,
+      cached_locally: true,
+      local_path: '/cache/integral_dm.hdf5',
+    });
+    entries.push({
+      filename: 'integral_frm_TNG50-1_z2.0_n2000d2-rndfullbox.hdf5',
+      sim: 'TNG50-1',
+      z_tag: '2.0',
+      redshift: 2.0,
+      snapshot: 33,
+      config: 'n2000d2-rndfullbox',
+      instrument: 'integral',
+      ion: 'frm',
+      ext: 'hdf5',
+      is_integral: true,
+      url: null,
+      size_bytes: null,
+      cached_locally: false,
+      local_path: null,
+    });
+
+    assert.equal(filterSalsaHostedFiles(entries, '').length, 122);
+    assert.deepEqual(
+      filterSalsaHostedFiles(entries, 'z=0.5 dm').map((f) => f.filename),
+      ['integral_dm_TNG50-1_z0.5_n1000d2-fullbox.hdf5'],
+    );
+    assert.deepEqual(
+      filterSalsaHostedFiles(entries, 'integral frm').map((f) => f.filename),
+      ['integral_frm_TNG50-1_z2.0_n2000d2-rndfullbox.hdf5'],
+    );
+    assert.equal(filterSalsaHostedFiles(entries, 'nonexistent-token').length, 0);
+
+    const tabSrc = readFileSync(resolve(process.cwd(), 'src/components/TngApiTab.ts'), 'utf8');
+    assert.ok(!tabSrc.includes('files.slice(0, 60)'), 'must not silently truncate hosted files at 60');
+    assert.ok(tabSrc.includes('tng-salsa-files-filter'), 'must render hosted-files filter input');
+  });
+
+  it('meets WCAG 2.2 AA 24px minimum target height on .tng-salsa-file-item', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    const match = css.match(/\.tng-salsa-file-item\s*\{([^}]+)\}/);
+    assert.ok(match, '.tng-salsa-file-item rule must exist in studio.css');
+    const body = match[1];
+    assert.ok(body.includes('min-height: 24px'), '.tng-salsa-file-item must set min-height: 24px');
+    assert.ok(body.includes('display: flex'), '.tng-salsa-file-item must use flex layout');
+    assert.ok(body.includes('align-items: center'), '.tng-salsa-file-item must vertically center text');
   });
 });
