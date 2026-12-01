@@ -7,6 +7,7 @@ import {
   AI_PROVIDER_ORDER,
   AI_TOOL_ORDER,
   SETTINGS_STORAGE_KEY,
+  SettingsStore,
   clearAiProviderApiKey,
   clearAiSessionApiKey,
   clearAllAiProviderApiKeys,
@@ -470,5 +471,114 @@ describe('settingsStore', () => {
     } finally {
       env.restore();
     }
+  });
+
+  it('normalizes AI profile sync and self-fallback consistently across importJson() and constructor()', () => {
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+
+      // 1. importJson() switching aiProvider to match aiFallbackProvider clears self-fallback
+      //    and syncs legacy aiBaseUrl / aiModelId to the target provider profile.
+      settingsStore.updateAiProviderProfile('openrouter', {
+        baseUrl: 'https://openrouter.ai/api/v1',
+        modelId: 'deepseek/deepseek-r1',
+      });
+      settingsStore.update({ aiProvider: 'anthropic', aiFallbackProvider: 'openrouter' });
+      assert.equal(settingsStore.get().aiFallbackProvider, 'openrouter');
+
+      const switchRes = settingsStore.importJson(JSON.stringify({ aiProvider: 'openrouter' }));
+      assert.equal(switchRes.ok, true);
+      assert.equal(settingsStore.get().aiProvider, 'openrouter');
+      assert.equal(settingsStore.get().aiFallbackProvider, 'none');
+      assert.equal(settingsStore.get().aiBaseUrl, 'https://openrouter.ai/api/v1');
+      assert.equal(settingsStore.get().aiModelId, 'deepseek/deepseek-r1');
+
+      // 2. importJson() with legacy payload (aiBaseUrl/aiModelId, no aiProfiles) updates aiProfiles[active]
+      const legacyImport = settingsStore.importJson(
+        JSON.stringify({
+          aiProvider: 'openai',
+          aiBaseUrl: 'https://proxy.example.org/v1',
+          aiModelId: 'gpt-4.1-mini',
+        }),
+      );
+      assert.equal(legacyImport.ok, true);
+      const importedCfg = settingsStore.getAiProviderConfig();
+      assert.equal(importedCfg.provider, 'openai');
+      assert.equal(importedCfg.baseUrl, 'https://proxy.example.org/v1');
+      assert.equal(importedCfg.modelId, 'gpt-4.1-mini');
+      assert.equal(settingsStore.get().aiProfiles.openai.baseUrl, 'https://proxy.example.org/v1');
+      assert.equal(settingsStore.get().aiProfiles.openai.modelId, 'gpt-4.1-mini');
+
+      // 3. constructor() upgrading pre-PR localStorage (aiBaseUrl/aiModelId without aiProfiles)
+      env.local.setItem(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          aiProvider: 'openai',
+          aiBaseUrl: 'https://legacy-local.example.org/v1',
+          aiModelId: 'gpt-4.1-nano',
+        }),
+      );
+      const upgraded = new SettingsStore();
+      const upgradedCfg = upgraded.getAiProviderConfig();
+      assert.equal(upgradedCfg.provider, 'openai');
+      assert.equal(upgradedCfg.baseUrl, 'https://legacy-local.example.org/v1');
+      assert.equal(upgradedCfg.modelId, 'gpt-4.1-nano');
+      assert.equal(upgraded.get().aiProfiles.openai.baseUrl, 'https://legacy-local.example.org/v1');
+      assert.equal(upgraded.get().aiProfiles.openai.modelId, 'gpt-4.1-nano');
+
+      // 4. constructor() with provider-only persisted state syncs aiBaseUrl/aiModelId to that provider
+      env.local.setItem(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          aiProvider: 'openrouter',
+          aiFallbackProvider: 'openrouter',
+        }),
+      );
+      const synced = new SettingsStore();
+      assert.equal(synced.get().aiProvider, 'openrouter');
+      assert.equal(synced.get().aiFallbackProvider, 'none');
+      assert.equal(synced.get().aiBaseUrl, AI_PROVIDER_DEFAULTS.openrouter.baseUrl);
+      assert.equal(synced.get().aiModelId, AI_PROVIDER_DEFAULTS.openrouter.modelId);
+
+      settingsStore.reset();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('SettingsModal aborts in-flight probes and clears/remasks key input on provider switch, and meets 24px target size on .settings-link-btn', () => {
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+
+    const cardBlockMatch = modalSrc.match(
+      /\[data-ai-provider-card\][\s\S]*?settingsStore\.update\(\{\s*aiProvider:\s*nextProvider\s*\}\);/,
+    );
+    assert.ok(cardBlockMatch, 'Expected [data-ai-provider-card] click handler in SettingsModal.ts');
+    assert.ok(
+      cardBlockMatch[0].includes('this.abortAiTestProbe()'),
+      'Provider card switch must abort in-flight AI test probe',
+    );
+    assert.ok(
+      cardBlockMatch[0].includes('this.resetAiKeyInputState()'),
+      'Provider card switch must clear and remask unsaved AI key input',
+    );
+
+    const resetHelperMatch = modalSrc.match(/private resetAiKeyInputState\(\): void \{[\s\S]*?\n  \}/);
+    assert.ok(resetHelperMatch, 'Expected resetAiKeyInputState helper in SettingsModal.ts');
+    assert.ok(resetHelperMatch[0].includes('this.aiKeyVisible = false;'));
+    assert.ok(resetHelperMatch[0].includes("aiKeyInput.value = '';"));
+    assert.ok(resetHelperMatch[0].includes("aiKeyInput.type = 'password';"));
+
+    const linkBtnMatch = cssSrc.match(/\.settings-link-btn\s*\{[\s\S]*?\}/);
+    assert.ok(linkBtnMatch, 'Expected .settings-link-btn rule in studio.css');
+    assert.ok(
+      linkBtnMatch[0].includes('min-height: 24px'),
+      '.settings-link-btn must enforce WCAG 2.2 AA 24px min-height',
+    );
+    assert.ok(
+      /padding:\s*2px\s+4px/.test(linkBtnMatch[0]),
+      '.settings-link-btn must provide non-zero padding',
+    );
   });
 });

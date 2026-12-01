@@ -295,8 +295,8 @@ export class SettingsModal {
     this.el.classList.remove('open');
     this.diagAbort?.abort();
     this.diagAbort = null;
-    this.aiTestAbort?.abort();
-    this.aiTestAbort = null;
+    this.abortAiTestProbe();
+    this.resetAiKeyInputState();
     if (!opts.silent) {
       uisfx.play('popover-close');
     }
@@ -1463,6 +1463,10 @@ export class SettingsModal {
             break;
           case 'aiProvider': {
             const nextProvider = val as AiProviderId;
+            this.abortAiTestProbe();
+            this.resetAiKeyInputState();
+            this.setAiTestFeedback('', 'idle');
+            this.setAiUrlHint('');
             settingsStore.update({ aiProvider: nextProvider });
             break;
           }
@@ -1479,6 +1483,8 @@ export class SettingsModal {
         const nextProvider = card.dataset.aiProviderCard as AiProviderId;
         if (!nextProvider) return;
         uisfx.play('select');
+        this.abortAiTestProbe();
+        this.resetAiKeyInputState();
         this.setAiTestFeedback('', 'idle');
         this.setAiUrlHint('');
         settingsStore.update({ aiProvider: nextProvider });
@@ -1700,13 +1706,7 @@ export class SettingsModal {
       const provider = settingsStore.get().aiProvider;
       const mode = getAiKeyStorageMode(provider);
       const saved = setAiProviderApiKey(provider, aiKeyInput.value, mode);
-      aiKeyInput.value = '';
-      this.aiKeyVisible = false;
-      aiKeyInput.type = 'password';
-      if (toggleKeyVisBtn) {
-        toggleKeyVisBtn.textContent = 'Show';
-        toggleKeyVisBtn.setAttribute('aria-pressed', 'false');
-      }
+      this.resetAiKeyInputState();
       uisfx.play('select');
       if (saved) {
         this.opts.onNotify?.(
@@ -1798,6 +1798,29 @@ export class SettingsModal {
     });
   }
 
+  private resetAiKeyInputState(): void {
+    const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
+    const toggleKeyVisBtn = this.el.querySelector<HTMLButtonElement>(
+      '[data-action="toggle-ai-key-vis"]',
+    );
+    this.aiKeyVisible = false;
+    if (aiKeyInput) {
+      aiKeyInput.value = '';
+      aiKeyInput.type = 'password';
+    }
+    if (toggleKeyVisBtn) {
+      toggleKeyVisBtn.textContent = 'Show';
+      toggleKeyVisBtn.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  private abortAiTestProbe(): void {
+    this.aiTestAbort?.abort();
+    this.aiTestAbort = null;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="test-ai-connection"]');
+    if (btn) btn.disabled = false;
+  }
+
   private setAiUrlHint(msg: string): void {
     const hint = this.el.querySelector<HTMLElement>('[data-slot="ai-url-hint"]');
     if (!hint) return;
@@ -1859,7 +1882,10 @@ export class SettingsModal {
       if (controller.signal.aborted) return;
       this.setAiTestFeedback(err instanceof Error ? err.message : 'Probe failed', 'err');
     } finally {
-      if (btn) btn.disabled = false;
+      if (this.aiTestAbort === controller) {
+        this.aiTestAbort = null;
+        if (btn) btn.disabled = false;
+      }
     }
   }
 

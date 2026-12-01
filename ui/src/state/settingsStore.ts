@@ -941,6 +941,43 @@ export function sanitizeSettingsPatch(
   return out;
 }
 
+function normalizeAiSettingsPatch(
+  sanitized: Partial<StudioSettings>,
+  base: Pick<StudioSettings, 'aiProvider' | 'aiProfiles' | 'aiFallbackProvider'>,
+): Partial<StudioSettings> {
+  const normalized: Partial<StudioSettings> = { ...sanitized };
+  const nextProvider = normalized.aiProvider ?? base.aiProvider;
+  const baseProfiles = normalized.aiProfiles ?? base.aiProfiles;
+  const mergedProfiles: Record<AiProviderId, AiProviderProfile> = {
+    anthropic: { ...baseProfiles.anthropic },
+    openai: { ...baseProfiles.openai },
+    gemini: { ...baseProfiles.gemini },
+    openrouter: { ...baseProfiles.openrouter },
+    ollama: { ...baseProfiles.ollama },
+  };
+
+  if (normalized.aiBaseUrl !== undefined) {
+    mergedProfiles[nextProvider].baseUrl = normalized.aiBaseUrl;
+    normalized.aiProfiles = mergedProfiles;
+  } else if (normalized.aiProvider !== undefined || normalized.aiProfiles !== undefined) {
+    normalized.aiBaseUrl = mergedProfiles[nextProvider].baseUrl;
+  }
+
+  if (normalized.aiModelId !== undefined) {
+    mergedProfiles[nextProvider].modelId = normalized.aiModelId;
+    normalized.aiProfiles = mergedProfiles;
+  } else if (normalized.aiProvider !== undefined || normalized.aiProfiles !== undefined) {
+    normalized.aiModelId = mergedProfiles[nextProvider].modelId;
+  }
+
+  const nextFallback = normalized.aiFallbackProvider ?? base.aiFallbackProvider;
+  if (nextFallback === nextProvider) {
+    normalized.aiFallbackProvider = 'none';
+  }
+
+  return normalized;
+}
+
 function readPersistedSettings(): Partial<StudioSettings> {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -961,7 +998,7 @@ export class SettingsStore {
 
   constructor() {
     const defaults = getDefaultSettings();
-    const persisted = readPersistedSettings();
+    const persisted = normalizeAiSettingsPatch(readPersistedSettings(), defaults);
     const liveStudio = store.get();
 
     const initialThemePref = persisted.themePreference ?? persisted.theme ?? liveStudio.theme;
@@ -1055,36 +1092,7 @@ export class SettingsStore {
     );
     if (Object.keys(sanitized).length === 0) return;
 
-    const nextProvider = sanitized.aiProvider ?? this.state.aiProvider;
-    const baseProfiles = sanitized.aiProfiles ?? this.state.aiProfiles;
-    const mergedProfiles: Record<AiProviderId, AiProviderProfile> = {
-      anthropic: { ...baseProfiles.anthropic },
-      openai: { ...baseProfiles.openai },
-      gemini: { ...baseProfiles.gemini },
-      openrouter: { ...baseProfiles.openrouter },
-      ollama: { ...baseProfiles.ollama },
-    };
-
-    if (sanitized.aiBaseUrl !== undefined) {
-      mergedProfiles[nextProvider].baseUrl = sanitized.aiBaseUrl;
-      sanitized.aiProfiles = mergedProfiles;
-    } else if (sanitized.aiProvider !== undefined || sanitized.aiProfiles !== undefined) {
-      sanitized.aiBaseUrl = mergedProfiles[nextProvider].baseUrl;
-    }
-
-    if (sanitized.aiModelId !== undefined) {
-      mergedProfiles[nextProvider].modelId = sanitized.aiModelId;
-      sanitized.aiProfiles = mergedProfiles;
-    } else if (sanitized.aiProvider !== undefined || sanitized.aiProfiles !== undefined) {
-      sanitized.aiModelId = mergedProfiles[nextProvider].modelId;
-    }
-
-    const nextFallback = sanitized.aiFallbackProvider ?? this.state.aiFallbackProvider;
-    if (nextFallback === nextProvider) {
-      sanitized.aiFallbackProvider = 'none';
-    }
-
-    this.applyInternalPatch(sanitized);
+    this.applyInternalPatch(normalizeAiSettingsPatch(sanitized, this.state));
   }
 
   updateAiProviderProfile(
@@ -1144,11 +1152,12 @@ export class SettingsStore {
           ? (root.settings as Record<string, unknown>)
           : root;
       const sanitized = sanitizeSettingsPatch(candidate, this.state.aiProvider);
-      const keys = Object.keys(sanitized) as Array<keyof StudioSettings>;
-      if (keys.length === 0) {
+      if (Object.keys(sanitized).length === 0) {
         return { ok: false, appliedKeys: [], error: 'No recognized settings found in JSON' };
       }
-      this.applyInternalPatch(sanitized);
+      const normalized = normalizeAiSettingsPatch(sanitized, this.state);
+      const keys = Object.keys(normalized) as Array<keyof StudioSettings>;
+      this.applyInternalPatch(normalized);
       return { ok: true, appliedKeys: keys };
     } catch (err) {
       return {
