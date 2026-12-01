@@ -284,6 +284,15 @@ export function createTfEditor({onChange = () => {}} = {}) {
   q("#v3-tf-emis").addEventListener("change", ev => { st.emis = ev.target.value; emit(true, "emis"); });
   q("#v3-tf-gamma").addEventListener("input", ev => { st.gamma = +ev.target.value; emit(false, "gamma"); });
   q("#v3-tf-gamma").addEventListener("change", () => emit(true, "gamma"));
-  if (globalThis.ResizeObserver) new ResizeObserver(() => draw()).observe(cv);
+  let ro = null;
+  if (globalThis.ResizeObserver) {
+    ro = new ResizeObserver(() => draw());
+    ro.observe(cv);
+  }
+  ed.dispose = () => {
+    ro?.disconnect();
+    ro = null;
+    drag = null;
+  };
   return ed;
 }

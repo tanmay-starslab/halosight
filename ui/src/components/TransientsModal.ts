@@ -420,7 +420,10 @@ export class TransientsModal {
   private snrRadiusCanvas!: HTMLCanvasElement;
   private snrMomentumCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: TransientsModalOptions = {}) {
     this.el = document.createElement('div');
@@ -429,7 +432,7 @@ export class TransientsModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -447,8 +450,9 @@ export class TransientsModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.lcData || !this.snrData || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.lcData || !this.snrData || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -457,10 +461,35 @@ export class TransientsModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending) {
+      this.loading = false;
+      if (markDirty) this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -1012,6 +1041,10 @@ export class TransientsModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.statusEl.textContent = 'Computing...';
@@ -1021,29 +1054,35 @@ export class TransientsModal {
         fetch(`${API_BASE}/api/transients/lightcurve`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify(this.buildLightcurvePayload()),
         }),
         fetch(`${API_BASE}/api/transients/snr-feedback`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify(this.buildSnrPayload()),
         }),
       ];
       if (loadBenchmarks || !this.benchmarks) {
-        reqs.push(fetch(`${API_BASE}/api/transients/benchmarks`));
+        reqs.push(fetch(`${API_BASE}/api/transients/benchmarks`, { signal: ctrl.signal }));
       }
 
       const responses = await Promise.all(reqs);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!responses[0].ok || !responses[1].ok) {
         throw new Error(`HTTP ${responses[0].status}/${responses[1].status}`);
       }
 
-      this.lcData = (await responses[0].json()) as TransientLightcurveResult;
-      this.snrData = (await responses[1].json()) as SnrFeedbackResult;
-      if (responses[2]?.ok) {
-        this.benchmarks = (await responses[2].json()) as TransientsBenchmarksBundle;
-      }
+      const lcData = (await responses[0].json()) as TransientLightcurveResult;
+      const snrData = (await responses[1].json()) as SnrFeedbackResult;
+      const benchmarks = responses[2]?.ok
+        ? ((await responses[2].json()) as TransientsBenchmarksBundle)
+        : undefined;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      this.lcData = lcData;
+      this.snrData = snrData;
+      if (benchmarks) this.benchmarks = benchmarks;
 
       if (this.snrData.from_snapshot && this.snrData.snapshot_env) {
         this.log10Nh = Math.log10(Math.max(1e-4, this.snrData.n_h_cm3));
@@ -1058,10 +1097,12 @@ export class TransientsModal {
       this.renderTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Transients Studio computation failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

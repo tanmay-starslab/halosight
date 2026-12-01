@@ -395,7 +395,10 @@ export class ReionizationModal {
   private signal21Canvas!: HTMLCanvasElement;
   private thermalCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: ReionizationModalOptions = {}) {
     this.el = document.createElement('div');
@@ -404,7 +407,7 @@ export class ReionizationModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -422,8 +425,9 @@ export class ReionizationModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -432,10 +436,34 @@ export class ReionizationModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -925,6 +953,10 @@ export class ReionizationModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving ODE...';
     try {
@@ -932,6 +964,7 @@ export class ReionizationModal {
         fetch(`${API_BASE}/api/reionization/analyze`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify(this.buildRequestPayload()),
         }).then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -941,7 +974,7 @@ export class ReionizationModal {
 
       if (loadBenchmarks || !this.benchmarks) {
         tasks.push(
-          fetch(`${API_BASE}/api/reionization/benchmarks`).then((r) => {
+          fetch(`${API_BASE}/api/reionization/benchmarks`, { signal: ctrl.signal }).then((r) => {
             if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
             return r.json();
           }),
@@ -949,7 +982,7 @@ export class ReionizationModal {
       }
 
       const [analysisRes, bmRes] = await Promise.all(tasks);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = analysisRes as ReionizationResult;
       if (bmRes) this.benchmarks = bmRes as ReionizationBenchmarksBundle;
 
@@ -958,9 +991,11 @@ export class ReionizationModal {
       this.renderTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Reionization solver error', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
