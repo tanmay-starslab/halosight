@@ -4,13 +4,22 @@
 
 ---
 
-## 1. Unified Single-Workspace Layout
+## 1. Four-Tab Workspace Architecture
+
+HaloSight organizes analysis across four synchronized top-level workspace tabs (switchable from the header tab bar or via `Alt+Shift+1`–`Alt+Shift+4`):
+
+- **3D View (`Alt+Shift+1`):** Interactive 3D volumetric stage, multi-scale object explorer, and linked sightline spectra.
+- **2D Maps (`Alt+Shift+2`):** Live 3D-synced 2D projections, FITS/WCS imaging, contours, apertures, and Position-Velocity (PV) slits.
+- **Spectra (`Alt+Shift+3`):** Full-window 1D spectroscopy workbench, aligned velocity stack, and Voigt component fitting.
+- **Studio (`Alt+Shift+4`):** Categorized Labs Hub (**98 tools**), **30/30 Dual-Engine Astronomy Toolkits**, and the Agent Workspace.
+
+Shared chrome and controls across workspaces:
 
 - **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **901 real simulated objects** (`ISM (6)`, `CGM (507)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
-- **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **88 astrophysics tools** (including the **Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
+- **Categorized `Labs` Hub &amp; Header Compute Pill:** Access all **98 astrophysics tools** (including **30/30 Dual-Engine Astronomy Toolkits**) organized into 5 categories (`CGM & Spectroscopy`, `Galaxy, ISM & Stars`, `High-Energy & Clusters`, `Cosmology & Exoplanets`, and `Data & Compute`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
 - **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
-- **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`30%–72%`, persisted across sessions; double-click or press `0`/`Home`/`Enter` to reset to `50/50`).
-- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, all 88 Labs Hub modals, and the 3D stage in one paint.
+- **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Inside the 3D View workspace, switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`30%–72%`, persisted across sessions; double-click or press `0`/`Home`/`Enter` to reset to `50/50`).
+- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, all four workspace tabs, Spectra/Analysis canvases, all 98 Labs Hub tools, and the 3D stage in one paint.
 
 ---
 
@@ -59,15 +68,15 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 
 ---
 
-## 6. Labs Hub (88 Astrophysics Tools), Dual-Engine Toolkits & Virtual Observatory
+## 6. Labs Hub (98 Astrophysics Tools), 30/30 Dual-Engine Toolkits & Virtual Observatory
 
-Open any tool directly from the categorized **`Labs`** hub or via the Fuzzy Command Palette (`⌘K`). The catalog spans **88 tools** across 5 science categories, pairing HaloSight's built-in Rust physics kernels with **Dual-Engine Astronomy Toolkits** (fast local Rust models plus native Python/CLI backends when installed):
+Open any tool directly from the **Studio** tab (`Alt+Shift+4`), the categorized **`Labs`** hub, or the Fuzzy Command Palette (`⌘K`). The catalog spans **98 tools** across 5 science categories, pairing HaloSight's built-in Rust physics kernels with **30/30 Dual-Engine Astronomy Toolkits** (fast local Rust models plus native Python/CLI backends when installed):
 
-- **CGM &amp; Spectroscopy (`17` tools):** **Voigt &amp; AOD Lab** (damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitting with covariance errors, AIC/BIC, AOD profiles, continuum normalization, ASCII/FITS 1D upload), **Ion Zoom**, **Blind Line Finder**, **Bayesian CLOUDY MCMC**, **Lyα MCRT**, **3D FITS IFU Viewer**, **FRB Tomography**, **JWST/ALMA Nebular &amp; SED**, **Multi-Sim Comparison Studio**, **Scaling Relations**, and Dual-Engine toolkits (`VPFIT`, `CLOUDY`, `Trident / yt`).
-- **Galaxy, ISM &amp; Stars (`27` tools):** **Disk / ISM &amp; HI–H₂ Lab**, **STARFORGE GMC**, **Chemical Evolution**, **PDR Astrochemistry**, **Galactic Dynamics**, **Mock SPS &amp; SED Fitter**, **MHD Topology**, **Dust Polarization**, **Protoplanetary Disks**, **Stellar Winds**, **Morphology &amp; Cosmic Web**, **Merger Tree &amp; SubLink History**, **Time-Series &amp; Subbox Movie Studio**, and Dual-Engine toolkits (`BAGPIPES`, `pPXF`, `Prospector`, `CIGALE`, `PHOEBE`, `GALFIT`, `SKIRT`, `PyNeb`, `Athena++`, `galpy`, `EAZY / SExtractor`).
-- **High-Energy &amp; Clusters (`13` tools):** **XRISM &amp; SZ Microcalorimeter** (`XRISM`, `Athena X-IFU`, `LEM`, Compton-$y$, SZ), **3D Shocks, RPS &amp; X-Ray Cavities**, **Phase-Space Infall**, **AGN / SMBH**, **GW SMBH**, **X-Ray Binaries**, **Neutron Stars**, **Blazar &amp; Neutrino**, **GRB Afterglows**, **Cosmic Rays**, **Transients**, **Radio Observatory**, and Dual-Engine `XSPEC`.
-- **Cosmology &amp; Exoplanets (`15` tools):** **Gravitational Lensing**, **LSS / BAO**, **21 cm Reionization**, **Exoplanet Atmospheres &amp; Transmission Spectroscopy**, **Transits &amp; Radial Velocities**, and Dual-Engine toolkits (`REBOUND`, `COLOSSUS`, `Halotools`, `pynbody`).
-- **Data &amp; Compute (`16` tools):** **Remote SSH &amp; HPC Cluster Compute** (Slurm / PBS / LSF / Direct SSH tunnel), **IllustrisTNG 39-Field Search Builder**, **Virtual Observatory** (IVOA VOTable 1.4, SAMP 1.3 hub broadcast to TOPCAT/Aladin/DS9, live IVOA TAP/ADQL, `.cgs.json` session bundles, Auto-BibTeX), **CARTA/DS9 2D Inspector**, **GlueViz Linked Brushing &amp; Lasso**, **Publication Figure Composer**, and **Studio Settings (`⌘,`)**.
+- **CGM &amp; Spectroscopy (`17` tools):** **Voigt &amp; AOD Lab** (damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitting with covariance errors, AIC/BIC, AOD profiles, continuum normalization, ASCII/FITS 1D upload), **Ion Zoom**, **Blind Line Finder**, **Bayesian CLOUDY MCMC**, **Lyα MCRT**, **3D FITS IFU Viewer**, **FRB Tomography**, **JWST/ALMA Nebular &amp; SED**, **CAMELS Feedback Suite**, **Multi-Sim Comparison Studio**, **Scaling Relations**, **Spectrum Explainer**, and Dual-Engine toolkits (`VPFIT`, `CLOUDY`, `Trident / yt`, `pPXF`).
+- **Galaxy, ISM &amp; Stars (`32` tools):** **Galactic Outflows**, **Disk / ISM &amp; HI–H₂ Lab**, **STARFORGE GMC**, **Chemical Evolution**, **PDR Astrochemistry**, **Galactic Dynamics**, **Mock SPS &amp; SED Fitter**, **MHD Topology**, **Dust Polarization**, **Protoplanetary Disks**, **Stellar Winds**, **Morphology &amp; Cosmic Web**, **Merger Tree &amp; SubLink History**, **Cosmic Scale Ladder**, **Time-Series &amp; Subbox Movie Studio**, and Dual-Engine toolkits (`BAGPIPES`, `Prospector`, `RADEX / DESPOTIC`, `MESA`, `CIGALE`, `RAMSES / Pymses`, `AREPO / SubLink`, `PHOEBE`, `GIZMO / FIRE-2`, `GALFIT / statmorph`, `SKIRT / RADMC-3D`, `PyNeb`, `Athena++ / PLUTO`, `galpy / gala`, `EAZY / SExtractor`, `pynbody / Tangos`).
+- **High-Energy &amp; Clusters (`13` tools):** **XRISM &amp; SZ Microcalorimeter** (`XRISM`, `Athena X-IFU`, `LEM`, Compton-$y$, SZ), **3D Shocks, RPS &amp; X-Ray Cavities**, **AGN / SMBH**, **GW SMBH**, **X-Ray Binaries**, **Neutron Stars**, **Blazar &amp; Neutrino**, **GRB Afterglows**, **Cosmic Rays**, **Transients**, **Radio Observatory**, **Multi-Messenger**, and Dual-Engine `XSPEC / Sherpa`.
+- **Cosmology &amp; Exoplanets (`19` tools):** **Gravitational Lensing**, **LSS / BAO**, **CMB Power Spectra**, **21 cm Reionization**, **IGM &amp; Lyman-α Forest**, **Cosmological Evolution**, **Dark Matter Halos**, **Halo Substructure**, **Exoplanet Atmospheres &amp; Transmission Spectroscopy**, **Habitability EBM**, **Stellar Evolution &amp; Gaia**, and Dual-Engine toolkits (`REBOUND`, `COLOSSUS`, `SWIFT / swiftsimio`, `lenstronomy`, `Enzo / Grackle`, `CAMB / CLASS`, `Halotools`, `ROCKSTAR / Consistent-Trees`).
+- **Data &amp; Compute (`17` tools):** **Remote SSH &amp; HPC Cluster Compute** (Slurm / PBS / LSF / Direct SSH tunnel), **IllustrisTNG 39-Field Search Builder**, **Import Simulation**, **Virtual Observatory** (IVOA VOTable 1.4, SAMP 1.3 hub broadcast to TOPCAT/Aladin/DS9, live IVOA TAP/ADQL, `.cgs.json` session bundles, Auto-BibTeX), **Project Bundle**, **Publication Figure Composer**, **ML Phase-Space Clustering**, **Archive Collector**, **Macro Recorder**, **Workflow Workbench**, **Adaptive LOD**, **Performance Profiler**, **Notebook Console**, **Agent Dashboard**, **Local Terminal**, and Dual-Engine `emcee / dynesty`.
 
 Open local runs via **File → Open Simulation / Snapshot…** (`⌘O`), the top-right **`Open Sim`** button, or drag-and-drop `.hdf5`, `.h5`, `.fits`, `.fit`, `.npz` files onto the window. Clicking any multi-file `snapdir_*`, shard-0 file (`snapshot_600.0.hdf5`), single cutout, or FITS 3D cube populates a sub-150 ms **Live Simulation Preview Card** showing detected simulation code, shard count, disk footprint, redshift, box/cube dimensions, PartType counts (`Gas`, `DM`, `Stars`, `BH`), and fields before loading into the unified 3D + SALSA Voronoi Spectra engine.
 
@@ -84,7 +93,8 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | `⌘,` / `Ctrl+,` | Open Studio Settings (Tooltips, Publication Math, Accessibility, Audio) |
 | `⌘O` / `Ctrl+O` | Open Local Simulation / IllustrisTNG 39-Field Search |
 | `⌘B` / `\` | Toggle Left Object Rail |
-| `Alt+1` / `Alt+2` / `Alt+3` | Split / 3D Focus / Spectra Focus Layout |
+| `Alt+Shift+1` / `2` / `3` / `4` | Switch Workspace Tab (`3D View` / `2D Maps` / `Spectra` / `Studio`) |
+| `Alt+1` / `Alt+2` / `Alt+3` | Split / 3D Focus / Spectra Focus Layout (within `3D View`) |
 | `Alt+←` / `Alt+→` | Navigate Object History Back / Forward |
 | `⌘Z` / `⇧⌘Z` | Undo / Redo View &amp; Navigation |
 | `V` | Toggle Spectra 16-Panel Grid / Velocity Stack |
