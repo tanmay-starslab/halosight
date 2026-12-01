@@ -3503,15 +3503,27 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 }
 
 .tng-filter-chip-text {
+  appearance: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   cursor: pointer;
   white-space: nowrap;
 }
 
 .tng-filter-chip-text:hover {
   text-decoration: underline;
+}
+
+.tng-filter-chip-text:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .tng-filter-chip-rm {

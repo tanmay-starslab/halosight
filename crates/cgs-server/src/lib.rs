@@ -614,7 +614,7 @@ impl AppState {
         &self,
         mut entry: Arc<LoadedSnapshot>,
     ) -> (Arc<LoadedSnapshot>, u64) {
-        let (active, installed) = {
+        let (active, ver, installed) = {
             let Ok(mut guard) = self.loaded.write() else {
                 let ver = if entry.version != 0 {
                     entry.version
@@ -637,12 +637,11 @@ impl AppState {
             }
             let active = Arc::clone(&entry);
             *guard = Some(entry);
-            (active, true)
+            (active, ver, true)
         };
         if installed {
             self.clear_local_viz_caches();
         }
-        let ver = active.version;
         (active, ver)
     }
 

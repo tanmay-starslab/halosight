@@ -941,13 +941,17 @@ fn map_sim_code_label(label: &str) -> SimCodeKind {
     }
 }
 
-fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectResponse, String> {
+fn inspect_simulation_blocking(
+    raw_path: &str,
+    cache_root: &std::path::Path,
+) -> Result<SimulationInspectResponse, String> {
     let t0 = Instant::now();
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("Missing 'path' parameter".to_string());
     }
-    let path = PathBuf::from(trimmed);
+    let path = crate::tng_api::resolve_logical_tng_cutout_path(cache_root, trimmed)
+        .unwrap_or_else(|| PathBuf::from(trimmed));
     let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
 
     let mut hubble: Option<f64> = None;
@@ -1107,9 +1111,14 @@ fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectRespon
     })
 }
 
-pub(crate) async fn simulation_inspect_handler(Json(req): Json<SimulationInspectRequest>) -> Response {
+pub(crate) async fn simulation_inspect_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SimulationInspectRequest>,
+) -> Response {
     let path = req.path;
-    let res = tokio::task::spawn_blocking(move || inspect_simulation_blocking(&path)).await;
+    let cache_root = state.cache.root().to_path_buf();
+    let res =
+        tokio::task::spawn_blocking(move || inspect_simulation_blocking(&path, &cache_root)).await;
     match res {
         Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
         Ok(Err(msg)) => (
@@ -1178,7 +1187,9 @@ fn open_simulation_blocking(
     }
 
     // 2. Generalized disk path resolution via pure-Rust multi-file shard discovery
-    let path = PathBuf::from(&clean);
+    //    (resolving logical TNG cache identifiers against the server cache root first)
+    let path = crate::tng_api::resolve_logical_tng_cutout_path(state.cache.root(), &clean)
+        .unwrap_or_else(|| PathBuf::from(&clean));
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
     // Checked here, not only in load_hdf5_subvolume, because the bbox path goes to the bridge.
     if let Some(reason) = shard_set.incomplete_reason() {
