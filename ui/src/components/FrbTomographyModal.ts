@@ -840,7 +840,7 @@ export class FrbTomographyModal {
                 data-tip="Extragalactic DM vs redshift with exact Planck18 cosmic dispersion PDF scatter bands.">1. Macquart</button>
               <button type="button" class="frb-tab-btn" role="tab" data-tab="halo"
                 data-tip-title="CGM Halo Excess and Feedback"
-                data-tip="Ray-traced active snapshot DM_halo(rho/R_200) vs No-Feedback, mNFW, TNG, FIRE-2, and SIMBA-Jet.">2. CGM Halo</button>
+                data-tip="Ray-traced active snapshot DM(halo)(ρ/R₂₀₀) vs No-Feedback, mNFW, TNG, FIRE-2, and SIMBA-Jet.">2. CGM Halo</button>
               <button type="button" class="frb-tab-btn" role="tab" data-tab="partition"
                 data-tip-title="Cosmic Baryon Partition"
                 data-tip="2D Bayesian posterior over (f_IGM, f_CGM) with FLIMFLAM DR1 and Connor+25 constraints.">3. Baryon Partition</button>
@@ -886,7 +886,7 @@ export class FrbTomographyModal {
         <!-- Tab 2: CGM Halo Profile -->
         <div class="frb-subbar frb-hidden" data-subbar="halo">
           <div class="frb-controls">
-            <label class="frb-slider" data-tip-title="Halo Virial Mass" data-tip="Log10(M_200c / M_sun) for analytical feedback models (dwarf CGM to massive clusters).">
+            <label class="frb-slider" data-tip-title="Halo Virial Mass" data-tip="log₁₀(M₂₀₀c / M☉) for analytical feedback models (dwarf CGM to massive clusters).">
               <span>${formatMathHtml('$\\log M_{200c}$')}</span>
               <input type="range" min="11.2" max="14.8" step="0.1" value="${this.logM200c}" data-slider="log_m200c" />
               <span class="frb-mono" data-val="log_m200c">${this.logM200c.toFixed(1)}</span>
@@ -1301,7 +1301,7 @@ export class FrbTomographyModal {
       this.redrawActiveTab();
       this.setStatus(
         `Macquart + 2D baryon posterior solved in ${data.elapsed_ms.toFixed(1)} ms (${data.catalog.length} localized FRBs)`,
-        `DM(z=1) = ${data.dm_cosmic_z1.toFixed(0)} pc cm^-3`,
+        `DM(z=1) = ${data.dm_cosmic_z1.toFixed(0)} pc cm⁻³`,
       );
     } catch (err) {
       this.setStatus(`FRB Macquart request error: ${String(err)}`);
@@ -1331,7 +1331,7 @@ export class FrbTomographyModal {
       this.redrawActiveTab();
       this.setStatus(
         `Halo DM/RM/scattering profiles ray-traced in ${data.elapsed_ms.toFixed(1)} ms (${data.snapshot_source})`,
-        `R_200c = ${data.r200c_kpc.toFixed(0)} kpc`,
+        `R₂₀₀c = ${data.r200c_kpc.toFixed(0)} kpc`,
       );
     } catch (err) {
       this.setStatus(`FRB halo profile request error: ${String(err)}`);

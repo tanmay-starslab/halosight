@@ -281,6 +281,14 @@ export class MultiMessengerModal {
   private beamStripEl!: HTMLElement;
 
   private ro: ResizeObserver | null = null;
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.openState) {
+      if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.close();
+    }
+  };
   private unsubStore: (() => void) | null = null;
   private inspector!: Observatory2DInspector;
   private detachCanvases: Array<() => void> = [];
@@ -659,14 +667,7 @@ export class MultiMessengerModal {
       this.detachCanvases.push(detach);
     });
 
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.openState) {
-        if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        this.close();
-      }
-    });
+    window.addEventListener('keydown', this.onWindowKeyDown);
 
     this.ro = new ResizeObserver(() => {
       if (!this.openState) return;
@@ -1479,6 +1480,7 @@ export class MultiMessengerModal {
   }
 
   destroy(): void {
+    window.removeEventListener('keydown', this.onWindowKeyDown);
     this.detachCanvases.forEach((fn) => fn());
     this.detachCanvases = [];
     this.inspector.destroy();

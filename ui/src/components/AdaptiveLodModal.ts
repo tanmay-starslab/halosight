@@ -15,6 +15,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
@@ -1242,24 +1243,24 @@ export class AdaptiveLodModal {
       ? `${base.off_center_resolution_gain.toFixed(1)}x`
       : '1.0x';
     const gainSub = base && base.off_center_hotspot_radius_kpc > 0
-      ? `At r = ${base.off_center_hotspot_radius_kpc.toFixed(0)} kpc (${base.adaptive_hotspot_dx_kpc.toFixed(2)} vs ${base.origin_pinned_hotspot_dx_kpc.toFixed(2)} kpc)`
+      ? `At r = ${safeFixed(base.off_center_hotspot_radius_kpc, 0)} kpc (${safeFixed(base.adaptive_hotspot_dx_kpc, 2)} vs ${safeFixed(base.origin_pinned_hotspot_dx_kpc, 2)} kpc)`
       : 'Uniform vs adaptive resolution';
 
     this.kpiGridEl.innerHTML = `
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">${formatMathHtml('Finest Voxel $\\Delta x_{\\min}$')}</div>
-        <div class="svo-kpi-val">${m.finest_voxel_kpc.toFixed(2)} kpc</div>
+        <div class="svo-kpi-val">${safeFixed(m.finest_voxel_kpc, 2)} kpc</div>
         <div class="svo-kpi-sub">${formatMathHtml(`Effective $${m.effective_uniform_dim}^3$ grid (${m.padded_brick_size}^3 apron)`)}</div>
       </div>
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">Empty-Space Skip &amp; Speedup</div>
-        <div class="svo-kpi-val">${m.empty_space_skip_pct.toFixed(1)}%</div>
-        <div class="svo-kpi-sub">${m.estimated_raymarch_speedup.toFixed(1)}x ray-march speedup (${m.empty_leaf_nodes} skipped)</div>
+        <div class="svo-kpi-val">${safeFixed(m.empty_space_skip_pct, 1)}%</div>
+        <div class="svo-kpi-sub">${safeFixed(m.estimated_raymarch_speedup, 1)}x ray-march speedup (${m.empty_leaf_nodes} skipped)</div>
       </div>
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">SVO Brick Atlas VRAM</div>
-        <div class="svo-kpi-val">${m.total_bricks_vram_mb.toFixed(1)} MB</div>
-        <div class="svo-kpi-sub">${m.memory_savings_factor.toFixed(1)}x leaner than uniform ${m.effective_uniform_dim}³ (${m.uniform_equiv_vram_mb.toFixed(0)} MB)</div>
+        <div class="svo-kpi-val">${safeFixed(m.total_bricks_vram_mb, 1)} MB</div>
+        <div class="svo-kpi-sub">${safeFixed(m.memory_savings_factor, 1)}x leaner than uniform ${m.effective_uniform_dim}³ (${safeFixed(m.uniform_equiv_vram_mb, 0)} MB)</div>
       </div>
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">Off-Center Resolution Gain</div>

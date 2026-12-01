@@ -395,6 +395,10 @@ pub struct ProspectorSedPoint {
     pub agn_flux_ujy: f64,
 }
 
+fn default_is_observed() -> bool {
+    true
+}
+
 /// Synthetic broadband photometry measurement in a standard filter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProspectorPhotometryBand {
@@ -409,6 +413,9 @@ pub struct ProspectorPhotometryBand {
     pub obs_err_ujy: f64,
     /// Standardized residual (obs - model) / sigma.
     pub residual_sigma: f64,
+    /// Whether this band has an observed (or mock-mode) measurement included in the likelihood.
+    #[serde(default = "default_is_observed")]
+    pub is_observed: bool,
 }
 
 /// One bin of the reconstructed Star Formation History.
@@ -1130,7 +1137,9 @@ fn invert_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..n).map(|i| a[i][n..(2 * n)].to_vec()).collect()
 }
 
-/// Compute Laplace / Fisher posterior uncertainties on 5 core Prospector parameters.
+/// Compute Laplace / Fisher posterior uncertainties on 5 core Prospector parameters
+/// after performing a bounded damped Gauss-Newton (Levenberg-Marquardt) MAP update
+/// against the observed (unmasked) photometric bands.
 fn estimate_laplace_posterior(
     req: &ProspectorRunRequest,
     phot: &[ProspectorPhotometryBand],
@@ -1139,8 +1148,9 @@ fn estimate_laplace_posterior(
         name: &'static str,
         label: &'static str,
         unit: &'static str,
-        value: f64,
+        prior_mean: f64,
         step: f64,
+        max_gn_step: f64,
         prior_sigma: f64,
         lo: f64,
         hi: f64,
@@ -1151,8 +1161,9 @@ fn estimate_laplace_posterior(
             name: "log_mass",
             label: "log10(M_* / M_sun)",
             unit: "dex",
-            value: req.log_mass,
+            prior_mean: req.log_mass,
             step: 0.02,
+            max_gn_step: 0.60,
             prior_sigma: 2.0,
             lo: 6.0,
             hi: 13.0,
@@ -1161,8 +1172,9 @@ fn estimate_laplace_posterior(
             name: "logzsol",
             label: "log10(Z / Z_sun)",
             unit: "dex",
-            value: req.logzsol,
+            prior_mean: req.logzsol,
             step: 0.04,
+            max_gn_step: 0.35,
             prior_sigma: 0.8,
             lo: -2.0,
             hi: 0.3,
@@ -1171,8 +1183,9 @@ fn estimate_laplace_posterior(
             name: "dust2",
             label: "Diffuse dust tau_V (dust2)",
             unit: "",
-            value: req.dust2,
+            prior_mean: req.dust2,
             step: 0.03,
+            max_gn_step: 0.50,
             prior_sigma: 1.5,
             lo: 0.0,
             hi: 4.0,
@@ -1181,8 +1194,9 @@ fn estimate_laplace_posterior(
             name: "dust_index",
             label: "Kriek & Conroy slope (dust_index)",
             unit: "",
-            value: req.dust_index,
+            prior_mean: req.dust_index,
             step: 0.04,
+            max_gn_step: 0.30,
             prior_sigma: 0.5,
             lo: -1.5,
             hi: 0.5,
@@ -1191,8 +1205,9 @@ fn estimate_laplace_posterior(
             name: "fagn",
             label: "AGN bolometric fraction (fagn)",
             unit: "",
-            value: req.fagn,
+            prior_mean: req.fagn,
             step: 0.02,
+            max_gn_step: 0.30,
             prior_sigma: 0.5,
             lo: 0.0,
             hi: 2.0,
@@ -1200,63 +1215,159 @@ fn estimate_laplace_posterior(
     ];
 
     let n_p = specs.len();
-    let n_b = phot.len();
-    let mut jac = vec![vec![0.0_f64; n_p]; n_b];
+    let observed_bands: Vec<&ProspectorPhotometryBand> = phot
+        .iter()
+        .filter(|b| b.is_observed && b.obs_err_ujy.is_finite() && b.obs_err_ujy > 0.0)
+        .collect();
 
-    for (p_idx, spec) in specs.iter().enumerate() {
-        let mut r_plus = req.clone();
-        let mut r_minus = req.clone();
-        let h = spec.step;
-        match p_idx {
-            0 => {
-                r_plus.log_mass = (req.log_mass + h).clamp(spec.lo, spec.hi);
-                r_minus.log_mass = (req.log_mass - h).clamp(spec.lo, spec.hi);
-            }
-            1 => {
-                r_plus.logzsol = (req.logzsol + h).clamp(spec.lo, spec.hi);
-                r_minus.logzsol = (req.logzsol - h).clamp(spec.lo, spec.hi);
-            }
-            2 => {
-                r_plus.dust2 = (req.dust2 + h).clamp(spec.lo, spec.hi);
-                r_minus.dust2 = (req.dust2 - h).clamp(spec.lo, spec.hi);
-            }
-            3 => {
-                r_plus.dust_index = (req.dust_index + h).clamp(spec.lo, spec.hi);
-                r_minus.dust_index = (req.dust_index - h).clamp(spec.lo, spec.hi);
-            }
-            _ => {
-                r_plus.fagn = (req.fagn + h).clamp(spec.lo, spec.hi);
-                r_minus.fagn = (req.fagn - h).clamp(spec.lo, spec.hi);
+    let apply_theta = |theta: &[f64; 5]| -> ProspectorRunRequest {
+        let mut r = req.clone();
+        r.log_mass = theta[0].clamp(specs[0].lo, specs[0].hi);
+        r.logzsol = theta[1].clamp(specs[1].lo, specs[1].hi);
+        r.dust2 = theta[2].clamp(specs[2].lo, specs[2].hi);
+        r.dust_index = theta[3].clamp(specs[3].lo, specs[3].hi);
+        r.fagn = theta[4].clamp(specs[4].lo, specs[4].hi);
+        r
+    };
+
+    let eval_model_fluxes = |theta: &[f64; 5]| -> Vec<f64> {
+        let r = apply_theta(theta);
+        let sed = evaluate_forward_sed(&r).sed;
+        observed_bands
+            .iter()
+            .map(|b| integrate_filter_flux_ujy(&sed, b.lambda_eff_um, b.width_um))
+            .collect()
+    };
+
+    let eval_neg_log_post = |theta: &[f64; 5], model_fluxes: &[f64]| -> f64 {
+        let mut obj = 0.0;
+        for (b, &m_flux) in observed_bands.iter().zip(model_fluxes.iter()) {
+            let resid = (b.obs_flux_ujy - m_flux) / b.obs_err_ujy.max(1e-9);
+            obj += 0.5 * resid * resid;
+        }
+        for i in 0..n_p {
+            let d = (theta[i] - specs[i].prior_mean) / specs[i].prior_sigma;
+            obj += 0.5 * d * d;
+        }
+        obj
+    };
+
+    let compute_jacobian = |theta: &[f64; 5]| -> Vec<Vec<f64>> {
+        let n_b = observed_bands.len();
+        let mut jac = vec![vec![0.0_f64; n_p]; n_b];
+        if n_b == 0 {
+            return jac;
+        }
+        for (p_idx, spec) in specs.iter().enumerate() {
+            let mut th_p = *theta;
+            let mut th_m = *theta;
+            th_p[p_idx] = (theta[p_idx] + spec.step).clamp(spec.lo, spec.hi);
+            th_m[p_idx] = (theta[p_idx] - spec.step).clamp(spec.lo, spec.hi);
+            let dp = (th_p[p_idx] - th_m[p_idx]).max(1e-6);
+            let fp = eval_model_fluxes(&th_p);
+            let fm = eval_model_fluxes(&th_m);
+            for b_idx in 0..n_b {
+                jac[b_idx][p_idx] = (fp[b_idx] - fm[b_idx]) / dp;
             }
         }
-        let dp = match p_idx {
-            0 => r_plus.log_mass - r_minus.log_mass,
-            1 => r_plus.logzsol - r_minus.logzsol,
-            2 => r_plus.dust2 - r_minus.dust2,
-            3 => r_plus.dust_index - r_minus.dust_index,
-            _ => r_plus.fagn - r_minus.fagn,
-        }
-        .max(1e-6);
+        jac
+    };
 
-        let sed_p = evaluate_forward_sed(&r_plus).sed;
-        let sed_m = evaluate_forward_sed(&r_minus).sed;
-        for (b_idx, band) in phot.iter().enumerate() {
-            let fp = integrate_filter_flux_ujy(&sed_p, band.lambda_eff_um, band.width_um);
-            let fm = integrate_filter_flux_ujy(&sed_m, band.lambda_eff_um, band.width_um);
-            jac[b_idx][p_idx] = (fp - fm) / dp;
+    // Start at input configuration and perform bounded Levenberg-Marquardt MAP optimization
+    let mut theta = [
+        req.log_mass,
+        req.logzsol,
+        req.dust2,
+        req.dust_index,
+        req.fagn,
+    ];
+
+    if !observed_bands.is_empty() {
+        let mut model_fluxes = eval_model_fluxes(&theta);
+        let mut current_obj = eval_neg_log_post(&theta, &model_fluxes);
+        let mut lambda = 1e-3_f64;
+
+        for _iter in 0..8 {
+            let jac = compute_jacobian(&theta);
+            let mut hess = vec![vec![0.0_f64; n_p]; n_p];
+            let mut rhs = vec![0.0_f64; n_p];
+
+            for i in 0..n_p {
+                let inv_p2 = 1.0 / (specs[i].prior_sigma * specs[i].prior_sigma);
+                hess[i][i] = inv_p2;
+                rhs[i] = -(theta[i] - specs[i].prior_mean) * inv_p2;
+            }
+
+            for (b_idx, band) in observed_bands.iter().enumerate() {
+                let w = 1.0 / (band.obs_err_ujy.max(1e-9).powi(2));
+                let resid = band.obs_flux_ujy - model_fluxes[b_idx];
+                for i in 0..n_p {
+                    rhs[i] += jac[b_idx][i] * w * resid;
+                    for j in 0..n_p {
+                        hess[i][j] += jac[b_idx][i] * w * jac[b_idx][j];
+                    }
+                }
+            }
+
+            let mut accepted = false;
+            let mut max_delta = 0.0_f64;
+            for _bt in 0..5 {
+                let mut damped = hess.clone();
+                for (i, row) in damped.iter_mut().enumerate() {
+                    row[i] += lambda * row[i].max(1e-6);
+                }
+                let inv = invert_matrix(&damped);
+                let mut cand = theta;
+                let mut step_norm = 0.0_f64;
+                for i in 0..n_p {
+                    let mut delta = 0.0;
+                    for j in 0..n_p {
+                        delta += inv[i][j] * rhs[j];
+                    }
+                    if !delta.is_finite() {
+                        delta = 0.0;
+                    }
+                    let clamped_delta =
+                        delta.clamp(-specs[i].max_gn_step, specs[i].max_gn_step);
+                    cand[i] = (theta[i] + clamped_delta).clamp(specs[i].lo, specs[i].hi);
+                    step_norm = step_norm.max((cand[i] - theta[i]).abs());
+                }
+                if step_norm < 1e-5 {
+                    accepted = true;
+                    max_delta = step_norm;
+                    break;
+                }
+                let cand_fluxes = eval_model_fluxes(&cand);
+                let cand_obj = eval_neg_log_post(&cand, &cand_fluxes);
+                if cand_obj.is_finite() && cand_obj < current_obj {
+                    theta = cand;
+                    model_fluxes = cand_fluxes;
+                    current_obj = cand_obj;
+                    lambda = (lambda / 3.0).max(1e-6);
+                    accepted = true;
+                    max_delta = step_norm;
+                    break;
+                }
+                lambda = (lambda * 10.0).min(1e6);
+            }
+
+            if !accepted || max_delta < 1e-4 {
+                break;
+            }
         }
     }
 
-    // Fisher / Gauss-Newton Hessian: H = J^T W J + Prior^-1
+    // Evaluate Fisher / Gauss-Newton Hessian at the MAP solution: H = J^T W J + Prior^-1
+    let jac_map = compute_jacobian(&theta);
     let mut hess = vec![vec![0.0_f64; n_p]; n_p];
     for i in 0..n_p {
         hess[i][i] = 1.0 / (specs[i].prior_sigma * specs[i].prior_sigma);
     }
-    for (b_idx, band) in phot.iter().enumerate() {
+    for (b_idx, band) in observed_bands.iter().enumerate() {
         let w = 1.0 / (band.obs_err_ujy.max(1e-9).powi(2));
         for i in 0..n_p {
             for j in 0..n_p {
-                hess[i][j] += jac[b_idx][i] * w * jac[b_idx][j];
+                hess[i][j] += jac_map[b_idx][i] * w * jac_map[b_idx][j];
             }
         }
     }
@@ -1268,11 +1379,12 @@ fn estimate_laplace_posterior(
         .iter()
         .enumerate()
         .map(|(i, spec)| {
+            let map_val = theta[i].clamp(spec.lo, spec.hi);
             let sigma = cov[i][i].abs().sqrt().clamp(1e-4, spec.prior_sigma);
-            // Draw 256 seeded truncated-normal posterior samples to report p16/p50/p84
+            // Draw 256 seeded truncated-normal posterior samples around the MAP solution
             let mut draws = Vec::with_capacity(256);
             for _ in 0..256 {
-                let v = (spec.value + sigma * rng.next_gaussian()).clamp(spec.lo, spec.hi);
+                let v = (map_val + sigma * rng.next_gaussian()).clamp(spec.lo, spec.hi);
                 draws.push(v);
             }
             draws.sort_by(|a, b| a.total_cmp(b));
@@ -1283,7 +1395,7 @@ fn estimate_laplace_posterior(
                 name: spec.name.to_string(),
                 label: spec.label.to_string(),
                 unit: spec.unit.to_string(),
-                best_fit: spec.value,
+                best_fit: map_val,
                 p16,
                 p50,
                 p84,
@@ -1293,8 +1405,13 @@ fn estimate_laplace_posterior(
         .collect()
 }
 
-/// Generate a canonical, publication-ready Python `run_prospector.py` script.
-pub fn generate_run_prospector_py(req: &ProspectorRunRequest) -> String {
+/// Generate a canonical, publication-ready Python `run_prospector.py` script
+/// embedding the run's actual photometry in maggies (`flux_ujy / 3.631e9`),
+/// uncertainties, and `phot_mask`.
+pub fn generate_run_prospector_py(
+    req: &ProspectorRunRequest,
+    photometry: &[ProspectorPhotometryBand],
+) -> String {
     let sfh_block = match req.sfh_model {
         ProspectorSfhModel::ContinuityLeja19 => format!(
             r#"    model_params = TemplateLibrary["continuity_sfh"]
@@ -1333,10 +1450,41 @@ pub fn generate_run_prospector_py(req: &ProspectorRunRequest) -> String {
         "    # AGN dusty torus disabled (fagn = 0)".to_string()
     };
 
-    let filter_list: Vec<String> = PROSPECTOR_FILTERS
-        .iter()
-        .map(|f| format!("    \"{}\",", f.id))
-        .collect();
+    let (filter_list, maggies_list, maggies_unc_list, mask_list): (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    ) = if !photometry.is_empty() {
+        let mut fl = Vec::with_capacity(photometry.len());
+        let mut mg = Vec::with_capacity(photometry.len());
+        let mut mu = Vec::with_capacity(photometry.len());
+        let mut mk = Vec::with_capacity(photometry.len());
+        for b in photometry {
+            fl.push(format!("    \"{}\",", b.filter_id));
+            if b.is_observed {
+                let m = (b.obs_flux_ujy / AB_ZP_UJY).max(0.0);
+                let u = (b.obs_err_ujy / AB_ZP_UJY).max(1e-18);
+                mg.push(format!("    {m:.6e},"));
+                mu.push(format!("    {u:.6e},"));
+                mk.push("    True,".to_string());
+            } else {
+                mg.push("    0.000000e+00,".to_string());
+                mu.push("    1.000000e-09,".to_string());
+                mk.push("    False,".to_string());
+            }
+        }
+        (fl, mg, mu, mk)
+    } else {
+        let fl: Vec<String> = PROSPECTOR_FILTERS
+            .iter()
+            .map(|f| format!("    \"{}\",", f.id))
+            .collect();
+        let mg = vec!["    0.000000e+00,".to_string(); PROSPECTOR_FILTERS.len()];
+        let mu = vec!["    1.000000e-09,".to_string(); PROSPECTOR_FILTERS.len()];
+        let mk = vec!["    False,".to_string(); PROSPECTOR_FILTERS.len()];
+        (fl, mg, mu, mk)
+    };
 
     format!(
         r#"#!/usr/bin/env python3
@@ -1360,16 +1508,28 @@ FILTERS = [
 {filters}
 ]
 
+# Run photometry converted from microJy to maggies (1 maggie = 3631 Jy = 3.631e9 uJy)
+OBS_MAGGIES = np.array([
+{maggies}
+], dtype=float)
 
-def build_obs(flux_maggies=None, flux_unc_maggies=None):
+OBS_MAGGIES_UNC = np.array([
+{maggies_unc}
+], dtype=float)
+
+PHOT_MASK = np.array([
+{phot_mask}
+], dtype=bool)
+
+
+def build_obs(flux_maggies=None, flux_unc_maggies=None, phot_mask=None):
     """Assemble Prospector observation dictionary (fluxes in maggies)."""
     filters = load_filters(FILTERS)
-    n_filt = len(filters)
     obs = {{
         "filters": filters,
-        "maggies": flux_maggies if flux_maggies is not None else np.full(n_filt, 1e-8),
-        "maggies_unc": flux_unc_maggies if flux_unc_maggies is not None else np.full(n_filt, 1e-9),
-        "phot_mask": np.ones(n_filt, dtype=bool),
+        "maggies": flux_maggies if flux_maggies is not None else OBS_MAGGIES.copy(),
+        "maggies_unc": flux_unc_maggies if flux_unc_maggies is not None else OBS_MAGGIES_UNC.copy(),
+        "phot_mask": phot_mask if phot_mask is not None else PHOT_MASK.copy(),
         "wavelength": None,
         "spectrum": None,
         "unc": None,
@@ -1443,6 +1603,9 @@ if __name__ == "__main__":
     main()
 "#,
         filters = filter_list.join("\n"),
+        maggies = maggies_list.join("\n"),
+        maggies_unc = maggies_unc_list.join("\n"),
+        phot_mask = mask_list.join("\n"),
         sfh_block = sfh_block,
         z = req.redshift,
         log_mass = req.log_mass,
@@ -1462,27 +1625,41 @@ pub fn run_prospector_studio(raw_req: &ProspectorRunRequest) -> ProspectorRunRes
     let fwd = evaluate_forward_sed(&req);
     let mut rng = SeededRng::new(req.seed);
 
-    // Map optional user-supplied observed photometry by filter_id
+    let has_user_obs = !req.observed_photometry.is_empty();
+
+    // Map optional user-supplied observed photometry by filter_id.
+    // Only synthesize mock observations when observed_photometry is empty;
+    // otherwise mask/exclude unobserved bands from chi2, dof, n_bands, and the posterior.
     let mut photometry = Vec::with_capacity(PROSPECTOR_FILTERS.len());
     let mut chi2 = 0.0;
+    let mut n_observed = 0usize;
     for fdef in PROSPECTOR_FILTERS {
         let model_flux = integrate_filter_flux_ujy(&fwd.sed, fdef.lambda_eff_um, fdef.width_um);
         let model_ab = flux_ujy_to_ab_mag(model_flux);
 
-        let (obs_flux, obs_err) = if let Some(user_pt) = req
-            .observed_photometry
-            .iter()
-            .find(|p| p.filter_id.eq_ignore_ascii_case(fdef.id))
-        {
-            (user_pt.flux_ujy.max(1e-9), user_pt.flux_err_ujy.max(1e-9))
+        let (obs_flux, obs_err, resid, is_observed) = if has_user_obs {
+            if let Some(user_pt) = req
+                .observed_photometry
+                .iter()
+                .find(|p| p.filter_id.eq_ignore_ascii_case(fdef.id))
+            {
+                let f = user_pt.flux_ujy.max(1e-9);
+                let e = user_pt.flux_err_ujy.max(1e-9);
+                let r = (f - model_flux) / e;
+                chi2 += r * r;
+                n_observed += 1;
+                (f, e, r, true)
+            } else {
+                (0.0, 0.0, 0.0, false)
+            }
         } else {
             let err = (model_flux / req.mock_snr).max(1e-6);
             let noisy = (model_flux + err * rng.next_gaussian()).max(1e-9);
-            (noisy, err)
+            let r = (noisy - model_flux) / err.max(1e-9);
+            chi2 += r * r;
+            n_observed += 1;
+            (noisy, err, r, true)
         };
-
-        let resid = (obs_flux - model_flux) / obs_err.max(1e-9);
-        chi2 += resid * resid;
 
         photometry.push(ProspectorPhotometryBand {
             filter_id: fdef.id.to_string(),
@@ -1495,11 +1672,16 @@ pub fn run_prospector_studio(raw_req: &ProspectorRunRequest) -> ProspectorRunRes
             obs_flux_ujy: obs_flux,
             obs_err_ujy: obs_err,
             residual_sigma: resid,
+            is_observed,
         });
     }
 
-    let dof = (photometry.len() as i64 - 5).max(1) as f64;
-    let reduced_chi2 = chi2 / dof;
+    let reduced_chi2 = if n_observed > 0 {
+        let dof = (n_observed as i64 - 5).max(1) as f64;
+        chi2 / dof
+    } else {
+        0.0
+    };
 
     // Derived SFR_100Myr and mass-weighted age
     let mut sfr_100 = 0.0;
@@ -1522,7 +1704,7 @@ pub fn run_prospector_studio(raw_req: &ProspectorRunRequest) -> ProspectorRunRes
     let av_mag = 1.086 * req.dust2;
 
     let posterior = estimate_laplace_posterior(&req, &photometry);
-    let run_prospector_py = generate_run_prospector_py(&req);
+    let run_prospector_py = generate_run_prospector_py(&req, &photometry);
 
     ProspectorRunResponse {
         toolkit_id: "prospector".to_string(),
@@ -1545,7 +1727,7 @@ pub fn run_prospector_studio(raw_req: &ProspectorRunRequest) -> ProspectorRunRes
             oiii5007_flux_cgs: fwd.oiii5007_flux_cgs,
             chi2,
             reduced_chi2,
-            n_bands: photometry.len(),
+            n_bands: n_observed,
         },
         sed: fwd.sed,
         photometry,
@@ -1739,5 +1921,149 @@ mod tests {
         assert_eq!(status.native_engine, "cgs-core::prospector_toolkit");
         assert!(!status.active_mode.is_empty());
         assert!(status.install_hint.contains("astro-prospector"));
+    }
+
+    #[test]
+    fn test_observed_photometry_map_update_moves_posterior() {
+        // Generate noiseless target photometry at log_mass = 11.2, dust2 = 0.75
+        let true_req = ProspectorRunRequest {
+            log_mass: 11.2,
+            dust2: 0.75,
+            fagn: 0.0,
+            ..Default::default()
+        };
+        let true_res = run_prospector_studio(&true_req);
+        let obs_pts: Vec<ObservedPhotometryPoint> = true_res
+            .photometry
+            .iter()
+            .map(|b| ObservedPhotometryPoint {
+                filter_id: b.filter_id.clone(),
+                flux_ujy: b.model_flux_ujy,
+                flux_err_ujy: (b.model_flux_ujy * 0.05).max(1e-6),
+            })
+            .collect();
+
+        // Start from a shifted initial guess (log_mass = 10.2, dust2 = 0.25)
+        let shifted_req = ProspectorRunRequest {
+            log_mass: 10.2,
+            dust2: 0.25,
+            fagn: 0.0,
+            observed_photometry: obs_pts,
+            ..Default::default()
+        };
+        let fit_res = run_prospector_studio(&shifted_req);
+        let mass_post = fit_res
+            .posterior
+            .iter()
+            .find(|p| p.name == "log_mass")
+            .unwrap();
+        let dust_post = fit_res
+            .posterior
+            .iter()
+            .find(|p| p.name == "dust2")
+            .unwrap();
+
+        assert!(
+            (mass_post.best_fit - 11.2).abs() < 0.15,
+            "Expected MAP log_mass near 11.2 (shifted from 10.2), got {:.3}",
+            mass_post.best_fit
+        );
+        assert!(
+            (mass_post.p50 - 11.2).abs() < 0.20,
+            "Expected posterior median log_mass near 11.2, got {:.3}",
+            mass_post.p50
+        );
+        assert!(
+            (dust_post.best_fit - 0.75).abs() < 0.20,
+            "Expected MAP dust2 near 0.75 (shifted from 0.25), got {:.3}",
+            dust_post.best_fit
+        );
+    }
+
+    #[test]
+    fn test_partial_observed_photometry_masks_unobserved_bands() {
+        let base_res = run_prospector_studio(&ProspectorRunRequest::default());
+        let subset_ids = ["sdss_u0", "sdss_g0", "sdss_r0", "sdss_i0", "sdss_z0"];
+        let obs_pts: Vec<ObservedPhotometryPoint> = base_res
+            .photometry
+            .iter()
+            .filter(|b| subset_ids.contains(&b.filter_id.as_str()))
+            .map(|b| ObservedPhotometryPoint {
+                filter_id: b.filter_id.clone(),
+                flux_ujy: b.model_flux_ujy * 1.10,
+                flux_err_ujy: (b.model_flux_ujy * 0.10).max(1e-6),
+            })
+            .collect();
+
+        let req_a = ProspectorRunRequest {
+            mock_snr: 10.0,
+            seed: 11,
+            observed_photometry: obs_pts.clone(),
+            ..Default::default()
+        };
+        let req_b = ProspectorRunRequest {
+            mock_snr: 80.0,
+            seed: 999,
+            observed_photometry: obs_pts,
+            ..Default::default()
+        };
+
+        let res_a = run_prospector_studio(&req_a);
+        let res_b = run_prospector_studio(&req_b);
+
+        assert_eq!(res_a.derived.n_bands, 5);
+        assert_eq!(res_a.photometry.iter().filter(|b| b.is_observed).count(), 5);
+        assert_eq!(res_a.photometry.iter().filter(|b| !b.is_observed).count(), 13);
+
+        for band in &res_a.photometry {
+            if !band.is_observed {
+                assert_eq!(band.obs_flux_ujy, 0.0);
+                assert_eq!(band.obs_err_ujy, 0.0);
+                assert_eq!(band.residual_sigma, 0.0);
+            }
+        }
+
+        // Unobserved bands must not inject mock noise: chi2 is invariant to mock_snr & seed
+        assert!(
+            (res_a.derived.chi2 - res_b.derived.chi2).abs() < 1e-12,
+            "chi2 must not depend on mock_snr/seed when observed_photometry is provided"
+        );
+        // Each of the 5 bands has (1.10 - 1.00)/0.10 = +1.0 sigma residual => chi2 ~= 5.0
+        assert!(
+            (res_a.derived.chi2 - 5.0).abs() < 1e-6,
+            "Expected chi2 == 5.0 over 5 observed bands, got {}",
+            res_a.derived.chi2
+        );
+    }
+
+    #[test]
+    fn test_exported_script_embeds_actual_photometry_and_mask() {
+        let obs_pts = vec![
+            ObservedPhotometryPoint {
+                filter_id: "sdss_g0".to_string(),
+                flux_ujy: 36.31, // exactly 1.0e-8 maggies
+                flux_err_ujy: 3.631, // exactly 1.0e-9 maggies
+            },
+            ObservedPhotometryPoint {
+                filter_id: "sdss_r0".to_string(),
+                flux_ujy: 72.62, // exactly 2.0e-8 maggies
+                flux_err_ujy: 3.631,
+            },
+        ];
+        let req = ProspectorRunRequest {
+            observed_photometry: obs_pts,
+            ..Default::default()
+        };
+        let res = run_prospector_studio(&req);
+        let script = &res.run_prospector_py;
+
+        assert!(script.contains("OBS_MAGGIES = np.array(["));
+        assert!(script.contains("OBS_MAGGIES_UNC = np.array(["));
+        assert!(script.contains("PHOT_MASK = np.array(["));
+        assert!(!script.contains("np.full(n_filt, 1e-8)"));
+        assert!(script.contains("1.000000e-8"));
+        assert!(script.contains("2.000000e-8"));
+        assert!(script.contains("True,"));
+        assert!(script.contains("False,"));
     }
 }

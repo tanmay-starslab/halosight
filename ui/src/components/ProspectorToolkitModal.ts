@@ -33,6 +33,7 @@ interface ProspectorPhotometryBand {
   obs_flux_ujy: number;
   obs_err_ujy: number;
   residual_sigma: number;
+  is_observed?: boolean;
 }
 
 interface ProspectorSfhBin {
@@ -132,7 +133,7 @@ const UI_MONO = "ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monos
 
 export const PROSPECTOR_PRESETS: Record<
   ProspectorPresetId,
-  Partial<ProspectorRunConfig> & { label: string }
+  Omit<ProspectorRunConfig, 'preset'> & { label: string }
 > = {
   star_forming_disk: {
     label: 'Star-Forming Disk',
@@ -145,10 +146,14 @@ export const PROSPECTOR_PRESETS: Record<
     tau_gyr: 1.8,
     dust2: 0.45,
     dust_index: -0.1,
+    dust1_fraction: 1.0,
     fagn: 0.04,
     agn_tau: 20,
     add_neb_emission: true,
     gas_logu: -2.5,
+    gas_logz: -0.15,
+    mock_snr: 18.0,
+    seed: 42,
   },
   quiescent_elliptical: {
     label: 'Quiescent Elliptical',
@@ -161,10 +166,14 @@ export const PROSPECTOR_PRESETS: Record<
     tau_gyr: 0.6,
     dust2: 0.08,
     dust_index: -0.25,
+    dust1_fraction: 0.5,
     fagn: 0.0,
     agn_tau: 20,
     add_neb_emission: false,
     gas_logu: -3.2,
+    gas_logz: 0.1,
+    mock_snr: 20.0,
+    seed: 101,
   },
   dusty_agn_host: {
     label: 'Dusty AGN Host',
@@ -177,10 +186,14 @@ export const PROSPECTOR_PRESETS: Record<
     tau_gyr: 1.5,
     dust2: 1.35,
     dust_index: -0.2,
+    dust1_fraction: 1.0,
     fagn: 0.35,
     agn_tau: 35,
     add_neb_emission: true,
     gas_logu: -2.0,
+    gas_logz: 0.05,
+    mock_snr: 16.0,
+    seed: 202,
   },
   jwst_highz_burst: {
     label: 'JWST High-z Burst',
@@ -193,10 +206,14 @@ export const PROSPECTOR_PRESETS: Record<
     tau_gyr: 0.25,
     dust2: 0.18,
     dust_index: -0.35,
+    dust1_fraction: 1.0,
     fagn: 0.02,
     agn_tau: 15,
     add_neb_emission: true,
     gas_logu: -1.8,
+    gas_logz: -0.95,
+    mock_snr: 14.0,
+    seed: 303,
   },
 };
 
@@ -232,6 +249,8 @@ export class ProspectorToolkitModal {
   private bridgeProbed = false;
   private unsubTheme: (() => void) | null = null;
   private runTimer: number | null = null;
+  private runAbortController: AbortController | null = null;
+  private runRequestGen = 0;
   private resizeObserver: ResizeObserver | null = null;
 
   private config: ProspectorRunConfig = {
@@ -327,6 +346,10 @@ export class ProspectorToolkitModal {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
     }
+    this.runRequestGen += 1;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.loading = false;
     uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -336,23 +359,24 @@ export class ProspectorToolkitModal {
     if (!p) return;
     this.activePreset = presetId;
     this.config = {
-      ...this.config,
       preset: presetId,
-      redshift: p.redshift ?? this.config.redshift,
-      log_mass: p.log_mass ?? this.config.log_mass,
-      logzsol: p.logzsol ?? this.config.logzsol,
-      sfh_model: p.sfh_model ?? this.config.sfh_model,
-      logsfr_ratios: p.logsfr_ratios
-        ? ([...p.logsfr_ratios] as [number, number, number, number])
-        : this.config.logsfr_ratios,
-      tage_gyr: p.tage_gyr ?? this.config.tage_gyr,
-      tau_gyr: p.tau_gyr ?? this.config.tau_gyr,
-      dust2: p.dust2 ?? this.config.dust2,
-      dust_index: p.dust_index ?? this.config.dust_index,
-      fagn: p.fagn ?? this.config.fagn,
-      agn_tau: p.agn_tau ?? this.config.agn_tau,
-      add_neb_emission: p.add_neb_emission ?? this.config.add_neb_emission,
-      gas_logu: p.gas_logu ?? this.config.gas_logu,
+      redshift: p.redshift,
+      log_mass: p.log_mass,
+      logzsol: p.logzsol,
+      sfh_model: p.sfh_model,
+      logsfr_ratios: [...p.logsfr_ratios] as [number, number, number, number],
+      tage_gyr: p.tage_gyr,
+      tau_gyr: p.tau_gyr,
+      dust2: p.dust2,
+      dust_index: p.dust_index,
+      dust1_fraction: p.dust1_fraction,
+      fagn: p.fagn,
+      agn_tau: p.agn_tau,
+      add_neb_emission: p.add_neb_emission,
+      gas_logu: p.gas_logu,
+      gas_logz: p.gas_logz,
+      mock_snr: p.mock_snr,
+      seed: p.seed,
     };
     this.syncControlsFromConfig();
     if (triggerRun) {
@@ -371,6 +395,11 @@ export class ProspectorToolkitModal {
   }
 
   private async runModel(): Promise<void> {
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const reqGen = ++this.runRequestGen;
+
     this.loading = true;
     this.errorMsg = null;
     this.updateStatus();
@@ -379,7 +408,9 @@ export class ProspectorToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/prospector/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
+          preset: this.config.preset ?? this.activePreset,
           redshift: this.config.redshift,
           log_mass: this.config.log_mass,
           logzsol: this.config.logzsol,
@@ -399,17 +430,25 @@ export class ProspectorToolkitModal {
           seed: this.config.seed,
         }),
       });
+      if (reqGen !== this.runRequestGen || !this.openState) return;
       if (!resp.ok) {
         const text = await resp.text();
+        if (reqGen !== this.runRequestGen || !this.openState) return;
         throw new Error(`HTTP ${resp.status}: ${text}`);
       }
-      this.result = (await resp.json()) as ProspectorRunResponse;
+      const data = (await resp.json()) as ProspectorRunResponse;
+      if (reqGen !== this.runRequestGen || !this.openState) return;
+      this.result = data;
     } catch (err) {
+      if (controller.signal.aborted || reqGen !== this.runRequestGen) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      this.loading = false;
-      this.updateStatus();
-      this.renderOutputs();
+      if (reqGen === this.runRequestGen) {
+        this.runAbortController = null;
+        this.loading = false;
+        this.updateStatus();
+        this.renderOutputs();
+      }
     }
   }
 
@@ -805,7 +844,7 @@ export class ProspectorToolkitModal {
             <td class="num">${b.lambda_eff_um.toFixed(3)} &mu;m</td>
             <td class="num">${b.model_ab_mag.toFixed(2)}</td>
             <td class="num">${b.model_flux_ujy < 0.1 ? b.model_flux_ujy.toExponential(2) : b.model_flux_ujy.toFixed(2)}</td>
-            <td class="num">${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}&sigma;</td>
+            <td class="num">${b.is_observed === false ? '&mdash;' : `${b.residual_sigma >= 0 ? '+' : ''}${b.residual_sigma.toFixed(2)}&sigma;`}</td>
           </tr>
         `,
         )
@@ -954,6 +993,27 @@ export class ProspectorToolkitModal {
       ctx.fillText(`${xt}`, px, height - 16);
     }
 
+    const SUPERSCRIPT_DIGITS = [
+      '\u2070',
+      '\u00b9',
+      '\u00b2',
+      '\u00b3',
+      '\u2074',
+      '\u2075',
+      '\u2076',
+      '\u2077',
+      '\u2078',
+      '\u2079',
+    ];
+    const formatPow10Tick = (exp: number): string => {
+      const sign = exp < 0 ? '\u207b' : '';
+      const digits = String(Math.abs(exp))
+        .split('')
+        .map((ch) => SUPERSCRIPT_DIGITS[Number(ch)] ?? ch)
+        .join('');
+      return `10${sign}${digits}`;
+    };
+
     ctx.textAlign = 'right';
     for (let ly = Math.ceil(logYMin); ly <= logYMax; ly += 1) {
       const py = yOf(Math.pow(10, ly));
@@ -962,7 +1022,7 @@ export class ProspectorToolkitModal {
       ctx.moveTo(padL, py);
       ctx.lineTo(padL + plotW, py);
       ctx.stroke();
-      ctx.fillText(`10^${ly}`, padL - 6, py + 4);
+      ctx.fillText(formatPow10Tick(ly), padL - 6, py + 4);
     }
 
     // Plot curves helper
@@ -1007,8 +1067,9 @@ export class ProspectorToolkitModal {
     drawCurve((p) => p.nebular_flux_ujy, c.nebular, 1.1);
     drawCurve((p) => p.total_flux_ujy, c.total, 2.0);
 
-    // Photometry points with error bars
+    // Photometry points with error bars (only observed/unmasked bands)
     for (const band of res.photometry) {
+      if (band.is_observed === false) continue;
       if (band.lambda_eff_um < 0.12 || band.lambda_eff_um > 25.0) continue;
       const px = xOf(band.lambda_eff_um);
       const py = yOf(band.obs_flux_ujy);
@@ -1040,6 +1101,7 @@ export class ProspectorToolkitModal {
     ctx.stroke();
 
     for (const band of res.photometry) {
+      if (band.is_observed === false) continue;
       if (band.lambda_eff_um < 0.12 || band.lambda_eff_um > 25.0) continue;
       const px = xOf(band.lambda_eff_um);
       const py = yResOf(band.residual_sigma);
@@ -1177,6 +1239,13 @@ export class ProspectorToolkitModal {
   }
 
   public dispose(): void {
+    if (this.runTimer !== null) {
+      window.clearTimeout(this.runTimer);
+      this.runTimer = null;
+    }
+    this.runRequestGen += 1;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
     this.unsubTheme?.();
     this.unsubTheme = null;
     this.resizeObserver?.disconnect();
