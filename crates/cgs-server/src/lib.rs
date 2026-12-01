@@ -1044,6 +1044,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/ppxf/status",
             get(ppxf_toolkit_status_handler),
         )
+        // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
+        .route("/api/toolkits/prospector/run", post(prospector_run_handler))
+        .route(
+            "/api/toolkits/prospector/bridge",
+            get(prospector_bridge_handler),
+        )
         // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
         .route(
             "/api/toolkits/trident-yt/status",
@@ -1253,6 +1259,67 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// Run the Prospector Dual-Engine SED Studio (Johnson et al. 2021).
+///
+/// Accepts a JSON payload matching [`cgs_core::ProspectorRunRequest`]. If `preset` is
+/// supplied, preset defaults are seeded first and any explicitly supplied JSON keys override them.
+async fn prospector_run_handler(
+    axum::Json(raw_payload): axum::Json<serde_json::Value>,
+) -> Result<
+    axum::Json<cgs_core::ProspectorRunResponse>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+        serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
+            .unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::to_value(cgs_core::ProspectorRunRequest::default())
+            .unwrap_or_else(|_| serde_json::json!({}))
+    };
+
+    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+        for (k, v) in override_map {
+            if !v.is_null() {
+                base_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    let req: cgs_core::ProspectorRunRequest = serde_json::from_value(base).map_err(|err| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid Prospector request: {err}") })),
+        )
+    })?;
+
+    let resp = tokio::task::spawn_blocking(move || cgs_core::run_prospector_studio(&req))
+        .await
+        .map_err(|err| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("Prospector task failed: {err}") })),
+            )
+        })?;
+
+    Ok(axum::Json(resp))
+}
+
+/// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.
+async fn prospector_bridge_handler() -> Result<
+    axum::Json<cgs_core::ProspectorBridgeStatus>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let status = tokio::task::spawn_blocking(cgs_core::detect_prospector_bridge)
+        .await
+        .map_err(|err| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
+            )
+        })?;
+    Ok(axum::Json(status))
 }
 
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).

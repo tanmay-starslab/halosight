@@ -959,6 +959,7 @@ function bootstrap(): void {
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
+  let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1436,6 +1437,12 @@ function bootstrap(): void {
     'ppxfToolkit',
     () => import('./components/PpxfToolkitModal'),
     (m) => new m.PpxfToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const prospectorToolkitModal = createLazyModal(
+    'prospectorToolkit',
+    () => import('./components/ProspectorToolkitModal'),
+    (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2425,6 +2432,10 @@ function bootstrap(): void {
       case 'ppxf':
       case 'ppxf-toolkit':
         openPpxfToolkit({ preset: presetId ?? undefined });
+        return true;
+      case 'prospector':
+      case 'prospector-toolkit':
+        openProspectorToolkit({ preset: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3577,6 +3588,10 @@ function bootstrap(): void {
     void ppxfToolkitModal.open(opts);
   };
 
+  openProspectorToolkit = (opts?: { popout?: boolean; preset?: string | null }) => {
+    void prospectorToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4554,6 +4569,7 @@ function bootstrap(): void {
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
+    onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

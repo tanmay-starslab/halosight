@@ -6368,6 +6368,90 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_prospector_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-prospector");
+        let app = build_router(state);
+
+        // 1. Run with continuity SFH preset + explicit override
+        let payload = serde_json::json!({
+            "preset": "dusty_agn_host",
+            "dust2": 1.25,
+            "fagn": 0.30
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::ProspectorRunResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.toolkit_id, "prospector");
+        assert_eq!(parsed.photometry.len(), 18);
+        assert_eq!(parsed.sfh_bins.len(), 5);
+        assert_eq!(parsed.posterior.len(), 5);
+        assert!(parsed.sed.len() > 200);
+        assert!(parsed.run_prospector_py.contains("CSPSpecBasis"));
+        assert!(parsed.run_prospector_py.contains("dynesty"));
+        assert!(parsed.bibtex.contains("Johnson2021ApJS..254...22J"));
+        assert!((parsed.config.dust2 - 1.25).abs() < 1e-6);
+
+        // 2. Run with delayed_tau SFH
+        let payload_tau = serde_json::json!({
+            "sfh_model": "delayed_tau",
+            "redshift": 0.25,
+            "log_mass": 10.6,
+            "tage_gyr": 6.0,
+            "tau_gyr": 1.5
+        });
+        let resp_tau = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload_tau.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tau.status(), StatusCode::OK);
+        let bytes_tau = resp_tau.into_body().collect().await.unwrap().to_bytes();
+        let parsed_tau: cgs_core::ProspectorRunResponse =
+            serde_json::from_slice(&bytes_tau).unwrap();
+        assert_eq!(parsed_tau.sfh_model, cgs_core::ProspectorSfhModel::DelayedTau);
+        assert!(parsed_tau
+            .run_prospector_py
+            .contains("TemplateLibrary[\"parametric_sfh\"]"));
+
+        // 3. Check local external-engine bridge detection endpoint
+        let resp_bridge = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/prospector/bridge")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bridge.status(), StatusCode::OK);
+        let bytes_bridge = resp_bridge.into_body().collect().await.unwrap().to_bytes();
+        let parsed_bridge: cgs_core::ProspectorBridgeStatus =
+            serde_json::from_slice(&bytes_bridge).unwrap();
+        assert_eq!(parsed_bridge.toolkit_id, "prospector");
+        assert!(!parsed_bridge.active_mode.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_cloudy_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
         let app = build_router(state);

@@ -84,6 +84,7 @@ pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
 pub mod projections;
+pub mod prospector_toolkit;
 pub mod proto_disk;
 pub mod radio;
 pub mod raycast;
@@ -690,6 +691,14 @@ pub use reionization::{
     ReionizationHistoryPoint, ReionizationPreset, ReionizationPresetSpec, ReionizationRequest,
     ReionizationResult, UvlfCurvePoint, UvlfModelKind, UvlfObsPoint, UvlfRedshiftSlice,
     XhiObsConstraint, PLANCK18_TAU_E, PLANCK18_TAU_E_ERR,
+};
+pub use prospector_toolkit::{
+    compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
+    prospector_age_of_universe_gyr, prospector_luminosity_distance_mpc, run_prospector_studio,
+    ObservedPhotometryPoint, ProspectorBridgeStatus, ProspectorDerivedProperties,
+    ProspectorPhotometryBand, ProspectorPosteriorParam, ProspectorRunRequest,
+    ProspectorRunResponse, ProspectorSedPoint, ProspectorSfhBin, ProspectorSfhModel,
+    PROSPECTOR_BIBTEX,
 };
 pub use proto_disk::{
     convolve_gaussian_2d, dust_radial_drift_ms, format_proto_disk_apj_latex,
