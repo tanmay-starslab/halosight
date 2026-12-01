@@ -1805,6 +1805,38 @@ pub(crate) fn logical_mpb_path(sim: &str, snap: u32, subhalo_id: u64) -> String 
     format!("tng/{sim}/snap_{snap:03}/subhalo_{subhalo_id}/mpb.hdf5")
 }
 
+/// Resolve a logical TNG cutout identifier (`tng/<sim>/snap_<snap>/subhalo_<id>/cutout.hdf5`,
+/// or `sub_<id>`) back to its validated on-disk path under `cache_root`.
+pub(crate) fn resolve_logical_tng_cutout_path(
+    cache_root: &Path,
+    logical_path: &str,
+) -> Option<PathBuf> {
+    let trimmed = logical_path.trim().trim_start_matches("./");
+    let mut parts = trimmed.split('/');
+    let prefix = parts.next()?;
+    let sim = parts.next()?;
+    let snap_seg = parts.next()?;
+    let sub_seg = parts.next()?;
+    let filename = parts.next()?;
+    if parts.next().is_some() || prefix != "tng" || filename != "cutout.hdf5" {
+        return None;
+    }
+    let sim_info = validate_sim(sim).ok()?;
+    let snap_str = snap_seg.strip_prefix("snap_")?;
+    if snap_str.is_empty() || !snap_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let snap = validate_snap(snap_str.parse::<u32>().ok()?).ok()?;
+    let sub_str = sub_seg
+        .strip_prefix("subhalo_")
+        .or_else(|| sub_seg.strip_prefix("sub_"))?;
+    if sub_str.is_empty() || !sub_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let subhalo_id = validate_subhalo_id(sub_str.parse::<u64>().ok()?).ok()?;
+    Some(subhalo_cache_dir(cache_root, sim_info.name, snap, subhalo_id).join("cutout.hdf5"))
+}
+
 enum UpstreamFailure {
     AuthError {
         status: StatusCode,
@@ -7056,6 +7088,40 @@ mod tests {
         let root_str = cache_dir.to_string_lossy();
         assert!(!entry.path.contains(root_str.as_ref()));
         assert!(!entry.mpb_path.as_deref().unwrap().contains(root_str.as_ref()));
+
+        // Logical cutout identifiers round-trip cleanly back to the real SSD cache file
+        // while rejecting traversal, unknown simulations, or non-cutout targets.
+        let resolved = resolve_logical_tng_cutout_path(&cache_dir, &entry.path)
+            .expect("logical cutout path must resolve against cache_root");
+        assert_eq!(resolved, sub_dir.join("cutout.hdf5"));
+        assert!(resolved.is_file());
+        assert_eq!(
+            resolve_logical_tng_cutout_path(
+                &cache_dir,
+                "tng/TNG50-1/snap_99/sub_488530/cutout.hdf5"
+            ),
+            Some(sub_dir.join("cutout.hdf5"))
+        );
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/../etc/snap_099/subhalo_488530/cutout.hdf5"
+        )
+        .is_none());
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/TNG50-1/snap_099/subhalo_488530/mpb.hdf5"
+        )
+        .is_none());
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/UNKNOWN-SIM/snap_099/subhalo_488530/cutout.hdf5"
+        )
+        .is_none());
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/TNG50-1/snap_999/subhalo_488530/cutout.hdf5"
+        )
+        .is_none());
 
         // TngApiConfig Debug output shows shared client and redacts server_api_key.
         let cfg = TngApiConfig {
