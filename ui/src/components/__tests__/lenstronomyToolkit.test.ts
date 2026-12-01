@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   LENSTRONOMY_PRESETS,
+  buildLenstronomyRunPayload,
   fmtDelayDays,
   fmtFinite,
   fmtMassSci,
@@ -33,7 +34,20 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
       assert.ok(Number.isFinite(p.h0KmsMpc) && p.h0KmsMpc >= 50 && p.h0KmsMpc <= 90);
       assert.ok(Number.isFinite(p.thetaE) && p.thetaE > 0.2);
       assert.ok(Number.isFinite(p.axisRatioQ) && p.axisRatioQ >= 0.25 && p.axisRatioQ <= 1.0);
+      assert.ok(Number.isFinite(p.omegaM) && p.omegaM > 0.05 && p.omegaM < 1.0);
+      assert.ok(Number.isFinite(p.subhaloC200) && p.subhaloC200 > 1.0);
+      assert.ok(Number.isFinite(p.sourceAxisRatio) && p.sourceAxisRatio > 0.1 && p.sourceAxisRatio <= 1.0);
+      assert.ok(Number.isFinite(p.sourcePaDeg));
+      assert.ok(Number.isFinite(p.fovHalfArcsec) && p.fovHalfArcsec > 1.0);
     }
+
+    assert.equal(LENSTRONOMY_PRESETS.he0435_cross.fovHalfArcsec, 2.8);
+    assert.equal(LENSTRONOMY_PRESETS.he0435_cross.sourceAxisRatio, 0.85);
+    assert.equal(LENSTRONOMY_PRESETS.slacs_einstein_ring.omegaM, 0.315);
+    assert.equal(LENSTRONOMY_PRESETS.slacs_einstein_ring.fovHalfArcsec, 3.2);
+    assert.equal(LENSTRONOMY_PRESETS.slacs_einstein_ring.subhaloC200, 16.0);
+    assert.equal(LENSTRONOMY_PRESETS.wfi2033_subhalo.sourcePaDeg, -15.0);
+    assert.equal(LENSTRONOMY_PRESETS.b1608_double.sourceAxisRatio, 0.70);
 
     assert.equal(normalizeLenstronomyPresetId('rxj1131'), 'rxj1131_quad');
     assert.equal(normalizeLenstronomyPresetId('einstein_cross'), 'he0435_cross');
@@ -73,8 +87,43 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     assert.match(modalSrc, /this\.runAbort\?\.abort\(\)/);
     assert.match(modalSrc, /this\.statusAbort\?\.abort\(\)/);
     assert.match(modalSrc, /this\.params\.preset = null/);
+    assert.match(modalSrc, /this\.el\.className = 'modal-backdrop lenstronomy-backdrop'/);
+    assert.ok(!modalSrc.includes('studio-modal-backdrop'), 'Must use .modal-backdrop defined in studio.css');
+    assert.match(modalSrc, /isOpen\(\): boolean/);
+    assert.match(modalSrc, /this\.el\.classList\.add\('open'\)/);
+    assert.match(modalSrc, /this\.el\.classList\.remove\('open'\)/);
     assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
     assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
+  });
+
+  it('preserves hidden preset fields in POST payload when transitioning to custom edit', () => {
+    const editedHe0435 = {
+      ...LENSTRONOMY_PRESETS.he0435_cross,
+      thetaE: 1.3,
+      preset: null,
+    };
+    const hePayload = buildLenstronomyRunPayload(editedHe0435, 64);
+    assert.equal(hePayload.preset, null);
+    assert.equal(hePayload.theta_e_arcsec, 1.3);
+    assert.equal(hePayload.omega_m, 0.30);
+    assert.equal(hePayload.subhalo_c200, 20.0);
+    assert.equal(hePayload.source_axis_ratio, 0.85);
+    assert.equal(hePayload.source_pa_deg, 0.0);
+    assert.equal(hePayload.fov_half_arcsec, 2.8);
+
+    const editedSlacs = {
+      ...LENSTRONOMY_PRESETS.slacs_einstein_ring,
+      axisRatioQ: 0.9,
+      preset: null,
+    };
+    const slacsPayload = buildLenstronomyRunPayload(editedSlacs, 48);
+    assert.equal(slacsPayload.preset, null);
+    assert.equal(slacsPayload.omega_m, 0.315);
+    assert.equal(slacsPayload.subhalo_c200, 16.0);
+    assert.equal(slacsPayload.source_axis_ratio, 0.80);
+    assert.equal(slacsPayload.source_pa_deg, 35.0);
+    assert.equal(slacsPayload.fov_half_arcsec, 3.2);
+    assert.equal(slacsPayload.grid_size, 48);
   });
 
   it('is registered cleanly in LABS_HUB_CATALOG, toolkitRegistry, and main.ts deep links', () => {

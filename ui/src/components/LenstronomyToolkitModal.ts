@@ -123,6 +123,7 @@ export interface LenstronomyParams {
   zLens: number;
   zSource: number;
   h0KmsMpc: number;
+  omegaM: number;
   thetaE: number;
   axisRatioQ: number;
   lensPaDeg: number;
@@ -130,12 +131,16 @@ export interface LenstronomyParams {
   gammaExtPaDeg: number;
   subhaloEnabled: boolean;
   subhaloLog10M200: number;
+  subhaloC200: number;
   subhaloX: number;
   subhaloY: number;
   sourceX: number;
   sourceY: number;
   sourceReff: number;
   sourceSersicN: number;
+  sourceAxisRatio: number;
+  sourcePaDeg: number;
+  fovHalfArcsec: number;
 }
 
 export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams> = {
@@ -144,6 +149,7 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
     zLens: 0.295,
     zSource: 0.654,
     h0KmsMpc: 73.3,
+    omegaM: 0.30,
     thetaE: 1.63,
     axisRatioQ: 0.78,
     lensPaDeg: -32,
@@ -151,18 +157,23 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
     gammaExtPaDeg: 24,
     subhaloEnabled: false,
     subhaloLog10M200: 9.2,
+    subhaloC200: 18.0,
     subhaloX: 1.15,
     subhaloY: 0.75,
     sourceX: 0.14,
     sourceY: -0.06,
     sourceReff: 0.22,
     sourceSersicN: 1.5,
+    sourceAxisRatio: 0.75,
+    sourcePaDeg: 20.0,
+    fovHalfArcsec: 3.6,
   },
   he0435_cross: {
     preset: 'he0435_cross',
     zLens: 0.454,
     zSource: 1.693,
     h0KmsMpc: 71.7,
+    omegaM: 0.30,
     thetaE: 1.22,
     axisRatioQ: 0.85,
     lensPaDeg: -12,
@@ -170,18 +181,23 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
     gammaExtPaDeg: 38,
     subhaloEnabled: false,
     subhaloLog10M200: 8.8,
+    subhaloC200: 20.0,
     subhaloX: -0.95,
     subhaloY: 0.65,
     sourceX: 0.03,
     sourceY: 0.02,
     sourceReff: 0.16,
     sourceSersicN: 2.0,
+    sourceAxisRatio: 0.85,
+    sourcePaDeg: 0.0,
+    fovHalfArcsec: 2.8,
   },
   slacs_einstein_ring: {
     preset: 'slacs_einstein_ring',
     zLens: 0.222,
     zSource: 0.609,
     h0KmsMpc: 67.4,
+    omegaM: 0.315,
     thetaE: 1.4,
     axisRatioQ: 0.92,
     lensPaDeg: 15,
@@ -189,18 +205,23 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
     gammaExtPaDeg: -40,
     subhaloEnabled: false,
     subhaloLog10M200: 9.0,
+    subhaloC200: 16.0,
     subhaloX: 1.25,
     subhaloY: 0.4,
     sourceX: 0.015,
     sourceY: 0.01,
     sourceReff: 0.28,
     sourceSersicN: 1.2,
+    sourceAxisRatio: 0.80,
+    sourcePaDeg: 35.0,
+    fovHalfArcsec: 3.2,
   },
   wfi2033_subhalo: {
     preset: 'wfi2033_subhalo',
     zLens: 0.658,
     zSource: 1.662,
     h0KmsMpc: 71.6,
+    omegaM: 0.30,
     thetaE: 1.12,
     axisRatioQ: 0.8,
     lensPaDeg: 28,
@@ -208,18 +229,23 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
     gammaExtPaDeg: -18,
     subhaloEnabled: true,
     subhaloLog10M200: 9.7,
+    subhaloC200: 18.0,
     subhaloX: 0.95,
     subhaloY: 0.45,
     sourceX: 0.09,
     sourceY: 0.04,
     sourceReff: 0.18,
     sourceSersicN: 1.8,
+    sourceAxisRatio: 0.78,
+    sourcePaDeg: -15.0,
+    fovHalfArcsec: 2.8,
   },
   b1608_double: {
     preset: 'b1608_double',
     zLens: 0.63,
     zSource: 1.394,
     h0KmsMpc: 71.0,
+    omegaM: 0.30,
     thetaE: 1.05,
     axisRatioQ: 0.74,
     lensPaDeg: 50,
@@ -227,14 +253,46 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
     gammaExtPaDeg: -25,
     subhaloEnabled: false,
     subhaloLog10M200: 9.0,
+    subhaloC200: 18.0,
     subhaloX: -0.8,
     subhaloY: -0.6,
     sourceX: 0.36,
     sourceY: 0.18,
     sourceReff: 0.2,
     sourceSersicN: 1.5,
+    sourceAxisRatio: 0.70,
+    sourcePaDeg: 10.0,
+    fovHalfArcsec: 2.8,
   },
 };
+
+export function buildLenstronomyRunPayload(params: LenstronomyParams, gridSize = 64) {
+  return {
+    preset: params.preset,
+    z_lens: params.zLens,
+    z_source: Math.max(params.zSource, params.zLens + 0.06),
+    h0_kms_mpc: params.h0KmsMpc,
+    omega_m: params.omegaM,
+    theta_e_arcsec: params.thetaE,
+    axis_ratio_q: params.axisRatioQ,
+    lens_pa_deg: params.lensPaDeg,
+    gamma_ext: params.gammaExt,
+    gamma_ext_pa_deg: params.gammaExtPaDeg,
+    subhalo_enabled: params.subhaloEnabled,
+    subhalo_log10_m200: params.subhaloLog10M200,
+    subhalo_c200: params.subhaloC200,
+    subhalo_x_arcsec: params.subhaloX,
+    subhalo_y_arcsec: params.subhaloY,
+    source_x_arcsec: params.sourceX,
+    source_y_arcsec: params.sourceY,
+    source_r_eff_arcsec: params.sourceReff,
+    source_sersic_n: params.sourceSersicN,
+    source_axis_ratio: params.sourceAxisRatio,
+    source_pa_deg: params.sourcePaDeg,
+    fov_half_arcsec: params.fovHalfArcsec,
+    grid_size: gridSize,
+  };
+}
 
 export function normalizeLenstronomyPresetId(raw: string | null | undefined): LenstronomyPresetId | null {
   if (!raw) return null;
@@ -351,7 +409,7 @@ export class LenstronomyToolkitModal {
   constructor(opts: LenstronomyToolkitModalOptions = {}) {
     this.opts = opts;
     this.el = document.createElement('div');
-    this.el.className = 'studio-modal-backdrop lenstronomy-backdrop';
+    this.el.className = 'modal-backdrop lenstronomy-backdrop';
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
 
@@ -772,6 +830,10 @@ export class LenstronomyToolkitModal {
     setVal('subhaloLog10M200', fmtFinite(this.params.subhaloLog10M200, 2));
   }
 
+  isOpen(): boolean {
+    return this.openFlag;
+  }
+
   open(opts?: LenstronomyOpenOptions): void {
     const requestedPreset = normalizeLenstronomyPresetId(opts?.presetId);
     if (requestedPreset) {
@@ -780,6 +842,7 @@ export class LenstronomyToolkitModal {
     this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.hidden = false;
+    this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('resize', this.onResizeBound);
@@ -798,15 +861,16 @@ export class LenstronomyToolkitModal {
     this.scheduleSolve(0);
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.hidden = true;
+    this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     this.cancelPendingWork();
     window.removeEventListener('keydown', this.onKeyDownBound);
     window.removeEventListener('resize', this.onResizeBound);
-    uisfx.play('popover-close');
+    if (!opts?.silent) uisfx.play('popover-close');
     if (this.previousFocus && document.contains(this.previousFocus)) {
       this.previousFocus.focus();
     }
@@ -874,26 +938,7 @@ export class LenstronomyToolkitModal {
     this.runAbort = controller;
     this.statusEl.textContent = 'Solving lens equation...';
 
-    const payload = {
-      preset: this.params.preset,
-      z_lens: this.params.zLens,
-      z_source: Math.max(this.params.zSource, this.params.zLens + 0.06),
-      h0_kms_mpc: this.params.h0KmsMpc,
-      theta_e_arcsec: this.params.thetaE,
-      axis_ratio_q: this.params.axisRatioQ,
-      lens_pa_deg: this.params.lensPaDeg,
-      gamma_ext: this.params.gammaExt,
-      gamma_ext_pa_deg: this.params.gammaExtPaDeg,
-      subhalo_enabled: this.params.subhaloEnabled,
-      subhalo_log10_m200: this.params.subhaloLog10M200,
-      subhalo_x_arcsec: this.params.subhaloX,
-      subhalo_y_arcsec: this.params.subhaloY,
-      source_x_arcsec: this.params.sourceX,
-      source_y_arcsec: this.params.sourceY,
-      source_r_eff_arcsec: this.params.sourceReff,
-      source_sersic_n: this.params.sourceSersicN,
-      grid_size: 64,
-    };
+    const payload = buildLenstronomyRunPayload(this.params, 64);
 
     try {
       const res = await fetch(`${API_BASE}/api/toolkits/lenstronomy/run`, {

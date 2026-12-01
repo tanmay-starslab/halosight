@@ -324,4 +324,53 @@ mod tests {
         assert!(!raw.contains("/home/"));
         assert!(!raw.contains("sys.executable"));
     }
+
+    #[tokio::test]
+    async fn lenstronomy_run_endpoint_preserves_hidden_preset_fields_on_custom_edit() {
+        let app = test_router();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/lenstronomy/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": null,
+                            "z_lens": 0.222,
+                            "z_source": 0.609,
+                            "h0_kms_mpc": 67.4,
+                            "omega_m": 0.315,
+                            "theta_e_arcsec": 1.45,
+                            "axis_ratio_q": 0.92,
+                            "lens_pa_deg": 15.0,
+                            "gamma_ext": 0.025,
+                            "gamma_ext_pa_deg": -40.0,
+                            "subhalo_enabled": false,
+                            "subhalo_log10_m200": 9.0,
+                            "subhalo_c200": 16.0,
+                            "subhalo_x_arcsec": 1.25,
+                            "subhalo_y_arcsec": 0.40,
+                            "source_x_arcsec": 0.015,
+                            "source_y_arcsec": 0.010,
+                            "source_r_eff_arcsec": 0.28,
+                            "source_sersic_n": 1.2,
+                            "source_axis_ratio": 0.80,
+                            "source_pa_deg": 35.0,
+                            "fov_half_arcsec": 3.2,
+                            "grid_size": 36
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["preset_id"].is_null());
+        assert!((json["cosmology"]["omega_m"].as_f64().unwrap() - 0.315).abs() < 1e-6);
+        assert!((json["fov_half_arcsec"].as_f64().unwrap() - 3.2).abs() < 1e-6);
+    }
 }
