@@ -15,6 +15,7 @@
 //!   with 16/50/84th percentile posteriors, reduced $\chi^2$, best-fit SED + residuals,
 //!   and CSV / ApJ LaTeX `deluxetable*` export.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -1318,6 +1319,162 @@ fn theta_to_params(theta: &[f64; 6], include_agn: bool) -> SedModelParams {
     }
 }
 
+/// Precomputed invariant quantities for a single 3-point quadrature node of a filter passband.
+#[derive(Debug, Clone, Copy)]
+struct PrecomputedBandNode {
+    weight: f64,
+    lam_rest: f64,
+    a_ratio_old: f64,
+    a_ratio_young: f64,
+    dust_reem_nu: f64,
+    agn_nu: f64,
+    geom: f64,
+}
+
+/// Precomputed per-band table holding all redshift/dust-law/IGM/filter invariants across MCMC.
+#[derive(Debug, Clone)]
+struct PrecomputedBand {
+    flux_obs_ujy: f64,
+    flux_err_ujy: f64,
+    nodes: [PrecomputedBandNode; 3],
+}
+
+fn precompute_bands(
+    bands: &[ResolvedBand],
+    redshift: f64,
+    dust_law: DustLaw,
+    apply_igm: bool,
+    dl_cm: f64,
+) -> Vec<PrecomputedBand> {
+    let zp1 = 1.0 + redshift.max(0.0);
+    let t_dust_k = (26.0 + 4.0 * redshift.min(5.0)).clamp(24.0, 50.0);
+    let inv_area = 1.0 / (4.0 * PI * dl_cm * dl_cm * UJY_TO_CGS);
+
+    bands
+        .iter()
+        .map(|b| {
+            let hw = (0.32 * b.width_um).min(0.45 * b.lambda_eff_um);
+            let raw_nodes = [
+                (b.lambda_eff_um - hw, 0.25),
+                (b.lambda_eff_um, 0.50),
+                (b.lambda_eff_um + hw, 0.25),
+            ];
+            let mut nodes = [PrecomputedBandNode {
+                weight: 0.0,
+                lam_rest: 0.0,
+                a_ratio_old: 0.0,
+                a_ratio_young: 0.0,
+                dust_reem_nu: 0.0,
+                agn_nu: 0.0,
+                geom: 0.0,
+            }; 3];
+            for (idx, &(lam, w)) in raw_nodes.iter().enumerate() {
+                let lam_obs = lam.max(0.05);
+                let lam_rest = lam_obs / zp1;
+                let a_ratio_old = dust_attenuation_ratio(lam_rest, dust_law, false);
+                let a_ratio_young = dust_attenuation_ratio(lam_rest, dust_law, true);
+                let dust_reem_nu = dust_reemission_nu(lam_rest, t_dust_k);
+                let agn_nu = agn_torus_nu(lam_rest);
+                let igm_t = if apply_igm {
+                    madau1995_igm_transmission(lam_obs, redshift)
+                } else {
+                    1.0
+                };
+                let geom = (zp1 * igm_t) * inv_area;
+                nodes[idx] = PrecomputedBandNode {
+                    weight: w,
+                    lam_rest,
+                    a_ratio_old,
+                    a_ratio_young,
+                    dust_reem_nu,
+                    agn_nu,
+                    geom,
+                };
+            }
+            PrecomputedBand {
+                flux_obs_ujy: b.flux_obs_ujy,
+                flux_err_ujy: b.flux_err_ujy,
+                nodes,
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn predict_band_flux_precomputed(
+    band: &PrecomputedBand,
+    params: &SedModelParams,
+    quad: &SfhQuadrature,
+) -> f64 {
+    let a_v = params.a_v.max(0.0);
+    let f_abs = (1.0 - (-0.75 * a_v).exp()).clamp(0.0, 0.96);
+    let l_dust_bol = quad.total_bol_lum_cgs * f_abs;
+    let f_agn = params.f_agn.clamp(0.0, 0.9);
+    let has_agn = f_agn > 1.0e-6;
+    let l_agn_bol = if has_agn {
+        (f_agn / (1.0 - f_agn).max(0.1)) * quad.total_bol_lum_cgs * 0.35
+    } else {
+        0.0
+    };
+
+    let mut flux = 0.0;
+    for node in &band.nodes {
+        let atten_old = 10.0_f64.powf(-0.4 * a_v * node.a_ratio_old);
+        let atten_young = 10.0_f64.powf(-0.4 * a_v * node.a_ratio_young);
+
+        let mut l_nu_stellar = 0.0;
+        for i in 0..10 {
+            let t_ssp = quad.ssp_ages[i];
+            let atten = if t_ssp <= 0.01 { atten_young } else { atten_old };
+            l_nu_stellar += quad.mass_weights[i]
+                * ssp_luminosity_nu_per_msun(node.lam_rest, t_ssp, params.log_z_zsun)
+                * atten;
+        }
+        let l_nu_dust = l_dust_bol * node.dust_reem_nu;
+        let l_nu_agn = if has_agn {
+            l_agn_bol * node.agn_nu
+        } else {
+            0.0
+        };
+        flux += node.weight
+            * (l_nu_stellar * node.geom + l_nu_dust * node.geom + l_nu_agn * node.geom);
+    }
+    flux
+}
+
+fn log_likelihood_theta_precomputed(
+    theta: &[f64; 6],
+    bands: &[PrecomputedBand],
+    include_agn: bool,
+) -> (f64, f64) {
+    let params = theta_to_params(theta, include_agn);
+    let quad = build_sfh_quadrature(
+        params.log_mstar,
+        params.age_gyr,
+        params.tau_gyr,
+        params.log_z_zsun,
+    );
+    let mut chi2 = 0.0;
+    for b in bands {
+        let f_mod = predict_band_flux_precomputed(b, &params, &quad);
+        if !f_mod.is_finite() {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let r = (b.flux_obs_ujy - f_mod) / b.flux_err_ujy;
+        let r2 = r * r;
+        if !r2.is_finite() {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        chi2 += r2;
+    }
+    let ll = -0.5 * chi2;
+    if !ll.is_finite() || !chi2.is_finite() {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    (ll, chi2)
+}
+
+#[cfg(test)]
 fn log_likelihood_theta(
     theta: &[f64; 6],
     bands: &[ResolvedBand],
@@ -1360,13 +1517,9 @@ fn log_likelihood_theta(
 
 /// Fast coarse search + coordinate refinement to find a strong MAP starting point.
 fn find_map_seed(
-    bands: &[ResolvedBand],
+    bands: &[PrecomputedBand],
     bounds: &InternalBounds,
-    redshift: f64,
-    dust_law: DustLaw,
     include_agn: bool,
-    apply_igm: bool,
-    dl_cm: f64,
 ) -> [f64; 6] {
     let mut best_theta = [0.0_f64; 6];
     for d in 0..bounds.dim {
@@ -1413,16 +1566,7 @@ fn find_map_seed(
                         let mut num = 0.0;
                         let mut den = 0.0;
                         for b in bands {
-                            let f_ref = predict_band_flux_ujy(
-                                b.lambda_eff_um,
-                                b.width_um,
-                                redshift,
-                                &ref_params,
-                                dust_law,
-                                apply_igm,
-                                dl_cm,
-                                &quad,
-                            );
+                            let f_ref = predict_band_flux_precomputed(b, &ref_params, &quad);
                             let inv_var = 1.0 / (b.flux_err_ujy * b.flux_err_ujy);
                             num += b.flux_obs_ujy * f_ref * inv_var;
                             den += f_ref * f_ref * inv_var;
@@ -1433,15 +1577,7 @@ fn find_map_seed(
                         let scale = (num / den).clamp(1.0e-4, 1.0e4);
                         let lm = (10.0 + scale.log10()).clamp(bounds.lo[0], bounds.hi[0]);
                         let cand = [lm, age, lt, lz, av, fa];
-                        let (ll, _) = log_likelihood_theta(
-                            &cand,
-                            bands,
-                            redshift,
-                            dust_law,
-                            include_agn,
-                            apply_igm,
-                            dl_cm,
-                        );
+                        let (ll, _) = log_likelihood_theta_precomputed(&cand, bands, include_agn);
                         if ll.is_finite() && ll > best_ll {
                             best_ll = ll;
                             best_theta = cand;
@@ -1461,15 +1597,7 @@ fn find_map_seed(
             for &dir in &[-1.0_f64, 1.0_f64] {
                 let mut cand = best_theta;
                 cand[d] = (cand[d] + dir * s).clamp(bounds.lo[d], bounds.hi[d]);
-                let (ll, _) = log_likelihood_theta(
-                    &cand,
-                    bands,
-                    redshift,
-                    dust_law,
-                    include_agn,
-                    apply_igm,
-                    dl_cm,
-                );
+                let (ll, _) = log_likelihood_theta_precomputed(&cand, bands, include_agn);
                 if ll.is_finite() && ll > best_ll {
                     best_ll = ll;
                     best_theta = cand;
@@ -1694,22 +1822,16 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
     let keep_steps = n_steps.saturating_sub(burn_steps).max(1);
 
     let mut rng = SplitMix64::new(req.seed);
+    let precomp_bands = precompute_bands(&bands, redshift, req.dust_law, req.apply_igm, dl_cm);
 
     // 1. Fast MAP initialization
-    let map_seed = find_map_seed(
-        &bands,
-        &bounds,
-        redshift,
-        req.dust_law,
-        req.include_agn,
-        req.apply_igm,
-        dl_cm,
-    );
+    let map_seed = find_map_seed(&precomp_bands, &bounds, req.include_agn);
 
     // 2. Initialize walkers in a compact ball around MAP
     let init_sigma: [f64; 6] = [0.08, 0.12, 0.12, 0.12, 0.08, 0.04];
     let mut walkers = vec![[0.0_f64; 6]; n_walkers];
     let mut log_probs = vec![f64::NEG_INFINITY; n_walkers];
+    let mut chi2s = vec![f64::INFINITY; n_walkers];
     let mut best_ll = f64::NEG_INFINITY;
     let mut best_chi2 = f64::INFINITY;
     let mut best_theta = map_seed;
@@ -1722,17 +1844,10 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
                 th[d] = (map_seed[d] + s * rng.normal()).clamp(bounds.lo[d], bounds.hi[d]);
             }
         }
-        let (ll, chi2) = log_likelihood_theta(
-            &th,
-            &bands,
-            redshift,
-            req.dust_law,
-            req.include_agn,
-            req.apply_igm,
-            dl_cm,
-        );
+        let (ll, chi2) = log_likelihood_theta_precomputed(&th, &precomp_bands, req.include_agn);
         walkers[w] = th;
         log_probs[w] = ll;
+        chi2s[w] = chi2;
         if ll.is_finite() && ll > best_ll {
             best_ll = ll;
             best_chi2 = chi2;
@@ -1743,11 +1858,19 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
         return Err("Failed to evaluate a finite SED likelihood within the prior bounds.".to_string());
     }
 
-    // 3. Goodman & Weare (2010) stretch-move ensemble MCMC
+    // 3. Goodman & Weare (2010) stretch-move ensemble MCMC (parallelized red-black half-steps)
     const STRETCH_A: f64 = 2.0;
     let half = n_walkers / 2;
     let mut n_accept = 0usize;
     let mut n_total = 0usize;
+    let mut walker_rngs: Vec<SplitMix64> = (0..n_walkers)
+        .map(|w| {
+            SplitMix64::new(
+                req.seed
+                    .wrapping_add((w as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            )
+        })
+        .collect();
 
     // Per-walker post-burn-in chains for each tracked parameter
     let mut ch_log_mstar = vec![Vec::with_capacity(keep_steps); n_walkers];
@@ -1758,51 +1881,66 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
     let mut ch_tau_gyr = vec![Vec::with_capacity(keep_steps); n_walkers];
     let mut ch_f_agn = vec![Vec::with_capacity(keep_steps); n_walkers];
 
+    let include_agn = req.include_agn;
     for step in 0..n_steps {
         for sub in 0..2 {
-            let (active_start, active_end, comp_start) = if sub == 0 {
-                (0, half, half)
+            let (first_w, second_w) = walkers.split_at_mut(half);
+            let (first_lp, second_lp) = log_probs.split_at_mut(half);
+            let (first_c2, second_c2) = chi2s.split_at_mut(half);
+            let (first_rng, second_rng) = walker_rngs.split_at_mut(half);
+            let (active_w, comp_w, active_lp, active_c2, active_rng) = if sub == 0 {
+                (first_w, &*second_w, first_lp, first_c2, first_rng)
             } else {
-                (half, n_walkers, 0)
+                (second_w, &*first_w, second_lp, second_c2, second_rng)
             };
 
-            for k in active_start..active_end {
-                let partner = comp_start + ((rng.next_u64() as usize) % half);
-                // Draw z from g(z) ~ 1/sqrt(z) on [1/a, a]
-                let u = rng.uniform();
-                let z = ((STRETCH_A - 1.0) * u + 1.0).powi(2) / STRETCH_A;
+            let sub_accepts: usize = active_w
+                .par_iter_mut()
+                .zip(active_lp.par_iter_mut())
+                .zip(active_c2.par_iter_mut())
+                .zip(active_rng.par_iter_mut())
+                .map(|(((cur_w, cur_lp), cur_c2), wrng)| {
+                    let partner = (wrng.next_u64() as usize) % half;
+                    let partner_w = &comp_w[partner];
+                    // Draw z from g(z) ~ 1/sqrt(z) on [1/a, a]
+                    let u = wrng.uniform();
+                    let z = ((STRETCH_A - 1.0) * u + 1.0).powi(2) / STRETCH_A;
 
-                let mut prop = [0.0_f64; 6];
-                for d in 0..dim {
-                    prop[d] = walkers[partner][d] + z * (walkers[k][d] - walkers[partner][d]);
-                }
+                    let mut prop = [0.0_f64; 6];
+                    for d in 0..dim {
+                        prop[d] = partner_w[d] + z * (cur_w[d] - partner_w[d]);
+                    }
 
-                n_total += 1;
-                if bounds.in_bounds(&prop) {
-                    let (ll_prop, chi2_prop) = log_likelihood_theta(
-                        &prop,
-                        &bands,
-                        redshift,
-                        req.dust_law,
-                        req.include_agn,
-                        req.apply_igm,
-                        dl_cm,
-                    );
-                    if ll_prop.is_finite() {
-                        let log_acc = ((dim - 1) as f64) * z.ln() + (ll_prop - log_probs[k]);
-                        if log_acc.is_finite()
-                            && (log_acc >= 0.0 || rng.uniform().max(1.0e-15).ln() < log_acc)
-                        {
-                            walkers[k] = prop;
-                            log_probs[k] = ll_prop;
-                            n_accept += 1;
-                            if ll_prop > best_ll {
-                                best_ll = ll_prop;
-                                best_chi2 = chi2_prop;
-                                best_theta = prop;
+                    if bounds.in_bounds(&prop) {
+                        let (ll_prop, chi2_prop) =
+                            log_likelihood_theta_precomputed(&prop, &precomp_bands, include_agn);
+                        if ll_prop.is_finite() {
+                            let log_acc = ((dim - 1) as f64) * z.ln() + (ll_prop - *cur_lp);
+                            if log_acc.is_finite()
+                                && (log_acc >= 0.0 || wrng.uniform().max(1.0e-15).ln() < log_acc)
+                            {
+                                *cur_w = prop;
+                                *cur_lp = ll_prop;
+                                *cur_c2 = chi2_prop;
+                                return 1usize;
                             }
                         }
                     }
+                    0usize
+                })
+                .sum();
+
+            n_total += half;
+            n_accept += sub_accepts;
+            for ((w, &lp), &c2) in active_w
+                .iter()
+                .zip(active_lp.iter())
+                .zip(active_c2.iter())
+            {
+                if lp > best_ll {
+                    best_ll = lp;
+                    best_chi2 = c2;
+                    best_theta = *w;
                 }
             }
         }
@@ -2464,5 +2602,62 @@ mod tests {
         );
         assert_eq!(ll, f64::NEG_INFINITY);
         assert_eq!(chi2, f64::INFINITY);
+    }
+
+    #[test]
+    fn test_precomputed_sed_likelihood_and_parallel_mcmc_parity() {
+        let presets = builtin_sed_presets();
+        let preset = &presets[0];
+        let bands = resolve_photometry(&preset.photometry).expect("valid preset photometry");
+        let dl_cm = luminosity_distance_mpc(preset.redshift) * MPC_TO_CM;
+
+        let test_thetas: [[f64; 6]; 3] = [
+            [10.35, 4.2, 0.1, -0.1, 0.45, 0.0],
+            [9.80, 1.1, -0.3, -0.5, 1.20, 0.18],
+            [11.05, 6.5, 0.4, 0.2, 0.15, 0.42],
+        ];
+        for dust_law in [DustLaw::Calzetti2000, DustLaw::Smc, DustLaw::CharlotFall2000] {
+            for apply_igm in [false, true] {
+                let precomp = precompute_bands(&bands, preset.redshift, dust_law, apply_igm, dl_cm);
+                for include_agn in [false, true] {
+                    for th in &test_thetas {
+                        let (ll_ref, c2_ref) = log_likelihood_theta(
+                            th,
+                            &bands,
+                            preset.redshift,
+                            dust_law,
+                            include_agn,
+                            apply_igm,
+                            dl_cm,
+                        );
+                        let (ll_fast, c2_fast) =
+                            log_likelihood_theta_precomputed(th, &precomp, include_agn);
+                        let rel_ll = (ll_fast - ll_ref).abs() / ll_ref.abs().max(1.0);
+                        let rel_c2 = (c2_fast - c2_ref).abs() / c2_ref.abs().max(1.0);
+                        assert!(
+                            rel_ll <= 1e-12 && rel_c2 <= 1e-12,
+                            "precomputed SED likelihood parity failed ({dust_law:?}, igm={apply_igm}, agn={include_agn}): ll={ll_fast} vs {ll_ref}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Parallel MCMC determinism check with identical seed
+        let req = SedFitterRequest {
+            preset_id: Some(preset.id.clone()),
+            n_walkers: 16,
+            n_steps: 120,
+            seed: 4242,
+            ..Default::default()
+        };
+        let res_a = run_sed_mcmc(&req).expect("MCMC run A");
+        let res_b = run_sed_mcmc(&req).expect("MCMC run B");
+        assert_eq!(res_a.acceptance_fraction, res_b.acceptance_fraction);
+        assert_eq!(res_a.reduced_chi2, res_b.reduced_chi2);
+        for (pa, pb) in res_a.posteriors.iter().zip(res_b.posteriors.iter()) {
+            assert_eq!(pa.p50, pb.p50);
+            assert_eq!(pa.map_value, pb.map_value);
+        }
     }
 }
