@@ -13660,7 +13660,7 @@ html[data-font-scale='120'] {
 [data-theme='light'] .settings-status-pill.is-on {
   background: rgba(21, 128, 61, 0.11);
   border-color: rgba(21, 128, 61, 0.38);
-  color: #15803d;
+  color: #166534;
 }
 
 .settings-status-pill.is-warn {
@@ -13673,6 +13673,20 @@ html[data-font-scale='120'] {
   background: var(--bg-surface-2);
   border-color: var(--border-strong);
   color: var(--text-muted);
+}
+
+.settings-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-detected-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .settings-preview-card {

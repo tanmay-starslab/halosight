@@ -830,6 +830,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(ai_workspace::automations_get_handler).post(ai_workspace::automations_post_handler),
         )
         .route("/api/ai/proxy", post(ai_workspace::proxy_post_handler))
+        .route(
+            "/api/ai/providers/detect",
+            get(ai_workspace::providers_detect_handler),
+        )
+        .route(
+            "/api/ai/oauth/openrouter/exchange",
+            post(ai_workspace::openrouter_pkce_exchange_handler),
+        )
         .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))

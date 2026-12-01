@@ -1,5 +1,13 @@
 import { escapeHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth';
+import {
+  AI_PROVIDER_DEFAULTS,
+  getAiSessionApiKey,
+  settingsStore,
+  type AiProviderId,
+  type StudioSettings,
+} from '../state/settingsStore';
 import { resolveFocusTrapTarget } from './LabsHubModal';
 
 export type AgentDashboardTab = 'tasks' | 'artifacts' | 'skills' | 'automations' | 'tools';
@@ -131,6 +139,10 @@ const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string }> = {
     model: 'gemini-2.5-pro',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
   },
+  openrouter: {
+    model: 'anthropic/claude-sonnet-4',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+  },
   ollama: {
     model: 'qwen2.5:14b',
     endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
@@ -140,6 +152,108 @@ const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string }> = {
     endpoint: 'http://127.0.0.1:8000/v1/chat/completions',
   },
 };
+
+export const ENV_KEY_PROVIDERS: ReadonlySet<string> = new Set([
+  'anthropic',
+  'openai',
+  'gemini',
+  'openrouter',
+]);
+
+export function hasDetectedEnvKeyForProvider(
+  detected: DetectedAiProviders | null,
+  provider: string,
+): boolean {
+  if (!detected) return false;
+  switch (provider) {
+    case 'anthropic':
+      return Boolean(detected.env_keys.anthropic);
+    case 'openai':
+      return Boolean(detected.env_keys.openai);
+    case 'gemini':
+      return Boolean(detected.env_keys.gemini);
+    case 'openrouter':
+      return Boolean(detected.env_keys.openrouter);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Convert a Settings base URL to a `/api/ai/proxy` `endpoint_url` override.
+ * Default provider base URLs return empty string so the server uses its canonical
+ * full endpoint path (e.g. `/v1/chat/completions`, `/v1/messages`, `:generateContent`).
+ */
+export function normalizeSettingsBaseUrlForProxy(provider: string, baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  const defaultBase =
+    AI_PROVIDER_DEFAULTS[provider as AiProviderId]?.baseUrl?.replace(/\/+$/, '') ?? '';
+  const normalized = trimmed.replace(/\/+$/, '');
+  if (defaultBase && normalized === defaultBase) {
+    return '';
+  }
+  if (
+    (provider === 'ollama' || provider === 'openai_compatible') &&
+    normalized.endsWith('/v1')
+  ) {
+    return `${normalized}/chat/completions`;
+  }
+  return trimmed;
+}
+
+export interface AiProxyRequestInput {
+  provider: string;
+  model: string;
+  endpointUrl?: string;
+  formApiKey?: string;
+  sessionApiKey?: string;
+  settingsProvider?: string;
+  useServerEnv?: boolean;
+  prompt: string;
+}
+
+export interface AiProxyRequestPayload {
+  provider: string;
+  model: string;
+  endpoint_url?: string;
+  api_key?: string;
+  use_server_env?: boolean;
+  messages: Array<{ role: 'user'; content: string }>;
+}
+
+/**
+ * Build the JSON payload for `POST /api/ai/proxy`, connecting Settings/OAuth session keys
+ * and user-selectable server environment authentication (`use_server_env`).
+ */
+export function buildAiProxyRequestPayload(input: AiProxyRequestInput): AiProxyRequestPayload {
+  const trimmedFormKey = input.formApiKey?.trim() ?? '';
+  const matchingSessionKey =
+    !input.settingsProvider || input.settingsProvider === input.provider
+      ? input.sessionApiKey?.trim() ?? ''
+      : '';
+  const supportsEnv = ENV_KEY_PROVIDERS.has(input.provider);
+
+  let resolvedApiKey: string | undefined;
+  let useServerEnv = false;
+  if (trimmedFormKey) {
+    resolvedApiKey = trimmedFormKey;
+  } else if (Boolean(input.useServerEnv) && supportsEnv) {
+    useServerEnv = true;
+  } else if (matchingSessionKey) {
+    resolvedApiKey = matchingSessionKey;
+  }
+
+  const trimmedEndpoint = input.endpointUrl?.trim() ?? '';
+  return {
+    provider: input.provider,
+    model: input.model.trim(),
+    ...(trimmedEndpoint ? { endpoint_url: trimmedEndpoint } : {}),
+    ...(resolvedApiKey ? { api_key: resolvedApiKey } : {}),
+    ...(useServerEnv ? { use_server_env: true } : {}),
+    messages: [{ role: 'user', content: input.prompt }],
+  };
+}
 
 export interface AiExecutionLogEntry {
   id: string;
@@ -261,11 +375,14 @@ export class AgentDashboardModal {
   private automations: AiAutomation[] = [];
   private manifest: AiToolsManifest | null = null;
 
-  // Session-only BYO-AI state (API key is never persisted to localStorage or logged)
+  // Session-only BYO-AI state (API key is never persisted to browser storage or logged)
   private provider = 'ollama';
   private model = PROVIDER_DEFAULTS.ollama.model;
   private endpointUrl = '';
   private sessionApiKey = '';
+  private useServerEnv = false;
+  private useServerEnvTouched = false;
+  private detectedProviders: DetectedAiProviders | null = null;
   private proxyPrompt = '';
   private proxyReply = '';
   private proxyLatencyMs: number | null = null;
@@ -291,6 +408,16 @@ export class AgentDashboardModal {
     this.onNotify = options.onNotify;
     this.onClose = options.onClose;
 
+    this.syncProxyConfigFromSettings(settingsStore.get());
+    settingsStore.subscribe((settings, changed) => {
+      if (changed.has('aiProvider') || changed.has('aiModelId') || changed.has('aiBaseUrl')) {
+        this.syncProxyConfigFromSettings(settings);
+        if (this.openState && this.activeTab === 'tools') {
+          this.renderBody();
+        }
+      }
+    });
+
     this.el = document.createElement('div');
     this.el.id = 'agent-dashboard-modal';
     this.el.className = 'modal-backdrop agent-ws-backdrop';
@@ -303,6 +430,25 @@ export class AgentDashboardModal {
 
   private apiUrl(path: string): string {
     return `${this.apiBase}${path}`;
+  }
+
+  private syncProxyConfigFromSettings(settings: StudioSettings): void {
+    const provider = settings.aiProvider;
+    const defaults = PROVIDER_DEFAULTS[provider] ?? PROVIDER_DEFAULTS.ollama;
+    this.provider = provider;
+    this.model = settings.aiModelId.trim() || defaults.model;
+    this.endpointUrl = normalizeSettingsBaseUrlForProxy(provider, settings.aiBaseUrl);
+    this.useServerEnvTouched = false;
+    this.syncDefaultUseServerEnv();
+  }
+
+  private syncDefaultUseServerEnv(): void {
+    if (this.useServerEnvTouched) return;
+    const hasSessionKey =
+      this.sessionApiKey.trim().length > 0 ||
+      (settingsStore.get().aiProvider === this.provider && Boolean(getAiSessionApiKey()));
+    this.useServerEnv =
+      !hasSessionKey && hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
   }
 
   private buildShell(): void {
@@ -479,13 +625,19 @@ export class AgentDashboardModal {
     this.updateStatusBanner();
 
     try {
-      const [tasksRes, artRes, skillsRes, autoRes, toolsRes] = await Promise.all([
+      const [tasksRes, artRes, skillsRes, autoRes, toolsRes, detected] = await Promise.all([
         this.fetchImpl(this.apiUrl('/api/ai/tasks')),
         this.fetchImpl(this.apiUrl('/api/ai/artifacts')),
         this.fetchImpl(this.apiUrl('/api/ai/skills')),
         this.fetchImpl(this.apiUrl('/api/ai/automations')),
         this.fetchImpl(this.apiUrl('/api/ai/tools')),
+        detectLocalAiProviders(this.apiBase, this.fetchImpl).catch(() => null),
       ]);
+
+      if (detected) {
+        this.detectedProviders = detected;
+        this.syncDefaultUseServerEnv();
+      }
 
       if (tasksRes.ok) {
         const data = (await tasksRes.json()) as { tasks?: AiTask[] };
@@ -1023,6 +1175,20 @@ export class AgentDashboardModal {
 
   private renderToolsPane(): void {
     const defaults = PROVIDER_DEFAULTS[this.provider] ?? PROVIDER_DEFAULTS.ollama;
+    const settingsProvider = settingsStore.get().aiProvider;
+    const hasMatchingSessionKey =
+      settingsProvider === this.provider && Boolean(getAiSessionApiKey());
+    const supportsEnvKey = ENV_KEY_PROVIDERS.has(this.provider);
+    const envKeyDetected = hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
+    const apiKeyPlaceholder =
+      this.useServerEnv && supportsEnvKey
+        ? 'Using server environment key (optional override)'
+        : hasMatchingSessionKey
+          ? 'Using active session key from Settings / OAuth'
+          : supportsEnvKey
+            ? 'Enter API key or enable server env key below'
+            : 'Optional for local loopback';
+
     const proxyCard = document.createElement('form');
     proxyCard.className = 'agent-ws-form-card';
     proxyCard.innerHTML = `
@@ -1039,6 +1205,7 @@ export class AgentDashboardModal {
             <option value="anthropic" ${this.provider === 'anthropic' ? 'selected' : ''}>Anthropic</option>
             <option value="openai" ${this.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
             <option value="gemini" ${this.provider === 'gemini' ? 'selected' : ''}>Google Gemini</option>
+            <option value="openrouter" ${this.provider === 'openrouter' ? 'selected' : ''}>OpenRouter</option>
           </select>
         </label>
         <label class="agent-ws-field agent-ws-grow">
@@ -1053,9 +1220,30 @@ export class AgentDashboardModal {
         </label>
         <label class="agent-ws-field agent-ws-grow">
           <span>API Key (session only)</span>
-          <input type="password" name="api_key" autocomplete="off" value="${escapeHtml(this.sessionApiKey)}" placeholder="Optional for local loopback" />
+          <input type="password" name="api_key" autocomplete="off" value="${escapeHtml(this.sessionApiKey)}" placeholder="${escapeHtml(apiKeyPlaceholder)}" />
         </label>
       </div>
+      ${
+        supportsEnvKey
+          ? `<div class="agent-ws-form-row agent-ws-align-center">
+               <label class="agent-ws-check">
+                 <input type="checkbox" name="use_server_env" ${this.useServerEnv ? 'checked' : ''} />
+                 <span>Use server environment API key${
+                   envKeyDetected
+                     ? ' (detected)'
+                     : this.detectedProviders
+                       ? ' (not detected on server)'
+                       : ''
+                 }</span>
+               </label>
+               ${
+                 hasMatchingSessionKey && !this.useServerEnv
+                   ? '<span class="agent-ws-badge">Session key active</span>'
+                   : ''
+               }
+             </div>`
+          : ''
+      }
       <label class="agent-ws-field">
         <span>Science Prompt</span>
         <textarea name="prompt" rows="2" placeholder="Summarize expected O VI and C IV phase diagnostics at b = 75 kpc.">${escapeHtml(this.proxyPrompt)}</textarea>
@@ -1078,12 +1266,30 @@ export class AgentDashboardModal {
       }
     `;
 
+    const captureFormDraft = () => {
+      const fd = new FormData(proxyCard);
+      this.model = String(fd.get('model') ?? this.model).trim();
+      this.endpointUrl = String(fd.get('endpoint_url') ?? '').trim();
+      this.sessionApiKey = String(fd.get('api_key') ?? '');
+      this.proxyPrompt = String(fd.get('prompt') ?? '');
+    };
+
     proxyCard.querySelector<HTMLSelectElement>('select[name="provider"]')?.addEventListener('change', (ev) => {
+      captureFormDraft();
       const next = (ev.target as HTMLSelectElement).value;
       this.provider = next;
       const d = PROVIDER_DEFAULTS[next] ?? PROVIDER_DEFAULTS.ollama;
       this.model = d.model;
       this.endpointUrl = '';
+      this.useServerEnvTouched = false;
+      this.syncDefaultUseServerEnv();
+      this.renderBody();
+    });
+
+    proxyCard.querySelector<HTMLInputElement>('input[name="use_server_env"]')?.addEventListener('change', (ev) => {
+      captureFormDraft();
+      this.useServerEnv = (ev.target as HTMLInputElement).checked;
+      this.useServerEnvTouched = true;
       this.renderBody();
     });
 
@@ -1094,6 +1300,7 @@ export class AgentDashboardModal {
       this.model = String(fd.get('model') ?? '').trim();
       this.endpointUrl = String(fd.get('endpoint_url') ?? '').trim();
       this.sessionApiKey = String(fd.get('api_key') ?? '');
+      this.useServerEnv = fd.get('use_server_env') === 'on';
       this.proxyPrompt = String(fd.get('prompt') ?? '').trim();
       if (!this.model || !this.proxyPrompt) return;
       await this.sendProxyPrompt();
@@ -1372,16 +1579,20 @@ export class AgentDashboardModal {
     this.renderBody();
 
     try {
+      const payload = buildAiProxyRequestPayload({
+        provider: this.provider,
+        model: this.model,
+        endpointUrl: this.endpointUrl,
+        formApiKey: this.sessionApiKey,
+        sessionApiKey: getAiSessionApiKey(),
+        settingsProvider: settingsStore.get().aiProvider,
+        useServerEnv: this.useServerEnv,
+        prompt: this.proxyPrompt,
+      });
       const res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: this.provider,
-          model: this.model,
-          endpoint_url: this.endpointUrl || undefined,
-          api_key: this.sessionApiKey || undefined,
-          messages: [{ role: 'user', content: this.proxyPrompt }],
-        }),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json().catch(() => ({}))) as {
         content?: string;

@@ -8,8 +8,11 @@ import {
   EXECUTABLE_TOOL_PRESETS,
   TRIGGER_LABELS,
   agentDashboardTabId,
+  buildAiProxyRequestPayload,
   buildMcpBridgeConfig,
   formatByteSize,
+  hasDetectedEnvKeyForProvider,
+  normalizeSettingsBaseUrlForProxy,
 } from '../AgentDashboardModal';
 import { resolveFocusTrapTarget } from '../LabsHubModal';
 
@@ -110,6 +113,92 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes('resolveFocusTrapTarget('), 'must delegate wrap-around to resolveFocusTrapTarget');
     assert.ok(code.includes('this.dialogEl.contains(active)'), 'focus trap must check containment in .agent-ws-dialog');
     assert.ok(code.includes('dialog.tabIndex = -1'), '.agent-ws-dialog must be programmatically focusable as fallback');
+  });
+
+  it('wires Settings/OAuth session API keys and server environment auth into /api/ai/proxy payloads', () => {
+    // 1. OpenRouter OAuth session key flows into proxy payload when provider matches settingsStore
+    const oauthPayload = buildAiProxyRequestPayload({
+      provider: 'openrouter',
+      model: 'anthropic/claude-sonnet-4',
+      endpointUrl: '',
+      formApiKey: '',
+      sessionApiKey: 'sk-or-v1-oauth-session-key',
+      settingsProvider: 'openrouter',
+      useServerEnv: false,
+      prompt: 'Summarize O VI column density',
+    });
+    assert.equal(oauthPayload.api_key, 'sk-or-v1-oauth-session-key');
+    assert.equal(oauthPayload.use_server_env, undefined);
+
+    // 2. Does not leak OpenRouter session key to a different provider; uses server env when enabled
+    const envPayload = buildAiProxyRequestPayload({
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      endpointUrl: '',
+      formApiKey: '',
+      sessionApiKey: 'sk-or-v1-oauth-session-key',
+      settingsProvider: 'openrouter',
+      useServerEnv: true,
+      prompt: 'Analyze C IV kinematics',
+    });
+    assert.equal(envPayload.api_key, undefined);
+    assert.equal(envPayload.use_server_env, true);
+
+    // 3. Explicit form API key overrides server env and stored session key
+    const explicitPayload = buildAiProxyRequestPayload({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      formApiKey: 'sk-explicit-override',
+      sessionApiKey: 'sk-stored',
+      settingsProvider: 'openai',
+      useServerEnv: true,
+      prompt: 'Check metallicity gradient',
+    });
+    assert.equal(explicitPayload.api_key, 'sk-explicit-override');
+    assert.equal(explicitPayload.use_server_env, undefined);
+
+    // 4. Local loopback providers never send use_server_env
+    const ollamaPayload = buildAiProxyRequestPayload({
+      provider: 'ollama',
+      model: 'llama3.1:8b',
+      useServerEnv: true,
+      prompt: 'Local test',
+    });
+    assert.equal(ollamaPayload.use_server_env, undefined);
+    assert.equal(ollamaPayload.api_key, undefined);
+
+    // 5. Normalizes Settings base URLs and detects provider env flags
+    assert.equal(
+      normalizeSettingsBaseUrlForProxy('openrouter', 'https://openrouter.ai/api/v1'),
+      '',
+    );
+    assert.equal(
+      normalizeSettingsBaseUrlForProxy('ollama', 'http://127.0.0.1:11435/v1'),
+      'http://127.0.0.1:11435/v1/chat/completions',
+    );
+    const detected = {
+      source: 'env' as const,
+      env_keys: {
+        anthropic: true,
+        openai: false,
+        gemini: true,
+        openrouter: false,
+        tng: true,
+      },
+      local_clis: [],
+      ollama: { reachable: false, models: [] },
+    };
+    assert.equal(hasDetectedEnvKeyForProvider(detected, 'anthropic'), true);
+    assert.equal(hasDetectedEnvKeyForProvider(detected, 'openai'), false);
+    assert.equal(hasDetectedEnvKeyForProvider(detected, 'gemini'), true);
+    assert.equal(hasDetectedEnvKeyForProvider(detected, 'ollama'), false);
+
+    // 6. Verify AgentDashboardModal wires getAiSessionApiKey, settingsStore, detectLocalAiProviders, and use_server_env
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(code.includes('getAiSessionApiKey()'), 'must read session key from settingsStore');
+    assert.ok(code.includes('detectLocalAiProviders('), 'must query /api/ai/providers/detect');
+    assert.ok(code.includes('name="use_server_env"'), 'must expose user-selectable use_server_env checkbox');
+    assert.ok(code.includes('buildAiProxyRequestPayload('), 'sendProxyPrompt must build payload via buildAiProxyRequestPayload');
   });
 
   it('exposes live tool quick-runner presets, execution log, and 1-click MCP bridge config', () => {
