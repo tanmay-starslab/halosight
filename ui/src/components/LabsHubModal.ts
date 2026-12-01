@@ -42,13 +42,19 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
+  | 'onOpenReboundToolkit'
+  | 'onOpenColossusToolkit'
+  | 'onOpenPynbodyToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
   | 'onOpenIonZoom'
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
   | 'onOpenTridentYtToolkit'
+  | 'onOpenHalotoolsToolkit'
+  | 'onOpenGalpyToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -62,22 +68,32 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenBagpipesToolkit'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
   | 'onOpenMesaToolkit'
+  | 'onOpenAthenaToolkit'
+  | 'onOpenCigaleToolkit'
+  | 'onOpenPhoebeToolkit'
+  | 'onOpenGizmoFireToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
   | 'onOpenMorphEnv'
+  | 'onOpenGalfitToolkit'
   | 'onOpenMhdTopology'
   | 'onOpenDustPolarization'
+  | 'onOpenSkirtToolkit'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
+  | 'onOpenEazySextractor'
+  | 'onOpenPynebToolkit'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
   | 'onOpenXrayBinary'
+  | 'onOpenXspecToolkit'
   | 'onOpenNeutronStar'
   | 'onOpenBlazarNeutrino'
   | 'onOpenGrbAfterglow'
@@ -94,6 +110,7 @@ export type LabHubActionKey =
   | 'onOpenCosmoEvolution'
   | 'onOpenDmHaloLab'
   | 'onOpenSubstructureLab'
+  | 'onOpenRockstarToolkit'
   | 'onOpenLensingPhaseSpace'
   | 'onOpenExoplanetSpec'
   | 'onOpenHabitabilityEbm'
@@ -195,6 +212,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
   },
   {
+    id: 'vpfit-toolkit',
+    actionKey: 'onOpenVpfitToolkit',
+    title: 'VPFIT / VoigtFit Studio',
+    description: 'Tied thermal and turbulent multi-ion Voigt modeling with .f26 and VoigtFit export.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['vpfit', 'voigtfit', 'f26', 'thermal', 'turbulent', 'tying', 'absorber'],
+  },
+  {
     id: 'blind-finder',
     actionKey: 'onOpenBlindFinder',
     title: 'Blind Line Finder',
@@ -220,6 +246,33 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'scatter',
     keywords: ['cloudy', 'photoionization', 'cooling', 'hm12', 'fg20', 'agn', 'hden', 'deck'],
+  },
+  {
+    id: 'rebound-toolkit',
+    actionKey: 'onOpenReboundToolkit',
+    title: 'REBOUND N-Body Dynamics Studio',
+    description: 'Integrate exoplanets, Kozai-Lidov triples, and binary SMBHs with WHFast and MEGNO.',
+    category: 'cosmology-exoplanets',
+    icon: 'scatter',
+    keywords: ['rebound', 'n-body', 'symplectic', 'whfast', 'verlet', 'kozai', 'megno', 'chaos'],
+  },
+  {
+    id: 'colossus-toolkit',
+    actionKey: 'onOpenColossusToolkit',
+    title: 'COLOSSUS Cosmology & Splashback Studio',
+    description: 'Compute P(k), Tinker+08/Despali+16 HMF, DJ19 c(M, z), and DK14 splashback profiles.',
+    category: 'cosmology-exoplanets',
+    icon: 'scatter',
+    keywords: ['colossus', 'cosmology', 'splashback', 'dk14', 'diemer', 'concentration', 'hmf', 'nfw', 'einasto'],
+  },
+  {
+    id: 'pynbody-tangos',
+    actionKey: 'onOpenPynbodyToolkit',
+    title: 'pynbody / Tangos Halo Profiler',
+    description: 'Align halos face-on/edge-on, decompose circularity, and trace Tangos merger trees.',
+    category: 'galaxy-ism',
+    icon: 'scatter',
+    keywords: ['pynbody', 'tangos', 'halo', 'disk', 'circularity', 'rotation curve', 'toomre', 'merger tree'],
   },
   {
     id: 'ion-zoom',
@@ -256,6 +309,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'galpy-gala',
+    actionKey: 'onOpenGalpyToolkit',
+    title: 'galpy / gala Dynamics Studio',
+    description: 'MWPotential2014 + rotating bar orbits, Staeckel actions, and Fardal+15 tidal streams.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
   },
   {
     id: 'camels-suite',
@@ -386,6 +448,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
   },
   {
+    id: 'bagpipes-toolkit',
+    actionKey: 'onOpenBagpipesToolkit',
+    title: 'Bagpipes Galaxy Studio',
+    description: 'Model spectro-photometric SEDs, SFHs, dust, and export run_bagpipes.py.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti'],
+  },
+  {
     id: 'ppxf-toolkit',
     actionKey: 'onOpenPpxfToolkit',
     title: 'pPXF Kinematics Studio',
@@ -411,6 +482,33 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'timeseries',
     keywords: ['mesa', 'stellar evolution', 'kippenhahn', 'hr diagram', 'overshooting', 'reimers', 'dutch'],
+  },
+  {
+    id: 'cigale-toolkit',
+    actionKey: 'onOpenCigaleToolkit',
+    title: 'CIGALE UV-to-Radio SED',
+    description: 'Energy-balance stellar, dust, AGN torus, and radio SEDs with pcigale.ini export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
+  },
+  {
+    id: 'phoebe-toolkit',
+    actionKey: 'onOpenPhoebeToolkit',
+    title: 'PHOEBE Eclipsing Binary Studio',
+    description: 'Roche-potential binary geometry, limb-darkened light curves, and Keplerian RVs.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['phoebe', 'eclipsing', 'binary', 'roche', 'light curve', 'rv', 'algol', 'w uma'],
+  },
+  {
+    id: 'gizmo-fire-toolkit',
+    actionKey: 'onOpenGizmoFireToolkit',
+    title: 'GIZMO / FIRE-2 Outflow Studio',
+    description: 'Dual-engine bursty SFH, feedback loading, multiphase CGM outflows, and KS depletion.',
+    category: 'galaxy-ism',
+    icon: 'morph-web',
+    keywords: ['gizmo', 'fire', 'fire-2', 'outflow', 'feedback', 'sfh', 'cgm', 'wetzel', 'hopkins'],
   },
   {
     id: 'sed-fitter',
@@ -458,6 +556,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['morphology', 'sersic', 'gini', 'environment', 'cas'],
   },
   {
+    id: 'galfit-toolkit',
+    actionKey: 'onOpenGalfitToolkit',
+    title: 'GALFIT / statmorph Studio',
+    description: '2D Sersic and disk fitting, PSF convolution, CAS, Gini-M20, and galfit.feedme export.',
+    category: 'galaxy-ism',
+    icon: 'morph-web',
+    keywords: ['galfit', 'statmorph', 'sersic', 'morphology', 'gini', 'm20', 'cas', 'feedme'],
+  },
+  {
     id: 'mhd-topology',
     actionKey: 'onOpenMhdTopology',
     title: 'MHD Field Topology',
@@ -467,6 +574,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['mhd', 'magnetic', 'plasma beta', 'faraday', 'streamlines'],
   },
   {
+    id: 'athena-toolkit',
+    actionKey: 'onOpenAthenaToolkit',
+    title: 'Athena++ / PLUTO MHD Studio',
+    description: '1D/2D HLL and HLLD grid MHD shocks, Sedov-Taylor blast, and Kelvin-Helmholtz.',
+    category: 'galaxy-ism',
+    icon: 'mhd-field',
+    keywords: ['athena', 'pluto', 'mhd', 'hlld', 'hll', 'sod', 'brio-wu', 'sedov', 'kelvin-helmholtz'],
+  },
+  {
     id: 'dust-polarization',
     actionKey: 'onOpenDustPolarization',
     title: 'Dust Polarization',
@@ -474,6 +590,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'mhd-field',
     keywords: ['dust', 'polarization', 'stokes', 'magnetic', 'planck'],
+  },
+  {
+    id: 'skirt-radmc3d-toolkit',
+    actionKey: 'onOpenSkirtToolkit',
+    title: 'SKIRT / RADMC-3D Studio',
+    description: '3D dust radiative transfer, UV-to-mm SED, mock ALMA maps, and .ski export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['skirt', 'radmc3d', 'dust', 'radiative transfer', 'sed', 'alma', 'attenuation', 'ski'],
   },
   {
     id: 'proto-disk',
@@ -492,6 +617,24 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'shockwave',
     keywords: ['stellar wind', 'bubble', 'weaver', 'feedback', 'shock'],
+  },
+  {
+    id: 'eazy-sextractor',
+    actionKey: 'onOpenEazySextractor',
+    title: 'EAZY Photo-z & SExtractor/SEP',
+    description: 'Estimate NNLS p(z) posteriors and extract 2D Kron photometry.',
+    category: 'galaxy-ism',
+    icon: 'search',
+    keywords: ['eazy', 'photo-z', 'sextractor', 'sep', 'kron', 'deblend', 'photometry', 'catalog'],
+  },
+  {
+    id: 'pyneb-toolkit',
+    actionKey: 'onOpenPynebToolkit',
+    title: 'PyNeb Nebular Diagnostics',
+    description: 'Solve 5-level nebular diagnostics, ionic abundances, and ICFs.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'oii', 'ariv', 'abundance', 'icf'],
   },
 
   // 3. High-Energy & Clusters (12)
@@ -530,6 +673,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'high-energy',
     icon: 'explainer',
     keywords: ['xray', 'binary', 'xrb', 'accretion', 'corona', 'black hole'],
+  },
+  {
+    id: 'xspec-toolkit',
+    actionKey: 'onOpenXspecToolkit',
+    title: 'XSPEC / Sherpa Spectral Studio',
+    description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
+    category: 'high-energy',
+    icon: 'explainer',
+    keywords: ['xspec', 'sherpa', 'xray', 'phabs', 'apec', 'diskbb', 'cstat', 'chandra', 'xmm', 'xrism'],
   },
   {
     id: 'neutron-star',
@@ -615,6 +767,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['lss', 'bao', 'power spectrum', 'cosmology', 'desi', 'clustering'],
   },
   {
+    id: 'halotools',
+    actionKey: 'onOpenHalotoolsToolkit',
+    title: 'halotools / halomod HOD Studio',
+    description: 'Model Zheng+07 HOD, 1h+2h galaxy P(k), projected w_p(r_p), and galaxy bias.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'bias', 'satellite', 'sdss', 'boss', 'desi'],
+  },
+  {
     id: 'cmb-spectra',
     actionKey: 'onOpenCmbSpectra',
     title: 'CMB Power Spectra',
@@ -667,6 +828,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'scatter',
     keywords: ['substructure', 'satellites', 'subhalos', 'streams', 'tidal'],
+  },
+  {
+    id: 'rockstar-toolkit',
+    actionKey: 'onOpenRockstarToolkit',
+    title: 'ROCKSTAR / Consistent-Trees',
+    description: 'Find 6D phase-space halos, subhalos, spin, SHMF, and merger-tree MAH.',
+    category: 'cosmology-exoplanets',
+    icon: 'hex',
+    keywords: ['rockstar', 'consistent-trees', 'fof', 'phase-space', 'halo', 'subhalo', 'shmf', 'mah', 'spin'],
   },
   {
     id: 'lensing-phase-space',

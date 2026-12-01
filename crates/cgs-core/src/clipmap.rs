@@ -319,43 +319,85 @@ impl AdaptiveClipmapBrick {
                 .enumerate()
                 .for_each(|(iz, (num_slab, den_slab))| {
                     let fz = iz as f32 + 0.5;
-                    for &a_idx in &c_buckets[iz] {
-                        let c = &coarse_cells[a_idx];
-                        let dz = fz - c.gz;
-                        let dz2 = dz * dz;
-                        let r2 = c.rad_vox * c.rad_vox;
-                        if dz2 >= r2 {
-                            continue;
-                        }
-                        let inv_r = 1.0 / c.rad_vox;
-                        for iy in c.iy0..=c.iy1 {
-                            let dy = (iy as f32 + 0.5) - c.gy;
-                            let dyz2 = dz2 + dy * dy;
-                            if dyz2 >= r2 {
+                    if is_extensive {
+                        for &a_idx in &c_buckets[iz] {
+                            let c = &coarse_cells[a_idx];
+                            let dz = fz - c.gz;
+                            let dz2 = dz * dz;
+                            let r2 = c.rad_vox * c.rad_vox;
+                            if dz2 >= r2 {
                                 continue;
                             }
-                            let row_off = iy * nc;
-                            for ix in c.ix0..=c.ix1 {
-                                let dx = (ix as f32 + 0.5) - c.gx;
-                                let dist2 = dyz2 + dx * dx;
-                                if dist2 < r2 {
-                                    let q = (dist2.sqrt() * inv_r) as f64;
-                                    let w = sph_cubic_spline(q) * c.weight_scale;
-                                    if w > 0.0 {
-                                        let idx = row_off + ix;
-                                        num_slab[idx] += c.num * w;
-                                        if !is_extensive {
-                                            den_slab[idx] += c.den * w;
-                                        }
+                            let inv_r = 1.0 / c.rad_vox;
+                            let num_w = c.num * c.weight_scale;
+                            let ix0_i = c.ix0 as isize;
+                            let ix1_i = c.ix1 as isize;
+                            for iy in c.iy0..=c.iy1 {
+                                let dy = (iy as f32 + 0.5) - c.gy;
+                                let dyz2 = dz2 + dy * dy;
+                                if dyz2 >= r2 {
+                                    continue;
+                                }
+                                let x_span = (r2 - dyz2).sqrt();
+                                let ix_lo = ((c.gx - x_span - 0.5).floor() as isize).max(ix0_i);
+                                let ix_hi = ((c.gx + x_span - 0.5).ceil() as isize).min(ix1_i);
+                                if ix_lo > ix_hi {
+                                    continue;
+                                }
+                                let row_off = iy * nc;
+                                for ix in (ix_lo as usize)..=(ix_hi as usize) {
+                                    let dx = (ix as f32 + 0.5) - c.gx;
+                                    let dist2 = dyz2 + dx * dx;
+                                    if dist2 < r2 {
+                                        let q = (dist2.sqrt() * inv_r) as f64;
+                                        num_slab[row_off + ix] += num_w * sph_cubic_spline(q);
                                     }
                                 }
                             }
                         }
-                    }
-                    if is_extensive {
                         let inv_cv = 1.0 / coarse_v_vox_kpc3;
                         for v in num_slab.iter_mut() {
                             *v *= inv_cv;
+                        }
+                    } else {
+                        for &a_idx in &c_buckets[iz] {
+                            let c = &coarse_cells[a_idx];
+                            let dz = fz - c.gz;
+                            let dz2 = dz * dz;
+                            let r2 = c.rad_vox * c.rad_vox;
+                            if dz2 >= r2 {
+                                continue;
+                            }
+                            let inv_r = 1.0 / c.rad_vox;
+                            let num_w = c.num * c.weight_scale;
+                            let den_w = c.den * c.weight_scale;
+                            let ix0_i = c.ix0 as isize;
+                            let ix1_i = c.ix1 as isize;
+                            for iy in c.iy0..=c.iy1 {
+                                let dy = (iy as f32 + 0.5) - c.gy;
+                                let dyz2 = dz2 + dy * dy;
+                                if dyz2 >= r2 {
+                                    continue;
+                                }
+                                let x_span = (r2 - dyz2).sqrt();
+                                let ix_lo = ((c.gx - x_span - 0.5).floor() as isize).max(ix0_i);
+                                let ix_hi = ((c.gx + x_span - 0.5).ceil() as isize).min(ix1_i);
+                                if ix_lo > ix_hi {
+                                    continue;
+                                }
+                                let row_off = iy * nc;
+                                for ix in (ix_lo as usize)..=(ix_hi as usize) {
+                                    let dx = (ix as f32 + 0.5) - c.gx;
+                                    let dist2 = dyz2 + dx * dx;
+                                    if dist2 < r2 {
+                                        let q = (dist2.sqrt() * inv_r) as f64;
+                                        let sp = sph_cubic_spline(q);
+                                        let idx = row_off + ix;
+                                        num_slab[idx] += num_w * sp;
+                                        den_slab[idx] += den_w * sp;
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -373,107 +415,227 @@ impl AdaptiveClipmapBrick {
         }
 
         let inv_v_vox = 1.0 / v_vox_kpc3;
+        let vol_ratio = coarse_scale * coarse_scale * coarse_scale;
         let mut values = vec![f32::NAN; total_voxels];
 
-        values.par_chunks_mut(n2).enumerate().for_each(|(iz, slab)| {
-            let mut num_slab = vec![0.0_f64; n2];
-            let mut den_slab = if is_extensive {
-                Vec::new()
-            } else {
-                vec![0.0_f64; n2]
-            };
-            let fz = iz as f32 + 0.5;
-            for &a_idx in &z_buckets[iz] {
-                let c = &fine_cells[a_idx];
-                let dz = fz - c.gz;
-                let dz2 = dz * dz;
-                let r2 = c.rad_vox * c.rad_vox;
-                if dz2 >= r2 {
-                    continue;
-                }
-                let inv_r = 1.0 / c.rad_vox;
-                for iy in c.iy0..=c.iy1 {
-                    let dy = (iy as f32 + 0.5) - c.gy;
-                    let dyz2 = dz2 + dy * dy;
-                    if dyz2 >= r2 {
-                        continue;
-                    }
-                    let row_off = iy * n;
-                    for ix in c.ix0..=c.ix1 {
-                        let dx = (ix as f32 + 0.5) - c.gx;
-                        let dist2 = dyz2 + dx * dx;
-                        if dist2 < r2 {
-                            let q = (dist2.sqrt() * inv_r) as f64;
-                            let w = sph_cubic_spline(q) * c.weight_scale;
-                            if w > 0.0 {
-                                let idx = row_off + ix;
-                                num_slab[idx] += c.num * w;
-                                if !is_extensive {
-                                    den_slab[idx] += c.den * w;
+        // Reuse one contiguous scratch slab buffer per Rayon worker thread instead of
+        // allocating 512 KB–1 MB per z-slice, and hoist all invariant branches out of
+        // the inner splat and writeout loops.
+        values.par_chunks_mut(n2).enumerate().for_each_init(
+            || {
+                (
+                    vec![0.0_f64; n2],
+                    if is_extensive {
+                        Vec::new()
+                    } else {
+                        vec![0.0_f64; n2]
+                    },
+                )
+            },
+            |(num_slab, den_slab), (iz, slab)| {
+                num_slab.fill(0.0);
+                let fz = iz as f32 + 0.5;
+                let fz_f64 = iz as f64 + 0.5;
+
+                if is_extensive {
+                    for &a_idx in &z_buckets[iz] {
+                        let c = &fine_cells[a_idx];
+                        let dz = fz - c.gz;
+                        let dz2 = dz * dz;
+                        let r2 = c.rad_vox * c.rad_vox;
+                        if dz2 >= r2 {
+                            continue;
+                        }
+                        let inv_r = 1.0 / c.rad_vox;
+                        let num_w = c.num * c.weight_scale;
+                        let ix0_i = c.ix0 as isize;
+                        let ix1_i = c.ix1 as isize;
+                        for iy in c.iy0..=c.iy1 {
+                            let dy = (iy as f32 + 0.5) - c.gy;
+                            let dyz2 = dz2 + dy * dy;
+                            if dyz2 >= r2 {
+                                continue;
+                            }
+                            let x_span = (r2 - dyz2).sqrt();
+                            let ix_lo = ((c.gx - x_span - 0.5).floor() as isize).max(ix0_i);
+                            let ix_hi = ((c.gx + x_span - 0.5).ceil() as isize).min(ix1_i);
+                            if ix_lo > ix_hi {
+                                continue;
+                            }
+                            let row_off = iy * n;
+                            for ix in (ix_lo as usize)..=(ix_hi as usize) {
+                                let dx = (ix as f32 + 0.5) - c.gx;
+                                let dist2 = dyz2 + dx * dx;
+                                if dist2 < r2 {
+                                    let q = (dist2.sqrt() * inv_r) as f64;
+                                    num_slab[row_off + ix] += num_w * sph_cubic_spline(q);
                                 }
                             }
                         }
                     }
-                }
-            }
 
-            let vol_ratio = coarse_scale * coarse_scale * coarse_scale;
-            for iy in 0..n {
-                let row_off = iy * n;
-                for ix in 0..n {
-                    let idx = row_off + ix;
-                    if is_extensive {
-                        let mut val = num_slab[idx] * inv_v_vox;
-                        if let Some(ref c_num) = coarse_num {
-                            val += sample_coarse_trilinear(
-                                c_num,
-                                nc,
-                                ix as f64 + 0.5,
-                                iy as f64 + 0.5,
-                                iz as f64 + 0.5,
-                                coarse_scale,
-                            );
-                        }
-                        if val > 1e-55 && val.is_finite() {
-                            slab[idx] = val.log10() as f32;
+                    if let Some(ref c_num) = coarse_num {
+                        for iy in 0..n {
+                            let row_off = iy * n;
+                            let fy_f64 = iy as f64 + 0.5;
+                            for ix in 0..n {
+                                let idx = row_off + ix;
+                                let val = num_slab[idx] * inv_v_vox
+                                    + sample_coarse_trilinear(
+                                        c_num,
+                                        nc,
+                                        ix as f64 + 0.5,
+                                        fy_f64,
+                                        fz_f64,
+                                        coarse_scale,
+                                    );
+                                if val > 1e-55 && val.is_finite() {
+                                    slab[idx] = val.log10() as f32;
+                                }
+                            }
                         }
                     } else {
-                        let mut n_tot = num_slab[idx];
-                        let mut d_tot = den_slab[idx];
-                        if let (Some(ref c_num), Some(ref c_den)) = (&coarse_num, &coarse_den) {
-                            let cn = sample_coarse_trilinear(
-                                c_num,
-                                nc,
-                                ix as f64 + 0.5,
-                                iy as f64 + 0.5,
-                                iz as f64 + 0.5,
-                                coarse_scale,
-                            );
-                            let cd = sample_coarse_trilinear(
-                                c_den,
-                                nc,
-                                ix as f64 + 0.5,
-                                iy as f64 + 0.5,
-                                iz as f64 + 0.5,
-                                coarse_scale,
-                            );
-                            n_tot += cn * vol_ratio;
-                            d_tot += cd * vol_ratio;
+                        for (dst, &ns) in slab.iter_mut().zip(num_slab.iter()) {
+                            let val = ns * inv_v_vox;
+                            if val > 1e-55 && val.is_finite() {
+                                *dst = val.log10() as f32;
+                            }
                         }
-                        if d_tot > 0.0 {
-                            let mean = n_tot / d_tot;
-                            if is_vel {
-                                if mean.is_finite() {
-                                    slab[idx] = mean as f32;
+                    }
+                } else {
+                    den_slab.fill(0.0);
+                    for &a_idx in &z_buckets[iz] {
+                        let c = &fine_cells[a_idx];
+                        let dz = fz - c.gz;
+                        let dz2 = dz * dz;
+                        let r2 = c.rad_vox * c.rad_vox;
+                        if dz2 >= r2 {
+                            continue;
+                        }
+                        let inv_r = 1.0 / c.rad_vox;
+                        let num_w = c.num * c.weight_scale;
+                        let den_w = c.den * c.weight_scale;
+                        let ix0_i = c.ix0 as isize;
+                        let ix1_i = c.ix1 as isize;
+                        for iy in c.iy0..=c.iy1 {
+                            let dy = (iy as f32 + 0.5) - c.gy;
+                            let dyz2 = dz2 + dy * dy;
+                            if dyz2 >= r2 {
+                                continue;
+                            }
+                            let x_span = (r2 - dyz2).sqrt();
+                            let ix_lo = ((c.gx - x_span - 0.5).floor() as isize).max(ix0_i);
+                            let ix_hi = ((c.gx + x_span - 0.5).ceil() as isize).min(ix1_i);
+                            if ix_lo > ix_hi {
+                                continue;
+                            }
+                            let row_off = iy * n;
+                            for ix in (ix_lo as usize)..=(ix_hi as usize) {
+                                let dx = (ix as f32 + 0.5) - c.gx;
+                                let dist2 = dyz2 + dx * dx;
+                                if dist2 < r2 {
+                                    let q = (dist2.sqrt() * inv_r) as f64;
+                                    let sp = sph_cubic_spline(q);
+                                    let idx = row_off + ix;
+                                    num_slab[idx] += num_w * sp;
+                                    den_slab[idx] += den_w * sp;
                                 }
-                            } else if mean > 1e-55 && mean.is_finite() {
-                                slab[idx] = mean.log10() as f32;
+                            }
+                        }
+                    }
+
+                    if let (Some(ref c_num), Some(ref c_den)) = (&coarse_num, &coarse_den) {
+                        if is_vel {
+                            for iy in 0..n {
+                                let row_off = iy * n;
+                                let fy_f64 = iy as f64 + 0.5;
+                                for ix in 0..n {
+                                    let idx = row_off + ix;
+                                    let fx_f64 = ix as f64 + 0.5;
+                                    let cn = sample_coarse_trilinear(
+                                        c_num,
+                                        nc,
+                                        fx_f64,
+                                        fy_f64,
+                                        fz_f64,
+                                        coarse_scale,
+                                    );
+                                    let cd = sample_coarse_trilinear(
+                                        c_den,
+                                        nc,
+                                        fx_f64,
+                                        fy_f64,
+                                        fz_f64,
+                                        coarse_scale,
+                                    );
+                                    let d_tot = den_slab[idx] + cd * vol_ratio;
+                                    if d_tot > 0.0 {
+                                        let mean = (num_slab[idx] + cn * vol_ratio) / d_tot;
+                                        if mean.is_finite() {
+                                            slab[idx] = mean as f32;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for iy in 0..n {
+                                let row_off = iy * n;
+                                let fy_f64 = iy as f64 + 0.5;
+                                for ix in 0..n {
+                                    let idx = row_off + ix;
+                                    let fx_f64 = ix as f64 + 0.5;
+                                    let cn = sample_coarse_trilinear(
+                                        c_num,
+                                        nc,
+                                        fx_f64,
+                                        fy_f64,
+                                        fz_f64,
+                                        coarse_scale,
+                                    );
+                                    let cd = sample_coarse_trilinear(
+                                        c_den,
+                                        nc,
+                                        fx_f64,
+                                        fy_f64,
+                                        fz_f64,
+                                        coarse_scale,
+                                    );
+                                    let d_tot = den_slab[idx] + cd * vol_ratio;
+                                    if d_tot > 0.0 {
+                                        let mean = (num_slab[idx] + cn * vol_ratio) / d_tot;
+                                        if mean > 1e-55 && mean.is_finite() {
+                                            slab[idx] = mean.log10() as f32;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if is_vel {
+                        for ((dst, &ns), &ds) in
+                            slab.iter_mut().zip(num_slab.iter()).zip(den_slab.iter())
+                        {
+                            if ds > 0.0 {
+                                let mean = ns / ds;
+                                if mean.is_finite() {
+                                    *dst = mean as f32;
+                                }
+                            }
+                        }
+                    } else {
+                        for ((dst, &ns), &ds) in
+                            slab.iter_mut().zip(num_slab.iter()).zip(den_slab.iter())
+                        {
+                            if ds > 0.0 {
+                                let mean = ns / ds;
+                                if mean > 1e-55 && mean.is_finite() {
+                                    *dst = mean.log10() as f32;
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            },
+        );
 
         let mut min_val = f32::INFINITY;
         let mut max_val = f32::NEG_INFINITY;
@@ -780,4 +942,246 @@ fn sample_coarse_trilinear(
     let c0 = c00 + (c10 - c00) * ty;
     let c1 = c01 + (c11 - c01) * ty;
     c0 + (c1 - c0) * tz
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_mixed_fine_coarse_snapshot() -> GasSnapshot {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(48)).unwrap();
+        let n = snap.len();
+        for i in 0..n {
+            let fi = i as f32;
+            snap.x_kpc[i] = (fi * 7.3).sin() * 22.0;
+            snap.y_kpc[i] = (fi * 11.1).cos() * 22.0;
+            snap.z_kpc[i] = (fi * 5.7).sin() * 22.0;
+            snap.vx_kms[i] = (fi * 3.1).sin() * 120.0;
+            snap.vy_kms[i] = (fi * 4.7).cos() * 90.0;
+            snap.vz_kms[i] = (fi * 2.3).sin() * 150.0;
+            snap.nh_cm3[i] = 1e-4 * (1.0 + (i % 7) as f32);
+            snap.temp_k[i] = 1e4 * (1.0 + (i % 5) as f32 * 5.0);
+            snap.metallicity_zsun[i] = 0.25;
+            // Every 8th cell is an oversized halo cell triggering the coarse prolongation path
+            snap.hsml_kpc[i] = if i % 8 == 0 {
+                60.0
+            } else {
+                4.5 + (i % 4) as f32 * 1.5
+            };
+            snap.mass_msun[i] = 1e5 * (1.0 + (i % 3) as f32);
+        }
+        snap
+    }
+
+    #[test]
+    fn test_adaptive_clipmap_slab_reuse_and_hoisted_splat_equivalence() {
+        let snap = make_mixed_fine_coarse_snapshot();
+        let center = [0.0, 0.0, 0.0];
+        let half_size = 25.0;
+        let res = 16usize;
+
+        // Verify all 3 code paths: extensive (NH), intensive log (T), intensive linear (Vz)
+        for field in [VolumeField::NH, VolumeField::T, VolumeField::Vz] {
+            let brick =
+                AdaptiveClipmapBrick::build(&snap, None, center, half_size, res, field, None);
+            assert_eq!(brick.values.len(), res * res * res);
+            assert!(
+                brick.non_empty_voxels > 0,
+                "expected non-empty voxels for {field:?}"
+            );
+
+            // Recompute every voxel via unhoisted reference splat in f64 for equivalence check
+            let n = res;
+            let hw = half_size;
+            let origin = [center[0] - hw, center[1] - hw, center[2] - hw];
+            let voxel_size = (2.0 * hw) / (n as f64);
+            let inv_dx = 1.0 / voxel_size;
+            let v_vox = voxel_size * voxel_size * voxel_size;
+            let is_extensive = field.is_extensive_density();
+            let is_vel = field.is_linear_velocity();
+            let nc = (n / 4).max(16);
+            let coarse_scale = (nc as f64) / (n as f64);
+            let coarse_v_vox = v_vox / (coarse_scale * coarse_scale * coarse_scale);
+            let z_red = snap.meta.redshift;
+
+            let mut ref_c_num = vec![0.0_f64; nc * nc * nc];
+            let mut ref_c_den = vec![0.0_f64; nc * nc * nc];
+            let mut ref_f_num = vec![0.0_f64; n * n * n];
+            let mut ref_f_den = vec![0.0_f64; n * n * n];
+            let mut has_coarse = false;
+
+            for cid in 0..snap.len() {
+                let gx = ((snap.x_kpc[cid] as f64 - origin[0]) * inv_dx) as f32;
+                let gy = ((snap.y_kpc[cid] as f64 - origin[1]) * inv_dx) as f32;
+                let gz = ((snap.z_kpc[cid] as f64 - origin[2]) * inv_dx) as f32;
+                let h_kpc = gas_smoothing_length_kpc(
+                    snap.mass_msun[cid],
+                    snap.nh_cm3[cid],
+                    snap.hsml_kpc[cid],
+                );
+                let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
+                if gx + raw_rad_vox < 0.0
+                    || gx - raw_rad_vox >= n as f32
+                    || gy + raw_rad_vox < 0.0
+                    || gy - raw_rad_vox >= n as f32
+                    || gz + raw_rad_vox < 0.0
+                    || gz - raw_rad_vox >= n as f32
+                {
+                    continue;
+                }
+                let val_lin =
+                    crate::volume::evaluate_cell_linear_snapshot(field, &snap, cid, z_red);
+                if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
+                    continue;
+                }
+                let (num, den) = if is_extensive {
+                    let vol = cell_volume_kpc3(
+                        snap.mass_msun[cid],
+                        snap.nh_cm3[cid],
+                        snap.hsml_kpc[cid],
+                    );
+                    (val_lin * vol, 1.0)
+                } else {
+                    let m = (snap.mass_msun[cid] as f64).max(1.0);
+                    (m * val_lin, m)
+                };
+
+                if raw_rad_vox <= K_MAX_VOX {
+                    let r_f64 = raw_rad_vox as f64;
+                    let w_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
+                    let r2 = raw_rad_vox * raw_rad_vox;
+                    let inv_r = 1.0 / raw_rad_vox;
+                    for iz in 0..n {
+                        let dz = (iz as f32 + 0.5) - gz;
+                        let dz2 = dz * dz;
+                        for iy in 0..n {
+                            let dy = (iy as f32 + 0.5) - gy;
+                            let dyz2 = dz2 + dy * dy;
+                            for ix in 0..n {
+                                let dx = (ix as f32 + 0.5) - gx;
+                                let d2 = dyz2 + dx * dx;
+                                if d2 < r2 {
+                                    let w = sph_cubic_spline((d2.sqrt() * inv_r) as f64) * w_scale;
+                                    if w > 0.0 {
+                                        let idx = ix + n * (iy + n * iz);
+                                        ref_f_num[idx] += num * w;
+                                        if !is_extensive {
+                                            ref_f_den[idx] += den * w;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    has_coarse = true;
+                    let cgx = (gx as f64 * coarse_scale) as f32;
+                    let cgy = (gy as f64 * coarse_scale) as f32;
+                    let cgz = (gz as f64 * coarse_scale) as f32;
+                    let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).max(1.5);
+                    let r_f64 = crad as f64;
+                    let w_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
+                    let r2 = crad * crad;
+                    let inv_r = 1.0 / crad;
+                    for iz in 0..nc {
+                        let dz = (iz as f32 + 0.5) - cgz;
+                        let dz2 = dz * dz;
+                        for iy in 0..nc {
+                            let dy = (iy as f32 + 0.5) - cgy;
+                            let dyz2 = dz2 + dy * dy;
+                            for ix in 0..nc {
+                                let dx = (ix as f32 + 0.5) - cgx;
+                                let d2 = dyz2 + dx * dx;
+                                if d2 < r2 {
+                                    let w = sph_cubic_spline((d2.sqrt() * inv_r) as f64) * w_scale;
+                                    if w > 0.0 {
+                                        let idx = ix + nc * (iy + nc * iz);
+                                        ref_c_num[idx] += num * w;
+                                        if !is_extensive {
+                                            ref_c_den[idx] += den * w;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_coarse && is_extensive {
+                for v in &mut ref_c_num {
+                    *v /= coarse_v_vox;
+                }
+            }
+
+            let vol_ratio = coarse_scale.powi(3);
+            for iz in 0..n {
+                for iy in 0..n {
+                    for ix in 0..n {
+                        let idx = ix + n * (iy + n * iz);
+                        let expected = if is_extensive {
+                            let mut val = ref_f_num[idx] / v_vox;
+                            if has_coarse {
+                                val += sample_coarse_trilinear(
+                                    &ref_c_num,
+                                    nc,
+                                    ix as f64 + 0.5,
+                                    iy as f64 + 0.5,
+                                    iz as f64 + 0.5,
+                                    coarse_scale,
+                                );
+                            }
+                            if val > 1e-55 && val.is_finite() {
+                                val.log10() as f32
+                            } else {
+                                f32::NAN
+                            }
+                        } else {
+                            let mut nt = ref_f_num[idx];
+                            let mut dt = ref_f_den[idx];
+                            if has_coarse {
+                                nt += sample_coarse_trilinear(
+                                    &ref_c_num,
+                                    nc,
+                                    ix as f64 + 0.5,
+                                    iy as f64 + 0.5,
+                                    iz as f64 + 0.5,
+                                    coarse_scale,
+                                ) * vol_ratio;
+                                dt += sample_coarse_trilinear(
+                                    &ref_c_den,
+                                    nc,
+                                    ix as f64 + 0.5,
+                                    iy as f64 + 0.5,
+                                    iz as f64 + 0.5,
+                                    coarse_scale,
+                                ) * vol_ratio;
+                            }
+                            if dt > 0.0 {
+                                let mean = nt / dt;
+                                if is_vel {
+                                    mean as f32
+                                } else if mean > 1e-55 && mean.is_finite() {
+                                    mean.log10() as f32
+                                } else {
+                                    f32::NAN
+                                }
+                            } else {
+                                f32::NAN
+                            }
+                        };
+                        let got = brick.values[idx];
+                        if expected.is_nan() {
+                            assert!(got.is_nan(), "expected NaN at ({ix},{iy},{iz}), got {got}");
+                        } else {
+                            let diff = (got as f64 - expected as f64).abs();
+                            assert!(
+                                diff < 1e-11,
+                                "voxel ({ix},{iy},{iz}) mismatch for {field:?}: got={got}, expected={expected}, diff={diff:.3e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
