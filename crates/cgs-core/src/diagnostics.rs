@@ -156,8 +156,8 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
 pub fn flag_sightline_anomalies(
     snapshot: &GasSnapshot,
     samples: &[RayCellSample],
-    spectra: &[IonSpectrum],
-    kinematics: Option<&[SpectrumKinematics]>,
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
     redshift_override: Option<f64>,
 ) -> SightlineDiagnostics {
     let t0 = Instant::now();
@@ -335,8 +335,8 @@ pub fn flag_sightline_anomalies(
     let mut high_v_weighted = 0.0_f64;
     let mut high_w_sum = 0.0_f64;
 
-    for (idx, sp) in spectra.iter().enumerate() {
-        let kin = kinematics.and_then(|ks| ks.get(idx));
+    for (idx, &sp) in spectra.iter().enumerate() {
+        let kin = kinematics.and_then(|ks| ks.get(idx).copied());
 
         // 3. HiddenSaturation: deep optical depth (tau_max >= 3) or AOD underestimation >= 0.20 dex
         let tau_max = sp
@@ -535,12 +535,13 @@ mod tests {
         ];
 
         // Craft spectra that trigger HiddenSaturation, MultiphaseKinematicOffset, HighVelocityCloud, VoigtPoorFit
-        let spectra = vec![
+        let spectra = [
             make_dummy_spectrum(IonId::HI, 16.5, 0.45, -15.0, 12.0, Some(1.1)),
             make_dummy_spectrum(IonId::OVI, 14.4, 0.22, 135.0, 0.8, Some(4.2)),
         ];
 
-        let diag = flag_sightline_anomalies(&snap, &samples, &spectra, None, Some(0.0));
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().collect();
+        let diag = flag_sightline_anomalies(&snap, &samples, &spec_refs, None, Some(0.0));
         assert_eq!(diag.provenance.stars_source, "gas-proxy");
         assert!(diag.provenance.median_log_nh.is_some());
         assert!(diag.provenance.median_log_t.is_some());
@@ -750,5 +751,42 @@ mod tests {
             .expect("HiddenSaturation anomaly expected");
         assert_eq!(sat.ion.as_deref(), Some("CIV"));
         assert_eq!(sat.metric_value, Some(80.0));
+    }
+
+    #[test]
+    fn flag_sightline_anomalies_accepts_borrowed_spectra_and_kinematics_refs() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        let spectra = [
+            make_dummy_spectrum(IonId::HI, 15.8, 0.35, -10.0, 2.0, Some(1.0)),
+            make_dummy_spectrum(IonId::CIV, 14.1, 0.18, 60.0, 0.5, Some(1.2)),
+        ];
+        let kinematics = [
+            SpectrumKinematics {
+                ew_ma: 350.0,
+                ew_err_ma: 10.0,
+                dv90_kms: 80.0,
+                v_centroid_kms: -10.0,
+                log_n_aod: 15.2,
+                log_n_aod_err: 0.05,
+                saturated: true,
+                ..Default::default()
+            },
+            SpectrumKinematics {
+                ew_ma: 180.0,
+                ew_err_ma: 10.0,
+                dv90_kms: 60.0,
+                v_centroid_kms: 60.0,
+                log_n_aod: 14.1,
+                log_n_aod_err: 0.05,
+                saturated: false,
+                ..Default::default()
+            },
+        ];
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().collect();
+        let kin_refs: Vec<&SpectrumKinematics> = kinematics.iter().collect();
+        let diag = flag_sightline_anomalies(&snap, &[], &spec_refs, Some(&kin_refs), Some(0.0));
+        let kinds: Vec<AnomalyKind> = diag.anomalies.iter().map(|a| a.kind).collect();
+        assert!(kinds.contains(&AnomalyKind::HiddenSaturation));
+        assert!(kinds.contains(&AnomalyKind::MultiphaseKinematicOffset));
     }
 }
