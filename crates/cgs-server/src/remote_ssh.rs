@@ -2901,6 +2901,8 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
         "/api/tng/",
         "/api/tap/",
         "/api/vo/",
+        "/api/ai/",
+        "/api/terminal/",
     ];
     !LOCAL_ONLY_PREFIXES.iter().any(|p| path.starts_with(p))
 }
@@ -4158,8 +4160,19 @@ Host raven
             "/api/tng/simulations",
             "/api/tap/query",
             "/api/vo/cone",
+            // AI workspace (keys, OAuth PKCE codes, local execution) and local terminal
+            "/api/ai/proxy",
+            "/api/ai/proxy/test",
+            "/api/ai/oauth/openrouter/exchange",
+            "/api/ai/providers/detect",
+            "/api/ai/execute",
+            "/api/ai/tasks",
+            "/api/terminal/status",
+            "/api/terminal/exec",
             // Path-traversal / non-canonical bypass attempts must never proxy
             "/api/x/../remote/status",
+            "/api/x/../ai/proxy",
+            "/api/x/../terminal/exec",
             "/api/..%2fremote/status",
             "/api/%2e%2e/remote/disconnect",
             "/api/%2E%2E/remote/status",
