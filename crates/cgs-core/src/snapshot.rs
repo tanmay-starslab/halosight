@@ -21,6 +21,9 @@ pub const CGS1_VERSION_LATEST: u32 = 3;
 pub const MAX_CGS1_CELLS: usize = 100_000_000;
 pub const MAX_CGS1_STARS: usize = 50_000_000;
 pub const MAX_CGS1_BHS: usize = 1_000_000;
+/// Upper bound on a single decompressed `.npy` entry inside an `.npz` archive (512 MiB)
+/// to prevent ZIP-bomb OOM DoS.
+pub const MAX_NPZ_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 /// CGS1 v3 optional block bitmask: 3D gas magnetic field `(bx_ug, by_ug, bz_ug)` [uG].
 pub const CGS1_FLAG_BFIELD: u32 = 1 << 0;
 /// CGS1 v3 optional block bitmask: gas electron number density `ne_cm3` [cm^-3].
@@ -1154,6 +1157,14 @@ impl GasSnapshot {
 
     /// Pure-Rust `.npz` reader supporting standard astrophysical array names.
     pub fn load_npz_file(path: &Path) -> Result<Self, SnapshotError> {
+        Self::load_npz_file_with_limits(path, MAX_NPZ_ENTRY_BYTES, MAX_CGS1_CELLS)
+    }
+
+    fn load_npz_file_with_limits(
+        path: &Path,
+        max_entry_bytes: u64,
+        max_cells: usize,
+    ) -> Result<Self, SnapshotError> {
         let file = File::open(path)?;
         let mut archive = zip::ZipArchive::new(file)?;
 
@@ -1164,9 +1175,21 @@ impl GasSnapshot {
                 } else {
                     format!("{candidate}.npy")
                 };
-                if let Ok(mut entry) = archive.by_name(&key) {
+                if let Ok(entry) = archive.by_name(&key) {
+                    if entry.size() > max_entry_bytes {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "NPZ entry '{key}' declared size ({} bytes) exceeds maximum allowed ({max_entry_bytes} bytes)",
+                            entry.size()
+                        )));
+                    }
                     let mut buf = Vec::new();
-                    entry.read_to_end(&mut buf)?;
+                    let limit = max_entry_bytes.saturating_add(1);
+                    entry.take(limit).read_to_end(&mut buf)?;
+                    if (buf.len() as u64) > max_entry_bytes {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "NPZ entry '{key}' decompressed size exceeds maximum allowed ({max_entry_bytes} bytes)"
+                        )));
+                    }
                     let vals = parse_npy_array(&buf)?;
                     return Ok(Some(vals));
                 }
@@ -1197,6 +1220,11 @@ impl GasSnapshot {
         };
 
         let n = x_kpc.len();
+        if n > max_cells {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "NPZ cell count {n} exceeds maximum allowed ({max_cells})"
+            )));
+        }
         let (vx_kms, vy_kms, vz_kms) = if let (Some(vx), Some(vy), Some(vz)) = (
             read_npy(&["vx_kms", "vx"])?,
             read_npy(&["vy_kms", "vy"])?,
@@ -2893,5 +2921,90 @@ mod tests {
             .unwrap();
         let err = GasSnapshot::read_cgs1(&huge_bhs[..], "huge-bhs".into()).unwrap_err();
         assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_npz_zip_bomb_and_max_cells_guard() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_npz_bomb_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Deflate-compressed NPZ entry exceeding the decompressed byte limit must be rejected.
+        let bomb_path = dir.join("bomb.npz");
+        {
+            let file = File::create(&bomb_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("x_kpc.npy", opts).unwrap();
+            // 256 KiB of zeros compresses to ~300 bytes on disk
+            let big = vec![0u8; 256 * 1024];
+            zw.write_all(&big).unwrap();
+            zw.finish().unwrap();
+        }
+        let err = GasSnapshot::load_npz_file_with_limits(&bomb_path, 16 * 1024, MAX_CGS1_CELLS)
+            .unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::InvalidFormat(_))
+                && err.to_string().contains("exceeds maximum allowed"),
+            "unexpected error for ZIP bomb: {err:?}"
+        );
+
+        // 2. Valid small NPZ exceeding max_cells must be rejected cleanly.
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        let over_cells_path = dir.join("over_cells.npz");
+        {
+            let file = File::create(&over_cells_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let vals = vec![1.0f32; 10];
+            let npy = make_npy_f32(&vals);
+            for name in ["x_kpc.npy", "y_kpc.npy", "z_kpc.npy"] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&npy).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let err_cells = GasSnapshot::load_npz_file_with_limits(
+            &over_cells_path,
+            MAX_NPZ_ENTRY_BYTES,
+            5,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_cells, SnapshotError::InvalidFormat(_))
+                && err_cells.to_string().contains("cell count"),
+            "unexpected error for max_cells: {err_cells:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

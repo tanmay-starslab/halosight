@@ -220,6 +220,118 @@ def test_swift_negative_sfr_clamped_to_zero():
         np.testing.assert_allclose(arr["sfr_msun_yr"], [0.0, 0.0, 0.0, 0.25, 0.0], rtol=1e-6, atol=0.0)
 
 
+def test_swift_and_gadget_velocity_and_bfield_unit_scaling():
+    # SWIFT with U_L = 1 Mpc, U_t = 1 Gyr => U_V = 977.79 km/s (not 1 km/s!)
+    # and Gadget/GIZMO with UnitVelocity_in_cm_per_s = 100 cm/s (0.001 km/s).
+    gyr_s = 1.0e9 * br.YR_TO_S
+    u_v_swift = MPC_CM / gyr_s  # ~9.7779e7 cm/s => ~977.79 km/s
+    u_m_swift = 1.989e43
+    a_swift = 0.5
+    with tempfile.TemporaryDirectory() as d:
+        p_swift = os.path.join(d, "swift_uv.hdf5")
+        pt0 = {k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas(n=4).items()}
+        pt0["Velocities"] = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+        pt0["MagneticField"] = np.tile([1.0, 0.0, 0.0], (4, 1))
+        pt0["InternalEnergies"] = np.full(4, 1.0)
+        _write(
+            p_swift,
+            {"BoxSize": 1.0, "Redshift": 1.0 / a_swift - 1.0, "Time": a_swift},
+            units={
+                "Unit length in cgs (U_L)": MPC_CM,
+                "Unit mass in cgs (U_M)": u_m_swift,
+                "Unit time in cgs (U_t)": gyr_s,
+            },
+            cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 1.0 / a_swift - 1.0},
+            pt0=pt0,
+        )
+        _, arr_s, _ = _load(p_swift)
+        v_s = np.stack([arr_s["vx_kms"], arr_s["vy_kms"], arr_s["vz_kms"]], axis=1)
+        vel_span_s = float(np.linalg.norm(v_s[-1] - v_s[0]))
+        expected_vel_span_s = 3.0 * (u_v_swift / br.UNIT_VEL_CMS)
+        np.testing.assert_allclose(vel_span_s, expected_vel_span_s, rtol=1e-4)
+        expected_b_s = np.sqrt(u_m_swift / (MPC_CM ** 3)) * u_v_swift * 1.0e6 / (a_swift ** 2)
+        b_mag_s = np.sqrt(arr_s["bx_ug"] ** 2 + arr_s["by_ug"] ** 2 + arr_s["bz_ug"] ** 2)
+        np.testing.assert_allclose(b_mag_s, expected_b_s, rtol=1e-4)
+
+        # Gadget/GIZMO with custom UnitVelocity_in_cm_per_s = 100.0 (m/s)
+        p_gizmo = os.path.join(d, "gizmo_uv.hdf5")
+        a_g = 0.25
+        h_g = 0.7
+        u_v_g = 100.0
+        pt0_g = _gas(n=4)
+        pt0_g["Velocities"] = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [30.0, 0.0, 0.0]])
+        pt0_g["MagneticField"] = np.tile([2.0, 0.0, 0.0], (4, 1))
+        _write(
+            p_gizmo,
+            {
+                "BoxSize": 100.0,
+                "Redshift": 1.0 / a_g - 1.0,
+                "Time": a_g,
+                "HubbleParam": h_g,
+                "ComovingIntegrationOn": 1,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": 1.989e43,
+                "UnitVelocity_in_cm_per_s": u_v_g,
+            },
+            pt0=pt0_g,
+        )
+        _, arr_g, _ = _load(p_gizmo)
+        v_g = np.stack([arr_g["vx_kms"], arr_g["vy_kms"], arr_g["vz_kms"]], axis=1)
+        vel_span_g = float(np.linalg.norm(v_g[-1] - v_g[0]))
+        expected_vel_span_g = 30.0 * np.sqrt(a_g) * (u_v_g / br.UNIT_VEL_CMS)
+        np.testing.assert_allclose(vel_span_g, expected_vel_span_g, rtol=1e-4)
+        expected_b_g = 2.0 * (h_g / (a_g ** 2)) * np.sqrt(1.989e43 / (KPC_CM ** 3)) * u_v_g * 1.0e6
+        b_mag_g = np.sqrt(arr_g["bx_ug"] ** 2 + arr_g["by_ug"] ** 2 + arr_g["bz_ug"] ** 2)
+        np.testing.assert_allclose(b_mag_g, expected_b_g, rtol=1e-4)
+
+
+def test_multishard_optional_field_mismatch_and_write_cgs1_guard():
+    import io
+
+    with tempfile.TemporaryDirectory() as d:
+        hdr = {
+            "BoxSize": 100.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 1.0,
+            "ComovingIntegrationOn": 0,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1e5,
+        }
+        # Shard 0 has NO optional fields (MagneticField, SFR, Dust_Masses)
+        s0 = os.path.join(d, "snap_000.0.hdf5")
+        _write(s0, hdr, pt0=_gas(n=4, coord=1.0))
+
+        # Shard 1 HAS MagneticField, StarFormationRate, Dust_Masses
+        s1 = os.path.join(d, "snap_000.1.hdf5")
+        pt0_1 = _gas(n=4, coord=2.0)
+        pt0_1["MagneticField"] = np.tile([1.0, 0.0, 0.0], (4, 1))
+        pt0_1["StarFormationRate"] = np.full(4, 0.5)
+        pt0_1["Dust_Masses"] = np.full(4, 1e-6)
+        _write(s1, hdr, pt0=pt0_1)
+
+        meta, arrays, stars, _stats = br.load_parttype0_multifile(s0)
+        assert meta["num_cells"] == 8
+        for key in ("bx_ug", "by_ug", "bz_ug", "sfr_msun_yr", "dust_msun"):
+            assert key in arrays
+            assert len(arrays[key]) == 8, f"{key} len {len(arrays[key])} != 8"
+
+        # write_cgs1 must succeed cleanly when all lengths match
+        buf = io.BytesIO()
+        br.write_cgs1(buf, meta, arrays, stars=stars)
+        assert len(buf.getvalue()) > 0
+
+        # write_cgs1 must raise ValueError if an optional array has mismatched length
+        bad_arrays = dict(arrays)
+        bad_arrays["bx_ug"] = arrays["bx_ug"][:4]
+        try:
+            br.write_cgs1(io.BytesIO(), meta, bad_arrays, stars=stars)
+            raise AssertionError("write_cgs1 should reject mismatched array length")
+        except ValueError as exc:
+            assert "bx_ug" in str(exc)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
