@@ -201,6 +201,76 @@ pub fn einasto_density_msun_kpc3(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e
     rho_m2 * exponent.min(700.0).exp()
 }
 
+/// Precomputed 64-point Gauss–Legendre node factors for a fixed Einasto shape parameter $\alpha_E$.
+///
+/// Since $(r'/r_{-2})^{\alpha_E} = (r/r_{-2})^{\alpha_E} \cdot t^{2\alpha_E}$, hoisting
+/// $t_k^{2\alpha_E}$ and $w_k \cdot \mathrm{half} \cdot t_k^5$ out of the per-radius loop reduces
+/// `powf` calls by $N_{\rm data}\times$ while preserving exact quadrature parity.
+#[derive(Debug, Clone, Copy)]
+struct EinastoQuadTable {
+    alpha_e: f64,
+    neg_two_over_alpha: f64,
+    t5_w: [f64; 64],
+    t_2alpha: [f64; 64],
+}
+
+impl EinastoQuadTable {
+    #[inline]
+    fn new(alpha_e: f64) -> Self {
+        let mut t5_w = [0.0_f64; 64];
+        let mut t_2alpha = [0.0_f64; 64];
+        let mut idx = 0usize;
+        for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            for k in 0..16 {
+                let dx = half * GL32_HALF_X[k];
+                let hw = half * GL32_HALF_W[k];
+                let t_pos = mid + dx;
+                let t_neg = mid - dx;
+                t5_w[idx] = hw * t_pos.powi(5);
+                t_2alpha[idx] = (t_pos * t_pos).powf(alpha_e);
+                idx += 1;
+                t5_w[idx] = hw * t_neg.powi(5);
+                t_2alpha[idx] = (t_neg * t_neg).powf(alpha_e);
+                idx += 1;
+            }
+        }
+        Self {
+            alpha_e,
+            neg_two_over_alpha: -(2.0 / alpha_e),
+            t5_w,
+            t_2alpha,
+        }
+    }
+
+    #[inline]
+    fn enclosed_mass_msun(&self, r_kpc: f64, rho_m2: f64, r_m2_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || self.alpha_e <= 0.0 {
+            return 0.0;
+        }
+        let x_alpha = (r_kpc / r_m2_kpc).powf(self.alpha_e);
+        let c = self.neg_two_over_alpha;
+        let mut integral = 0.0_f64;
+        for i in 0..64 {
+            let exponent = c * (x_alpha * self.t_2alpha[i] - 1.0);
+            if exponent >= -700.0 {
+                integral += self.t5_w[i] * exponent.min(700.0).exp();
+            }
+        }
+        8.0 * PI * r_kpc.powi(3) * rho_m2 * integral
+    }
+
+    #[inline]
+    fn v_circ_kms(&self, r_kpc: f64, rho_m2: f64, r_m2_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || self.alpha_e <= 0.0 {
+            return 0.0;
+        }
+        let m = self.enclosed_mass_msun(r_kpc, rho_m2, r_m2_kpc);
+        (G_KPC_KMS2_PER_MSUN * m / r_kpc).max(0.0).sqrt()
+    }
+}
+
 /// Einasto (1965) enclosed mass $M_{\rm Ein}(<r) = 4\pi \int_0^r r'^2 \rho_{\rm Ein}(r')\,dr'$ [$M_\odot$]
 /// evaluated via composite 32-point Gauss–Legendre quadrature with $u = (r'/r)^{1/2}$ substitution.
 #[inline]
@@ -208,27 +278,7 @@ pub fn einasto_enclosed_mass_msun(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_
     if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || alpha_e <= 0.0 {
         return 0.0;
     }
-    // Change variable: r' = r * t^2, dr' = 2 * r * t dt, t in [0, 1] -> r'^2 dr' = 2 r^3 t^5 dt
-    // Split into 2 panels [0, 0.5] and [0.5, 1.0] for >1e-13 accuracy even at small alpha_e
-    let mut integral = 0.0_f64;
-    for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
-        let mid = 0.5 * (a + b);
-        let half = 0.5 * (b - a);
-        let mut panel_sum = 0.0_f64;
-        for k in 0..16 {
-            let dx = half * GL32_HALF_X[k];
-            let w = GL32_HALF_W[k];
-            let t_pos = mid + dx;
-            let t_neg = mid - dx;
-            let r_pos = r_kpc * t_pos * t_pos;
-            let r_neg = r_kpc * t_neg * t_neg;
-            let f_pos = t_pos.powi(5) * einasto_density_msun_kpc3(r_pos, rho_m2, r_m2_kpc, alpha_e);
-            let f_neg = t_neg.powi(5) * einasto_density_msun_kpc3(r_neg, rho_m2, r_m2_kpc, alpha_e);
-            panel_sum += w * (f_pos + f_neg);
-        }
-        integral += half * panel_sum;
-    }
-    8.0 * PI * r_kpc.powi(3) * integral
+    EinastoQuadTable::new(alpha_e).enclosed_mass_msun(r_kpc, rho_m2, r_m2_kpc)
 }
 
 /// Einasto circular velocity $V_{\rm Ein}(r) = \sqrt{G M_{\rm Ein}(<r)/r}$ [$\mathrm{km\,s^{-1}}$].
@@ -1540,13 +1590,19 @@ pub fn compute_rar(decomposed: &[DecomposedCurvePoint]) -> RarResult {
 // Multi-Start Damped Levenberg-Marquardt + Nelder-Mead Fitter
 // ============================================================================
 
-/// Solve a small $p \times p$ ($p \le 4$) linear system $A x = b$ via partial-pivoting Gaussian elimination.
-fn solve_linear_small(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
+const MAX_DM_PARAMS: usize = 4;
+
+/// Stack-allocated partial-pivoting Gaussian elimination for $n \times n$ ($n \le 4$) linear systems.
+#[inline]
+fn solve_linear_stack(
+    mut a: [[f64; MAX_DM_PARAMS]; MAX_DM_PARAMS],
+    mut b: [f64; MAX_DM_PARAMS],
+    n: usize,
+) -> Option<[f64; MAX_DM_PARAMS]> {
     for col in 0..n {
         let mut piv_row = col;
         let mut piv_val = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
+        for (r, row) in a.iter().enumerate().take(n).skip(col + 1) {
             if row[col].abs() > piv_val {
                 piv_val = row[col].abs();
                 piv_row = r;
@@ -1569,7 +1625,7 @@ fn solve_linear_small(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>>
             b[r] -= factor * b[col];
         }
     }
-    let mut x = vec![0.0; n];
+    let mut x = [0.0_f64; MAX_DM_PARAMS];
     for i in (0..n).rev() {
         let mut sum = b[i];
         for c in (i + 1)..n {
@@ -1583,14 +1639,17 @@ fn solve_linear_small(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>>
     Some(x)
 }
 
-/// Invert a small symmetric positive-definite $p \times p$ matrix via column solves.
-fn invert_small_matrix(mat: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
-    let n = mat.len();
-    let mut inv = vec![vec![0.0; n]; n];
+/// Invert a small symmetric positive-definite $n \times n$ ($n \le 4$) matrix on the stack.
+#[inline]
+fn invert_small_stack(
+    mat: &[[f64; MAX_DM_PARAMS]; MAX_DM_PARAMS],
+    n: usize,
+) -> Option<[[f64; MAX_DM_PARAMS]; MAX_DM_PARAMS]> {
+    let mut inv = [[0.0_f64; MAX_DM_PARAMS]; MAX_DM_PARAMS];
     for col in 0..n {
-        let mut rhs = vec![0.0; n];
+        let mut rhs = [0.0_f64; MAX_DM_PARAMS];
         rhs[col] = 1.0;
-        let x = solve_linear_small(mat.to_vec(), rhs)?;
+        let x = solve_linear_stack(*mat, rhs, n)?;
         for r in 0..n {
             inv[r][col] = x[r];
         }
@@ -1598,6 +1657,7 @@ fn invert_small_matrix(mat: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     Some(inv)
 }
 
+#[inline]
 fn clamp_params(theta: &mut [f64], lo: &[f64], hi: &[f64]) {
     for i in 0..theta.len() {
         theta[i] = theta[i].clamp(lo[i], hi[i]);
@@ -1605,82 +1665,97 @@ fn clamp_params(theta: &mut [f64], lo: &[f64], hi: &[f64]) {
 }
 
 /// Damped Levenberg–Marquardt optimizer on weighted residuals $r_i(\theta) = (V_{\rm obs,i} - V_{\rm mod,i})/\sigma_i$.
+/// Uses stack-allocated `[f64; 4]` / `[[f64; 4]; 4]` normal equations and reusable residual/Jacobian
+/// scratch buffers to eliminate per-iteration heap allocations.
 fn run_lm_single<F>(
     init: &[f64],
     lo: &[f64],
     hi: &[f64],
     n_data: usize,
-    eval_res: &F,
+    eval_res_into: &F,
 ) -> (Vec<f64>, f64)
 where
-    F: Fn(&[f64]) -> Vec<f64>,
+    F: Fn(&[f64], &mut [f64]),
 {
     let p = init.len();
-    let mut theta = init.to_vec();
-    clamp_params(&mut theta, lo, hi);
+    debug_assert!(p <= MAX_DM_PARAMS);
+    let mut theta = [0.0_f64; MAX_DM_PARAMS];
+    theta[..p].copy_from_slice(init);
+    clamp_params(&mut theta[..p], lo, hi);
 
-    let mut res = eval_res(&theta);
+    let mut res = vec![0.0_f64; n_data];
+    let mut rp = vec![0.0_f64; n_data];
+    let mut rm = vec![0.0_f64; n_data];
+    let mut cand_res = vec![0.0_f64; n_data];
+    // Flat column-major Jacobian: column j at jmat[j * n_data .. (j + 1) * n_data]
+    let mut jmat = vec![0.0_f64; p * n_data];
+
+    eval_res_into(&theta[..p], &mut res);
     let mut chi2: f64 = res.iter().map(|r| r * r).sum();
     let mut lambda = 1.0e-2_f64;
 
     for _ in 0..80 {
-        // Central-difference Jacobian J[i][j] = d(res_i)/d(theta_j)
-        let mut jmat = vec![vec![0.0_f64; p]; n_data];
+        // Central-difference Jacobian J[i, j] = d(res_i)/d(theta_j)
         for j in 0..p {
             let h = ((hi[j] - lo[j]) * 1.0e-5).max(1.0e-6);
-            let mut tp = theta.clone();
-            let mut tm = theta.clone();
+            let mut tp = theta;
+            let mut tm = theta;
             tp[j] = (theta[j] + h).min(hi[j]);
             tm[j] = (theta[j] - h).max(lo[j]);
-            let step = (tp[j] - tm[j]).max(1e-12);
-            let rp = eval_res(&tp);
-            let rm = eval_res(&tm);
+            let inv_step = 1.0 / (tp[j] - tm[j]).max(1e-12);
+            eval_res_into(&tp[..p], &mut rp);
+            eval_res_into(&tm[..p], &mut rm);
+            let col = &mut jmat[j * n_data..(j + 1) * n_data];
             for i in 0..n_data {
-                jmat[i][j] = (rp[i] - rm[i]) / step;
+                col[i] = (rp[i] - rm[i]) * inv_step;
             }
         }
 
         // Normal equations: (J^T J + lambda * diag(J^T J)) delta = - J^T r
-        let mut jtj = vec![vec![0.0_f64; p]; p];
-        let mut g = vec![0.0_f64; p];
-        for i in 0..n_data {
-            for a in 0..p {
-                g[a] -= jmat[i][a] * res[i];
-                for b in a..p {
-                    jtj[a][b] += jmat[i][a] * jmat[i][b];
-                }
-            }
-        }
+        let mut jtj = [[0.0_f64; MAX_DM_PARAMS]; MAX_DM_PARAMS];
+        let mut g = [0.0_f64; MAX_DM_PARAMS];
         for a in 0..p {
-            for b in 0..a {
-                jtj[a][b] = jtj[b][a];
+            let col_a = &jmat[a * n_data..(a + 1) * n_data];
+            let mut ga = 0.0_f64;
+            for i in 0..n_data {
+                ga -= col_a[i] * res[i];
+            }
+            g[a] = ga;
+            for b in a..p {
+                let col_b = &jmat[b * n_data..(b + 1) * n_data];
+                let mut sab = 0.0_f64;
+                for i in 0..n_data {
+                    sab += col_a[i] * col_b[i];
+                }
+                jtj[a][b] = sab;
+                jtj[b][a] = sab;
             }
         }
 
         let mut accepted = false;
         for _ in 0..10 {
-            let mut lhs = jtj.clone();
+            let mut lhs = jtj;
             for (a, row) in lhs.iter_mut().enumerate().take(p) {
                 let d = row[a].abs().max(1.0e-8);
                 row[a] += lambda * d + 1.0e-12;
             }
-            if let Some(delta) = solve_linear_small(lhs, g.clone()) {
-                let mut cand = theta.clone();
+            if let Some(delta) = solve_linear_stack(lhs, g, p) {
+                let mut cand = theta;
                 for a in 0..p {
                     cand[a] += delta[a];
                 }
-                clamp_params(&mut cand, lo, hi);
-                let cand_res = eval_res(&cand);
+                clamp_params(&mut cand[..p], lo, hi);
+                eval_res_into(&cand[..p], &mut cand_res);
                 let cand_chi2: f64 = cand_res.iter().map(|r| r * r).sum();
                 if cand_chi2.is_finite() && cand_chi2 < chi2 {
                     let rel_improv = (chi2 - cand_chi2) / chi2.max(1.0e-12);
                     theta = cand;
-                    res = cand_res;
+                    std::mem::swap(&mut res, &mut cand_res);
                     chi2 = cand_chi2;
                     lambda = (lambda * 0.35).max(1.0e-9);
                     accepted = true;
                     if rel_improv < 1.0e-11 {
-                        return (theta, chi2);
+                        return (theta[..p].to_vec(), chi2);
                     }
                     break;
                 }
@@ -1692,10 +1767,11 @@ where
         }
     }
 
-    (theta, chi2)
+    (theta[..p].to_vec(), chi2)
 }
 
 /// Nelder–Mead simplex polish around the best LM solution (handles flat or boundary-hugging directions cleanly).
+/// Stack-allocated simplex (`p <= 4`) with zero per-iteration heap allocations.
 fn run_nelder_mead_polish<F>(
     start: &[f64],
     lo: &[f64],
@@ -1706,86 +1782,91 @@ where
     F: Fn(&[f64]) -> f64,
 {
     let p = start.len();
-    let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(p + 1);
-    let mut s0 = start.to_vec();
-    clamp_params(&mut s0, lo, hi);
-    simplex.push((s0.clone(), eval_chi2(&s0)));
+    debug_assert!(p <= MAX_DM_PARAMS);
+    let mut simplex = [([0.0_f64; MAX_DM_PARAMS], f64::INFINITY); MAX_DM_PARAMS + 1];
+    let mut s0 = [0.0_f64; MAX_DM_PARAMS];
+    s0[..p].copy_from_slice(start);
+    clamp_params(&mut s0[..p], lo, hi);
+    simplex[0] = (s0, eval_chi2(&s0[..p]));
 
     for j in 0..p {
-        let mut v = s0.clone();
+        let mut v = s0;
         let step = 0.04 * (hi[j] - lo[j]);
         if v[j] + step <= hi[j] {
             v[j] += step;
         } else {
             v[j] -= step;
         }
-        clamp_params(&mut v, lo, hi);
-        let val = eval_chi2(&v);
-        simplex.push((v, val));
+        clamp_params(&mut v[..p], lo, hi);
+        let val = eval_chi2(&v[..p]);
+        simplex[j + 1] = (v, val);
     }
 
+    let simplex_slice = &mut simplex[..=p];
+    let inv_p = 1.0 / (p as f64);
+
     for _ in 0..180 {
-        simplex.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-        let spread = (simplex[p].1 - simplex[0].1).abs();
+        simplex_slice.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+        let spread = (simplex_slice[p].1 - simplex_slice[0].1).abs();
         if spread < 1.0e-10 {
             break;
         }
         // Centroid of best p vertices
-        let mut centroid = vec![0.0; p];
-        for vertex in simplex.iter().take(p) {
+        let mut centroid = [0.0_f64; MAX_DM_PARAMS];
+        for vertex in simplex_slice.iter().take(p) {
             for j in 0..p {
-                centroid[j] += vertex.0[j] / p as f64;
+                centroid[j] += vertex.0[j] * inv_p;
             }
         }
         // Reflection
-        let mut xr = vec![0.0; p];
+        let mut xr = [0.0_f64; MAX_DM_PARAMS];
         for j in 0..p {
-            xr[j] = centroid[j] + (centroid[j] - simplex[p].0[j]);
+            xr[j] = centroid[j] + (centroid[j] - simplex_slice[p].0[j]);
         }
-        clamp_params(&mut xr, lo, hi);
-        let fr = eval_chi2(&xr);
+        clamp_params(&mut xr[..p], lo, hi);
+        let fr = eval_chi2(&xr[..p]);
 
-        if fr < simplex[0].1 {
+        if fr < simplex_slice[0].1 {
             // Expansion
-            let mut xe = vec![0.0; p];
+            let mut xe = [0.0_f64; MAX_DM_PARAMS];
             for j in 0..p {
                 xe[j] = centroid[j] + 2.0 * (xr[j] - centroid[j]);
             }
-            clamp_params(&mut xe, lo, hi);
-            let fe = eval_chi2(&xe);
+            clamp_params(&mut xe[..p], lo, hi);
+            let fe = eval_chi2(&xe[..p]);
             if fe < fr {
-                simplex[p] = (xe, fe);
+                simplex_slice[p] = (xe, fe);
             } else {
-                simplex[p] = (xr, fr);
+                simplex_slice[p] = (xr, fr);
             }
-        } else if fr < simplex[p - 1].1 {
-            simplex[p] = (xr, fr);
+        } else if fr < simplex_slice[p - 1].1 {
+            simplex_slice[p] = (xr, fr);
         } else {
             // Contraction
-            let mut xc = vec![0.0; p];
+            let mut xc = [0.0_f64; MAX_DM_PARAMS];
             for j in 0..p {
-                xc[j] = centroid[j] + 0.5 * (simplex[p].0[j] - centroid[j]);
+                xc[j] = centroid[j] + 0.5 * (simplex_slice[p].0[j] - centroid[j]);
             }
-            clamp_params(&mut xc, lo, hi);
-            let fc = eval_chi2(&xc);
-            if fc < simplex[p].1 {
-                simplex[p] = (xc, fc);
+            clamp_params(&mut xc[..p], lo, hi);
+            let fc = eval_chi2(&xc[..p]);
+            if fc < simplex_slice[p].1 {
+                simplex_slice[p] = (xc, fc);
             } else {
                 // Shrink
-                let best = simplex[0].0.clone();
-                for vertex in simplex.iter_mut().skip(1) {
+                let best = simplex_slice[0].0;
+                for vertex in simplex_slice.iter_mut().skip(1) {
                     for j in 0..p {
                         vertex.0[j] = best[j] + 0.5 * (vertex.0[j] - best[j]);
                     }
-                    clamp_params(&mut vertex.0, lo, hi);
-                    vertex.1 = eval_chi2(&vertex.0);
+                    clamp_params(&mut vertex.0[..p], lo, hi);
+                    vertex.1 = eval_chi2(&vertex.0[..p]);
                 }
             }
         }
     }
 
-    simplex.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-    simplex[0].clone()
+    simplex_slice.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    (simplex_slice[0].0[..p].to_vec(), simplex_slice[0].1)
 }
 
 /// Estimate $1\sigma$ parameter uncertainties from finite-difference Jacobian covariance $(J^T W J)^{-1}$.
@@ -1795,41 +1876,51 @@ fn estimate_param_sigmas<F>(
     hi: &[f64],
     n_data: usize,
     chi2_red: f64,
-    eval_res: &F,
+    eval_res_into: &F,
 ) -> Vec<f64>
 where
-    F: Fn(&[f64]) -> Vec<f64>,
+    F: Fn(&[f64], &mut [f64]),
 {
     let p = theta.len();
-    let mut jmat = vec![vec![0.0_f64; p]; n_data];
+    debug_assert!(p <= MAX_DM_PARAMS);
+    let mut jmat = vec![0.0_f64; p * n_data];
+    let mut rp = vec![0.0_f64; n_data];
+    let mut rm = vec![0.0_f64; n_data];
+    let mut th_arr = [0.0_f64; MAX_DM_PARAMS];
+    th_arr[..p].copy_from_slice(theta);
+
     for j in 0..p {
         let h = ((hi[j] - lo[j]) * 1.0e-4).max(1.0e-5);
-        let mut tp = theta.to_vec();
-        let mut tm = theta.to_vec();
-        tp[j] = (theta[j] + h).min(hi[j]);
-        tm[j] = (theta[j] - h).max(lo[j]);
-        let step = (tp[j] - tm[j]).max(1e-12);
-        let rp = eval_res(&tp);
-        let rm = eval_res(&tm);
+        let mut tp = th_arr;
+        let mut tm = th_arr;
+        tp[j] = (th_arr[j] + h).min(hi[j]);
+        tm[j] = (th_arr[j] - h).max(lo[j]);
+        let inv_step = 1.0 / (tp[j] - tm[j]).max(1e-12);
+        eval_res_into(&tp[..p], &mut rp);
+        eval_res_into(&tm[..p], &mut rm);
+        let col = &mut jmat[j * n_data..(j + 1) * n_data];
         for i in 0..n_data {
-            jmat[i][j] = (rp[i] - rm[i]) / step;
+            col[i] = (rp[i] - rm[i]) * inv_step;
         }
     }
 
-    let mut jtj = vec![vec![0.0_f64; p]; p];
-    for jrow in jmat.iter().take(n_data) {
-        for a in 0..p {
-            for b in 0..p {
-                jtj[a][b] += jrow[a] * jrow[b];
+    let mut jtj = [[0.0_f64; MAX_DM_PARAMS]; MAX_DM_PARAMS];
+    for a in 0..p {
+        let col_a = &jmat[a * n_data..(a + 1) * n_data];
+        for b in a..p {
+            let col_b = &jmat[b * n_data..(b + 1) * n_data];
+            let mut sab = 0.0_f64;
+            for i in 0..n_data {
+                sab += col_a[i] * col_b[i];
             }
+            jtj[a][b] = sab;
+            jtj[b][a] = sab;
         }
-    }
-    for (a, row) in jtj.iter_mut().enumerate() {
-        row[a] += 1.0e-6;
+        jtj[a][a] += 1.0e-6;
     }
 
     let scale = chi2_red.max(1.0);
-    if let Some(cov) = invert_small_matrix(&jtj) {
+    if let Some(cov) = invert_small_stack(&jtj, p) {
         (0..p)
             .map(|j| {
                 let var = (cov[j][j] * scale).max(0.0);
@@ -1967,25 +2058,104 @@ fn fit_single_dm_model(
         }
     };
 
-    let eval_res = |th: &[f64]| -> Vec<f64> {
-        decomposed
-            .iter()
-            .map(|p| {
-                let v_dm = eval_v_dm(p.r_kpc, th);
-                let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5)
-            })
-            .collect()
+    let eval_res_into = |th: &[f64], out: &mut [f64]| {
+        match kind {
+            DmProfileKind::Nfw => {
+                let m200 = 10.0_f64.powf(th[0]);
+                let c200 = th[1];
+                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
+                    let v_dm = nfw_v_circ_kms(p.r_kpc, m200, c200, redshift);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                }
+            }
+            DmProfileKind::Einasto => {
+                let rho_m2 = 10.0_f64.powf(th[0]);
+                let r_m2 = 10.0_f64.powf(th[1]);
+                let quad = EinastoQuadTable::new(th[2]);
+                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
+                    let v_dm = quad.v_circ_kms(p.r_kpc, rho_m2, r_m2);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                }
+            }
+            DmProfileKind::CoreNfw => {
+                let m200 = 10.0_f64.powf(th[0]);
+                let c200 = th[1];
+                let nc = th[2];
+                let rc = 10.0_f64.powf(th[3]);
+                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
+                    let v_dm = core_nfw_v_circ_kms(p.r_kpc, m200, c200, nc, rc, redshift);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                }
+            }
+            DmProfileKind::Burkert => {
+                let rho0 = 10.0_f64.powf(th[0]);
+                let r0 = 10.0_f64.powf(th[1]);
+                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
+                    let v_dm = burkert_v_circ_kms(p.r_kpc, rho0, r0);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                }
+            }
+        }
     };
     let eval_chi2 = |th: &[f64]| -> f64 {
-        eval_res(th).iter().map(|r| r * r).sum()
+        let mut chi2 = 0.0_f64;
+        match kind {
+            DmProfileKind::Nfw => {
+                let m200 = 10.0_f64.powf(th[0]);
+                let c200 = th[1];
+                for p in decomposed {
+                    let v_dm = nfw_v_circ_kms(p.r_kpc, m200, c200, redshift);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    chi2 += r * r;
+                }
+            }
+            DmProfileKind::Einasto => {
+                let rho_m2 = 10.0_f64.powf(th[0]);
+                let r_m2 = 10.0_f64.powf(th[1]);
+                let quad = EinastoQuadTable::new(th[2]);
+                for p in decomposed {
+                    let v_dm = quad.v_circ_kms(p.r_kpc, rho_m2, r_m2);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    chi2 += r * r;
+                }
+            }
+            DmProfileKind::CoreNfw => {
+                let m200 = 10.0_f64.powf(th[0]);
+                let c200 = th[1];
+                let nc = th[2];
+                let rc = 10.0_f64.powf(th[3]);
+                for p in decomposed {
+                    let v_dm = core_nfw_v_circ_kms(p.r_kpc, m200, c200, nc, rc, redshift);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    chi2 += r * r;
+                }
+            }
+            DmProfileKind::Burkert => {
+                let rho0 = 10.0_f64.powf(th[0]);
+                let r0 = 10.0_f64.powf(th[1]);
+                for p in decomposed {
+                    let v_dm = burkert_v_circ_kms(p.r_kpc, rho0, r0);
+                    let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
+                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    chi2 += r * r;
+                }
+            }
+        }
+        chi2
     };
 
     // Multi-start LM
     let mut best_theta = starts[0].clone();
     let mut best_chi2 = f64::INFINITY;
     for init in &starts {
-        let (th, c2) = run_lm_single(init, &lo, &hi, n_data, &eval_res);
+        let (th, c2) = run_lm_single(init, &lo, &hi, n_data, &eval_res_into);
         if c2.is_finite() && c2 < best_chi2 {
             best_chi2 = c2;
             best_theta = th;
@@ -1996,7 +2166,7 @@ fn fit_single_dm_model(
     if nm_c2.is_finite() && nm_c2 < best_chi2 {
         best_theta = nm_th;
         best_chi2 = nm_c2;
-        let (ref_th, ref_c2) = run_lm_single(&best_theta, &lo, &hi, n_data, &eval_res);
+        let (ref_th, ref_c2) = run_lm_single(&best_theta, &lo, &hi, n_data, &eval_res_into);
         if ref_c2.is_finite() && ref_c2 < best_chi2 {
             best_theta = ref_th;
             best_chi2 = ref_c2;
@@ -2008,7 +2178,7 @@ fn fit_single_dm_model(
     let chi2_red = best_chi2 / dof as f64;
     let aic = best_chi2 + 2.0 * (k as f64);
     let bic = best_chi2 + (k as f64) * (n_data.max(1) as f64).ln();
-    let sigmas = estimate_param_sigmas(&best_theta, &lo, &hi, n_data, chi2_red, &eval_res);
+    let sigmas = estimate_param_sigmas(&best_theta, &lo, &hi, n_data, chi2_red, &eval_res_into);
 
     // Derive physical quantities and structured parameter estimates
     let (
@@ -3014,6 +3184,71 @@ mod tests {
         assert!(!dec.is_empty());
         for p in &dec {
             assert!(p.v_bar_kms.is_finite() && p.v_dm_inferred_kms.is_finite());
+        }
+    }
+
+    #[test]
+    fn dm_halos_batch8_einasto_quad_table_and_stack_lm_parity() {
+        // 1. Verify EinastoQuadTable matches direct 64-pt quadrature over einasto_density_msun_kpc3 to <= 1e-12
+        let rho_m2 = 2.4e6_f64;
+        let r_m2 = 18.5_f64;
+        for &alpha_e in &[0.08_f64, 0.17, 0.35, 0.85] {
+            let quad = EinastoQuadTable::new(alpha_e);
+            for &r_kpc in &[0.5_f64, 3.0, 18.5, 65.0, 180.0] {
+                let mut ref_integral = 0.0_f64;
+                for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
+                    let mid = 0.5 * (a + b);
+                    let half = 0.5 * (b - a);
+                    let mut panel_sum = 0.0_f64;
+                    for k in 0..16 {
+                        let dx = half * GL32_HALF_X[k];
+                        let w = GL32_HALF_W[k];
+                        let t_pos = mid + dx;
+                        let t_neg = mid - dx;
+                        let f_pos = t_pos.powi(5)
+                            * einasto_density_msun_kpc3(r_kpc * t_pos * t_pos, rho_m2, r_m2, alpha_e);
+                        let f_neg = t_neg.powi(5)
+                            * einasto_density_msun_kpc3(r_kpc * t_neg * t_neg, rho_m2, r_m2, alpha_e);
+                        panel_sum += w * (f_pos + f_neg);
+                    }
+                    ref_integral += half * panel_sum;
+                }
+                let m_ref = 8.0 * PI * r_kpc.powi(3) * ref_integral;
+                let m_fast = quad.enclosed_mass_msun(r_kpc, rho_m2, r_m2);
+                assert!(
+                    (m_fast - m_ref).abs() <= 1e-12 * m_ref.abs().max(1.0),
+                    "Einasto mass mismatch at alpha={alpha_e}, r={r_kpc}: fast={m_fast} vs ref={m_ref}"
+                );
+            }
+        }
+
+        // 2. Verify stack-based LM + Nelder-Mead recovers exact synthetic 3-param Einasto parameters
+        let true_th = [6.5_f64, 1.15, 0.22];
+        let quad_true = EinastoQuadTable::new(true_th[2]);
+        let radii: Vec<f64> = (1..=20).map(|i| i as f64 * 1.5).collect();
+        let v_obs: Vec<f64> = radii
+            .iter()
+            .map(|&r| quad_true.v_circ_kms(r, 10.0_f64.powf(true_th[0]), 10.0_f64.powf(true_th[1])))
+            .collect();
+        let lo = [4.0, -0.5, 0.06];
+        let hi = [9.5, 2.5, 1.20];
+        let eval_res_into = |th: &[f64], out: &mut [f64]| {
+            let rho = 10.0_f64.powf(th[0]);
+            let rm2 = 10.0_f64.powf(th[1]);
+            let q = EinastoQuadTable::new(th[2]);
+            for (i, &r) in radii.iter().enumerate() {
+                out[i] = (v_obs[i] - q.v_circ_kms(r, rho, rm2)) / 1.0;
+            }
+        };
+        let (sol, chi2) = run_lm_single(&[6.2, 1.0, 0.30], &lo, &hi, radii.len(), &eval_res_into);
+        assert!(chi2 < 1e-10, "stack LM failed to converge: chi2={chi2}");
+        for j in 0..3 {
+            assert!(
+                (sol[j] - true_th[j]).abs() < 1e-4,
+                "param {j} mismatch: got {} vs {}",
+                sol[j],
+                true_th[j]
+            );
         }
     }
 }

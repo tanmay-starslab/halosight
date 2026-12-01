@@ -1825,8 +1825,9 @@ fn extract_snapshot_igm_skewers(
         let (t0, gamma) = empirical_thermal_state(z);
         return synthesize_highz_igm_skewers(z, n_skewers, n_pixels, box_length_hmpc, t0, gamma, seed);
     }
-    nh_sorted.sort_by(|a, b| a.total_cmp(b));
-    let nh_median = nh_sorted[nh_sorted.len() / 2].max(1e-12);
+    let mid = nh_sorted.len() / 2;
+    let (_, &mut nh_med, _) = nh_sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let nh_median = nh_med.max(1e-12);
 
     let mut xmin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -1904,20 +1905,23 @@ fn extract_snapshot_igm_skewers(
                 return (tau_hi, tau_heii);
             }
 
-            // Deposit cells onto periodic velocity pixels with thermal Doppler Gaussian kernel
+            // Deposit cells onto periodic velocity pixels with symmetric thermal Doppler Gaussian kernel
+            let mut kern = [0.0_f64; 72];
+            let he_factor = 0.25 * eta_base;
+            let cell_scale = (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
             for &ci in cell_ids {
                 let z_frac = (((snap.z_kpc[ci] as f64) - zmin) / lz).clamp(0.0, 0.999999);
                 let v_hubble = z_frac * velocity_length_kms;
                 let v_pec = (snap.vz_kms[ci] as f64).clamp(-400.0, 400.0);
                 let v_center = (v_hubble + v_pec).rem_euclid(velocity_length_kms);
-                let p_center = (v_center / dv_kms).floor() as isize;
+                let pc = ((v_center / dv_kms).floor() as isize).rem_euclid(n_pixels as isize) as usize;
 
                 let nh = (snap.nh_cm3[ci] as f64).max(1e-12);
                 let xhi = snap.neutral_fraction(ci).clamp(1e-6, 1.0);
                 let temp = (snap.temp_k[ci] as f64).clamp(1e3, 1e7);
                 let b_kms = (2.0 * K_BOLTZ_CGS * temp / M_PROTON_G).sqrt() * 1e-5;
                 let sigma_pix = (b_kms / (std::f64::consts::SQRT_2 * dv_kms)).clamp(0.6, 20.0);
-                let half_win = (3.5 * sigma_pix).ceil() as isize;
+                let half_win = ((3.5 * sigma_pix).ceil() as usize).min(71);
 
                 // Scaled neutral density to IGM pathlength.
                 // Velocity-integrated optical depth per cell is sigma0_lya * N_HI, so dividing by
@@ -1926,20 +1930,44 @@ fn extract_snapshot_igm_skewers(
                 // conserves sum(tau_v) * dv_cm_s = sigma0_lya * N_HI across all dv_kms and T.
                 let n_hi_eff = (nh / nh_median) * mean_nh_cm3(z) * xhi;
                 let tau_cell = (sigma0_lya * n_hi_eff * dl_cm / dv_cm_s).max(0.0);
-                let cell_scale = (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
 
-                let mut w_sum = 0.0_f64;
-                for dp in -half_win..=half_win {
-                    w_sum += (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp();
+                // Exploit even Gaussian symmetry w(-d) == w(+d): evaluate exp() once per d in 1..=half_win
+                let inv_2sig2 = -0.5 / (sigma_pix * sigma_pix);
+                kern[0] = 1.0;
+                let mut w_sum = 1.0_f64;
+                for (d, slot) in kern.iter_mut().enumerate().take(half_win + 1).skip(1) {
+                    let df = d as f64;
+                    let wd = (inv_2sig2 * df * df).exp();
+                    *slot = wd;
+                    w_sum += 2.0 * wd;
                 }
-                let inv_w_sum = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 };
+                let norm_scale = (tau_cell * cell_scale) / w_sum;
 
-                for dp in -half_win..=half_win {
-                    let p = (p_center + dp).rem_euclid(n_pixels as isize) as usize;
-                    let w = (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp() * inv_w_sum;
-                    let add = tau_cell * w * cell_scale;
-                    tau_hi[p] += add;
-                    tau_heii[p] += 0.25 * eta_base * add;
+                let add0 = norm_scale * kern[0];
+                tau_hi[pc] += add0;
+                tau_heii[pc] += he_factor * add0;
+                for (d, &wd) in kern.iter().enumerate().take(half_win + 1).skip(1) {
+                    let add = norm_scale * wd;
+                    let add_he = he_factor * add;
+                    let p_pos = if pc + d < n_pixels {
+                        pc + d
+                    } else {
+                        (pc + d) % n_pixels
+                    };
+                    let p_neg = if pc >= d {
+                        pc - d
+                    } else {
+                        let d_mod = if d < n_pixels { d } else { d % n_pixels };
+                        if pc >= d_mod {
+                            pc - d_mod
+                        } else {
+                            pc + n_pixels - d_mod
+                        }
+                    };
+                    tau_hi[p_pos] += add;
+                    tau_heii[p_pos] += add_he;
+                    tau_hi[p_neg] += add;
+                    tau_heii[p_neg] += add_he;
                 }
             }
 
@@ -3002,9 +3030,9 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
         vec![1.0_f64; n3]
     } else {
         let mut smooth_vals: Vec<f64> = smooth_k.iter().map(|c| c.re).collect();
-        smooth_vals.sort_by(|a, b| a.total_cmp(b));
         let thresh_idx = (((1.0 - target_x_hii) * (n3 as f64)).round() as usize).min(n3 - 1);
-        let threshold = smooth_vals[thresh_idx];
+        let (_, &mut threshold, _) =
+            smooth_vals.select_nth_unstable_by(thresh_idx, |a, b| a.total_cmp(b));
         smooth_k
             .iter()
             .map(|c| if c.re >= threshold { 1.0 } else { 0.0 })
@@ -3884,5 +3912,68 @@ mod tests {
                 with_rsd.tb_rms_mk
             );
         }
+    }
+
+    #[test]
+    fn igm_eor_batch8_symmetric_gaussian_deposition_and_quantile_parity() {
+        // 1. Verify symmetric Gaussian deposition with wrap-around matches naive two-pass rem_euclid
+        //    loop across both interior and periodic-boundary centers to <= 1e-12.
+        let n_pixels = 64usize;
+        for &(pc, sigma_pix) in &[(0usize, 1.2_f64), (3usize, 7.5), (61usize, 15.0), (32usize, 20.0)] {
+            let half_win = (3.5 * sigma_pix).ceil() as isize;
+            let mut tau_ref = vec![0.0_f64; n_pixels];
+            let mut w_sum_ref = 0.0_f64;
+            for dp in -half_win..=half_win {
+                w_sum_ref += (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp();
+            }
+            for dp in -half_win..=half_win {
+                let p = (pc as isize + dp).rem_euclid(n_pixels as isize) as usize;
+                let w = (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp() / w_sum_ref;
+                tau_ref[p] += 2.75 * w;
+            }
+
+            let mut tau_fast = vec![0.0_f64; n_pixels];
+            let hw = (half_win as usize).min(71);
+            let mut kern = [0.0_f64; 72];
+            let inv_2sig2 = -0.5 / (sigma_pix * sigma_pix);
+            kern[0] = 1.0;
+            let mut w_sum_fast = 1.0_f64;
+            for (d, slot) in kern.iter_mut().enumerate().take(hw + 1).skip(1) {
+                let df = d as f64;
+                let wd = (inv_2sig2 * df * df).exp();
+                *slot = wd;
+                w_sum_fast += 2.0 * wd;
+            }
+            let norm_scale = 2.75 / w_sum_fast;
+            tau_fast[pc] += norm_scale * kern[0];
+            for (d, &wd) in kern.iter().enumerate().take(hw + 1).skip(1) {
+                let add = norm_scale * wd;
+                let p_pos = if pc + d < n_pixels { pc + d } else { (pc + d) % n_pixels };
+                let p_neg = if pc >= d {
+                    pc - d
+                } else {
+                    let d_mod = if d < n_pixels { d } else { d % n_pixels };
+                    if pc >= d_mod { pc - d_mod } else { pc + n_pixels - d_mod }
+                };
+                tau_fast[p_pos] += add;
+                tau_fast[p_neg] += add;
+            }
+
+            for p in 0..n_pixels {
+                assert!(
+                    (tau_fast[p] - tau_ref[p]).abs() <= 1e-12 * tau_ref[p].abs().max(1.0),
+                    "Gaussian wrap mismatch at pc={pc}, sigma={sigma_pix}, p={p}: fast={} vs ref={}",
+                    tau_fast[p],
+                    tau_ref[p]
+                );
+            }
+        }
+
+        // 2. Verify snapshot skewer extraction runs cleanly with select_nth_unstable_by & symmetric kernel
+        let snap = GasSnapshot::generate_synthetic_cgm(96, 23);
+        let ens_a = extract_snapshot_igm_skewers(&snap, 3.0, 16, 128, 20.0, 42);
+        let ens_b = extract_snapshot_igm_skewers(&snap, 3.0, 16, 128, 20.0, 42);
+        assert_eq!(ens_a.tau_hi_skewers, ens_b.tau_hi_skewers);
+        assert_eq!(ens_a.tau_heii_skewers, ens_b.tau_heii_skewers);
     }
 }

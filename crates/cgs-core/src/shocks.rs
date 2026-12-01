@@ -234,9 +234,10 @@ fn sound_speed_cms(temp_k: f64) -> f64 {
     ((GAMMA_IDEAL * K_B_ERG_K * temp_k.max(1.0)) / (MU_IONIZED * M_P_G)).sqrt()
 }
 
-/// Solve a $3\times 3$ symmetric linear system $A x = b$ with mild Tikhonov damping for degenerate stencils.
+/// Invert a $3\times 3$ symmetric normal matrix $A$ with mild Tikhonov damping for degenerate
+/// stencils, returning `[[0.0; 3]; 3]` when singular.
 #[inline]
-fn solve_sym_3x3(mut a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
+fn invert_sym_3x3(mut a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let trace = (a[0][0] + a[1][1] + a[2][2]).max(1e-30);
     let reg = 1e-6 * trace;
     a[0][0] += reg;
@@ -247,7 +248,7 @@ fn solve_sym_3x3(mut a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
         - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     if det.abs() < 1e-30 || !det.is_finite() {
-        return [0.0, 0.0, 0.0];
+        return [[0.0; 3]; 3];
     }
     let inv_det = 1.0 / det;
     let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
@@ -260,10 +261,28 @@ fn solve_sym_3x3(mut a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
     let c21 = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]);
     let c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0];
     [
-        (c00 * b[0] + c10 * b[1] + c20 * b[2]) * inv_det,
-        (c01 * b[0] + c11 * b[1] + c21 * b[2]) * inv_det,
-        (c02 * b[0] + c12 * b[1] + c22 * b[2]) * inv_det,
+        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
     ]
+}
+
+#[inline]
+fn mat3_vec3(m: &[[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * b[0] + m[0][1] * b[1] + m[0][2] * b[2],
+        m[1][0] * b[0] + m[1][1] * b[1] + m[1][2] * b[2],
+        m[2][0] * b[0] + m[2][1] * b[1] + m[2][2] * b[2],
+    ]
+}
+
+struct CellThermo {
+    rho: f64,
+    tk: f64,
+    p: f64,
+    vol: f64,
+    ln_rho: f64,
+    ln_t: f64,
 }
 
 struct CellGrad {
@@ -309,8 +328,8 @@ pub fn analyze_shocks(
     let mach_min = req.mach_min.unwrap_or(DEFAULT_SHOCK_MACH_MIN).clamp(1.05, 10.0);
     let k_nn = req.k_neighbors.unwrap_or(18).clamp(8, 32).min(n);
 
-    // Precompute cell thermodynamic scalars in FP64 (parallel)
-    let thermo: Vec<(f64, f64, f64, f64)> = (0..n)
+    // Precompute cell thermodynamic scalars & logs in FP64 once per cell (parallel)
+    let thermo: Vec<CellThermo> = (0..n)
         .into_par_iter()
         .map(|i| {
             let nh = (snap.nh_cm3[i] as f64).max(1e-30);
@@ -318,102 +337,116 @@ pub fn analyze_shocks(
             let rho = cell_rho_cgs(nh);
             let p = cell_pressure_cgs(nh, tk);
             let vol = cell_volume_kpc3(snap, i);
-            (rho, tk, p, vol)
+            CellThermo {
+                rho,
+                tk,
+                p,
+                vol,
+                ln_rho: rho.ln(),
+                ln_t: tk.ln(),
+            }
         })
         .collect();
 
     // Pass 1: Parallel weighted least-squares local gradients (div v, grad T, grad rho, grad P)
+    // Reuses a per-thread kNN scratch buffer, precomputed (ln_rho, ln_t) (zero inner-loop ln()),
+    // single 3x3 normal matrix inversion per cell, and ideal-gas identity grad_p = grad_rho + grad_t.
     let grads: Vec<CellGrad> = (0..n)
         .into_par_iter()
-        .map(|i| {
-            let p_i = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
-            let nbs = index.nearest_k(p_i, k_nn);
-            let mut m_mat = [[0.0_f64; 3]; 3];
-            let mut b_vx = [0.0_f64; 3];
-            let mut b_vy = [0.0_f64; 3];
-            let mut b_vz = [0.0_f64; 3];
-            let mut b_t = [0.0_f64; 3];
-            let mut b_rho = [0.0_f64; 3];
-            let mut b_p = [0.0_f64; 3];
+        .map_init(
+            || Vec::<(usize, f32)>::with_capacity(k_nn),
+            |nbs, i| {
+                let p_i = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+                index.nearest_k_into(p_i, k_nn, nbs);
+                let mut m_mat = [[0.0_f64; 3]; 3];
+                let mut b_vx = [0.0_f64; 3];
+                let mut b_vy = [0.0_f64; 3];
+                let mut b_vz = [0.0_f64; 3];
+                let mut b_t = [0.0_f64; 3];
+                let mut b_rho = [0.0_f64; 3];
 
-            let (rho_i, t_i, press_i, vol_i) = thermo[i];
-            let vx_i = snap.vx_kms[i] as f64;
-            let vy_i = snap.vy_kms[i] as f64;
-            let vz_i = snap.vz_kms[i] as f64;
+                let ti = &thermo[i];
+                let ln_rho_i = ti.ln_rho;
+                let ln_t_i = ti.ln_t;
+                let vol_i = ti.vol;
+                let vx_i = snap.vx_kms[i] as f64;
+                let vy_i = snap.vy_kms[i] as f64;
+                let vz_i = snap.vz_kms[i] as f64;
 
-            let mut dist_sum = 0.0_f64;
-            let mut dist_cnt = 0usize;
-            for &(j, d_f32) in &nbs {
-                if j == i {
-                    continue;
+                let mut dist_sum = 0.0_f64;
+                let mut dist_cnt = 0usize;
+                for &(j, d_f32) in nbs.iter() {
+                    if j == i {
+                        continue;
+                    }
+                    let d = d_f32 as f64;
+                    if d <= 1e-12 || !d.is_finite() {
+                        continue;
+                    }
+                    dist_sum += d;
+                    dist_cnt += 1;
                 }
-                let d = d_f32 as f64;
-                if d <= 1e-12 || !d.is_finite() {
-                    continue;
-                }
-                dist_sum += d;
-                dist_cnt += 1;
-            }
-            let h_mean = if dist_cnt > 0 {
-                dist_sum / dist_cnt as f64
-            } else {
-                (vol_i.cbrt()).max(snap.hsml_kpc[i] as f64).max(1e-3)
-            };
-            let eps2 = (0.25 * h_mean) * (0.25 * h_mean);
+                let h_mean = if dist_cnt > 0 {
+                    dist_sum / dist_cnt as f64
+                } else {
+                    (vol_i.cbrt()).max(snap.hsml_kpc[i] as f64).max(1e-3)
+                };
+                let eps2 = (0.25 * h_mean) * (0.25 * h_mean);
 
-            for &(j, d_f32) in &nbs {
-                if j == i {
-                    continue;
-                }
-                let d = d_f32 as f64;
-                if d <= 1e-12 || !d.is_finite() {
-                    continue;
-                }
-                let dx = snap.x_kpc[j] as f64 - p_i[0] as f64;
-                let dy = snap.y_kpc[j] as f64 - p_i[1] as f64;
-                let dz = snap.z_kpc[j] as f64 - p_i[2] as f64;
-                let dr = [dx, dy, dz];
-                let w = 1.0 / (d * d + eps2);
+                for &(j, d_f32) in nbs.iter() {
+                    if j == i {
+                        continue;
+                    }
+                    let d = d_f32 as f64;
+                    if d <= 1e-12 || !d.is_finite() {
+                        continue;
+                    }
+                    let dx = snap.x_kpc[j] as f64 - p_i[0] as f64;
+                    let dy = snap.y_kpc[j] as f64 - p_i[1] as f64;
+                    let dz = snap.z_kpc[j] as f64 - p_i[2] as f64;
+                    let dr = [dx, dy, dz];
+                    let w = 1.0 / (d * d + eps2);
 
-                let (rho_j, t_j, press_j, _) = thermo[j];
-                let dvx = snap.vx_kms[j] as f64 - vx_i;
-                let dvy = snap.vy_kms[j] as f64 - vy_i;
-                let dvz = snap.vz_kms[j] as f64 - vz_i;
-                // Use log-gradients for thermodynamic quantities so multi-decade jumps stay well-conditioned
-                let dt = (t_j / t_i).ln();
-                let drho = (rho_j / rho_i).ln();
-                let dp = (press_j / press_i).ln();
+                    let tj = &thermo[j];
+                    let dvx = snap.vx_kms[j] as f64 - vx_i;
+                    let dvy = snap.vy_kms[j] as f64 - vy_i;
+                    let dvz = snap.vz_kms[j] as f64 - vz_i;
+                    // Log-differences from precomputed (ln_t, ln_rho) — zero inner-loop ln()/div
+                    let dt = tj.ln_t - ln_t_i;
+                    let drho = tj.ln_rho - ln_rho_i;
 
-                for a in 0..3 {
-                    let wa = w * dr[a];
-                    b_vx[a] += wa * dvx;
-                    b_vy[a] += wa * dvy;
-                    b_vz[a] += wa * dvz;
-                    b_t[a] += wa * dt;
-                    b_rho[a] += wa * drho;
-                    b_p[a] += wa * dp;
-                    for b in 0..3 {
-                        m_mat[a][b] += wa * dr[b];
+                    for a in 0..3 {
+                        let wa = w * dr[a];
+                        b_vx[a] += wa * dvx;
+                        b_vy[a] += wa * dvy;
+                        b_vz[a] += wa * dvz;
+                        b_t[a] += wa * dt;
+                        b_rho[a] += wa * drho;
+                        for b in 0..3 {
+                            m_mat[a][b] += wa * dr[b];
+                        }
                     }
                 }
-            }
 
-            let g_vx = solve_sym_3x3(m_mat, b_vx);
-            let g_vy = solve_sym_3x3(m_mat, b_vy);
-            let g_vz = solve_sym_3x3(m_mat, b_vz);
-            let g_t = solve_sym_3x3(m_mat, b_t);
-            let g_rho = solve_sym_3x3(m_mat, b_rho);
-            let g_p = solve_sym_3x3(m_mat, b_p);
+                let m_inv = invert_sym_3x3(m_mat);
+                let div_v = (m_inv[0][0] * b_vx[0] + m_inv[0][1] * b_vx[1] + m_inv[0][2] * b_vx[2])
+                    + (m_inv[1][0] * b_vy[0] + m_inv[1][1] * b_vy[1] + m_inv[1][2] * b_vy[2])
+                    + (m_inv[2][0] * b_vz[0] + m_inv[2][1] * b_vz[1] + m_inv[2][2] * b_vz[2]);
+                let g_t = mat3_vec3(&m_inv, b_t);
+                let g_rho = mat3_vec3(&m_inv, b_rho);
+                // Ideal gas: ln(P) = ln(rho) + ln(T) + const => grad_p = grad_rho + grad_t
+                let g_p = [g_rho[0] + g_t[0], g_rho[1] + g_t[1], g_rho[2] + g_t[2]];
 
-            let h_cell = (vol_i.cbrt()).max(0.5 * h_mean).max(1e-4);
-            CellGrad {
-                div_v: g_vx[0] + g_vy[1] + g_vz[2],
-                grad_t: g_t,
-                grad_rho: g_rho,
-                grad_p: g_p,
-                h_local_kpc: h_cell,
-            }
-        })
+                let h_cell = (vol_i.cbrt()).max(0.5 * h_mean).max(1e-4);
+                CellGrad {
+                    div_v,
+                    grad_t: g_t,
+                    grad_rho: g_rho,
+                    grad_p: g_p,
+                    h_local_kpc: h_cell,
+                }
+            },
+        )
         .collect();
 
     // Pass 2: Parallel shock-zone screening, shock-normal upstream/downstream probing & Rankine-Hugoniot Mach
@@ -431,7 +464,9 @@ pub fn analyze_shocks(
     let hits: Vec<ShockCellHit> = (0..n)
         .into_par_iter()
         .filter_map(|i| {
-            let (_rho_i, t_i, _p_i, vol_i) = thermo[i];
+            let ti = &thermo[i];
+            let t_i = ti.tk;
+            let vol_i = ti.vol;
             if t_i < t_min_k {
                 return None;
             }
@@ -505,26 +540,26 @@ pub fn analyze_shocks(
             // Sample upstream (pre-shock, along +n_s) and downstream (post-shock, along -n_s) across 1.5..4.0 h
             // to bridge finite shock-zone width cleanly without losing planar jump accuracy.
             let mut p1_min = f64::INFINITY;
-            let mut rho1_at_min = thermo[i].0;
-            let mut t1_at_min = thermo[i].1;
+            let mut rho1_at_min = ti.rho;
+            let mut t1_at_min = ti.tk;
             let mut p2_max = 0.0_f64;
-            let mut t2_at_max = thermo[i].1;
-            let mut rho2_at_max = thermo[i].0;
+            let mut t2_at_max = ti.tk;
+            let mut rho2_at_max = ti.rho;
 
             for mult in [1.2, 2.0, 3.0, 4.0] {
                 let u_idx = probe_idx(mult);
-                let (r_u, t_u, p_u, _) = thermo[u_idx];
-                if p_u < p1_min {
-                    p1_min = p_u;
-                    rho1_at_min = r_u;
-                    t1_at_min = t_u;
+                let tu = &thermo[u_idx];
+                if tu.p < p1_min {
+                    p1_min = tu.p;
+                    rho1_at_min = tu.rho;
+                    t1_at_min = tu.tk;
                 }
                 let d_idx = probe_idx(-mult);
-                let (r_d, t_d, p_d, _) = thermo[d_idx];
-                if p_d > p2_max {
-                    p2_max = p_d;
-                    rho2_at_max = r_d;
-                    t2_at_max = t_d;
+                let td = &thermo[d_idx];
+                if td.p > p2_max {
+                    p2_max = td.p;
+                    rho2_at_max = td.rho;
+                    t2_at_max = td.tk;
                 }
             }
 
@@ -588,7 +623,7 @@ pub fn analyze_shocks(
     let mut mach_max = 0.0_f64;
     let mut shock_vol = 0.0_f64;
 
-    let total_vol: f64 = thermo.iter().map(|t| t.3).sum();
+    let total_vol: f64 = thermo.iter().map(|t| t.vol).sum();
 
     let n_pix = map_size * map_size;
     let mut map_mach_num = vec![0.0_f64; n_pix];
@@ -3429,6 +3464,75 @@ mod tests {
                 a.sigma_star_msun_kpc2,
                 b.sigma_star_msun_kpc2
             );
+        }
+    }
+
+    #[test]
+    fn shocks_batch8_grad_and_nearest_k_into_parity() {
+        // 1. Verify invert_sym_3x3 + mat3_vec3 matches direct Cramer's rule to <= 1e-12
+        let m_mat = [
+            [4.2, -0.7, 0.35],
+            [-0.7, 3.8, -0.45],
+            [0.35, -0.45, 5.1],
+        ];
+        let b_rho = [1.25, -0.8, 0.6];
+        let b_t = [-0.4, 2.1, 1.3];
+        let b_p = [b_rho[0] + b_t[0], b_rho[1] + b_t[1], b_rho[2] + b_t[2]];
+
+        let m_inv = invert_sym_3x3(m_mat);
+        let g_rho = mat3_vec3(&m_inv, b_rho);
+        let g_t = mat3_vec3(&m_inv, b_t);
+        let g_p_fast = [g_rho[0] + g_t[0], g_rho[1] + g_t[1], g_rho[2] + g_t[2]];
+        let g_p_ref = mat3_vec3(&m_inv, b_p);
+
+        for k in 0..3 {
+            // Check A_reg * g_rho == b_rho
+            let trace = m_mat[0][0] + m_mat[1][1] + m_mat[2][2];
+            let reg = 1e-6 * trace;
+            let mut lhs = 0.0;
+            for j in 0..3 {
+                let a_kj = m_mat[k][j] + if k == j { reg } else { 0.0 };
+                lhs += a_kj * g_rho[j];
+            }
+            assert!(
+                (lhs - b_rho[k]).abs() <= 1e-12 * b_rho[k].abs().max(1.0),
+                "3x3 inverse residual at {k}: lhs={lhs} vs rhs={}",
+                b_rho[k]
+            );
+            // Check ideal-gas identity grad_p == grad_rho + grad_t
+            assert!(
+                (g_p_fast[k] - g_p_ref[k]).abs() <= 1e-12 * g_p_ref[k].abs().max(1.0),
+                "grad_p mismatch at {k}: fast={} vs ref={}",
+                g_p_fast[k],
+                g_p_ref[k]
+            );
+        }
+
+        // 2. Verify log-difference parity: ln(P_j/P_i) == (ln_rho_j - ln_rho_i) + (ln_t_j - ln_t_i)
+        let nh_i = 1.5e-3_f64;
+        let t_i = 2.4e5_f64;
+        let nh_j = 6.2e-3_f64;
+        let t_j = 9.1e6_f64;
+        let rho_i = cell_rho_cgs(nh_i);
+        let rho_j = cell_rho_cgs(nh_j);
+        let p_i = cell_pressure_cgs(nh_i, t_i);
+        let p_j = cell_pressure_cgs(nh_j, t_j);
+        let dp_direct = (p_j / p_i).ln();
+        let dp_sum = (rho_j.ln() - rho_i.ln()) + (t_j.ln() - t_i.ln());
+        assert!(
+            (dp_direct - dp_sum).abs() <= 1e-12 * dp_direct.abs().max(1.0),
+            "ln(P) identity mismatch: direct={dp_direct} vs sum={dp_sum}"
+        );
+
+        // 3. Verify SpatialIndex::nearest_k_into matches SpatialIndex::nearest_k bit-identically
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 19);
+        let index = SpatialIndex::build(&snap);
+        let mut scratch = Vec::new();
+        for q in 0..16 {
+            let pt = [snap.x_kpc[q], snap.y_kpc[q], snap.z_kpc[q]];
+            let ref_nbs = index.nearest_k(pt, 18);
+            index.nearest_k_into(pt, 18, &mut scratch);
+            assert_eq!(scratch, ref_nbs);
         }
     }
 }
