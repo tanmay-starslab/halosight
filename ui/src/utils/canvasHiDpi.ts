@@ -2,7 +2,9 @@
  * Shared HiDPI canvas sizing, DPR scaling, ResizeObserver, and ImageData guards.
  *
  * - Caps devicePixelRatio at 2 (max 4x pixels, avoiding 9x allocation on 3x screens).
- * - Measures CSS dimensions via getBoundingClientRect() and skips collapsed/hidden
+ * - Measures CSS content-box dimensions (subtracting borders and padding from
+ *   getBoundingClientRect()) so bordered `height: auto` canvases do not drift in
+ *   aspect ratio or trigger ResizeObserver feedback loops, and skips collapsed/hidden
  *   canvases (< minSize px) instead of falling back to already DPR-scaled
  *   canvas.width / canvas.height.
  * - Mutates canvas.width / canvas.height only when target pixel dimensions change.
@@ -36,6 +38,40 @@ export function getCappedDpr(): number {
   return Math.min(raw, 2);
 }
 
+function getContentBoxSize(
+  canvas: HTMLCanvasElement,
+  rect: { width: number; height: number },
+): { width: number; height: number } {
+  let cssW = rect.width;
+  let cssH = rect.height;
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.getComputedStyle === 'function' &&
+    (typeof Element === 'undefined' || canvas instanceof Element)
+  ) {
+    try {
+      const style = window.getComputedStyle(canvas);
+      if (style) {
+        const bx =
+          (Number.parseFloat(style.borderLeftWidth) || 0) +
+          (Number.parseFloat(style.borderRightWidth) || 0) +
+          (Number.parseFloat(style.paddingLeft) || 0) +
+          (Number.parseFloat(style.paddingRight) || 0);
+        const by =
+          (Number.parseFloat(style.borderTopWidth) || 0) +
+          (Number.parseFloat(style.borderBottomWidth) || 0) +
+          (Number.parseFloat(style.paddingTop) || 0) +
+          (Number.parseFloat(style.paddingBottom) || 0);
+        if (Number.isFinite(bx) && bx > 0) cssW = Math.max(0, cssW - bx);
+        if (Number.isFinite(by) && by > 0) cssH = Math.max(0, cssH - by);
+      }
+    } catch {
+      // Ignore environments where getComputedStyle cannot inspect the canvas.
+    }
+  }
+  return { width: cssW, height: cssH };
+}
+
 export function prepareHiDpiCanvas(
   canvas: HTMLCanvasElement | null | undefined,
   options: HiDpiCanvasOptions = {},
@@ -43,8 +79,7 @@ export function prepareHiDpiCanvas(
   if (!canvas) return null;
   const minSize = options.minSize ?? 16;
   const rect = canvas.getBoundingClientRect();
-  let cssW = rect.width;
-  let cssH = rect.height;
+  let { width: cssW, height: cssH } = getContentBoxSize(canvas, rect);
 
   if (!Number.isFinite(cssW) || !Number.isFinite(cssH) || cssW < minSize || cssH < minSize) {
     if (

@@ -161,6 +161,86 @@ describe('canvasHiDpi utilities', () => {
     assert.equal(isValidImageDataDimensions(Number.POSITIVE_INFINITY, 10), false);
   });
 
+  it('excludes border and padding from getBoundingClientRect to prevent height:auto aspect drift', () => {
+    const g = globalThis as Record<string, unknown>;
+    const origWindow = g.window;
+    const contentW = 698;
+    const borderPx = 1;
+    let backingW = 680;
+    let backingH = 440;
+    let widthWrites = 0;
+    let heightWrites = 0;
+
+    const canvas = {
+      get width() {
+        return backingW;
+      },
+      set width(v: number) {
+        widthWrites += 1;
+        backingW = v;
+      },
+      get height() {
+        return backingH;
+      },
+      set height(v: number) {
+        heightWrites += 1;
+        backingH = v;
+      },
+      getBoundingClientRect: () => {
+        // Simulate CSS `width: 100%; height: auto; border: 1px solid ...`
+        const contentH = contentW * (backingH / backingW);
+        return {
+          width: contentW + borderPx * 2,
+          height: contentH + borderPx * 2,
+          top: 0,
+          left: 0,
+          right: contentW + borderPx * 2,
+          bottom: contentH + borderPx * 2,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        };
+      },
+      getContext: (type: string) =>
+        type === '2d'
+          ? {
+              setTransform: () => {},
+            }
+          : null,
+    } as unknown as HTMLCanvasElement;
+
+    g.window = {
+      devicePixelRatio: 2,
+      getComputedStyle: () => ({
+        borderLeftWidth: `${borderPx}px`,
+        borderRightWidth: `${borderPx}px`,
+        borderTopWidth: `${borderPx}px`,
+        borderBottomWidth: `${borderPx}px`,
+        paddingLeft: '0px',
+        paddingRight: '0px',
+        paddingTop: '0px',
+        paddingBottom: '0px',
+      }),
+    };
+
+    try {
+      const expectedH = Math.round(contentW * (440 / 680));
+      for (let i = 0; i < 10; i++) {
+        const setup = prepareHiDpiCanvas(canvas);
+        assert.ok(setup);
+        assert.equal(setup.w, contentW);
+        assert.equal(setup.h, expectedH);
+      }
+      assert.equal(backingW, contentW * 2);
+      assert.equal(backingH, expectedH * 2);
+      assert.equal(widthWrites, 1, 'bordered height:auto canvas must stabilize after 1 resize');
+      assert.equal(heightWrites, 1, 'bordered height:auto canvas must not drift toward a square');
+    } finally {
+      if (origWindow === undefined) delete g.window;
+      else g.window = origWindow;
+    }
+  });
+
   it('observeElementResize returns null safely when ResizeObserver is undefined', () => {
     const g = globalThis as Record<string, unknown>;
     const origRO = g.ResizeObserver;
