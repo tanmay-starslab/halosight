@@ -617,6 +617,9 @@ export class HabitabilityEbmModal {
   private refsCardEl!: HTMLElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: HabitabilityEbmModalOptions = {}) {
     this.el = document.createElement('div');
@@ -625,7 +628,7 @@ export class HabitabilityEbmModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
@@ -652,11 +655,36 @@ export class HabitabilityEbmModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.detachResizeObserver();
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private render(): void {
@@ -1092,28 +1120,39 @@ export class HabitabilityEbmModal {
   }
 
   private async loadBenchmarks(): Promise<void> {
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/habitability/benchmarks`);
+      const resp = await fetch(`${API_BASE}/api/habitability/benchmarks`, { signal: ctrl.signal });
       if (!resp.ok) return;
-      this.benchmarks = (await resp.json()) as HabitabilityBenchmarksBundle;
+      const bench = (await resp.json()) as HabitabilityBenchmarksBundle;
+      if (ctrl.signal.aborted) return;
+      this.benchmarks = bench;
       if (this.data) this.renderBenchmarksTab();
     } catch {
       // Non-blocking background metadata load
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving EBM...';
     try {
       const resp = await fetch(`${API_BASE}/api/habitability/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as HabitabilityResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
       this.statusEl.textContent = `${json.elapsed_ms.toFixed(1)} ms | ${json.climate_state}`;
       this.renderKpis();
@@ -1121,9 +1160,11 @@ export class HabitabilityEbmModal {
       this.renderBenchmarksTab();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Habitability EBM analysis failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -1150,7 +1191,7 @@ export class HabitabilityEbmModal {
   }
 
   private attachResizeObserver(): void {
-    if (this.resizeObserver) return;
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
       if (this.openFlag && this.data) {
         this.renderActiveTabVisuals();

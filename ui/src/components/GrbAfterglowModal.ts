@@ -417,6 +417,9 @@ export class GrbAfterglowModal {
   private refsCardEl!: HTMLElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: GrbAfterglowModalOptions = {}) {
     this.el = document.createElement('div');
@@ -425,7 +428,7 @@ export class GrbAfterglowModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
@@ -452,11 +455,36 @@ export class GrbAfterglowModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.detachResizeObserver();
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.reqSeq += 1;
   }
 
   private render(): void {
@@ -1041,37 +1069,50 @@ export class GrbAfterglowModal {
   }
 
   private async loadBenchmarks(): Promise<void> {
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
     try {
-      const res = await fetch(`${API_BASE}/api/grb/benchmarks`);
+      const res = await fetch(`${API_BASE}/api/grb/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) return;
-      this.benchmarks = (await res.json()) as GrbBenchmarksBundle;
+      const bench = (await res.json()) as GrbBenchmarksBundle;
+      if (ctrl.signal.aborted) return;
+      this.benchmarks = bench;
       this.renderBenchmarksTab();
     } catch {
       // Non-fatal fallback
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating EATS...';
     try {
       const res = await fetch(`${API_BASE}/api/grb/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildApiPayload()),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as GrbAfterglowResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
       this.statusEl.textContent = `Ready | ${json.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBenchmarksTab();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

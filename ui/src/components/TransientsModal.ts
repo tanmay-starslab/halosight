@@ -449,6 +449,7 @@ export class TransientsModal {
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
     if (this.needsRefresh || !this.lcData || !this.snrData || !this.benchmarks) {
       this.needsRefresh = false;
@@ -462,6 +463,7 @@ export class TransientsModal {
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -475,6 +477,25 @@ export class TransientsModal {
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
+  }
+
+  destroy(): void {
+    this.dispose();
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const card = this.el.querySelector('.trn-card');
+    if (!card) return;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openFlag) this.redrawActiveTab();
+    });
+    this.resizeObserver.observe(card);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private cancelPendingRequests(markDirty = false): void {
@@ -939,14 +960,6 @@ export class TransientsModal {
       this.useSnapshotIsm = c;
       this.scheduleRefresh();
     });
-
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) this.redrawActiveTab();
-      });
-      const card = this.el.querySelector('.trn-card');
-      if (card) this.resizeObserver.observe(card);
-    }
 
     this.syncSliderLabels();
   }

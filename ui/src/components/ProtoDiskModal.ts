@@ -411,6 +411,8 @@ export class ProtoDiskModal {
   private driftCanvas!: HTMLCanvasElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: ProtoDiskModalOptions = {}) {
     this.el = document.createElement('div');
@@ -419,7 +421,7 @@ export class ProtoDiskModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -436,6 +438,7 @@ export class ProtoDiskModal {
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
     if (!this.data || !this.benchmarks) {
       void this.refreshAll(true);
@@ -447,10 +450,49 @@ export class ProtoDiskModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const mainEl = this.el.querySelector('.pdisk-main');
+    if (!mainEl) return;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openFlag) this.redrawActiveTab();
+    });
+    this.resizeObserver.observe(mainEl);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private renderShell(): void {
@@ -886,14 +928,6 @@ export class ProtoDiskModal {
       void this.triggerExport('bibtex');
     });
 
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) this.redrawActiveTab();
-      });
-      const mainEl = this.el.querySelector('.pdisk-main');
-      if (mainEl) this.resizeObserver.observe(mainEl);
-    }
-
     this.syncSliderInputs();
     this.syncSliderLabels();
   }
@@ -992,6 +1026,9 @@ export class ProtoDiskModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Synthesizing ALMA disk…';
 
@@ -1001,27 +1038,29 @@ export class ProtoDiskModal {
         fetch(`${API_BASE}/api/proto-disk/synthesize`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify(this.buildRequestPayload()),
         })
           .then(async (r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
             const json = (await r.json()) as ProtoDiskResult;
-            if (seq === this.reqSeq) this.data = json;
+            if (!ctrl.signal.aborted && seq === this.reqSeq) this.data = json;
           }),
       );
 
       if (loadBenchmarks || !this.benchmarks) {
         tasks.push(
-          fetch(`${API_BASE}/api/proto-disk/benchmarks`)
+          fetch(`${API_BASE}/api/proto-disk/benchmarks`, { signal: ctrl.signal })
             .then(async (r) => {
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
-              this.benchmarks = (await r.json()) as ProtoDiskBenchmarksBundle;
+              const bench = (await r.json()) as ProtoDiskBenchmarksBundle;
+              if (!ctrl.signal.aborted && seq === this.reqSeq) this.benchmarks = bench;
             }),
         );
       }
 
       await Promise.all(tasks);
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (this.data) {
         this.statusEl.textContent = `${this.data.preset_name.split('(')[0].trim()} | ${this.data.elapsed_ms.toFixed(1)} ms`;
@@ -1032,8 +1071,11 @@ export class ProtoDiskModal {
         this.redrawActiveTab();
       }
     } catch (err) {
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -1082,7 +1124,7 @@ export class ProtoDiskModal {
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Pinte+18 CO Kink $\\delta v_{\\rm kink}$')}</span>
         <span class="pdisk-kpi-val mono">${safeFixed(d.max_kink_dv_kms, 3)} km/s</span>
-        <span class="pdisk-kpi-sub">${d.co_line_label.replace('12CO', '<sup>12</sup>CO')}</span>
+        <span class="pdisk-kpi-sub">${escapeHtml(d.co_line_label).replace('12CO', '<sup>12</sup>CO')}</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Toomre Stability $Q_{\\rm min}$')}</span>
@@ -1107,7 +1149,7 @@ export class ProtoDiskModal {
     }
     const mom1Badge = this.el.querySelector('[data-slot="mom1-badge"]');
     if (mom1Badge) {
-      mom1Badge.innerHTML = `${d.co_line_label.replace('12CO', '<sup>12</sup>CO')} | ±${d.v_los_max_kms.toFixed(1)} km/s`;
+      mom1Badge.innerHTML = `${escapeHtml(d.co_line_label).replace('12CO', '<sup>12</sup>CO')} | ±${d.v_los_max_kms.toFixed(1)} km/s`;
     }
     const toomreBadge = this.el.querySelector('[data-slot="toomre-badge"]');
     if (toomreBadge) {
