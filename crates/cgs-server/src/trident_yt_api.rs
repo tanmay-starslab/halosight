@@ -84,6 +84,24 @@ async fn probe_python_with_timeout(
     serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
 }
 
+/// Strip directory components so no raw host filesystem path is leaked in API responses.
+fn sanitize_executable_label(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("python3");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "python3".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Safely probe local Python environment for optional `yt`, `trident`, and `salsa` packages
 /// with a strict subprocess timeout so hung interpreters cannot exhaust Tokio threads.
 pub async fn detect_local_engine_status_async() -> TridentYtEngineStatus {
@@ -107,7 +125,7 @@ print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_
             TridentYtEngineStatus {
                 native_engine: "cgs-core::trident_yt_toolkit (Rust)".to_string(),
                 native_available: true,
-                python_executable: p.python,
+                python_executable: p.python.as_deref().map(sanitize_executable_label),
                 yt_available,
                 yt_version: p.yt,
                 trident_available,
@@ -296,5 +314,24 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(2),
             "probe timeout should bound execution promptly"
         );
+    }
+
+    #[tokio::test]
+    async fn trident_yt_status_redacts_raw_host_python_executable_path() {
+        assert_eq!(
+            super::sanitize_executable_label("/home/alice/.conda/envs/astro/bin/python3.11"),
+            "python3.11"
+        );
+        let win_sanitized =
+            super::sanitize_executable_label(r"C:\Users\alice\venv\Scripts\python.exe");
+        assert!(!win_sanitized.contains('/') && !win_sanitized.contains('\\'));
+
+        let status = super::detect_local_engine_status_async().await;
+        if let Some(ref exe) = status.python_executable {
+            assert!(
+                !exe.contains('/') && !exe.contains('\\'),
+                "python_executable must not leak raw host filesystem paths: {exe}"
+            );
+        }
     }
 }
