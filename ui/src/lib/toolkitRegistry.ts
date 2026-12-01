@@ -33,7 +33,8 @@ export type FlagshipToolkitId =
   | 'vpfit'
   | 'ppxf'
   | 'pyneb'
-  | 'cigale';
+  | 'cigale'
+  | 'arepo-sublink';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -262,6 +263,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
   },
+  {
+    id: 'arepo-sublink',
+    name: 'AREPO / SubLink',
+    domain: 'dynamics',
+    domainLabel: 'Moving-Mesh Hydro & Merger Trees',
+    summary: 'Moving-mesh Voronoi cell distributions, TNG SMBH kinetic vs thermal quenching, and SubLink merger trees with ex-situ assembly.',
+    citation: 'Springel (2010), MNRAS, 401, 791; Rodriguez-Gomez et al. (2015), MNRAS, 449, 49; Nelson et al. (2019), ComAC, 6, 2',
+    bibtex: `@article{Springel2010Arepo,
+  author  = {Springel, V.},
+  title   = {E pur si muove: Galilean-invariant cosmological hydrodynamical simulations on a moving mesh},
+  journal = {MNRAS},
+  year    = {2010},
+  volume  = {401},
+  pages   = {791},
+  doi     = {10.1111/j.1365-2966.2009.15715.x}
+}`,
+    nativeEngineLabel: 'Instant Rust Voronoi & SubLink Solver',
+    externalCodeName: 'AREPO + illustris_python',
+    installCmd: 'pip install illustris_python',
+    canonicalDeckFilename: 'param_arepo.txt',
+    supportsPopout: true,
+    deepLinkLabId: 'arepo-sublink-toolkit',
+    keywords: ['arepo', 'sublink', 'voronoi', 'moving mesh', 'tng', 'illustris', 'merger tree', 'ex-situ', 'smbh'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -282,6 +307,10 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  arepo: 'arepo-sublink',
+  sublink: 'arepo-sublink',
+  'arepo-sublink-toolkit': 'arepo-sublink',
+  arepo_sublink: 'arepo-sublink',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -523,6 +552,20 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'arepo-sublink':
+      return [
+        `% ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `% Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `InitCondFile             ics_${targetStem}`,
+        `OutputDir                output_${targetStem}`,
+        `ReferenceGasPartMass     5.758e-06`,
+        `CourantFac               0.300`,
+        `BlackHoleThermalFeedbackOn 1`,
+        `BlackHoleKineticFeedbackOn 1`,
+        `QuasarThreshold          0.00200`,
+        `QuasarThresholdPower     2.00`,
       ].join('\n');
 
     default:

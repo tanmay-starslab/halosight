@@ -25,6 +25,7 @@
 pub mod absorbers;
 pub mod adaptive_svo;
 pub mod agn_smbh;
+pub mod arepo_sublink_toolkit;
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod blazar_neutrino;
