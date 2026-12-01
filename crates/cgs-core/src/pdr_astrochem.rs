@@ -598,6 +598,62 @@ struct SlabThermalEval {
     lambda_tot: f64,
 }
 
+/// Solve steady-state statistical equilibrium for a 3-level fine-structure triplet
+/// (levels `0` = ground, `1` = first excited, `2` = second excited) with radiative
+/// transitions `1 -> 0` (`a10_eff`) and `2 -> 1` (`a21_eff`) and detailed-balance
+/// collisional coupling.
+///
+/// Returns `(f0, f1, f2)` strictly satisfying `f0 + f1 + f2 == 1.0` with
+/// `f0, f1, f2 >= 0.0` across all `(n, T)`, reproducing the exact 3-level Boltzmann
+/// partition function $Z_{\mathrm{LTE}} = 1 + (g_1/g_0) e^{-E_1/T} + (g_2/g_0) e^{-E_2/T}$
+/// at high density and including radiative cascade `2 -> 1 -> 0` at low density.
+#[allow(clippy::too_many_arguments)]
+fn solve_3level_populations(
+    g0: f64,
+    g1: f64,
+    g2: f64,
+    e1_k: f64,
+    e2_k: f64,
+    a10_eff: f64,
+    a21_eff: f64,
+    r_coll: f64,
+    temp_k: f64,
+) -> (f64, f64, f64) {
+    let t = temp_k.max(1.0);
+    let r = r_coll.max(0.0);
+    let a10 = a10_eff.max(0.0);
+    let a21 = a21_eff.max(0.0);
+
+    let e1 = (-e1_k / t).exp();
+    let e2 = (-e2_k / t).exp();
+    let e21 = (-(e2_k - e1_k) / t).exp();
+
+    let c10 = r;
+    let c20 = r;
+    let c21 = r;
+    let c01 = (g1 / g0) * e1 * c10;
+    let c02 = (g2 / g0) * e2 * c20;
+    let c12 = (g2 / g1) * e21 * c21;
+
+    // Steady-state balance for u1 = f1/f0, u2 = f2/f0:
+    //   (a10 + c10 + c12) u1 - (a21 + c21) u2 = c01
+    //   -c12 u1 + (a21 + c21 + c20) u2        = c02
+    let d1 = a10 + c10 + c12;
+    let d2 = a21 + c21 + c20;
+    let r21 = a21 + c21;
+    // Exact positive determinant without subtraction cancellation:
+    // d1 * d2 - r21 * c12 = (a10 + c10) * d2 + c12 * c20
+    let det = (a10 + c10) * d2 + c12 * c20;
+    if det <= 0.0 || !det.is_finite() {
+        return (1.0, 0.0, 0.0);
+    }
+
+    let u1 = (c01 * d2 + r21 * c02) / det;
+    let u2 = (d1 * c02 + c12 * c01) / det;
+    let z_eff = 1.0 + u1 + u2;
+    (1.0 / z_eff, u1 / z_eff, u2 / z_eff)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_slab_thermal(
     temp_k: f64,
@@ -673,40 +729,43 @@ fn eval_slab_thermal(
         / (a_cii * beta_cii + r_coll_cii * (1.0 + 2.0 * exp_cii)).max(1.0e-30);
     let cool_cii = n_cplus * f_u_cii * a_cii * beta_cii * de_cii;
 
-    // 2. [O I] 63 μm (227.7 K, A = 8.91e-5) + [O I] 145 μm (326.6 K, A = 1.75e-5)
+    // 2. [O I] 3-level ^3P_{2,1,0} statistical equilibrium:
+    //    63 μm (1 -> 0, Delta E / k = 227.7 K, A = 8.91e-5, LVG-trapped via beta_oi63)
+    //    + 145 μm (2 -> 1, Delta E / k = 98.9 K, E_2 / k = 326.6 K, A = 1.75e-5, optically thin)
     let de_oi63 = 227.7 * K_BOLTZ_CGS;
     let a_oi63 = 8.91e-5;
-    let k_oi63 = 9.2e-11 * (t / 100.0).powf(0.67);
-    let r_coll_oi63 = k_oi63 * (n_hi + 0.55 * n_h2);
-    let tau_oi63 = (2.8e-18 * x_o_tot * f_o0 * nh_col_cm2 / delta_v_kms.max(0.5)).min(60.0);
-    let beta_oi63 = lvg_escape_probability(tau_oi63);
-    let exp_oi63 = (-227.7 / t).exp();
-    let f_u_oi63 = (0.6 * r_coll_oi63 * exp_oi63)
-        / (a_oi63 * beta_oi63 + r_coll_oi63 * (1.0 + 0.6 * exp_oi63)).max(1.0e-30);
-    let cool_oi63 = n_o0 * f_u_oi63 * a_oi63 * beta_oi63 * de_oi63;
-
     let de_oi145 = 98.9 * K_BOLTZ_CGS;
     let a_oi145 = 1.75e-5;
-    let exp_oi145 = (-326.6 / t).exp();
-    let f_u_oi145 = (0.2 * r_coll_oi63 * exp_oi145)
-        / (a_oi145 + r_coll_oi63 * (1.0 + 0.2 * exp_oi145)).max(1.0e-30);
+    let k_oi63 = 9.2e-11 * (t / 100.0).powf(0.67);
+    let r_coll_oi = k_oi63 * (n_hi + 0.55 * n_h2);
+    let tau_oi63 = (2.8e-18 * x_o_tot * f_o0 * nh_col_cm2 / delta_v_kms.max(0.5)).min(60.0);
+    let beta_oi63 = lvg_escape_probability(tau_oi63);
+    let (_f0_oi, f_u_oi63, f_u_oi145) = solve_3level_populations(
+        5.0,
+        3.0,
+        1.0,
+        227.7,
+        326.6,
+        a_oi63 * beta_oi63,
+        a_oi145,
+        r_coll_oi,
+        t,
+    );
+    let cool_oi63 = n_o0 * f_u_oi63 * a_oi63 * beta_oi63 * de_oi63;
     let cool_oi145 = n_o0 * f_u_oi145 * a_oi145 * de_oi145;
     let cool_oi = cool_oi63 + cool_oi145;
 
-    // 3. [C I] 609 μm (23.6 K) + 370 μm (62.5 K)
+    // 3. [C I] 3-level ^3P_{0,1,2} statistical equilibrium:
+    //    609 μm (1 -> 0, Delta E / k = 23.6 K, A = 7.93e-8)
+    //    + 370 μm (2 -> 1, Delta E / k = 38.9 K, E_2 / k = 62.5 K, A = 2.65e-7)
     let de_ci609 = 23.6 * K_BOLTZ_CGS;
     let a_ci609 = 7.93e-8;
-    let r_coll_ci = 1.8e-10 * (t / 100.0).powf(0.30) * (n_hi + 0.65 * n_h2);
-    let exp_ci1 = (-23.6 / t).exp();
-    let f_u_ci1 =
-        (3.0 * r_coll_ci * exp_ci1) / (a_ci609 + r_coll_ci * (1.0 + 3.0 * exp_ci1)).max(1.0e-30);
-    let cool_ci609 = n_c0 * f_u_ci1 * a_ci609 * de_ci609;
-
     let de_ci370 = 38.9 * K_BOLTZ_CGS;
     let a_ci370 = 2.65e-7;
-    let exp_ci2 = (-62.5 / t).exp();
-    let f_u_ci2 =
-        (5.0 * r_coll_ci * exp_ci2) / (a_ci370 + r_coll_ci * (1.0 + 5.0 * exp_ci2)).max(1.0e-30);
+    let r_coll_ci = 1.8e-10 * (t / 100.0).powf(0.30) * (n_hi + 0.65 * n_h2);
+    let (_f0_ci, f_u_ci1, f_u_ci2) =
+        solve_3level_populations(1.0, 3.0, 5.0, 23.6, 62.5, a_ci609, a_ci370, r_coll_ci, t);
+    let cool_ci609 = n_c0 * f_u_ci1 * a_ci609 * de_ci609;
     let cool_ci370 = n_c0 * f_u_ci2 * a_ci370 * de_ci370;
     let cool_ci = cool_ci609 + cool_ci370;
 
@@ -2126,10 +2185,15 @@ mod tests {
             );
         }
 
-        // Optically thin [O I] 145 cooling is unaffected by N_H, while trapped [O I] 63 drops
+        // Coupled 3-level [O I]: trapping [O I] 63 μm builds up the intermediate ^3P_1 level,
+        // which collisionally feeds ^3P_0 and slightly boosts optically thin [O I] 145 μm,
+        // while [O I] 63 μm cooling drops sharply with optical depth.
         assert!(
-            (thin.cool_oi145 - thick.cool_oi145).abs() <= 1.0e-12 * thin.cool_oi145,
-            "[O I] 145 should remain optically thin across column densities"
+            thick.cool_oi145 >= mod_tau.cool_oi145 && mod_tau.cool_oi145 >= thin.cool_oi145,
+            "[O I] 145 should remain optically thin and rise slightly as 63 um trapping populates ^3P_1: thin={:.3e}, mod={:.3e}, thick={:.3e}",
+            thin.cool_oi145,
+            mod_tau.cool_oi145,
+            thick.cool_oi145
         );
         assert!(
             thick.cool_oi63 < mod_tau.cool_oi63 && mod_tau.cool_oi63 < thin.cool_oi63,
@@ -2172,6 +2236,42 @@ mod tests {
             r_thick_high_n > r_thick_low_n * 1.5,
             "Optically thick [O I] 145/63 must rise at high n_H due to 63 um trapping: low_n={r_thick_low_n:.4}, high_n={r_thick_high_n:.4}"
         );
+
+        // 2b. Exact 3-level Boltzmann LTE limit for optically thin [O I] ^3P_{2,1,0}
+        for temp_k in [250.0_f64, 1000.0_f64] {
+            let n_h_lte = 1.0e9_f64;
+            let lte = eval_slab_thermal(
+                temp_k, 40.0, n_h_lte, 1.0e3, 1.0, 3.0e-17, 0.0, 1.0, 1.0e15, 1.0e14, 3.0, 0.2,
+                0.5, 0.3, 0.2, 0.9, 1.0e-4,
+            );
+            let e1 = (-227.7 / temp_k).exp();
+            let e2 = (-326.6 / temp_k).exp();
+            let z = 1.0 + 0.6 * e1 + 0.2 * e2;
+            let f1_lte = (0.6 * e1) / z;
+            let f2_lte = (0.2 * e2) / z;
+            let n_o0 = SOLAR_OXYGEN_ABUND * 0.9 * n_h_lte;
+            let expected_63 = n_o0 * f1_lte * 8.91e-5 * 227.7 * K_BOLTZ_CGS;
+            let expected_145 = n_o0 * f2_lte * 1.75e-5 * 98.9 * K_BOLTZ_CGS;
+            assert!(
+                (lte.cool_oi63 - expected_63).abs() / expected_63 < 2.0e-3,
+                "LTE [O I] 63 mismatch at T={temp_k}K: got {:.5e}, expected {:.5e}",
+                lte.cool_oi63,
+                expected_63
+            );
+            assert!(
+                (lte.cool_oi145 - expected_145).abs() / expected_145 < 2.0e-3,
+                "LTE [O I] 145 mismatch at T={temp_k}K: got {:.5e}, expected {:.5e}",
+                lte.cool_oi145,
+                expected_145
+            );
+            let f1_imp = lte.cool_oi63 / (n_o0 * 8.91e-5 * 227.7 * K_BOLTZ_CGS);
+            let f2_imp = lte.cool_oi145 / (n_o0 * 1.75e-5 * 98.9 * K_BOLTZ_CGS);
+            assert!(
+                f1_imp + f2_imp < 1.0,
+                "LTE [O I] excited populations must sum to < 1.0: got {:.6}",
+                f1_imp + f2_imp
+            );
+        }
 
         // 3. End-to-end solve_core_pdr: narrower linewidth raises tau_oi63 (lowers beta_oi63) and raises oi145_over_oi63
         let mut req_narrow = PdrAstrochemRequest::from_preset(PdrPreset::OrionBarPdr);
@@ -2239,14 +2339,66 @@ mod tests {
             "[C I] 609 cooling fraction must decrease monotonically with T"
         );
 
-        // 2. Exact Boltzmann LTE limit (n_H = 1e8 cm^-3 >> n_crit)
-        for temp_k in [50.0_f64, 200.0_f64] {
-            let lte = eval_ci(temp_k, 1.0e8);
+        // 2. Exact 3-level Boltzmann LTE limit (n_H = 1e8 cm^-3 >> n_crit)
+        //    with shared partition function Z = 1 + 3 e^{-23.6/T} + 5 e^{-62.5/T}
+        //    and strict population normalization f_0 + f_1 + f_2 == 1.0 (f_1 + f_2 < 1.0)
+        for temp_k in [15.0_f64, 50.0_f64, 100.0_f64, 200.0_f64, 300.0_f64] {
+            for r_coll in [0.0_f64, 1.0e-12, 1.0e-8, 1.0e-6, 1.0e-2] {
+                let (f0, f1, f2) =
+                    solve_3level_populations(1.0, 3.0, 5.0, 23.6, 62.5, 7.93e-8, 2.65e-7, r_coll, temp_k);
+                assert!(
+                    f0 >= 0.0 && f1 >= 0.0 && f2 >= 0.0,
+                    "3-level [C I] populations must be non-negative: ({f0}, {f1}, {f2})"
+                );
+                assert!(
+                    (f0 + f1 + f2 - 1.0).abs() <= 1.0e-12,
+                    "3-level [C I] populations must sum to 1.0: got {:.15}",
+                    f0 + f1 + f2
+                );
+                assert!(
+                    f1 + f2 < 1.0,
+                    "3-level [C I] excited populations must satisfy f1 + f2 < 1.0: got {:.15}",
+                    f1 + f2
+                );
+            }
+        }
+
+        for temp_k in [50.0_f64, 100.0_f64, 200.0_f64] {
+            let n_h_lte = 1.0e8_f64;
+            let lte = eval_ci(temp_k, n_h_lte);
             let e1 = (-23.6 / temp_k).exp();
             let e2 = (-62.5 / temp_k).exp();
-            let f_u1 = (3.0 * e1) / (1.0 + 3.0 * e1);
-            let f_u2 = (5.0 * e2) / (1.0 + 5.0 * e2);
-            let expected_ratio = (f_u1 * 7.93e-8 * 23.6) / (f_u2 * 2.65e-7 * 38.9);
+            let z = 1.0 + 3.0 * e1 + 5.0 * e2;
+            let f1_lte = (3.0 * e1) / z;
+            let f2_lte = (5.0 * e2) / z;
+            let f0_lte = 1.0 / z;
+            assert!((f0_lte + f1_lte + f2_lte - 1.0).abs() <= 1.0e-12);
+
+            let n_c0 = SOLAR_CARBON_ABUND * 0.7 * n_h_lte;
+            let expected_609 = n_c0 * f1_lte * 7.93e-8 * 23.6 * K_BOLTZ_CGS;
+            let expected_370 = n_c0 * f2_lte * 2.65e-7 * 38.9 * K_BOLTZ_CGS;
+            assert!(
+                (lte.cool_ci609 - expected_609).abs() / expected_609 < 1.0e-3,
+                "LTE [C I] 609 cooling mismatch at T={temp_k}K: got {:.5e}, expected {:.5e}",
+                lte.cool_ci609,
+                expected_609
+            );
+            assert!(
+                (lte.cool_ci370 - expected_370).abs() / expected_370 < 1.0e-3,
+                "LTE [C I] 370 cooling mismatch at T={temp_k}K: got {:.5e}, expected {:.5e}",
+                lte.cool_ci370,
+                expected_370
+            );
+
+            let f1_implied = lte.cool_ci609 / (n_c0 * 7.93e-8 * 23.6 * K_BOLTZ_CGS);
+            let f2_implied = lte.cool_ci370 / (n_c0 * 2.65e-7 * 38.9 * K_BOLTZ_CGS);
+            assert!(
+                f1_implied + f2_implied < 1.0,
+                "LTE implied [C I] excited populations must sum to < 1.0 at T={temp_k}K: got {:.6}",
+                f1_implied + f2_implied
+            );
+
+            let expected_ratio = (3.0 * e1 * 7.93e-8 * 23.6) / (5.0 * e2 * 2.65e-7 * 38.9);
             let got_ratio = lte.cool_ci609 / lte.cool_ci370;
             assert!(
                 (got_ratio - expected_ratio).abs() / expected_ratio < 1.0e-3,
@@ -2254,11 +2406,12 @@ mod tests {
             );
         }
 
-        // 3. Exact low-density collisional limit (n_H = 1e-2 cm^-3 << n_crit)
+        // 3. Exact low-density 3-level collisional + radiative cascade (2 -> 1 -> 0) limit (n_H = 1e-2 cm^-3 << n_crit)
         let temp_low = 50.0_f64;
         let low_n = eval_ci(temp_low, 1.0e-2);
-        let expected_low_n =
-            (3.0 * 23.6 * (-23.6 / temp_low).exp()) / (5.0 * 38.9 * (-62.5 / temp_low).exp());
+        let e1_low = (-23.6 / temp_low).exp();
+        let e2_low = (-62.5 / temp_low).exp();
+        let expected_low_n = ((3.0 * e1_low + 5.0 * e2_low) * 23.6) / (5.0 * e2_low * 38.9);
         let got_low_n = low_n.cool_ci609 / low_n.cool_ci370;
         assert!(
             (got_low_n - expected_low_n).abs() / expected_low_n < 1.0e-3,
