@@ -62,7 +62,10 @@ export class SplitPane {
     this.el.className = 'split-workspace';
 
     this.leftPane = document.createElement('section');
+    this.leftPane.id = 'cgs-ws-panel-cgm';
     this.leftPane.className = 'split-pane';
+    this.leftPane.setAttribute('role', 'tabpanel');
+    this.leftPane.setAttribute('aria-labelledby', 'cgs-ws-tab-cgm');
     this.leftPane.dataset.pane = '3d';
     this.leftPane.appendChild(leftChild);
 
@@ -77,7 +80,10 @@ export class SplitPane {
     this.divider.title = 'Drag to resize panes (double-click to reset to default 42/58 split)';
 
     this.rightPane = document.createElement('section');
+    this.rightPane.id = 'cgs-ws-panel-spectra';
     this.rightPane.className = 'split-pane';
+    this.rightPane.setAttribute('role', 'tabpanel');
+    this.rightPane.setAttribute('aria-labelledby', 'cgs-ws-tab-spectra');
     this.rightPane.dataset.pane = 'spectra';
     this.rightPane.appendChild(rightChild);
 

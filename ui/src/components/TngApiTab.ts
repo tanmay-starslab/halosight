@@ -493,6 +493,9 @@ export class TngApiTab {
   private archivePolling = false;
   private archivePollTimer: number | null = null;
   private archivePollEpoch = 0;
+  private onDocClickBound: ((e: MouseEvent) => void) | null = null;
+  private onDocKeyDownBound: ((e: KeyboardEvent) => void) | null = null;
+  private unsubApiKey: (() => void) | null = null;
 
   private simSelect!: HTMLSelectElement;
   private snapPresetSelect!: HTMLSelectElement;
@@ -1297,7 +1300,7 @@ export class TngApiTab {
       e.stopPropagation();
     });
 
-    document.addEventListener('click', (e) => {
+    this.onDocClickBound = (e: MouseEvent) => {
       if (this.salsaInfoPopoverEl.hidden) return;
       const target = e.target as Node | null;
       if (
@@ -1307,16 +1310,18 @@ export class TngApiTab {
         return;
       }
       this.closeSalsaInfoPopover();
-    });
+    };
+    document.addEventListener('click', this.onDocClickBound);
 
-    document.addEventListener('keydown', (e) => {
+    this.onDocKeyDownBound = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !this.salsaInfoPopoverEl.hidden) {
         e.preventDefault();
         e.stopPropagation();
         this.closeSalsaInfoPopover();
         this.salsaInfoBtn.focus();
       }
-    });
+    };
+    document.addEventListener('keydown', this.onDocKeyDownBound);
 
     this.salsaPickModeSelect.addEventListener('change', () => {
       this.salsaPickMode = (this.salsaPickModeSelect.value || 'index') as TngSightlinePickMode;
@@ -1427,7 +1432,7 @@ export class TngApiTab {
       void this.verifyCurrentApiKey();
     });
 
-    subscribeTngSessionApiKey((nextKey) => {
+    this.unsubApiKey = subscribeTngSessionApiKey((nextKey) => {
       if (this.apiKeyInput.value !== nextKey) {
         this.apiKeyInput.value = nextKey;
       }
@@ -1776,12 +1781,14 @@ export class TngApiTab {
       chip.className = 'tng-filter-chip';
       chip.dataset.filterField = filter.field;
 
-      const textSpan = document.createElement('span');
-      textSpan.className = 'tng-filter-chip-text';
-      textSpan.title = 'Click to edit this filter in the builder above';
-      textSpan.innerHTML = this.formatFilterChipHtml(filter);
-      textSpan.addEventListener('click', () => {
-        const spec = this.getFieldSpec(filter.field);
+      const spec = this.getFieldSpec(filter.field);
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'tng-filter-chip-text';
+      editBtn.title = 'Click to edit this filter in the builder above';
+      editBtn.setAttribute('aria-label', `Edit ${spec?.label ?? filter.field} filter`);
+      editBtn.innerHTML = this.formatFilterChipHtml(filter);
+      editBtn.addEventListener('click', () => {
         if (spec) {
           this.filterCategorySelect.value = spec.category;
           this.populateFieldsForCategory(spec.category);
@@ -1808,7 +1815,7 @@ export class TngApiTab {
         }
       });
 
-      chip.appendChild(textSpan);
+      chip.appendChild(editBtn);
       chip.appendChild(rmBtn);
       this.chipsTrayEl.appendChild(chip);
     }
@@ -3677,5 +3684,19 @@ export class TngApiTab {
       frag.appendChild(chip);
     }
     this.salsaCachedStripEl.appendChild(frag);
+  }
+
+  destroy(): void {
+    this.stopArchivePolling();
+    if (this.onDocClickBound) {
+      document.removeEventListener('click', this.onDocClickBound);
+      this.onDocClickBound = null;
+    }
+    if (this.onDocKeyDownBound) {
+      document.removeEventListener('keydown', this.onDocKeyDownBound);
+      this.onDocKeyDownBound = null;
+    }
+    this.unsubApiKey?.();
+    this.unsubApiKey = null;
   }
 }

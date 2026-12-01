@@ -196,7 +196,10 @@ export class StudioWorkspace {
     ensureStudioWorkspaceStyles();
     this.actions = opts.actions;
     this.el = document.createElement('section');
+    this.el.id = 'cgs-ws-panel-studio';
     this.el.className = 'cgs-studio-workspace';
+    this.el.setAttribute('role', 'tabpanel');
+    this.el.setAttribute('aria-labelledby', 'cgs-ws-tab-studio');
     this.el.setAttribute('aria-label', 'Studio Labs and Agent Workspace');
     this.el.dataset.workspacePanel = 'studio';
     this.render();

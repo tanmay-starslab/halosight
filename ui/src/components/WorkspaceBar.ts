@@ -376,9 +376,11 @@ export class WorkspaceBar {
       (ws) => `
         <button
           type="button"
+          id="cgs-ws-tab-${ws.id}"
           role="tab"
           class="cgs-ws-tab"
           data-workspace="${ws.id}"
+          aria-controls="cgs-ws-panel-${ws.id}"
           aria-selected="false"
           tabindex="-1"
           data-tip-title="${ws.label}"
