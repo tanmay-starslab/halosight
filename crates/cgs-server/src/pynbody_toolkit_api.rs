@@ -5,6 +5,7 @@
 //!   kinematic circularity j_z/j_circ decomposition, radial density/rotation-curve/Toomre-Q/SFR
 //!   profiles, Tangos merger-tree tracks, and canonical `run_pynbody_tangos.py` + BibTeX export.
 
+use crate::pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,7 +15,6 @@ use cgs_core::pynbody_toolkit::{
     fallback_native_bridge_status, parse_bridge_probe_output, run_pynbody_toolkit,
     PynbodyBridgeStatus, PynbodyToolkitRequest, PynbodyToolkitResponse, PYNBODY_PROBE_CODE,
 };
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -29,18 +29,10 @@ async fn probe_python_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<PynbodyBridgeStatus> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let output = run_bounded_command(program, args, timeout, TOOLKIT_PROBE_MAX_STDOUT_BYTES, 0)
         .await
-        .ok()?
         .ok()?;
-    if !output.status.success() {
+    if output.stdout_truncated || !output.status.success() {
         return None;
     }
     parse_bridge_probe_output(&output.stdout)

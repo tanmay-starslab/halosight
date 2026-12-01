@@ -5,8 +5,9 @@
 //! - `POST /api/ifu/spaxel`: Extract 1D spaxel spectrum (`1x1`, `3x3`, `5x5` aperture box).
 //! - `POST /api/volume/push-raw`: Push arbitrary NumPy 3D float32 volume from Python/Jupyter into the active session.
 
-use crate::{attach_kinematics, resolve_python_executable, AppState, IonSpectrumWithKinematics};
+use crate::pyneb_toolkit_api::{run_bounded_command, BoundedCommandError};
 use crate::routes_spectra::MAX_NUM_PIXELS;
+use crate::{attach_kinematics, resolve_python_executable, AppState, IonSpectrumWithKinematics};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -28,12 +29,44 @@ use cgs_core::{
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 
 const ALLOWED_LIGHTRAY_EXTS: &[&str] = &["h5", "hdf5", "json"];
 const ALLOWED_FITS_EXTS: &[&str] = &["fits", "fit", "fts"];
 /// Safety ceiling for `POST /api/volume/push-raw` (128^3 = 2,097,152 voxels = 8 MiB raw f32).
 const MAX_PUSH_VOXELS: usize = 2_097_152;
+const LIGHTRAY_BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_LIGHTRAY_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LIGHTRAY_STDERR_BYTES: usize = 64 * 1024;
+
+fn sanitized_file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_string()
+}
+
+async fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let label = sanitized_file_label(path);
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("Failed to read '{label}': {e}"))?;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("Failed to read '{label}': {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "LightRay JSON '{label}' exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("LightRay JSON '{label}' is not valid UTF-8: {e}"))
+}
 
 fn locate_catalog_bridge_script() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("CGS_CATALOG_BRIDGE") {
@@ -78,12 +111,16 @@ fn validate_local_file_path(raw: &str, allowed_exts: &[&str], label: &str) -> Re
         }
     }
 
-    let canonical = std::fs::canonicalize(&expanded)
-        .map_err(|e| format!("{label} file '{}' not found: {e}", expanded.display()))?;
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
+        format!(
+            "{label} file '{}' not found: {e}",
+            sanitized_file_label(&expanded)
+        )
+    })?;
     if !canonical.is_file() {
         return Err(format!(
             "{label} path '{}' must be a readable file",
-            canonical.display()
+            sanitized_file_label(&canonical)
         ));
     }
 
@@ -102,37 +139,62 @@ fn validate_local_file_path(raw: &str, allowed_exts: &[&str], label: &str) -> Re
     Ok(canonical)
 }
 
-fn load_trident_payload_from_path(path: &Path) -> Result<TridentLightRayPayload, String> {
+async fn load_trident_payload_from_path(path: &Path) -> Result<TridentLightRayPayload, String> {
     if path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
     {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-        return parse_trident_lightray_json(&raw);
+        let raw = read_bounded_json_file(path, MAX_LIGHTRAY_JSON_BYTES).await?;
+        return tokio::task::spawn_blocking(move || parse_trident_lightray_json(&raw))
+            .await
+            .map_err(|e| format!("LightRay JSON parse worker failed: {e}"))?;
     }
 
     let bridge = locate_catalog_bridge_script().ok_or_else(|| {
         "Could not locate scripts/tng_catalog_bridge.py; set CGS_CATALOG_BRIDGE".to_string()
     })?;
     let python = resolve_python_executable();
-    let output = std::process::Command::new(&python)
-        .arg(&bridge)
-        .arg("--extract-lightray")
-        .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("Failed to launch {python} tng_catalog_bridge.py: {e}"))?;
+    let args = [
+        bridge.to_string_lossy().into_owned(),
+        "--extract-lightray".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = run_bounded_command(
+        &python,
+        &args,
+        LIGHTRAY_BRIDGE_TIMEOUT,
+        MAX_LIGHTRAY_JSON_BYTES,
+        MAX_LIGHTRAY_STDERR_BYTES,
+    )
+    .await
+    .map_err(|err| match err {
+        BoundedCommandError::Timeout => format!(
+            "Trident LightRay HDF5 bridge timed out after {}s",
+            LIGHTRAY_BRIDGE_TIMEOUT.as_secs()
+        ),
+        BoundedCommandError::Spawn(e) => {
+            format!("Failed to launch Python LightRay HDF5 bridge: {e}")
+        }
+        BoundedCommandError::Io(e) => {
+            format!("Failed reading output from LightRay HDF5 bridge: {e}")
+        }
+    })?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Trident LightRay HDF5 bridge error: {}", err.trim()));
     }
+    if output.stdout_truncated {
+        return Err(format!(
+            "Trident LightRay HDF5 bridge output exceeded maximum allowed size ({MAX_LIGHTRAY_JSON_BYTES} bytes)"
+        ));
+    }
     let stdout_str = String::from_utf8(output.stdout)
         .map_err(|e| format!("Non-UTF8 output from tng_catalog_bridge.py: {e}"))?;
-    parse_trident_lightray_json(&stdout_str)
+    tokio::task::spawn_blocking(move || parse_trident_lightray_json(&stdout_str))
+        .await
+        .map_err(|e| format!("LightRay JSON parse worker failed: {e}"))?
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,23 +258,66 @@ pub async fn trident_load_lightray_handler(
         None => IonizationModel::Cloudy17Fg11,
     };
 
-    let res = tokio::task::spawn_blocking(move || -> Result<TridentLoadResponse, String> {
-        let t_total = Instant::now();
-        let (payload, source_label) = if let Some(p) = req.payload {
-            let src = if p.source_path.trim().is_empty() {
-                "inline-json".to_string()
-            } else {
-                p.source_path.clone()
-            };
-            (p, src)
-        } else if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let canonical = validate_local_file_path(raw_path, ALLOWED_LIGHTRAY_EXTS, "LightRay")?;
-            let p = load_trident_payload_from_path(&canonical)?;
-            (p, canonical.display().to_string())
+    let t_total = Instant::now();
+    let (payload, source_label) = if let Some(p) = req.payload {
+        let src = if p.source_path.trim().is_empty() {
+            "inline-json".to_string()
         } else {
-            return Err("Provide 'path' (local .h5/.hdf5/.json LightRay) or inline 'payload'".to_string());
+            p.source_path.clone()
         };
+        (p, src)
+    } else if let Some(raw_path) = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    {
+        let canonical = match tokio::task::spawn_blocking(move || {
+            validate_local_file_path(&raw_path, ALLOWED_LIGHTRAY_EXTS, "LightRay")
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(msg)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("LightRay path worker failed: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let p = match load_trident_payload_from_path(&canonical).await {
+            Ok(p) => p,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
+        (p, sanitized_file_label(&canonical))
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Provide 'path' (local .h5/.hdf5/.json LightRay) or inline 'payload'"
+            })),
+        )
+            .into_response();
+    };
 
+    let synthesis = req.synthesis;
+    let include_samples = req.include_samples;
+    let res = tokio::task::spawn_blocking(move || -> Result<TridentLoadResponse, String> {
         let precomputed_ions_used: Vec<String> = payload.precomputed_ions.keys().cloned().collect();
         let layout = if payload.layout.trim().is_empty() {
             "trident_json".to_string()
@@ -223,9 +328,9 @@ pub async fn trident_load_lightray_handler(
 
         let rc = trident_lightray_to_raycast(&payload, model)?;
         let t_voigt = Instant::now();
-        let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
-        let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
+        let snr = synthesis.sanitized().snr.unwrap_or(30.0);
+        let raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        let spectra = attach_kinematics(raw_spectra, snr, &synthesis);
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
 
         Ok(TridentLoadResponse {
@@ -242,7 +347,7 @@ pub async fn trident_load_lightray_handler(
             total_nh_cm2: rc.total_nh_cm2,
             column_densities_cm2: rc.column_densities_cm2,
             num_cells_intersected: rc.samples.len(),
-            samples: if req.include_samples { rc.samples } else { Vec::new() },
+            samples: if include_samples { rc.samples } else { Vec::new() },
             los_profile: rc.los_profile,
             spectra,
             multi_messenger: rc.multi_messenger,
@@ -811,6 +916,54 @@ mod tests {
         assert_eq!(json["spectra"].as_array().unwrap().len(), 16);
         assert_eq!(json["los_profile"].as_array().unwrap().len(), 5);
         assert!(json["column_densities_cm2"][11].as_f64().unwrap() > 1e14);
+
+        // 2. Loading from a local .json file must expose only the filename in `source`
+        let filename = format!(
+            "cgs-trident-ray-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ray_path = std::env::temp_dir().join(&filename);
+        std::fs::write(&ray_path, body["payload"].to_string()).unwrap();
+
+        let file_resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/trident/load-lightray")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": ray_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(file_resp.status(), StatusCode::OK);
+        let file_json: serde_json::Value = serde_json::from_slice(
+            &file_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(file_json["source"].as_str(), Some(filename.as_str()));
+        assert!(
+            !file_json["source"]
+                .as_str()
+                .unwrap()
+                .contains(&std::env::temp_dir().to_string_lossy().to_string()),
+            "LightRay response `source` must not leak host directory path"
+        );
+
+        // 3. Oversized JSON file is rejected by bounded reader
+        let err = read_bounded_json_file(&ray_path, 32)
+            .await
+            .expect_err("oversized LightRay JSON must be rejected");
+        assert!(err.contains("exceeds maximum allowed size"));
+
+        let _ = std::fs::remove_file(&ray_path);
     }
 
     #[tokio::test]
