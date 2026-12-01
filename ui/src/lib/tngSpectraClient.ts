@@ -509,7 +509,7 @@ export const FALLBACK_SALSA_IONS: SalsaIonSpec[] = [
   { key: 'OI', label: 'O I', primary_line: 'OI_1302', primary_lambda_a: 1302.1685, cgs_ion: 'OI', band: 'UV' },
   { key: 'OVI', label: 'O VI', primary_line: 'OVI_1031', primary_lambda_a: 1031.9261, cgs_ion: 'OVI', band: 'UV' },
   { key: 'OVII', label: 'O VII', primary_line: 'OVII_21', primary_lambda_a: 21.6019, cgs_ion: 'OVII', band: 'X-ray' },
-  { key: 'OVIII', label: 'O VIII', primary_line: 'OVIII_18a', primary_lambda_a: 18.9725, cgs_ion: 'OVIII', band: 'X-ray' },
+  { key: 'OVIII', label: 'O VIII', primary_line: 'OVIII_18b', primary_lambda_a: 18.9671, cgs_ion: 'OVIII', band: 'X-ray' },
   { key: 'SiII', label: 'Si II', primary_line: 'SiII_1260', primary_lambda_a: 1260.4221, cgs_ion: 'SiII', band: 'UV' },
   { key: 'SiIII', label: 'Si III', primary_line: 'SiIII_1206', primary_lambda_a: 1206.5, cgs_ion: 'SiIII', band: 'UV' },
   { key: 'SiIV', label: 'Si IV', primary_line: 'SiIV_1393', primary_lambda_a: 1393.755, cgs_ion: 'SiIV', band: 'UV' },

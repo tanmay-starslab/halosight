@@ -33,7 +33,7 @@ describe('lineListOverlay curated vacuum catalogs', () => {
     assert.equal(byId.CII_1036, 1036.3367);
     assert.equal(byId.CII_1335, 1334.5323);
     assert.equal(byId.CIV_1548, 1548.204);
-    assert.equal(byId.CIV_1551, 1550.781);
+    assert.equal(byId.CIV_1551, 1550.7785);
     assert.equal(byId.SiII_1260, 1260.4221);
     assert.equal(byId.SiII_1527, 1526.707);
     assert.equal(byId.SiIII_1206, 1206.5);

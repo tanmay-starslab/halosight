@@ -26,6 +26,8 @@ use std::time::Instant;
 pub const K_BOLTZ_CGS: f64 = 1.380_649e-16;
 /// Proton mass $m_p$ [g].
 pub const M_PROTON_CGS: f64 = 1.672_621_923_69e-24;
+/// Unified atomic mass unit $u$ [g] (CODATA 2018, matching `voigt::AMU_G`).
+pub const AMU_G: f64 = 1.660_539_066_60e-24;
 /// Solar mass [g].
 pub const M_SUN_G: f64 = 1.988_47e33;
 /// Julian year [s].
@@ -43,8 +45,8 @@ pub const MSUN_YR_KMS2_TO_ERG_S: f64 = (M_SUN_G / SEC_PER_YR) * 1.0e10; // 6.301
 pub const EPSILON_SN_ERG_S_PER_MSUN_YR: f64 = 1.0e49 / SEC_PER_YR;
 /// Canonical terminal SN momentum per stellar mass formed $p_\star / m_\star$ [km/s] (Kim & Ostriker 2015; Kim+20).
 pub const P_STAR_OVER_M_STAR_KMS: f64 = 3000.0;
-/// Solar metallicity mass fraction $Z_\odot$ (Asplund et al. 2009 / GASS10).
-pub const Z_SOLAR_MASS_FRAC: f64 = 0.0134;
+/// Canonical solar metallicity mass fraction $Z_\odot$ matching `GasSnapshot::metallicity_zsun` normalization (`0.0127`).
+pub const Z_SOLAR_MASS_FRAC: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 /// Nucleosynthetic metal yield per unit stellar mass formed $y_Z$ (Kim et al. 2020).
 pub const METAL_YIELD_YZ: f64 = 0.02;
 /// Classical electron cross-section prefactor $\frac{\pi e^2}{m_e c} \times 10^{-8}$ [cm^2 km s^-1 / Angstrom]
@@ -1996,7 +1998,7 @@ pub fn synthesize_down_the_barrel(
             ];
             // Sign convention: gas moving TOWARD observer (+n_obs) has v_los < 0 (BLUESHIFTED!)
             let v_los = -dot3(vel, n_obs);
-            let b_th2 = (2.0 * K_BOLTZ_CGS * temp / (spec.atomic_mass_amu * M_PROTON_CGS)) * 1.0e-10;
+            let b_th2 = (2.0 * K_BOLTZ_CGS * temp / (spec.atomic_mass_amu * AMU_G)) * 1.0e-10;
             let b_kms = (b_th2 + b_turb * b_turb).sqrt().clamp(8.0, 260.0);
             let is_back_or_side = s <= 0.0 || r_perp > r_ap_kpc;
 
@@ -3865,5 +3867,13 @@ mod tests {
 
         let bern = compute_bernoulli_diagnostics(&snap, &req);
         assert!(bern.half_extent_kpc.is_finite() && bern.half_extent_kpc > 0.0);
+    }
+
+    #[test]
+    fn z_solar_and_amu_constants_align_with_snapshot_and_voigt() {
+        assert_eq!(Z_SOLAR_MASS_FRAC, crate::snapshot::Z_SOLAR_MASS_FRAC);
+        assert_eq!(Z_SOLAR_MASS_FRAC, crate::universal_import::DEFAULT_SOLAR_Z);
+        assert!((Z_SOLAR_MASS_FRAC - 0.0127).abs() < 1e-12);
+        assert!((AMU_G - crate::voigt::AMU_G).abs() / crate::voigt::AMU_G < 1e-12);
     }
 }

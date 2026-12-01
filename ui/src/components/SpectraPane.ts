@@ -1230,8 +1230,8 @@ function ensureObservatoryStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: nowrap;
-      gap: 8px 12px;
+      flex-wrap: wrap;
+      gap: 4px 12px;
       min-height: 28px;
     }
     .spectra-view-tabs {
@@ -1249,7 +1249,8 @@ function ensureObservatoryStyles(): void {
       align-items: center;
       gap: 6px;
       min-width: 0;
-      flex-shrink: 0;
+      flex-shrink: 1;
+      max-width: 100%;
     }
     .spectra-root .sightline-scrubber {
       display: inline-flex;

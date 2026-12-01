@@ -257,15 +257,22 @@ fn read_raw_hdu_header<R: Read>(
         for card_idx in 0..(FITS_BLOCK_BYTES / FITS_CARD_BYTES) {
             let start = card_idx * FITS_CARD_BYTES;
             let card_bytes = &block[start..start + FITS_CARD_BYTES];
-            let key = match std::str::from_utf8(&card_bytes[..8]) {
-                Ok(s) => s.trim_end_matches('\0').trim(),
-                Err(_) => continue,
-            };
-            if key.is_empty() {
+            let trimmed_len = card_bytes
+                .iter()
+                .rposition(|&b| b != 0)
+                .map_or(0, |idx| idx + 1);
+            let card_bytes = &card_bytes[..trimmed_len];
+            if card_bytes.len() < 3 {
                 continue;
             }
 
-            let has_value_indicator = &card_bytes[8..10] == b"= ";
+            let key_bytes = &card_bytes[..8.min(card_bytes.len())];
+            let Ok(key_raw) = std::str::from_utf8(key_bytes) else {
+                continue;
+            };
+            let key = key_raw.trim();
+            let has_value_indicator =
+                card_bytes.len() >= 10 && &card_bytes[8..10] == b"= ";
             if key == "END" && !has_value_indicator {
                 found_end = true;
                 break;
@@ -274,9 +281,8 @@ fn read_raw_hdu_header<R: Read>(
             if !has_value_indicator {
                 continue;
             }
-            let val_slice = match std::str::from_utf8(&card_bytes[10..]) {
-                Ok(s) => s.trim_end_matches('\0'),
-                Err(_) => continue,
+            let Ok(val_slice) = std::str::from_utf8(&card_bytes[10..]) else {
+                continue;
             };
 
             match key {
@@ -637,70 +643,75 @@ fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoE
     let data_len = usize::try_from(hdr.data_bytes)
         .map_err(|_| IoError::InvalidFits("FITS payload exceeds addressable memory".into()))?;
 
-    // Cap initial reservation so a truncated header claiming hundreds of MiB cannot OOM.
-    let mut raw = Vec::with_capacity(data_len.min(1 << 20));
-    reader
-        .take(hdr.data_bytes)
-        .read_to_end(&mut raw)
-        .map_err(IoError::Io)?;
-    if raw.len() != data_len {
-        return Err(IoError::InvalidFits(format!(
-            "truncated FITS data payload: expected {data_len} bytes, got {}",
-            raw.len()
-        )));
-    }
-
+    let bpp = hdr.bytes_per_pixel()?;
+    let total_voxels = data_len / bpp;
     let scale_identity = (hdr.bscale - 1.0).abs() <= f64::EPSILON && hdr.bzero == 0.0;
     let bscale = hdr.bscale;
     let bzero = hdr.bzero;
 
-    let data: Vec<f32> = match hdr.bitpix {
-        -32 => raw
-            .par_chunks_exact(4)
-            .map(|c| {
+    // Stream-decode payload in bounded 1 MiB chunks directly into `Vec<f32>` so truncated
+    // streams fail cleanly without upfront full-payload allocation or double-buffering `raw`.
+    const STREAM_CHUNK_BYTES: usize = 1 << 20; // divisible by all valid bpp (1, 2, 4, 8)
+    let mut chunk_buf = vec![0u8; data_len.min(STREAM_CHUNK_BYTES)];
+    let mut data: Vec<f32> = Vec::with_capacity(total_voxels.min(STREAM_CHUNK_BYTES / bpp));
+    let mut bytes_read = 0usize;
+
+    while bytes_read < data_len {
+        let to_read = (data_len - bytes_read).min(chunk_buf.len());
+        let mut filled = 0usize;
+        while filled < to_read {
+            match reader.read(&mut chunk_buf[filled..to_read]) {
+                Ok(0) => {
+                    return Err(IoError::InvalidFits(format!(
+                        "truncated FITS data payload: expected {data_len} bytes, got {}",
+                        bytes_read + filled
+                    )));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(IoError::Io(e)),
+            }
+        }
+        bytes_read += filled;
+        let slice = &chunk_buf[..filled];
+
+        match hdr.bitpix {
+            -32 => data.par_extend(slice.par_chunks_exact(4).map(|c| {
                 let v = f32::from_be_bytes([c[0], c[1], c[2], c[3]]);
                 if scale_identity {
                     v
                 } else {
                     ((v as f64) * bscale + bzero) as f32
                 }
-            })
-            .collect(),
-        -64 => raw
-            .par_chunks_exact(8)
-            .map(|c| {
+            })),
+            -64 => data.par_extend(slice.par_chunks_exact(8).map(|c| {
                 let v = f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
                 if scale_identity {
                     v as f32
                 } else {
                     (v * bscale + bzero) as f32
                 }
-            })
-            .collect(),
-        16 => raw
-            .par_chunks_exact(2)
-            .map(|c| {
+            })),
+            16 => data.par_extend(slice.par_chunks_exact(2).map(|c| {
                 let v = i16::from_be_bytes([c[0], c[1]]) as f64;
                 (v * bscale + bzero) as f32
-            })
-            .collect(),
-        32 => raw
-            .par_chunks_exact(4)
-            .map(|c| {
+            })),
+            32 => data.par_extend(slice.par_chunks_exact(4).map(|c| {
                 let v = i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64;
                 (v * bscale + bzero) as f32
-            })
-            .collect(),
-        8 => raw
-            .par_iter()
-            .map(|&b| ((b as f64) * bscale + bzero) as f32)
-            .collect(),
-        other => {
-            return Err(IoError::InvalidFits(format!(
-                "unsupported BITPIX={other}"
-            )));
+            })),
+            8 => data.par_extend(
+                slice
+                    .par_iter()
+                    .map(|&b| ((b as f64) * bscale + bzero) as f32),
+            ),
+            other => {
+                return Err(IoError::InvalidFits(format!(
+                    "unsupported BITPIX={other}"
+                )));
+            }
         }
-    };
+    }
 
     let (vmin, vmax, finite_count) = data
         .par_iter()
@@ -1054,5 +1065,75 @@ mod tests {
 
         let cube = parse_fits_cube_from_bytes(&fits).unwrap();
         assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn test_fits_header_multibyte_utf8_across_card_boundaries_does_not_panic() {
+        // Construct a FITS header with multi-byte UTF-8 ('é' = 0xC3 0xA9) spanning byte 8
+        // and byte 10 of comment/unknown cards — previously panicked on `&card[..8]` / `&card[8..10]`.
+        let mut hdr = Vec::new();
+        let push_card_raw = |out: &mut Vec<u8>, bytes: &[u8]| {
+            let mut card = [b' '; FITS_CARD_BYTES];
+            let n = bytes.len().min(FITS_CARD_BYTES);
+            card[..n].copy_from_slice(&bytes[..n]);
+            out.extend_from_slice(&card);
+        };
+        push_card_raw(&mut hdr, b"SIMPLE  =                    T");
+        push_card_raw(&mut hdr, b"BITPIX  =                  -32");
+        push_card_raw(&mut hdr, b"NAXIS   =                    2");
+        push_card_raw(&mut hdr, b"NAXIS1  =                    2");
+        push_card_raw(&mut hdr, b"NAXIS2  =                    1");
+        // 2-byte UTF-8 char straddling byte index 8 (bytes 7..9)
+        push_card_raw(&mut hdr, b"AAAAAAA\xc3\xa9= 'ignored'");
+        // 2-byte UTF-8 char straddling byte index 10 (bytes 9..11)
+        push_card_raw(&mut hdr, b"COMMENT  \xc3\xa9 straddles byte 10");
+        // Valid UTF-8 in OBJECT value (after byte 10)
+        push_card_raw(&mut hdr, "OBJECT  = 'NGC-4254-é'".as_bytes());
+        push_card_raw(&mut hdr, b"END");
+        let rem = hdr.len() % FITS_BLOCK_BYTES;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (FITS_BLOCK_BYTES - rem), b' ');
+        }
+        let mut payload = Vec::new();
+        for v in [3.5f32, -1.25f32] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut fits = hdr;
+        fits.extend_from_slice(&payload);
+        let drem = payload.len() % FITS_BLOCK_BYTES;
+        if drem != 0 {
+            fits.resize(fits.len() + (FITS_BLOCK_BYTES - drem), 0u8);
+        }
+
+        let cube = parse_fits_cube_from_bytes(&fits).expect("UTF-8 cards must not panic");
+        assert_eq!(cube.data, vec![3.5, -1.25]);
+        assert_eq!(cube.object, "NGC-4254-é");
+    }
+
+    #[test]
+    fn test_fits_stream_decode_multi_chunk() {
+        // 512 x 512 x 2 f32 = 2 MiB payload, exercising multi-chunk (1 MiB) streaming decode
+        let (nx, ny, nz) = (512usize, 512usize, 2usize);
+        let total = nx * ny * nz;
+        let mut payload = Vec::with_capacity(total * 4);
+        for i in 0..total {
+            payload.extend_from_slice(&((i % 97) as f32).to_be_bytes());
+        }
+        let fits = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    3",
+                "NAXIS1  =                  512",
+                "NAXIS2  =                  512",
+                "NAXIS3  =                    2",
+            ],
+            &payload,
+        );
+        let cube = parse_fits_cube_from_bytes(&fits).expect("multi-chunk stream decode must pass");
+        assert_eq!(cube.data.len(), total);
+        assert_eq!(cube.vmin, 0.0);
+        assert_eq!(cube.vmax, 96.0);
+        assert_eq!(cube.data[total - 1], ((total - 1) % 97) as f32);
     }
 }

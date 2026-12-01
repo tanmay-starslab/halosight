@@ -5139,7 +5139,7 @@ use std::io::Read;
 
         let m_hi = 1.00794_f64;
         let m_civ = 12.011_f64;
-        let c_t = 0.01650378_f64;
+        let c_t = cgs_core::kinematics::TWO_KB_OVER_MP_KMS2_PER_K;
         let b_hi = (c_t * 1.0e4 / m_hi + 64.0).sqrt();
         let b_civ = (c_t * 1.0e4 / m_civ + 64.0).sqrt();
 
