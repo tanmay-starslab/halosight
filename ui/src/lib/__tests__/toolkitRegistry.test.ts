@@ -89,6 +89,7 @@ describe('ExternalToolkitSpec registry', () => {
     for (const id of expectedIds) {
       assert.ok(registryIds.includes(id), `Registry missing toolkit "${id}"`);
     }
+    assert.ok(registryIds.includes('swift'), 'Missing extended SWIFT toolkit in registry');
     assert.ok(registryIds.includes('mesa'), 'Registry missing extended MESA toolkit');
     assert.ok(registryIds.includes('colossus'), 'Missing colossus toolkit in registry');
     assert.ok(registryIds.includes('halotools'), 'Missing halotools toolkit in registry');

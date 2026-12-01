@@ -978,6 +978,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openSwiftToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openHalotoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
@@ -1420,6 +1421,16 @@ function bootstrap(): void {
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('trident'),
+      }),
+    lazyModalBase,
+  );
+  const swiftToolkitModal = createLazyModal(
+    'swiftToolkit',
+    () => import('./components/SwiftToolkitModal'),
+    (m) =>
+      new m.SwiftToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('swift'),
       }),
     lazyModalBase,
   );
@@ -2724,6 +2735,12 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'swift':
+      case 'swiftsimio':
+      case 'swift-simio':
+      case 'swift-toolkit':
+        openSwiftToolkit({ presetId: presetId ?? null });
+        return true;
       case 'halotools':
       case 'halomod':
       case 'halotools-toolkit':
@@ -3821,6 +3838,10 @@ function bootstrap(): void {
     void tridentYtToolkitModal.open(opts);
   };
 
+  openSwiftToolkit = (opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }) => {
+    void swiftToolkitModal.open(opts);
+  };
+
   openHalotoolsToolkit = (opts?: { popout?: boolean }) => {
     void halotoolsToolkitModal.open(opts);
   };
@@ -4909,6 +4930,7 @@ function bootstrap(): void {
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+    onOpenSwiftToolkit: () => openSwiftToolkit(),
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
