@@ -214,10 +214,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'mesa',
+    name: 'MESA',
+    domain: 'sed-sps',
+    domainLabel: '1D Stellar Evolution',
+    summary: '1D stellar evolution tracks, Kippenhahn interior zones, and core thermodynamics.',
+    citation: 'Paxton et al. (2011, 2019), ApJS, 192, 3; 243, 10',
+    bibtex: `@article{Paxton2011Mesa,
+  author  = {Paxton, Bill and Bildsten, Lars and Dotter, Aaron and Herwig, Falk and Lesaffre, Pierre and Timmes, Frank},
+  title   = {Modules for Experiments in Stellar Astrophysics (MESA)},
+  journal = {ApJS},
+  year    = {2011},
+  volume  = {192},
+  number  = {1},
+  pages   = {3},
+  doi     = {10.1088/0067-0049/192/1/3}
+}`,
+    nativeEngineLabel: 'Instant Rust Stellar Track Solver',
+    externalCodeName: 'MESA r24.08 + py_mesa_reader',
+    installCmd: 'pip install mesa-reader',
+    canonicalDeckFilename: 'inlist_project',
+    supportsPopout: true,
+    deepLinkLabId: 'mesa',
+    keywords: ['mesa', 'stellar evolution', 'kippenhahn', 'hr diagram', 'overshooting', 'wind', 'reimers', 'dutch'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +259,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'mesa-toolkit': 'mesa',
+  'mesa-studio': 'mesa',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +474,23 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'mesa':
+      return [
+        `! ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `! Target: ${target} | Scale: ${scale}`,
+        `&star_job`,
+        `  create_pre_main_sequence_model = .true.`,
+        `  save_model_filename = '${targetStem}_final.mod'`,
+        `/`,
+        `&controls`,
+        `  initial_mass = 1.0000`,
+        `  initial_z = 0.014200`,
+        `  overshoot_f(1) = 0.0160`,
+        `  cool_wind_RGB_scheme = 'Reimers'`,
+        `  Reimers_scaling_factor = 0.500`,
+        `/`,
       ].join('\n');
 
     default:

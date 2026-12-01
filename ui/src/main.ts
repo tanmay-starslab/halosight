@@ -960,6 +960,7 @@ function bootstrap(): void {
   let openMockSps = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1443,6 +1444,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const mesaToolkitModal = createLazyModal(
+    'mesaToolkit',
+    () => import('./components/MesaToolkitModal'),
+    (m) => new m.MesaToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2436,6 +2443,11 @@ function bootstrap(): void {
       case 'prospector':
       case 'prospector-toolkit':
         openProspectorToolkit({ preset: presetId ?? null });
+        return true;
+      case 'mesa':
+      case 'mesa-toolkit':
+      case 'mesa-studio':
+        openMesaToolkit({ presetId: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3592,6 +3604,10 @@ function bootstrap(): void {
     void prospectorToolkitModal.open(opts);
   };
 
+  openMesaToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void mesaToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4570,6 +4586,7 @@ function bootstrap(): void {
     onOpenMockSps: () => openMockSps(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
