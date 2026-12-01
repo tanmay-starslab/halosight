@@ -27,8 +27,10 @@ const MIN_NX_1D: usize = 32;
 const MAX_N_2D: usize = 96;
 /// Minimum 2D grid cells per axis.
 const MIN_N_2D: usize = 16;
-/// Maximum probe timeout per subprocess (bounded <= 3s total).
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Maximum probe timeout per subprocess (3 probes * 900ms <= 3s total budget).
+const PROBE_TIMEOUT: Duration = Duration::from_millis(900);
+/// Shared total deadline across all external binary probes.
+const PROBE_TOTAL_BUDGET: Duration = Duration::from_secs(3);
 /// Bridge status cache TTL (60 seconds).
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -713,8 +715,13 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
         + wl.rho * wr.rho * (sr - wr.vx) * (sl - wl.vx) * (wr.vx - wl.vx))
         / sm_denom;
 
-    let rho_l_star = wl.rho * (sl - wl.vx) / (sl - sm).copysign((sl - sm).abs().max(1e-12));
-    let rho_r_star = wr.rho * (sr - wr.vx) / (sr - sm).copysign((sr - sm).abs().max(1e-12));
+    let dl = sl - sm;
+    let dr = sr - sm;
+    if dl.abs() < 1e-12 || dr.abs() < 1e-12 || !dl.is_finite() || !dr.is_finite() {
+        return riemann_hll_x(wl, wr, gamma);
+    }
+    let rho_l_star = wl.rho * (sl - wl.vx) / dl;
+    let rho_r_star = wr.rho * (sr - wr.vx) / dr;
 
     if !(rho_l_star > RHO_FLOOR && rho_r_star > RHO_FLOOR && pt_star.is_finite()) {
         return riemann_hll_x(wl, wr, gamma);
@@ -736,8 +743,9 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
         };
         let vb = w.vx * bx + w.vy * w.by + w.vz * w.bz;
         let vb_s = sm * bx + vy_s * by_s + vz_s * bz_s;
+        let ds = s_k - sm;
         let e_s = ((s_k - w.vx) * u.e - pt * w.vx + pt_star * sm + bx * (vb - vb_s))
-            / (s_k - sm).copysign((s_k - sm).abs().max(1e-12));
+            / ds.abs().max(1e-12).copysign(ds);
         let u_s = Cons {
             rho: rho_star,
             mx: rho_star * sm,
@@ -1678,6 +1686,9 @@ pub fn run_athena_studio(req: &AthenaRunRequest) -> Result<AthenaRunResponse, St
 /// Run a read-only external binary probe with a strict timeout, killing and
 /// reaping the child process if it exceeds `timeout`.
 fn probe_binary_version(program: &str, args: &[&str], timeout: Duration) -> (bool, Option<String>) {
+    if timeout.is_zero() {
+        return (false, None);
+    }
     let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -1740,15 +1751,22 @@ pub fn detect_athena_pluto_bridge() -> AthenaPlutoBridgeStatus {
         }
     }
 
+    let probe_start = Instant::now();
+    let probe_with_budget = |program: &str, args: &[&str]| -> (bool, Option<String>) {
+        let remaining = PROBE_TOTAL_BUDGET.saturating_sub(probe_start.elapsed());
+        let budget = remaining.min(PROBE_TIMEOUT);
+        probe_binary_version(program, args, budget)
+    };
+
     let (athena_ok, athena_ver) = {
-        let (ok1, v1) = probe_binary_version("athena", &["-v"], PROBE_TIMEOUT);
+        let (ok1, v1) = probe_with_budget("athena", &["-v"]);
         if ok1 {
             (ok1, v1)
         } else {
-            probe_binary_version("athena++", &["-v"], PROBE_TIMEOUT)
+            probe_with_budget("athena++", &["-v"])
         }
     };
-    let (pluto_ok, pluto_ver) = probe_binary_version("pluto", &["-v"], PROBE_TIMEOUT);
+    let (pluto_ok, pluto_ver) = probe_with_budget("pluto", &["-v"]);
 
     let status = AthenaPlutoBridgeStatus {
         toolkit_id: "athena".to_string(),
@@ -1908,7 +1926,97 @@ mod tests {
     }
 
     #[test]
+    fn hlld_produces_distinct_and_sharper_results_than_hll() {
+        // Direct interface check: subsonic/transonic Brio-Wu jump must not fall back to HLL
+        let wl = Prim {
+            rho: 1.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            p: 1.0,
+            bx: 0.75,
+            by: 1.0,
+            bz: 0.0,
+        };
+        let wr = Prim {
+            rho: 0.125,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            p: 0.1,
+            bx: 0.75,
+            by: -1.0,
+            bz: 0.0,
+        };
+        let f_hll = riemann_hll_x(wl, wr, 2.0);
+        let f_hlld = riemann_hlld_x(wl, wr, 2.0);
+        assert!(f_hlld.rho.is_finite() && f_hlld.e.is_finite());
+        assert!(
+            (f_hlld.rho - f_hll.rho).abs() > 1e-3 || (f_hlld.by - f_hll.by).abs() > 1e-3,
+            "HLLD flux unexpectedly matched HLL (silent fallback): hlld={f_hlld:?}, hll={f_hll:?}"
+        );
+
+        // Full Brio-Wu MHD run comparison: HLLD vs HLL must produce distinct solutions
+        let mut req_hlld = AthenaRunRequest::from_preset(AthenaProblemPreset::BrioWuMhd);
+        req_hlld.riemann_solver = RiemannSolverKind::Hlld;
+        req_hlld.nx = 160;
+        let mut req_hll = req_hlld.clone();
+        req_hll.riemann_solver = RiemannSolverKind::Hll;
+
+        let resp_hlld = run_athena_studio(&req_hlld).expect("Brio-Wu HLLD should succeed");
+        let resp_hll = run_athena_studio(&req_hll).expect("Brio-Wu HLL should succeed");
+        assert!(resp_hlld.diagnostics.mass_rel_error < 1e-10);
+        assert!(resp_hlld.diagnostics.energy_rel_error < 1e-10);
+
+        let max_rho_diff = resp_hlld
+            .profile_1d
+            .iter()
+            .zip(resp_hll.profile_1d.iter())
+            .map(|(a, b)| (a.rho - b.rho).abs())
+            .fold(0.0_f64, f64::max);
+        let max_by_diff = resp_hlld
+            .profile_1d
+            .iter()
+            .zip(resp_hll.profile_1d.iter())
+            .map(|(a, b)| (a.by - b.by).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_rho_diff > 1e-2 && max_by_diff > 1e-2,
+            "HLLD and HLL Brio-Wu profiles should differ meaningfully (max_rho_diff={max_rho_diff}, max_by_diff={max_by_diff})"
+        );
+
+        // Full Sod shock tube comparison: HLLD (HLLC limit) resolves contact discontinuity sharper than HLL
+        let mut sod_hlld = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+        sod_hlld.riemann_solver = RiemannSolverKind::Hlld;
+        sod_hlld.slope_limiter = SlopeLimiterKind::None; // First-order isolates Riemann solver diffusivity
+        sod_hlld.nx = 160;
+        let mut sod_hll = sod_hlld.clone();
+        sod_hll.riemann_solver = RiemannSolverKind::Hll;
+
+        let r_sod_hlld = run_athena_studio(&sod_hlld).expect("Sod HLLD should succeed");
+        let r_sod_hll = run_athena_studio(&sod_hll).expect("Sod HLL should succeed");
+        // Contact discontinuity sits near x in [0.60, 0.78] at t = 0.2
+        let max_contact_grad = |profile: &[Profile1DSample]| -> f64 {
+            profile
+                .windows(2)
+                .filter(|w| w[0].x >= 0.60 && w[1].x <= 0.78)
+                .map(|w| (w[1].rho - w[0].rho).abs())
+                .fold(0.0_f64, f64::max)
+        };
+        let grad_hlld = max_contact_grad(&r_sod_hlld.profile_1d);
+        let grad_hll = max_contact_grad(&r_sod_hll.profile_1d);
+        assert!(
+            grad_hlld > grad_hll,
+            "expected HLLD contact gradient ({grad_hlld}) to be sharper than HLL ({grad_hll})"
+        );
+    }
+
+    #[test]
     fn bridge_probe_is_safe_and_never_exposes_paths() {
+        assert!(
+            PROBE_TIMEOUT * 3 <= PROBE_TOTAL_BUDGET && PROBE_TOTAL_BUDGET <= Duration::from_secs(3),
+            "worst-case 3-probe budget must stay <= 3s"
+        );
         let status = detect_athena_pluto_bridge();
         assert_eq!(status.toolkit_id, "athena");
         assert!(status.native_available);

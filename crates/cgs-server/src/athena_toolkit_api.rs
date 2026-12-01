@@ -18,7 +18,16 @@ use cgs_core::athena_toolkit::{
 pub async fn athena_run_handler(
     Json(raw_payload): Json<serde_json::Value>,
 ) -> Result<Json<AthenaRunResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let mut base = if let Some(preset_str) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+    let override_map = raw_payload.as_object().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Athena++/PLUTO run payload must be a JSON object"
+            })),
+        )
+    })?;
+
+    let mut base = if let Some(preset_str) = override_map.get("preset").and_then(|v| v.as_str()) {
         let preset = AthenaProblemPreset::from_str_id(preset_str).ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
@@ -33,7 +42,7 @@ pub async fn athena_run_handler(
         serde_json::to_value(AthenaRunRequest::default()).unwrap_or_else(|_| serde_json::json!({}))
     };
 
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 if k == "preset" {
@@ -184,5 +193,30 @@ mod tests {
             .unwrap();
         let bad_resp = app.oneshot(bad_req).await.unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn athena_run_endpoint_rejects_non_object_json_payloads() {
+        let app = test_router();
+        for body in ["null", "[]", "\"brio_wu_mhd\"", "42", "true"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/athena/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for non-object payload {body}"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                val["error"].as_str().is_some(),
+                "expected error message for payload {body}"
+            );
+        }
     }
 }
