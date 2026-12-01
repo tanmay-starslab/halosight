@@ -30,6 +30,29 @@ pub struct FlatLcdmCosmology {
     pub omega_l: f64,
 }
 
+/// Positive half of 16-point Gauss-Legendre nodes and weights on `[-1, 1]`.
+const GL16_HALF_X: [f64; 8] = [
+    0.095_012_509_837_637_44,
+    0.281_603_550_779_258_9,
+    0.458_016_777_657_227_4,
+    0.617_876_244_402_643_8,
+    0.755_404_408_355_003,
+    0.865_631_202_387_831_8,
+    0.944_575_023_073_232_6,
+    0.989_400_934_991_649_9,
+];
+
+const GL16_HALF_W: [f64; 8] = [
+    0.189_450_610_455_068_5,
+    0.182_603_415_044_923_58,
+    0.169_156_519_395_002_54,
+    0.149_595_988_816_576_74,
+    0.124_628_971_255_533_88,
+    0.095_158_511_682_492_79,
+    0.062_253_523_938_647_894,
+    0.027_152_459_411_754_096,
+];
+
 impl FlatLcdmCosmology {
     /// Canonical Planck 2018 flat $\Lambda$CDM cosmology ($H_0 = 67.4$, $\Omega_m = 0.315$, $\Omega_\Lambda = 0.685$).
     pub const PLANCK18: Self = Self {
@@ -58,35 +81,54 @@ impl FlatLcdmCosmology {
         (self.omega_m * zp1 * zp1 * zp1 + self.omega_l).sqrt()
     }
 
-    /// Luminosity distance $d_L(z)$ in Mpc via 256-point midpoint quadrature.
+    /// Luminosity distance $d_L(z)$ in Mpc via 16-point Gauss-Legendre quadrature
+    /// in the bounded variable $w = (1 + z')^{-1/2} \in [(1+z)^{-1/2}, 1]$:
+    /// $\int_0^z \frac{dz'}{\sqrt{\Omega_m (1+z')^3 + \Omega_\Lambda}} = \int_{(1+z)^{-1/2}}^1 \frac{2\,dw}{\sqrt{\Omega_m + \Omega_\Lambda w^6}}$.
     pub fn luminosity_distance_mpc(self, z: f64) -> f64 {
         let z_clamped = z.max(1.0e-5);
-        let n = 256usize;
-        let dz = z_clamped / n as f64;
-        let mut dc = 0.0;
-        for i in 0..n {
-            let zi = (i as f64 + 0.5) * dz;
-            dc += dz / self.e_z(zi);
+        let sqrt_zp1 = (1.0 + z_clamped).sqrt();
+        let w_lo = 1.0 / sqrt_zp1;
+        // Cancellation-free 1 - (1 + z)^(-1/2) = z / (sqrt(1+z) * (sqrt(1+z) + 1))
+        let one_minus_w_lo = z_clamped / (sqrt_zp1 * (sqrt_zp1 + 1.0));
+        let w_half = 0.5 * one_minus_w_lo;
+        let w_mid = 0.5 * (1.0 + w_lo);
+        let mut sum = 0.0;
+        for i in 0..8 {
+            let dw = w_half * GL16_HALF_X[i];
+            let wm = w_mid - dw;
+            let wp = w_mid + dw;
+            let wm2 = wm * wm;
+            let wp2 = wp * wp;
+            let fm = 1.0 / (self.omega_m + self.omega_l * wm2 * wm2 * wm2).sqrt();
+            let fp = 1.0 / (self.omega_m + self.omega_l * wp2 * wp2 * wp2).sqrt();
+            sum += GL16_HALF_W[i] * (fm + fp);
         }
+        let dc = 2.0 * w_half * sum;
         (1.0 + z_clamped) * (C_KMS / self.h0_kms_mpc) * dc
     }
 
-    /// Cosmic age $t(z)$ in Gyr via 128-point midpoint quadrature in scale factor $u = 1/(1+z')$.
+    /// Exact closed-form flat $\Lambda$CDM cosmic age $t(z)$ in Gyr
+    /// ($t(z) = \frac{2 t_H}{3\sqrt{\Omega_\Lambda}} \operatorname{asinh}(\sqrt{\Omega_\Lambda / \Omega_m}(1+z)^{-3/2})$),
+    /// with Einstein-de Sitter fallback for $\Omega_\Lambda \le 0$.
+    #[inline]
     pub fn cosmic_age_gyr(self, z: f64) -> f64 {
-        let z_clamped = z.max(0.0);
-        let u_max = 1.0 / (1.0 + z_clamped);
-        let n = 128usize;
-        let du = u_max / n as f64;
-        let mut sum = 0.0;
-        for i in 0..n {
-            let u = (i as f64 + 0.5) * du;
-            let denom = (self.omega_m / u + self.omega_l * u * u).sqrt();
-            sum += du / denom;
+        let zp1 = 1.0 + z.max(0.0);
+        let a_3_2 = 1.0 / (zp1 * zp1.sqrt());
+        if self.omega_l > 0.0 && self.omega_m > 0.0 {
+            let sqrt_ol = self.omega_l.sqrt();
+            let arg = (self.omega_l / self.omega_m).sqrt() * a_3_2;
+            (2.0 * self.t_hubble_gyr() / (3.0 * sqrt_ol)) * arg.asinh()
+        } else if self.omega_m > 0.0 {
+            (2.0 * self.t_hubble_gyr() / (3.0 * self.omega_m.sqrt())) * a_3_2
+        } else {
+            0.0
         }
-        self.t_hubble_gyr() * sum
     }
 
-    /// Invert cosmic age $t$ [Gyr] to redshift $z$ via 48-step bisection.
+    /// Exact closed-form inverse redshift $z(t)$ from cosmic age $t$ [Gyr]
+    /// ($a(t) = (\Omega_m / \Omega_\Lambda)^{1/3} \sinh^{2/3}(\frac{3}{2}\sqrt{\Omega_\Lambda}\,t/t_H)$),
+    /// clamped to `[0.0, 40.0]`.
+    #[inline]
     pub fn redshift_from_cosmic_age(self, t_gyr: f64) -> f64 {
         let t0 = self.cosmic_age_gyr(0.0);
         if t_gyr >= t0 {
@@ -95,17 +137,21 @@ impl FlatLcdmCosmology {
         if t_gyr <= 0.05 {
             return 40.0;
         }
-        let mut lo = 0.0_f64;
-        let mut hi = 40.0_f64;
-        for _ in 0..48 {
-            let mid = 0.5 * (lo + hi);
-            if self.cosmic_age_gyr(mid) > t_gyr {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+        let a = if self.omega_l > 0.0 && self.omega_m > 0.0 {
+            let sqrt_ol = self.omega_l.sqrt();
+            let s = (1.5 * sqrt_ol * t_gyr / self.t_hubble_gyr()).sinh();
+            let a_3_2 = (self.omega_m / self.omega_l).sqrt() * s;
+            (a_3_2 * a_3_2).cbrt()
+        } else if self.omega_m > 0.0 {
+            let a_3_2 = 1.5 * self.omega_m.sqrt() * t_gyr / self.t_hubble_gyr();
+            (a_3_2 * a_3_2).cbrt()
+        } else {
+            return 0.0;
+        };
+        if a <= 0.0 || !a.is_finite() {
+            return 40.0;
         }
-        0.5 * (lo + hi)
+        (1.0 / a - 1.0).clamp(0.0, 40.0)
     }
 }
 
@@ -177,6 +223,71 @@ mod tests {
                 (dl_prospector - dl_ref).abs() / dl_ref < 5e-4,
                 "prospector d_L({z})={dl_prospector} != Planck18 {dl_ref}"
             );
+        }
+    }
+
+    #[test]
+    fn closed_form_age_inverse_and_gl16_luminosity_distance_parity() {
+        let cosmologies = [
+            FlatLcdmCosmology::PLANCK18,
+            FlatLcdmCosmology::CONCORDANCE_H70,
+            FlatLcdmCosmology {
+                h0_kms_mpc: 70.0,
+                omega_m: 1.0,
+                omega_l: 0.0,
+            },
+        ];
+
+        for cosmo in cosmologies {
+            for &z in &[0.0_f64, 0.05, 0.5, 1.0, 2.5, 6.0, 15.0] {
+                // High-order Simpson quadrature in singularity-free variable v = u^{3/2}
+                let v_max = (1.0 + z).powf(-1.5);
+                let n = 4096usize; // even
+                let dv = v_max / (n as f64);
+                let f = |v: f64| 1.0 / (cosmo.omega_m + cosmo.omega_l * v * v).sqrt();
+                let mut integral = f(0.0) + f(v_max);
+                for i in 1..n {
+                    let w = if i % 2 == 0 { 2.0 } else { 4.0 };
+                    integral += w * f((i as f64) * dv);
+                }
+                integral *= dv / 3.0;
+                let t_ref = (2.0 / 3.0) * cosmo.t_hubble_gyr() * integral;
+                let t_got = cosmo.cosmic_age_gyr(z);
+                let t_rel = (t_got - t_ref).abs() / t_ref.abs().max(1e-12);
+                assert!(
+                    t_rel <= 1e-12,
+                    "cosmic_age_gyr mismatch at z={z} ({cosmo:?}): got={t_got} vs ref={t_ref} (rel={t_rel:.3e})"
+                );
+
+                // Exact inverse round-trip for ages above the 0.05 Gyr clamp
+                if t_got > 0.05 {
+                    let z_back = cosmo.redshift_from_cosmic_age(t_got);
+                    let z_err = (z_back - z).abs() / z.abs().max(1.0);
+                    assert!(
+                        z_err <= 1e-12,
+                        "redshift_from_cosmic_age round-trip error at z={z} ({cosmo:?}): got={z_back} (err={z_err:.3e})"
+                    );
+                }
+            }
+
+            // 16-point Gauss-Legendre luminosity_distance_mpc vs 16384-point Simpson reference
+            for &z in &[1.0e-5_f64, 0.01, 0.1, 0.5, 1.0, 2.0, 6.0, 15.0] {
+                let n = 16384usize; // even
+                let dz = z / (n as f64);
+                let mut dc_ref = 1.0 / cosmo.e_z(0.0) + 1.0 / cosmo.e_z(z);
+                for i in 1..n {
+                    let w = if i % 2 == 0 { 2.0 } else { 4.0 };
+                    dc_ref += w / cosmo.e_z((i as f64) * dz);
+                }
+                dc_ref *= dz / 3.0;
+                let dl_ref = (1.0 + z) * (C_KMS / cosmo.h0_kms_mpc) * dc_ref;
+                let dl_got = cosmo.luminosity_distance_mpc(z);
+                let dl_rel = (dl_got - dl_ref).abs() / dl_ref.abs().max(1e-12);
+                assert!(
+                    dl_rel <= 1e-12,
+                    "luminosity_distance_mpc GL16 mismatch at z={z} ({cosmo:?}): got={dl_got} vs ref={dl_ref} (rel={dl_rel:.3e})"
+                );
+            }
         }
     }
 }

@@ -488,7 +488,7 @@ pub fn nfw_enclosed_mass(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
     let c200 = (10.0 * (m200c_msun / 1.0e12).max(1e-4).powf(-0.097)).clamp(3.0, 20.0);
     let rs = r200c_kpc / c200;
     let x = r_kpc / rs;
-    let f = |u: f64| (1.0 + u).ln() - u / (1.0 + u);
+    let f = |u: f64| u.ln_1p() - u / (1.0 + u);
     let norm = f(c200).max(1e-12);
     m200c_msun * (f(x) / norm)
 }
@@ -497,8 +497,10 @@ pub fn nfw_enclosed_mass(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
 struct EnclosedMassProfile {
     radii_kpc: Vec<f64>,
     cum_baryon_msun: Vec<f64>,
-    dm_m200c_msun: f64,
-    dm_r200c_kpc: f64,
+    /// Precomputed 1 / r_s [1/kpc] for halo-constant NFW evaluation.
+    dm_inv_rs: f64,
+    /// Precomputed M200c / f(c200) [Msun] for halo-constant NFW evaluation (0.0 if disabled).
+    dm_scale: f64,
 }
 
 impl EnclosedMassProfile {
@@ -508,42 +510,56 @@ impl EnclosedMassProfile {
         center: [f64; 3],
         dm_m200c_msun: f64,
         dm_r200c_kpc: f64,
+        r_query_max_kpc: f64,
     ) -> Self {
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(
-            snap.len()
-                + stars.len()
-                + snap.black_holes.as_ref().map_or(0, |b| b.len()),
-        );
+        // Add a 1e-12 relative guard so any particle with r <= r_query_max_kpc passes r2 <= r_max_sq.
+        let r_max_sq = if r_query_max_kpc.is_finite() && r_query_max_kpc > 0.0 {
+            let r_lim = r_query_max_kpc * (1.0 + 1e-12);
+            r_lim * r_lim
+        } else {
+            f64::INFINITY
+        };
 
-        for i in 0..snap.len() {
-            let m = snap.mass_msun[i] as f64;
-            if m > 0.0 && m.is_finite() {
-                let dx = snap.x_kpc[i] as f64 - center[0];
-                let dy = snap.y_kpc[i] as f64 - center[1];
-                let dz = snap.z_kpc[i] as f64 - center[2];
-                let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                if r.is_finite() {
-                    pairs.push((r, m));
+        let mut pairs: Vec<(f64, f64)> = (0..snap.len())
+            .into_par_iter()
+            .filter_map(|i| {
+                let m = snap.mass_msun[i] as f64;
+                if m > 0.0 && m.is_finite() {
+                    let dx = snap.x_kpc[i] as f64 - center[0];
+                    let dy = snap.y_kpc[i] as f64 - center[1];
+                    let dz = snap.z_kpc[i] as f64 - center[2];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2.is_finite() && r2 <= r_max_sq {
+                        return Some((r2.sqrt(), m));
+                    }
                 }
-            }
-        }
+                None
+            })
+            .collect();
+
         let has_star_m = stars.mass_msun.len() == stars.len();
-        for i in 0..stars.len() {
-            let m = if has_star_m {
-                stars.mass_msun[i] as f64
-            } else {
-                1.0e5
-            };
-            if m > 0.0 && m.is_finite() {
-                let dx = stars.x_kpc[i] as f64 - center[0];
-                let dy = stars.y_kpc[i] as f64 - center[1];
-                let dz = stars.z_kpc[i] as f64 - center[2];
-                let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                if r.is_finite() {
-                    pairs.push((r, m));
+        let star_pairs: Vec<(f64, f64)> = (0..stars.len())
+            .into_par_iter()
+            .filter_map(|i| {
+                let m = if has_star_m {
+                    stars.mass_msun[i] as f64
+                } else {
+                    1.0e5
+                };
+                if m > 0.0 && m.is_finite() {
+                    let dx = stars.x_kpc[i] as f64 - center[0];
+                    let dy = stars.y_kpc[i] as f64 - center[1];
+                    let dz = stars.z_kpc[i] as f64 - center[2];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2.is_finite() && r2 <= r_max_sq {
+                        return Some((r2.sqrt(), m));
+                    }
                 }
-            }
-        }
+                None
+            })
+            .collect();
+        pairs.extend(star_pairs);
+
         if let Some(bhs) = &snap.black_holes {
             for i in 0..bhs.len() {
                 let m = bhs.mass_msun[i] as f64;
@@ -551,9 +567,9 @@ impl EnclosedMassProfile {
                     let dx = bhs.x_kpc[i] as f64 - center[0];
                     let dy = bhs.y_kpc[i] as f64 - center[1];
                     let dz = bhs.z_kpc[i] as f64 - center[2];
-                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if r.is_finite() {
-                        pairs.push((r, m));
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2.is_finite() && r2 <= r_max_sq {
+                        pairs.push((r2.sqrt(), m));
                     }
                 }
             }
@@ -570,11 +586,22 @@ impl EnclosedMassProfile {
             cum_baryon_msun.push(acc);
         }
 
+        let dm_m200c = dm_m200c_msun.max(0.0);
+        let dm_r200c = dm_r200c_kpc.max(1.0);
+        let (dm_inv_rs, dm_scale) = if dm_m200c > 0.0 {
+            let c200 = (10.0 * (dm_m200c / 1.0e12).max(1e-4).powf(-0.097)).clamp(3.0, 20.0);
+            let rs = dm_r200c / c200;
+            let f_c = c200.ln_1p() - c200 / (1.0 + c200);
+            (1.0 / rs, dm_m200c / f_c.max(1e-12))
+        } else {
+            (0.0, 0.0)
+        };
+
         Self {
             radii_kpc,
             cum_baryon_msun,
-            dm_m200c_msun: dm_m200c_msun.max(0.0),
-            dm_r200c_kpc: dm_r200c_kpc.max(1.0),
+            dm_inv_rs,
+            dm_scale,
         }
     }
 
@@ -590,8 +617,9 @@ impl EnclosedMassProfile {
                 self.cum_baryon_msun[idx - 1]
             }
         };
-        let m_dm = if self.dm_m200c_msun > 0.0 {
-            nfw_enclosed_mass(r_kpc, self.dm_m200c_msun, self.dm_r200c_kpc)
+        let m_dm = if self.dm_scale > 0.0 && r_kpc > 0.0 {
+            let x = r_kpc * self.dm_inv_rs;
+            self.dm_scale * (x.ln_1p() - x / (1.0 + x))
         } else {
             0.0
         };
@@ -837,7 +865,20 @@ pub fn compute_galaxy_kinematics(
             }
         }
     };
-    let mass_profile = EnclosedMassProfile::build(snap, stars, center, dm_m200c_used_msun, dm_r200c_kpc);
+    let r_max_rot = if snap.meta.box_size_kpc <= 5.0 {
+        0.5 * snap.meta.box_size_kpc.max(0.4)
+    } else {
+        (2.5 * r_half_star_kpc).clamp(15.0, 30.0)
+    };
+    let r_query_max = aperture_kpc.max(r_max_rot);
+    let mass_profile = EnclosedMassProfile::build(
+        snap,
+        stars,
+        center,
+        dm_m200c_used_msun,
+        dm_r200c_kpc,
+        r_query_max,
+    );
 
     // 6. Parallel per-star circularities, kappa_rot, histogram, and reduced inertia tensor
     struct StarFoldAcc {
@@ -1032,11 +1073,6 @@ pub fn compute_galaxy_kinematics(
         .radial_bins
         .unwrap_or(DEFAULT_ROT_CURVE_BINS)
         .clamp(6, 60);
-    let r_max_rot = if snap.meta.box_size_kpc <= 5.0 {
-        0.5 * snap.meta.box_size_kpc.max(0.4)
-    } else {
-        (2.5 * r_half_star_kpc).clamp(15.0, 30.0)
-    };
     let z_disk_cut = (0.35 * r_max_rot).clamp(0.25, 10.0);
     let dr = r_max_rot / (n_rbins as f64);
 
@@ -1611,6 +1647,80 @@ mod tests {
             if let Some(v) = pt.gas_sigma_kms {
                 assert!(v.is_finite());
             }
+        }
+    }
+
+    #[test]
+    fn enclosed_mass_profile_aperture_filter_and_precomputed_nfw_parity() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(8_000)).unwrap();
+        let stars = snap.stars.as_ref().expect("demo-cgm should have stars");
+        let center = [0.0, 0.0, 0.0];
+        let dm_m200c = 1.2e12;
+        let dm_r200c = 220.0;
+        let r_query_max = 30.0;
+
+        let full = EnclosedMassProfile::build(
+            &snap,
+            stars,
+            center,
+            dm_m200c,
+            dm_r200c,
+            f64::INFINITY,
+        );
+        let bounded = EnclosedMassProfile::build(
+            &snap,
+            stars,
+            center,
+            dm_m200c,
+            dm_r200c,
+            r_query_max,
+        );
+
+        // On a CGM snapshot, bounding by r_query_max excludes outer CGM cells.
+        assert!(
+            bounded.radii_kpc.len() < full.radii_kpc.len(),
+            "expected bounded table ({}) < full table ({})",
+            bounded.radii_kpc.len(),
+            full.radii_kpc.len()
+        );
+
+        for &r in &[0.0, 0.1, 1.0, 5.0, 12.5, 25.0, 30.0] {
+            let m_full = full.mass_enclosed(r);
+            let m_bounded = bounded.mass_enclosed(r);
+            let rel = (m_bounded - m_full).abs() / m_full.abs().max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "mass_enclosed mismatch at r={r}: bounded={m_bounded} vs full={m_full} (rel={rel})"
+            );
+
+            let v_full = full.v_circ_kms(r);
+            let v_bounded = bounded.v_circ_kms(r);
+            let v_rel = (v_bounded - v_full).abs() / v_full.abs().max(1.0);
+            assert!(
+                v_rel <= 1e-12,
+                "v_circ_kms mismatch at r={r}: bounded={v_bounded} vs full={v_full} (rel={v_rel})"
+            );
+        }
+
+        // Verify precomputed NFW term matches direct nfw_enclosed_mass to <= 1e-12
+        let empty_stars = StarParticles::default();
+        let empty_snap = make_empty_gas_snap(empty_stars.clone(), 200.0);
+        let nfw_only = EnclosedMassProfile::build(
+            &empty_snap,
+            &empty_stars,
+            center,
+            dm_m200c,
+            dm_r200c,
+            r_query_max,
+        );
+        for &r in &[0.05, 0.5, 2.0, 10.0, 30.0, 150.0, 220.0] {
+            let expected = nfw_enclosed_mass(r, dm_m200c, dm_r200c);
+            let got = nfw_only.mass_enclosed(r);
+            let rel = (got - expected).abs() / expected.abs().max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "precomputed NFW mismatch at r={r}: got={got} vs expected={expected} (rel={rel})"
+            );
         }
     }
 }
