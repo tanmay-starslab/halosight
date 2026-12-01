@@ -782,6 +782,10 @@ export class LabsHubModal {
     this.renderShell();
   }
 
+  getActions(): LabsHubActions {
+    return this.actions;
+  }
+
   private renderShell(): void {
     const categoryCounts = new Map<LabsHubCategoryId, number>();
     categoryCounts.set('all', LABS_HUB_CATALOG.length);

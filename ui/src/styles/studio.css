@@ -228,7 +228,7 @@ button {
 /* ===== Studio Shell ===== */
 .studio-shell {
   display: grid;
-  grid-template-rows: 44px 1fr 30px;
+  grid-template-rows: 44px auto 1fr auto;
   width: 100%;
   height: 100%;
   background: var(--bg-canvas);
@@ -12859,7 +12859,7 @@ input[type='range'].studio-range:focus-visible {
 
 /* ===== Wave 38C: Global Settings Attributes (Perf Footer, Density, Reduced Motion, Math) ===== */
 [data-perf-footer='false'] .studio-shell {
-  grid-template-rows: 44px 1fr;
+  grid-template-rows: 44px auto 1fr;
 }
 
 [data-perf-footer='false'] .status-bar {
@@ -12867,11 +12867,11 @@ input[type='range'].studio-range:focus-visible {
 }
 
 [data-density='compact'] .studio-shell {
-  grid-template-rows: 40px 1fr 26px;
+  grid-template-rows: 40px auto 1fr 26px;
 }
 
 [data-density='compact'][data-perf-footer='false'] .studio-shell {
-  grid-template-rows: 40px 1fr;
+  grid-template-rows: 40px auto 1fr;
 }
 
 [data-density='compact'] .top-header {
