@@ -2,25 +2,32 @@
 
 pub mod agn_smbh_api;
 pub mod ai_workspace;
+pub mod arepo_sublink_toolkit_api;
+pub mod athena_toolkit_api;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
+pub mod bounded_http;
 pub mod cache;
 pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
 pub mod cmb_api;
+pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;
+pub mod emcee_dynesty_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
+pub mod galpy_toolkit_api;
+pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
@@ -34,9 +41,11 @@ pub mod lenstronomy_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
+pub mod radex_toolkit_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod maps_api;
+pub mod mesa_toolkit_api;
 pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod mock_sps_api;
@@ -48,13 +57,17 @@ pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
 pub mod perf_api;
+pub mod phoebe_toolkit_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pynbody_toolkit_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
+pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
 pub mod remote_ssh;
+pub mod rockstar_toolkit_api;
 pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
@@ -69,7 +82,9 @@ pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
+pub mod swift_toolkit_api;
 pub mod trident_yt_api;
+pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -885,6 +900,38 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
         .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
+        .route(
+            "/api/toolkits/rebound/run",
+            post(rebound_toolkit_api::rebound_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/rebound/status",
+            get(rebound_toolkit_api::rebound_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/colossus/run",
+            post(colossus_toolkit_api::colossus_run_handler),
+        )
+        .route(
+            "/api/toolkits/colossus/status",
+            get(colossus_toolkit_api::colossus_status_handler),
+        )
+        .route(
+            "/api/toolkits/pynbody-tangos/run",
+            post(pynbody_toolkit_api::pynbody_run_handler),
+        )
+        .route(
+            "/api/toolkits/pynbody-tangos/status",
+            get(pynbody_toolkit_api::pynbody_status_handler),
+        )
+        .route(
+            "/api/toolkits/rockstar/run",
+            post(rockstar_toolkit_api::rockstar_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/rockstar/status",
+            get(rockstar_toolkit_api::rockstar_toolkit_status_handler),
+        )
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(
@@ -1040,6 +1087,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
         )
+        // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
+        .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))
+        .route(
+            "/api/toolkits/bagpipes/status",
+            get(bagpipes_status_handler),
+        )
         // PyNeb Nebular Diagnostics & Ionic Abundance Studio (Dual-Engine)
         .route(
             "/api/toolkits/pyneb/status",
@@ -1055,11 +1108,53 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/ppxf/status",
             get(ppxf_toolkit_status_handler),
         )
+        // Athena++ / PLUTO Grid MHD Simulation Studio (Stone+20, Mignone+07)
+        .route(
+            "/api/toolkits/athena/run",
+            post(athena_toolkit_api::athena_run_handler),
+        )
+        .route(
+            "/api/toolkits/athena/status",
+            get(athena_toolkit_api::athena_status_handler),
+        )
         // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
         .route("/api/toolkits/prospector/run", post(prospector_run_handler))
         .route(
             "/api/toolkits/prospector/bridge",
             get(prospector_bridge_handler),
+        )
+        // RADEX / DESPOTIC Non-LTE Molecular Line RT Studio (van der Tak+07, Krumholz 2014)
+        .route(
+            "/api/toolkits/radex/run",
+            post(radex_toolkit_api::radex_run_handler),
+        )
+        .route(
+            "/api/toolkits/radex/status",
+            get(radex_toolkit_api::radex_status_handler),
+        )
+        // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
+        .route(
+            "/api/toolkits/phoebe/status",
+            get(phoebe_toolkit_api::phoebe_status_handler),
+        )
+        .route(
+            "/api/toolkits/phoebe/run",
+            post(phoebe_toolkit_api::phoebe_run_handler),
+        )
+        // SKIRT / RADMC-3D 3D Dust Radiative Transfer Studio
+        .route("/api/toolkits/skirt/run", post(skirt_toolkit_run_handler))
+        .route(
+            "/api/toolkits/skirt/engines",
+            get(skirt_toolkit_engines_handler),
+        )
+        // VPFIT / VoigtFit Multi-Component Absorber Studio
+        .route("/api/toolkits/vpfit/run", post(vpfit_toolkit_run_handler))
+        .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
+        // Wave 32 Scientific Toolkits: GALFIT / statmorph 2D Morphology Studio
+        .route("/api/toolkits/galfit/run", post(galfit_toolkit_run_handler))
+        .route(
+            "/api/toolkits/galfit/status",
+            get(galfit_toolkit_status_handler),
         )
         // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
         .route(
@@ -1069,6 +1164,51 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        // External Astronomy Toolkits: SWIFT / swiftsimio Cosmological SPH Studio
+        .route(
+            "/api/toolkits/swift/status",
+            get(swift_toolkit_api::swift_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/swift/run",
+            post(swift_toolkit_api::swift_toolkit_run_handler),
+        )
+        // MESA 1D Stellar Evolution & Kippenhahn Studio (Paxton+11/19)
+        .route(
+            "/api/toolkits/mesa/status",
+            get(mesa_toolkit_api::mesa_status_handler),
+        )
+        .route(
+            "/api/toolkits/mesa/run",
+            post(mesa_toolkit_api::mesa_run_handler),
+        )
+        // External Astronomy Toolkits: halotools / halomod HOD & Galaxy-Halo Clustering Studio
+        .route(
+            "/api/toolkits/halotools/status",
+            get(halotools_toolkit_api::halotools_status_handler),
+        )
+        .route(
+            "/api/toolkits/halotools/run",
+            post(halotools_toolkit_api::halotools_run_handler),
+        )
+        // External Astronomy Toolkits: galpy / gala Galactic Potential & Action-Angle Studio
+        .route(
+            "/api/toolkits/galpy-gala/status",
+            get(galpy_toolkit_api::galpy_status_handler),
+        )
+        .route(
+            "/api/toolkits/galpy-gala/run",
+            post(galpy_toolkit_api::galpy_run_handler),
+        )
+        // GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (Hopkins 2015, Wetzel+23)
+        .route(
+            "/api/toolkits/gizmo-fire/status",
+            get(gizmo_fire_toolkit_api::gizmo_fire_status_handler),
+        )
+        .route(
+            "/api/toolkits/gizmo-fire/run",
+            post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
@@ -1101,6 +1241,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
+        // EAZY Photo-z & SExtractor/SEP Source Extraction Studio
+        .route(
+            "/api/toolkits/eazy-sextractor/run",
+            post(eazy_sextractor_run_handler),
+        )
+        .route(
+            "/api/toolkits/eazy-sextractor/engines",
+            get(eazy_sextractor_engines_handler),
+        )
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
@@ -1112,6 +1261,27 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/lenstronomy/status",
             get(lenstronomy_toolkit_api::lenstronomy_toolkit_status_handler),
+        )
+        // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/arepo-sublink/run",
+            post(arepo_sublink_toolkit_api::arepo_sublink_run_handler),
+        )
+        .route(
+            "/api/toolkits/arepo-sublink/status",
+            get(arepo_sublink_toolkit_api::arepo_sublink_status_handler),
+        )
+        // XSPEC / Sherpa X-Ray Spectral Fitting Studio (Dual-Engine)
+        .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
+        .route("/api/toolkits/xspec/status", get(xspec_toolkit_status_handler))
+        // emcee / dynesty Bayesian MCMC & Nested Sampling Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/emcee-dynesty/run",
+            post(emcee_dynesty_api::emcee_dynesty_run_handler),
+        )
+        .route(
+            "/api/toolkits/emcee-dynesty/status",
+            get(emcee_dynesty_api::emcee_dynesty_status_handler),
         )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
@@ -1284,6 +1454,69 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
     .await
 }
 
+/// Handler for `POST /api/toolkits/eazy-sextractor/run`.
+async fn eazy_sextractor_run_handler(
+    axum::Json(req): axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>,
+) -> Result<
+    axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorResponse>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let resp = tokio::task::spawn_blocking(move || {
+        cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit(&req)
+    })
+    .await
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("EAZY/SExtractor task failed: {e}") })),
+        )
+    })?;
+    Ok(axum::Json(resp))
+}
+
+/// Handler for `GET /api/toolkits/eazy-sextractor/engines`.
+async fn eazy_sextractor_engines_handler(
+) -> Result<
+    axum::Json<cgs_core::eazy_sextractor_toolkit::ExternalEngineProbe>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let probe = tokio::task::spawn_blocking(
+        cgs_core::eazy_sextractor_toolkit::detect_external_engines,
+    )
+    .await
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Engine probe failed: {e}") })),
+        )
+    })?;
+    Ok(axum::Json(probe))
+}
+
+/// POST `/api/toolkits/bagpipes/run` — Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio.
+async fn bagpipes_run_handler(
+    axum::Json(req): axum::Json<cgs_core::BagpipesRunRequest>,
+) -> axum::Json<cgs_core::BagpipesRunResult> {
+    let result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req))
+        .await
+        .unwrap_or_else(|_| cgs_core::run_bagpipes_studio(&cgs_core::BagpipesRunRequest::default()));
+    axum::Json(result)
+}
+
+/// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
+async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
+        .await
+        .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
+            active_engine: "native_rust".to_string(),
+            external_available: false,
+            external_version: None,
+            python_executable: None,
+            note: "Native Rust engine active.".to_string(),
+        });
+    axum::Json(status)
+}
+
 /// Run the Prospector Dual-Engine SED Studio (Johnson et al. 2021).
 ///
 /// Accepts a JSON payload matching [`cgs_core::ProspectorRunRequest`]. If `preset` is
@@ -1345,17 +1578,268 @@ async fn prospector_bridge_handler() -> Result<
     Ok(axum::Json(status))
 }
 
+/// `POST /api/toolkits/galfit/run` — Run the GALFIT / `statmorph` 2D Morphology Studio
+/// (2D multi-component elliptical Sérsic + exponential disk LM fit + PSF convolution +
+/// exact CAS / Gini–$M_{20}$ diagnostics + `galfit.feedme` / `run_statmorph.py` / BibTeX).
+pub async fn galfit_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::GalfitToolkitRequest>,
+) -> impl axum::response::IntoResponse {
+    let result = tokio::task::spawn_blocking(move || cgs_core::run_galfit_toolkit(&req)).await;
+    match result {
+        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(resp))),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("GALFIT task failed: {join_err}") })),
+        ),
+    }
+}
+
+/// `GET /api/toolkits/galfit/status` — Detect local external GALFIT / `statmorph`
+/// availability for the Dual-Engine bridge (read-only, zero user-controlled arguments).
+pub async fn galfit_toolkit_status_handler() -> impl axum::response::IntoResponse {
+    let result = tokio::task::spawn_blocking(cgs_core::detect_external_galfit_bridge).await;
+    match result {
+        Ok(status) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!(status)),
+        ),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("GALFIT status probe failed: {join_err}") })),
+        ),
+    }
+}
+
+async fn xspec_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::xspec_toolkit::XspecToolkitRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req)).await
+    {
+        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("XSPEC worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn xspec_toolkit_status_handler() -> axum::Json<cgs_core::xspec_toolkit::XspecBridgeStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::xspec_toolkit::detect_external_xspec_bridge)
+        .await
+        .unwrap_or_else(|_| cgs_core::xspec_toolkit::XspecBridgeStatus {
+            native_engine: "cgs-core::xspec_toolkit".to_string(),
+            native_available: true,
+            xspec_available: false,
+            sherpa_available: false,
+            sherpa_version: None,
+            active_mode: "native_rust".to_string(),
+            export_formats: vec![
+                "xspec_fit.xcm".to_string(),
+                "run_sherpa.py".to_string(),
+                "xspec_sherpa_refs.bib".to_string(),
+            ],
+        });
+    axum::Json(status)
+}
+
+const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+> = std::sync::OnceLock::new();
+
+async fn vpfit_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::VpfitRequest>,
+) -> impl axum::response::IntoResponse {
+    match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req)).await {
+        Ok(Ok(res)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": "VPFIT evaluation task failed" })),
+        ),
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Probe `PATH` for a matching executable and return only its command basename
+/// (never exposing raw host filesystem paths over the HTTP API).
+fn find_executable_in_path(names: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some((*name).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode: "native_rust".to_string(),
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
+    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+
+    let vpfit_available = vpfit_cmd.is_some();
+    let voigtfit_available = voigtfit_cmd.is_some();
+    let recommended_mode = if vpfit_available || voigtfit_available {
+        "dual_engine_bridge"
+    } else {
+        "native_rust"
+    }
+    .to_string();
+
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: vpfit_available,
+            executable_path: vpfit_cmd,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: voigtfit_available,
+            executable_path: voigtfit_cmd,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode,
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+    let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+            return (axum::http::StatusCode::OK, axum::Json(status.clone()));
+        }
+    }
+    let status = match tokio::time::timeout(
+        VPFIT_BRIDGE_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+    )
+    .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_vpfit_bridge_status(),
+    };
+    *guard = Some((std::time::Instant::now(), status.clone()));
+    (axum::http::StatusCode::OK, axum::Json(status))
+}
+
+/// Strip raw host filesystem paths from CLOUDY external bridge status before serializing HTTP responses.
+fn redact_cloudy_bridge_status(
+    mut status: cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus,
+) -> cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
+    status.binary_path = None;
+    status
+}
+
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
 async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
-) -> axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitResponse> {
-    axum::Json(cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req))
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || {
+        let mut resp = cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req);
+        resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
+        resp
+    })
+    .await
+    {
+        Ok(resp) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("CLOUDY toolkit worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
-async fn cloudy_toolkit_status_handler(
-) -> axum::Json<cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus> {
-    axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+async fn cloudy_toolkit_status_handler() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(|| {
+        redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+    })
+    .await
+    {
+        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("CLOUDY bridge probe worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -1625,3 +2109,24 @@ pub async fn cigale_toolkit_status_handler() -> axum::Json<CigaleEngineStatus> {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+/// `POST /api/toolkits/skirt/run` — Run SKIRT / RADMC-3D 3D Dust Radiative Transfer preview
+/// and generate `halosight.ski`, `radmc3d.inp`, `run_radmc3d.py`, and BibTeX exports.
+async fn skirt_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::skirt_toolkit::SkirtToolkitRequest>,
+) -> axum::Json<cgs_core::skirt_toolkit::SkirtToolkitResponse> {
+    let resp = tokio::task::spawn_blocking(move || cgs_core::skirt_toolkit::run_skirt_toolkit(&req))
+        .await
+        .expect("skirt toolkit worker panicked");
+    axum::Json(resp)
+}
+
+/// `GET /api/toolkits/skirt/engines` — Report Dual-Engine availability for native Rust preview
+/// and optional local `skirt` / `radmc3d` binaries on `PATH`.
+async fn skirt_toolkit_engines_handler(
+) -> axum::Json<cgs_core::skirt_toolkit::SkirtExternalEngineStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::skirt_toolkit::detect_local_rt_engines)
+        .await
+        .expect("skirt engine probe panicked");
+    axum::Json(status)
+}

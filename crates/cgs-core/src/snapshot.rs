@@ -17,6 +17,10 @@ use thiserror::Error;
 
 pub const CGS1_MAGIC: &[u8; 4] = b"CGS1";
 pub const CGS1_VERSION_LATEST: u32 = 3;
+/// Upper bounds on CGS1 particle/cell counts to prevent OOM from corrupt or hostile headers.
+pub const MAX_CGS1_CELLS: usize = 100_000_000;
+pub const MAX_CGS1_STARS: usize = 50_000_000;
+pub const MAX_CGS1_BHS: usize = 1_000_000;
 /// CGS1 v3 optional block bitmask: 3D gas magnetic field `(bx_ug, by_ug, bz_ug)` [uG].
 pub const CGS1_FLAG_BFIELD: u32 = 1 << 0;
 /// CGS1 v3 optional block bitmask: gas electron number density `ne_cm3` [cm^-3].
@@ -899,13 +903,30 @@ impl GasSnapshot {
                 "unsupported CGS1 version {version}"
             )));
         }
-        let num_cells = r.read_u64::<LittleEndian>()? as usize;
+        let num_cells_u64 = r.read_u64::<LittleEndian>()?;
+        if num_cells_u64 > MAX_CGS1_CELLS as u64 {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "CGS1 num_cells {num_cells_u64} exceeds maximum allowed ({MAX_CGS1_CELLS})"
+            )));
+        }
+        let num_cells = num_cells_u64 as usize;
         let redshift = r.read_f64::<LittleEndian>()?;
         let box_size_kpc = r.read_f64::<LittleEndian>()?;
         let cx = r.read_f64::<LittleEndian>()?;
         let cy = r.read_f64::<LittleEndian>()?;
         let cz = r.read_f64::<LittleEndian>()?;
         let rvir_kpc = r.read_f64::<LittleEndian>()?;
+        if !redshift.is_finite()
+            || !box_size_kpc.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+            || !cz.is_finite()
+            || !rvir_kpc.is_finite()
+        {
+            return Err(SnapshotError::InvalidFormat(
+                "CGS1 header contains non-finite f64 field".to_string(),
+            ));
+        }
         let code_id = r.read_u32::<LittleEndian>()?;
         let flags = if version >= 3 {
             r.read_u32::<LittleEndian>()?
@@ -914,11 +935,21 @@ impl GasSnapshot {
         };
 
         let read_vec = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
-            let mut raw = vec![0u8; n * 4];
-            reader.read_exact(&mut raw)?;
-            let mut out = Vec::with_capacity(n);
-            for chunk in raw.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(*chunk));
+            let _total_bytes = n.checked_mul(4).ok_or_else(|| {
+                SnapshotError::InvalidFormat(format!("CGS1 vector length overflow: {n}"))
+            })?;
+            const CHUNK_ELEMS: usize = 16_384; // 64 KiB
+            let mut out = Vec::with_capacity(n.min(65_536));
+            let mut buf = vec![0u8; n.min(CHUNK_ELEMS) * 4];
+            let mut remaining = n;
+            while remaining > 0 {
+                let take = remaining.min(CHUNK_ELEMS);
+                let byte_len = take * 4;
+                reader.read_exact(&mut buf[..byte_len])?;
+                for chunk in buf[..byte_len].as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(*chunk));
+                }
+                remaining -= take;
             }
             Ok(out)
         };
@@ -977,7 +1008,21 @@ impl GasSnapshot {
                 r.read_f64::<LittleEndian>()?,
                 r.read_f64::<LittleEndian>()?,
             ];
-            let num_stars = r.read_u64::<LittleEndian>()? as usize;
+            if !xh.iter().all(|v| v.is_finite())
+                || !yh.iter().all(|v| v.is_finite())
+                || !lh.iter().all(|v| v.is_finite())
+            {
+                return Err(SnapshotError::InvalidFormat(
+                    "CGS1 orientation basis contains non-finite f64 field".to_string(),
+                ));
+            }
+            let num_stars_u64 = r.read_u64::<LittleEndian>()?;
+            if num_stars_u64 > MAX_CGS1_STARS as u64 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "CGS1 num_stars {num_stars_u64} exceeds maximum allowed ({MAX_CGS1_STARS})"
+                )));
+            }
+            let num_stars = num_stars_u64 as usize;
             let stars_opt = if num_stars > 0 {
                 let sx = read_vec(&mut r, num_stars)?;
                 let sy = read_vec(&mut r, num_stars)?;
@@ -1030,7 +1075,13 @@ impl GasSnapshot {
         };
 
         let black_holes = if version >= 3 && (flags & CGS1_FLAG_BLACK_HOLES != 0) {
-            let num_bh = r.read_u64::<LittleEndian>()? as usize;
+            let num_bh_u64 = r.read_u64::<LittleEndian>()?;
+            if num_bh_u64 > MAX_CGS1_BHS as u64 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "CGS1 num_bh {num_bh_u64} exceeds maximum allowed ({MAX_CGS1_BHS})"
+                )));
+            }
+            let num_bh = num_bh_u64 as usize;
             if num_bh > 0 {
                 Some(BlackHoleParticles {
                     x_kpc: read_vec(&mut r, num_bh)?,
@@ -1106,7 +1157,7 @@ impl GasSnapshot {
         let file = File::open(path)?;
         let mut archive = zip::ZipArchive::new(file)?;
 
-        let mut read_npy = |names: &[&str]| -> Option<Vec<f32>> {
+        let mut read_npy = |names: &[&str]| -> Result<Option<ParsedNpyArray>, SnapshotError> {
             for &candidate in names {
                 let key = if candidate.ends_with(".npy") {
                     candidate.to_string()
@@ -1115,38 +1166,30 @@ impl GasSnapshot {
                 };
                 if let Ok(mut entry) = archive.by_name(&key) {
                     let mut buf = Vec::new();
-                    if entry.read_to_end(&mut buf).is_ok() {
-                        if let Ok(vals) = parse_npy_f32(&buf) {
-                            return Some(vals);
-                        }
-                    }
+                    entry.read_to_end(&mut buf)?;
+                    let vals = parse_npy_array(&buf)?;
+                    return Ok(Some(vals));
                 }
             }
-            None
+            Ok(None)
         };
 
         let (x_kpc, y_kpc, z_kpc) = if let (Some(x), Some(y), Some(z)) = (
-            read_npy(&["x_kpc", "x"]),
-            read_npy(&["y_kpc", "y"]),
-            read_npy(&["z_kpc", "z"]),
+            read_npy(&["x_kpc", "x"])?,
+            read_npy(&["y_kpc", "y"])?,
+            read_npy(&["z_kpc", "z"])?,
         ) {
-            (x, y, z)
-        } else if let Some(coords) = read_npy(&["Coordinates", "pos", "positions"]) {
-            if coords.len() % 3 != 0 {
-                return Err(SnapshotError::InvalidFormat(
-                    "Coordinates array length not divisible by 3".into(),
-                ));
+            if y.data.len() != x.data.len() || z.data.len() != x.data.len() {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "NPZ coordinate column lengths mismatch: x={}, y={}, z={}",
+                    x.data.len(),
+                    y.data.len(),
+                    z.data.len()
+                )));
             }
-            let n = coords.len() / 3;
-            let mut x = Vec::with_capacity(n);
-            let mut y = Vec::with_capacity(n);
-            let mut z = Vec::with_capacity(n);
-            for chunk in coords.as_chunks::<3>().0 {
-                x.push(chunk[0]);
-                y.push(chunk[1]);
-                z.push(chunk[2]);
-            }
-            (x, y, z)
+            (x.data, y.data, z.data)
+        } else if let Some(coords) = read_npy(&["Coordinates", "pos", "positions"])? {
+            split_vec3_npy(&coords, "Coordinates")?
         } else {
             return Err(SnapshotError::InvalidFormat(
                 "NPZ missing Coordinates or (x_kpc, y_kpc, z_kpc)".into(),
@@ -1155,39 +1198,64 @@ impl GasSnapshot {
 
         let n = x_kpc.len();
         let (vx_kms, vy_kms, vz_kms) = if let (Some(vx), Some(vy), Some(vz)) = (
-            read_npy(&["vx_kms", "vx"]),
-            read_npy(&["vy_kms", "vy"]),
-            read_npy(&["vz_kms", "vz"]),
+            read_npy(&["vx_kms", "vx"])?,
+            read_npy(&["vy_kms", "vy"])?,
+            read_npy(&["vz_kms", "vz"])?,
         ) {
-            (vx, vy, vz)
-        } else if let Some(vels) = read_npy(&["Velocities", "vel", "velocities"]) {
-            if vels.len() == n * 3 {
-                let mut vx = Vec::with_capacity(n);
-                let mut vy = Vec::with_capacity(n);
-                let mut vz = Vec::with_capacity(n);
-                for chunk in vels.as_chunks::<3>().0 {
-                    vx.push(chunk[0]);
-                    vy.push(chunk[1]);
-                    vz.push(chunk[2]);
-                }
-                (vx, vy, vz)
-            } else {
-                (vec![0.0; n], vec![0.0; n], vec![0.0; n])
+            if vx.data.len() != n || vy.data.len() != n || vz.data.len() != n {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "NPZ velocity column lengths ({}, {}, {}) do not match x_kpc length {n}",
+                    vx.data.len(),
+                    vy.data.len(),
+                    vz.data.len()
+                )));
             }
+            (vx.data, vy.data, vz.data)
+        } else if let Some(vels) = read_npy(&["Velocities", "vel", "velocities"])? {
+            if vels.data.len() != n * 3 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "NPZ Velocities array length {} does not match 3 * x_kpc.len() ({})",
+                    vels.data.len(),
+                    n * 3
+                )));
+            }
+            split_vec3_npy(&vels, "Velocities")?
         } else {
             (vec![0.0; n], vec![0.0; n], vec![0.0; n])
         };
 
-        let nh_cm3 = read_npy(&["nh_cm3", "nH", "Density", "nh"]).unwrap_or_else(|| vec![1e-4; n]);
-        let temp_k = read_npy(&["temp_k", "Temperature", "T"]).unwrap_or_else(|| vec![1e5; n]);
-        let metallicity_zsun = read_npy(&["metallicity_zsun", "Z", "Metallicity", "Z_Zsun"])
-            .unwrap_or_else(|| vec![0.3; n]);
-        let hsml_kpc = read_npy(&["hsml_kpc", "SmoothingLength", "hsml", "cell_radius_kpc"])
-            .unwrap_or_else(|| vec![2.0; n]);
+        let mut read_checked_col =
+            |label: &str, names: &[&str], default_val: f32| -> Result<Vec<f32>, SnapshotError> {
+                match read_npy(names)? {
+                    Some(col) => {
+                        if col.data.len() != n {
+                            return Err(SnapshotError::InvalidFormat(format!(
+                                "NPZ column '{label}' length {} does not match x_kpc length {n}",
+                                col.data.len()
+                            )));
+                        }
+                        Ok(col.data)
+                    }
+                    None => Ok(vec![default_val; n]),
+                }
+            };
+
+        let nh_cm3 = read_checked_col("nh_cm3", &["nh_cm3", "nH", "Density", "nh"], 1e-4)?;
+        let temp_k = read_checked_col("temp_k", &["temp_k", "Temperature", "T"], 1e5)?;
+        let metallicity_zsun = read_checked_col(
+            "metallicity_zsun",
+            &["metallicity_zsun", "Z", "Metallicity", "Z_Zsun"],
+            0.3,
+        )?;
+        let hsml_kpc = read_checked_col(
+            "hsml_kpc",
+            &["hsml_kpc", "SmoothingLength", "hsml", "cell_radius_kpc"],
+            2.0,
+        )?;
         let mass_msun =
-            read_npy(&["mass_msun", "Masses", "mass"]).unwrap_or_else(|| vec![1e5; n]);
-        let x_hi = read_npy(&["x_hi", "NeutralHydrogenAbundance", "xHI"])
-            .unwrap_or_else(|| vec![0.0; n]);
+            read_checked_col("mass_msun", &["mass_msun", "Masses", "mass"], 1e5)?;
+        let x_hi =
+            read_checked_col("x_hi", &["x_hi", "NeutralHydrogenAbundance", "xHI"], 0.0)?;
 
         let max_r = x_kpc
             .iter()
@@ -1850,8 +1918,113 @@ pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.exists())
 }
 
-/// Minimal pure-Rust `.npy` v1/v2 parser for `<f4`, `<f8`, `<i4`, `<i8` arrays.
-fn parse_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, SnapshotError> {
+struct ParsedNpyArray {
+    data: Vec<f32>,
+    shape: Vec<usize>,
+    fortran_order: bool,
+}
+
+fn header_is_fortran_order(header_str: &str) -> bool {
+    let key_pos = header_str
+        .find("'fortran_order'")
+        .or_else(|| header_str.find("\"fortran_order\""));
+    let Some(pos) = key_pos else {
+        return false;
+    };
+    let rest = &header_str[pos..];
+    let Some(colon) = rest.find(':') else {
+        return false;
+    };
+    rest[colon + 1..].trim_start().starts_with("True")
+}
+
+fn header_shape(header_str: &str) -> Result<Vec<usize>, SnapshotError> {
+    let key_pos = header_str
+        .find("'shape'")
+        .or_else(|| header_str.find("\"shape\""))
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!("Missing 'shape' in NPY header: {header_str}"))
+        })?;
+    let rest = &header_str[key_pos..];
+    let colon = rest.find(':').ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!("Malformed 'shape' in NPY header: {header_str}"))
+    })?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let Some(after_open) = after_colon.strip_prefix('(') else {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "Malformed 'shape' tuple in NPY header: {header_str}"
+        )));
+    };
+    let Some(close_idx) = after_open.find(')') else {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "Unterminated 'shape' tuple in NPY header: {header_str}"
+        )));
+    };
+    let inner = after_open[..close_idx].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dims = Vec::new();
+    for part in inner.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let dim = token.parse::<usize>().map_err(|_| {
+            SnapshotError::InvalidFormat(format!(
+                "Invalid dimension '{token}' in NPY shape: {header_str}"
+            ))
+        })?;
+        dims.push(dim);
+    }
+    Ok(dims)
+}
+
+type Vec3Columns = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+fn split_vec3_npy(arr: &ParsedNpyArray, label: &str) -> Result<Vec3Columns, SnapshotError> {
+    let (n, is_planar) = match arr.shape.as_slice() {
+        [n, 3] => (*n, arr.fortran_order),
+        [3, n] => (*n, !arr.fortran_order),
+        _ => {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "{label} array must have shape (N, 3) or (3, N), got {:?}",
+                arr.shape
+            )));
+        }
+    };
+    let expected = n.checked_mul(3).ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!("{label} array shape {:?} overflows", arr.shape))
+    })?;
+    if arr.data.len() != expected {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "{label} array payload length {} does not match shape {:?}",
+            arr.data.len(),
+            arr.shape
+        )));
+    }
+    if is_planar {
+        Ok((
+            arr.data[..n].to_vec(),
+            arr.data[n..2 * n].to_vec(),
+            arr.data[2 * n..3 * n].to_vec(),
+        ))
+    } else {
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
+        for chunk in arr.data.as_chunks::<3>().0 {
+            x.push(chunk[0]);
+            y.push(chunk[1]);
+            z.push(chunk[2]);
+        }
+        Ok((x, y, z))
+    }
+}
+
+/// Minimal pure-Rust `.npy` v1/v2/v3 parser supporting `<f4`, `>f4`, `<f8`, `>f8`, `<i4`, `>i4`,
+/// `<i8`, `>i8` dtypes and Fortran/C memory order.
+fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
     if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
         return Err(SnapshotError::InvalidFormat("Invalid NPY magic".into()));
     }
@@ -1876,36 +2049,89 @@ fn parse_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, SnapshotError> {
     }
     let header_str = std::str::from_utf8(&bytes[data_offset - header_len..data_offset])
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+    let fortran_order = header_is_fortran_order(header_str);
+    let shape = header_shape(header_str)?;
     let payload = &bytes[data_offset..];
 
-    if header_str.contains("'<f4'") || header_str.contains("\"<f4\"") || header_str.contains("'f4'")
-    {
+    let has_dtype = |toks: &[&str]| toks.iter().any(|t| header_str.contains(t));
+
+    let data = if has_dtype(&["'<f4'", "\"<f4\"", "'f4'", "\"f4\""]) {
         let mut out = Vec::with_capacity(payload.len() / 4);
         for c in payload.as_chunks::<4>().0 {
             out.push(f32::from_le_bytes(*c));
         }
-        Ok(out)
-    } else if header_str.contains("'<f8'")
-        || header_str.contains("\"<f8\"")
-        || header_str.contains("'f8'")
-    {
+        out
+    } else if has_dtype(&["'>f4'", "\">f4\""]) {
+        let mut out = Vec::with_capacity(payload.len() / 4);
+        for c in payload.as_chunks::<4>().0 {
+            out.push(f32::from_be_bytes(*c));
+        }
+        out
+    } else if has_dtype(&["'<f8'", "\"<f8\"", "'f8'", "\"f8\""]) {
         let mut out = Vec::with_capacity(payload.len() / 8);
         for c in payload.as_chunks::<8>().0 {
-            let v = f64::from_le_bytes(*c);
-            out.push(v as f32);
+            out.push(f64::from_le_bytes(*c) as f32);
         }
-        Ok(out)
-    } else if header_str.contains("'<i4'") || header_str.contains("\"<i4\"") {
+        out
+    } else if has_dtype(&["'>f8'", "\">f8\""]) {
+        let mut out = Vec::with_capacity(payload.len() / 8);
+        for c in payload.as_chunks::<8>().0 {
+            out.push(f64::from_be_bytes(*c) as f32);
+        }
+        out
+    } else if has_dtype(&["'<i4'", "\"<i4\"", "'i4'", "\"i4\""]) {
         let mut out = Vec::with_capacity(payload.len() / 4);
         for c in payload.as_chunks::<4>().0 {
             out.push(i32::from_le_bytes(*c) as f32);
         }
-        Ok(out)
+        out
+    } else if has_dtype(&["'>i4'", "\">i4\""]) {
+        let mut out = Vec::with_capacity(payload.len() / 4);
+        for c in payload.as_chunks::<4>().0 {
+            out.push(i32::from_be_bytes(*c) as f32);
+        }
+        out
+    } else if has_dtype(&["'<i8'", "\"<i8\"", "'i8'", "\"i8\""]) {
+        let mut out = Vec::with_capacity(payload.len() / 8);
+        for c in payload.as_chunks::<8>().0 {
+            out.push(i64::from_le_bytes(*c) as f32);
+        }
+        out
+    } else if has_dtype(&["'>i8'", "\">i8\""]) {
+        let mut out = Vec::with_capacity(payload.len() / 8);
+        for c in payload.as_chunks::<8>().0 {
+            out.push(i64::from_be_bytes(*c) as f32);
+        }
+        out
     } else {
-        Err(SnapshotError::InvalidFormat(format!(
+        return Err(SnapshotError::InvalidFormat(format!(
             "Unsupported NPY dtype in header: {header_str}"
-        )))
+        )));
+    };
+
+    let expected_len = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!("Overflow computing NPY shape {shape:?}"))
+        })?;
+    if data.len() != expected_len {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "NPY payload length {} does not match header shape {shape:?} (expected {expected_len})",
+            data.len()
+        )));
     }
+
+    Ok(ParsedNpyArray {
+        data,
+        shape,
+        fortran_order,
+    })
+}
+
+#[cfg(test)]
+fn parse_npy_f32(bytes: &[u8]) -> Result<Vec<f32>, SnapshotError> {
+    Ok(parse_npy_array(bytes)?.data)
 }
 
 /// Deterministic fast SplitMix64 PRNG.
@@ -2301,5 +2527,371 @@ mod tests {
         assert!(stars.has_kinematics(), "TNG50-1 stars must include CGS1 v3 kinematics/ages/Z");
         let bhs = snap.black_holes.as_ref().expect("TNG50-1 must populate PartType5 SMBH");
         assert!(!bhs.is_empty() && bhs.mass_msun[0] > 1.0e5);
+    }
+
+    fn build_npy_bytes(descr: &str, fortran_order: bool, shape: &str, raw_payload: &[u8]) -> Vec<u8> {
+        let f_str = if fortran_order { "True" } else { "False" };
+        let mut hdr = format!(
+            "{{'descr': '{descr}', 'fortran_order': {f_str}, 'shape': {shape}, }}"
+        );
+        // Pad header to 16-byte alignment including 10-byte v1 prefix + trailing '\n'
+        while !(10 + hdr.len() + 1).is_multiple_of(16) {
+            hdr.push(' ');
+        }
+        hdr.push('\n');
+        let mut out = Vec::with_capacity(10 + hdr.len() + raw_payload.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(raw_payload);
+        out
+    }
+
+    #[test]
+    fn test_parse_npy_f32_all_endian_and_int64_dtypes() {
+        // <i8
+        let mut p_li8 = Vec::new();
+        for v in [-10_i64, 0, 42] {
+            p_li8.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("<i8", false, "(3,)", &p_li8)).unwrap(),
+            vec![-10.0, 0.0, 42.0]
+        );
+
+        // >f4
+        let mut p_bf4 = Vec::new();
+        for v in [1.5_f32, -2.25] {
+            p_bf4.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes(">f4", false, "(2,)", &p_bf4)).unwrap(),
+            vec![1.5, -2.25]
+        );
+
+        // >f8
+        let mut p_bf8 = Vec::new();
+        for v in [3.5_f64, -7.25] {
+            p_bf8.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes(">f8", false, "(2,)", &p_bf8)).unwrap(),
+            vec![3.5, -7.25]
+        );
+
+        // >i4
+        let mut p_bi4 = Vec::new();
+        for v in [-5_i32, 123] {
+            p_bi4.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes(">i4", false, "(2,)", &p_bi4)).unwrap(),
+            vec![-5.0, 123.0]
+        );
+
+        // >i8
+        let mut p_bi8 = Vec::new();
+        for v in [100_i64, -200] {
+            p_bi8.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes(">i8", false, "(2,)", &p_bi8)).unwrap(),
+            vec![100.0, -200.0]
+        );
+    }
+
+    #[test]
+    fn test_load_npz_fortran_order_vec3_and_column_length_validation() {
+        use std::io::Write as _;
+
+        let write_npz = |entries: &[(&str, Vec<u8>)]| -> PathBuf {
+            let unique = format!(
+                "cgs_npz_test_{}_{}.npz",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let path = std::env::temp_dir().join(unique);
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            path
+        };
+
+        // 1. Fortran-order (2, 3) Coordinates: column-major [x0, x1, y0, y1, z0, z1]
+        let mut f_coords = Vec::new();
+        for v in [10.0_f32, 20.0, 30.0, 40.0, 50.0, 60.0] {
+            f_coords.extend_from_slice(&v.to_le_bytes());
+        }
+        let coords_npy = build_npy_bytes("<f4", true, "(2, 3)", &f_coords);
+
+        let mut f_vels = Vec::new();
+        for v in [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            f_vels.extend_from_slice(&v.to_be_bytes());
+        }
+        let vels_npy = build_npy_bytes(">f4", true, "(2, 3)", &f_vels);
+
+        let mut nh_bytes = Vec::new();
+        for v in [0.1_f64, 0.2] {
+            nh_bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        let nh_npy = build_npy_bytes(">f8", false, "(2,)", &nh_bytes);
+
+        let path_ok = write_npz(&[
+            ("Coordinates.npy", coords_npy.clone()),
+            ("Velocities.npy", vels_npy),
+            ("nh_cm3.npy", nh_npy),
+        ]);
+        let snap = GasSnapshot::load_npz_file(&path_ok).expect("Fortran-order NPZ should load");
+        let _ = std::fs::remove_file(&path_ok);
+        assert_eq!(snap.x_kpc, vec![10.0, 20.0]);
+        assert_eq!(snap.y_kpc, vec![30.0, 40.0]);
+        assert_eq!(snap.z_kpc, vec![50.0, 60.0]);
+        assert_eq!(snap.vx_kms, vec![1.0, 2.0]);
+        assert_eq!(snap.vy_kms, vec![3.0, 4.0]);
+        assert_eq!(snap.vz_kms, vec![5.0, 6.0]);
+        assert!((snap.nh_cm3[0] - 0.1).abs() < 1e-6);
+        assert!((snap.nh_cm3[1] - 0.2).abs() < 1e-6);
+
+        // 2. Mismatched column length (temp_k has 3 entries vs 2 coordinates) -> InvalidFormat
+        let mut bad_temp = Vec::new();
+        for v in [1.0e4_f32, 2.0e4, 3.0e4] {
+            bad_temp.extend_from_slice(&v.to_le_bytes());
+        }
+        let bad_temp_npy = build_npy_bytes("<f4", false, "(3,)", &bad_temp);
+        let path_bad = write_npz(&[
+            ("Coordinates.npy", coords_npy),
+            ("temp_k.npy", bad_temp_npy),
+        ]);
+        let err = GasSnapshot::load_npz_file(&path_bad).unwrap_err();
+        let _ = std::fs::remove_file(&path_bad);
+        assert!(
+            matches!(err, SnapshotError::InvalidFormat(_)),
+            "Expected SnapshotError::InvalidFormat for mismatched NPZ column length, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_split_vec3_npy_shape_and_order_combinations() {
+        let to_le_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // 2 particles: p0 = (10, 30, 50), p1 = (20, 40, 60)
+        // Planar memory: [x0, x1, y0, y1, z0, z1]
+        let planar = to_le_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        // Interleaved memory: [x0, y0, z0, x1, y1, z1]
+        let interleaved = to_le_f32(&[10.0, 30.0, 50.0, 20.0, 40.0, 60.0]);
+
+        let expected = (vec![10.0, 20.0], vec![30.0, 40.0], vec![50.0, 60.0]);
+
+        // (N, 3), C-order -> interleaved
+        let arr_n3_c =
+            parse_npy_array(&build_npy_bytes("<f4", false, "(2, 3)", &interleaved)).unwrap();
+        assert_eq!(arr_n3_c.shape, vec![2, 3]);
+        assert_eq!(split_vec3_npy(&arr_n3_c, "Coordinates").unwrap(), expected);
+
+        // (N, 3), Fortran-order -> planar
+        let arr_n3_f = parse_npy_array(&build_npy_bytes("<f4", true, "(2, 3)", &planar)).unwrap();
+        assert_eq!(arr_n3_f.shape, vec![2, 3]);
+        assert_eq!(split_vec3_npy(&arr_n3_f, "Coordinates").unwrap(), expected);
+
+        // (3, N), C-order -> planar
+        let arr_3n_c = parse_npy_array(&build_npy_bytes("<f4", false, "(3, 2)", &planar)).unwrap();
+        assert_eq!(arr_3n_c.shape, vec![3, 2]);
+        assert_eq!(split_vec3_npy(&arr_3n_c, "Coordinates").unwrap(), expected);
+
+        // (3, N), Fortran-order -> interleaved
+        let arr_3n_f =
+            parse_npy_array(&build_npy_bytes("<f4", true, "(3, 2)", &interleaved)).unwrap();
+        assert_eq!(arr_3n_f.shape, vec![3, 2]);
+        assert_eq!(split_vec3_npy(&arr_3n_f, "Coordinates").unwrap(), expected);
+
+        // Malformed shape (6, 2) with length 12 (divisible by 3) must be rejected
+        let twelve = to_le_f32(&[1.0; 12]);
+        let arr_bad_2d =
+            parse_npy_array(&build_npy_bytes("<f4", false, "(6, 2)", &twelve)).unwrap();
+        let err_2d = split_vec3_npy(&arr_bad_2d, "Coordinates").unwrap_err();
+        assert!(
+            matches!(err_2d, SnapshotError::InvalidFormat(_)),
+            "Expected InvalidFormat for (6, 2) shape, got {err_2d:?}"
+        );
+
+        // 1D shape (6,) must also be rejected for vec3 arrays
+        let arr_bad_1d = parse_npy_array(&build_npy_bytes("<f4", false, "(6,)", &planar)).unwrap();
+        let err_1d = split_vec3_npy(&arr_bad_1d, "Coordinates").unwrap_err();
+        assert!(
+            matches!(err_1d, SnapshotError::InvalidFormat(_)),
+            "Expected InvalidFormat for (6,) shape, got {err_1d:?}"
+        );
+    }
+
+    #[test]
+    fn test_load_npz_3xn_coordinates_and_velocities_both_orders() {
+        use std::io::Write as _;
+
+        let to_le_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // Coordinates: (3, 2) Fortran-order -> interleaved [x0, y0, z0, x1, y1, z1]
+        let coords_npy = build_npy_bytes(
+            "<f4",
+            true,
+            "(3, 2)",
+            &to_le_f32(&[10.0, 30.0, 50.0, 20.0, 40.0, 60.0]),
+        );
+        // Velocities: (3, 2) C-order -> planar [vx0, vx1, vy0, vy1, vz0, vz1]
+        let vels_npy = build_npy_bytes(
+            "<f4",
+            false,
+            "(3, 2)",
+            &to_le_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        );
+
+        let unique = format!(
+            "cgs_npz_3xn_test_{}_{}.npz",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        {
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [("Coordinates.npy", coords_npy), ("Velocities.npy", vels_npy)] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let snap = GasSnapshot::load_npz_file(&path).expect("(3, N) NPZ should load cleanly");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(snap.x_kpc, vec![10.0, 20.0]);
+        assert_eq!(snap.y_kpc, vec![30.0, 40.0]);
+        assert_eq!(snap.z_kpc, vec![50.0, 60.0]);
+        assert_eq!(snap.vx_kms, vec![1.0, 2.0]);
+        assert_eq!(snap.vy_kms, vec![3.0, 4.0]);
+        assert_eq!(snap.vz_kms, vec![5.0, 6.0]);
+    }
+
+    #[test]
+    fn test_read_cgs1_bounds_chunking_and_non_finite_headers() {
+        let build_cgs1_header = |version: u32,
+                                 num_cells: u64,
+                                 redshift: f64,
+                                 box_size_kpc: f64,
+                                 center: [f64; 3],
+                                 rvir_kpc: f64,
+                                 flags: u32|
+         -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(CGS1_MAGIC);
+            buf.write_u32::<LittleEndian>(version).unwrap();
+            buf.write_u64::<LittleEndian>(num_cells).unwrap();
+            buf.write_f64::<LittleEndian>(redshift).unwrap();
+            buf.write_f64::<LittleEndian>(box_size_kpc).unwrap();
+            for c in center {
+                buf.write_f64::<LittleEndian>(c).unwrap();
+            }
+            buf.write_f64::<LittleEndian>(rvir_kpc).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap(); // code_id
+            if version >= 3 {
+                buf.write_u32::<LittleEndian>(flags).unwrap();
+            }
+            buf
+        };
+
+        // 1. Oversized num_cells rejected with InvalidFormat without OOM
+        let huge_cells = build_cgs1_header(
+            3,
+            (MAX_CGS1_CELLS as u64) + 1,
+            0.5,
+            100.0,
+            [0.0, 0.0, 0.0],
+            200.0,
+            0,
+        );
+        let err = GasSnapshot::read_cgs1(&huge_cells[..], "huge-cells".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+
+        // 2. Truncated stream with large valid num_cells fails with Io UnexpectedEof without pre-allocating n*4
+        let trunc_cells = build_cgs1_header(
+            3,
+            50_000_000,
+            0.5,
+            100.0,
+            [0.0, 0.0, 0.0],
+            200.0,
+            0,
+        );
+        let err = GasSnapshot::read_cgs1(&trunc_cells[..], "trunc-cells".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::Io(_)), "got {err:?}");
+
+        // 3. Non-finite header f64 fields rejected with InvalidFormat
+        for bad_hdr in [
+            build_cgs1_header(3, 0, f64::NAN, 100.0, [0.0, 0.0, 0.0], 200.0, 0),
+            build_cgs1_header(3, 0, 0.5, f64::INFINITY, [0.0, 0.0, 0.0], 200.0, 0),
+            build_cgs1_header(3, 0, 0.5, 100.0, [0.0, f64::NEG_INFINITY, 0.0], 200.0, 0),
+            build_cgs1_header(3, 0, 0.5, 100.0, [0.0, 0.0, 0.0], f64::NAN, 0),
+        ] {
+            let err = GasSnapshot::read_cgs1(&bad_hdr[..], "nonfinite-hdr".into()).unwrap_err();
+            assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+        }
+
+        // 4. Non-finite xhat/yhat/lhat rejected with InvalidFormat
+        let mut bad_basis = build_cgs1_header(3, 0, 0.5, 100.0, [0.0, 0.0, 0.0], 200.0, 0);
+        for v in [1.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0, 1.0] {
+            bad_basis.write_f64::<LittleEndian>(v).unwrap();
+        }
+        bad_basis.write_u64::<LittleEndian>(0).unwrap(); // num_stars
+        let err = GasSnapshot::read_cgs1(&bad_basis[..], "nonfinite-basis".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+
+        // 5. Oversized num_stars rejected with InvalidFormat
+        let mut huge_stars = build_cgs1_header(3, 0, 0.5, 100.0, [0.0, 0.0, 0.0], 200.0, 0);
+        for v in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            huge_stars.write_f64::<LittleEndian>(v).unwrap();
+        }
+        huge_stars
+            .write_u64::<LittleEndian>((MAX_CGS1_STARS as u64) + 1)
+            .unwrap();
+        let err = GasSnapshot::read_cgs1(&huge_stars[..], "huge-stars".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
+
+        // 6. Oversized num_bh rejected with InvalidFormat
+        let mut huge_bhs = build_cgs1_header(
+            3,
+            0,
+            0.5,
+            100.0,
+            [0.0, 0.0, 0.0],
+            200.0,
+            CGS1_FLAG_BLACK_HOLES,
+        );
+        for v in [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            huge_bhs.write_f64::<LittleEndian>(v).unwrap();
+        }
+        huge_bhs.write_u64::<LittleEndian>(0).unwrap(); // num_stars
+        huge_bhs
+            .write_u64::<LittleEndian>((MAX_CGS1_BHS as u64) + 1)
+            .unwrap();
+        let err = GasSnapshot::read_cgs1(&huge_bhs[..], "huge-bhs".into()).unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidFormat(_)), "got {err:?}");
     }
 }

@@ -1,0 +1,1180 @@
+import { API_BASE } from '../api/client';
+import { buildToolkitUrl } from '../state/workspaceRouter';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type ColossusMassDef = '200m' | '200c' | 'vir';
+export type ColossusHmfModel = 'tinker08' | 'despali16';
+export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
+export type ColossusTabId = 'profiles' | 'power' | 'hmf' | 'concentration';
+
+export interface ColossusToolkitParams {
+  cosmology_name: string;
+  omega_m: number;
+  omega_b: number;
+  h: number;
+  sigma8: number;
+  n_s: number;
+  redshift: number;
+  log10_halo_mass: number;
+  gamma_accretion: number;
+  mdef: ColossusMassDef;
+  hmf_model: ColossusHmfModel;
+  conc_model: ColossusConcModel;
+  include_bao: boolean;
+  grid_points: number;
+}
+
+interface ColossusPreset {
+  id: string;
+  name: string;
+  regime: string;
+  params: ColossusToolkitParams;
+}
+
+interface PowerSpectrumPoint {
+  k_h_mpc: number;
+  log10_k: number;
+  pk_z: number;
+  log10_pk_z: number;
+  pk_no_wiggle_z: number;
+  delta2_k: number;
+}
+
+interface HmfPoint {
+  log10_mass: number;
+  r_lagrangian_mpc_h: number;
+  sigma_m: number;
+  nu: number;
+  dn_dlnm_tinker08: number;
+  dn_dlnm_despali16: number;
+  log10_dn_dlnm_primary: number;
+  n_gt_m_primary: number;
+}
+
+interface ConcentrationPoint {
+  log10_mass: number;
+  nu: number;
+  n_eff: number;
+  c_diemer19: number;
+  c_dutton14: number;
+  c_ishiyama21: number;
+}
+
+interface ProfilePoint {
+  r_over_r200m: number;
+  r_kpc_h: number;
+  rho_nfw: number;
+  rho_einasto: number;
+  rho_dk14: number;
+  log10_rho_nfw: number;
+  log10_rho_einasto: number;
+  log10_rho_dk14: number;
+  slope_nfw: number;
+  slope_einasto: number;
+  slope_dk14: number;
+}
+
+interface ColossusExternalBridgeStatus {
+  native_engine: string;
+  native_available: boolean;
+  python_version: string | null;
+  colossus_available: boolean;
+  colossus_version: string | null;
+  numpy_available: boolean;
+  scipy_available: boolean;
+  external_bridge_ready: boolean;
+  engine_mode: string;
+  install_command: string;
+}
+
+interface ColossusToolkitResponse {
+  cosmology_name: string;
+  omega_m: number;
+  omega_b: number;
+  omega_lambda: number;
+  h: number;
+  sigma8: number;
+  n_s: number;
+  redshift: number;
+  mdef: ColossusMassDef;
+  hmf_model: ColossusHmfModel;
+  conc_model: ColossusConcModel;
+  log10_halo_mass: number;
+  gamma_accretion: number;
+  growth_factor_d: number;
+  growth_rate_f: number;
+  omega_m_z: number;
+  delta_c_z: number;
+  delta_vir_z: number;
+  sigma_8_z: number;
+  target_sigma_m: number;
+  target_nu: number;
+  target_c200c: number;
+  target_c200m: number;
+  target_r200c_kpc_h: number;
+  target_r200m_kpc_h: number;
+  target_rs_kpc_h: number;
+  target_r_sp_kpc_h: number;
+  r_sp_over_r200m: number;
+  r_steep_over_r200m: number;
+  min_dk14_slope: number;
+  einasto_alpha: number;
+  power_spectrum: PowerSpectrumPoint[];
+  hmf_curve: HmfPoint[];
+  concentration_curve: ConcentrationPoint[];
+  profile_curve: ProfilePoint[];
+  run_colossus_py: string;
+  bibtex: string;
+  presets: ColossusPreset[];
+  elapsed_ms: number;
+}
+
+export const DEFAULT_COLOSSUS_PARAMS: ColossusToolkitParams = {
+  cosmology_name: 'planck18',
+  omega_m: 0.3111,
+  omega_b: 0.04897,
+  h: 0.6766,
+  sigma8: 0.8102,
+  n_s: 0.9665,
+  redshift: 0.0,
+  log10_halo_mass: 14.0,
+  gamma_accretion: 2.0,
+  mdef: '200m',
+  hmf_model: 'tinker08',
+  conc_model: 'diemer19',
+  include_bao: true,
+  grid_points: 72,
+};
+
+export const SLIDER_DEBOUNCE_MS = 150;
+
+export const COLOSSUS_PRESET_MAP: Readonly<Record<string, ColossusToolkitParams>> = {
+  planck18_cluster: { ...DEFAULT_COLOSSUS_PARAMS },
+  mw_halo: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'planck18',
+    log10_halo_mass: 12.1,
+    gamma_accretion: 1.2,
+    redshift: 0.0,
+  },
+  high_z_cluster: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'planck18',
+    log10_halo_mass: 14.8,
+    gamma_accretion: 3.2,
+    redshift: 0.5,
+  },
+  wmap9_group: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'wmap9',
+    omega_m: 0.2865,
+    omega_b: 0.04628,
+    h: 0.6932,
+    sigma8: 0.82,
+    n_s: 0.9608,
+    redshift: 0.2,
+    log10_halo_mass: 13.3,
+    gamma_accretion: 1.8,
+  },
+  bolshoi_highz: {
+    ...DEFAULT_COLOSSUS_PARAMS,
+    cosmology_name: 'bolshoi',
+    omega_m: 0.27,
+    omega_b: 0.0469,
+    h: 0.7,
+    sigma8: 0.82,
+    n_s: 0.95,
+    redshift: 2.0,
+    log10_halo_mass: 13.5,
+    gamma_accretion: 3.8,
+  },
+};
+
+export function formatColossusNumber(value: number | null | undefined, digits = 2): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'N/A';
+  return value < 0 ? `\u2212${Math.abs(value).toFixed(digits)}` : value.toFixed(digits);
+}
+
+export interface ColossusToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+const UI_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
+const STYLE_ID = 'colossus-toolkit-modal-styles';
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+.colossus-tk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: var(--modal-scrim, rgba(6, 7, 10, 0.72));
+  padding: 18px;
+}
+.colossus-tk-backdrop.open { display: flex; }
+.colossus-tk-backdrop.popout {
+  padding: 0;
+  background: var(--bg-canvas, #090a0d);
+}
+.colossus-tk-card {
+  width: min(1360px, 96vw);
+  height: min(900px, 94vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-solid, #111216);
+  color: var(--text-primary, #f4f5f7);
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.18));
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal, 0 28px 72px rgba(0, 0, 0, 0.8));
+  overflow: hidden;
+  font-family: var(--font-sans, ${UI_SANS});
+}
+.colossus-tk-backdrop.popout .colossus-tk-card {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+.colossus-tk-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
+  background: var(--bg-chrome, rgba(15, 16, 21, 0.96));
+  flex-wrap: wrap;
+}
+.colossus-tk-header-left, .colossus-tk-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.colossus-tk-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary, #f4f5f7);
+}
+.colossus-tk-badge {
+  font-family: var(--font-mono, ${UI_MONO});
+  font-size: 11px;
+  color: var(--accent-text, #f2cf80);
+  background: var(--accent-soft, rgba(217, 164, 65, 0.14));
+  border: 1px solid var(--accent-border, rgba(217, 164, 65, 0.42));
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+.colossus-tk-btn, .colossus-tk-select, .colossus-tk-tab {
+  font-family: var(--font-sans, ${UI_SANS});
+  font-size: 12px;
+  color: var(--text-primary, #f4f5f7);
+  background: var(--bg-surface-2, rgba(28, 30, 38, 0.85));
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  border-radius: 7px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.colossus-tk-btn:hover, .colossus-tk-tab:hover {
+  border-color: var(--accent-border, rgba(217, 164, 65, 0.55));
+}
+.colossus-tk-tab[aria-selected="true"] {
+  background: var(--accent-soft, rgba(217, 164, 65, 0.18));
+  border-color: var(--accent-border, rgba(217, 164, 65, 0.65));
+  color: var(--accent-text, #f2cf80);
+  font-weight: 600;
+}
+.colossus-tk-btn:focus-visible,
+.colossus-tk-select:focus-visible,
+.colossus-tk-tab:focus-visible,
+.colossus-tk-range:focus-visible {
+  outline: 2px solid var(--accent-border, #e2b56b);
+  outline-offset: 2px;
+}
+.colossus-tk-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 286px 1fr;
+  overflow: hidden;
+}
+@media (max-width: 920px) {
+  .colossus-tk-body { grid-template-columns: 1fr; overflow-y: auto; }
+}
+.colossus-tk-sidebar {
+  border-right: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
+  padding: 12px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  background: var(--bg-surface, rgba(14, 15, 20, 0.94));
+}
+.colossus-tk-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted, #9299a8);
+  margin: 4px 0 0;
+}
+.colossus-tk-field { display: flex; flex-direction: column; gap: 3px; }
+.colossus-tk-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary, #c0c6d2);
+}
+.colossus-tk-val {
+  font-family: var(--font-mono, ${UI_MONO});
+  font-size: 11.5px;
+  color: var(--text-primary, #f4f5f7);
+}
+.colossus-tk-range { width: 100%; accent-color: var(--gold, #dca843); }
+.colossus-tk-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary, #c0c6d2);
+  cursor: pointer;
+}
+.colossus-tk-main {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  overflow-y: auto;
+}
+.colossus-tk-kpis {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 1100px) {
+  .colossus-tk-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.colossus-tk-kpi {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.1));
+  background: var(--bg-surface-2, rgba(26, 28, 36, 0.65));
+}
+.colossus-tk-kpi-label { font-size: 10.5px; color: var(--text-muted, #9299a8); }
+.colossus-tk-kpi-value {
+  font-family: var(--font-mono, ${UI_MONO});
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary, #f4f5f7);
+  margin-top: 2px;
+}
+.colossus-tk-tablist {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.colossus-tk-plots {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  min-height: 295px;
+}
+.colossus-tk-plots.single { grid-template-columns: 1fr; }
+@media (max-width: 1000px) {
+  .colossus-tk-plots { grid-template-columns: 1fr; }
+}
+.colossus-tk-plot-box {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.1));
+  background: var(--bg-surface-2, rgba(26, 28, 36, 0.45));
+  overflow: hidden;
+}
+.colossus-tk-plot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #c0c6d2);
+  border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.08));
+}
+.colossus-tk-canvas { width: 100%; height: 270px; display: block; }
+.colossus-tk-export-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 10px;
+}
+@media (max-width: 1000px) {
+  .colossus-tk-export-grid { grid-template-columns: 1fr; }
+}
+.colossus-tk-code-box {
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.1));
+  background: var(--bg-surface-2, rgba(20, 22, 29, 0.72));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.colossus-tk-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono, ${UI_MONO});
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary, #cdd3df);
+  max-height: 185px;
+  overflow: auto;
+  white-space: pre;
+}
+`;
+  document.head.appendChild(style);
+}
+
+export class ColossusToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly opts: ColossusToolkitModalOptions;
+  private backdrop: HTMLDivElement | null = null;
+  private params: ColossusToolkitParams = { ...DEFAULT_COLOSSUS_PARAMS };
+  private activeTab: ColossusTabId = 'profiles';
+  private lastResult: ColossusToolkitResponse | null = null;
+  private bridgeStatus: ColossusExternalBridgeStatus | null = null;
+  private abortCtrl: AbortController | null = null;
+  private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingPresetId: string | null = null;
+  private requestGen = 0;
+  private isOpen = false;
+  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+
+  constructor(opts: ColossusToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'colossus-tk-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
+  }
+
+  public open(opts?: { popout?: boolean; presetId?: string }): void {
+    ensureStyles();
+    if (!this.backdrop) {
+      this.mount();
+    }
+    if (!this.backdrop) return;
+
+    this.backdrop.classList.toggle('popout', Boolean(opts?.popout));
+    this.backdrop.classList.add('open');
+    this.backdrop.setAttribute('aria-hidden', 'false');
+    this.isOpen = true;
+    uisfx.play('popover-open');
+
+    if (opts?.presetId) {
+      const applied = this.applyPresetById(opts.presetId);
+      this.pendingPresetId = applied ? null : opts.presetId;
+    } else {
+      this.pendingPresetId = null;
+    }
+
+    void this.fetchBridgeStatus();
+    void this.runModel();
+  }
+
+  public close(): void {
+    this.clearDebounceTimer();
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    if (this.backdrop) {
+      this.backdrop.classList.remove('open');
+      this.backdrop.setAttribute('aria-hidden', 'true');
+    }
+    if (this.isOpen) {
+      this.isOpen = false;
+      uisfx.play('popover-close');
+      this.opts.onClose?.();
+    }
+  }
+
+  public destroy(): void {
+    this.close();
+    if (this.keyHandler) {
+      window.removeEventListener('keydown', this.keyHandler);
+      this.keyHandler = null;
+    }
+    this.backdrop?.remove();
+    this.backdrop = null;
+  }
+
+  private mount(): void {
+    const backdrop = this.el;
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-labelledby', 'colossus-tk-heading');
+
+    backdrop.innerHTML = `
+      <div class="colossus-tk-card">
+        <header class="colossus-tk-header">
+          <div class="colossus-tk-header-left">
+            <span aria-hidden="true">${iconSvg('scatter', 14)}</span>
+            <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback Studio</h2>
+            <span class="colossus-tk-badge" data-slot="engine">Native Rust Engine</span>
+          </div>
+          <div class="colossus-tk-header-right">
+            <label for="colossus-preset-select" class="sr-only">Preset</label>
+            <select id="colossus-preset-select" class="colossus-tk-select" aria-label="Cosmology and halo preset" data-ctrl="preset">
+              <option value="planck18_cluster">Planck18 Cluster (z=0)</option>
+              <option value="mw_halo">Milky Way Halo (z=0)</option>
+              <option value="high_z_cluster">Fast-Accreting Cluster (z=0.5)</option>
+              <option value="wmap9_group">WMAP9 Galaxy Group (z=0.2)</option>
+              <option value="bolshoi_highz">Bolshoi Protocluster (z=2.0)</option>
+            </select>
+            <button type="button" class="colossus-tk-btn" data-action="export-py">Export run_colossus.py</button>
+            <button type="button" class="colossus-tk-btn" data-action="copy-bib">Copy BibTeX</button>
+            <button type="button" class="colossus-tk-btn" data-action="popout" aria-label="Pop out COLOSSUS Studio">Pop Out</button>
+            <button type="button" class="colossus-tk-btn" data-action="close" aria-label="Close COLOSSUS Studio">Close</button>
+          </div>
+        </header>
+        <div class="colossus-tk-body">
+          <aside class="colossus-tk-sidebar" aria-label="Cosmology and halo parameters">
+            <div class="colossus-tk-section-title">Flat LambdaCDM Cosmology</div>
+            ${this.sliderField('omega_m', '\u03a9m', 0.12, 0.55, 0.005, this.params.omega_m, 4)}
+            ${this.sliderField('omega_b', '\u03a9b', 0.015, 0.09, 0.001, this.params.omega_b, 4)}
+            ${this.sliderField('h', 'h (H0 / 100)', 0.55, 0.85, 0.005, this.params.h, 4)}
+            ${this.sliderField('sigma8', '\u03c38', 0.55, 1.10, 0.005, this.params.sigma8, 4)}
+            ${this.sliderField('n_s', 'ns', 0.86, 1.06, 0.005, this.params.n_s, 4)}
+            <label class="colossus-tk-check" for="colossus-ctrl-bao">
+              <input id="colossus-ctrl-bao" type="checkbox" data-ctrl="include_bao" ${this.params.include_bao ? 'checked' : ''} />
+              Include Eisenstein &amp; Hu (1998) BAO wiggles
+            </label>
+
+            <div class="colossus-tk-section-title">Halo &amp; Splashback</div>
+            ${this.sliderField('redshift', 'Redshift z', 0.0, 4.0, 0.05, this.params.redshift, 2)}
+            ${this.sliderField('log10_halo_mass', 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)', 10.5, 15.5, 0.1, this.params.log10_halo_mass, 2)}
+            ${this.sliderField('gamma_accretion', 'Accretion rate \u0393', 0.2, 5.0, 0.1, this.params.gamma_accretion, 2)}
+
+            <div class="colossus-tk-field">
+              <label class="colossus-tk-field-row" for="colossus-ctrl-mdef">Mass definition</label>
+              <select id="colossus-ctrl-mdef" class="colossus-tk-select" data-ctrl="mdef">
+                <option value="200m">200m (mean matter)</option>
+                <option value="200c">200c (critical)</option>
+                <option value="vir">vir (Bryan &amp; Norman 1998)</option>
+              </select>
+            </div>
+            <div class="colossus-tk-field">
+              <label class="colossus-tk-field-row" for="colossus-ctrl-hmf">Halo Mass Function</label>
+              <select id="colossus-ctrl-hmf" class="colossus-tk-select" data-ctrl="hmf_model">
+                <option value="tinker08">Tinker et al. (2008)</option>
+                <option value="despali16">Despali et al. (2016)</option>
+              </select>
+            </div>
+            <div class="colossus-tk-field">
+              <label class="colossus-tk-field-row" for="colossus-ctrl-conc">Concentration c(M, z)</label>
+              <select id="colossus-ctrl-conc" class="colossus-tk-select" data-ctrl="conc_model">
+                <option value="diemer19">Diemer &amp; Joyce (2019)</option>
+                <option value="dutton14">Dutton &amp; Maccio (2014)</option>
+                <option value="ishiyama21">Ishiyama et al. (2021)</option>
+              </select>
+            </div>
+          </aside>
+
+          <main class="colossus-tk-main">
+            <section class="colossus-tk-kpis" aria-label="Derived cosmological and halo metrics" data-slot="kpis"></section>
+
+            <div class="colossus-tk-tablist" role="tablist" aria-label="COLOSSUS analysis views">
+              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-profiles" aria-controls="colossus-panel-plots" aria-selected="true" data-tab="profiles">Density Profiles &amp; Splashback</button>
+              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-power" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="power">Power Spectrum P(k) &amp; \u03c3(R)</button>
+              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-hmf" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="hmf">Halo Mass Function</button>
+              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-concentration" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="concentration">Concentration c(M, z)</button>
+            </div>
+
+            <section id="colossus-panel-plots" role="tabpanel" aria-labelledby="colossus-tab-profiles" class="colossus-tk-plots" data-slot="plots">
+              <div class="colossus-tk-plot-box">
+                <div class="colossus-tk-plot-head" data-slot="plot-left-title">Halo Density Profiles (NFW, Einasto, DK14)</div>
+                <canvas class="colossus-tk-canvas" data-canvas="left" width="520" height="270"></canvas>
+              </div>
+              <div class="colossus-tk-plot-box" data-slot="plot-right-box">
+                <div class="colossus-tk-plot-head" data-slot="plot-right-title">Logarithmic Slope d ln \u03c1 / d ln r</div>
+                <canvas class="colossus-tk-canvas" data-canvas="right" width="520" height="270"></canvas>
+              </div>
+            </section>
+
+            <section class="colossus-tk-export-grid" aria-label="Reproducible script and citations">
+              <div class="colossus-tk-code-box">
+                <div class="colossus-tk-plot-head">
+                  <span>run_colossus.py (Synced GUI Parameters)</span>
+                  <button type="button" class="colossus-tk-btn" data-action="copy-py">Copy Script</button>
+                </div>
+                <pre class="colossus-tk-pre" data-slot="py-code"></pre>
+              </div>
+              <div class="colossus-tk-code-box">
+                <div class="colossus-tk-plot-head">
+                  <span>BibTeX Citations (Diemer 2018+)</span>
+                  <button type="button" class="colossus-tk-btn" data-action="copy-bib-inline">Copy BibTeX</button>
+                </div>
+                <pre class="colossus-tk-pre" data-slot="bibtex"></pre>
+              </div>
+            </section>
+          </main>
+        </div>
+      </div>
+    `;
+
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) this.close();
+    });
+
+    this.keyHandler = (e: KeyboardEvent) => {
+      if (this.isOpen && e.key === 'Escape') {
+        e.preventDefault();
+        this.close();
+      }
+    };
+    window.addEventListener('keydown', this.keyHandler);
+
+    this.bindEvents(backdrop);
+    document.body.appendChild(backdrop);
+    this.backdrop = backdrop;
+  }
+
+  private sliderField(
+    key: keyof ColossusToolkitParams,
+    label: string,
+    min: number,
+    max: number,
+    step: number,
+    value: number,
+    digits: number,
+  ): string {
+    const id = `colossus-ctrl-${key}`;
+    return `
+      <div class="colossus-tk-field">
+        <div class="colossus-tk-field-row">
+          <label for="${id}">${label}</label>
+          <span class="colossus-tk-val" data-val="${key}">${formatColossusNumber(value, digits)}</span>
+        </div>
+        <input id="${id}" class="colossus-tk-range" type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-ctrl="${key}" data-digits="${digits}" />
+      </div>
+    `;
+  }
+
+  private bindEvents(root: HTMLDivElement): void {
+    root.querySelectorAll<HTMLInputElement>('input[type="range"][data-ctrl]').forEach((input) => {
+      const updateSliderParam = () => {
+        const key = input.dataset.ctrl as keyof ColossusToolkitParams;
+        const digits = Number(input.dataset.digits ?? '2');
+        const val = Number(input.value);
+        if (!Number.isFinite(val)) return false;
+        (this.params as unknown as Record<string, unknown>)[key] = val;
+        const readout = root.querySelector<HTMLElement>(`[data-val="${key}"]`);
+        if (readout) readout.textContent = formatColossusNumber(val, digits);
+        return true;
+      };
+      input.addEventListener('input', () => {
+        if (!updateSliderParam()) return;
+        this.scheduleDebouncedRun();
+      });
+      input.addEventListener('change', () => {
+        if (!updateSliderParam()) return;
+        this.clearDebounceTimer();
+        void this.runModel();
+      });
+    });
+
+    const baoCheck = root.querySelector<HTMLInputElement>('[data-ctrl="include_bao"]');
+    baoCheck?.addEventListener('change', () => {
+      this.params.include_bao = baoCheck.checked;
+      void this.runModel();
+    });
+
+    const bindSelect = (ctrl: 'mdef' | 'hmf_model' | 'conc_model') => {
+      const sel = root.querySelector<HTMLSelectElement>(`[data-ctrl="${ctrl}"]`);
+      sel?.addEventListener('change', () => {
+        (this.params as unknown as Record<string, string>)[ctrl] = sel.value;
+        void this.runModel();
+      });
+    };
+    bindSelect('mdef');
+    bindSelect('hmf_model');
+    bindSelect('conc_model');
+
+    const presetSel = root.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
+    presetSel?.addEventListener('change', () => {
+      if (this.applyPresetById(presetSel.value)) {
+        this.pendingPresetId = null;
+        void this.runModel();
+      }
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab as ColossusTabId;
+        this.activeTab = tab;
+        root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
+          b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+        });
+        const panel = root.querySelector<HTMLElement>('#colossus-panel-plots');
+        panel?.setAttribute('aria-labelledby', btn.id);
+        this.renderPlots();
+      });
+    });
+
+    root.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    root.querySelector('[data-action="export-py"]')?.addEventListener('click', () => this.downloadPythonScript());
+    root.querySelector('[data-action="copy-py"]')?.addEventListener('click', () => {
+      if (this.lastResult?.run_colossus_py) {
+        void navigator.clipboard?.writeText(this.lastResult.run_colossus_py);
+        this.opts.onNotify?.('Copied run_colossus.py', 'Ready to execute with local colossus package');
+      }
+    });
+    const copyBib = () => {
+      if (this.lastResult?.bibtex) {
+        void navigator.clipboard?.writeText(this.lastResult.bibtex);
+        this.opts.onNotify?.('Copied COLOSSUS BibTeX', 'Diemer (2018) and model citations');
+      }
+    };
+    root.querySelector('[data-action="copy-bib"]')?.addEventListener('click', copyBib);
+    root.querySelector('[data-action="copy-bib-inline"]')?.addEventListener('click', copyBib);
+    root.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopout());
+  }
+
+  private clearDebounceTimer(): void {
+    if (this.runDebounceTimer !== null) {
+      clearTimeout(this.runDebounceTimer);
+      this.runDebounceTimer = null;
+    }
+  }
+
+  private scheduleDebouncedRun(): void {
+    this.clearDebounceTimer();
+    this.runDebounceTimer = setTimeout(() => {
+      this.runDebounceTimer = null;
+      if (this.isOpen) {
+        void this.runModel();
+      }
+    }, SLIDER_DEBOUNCE_MS);
+  }
+
+  private applyPresetById(presetId: string): boolean {
+    const serverPreset = this.lastResult?.presets?.find((p) => p.id === presetId)?.params;
+    const presetParams = serverPreset ?? COLOSSUS_PRESET_MAP[presetId];
+    if (!presetParams) return false;
+    this.params = { ...presetParams };
+    this.syncInputsFromParams();
+    const presetSel = this.backdrop?.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
+    if (presetSel) presetSel.value = presetId;
+    return true;
+  }
+
+  private syncInputsFromParams(): void {
+    if (!this.backdrop) return;
+    this.backdrop.querySelectorAll<HTMLInputElement>('input[type="range"][data-ctrl]').forEach((input) => {
+      const key = input.dataset.ctrl as keyof ColossusToolkitParams;
+      const digits = Number(input.dataset.digits ?? '2');
+      const v = this.params[key];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        input.value = String(v);
+        const readout = this.backdrop?.querySelector<HTMLElement>(`[data-val="${key}"]`);
+        if (readout) readout.textContent = formatColossusNumber(v, digits);
+      }
+    });
+    const baoCheck = this.backdrop.querySelector<HTMLInputElement>('[data-ctrl="include_bao"]');
+    if (baoCheck) baoCheck.checked = this.params.include_bao;
+    (['mdef', 'hmf_model', 'conc_model'] as const).forEach((k) => {
+      const sel = this.backdrop?.querySelector<HTMLSelectElement>(`[data-ctrl="${k}"]`);
+      if (sel) sel.value = String(this.params[k]);
+    });
+  }
+
+  private openPopout(): void {
+    const rawUrl = buildToolkitUrl('colossus', window.location.href);
+    const url = new URL(rawUrl, window.location.href);
+    url.searchParams.delete('workflow');
+    url.searchParams.delete('step');
+    url.searchParams.delete('lab');
+    const win = window.open(url.toString(), '_blank', 'noopener');
+    if (win) win.opener = null;
+  }
+
+  private downloadPythonScript(): void {
+    if (!this.lastResult?.run_colossus_py) return;
+    const blob = new Blob([this.lastResult.run_colossus_py], { type: 'text/x-python;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'run_colossus.py';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    this.opts.onNotify?.('Exported run_colossus.py', 'Synced with current cosmology and halo parameters');
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/colossus/status`);
+      if (!resp.ok) return;
+      this.bridgeStatus = (await resp.json()) as ColossusExternalBridgeStatus;
+      this.renderBridgeBadge();
+    } catch {
+      // Keep native Rust badge if probe is unavailable
+    }
+  }
+
+  private renderBridgeBadge(): void {
+    const el = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (!el || !this.bridgeStatus) return;
+    if (this.bridgeStatus.colossus_available) {
+      const ver = this.bridgeStatus.colossus_version ? ` v${this.bridgeStatus.colossus_version}` : '';
+      const pyVer = this.bridgeStatus.python_version ? `Python ${this.bridgeStatus.python_version}` : 'Python 3';
+      el.textContent = `Dual-Engine Ready (Rust + colossus${ver})`;
+      el.title = `Dual-engine local bridge ready (${pyVer})`;
+    } else {
+      el.textContent = 'Native Rust Engine';
+      el.title = `Optional local bridge: ${this.bridgeStatus.install_command}`;
+    }
+  }
+
+  private async runModel(): Promise<void> {
+    this.clearDebounceTimer();
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    const gen = ++this.requestGen;
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/colossus/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.params),
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as ColossusToolkitResponse;
+      if (gen !== this.requestGen) return;
+      this.lastResult = data;
+      if (this.pendingPresetId) {
+        const pending = this.pendingPresetId;
+        this.pendingPresetId = null;
+        if (this.applyPresetById(pending)) {
+          void this.runModel();
+          return;
+        }
+      }
+      this.renderAll();
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+    }
+  }
+
+  private renderAll(): void {
+    if (!this.backdrop || !this.lastResult) return;
+    const r = this.lastResult;
+
+    const kpiHost = this.backdrop.querySelector<HTMLElement>('[data-slot="kpis"]');
+    if (kpiHost) {
+      const cards: Array<[string, string]> = [
+        ['Growth D(z) / f(z)', `${formatColossusNumber(r.growth_factor_d, 3)} / ${formatColossusNumber(r.growth_rate_f, 3)}`],
+        ['Peak Height \u03bd(M, z)', formatColossusNumber(r.target_nu, 2)],
+        ['c200c / c200m', `${formatColossusNumber(r.target_c200c, 2)} / ${formatColossusNumber(r.target_c200m, 2)}`],
+        ['R200m (h\u207b\u00b9 kpc)', formatColossusNumber(r.target_r200m_kpc_h, 0)],
+        ['Splashback Rsp / R200m', formatColossusNumber(r.r_sp_over_r200m, 3)],
+        ['Steepest DK14 Slope', formatColossusNumber(r.min_dk14_slope, 2)],
+      ];
+      kpiHost.innerHTML = cards
+        .map(
+          ([label, val]) => `
+            <div class="colossus-tk-kpi">
+              <div class="colossus-tk-kpi-label">${escapeHtml(label)}</div>
+              <div class="colossus-tk-kpi-value">${escapeHtml(val)}</div>
+            </div>`,
+        )
+        .join('');
+    }
+
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-slot="py-code"]');
+    if (pyEl) pyEl.textContent = r.run_colossus_py;
+
+    const bibEl = this.backdrop.querySelector<HTMLElement>('[data-slot="bibtex"]');
+    if (bibEl) bibEl.textContent = r.bibtex;
+
+    this.renderPlots();
+  }
+
+  private renderPlots(): void {
+    if (!this.backdrop || !this.lastResult) return;
+    const r = this.lastResult;
+    const plotsHost = this.backdrop.querySelector<HTMLElement>('[data-slot="plots"]');
+    const rightBox = this.backdrop.querySelector<HTMLElement>('[data-slot="plot-right-box"]');
+    const leftTitle = this.backdrop.querySelector<HTMLElement>('[data-slot="plot-left-title"]');
+    const rightTitle = this.backdrop.querySelector<HTMLElement>('[data-slot="plot-right-title"]');
+    const leftCanvas = this.backdrop.querySelector<HTMLCanvasElement>('canvas[data-canvas="left"]');
+    const rightCanvas = this.backdrop.querySelector<HTMLCanvasElement>('canvas[data-canvas="right"]');
+    if (!leftCanvas || !rightCanvas || !plotsHost || !rightBox || !leftTitle || !rightTitle) return;
+
+    const single = this.activeTab === 'concentration';
+    plotsHost.classList.toggle('single', single);
+    rightBox.style.display = single ? 'none' : 'flex';
+
+    if (this.activeTab === 'profiles') {
+      leftTitle.textContent = 'Halo Density Profiles (NFW, Einasto, DK14)';
+      rightTitle.textContent = 'Logarithmic Slope d ln \u03c1 / d ln r (Splashback Caustic)';
+      const xs = r.profile_curve.map((p) => Math.log10(Math.max(p.r_over_r200m, 1e-4)));
+      this.drawMultiLine(leftCanvas, {
+        xLabel: 'log\u2081\u2080(r / R200m)',
+        yLabel: 'log\u2081\u2080 \u03c1 [h\u00b2 M\u2609 kpc\u207b\u00b3]',
+        series: [
+          { label: 'DK14', color: '#f2b84b', xs, ys: r.profile_curve.map((p) => p.log10_rho_dk14) },
+          { label: 'Einasto', color: '#58c4dd', xs, ys: r.profile_curve.map((p) => p.log10_rho_einasto) },
+          { label: 'NFW', color: '#a78bfa', xs, ys: r.profile_curve.map((p) => p.log10_rho_nfw) },
+        ],
+        vLines: [
+          { x: 0, label: 'R200m', color: 'rgba(255,255,255,0.4)' },
+          { x: Math.log10(Math.max(r.r_sp_over_r200m, 0.05)), label: 'Rsp', color: '#f87171' },
+        ],
+      });
+      this.drawMultiLine(rightCanvas, {
+        xLabel: 'log\u2081\u2080(r / R200m)',
+        yLabel: 'd ln \u03c1 / d ln r',
+        series: [
+          { label: 'DK14', color: '#f2b84b', xs, ys: r.profile_curve.map((p) => p.slope_dk14) },
+          { label: 'Einasto', color: '#58c4dd', xs, ys: r.profile_curve.map((p) => p.slope_einasto) },
+          { label: 'NFW', color: '#a78bfa', xs, ys: r.profile_curve.map((p) => p.slope_nfw) },
+        ],
+        vLines: [
+          { x: Math.log10(Math.max(r.r_sp_over_r200m, 0.05)), label: 'Rsp', color: '#f87171' },
+        ],
+      });
+    } else if (this.activeTab === 'power') {
+      leftTitle.textContent = 'Linear Matter Power Spectrum P(k, z)';
+      rightTitle.textContent = 'RMS Variance \u03c3(M, z) & Peak Height \u03bd(M, z)';
+      const ks = r.power_spectrum.map((p) => p.log10_k);
+      this.drawMultiLine(leftCanvas, {
+        xLabel: 'log\u2081\u2080(k / h Mpc\u207b\u00b9)',
+        yLabel: 'log\u2081\u2080 P(k, z)',
+        series: [
+          { label: 'EH98 BAO', color: '#f2b84b', xs: ks, ys: r.power_spectrum.map((p) => p.log10_pk_z) },
+          {
+            label: 'No-Wiggle',
+            color: '#58c4dd',
+            xs: ks,
+            ys: r.power_spectrum.map((p) => Math.log10(Math.max(p.pk_no_wiggle_z, 1e-30))),
+          },
+        ],
+      });
+      const ms = r.hmf_curve.map((p) => p.log10_mass);
+      this.drawMultiLine(rightCanvas, {
+        xLabel: 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+        yLabel: '\u03c3(M, z) and \u03bd(M, z)',
+        series: [
+          { label: '\u03bd(M, z)', color: '#f2b84b', xs: ms, ys: r.hmf_curve.map((p) => p.nu) },
+          { label: '\u03c3(M, z)', color: '#58c4dd', xs: ms, ys: r.hmf_curve.map((p) => p.sigma_m) },
+        ],
+        vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
+      });
+    } else if (this.activeTab === 'hmf') {
+      leftTitle.textContent = 'Halo Mass Function dn / d ln M';
+      rightTitle.textContent = 'Cumulative Halo Abundance n(>M)';
+      const ms = r.hmf_curve.map((p) => p.log10_mass);
+      this.drawMultiLine(leftCanvas, {
+        xLabel: 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+        yLabel: 'log\u2081\u2080(dn/d ln M) [h\u00b3 Mpc\u207b\u00b3]',
+        series: [
+          {
+            label: 'Tinker+08',
+            color: '#f2b84b',
+            xs: ms,
+            ys: r.hmf_curve.map((p) => Math.log10(Math.max(p.dn_dlnm_tinker08, 1e-12))),
+          },
+          {
+            label: 'Despali+16',
+            color: '#58c4dd',
+            xs: ms,
+            ys: r.hmf_curve.map((p) => Math.log10(Math.max(p.dn_dlnm_despali16, 1e-12))),
+          },
+        ],
+        vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
+      });
+      this.drawMultiLine(rightCanvas, {
+        xLabel: 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+        yLabel: 'log\u2081\u2080 n(>M) [h\u00b3 Mpc\u207b\u00b3]',
+        series: [
+          {
+            label: 'n(>M)',
+            color: '#a78bfa',
+            xs: ms,
+            ys: r.hmf_curve.map((p) => Math.log10(Math.max(p.n_gt_m_primary, 1e-12))),
+          },
+        ],
+        vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
+      });
+    } else {
+      leftTitle.textContent = 'Concentration-Mass Relation c200c(M, z)';
+      const ms = r.concentration_curve.map((p) => p.log10_mass);
+      this.drawMultiLine(leftCanvas, {
+        xLabel: 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
+        yLabel: 'Concentration c200c',
+        series: [
+          { label: 'Diemer & Joyce 2019', color: '#f2b84b', xs: ms, ys: r.concentration_curve.map((p) => p.c_diemer19) },
+          { label: 'Dutton & Maccio 2014', color: '#58c4dd', xs: ms, ys: r.concentration_curve.map((p) => p.c_dutton14) },
+          { label: 'Ishiyama+21', color: '#a78bfa', xs: ms, ys: r.concentration_curve.map((p) => p.c_ishiyama21) },
+        ],
+        vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
+      });
+    }
+  }
+
+  private drawMultiLine(
+    canvas: HTMLCanvasElement,
+    cfg: {
+      xLabel: string;
+      yLabel: string;
+      series: Array<{ label: string; color: string; xs: number[]; ys: number[] }>;
+      vLines?: Array<{ x: number; label: string; color: string }>;
+    },
+  ): void {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const pad = { left: 56, right: 16, top: 24, bottom: 36 };
+    const pw = w - pad.left - pad.right;
+    const ph = h - pad.top - pad.bottom;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0d0f14';
+    ctx.fillRect(0, 0, w, h);
+
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (const s of cfg.series) {
+      for (let i = 0; i < s.xs.length; i++) {
+        const x = s.xs[i];
+        const y = s.ys[i];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (x < xMin) xMin = x;
+        if (x > xMax) xMax = x;
+        if (y < yMin) yMin = y;
+        if (y > yMax) yMax = y;
+      }
+    }
+    if (!Number.isFinite(xMin) || !Number.isFinite(yMin)) return;
+    if (xMax <= xMin) xMax = xMin + 1;
+    if (yMax <= yMin) yMax = yMin + 1;
+    const yPad = (yMax - yMin) * 0.08;
+    yMin -= yPad;
+    yMax += yPad;
+
+    const mapX = (x: number) => pad.left + ((x - xMin) / (xMax - xMin)) * pw;
+    const mapY = (y: number) => pad.top + ph - ((y - yMin) / (yMax - yMin)) * ph;
+
+    // Grid
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const gx = pad.left + (pw * i) / 4;
+      const gy = pad.top + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(gx, pad.top);
+      ctx.lineTo(gx, pad.top + ph);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(pad.left, gy);
+      ctx.lineTo(pad.left + pw, gy);
+      ctx.stroke();
+    }
+
+    // Vertical markers (e.g., R200m, Rsp, Target M)
+    if (cfg.vLines) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.font = `10px ${UI_MONO}`;
+      for (const vl of cfg.vLines) {
+        if (vl.x < xMin || vl.x > xMax) continue;
+        const px = mapX(vl.x);
+        ctx.strokeStyle = vl.color;
+        ctx.beginPath();
+        ctx.moveTo(px, pad.top);
+        ctx.lineTo(px, pad.top + ph);
+        ctx.stroke();
+        ctx.fillStyle = vl.color;
+        ctx.fillText(vl.label, Math.min(px + 4, w - 48), pad.top + 13);
+      }
+      ctx.restore();
+    }
+
+    // Curves
+    for (const s of cfg.series) {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < s.xs.length; i++) {
+        const x = s.xs[i];
+        const y = s.ys[i];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        const px = mapX(x);
+        const py = mapY(y);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Axes border
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(pad.left, pad.top, pw, ph);
+
+    // Tick labels
+    ctx.fillStyle = '#9ea6b5';
+    ctx.font = `10px ${UI_MONO}`;
+    for (let i = 0; i <= 4; i++) {
+      const xv = xMin + ((xMax - xMin) * i) / 4;
+      const yv = yMax - ((yMax - yMin) * i) / 4;
+      ctx.fillText(formatColossusNumber(xv, 1), pad.left + (pw * i) / 4 - 12, pad.top + ph + 14);
+      ctx.fillText(formatColossusNumber(yv, 1), 6, pad.top + (ph * i) / 4 + 4);
+    }
+
+    // Axis titles
+    ctx.fillStyle = '#d3d8e2';
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.fillText(cfg.xLabel, pad.left + pw * 0.36, h - 6);
+    ctx.save();
+    ctx.translate(14, pad.top + ph * 0.72);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText(cfg.yLabel, 0, 0);
+    ctx.restore();
+
+    // Legend
+    let lx = pad.left + 8;
+    ctx.font = `10.5px ${UI_SANS}`;
+    for (const s of cfg.series) {
+      ctx.fillStyle = s.color;
+      ctx.fillRect(lx, 7, 10, 3);
+      ctx.fillStyle = '#d3d8e2';
+      ctx.fillText(s.label, lx + 14, 12);
+      lx += 14 + s.label.length * 6.5 + 14;
+    }
+  }
+}

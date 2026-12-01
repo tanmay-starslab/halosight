@@ -15,6 +15,7 @@
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
 use crate::profiles::{infer_m200c_from_r200c, nfw_concentration_c200};
 use crate::snapshot::GasSnapshot;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -73,82 +74,170 @@ impl C64 {
     }
 }
 
-fn fft1d_radix2(buf: &mut [C64], inverse: bool) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-    if n <= 1 {
-        return;
-    }
+/// Cached 1D radix-2 FFT plan (bit-reversal table + exact per-stage twiddle factors).
+struct FftPlan1D {
+    n: usize,
+    bit_rev: Vec<usize>,
+    twiddles_fwd: Vec<C64>,
+    twiddles_inv: Vec<C64>,
+}
 
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
+impl FftPlan1D {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two());
+        let mut bit_rev = vec![0usize; n];
+        let mut j = 0usize;
+        for slot in bit_rev.iter_mut().skip(1) {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
             j ^= bit;
-            bit >>= 1;
+            *slot = j;
         }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
+
+        let mut twiddles_fwd = vec![C64::default(); n.saturating_sub(1)];
+        let mut twiddles_inv = vec![C64::default(); n.saturating_sub(1)];
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let offset = half - 1;
+            let step = 2.0 * PI / (len as f64);
+            for k in 0..half {
+                let ang = step * (k as f64);
+                let (s, c) = ang.sin_cos();
+                twiddles_fwd[offset + k] = C64::new(c, -s);
+                twiddles_inv[offset + k] = C64::new(c, s);
+            }
+            len <<= 1;
+        }
+
+        Self {
+            n,
+            bit_rev,
+            twiddles_fwd,
+            twiddles_inv,
         }
     }
 
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen = C64::new(ang.cos(), ang.sin());
-        let half = len >> 1;
-        for start in (0..n).step_by(len) {
-            let mut w = C64::new(1.0, 0.0);
-            for k in 0..half {
-                let u = buf[start + k];
-                let v = buf[start + k + half].mul(w);
-                buf[start + k] = u.add(v);
-                buf[start + k + half] = u.sub(v);
-                w = w.mul(wlen);
+    #[inline]
+    fn fft_in_place(&self, buf: &mut [C64], inverse: bool) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        if n <= 1 {
+            return;
+        }
+
+        for (i, &j) in self.bit_rev.iter().enumerate() {
+            if i < j {
+                buf.swap(i, j);
             }
         }
-        len <<= 1;
-    }
 
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for x in buf.iter_mut() {
-            *x = x.scale(inv_n);
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let stage_tw = &twiddles[half - 1..half - 1 + half];
+            for chunk in buf.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for k in 0..half {
+                    let u = lo[k];
+                    let v = hi[k].mul(stage_tw[k]);
+                    lo[k] = u.add(v);
+                    hi[k] = u.sub(v);
+                }
+            }
+            len <<= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for x in buf.iter_mut() {
+                *x = x.scale(inv_n);
+            }
         }
     }
 }
 
-fn fft2d_radix2(data: &mut [C64], n: usize, inverse: bool) {
+fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
+    static PLAN_CACHE: OnceLock<Mutex<HashMap<usize, Arc<FftPlan1D>>>> = OnceLock::new();
+    let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(&n) {
+            return Arc::clone(p);
+        }
+    }
+    let built = Arc::new(FftPlan1D::new(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(n, Arc::clone(&built));
+    }
+    built
+}
+
+/// Cache-blocked parallel square matrix transpose (`dst[x * n + y] = src[y * n + x]`).
+fn transpose_square_par(src: &[C64], dst: &mut [C64], n: usize) {
+    debug_assert_eq!(src.len(), n * n);
+    debug_assert_eq!(dst.len(), n * n);
+    const TILE: usize = 16;
+    let strip_rows = TILE.min(n).max(1);
+    dst.par_chunks_mut(strip_rows * n)
+        .enumerate()
+        .for_each(|(strip_idx, dst_strip)| {
+            let x0 = strip_idx * strip_rows;
+            let rows = dst_strip.len() / n;
+            let mut y0 = 0usize;
+            while y0 < n {
+                let y_end = (y0 + TILE).min(n);
+                for lx in 0..rows {
+                    let x = x0 + lx;
+                    let dst_row = lx * n;
+                    for y in y0..y_end {
+                        dst_strip[dst_row + y] = src[y * n + x];
+                    }
+                }
+                y0 = y_end;
+            }
+        });
+}
+
+fn fft2d_radix2_with_scratch(data: &mut [C64], scratch: &mut [C64], n: usize, inverse: bool) {
     debug_assert_eq!(data.len(), n * n);
-    let mut col = vec![C64::default(); n];
+    debug_assert_eq!(scratch.len(), n * n);
+    let plan = get_or_build_fft_plan(n);
 
-    // Row passes (contiguous)
-    for y in 0..n {
-        let base = y * n;
-        fft1d_radix2(&mut data[base..base + n], inverse);
-    }
+    // Parallel row passes (contiguous)
+    data.par_chunks_exact_mut(n).for_each(|row| {
+        plan.fft_in_place(row, inverse);
+    });
 
-    // Column passes
-    for x in 0..n {
-        for y in 0..n {
-            col[y] = data[y * n + x];
-        }
-        fft1d_radix2(&mut col, inverse);
-        for y in 0..n {
-            data[y * n + x] = col[y];
-        }
-    }
+    // Cache-blocked transpose -> parallel column passes -> transpose back
+    transpose_square_par(data, scratch, n);
+    scratch.par_chunks_exact_mut(n).for_each(|col| {
+        plan.fft_in_place(col, inverse);
+    });
+    transpose_square_par(scratch, data, n);
 }
 
 /// Precomputed Fourier transforms of the exact open-boundary 2D lensing Green's kernels
 /// on a `2N x 2N` zero-padded grid (zero periodic wraparound, zero mean-sheet bias).
+///
+/// Real-paired layout:
+/// - `k_a_hat = FFT2D(k_ax + i * k_ay)`
+/// - `k_g_hat = FFT2D(k_g1 + i * k_g2)`
+///
+/// Since `kappa` and all four spatial kernels are purely real, linearity gives
+/// `IFFT2D(kappa_hat * k_a_hat) = (kappa * k_ax) + i * (kappa * k_ay)` and
+/// `IFFT2D(kappa_hat * k_g_hat) = (kappa * k_g1) + i * (kappa * k_g2)`.
 struct LensingKernels2D {
-    k_ax_hat: Vec<C64>,
-    k_ay_hat: Vec<C64>,
-    k_g1_hat: Vec<C64>,
-    k_g2_hat: Vec<C64>,
+    k_a_hat: Vec<C64>,
+    k_g_hat: Vec<C64>,
 }
 
 fn get_or_build_kernels(grid_n: usize) -> Arc<LensingKernels2D> {
@@ -162,10 +251,8 @@ fn get_or_build_kernels(grid_n: usize) -> Arc<LensingKernels2D> {
 
     let m = grid_n * 2;
     let total = m * m;
-    let mut k_ax = vec![C64::default(); total];
-    let mut k_ay = vec![C64::default(); total];
-    let mut k_g1 = vec![C64::default(); total];
-    let mut k_g2 = vec![C64::default(); total];
+    let mut k_a = vec![C64::default(); total];
+    let mut k_g = vec![C64::default(); total];
 
     let inv_pi = 1.0 / PI;
     let max_shift = (grid_n as isize) - 1;
@@ -190,23 +277,21 @@ fn get_or_build_kernels(grid_n: usize) -> Arc<LensingKernels2D> {
             let r2 = dx_f * dx_f + dy_f * dy_f;
             let r4 = r2 * r2;
             let idx = iy * m + ix;
-            k_ax[idx] = C64::new(inv_pi * dx_f / r2, 0.0);
-            k_ay[idx] = C64::new(inv_pi * dy_f / r2, 0.0);
-            k_g1[idx] = C64::new(-inv_pi * (dx_f * dx_f - dy_f * dy_f) / r4, 0.0);
-            k_g2[idx] = C64::new(-inv_pi * (2.0 * dx_f * dy_f) / r4, 0.0);
+            k_a[idx] = C64::new(inv_pi * dx_f / r2, inv_pi * dy_f / r2);
+            k_g[idx] = C64::new(
+                -inv_pi * (dx_f * dx_f - dy_f * dy_f) / r4,
+                -inv_pi * (2.0 * dx_f * dy_f) / r4,
+            );
         }
     }
 
-    fft2d_radix2(&mut k_ax, m, false);
-    fft2d_radix2(&mut k_ay, m, false);
-    fft2d_radix2(&mut k_g1, m, false);
-    fft2d_radix2(&mut k_g2, m, false);
+    let mut scratch = vec![C64::default(); total];
+    fft2d_radix2_with_scratch(&mut k_a, &mut scratch, m, false);
+    fft2d_radix2_with_scratch(&mut k_g, &mut scratch, m, false);
 
     let built = Arc::new(LensingKernels2D {
-        k_ax_hat: k_ax,
-        k_ay_hat: k_ay,
-        k_g1_hat: k_g1,
-        k_g2_hat: k_g2,
+        k_a_hat: k_a,
+        k_g_hat: k_g,
     });
     if let Ok(mut guard) = cache.lock() {
         guard.insert(grid_n, Arc::clone(&built));
@@ -949,29 +1034,53 @@ pub fn solve_lensing_fft_2d(
             kappa_hat[dst_row + ix] = C64::new(kappa[src_row + ix], 0.0);
         }
     }
-    fft2d_radix2(&mut kappa_hat, m, false);
+    let mut scratch = vec![C64::default(); total];
+    fft2d_radix2_with_scratch(&mut kappa_hat, &mut scratch, m, false);
 
-    let convolve = |k_hat: &[C64], scale: f64| -> Vec<f64> {
-        let mut work = vec![C64::default(); total];
-        for i in 0..total {
-            work[i] = kappa_hat[i].mul(k_hat[i]);
-        }
-        fft2d_radix2(&mut work, m, true);
-        let mut out = vec![0.0f64; grid_n * grid_n];
-        for iy in 0..grid_n {
-            let src_row = iy * m;
-            let dst_row = iy * grid_n;
-            for ix in 0..grid_n {
-                out[dst_row + ix] = work[src_row + ix].re * scale;
-            }
-        }
-        out
-    };
+    // Pair 1: (alpha_x, alpha_y) via a single complex 2D IFFT of kappa_hat * (k_ax_hat + i * k_ay_hat)
+    let mut work = vec![C64::default(); total];
+    work.par_iter_mut()
+        .zip(kappa_hat.par_iter())
+        .zip(kernels.k_a_hat.par_iter())
+        .for_each(|((w, &kh), &ka)| {
+            *w = kh.mul(ka);
+        });
+    fft2d_radix2_with_scratch(&mut work, &mut scratch, m, true);
 
-    let mut alpha_x = convolve(&kernels.k_ax_hat, pixel_scale_arcsec);
-    let mut alpha_y = convolve(&kernels.k_ay_hat, pixel_scale_arcsec);
-    let mut gamma_1 = convolve(&kernels.k_g1_hat, 1.0);
-    let mut gamma_2 = convolve(&kernels.k_g2_hat, 1.0);
+    let mut alpha_x = vec![0.0f64; grid_n * grid_n];
+    let mut alpha_y = vec![0.0f64; grid_n * grid_n];
+    for iy in 0..grid_n {
+        let src_row = iy * m;
+        let dst_row = iy * grid_n;
+        for ix in 0..grid_n {
+            let c = work[src_row + ix];
+            alpha_x[dst_row + ix] = c.re * pixel_scale_arcsec;
+            alpha_y[dst_row + ix] = c.im * pixel_scale_arcsec;
+        }
+    }
+
+    // Pair 2: (gamma_1, gamma_2) in-place in kappa_hat via kappa_hat * (k_g1_hat + i * k_g2_hat)
+    // Reuse `work` as transpose scratch and drop `scratch` early to minimize peak allocation.
+    drop(scratch);
+    kappa_hat
+        .par_iter_mut()
+        .zip(kernels.k_g_hat.par_iter())
+        .for_each(|(kh, &kg)| {
+            *kh = kh.mul(kg);
+        });
+    fft2d_radix2_with_scratch(&mut kappa_hat, &mut work, m, true);
+
+    let mut gamma_1 = vec![0.0f64; grid_n * grid_n];
+    let mut gamma_2 = vec![0.0f64; grid_n * grid_n];
+    for iy in 0..grid_n {
+        let src_row = iy * m;
+        let dst_row = iy * grid_n;
+        for ix in 0..grid_n {
+            let c = kappa_hat[src_row + ix];
+            gamma_1[dst_row + ix] = c.re;
+            gamma_2[dst_row + ix] = c.im;
+        }
+    }
 
     // Optional external shear perturbation: psi_ext = 0.5*g1*(x^2 - y^2) + g2*x*y
     let [ge1, ge2] = ext_shear;
@@ -2118,5 +2227,76 @@ mod tests {
             res_origin.theta_e_arcsec,
             res_shifted.theta_e_arcsec
         );
+    }
+
+    #[test]
+    fn test_solve_lensing_fft_2d_matches_direct_reference_to_1e11() {
+        let grid_n = 16usize;
+        let pixel_scale = 0.25_f64;
+        let ext_shear = [0.07_f64, -0.04_f64];
+
+        // Deterministic asymmetric convergence map
+        let mut kappa = vec![0.0_f64; grid_n * grid_n];
+        for iy in 0..grid_n {
+            for ix in 0..grid_n {
+                let x = ix as f64;
+                let y = iy as f64;
+                kappa[iy * grid_n + ix] = 0.35 * ((0.27 * x + 0.13 * y).sin() + 1.1)
+                    * (-((x - 6.3).powi(2) + (y - 9.1).powi(2)) / 24.0).exp()
+                    + 0.05 * (0.41 * x - 0.19 * y).cos();
+            }
+        }
+
+        let (ax, ay, g1, g2) = solve_lensing_fft_2d(&kappa, grid_n, pixel_scale, ext_shear);
+
+        // Exact direct O(N^4) spatial Hockney-Eastwood convolution reference
+        let inv_pi = 1.0 / PI;
+        let half_n = 0.5 * (grid_n as f64);
+        let mut max_err_ax = 0.0_f64;
+        let mut max_err_ay = 0.0_f64;
+        let mut max_err_g1 = 0.0_f64;
+        let mut max_err_g2 = 0.0_f64;
+
+        for iy in 0..grid_n {
+            let ty = ((iy as f64 + 0.5) - half_n) * pixel_scale;
+            for ix in 0..grid_n {
+                let tx = ((ix as f64 + 0.5) - half_n) * pixel_scale;
+                let mut ref_ax = 0.0_f64;
+                let mut ref_ay = 0.0_f64;
+                let mut ref_g1 = 0.0_f64;
+                let mut ref_g2 = 0.0_f64;
+                for jy in 0..grid_n {
+                    let dy = (iy as isize - jy as isize) as f64;
+                    for jx in 0..grid_n {
+                        if ix == jx && iy == jy {
+                            continue;
+                        }
+                        let dx = (ix as isize - jx as isize) as f64;
+                        let r2 = dx * dx + dy * dy;
+                        let r4 = r2 * r2;
+                        let kv = kappa[jy * grid_n + jx];
+                        ref_ax += kv * (inv_pi * dx / r2);
+                        ref_ay += kv * (inv_pi * dy / r2);
+                        ref_g1 += kv * (-inv_pi * (dx * dx - dy * dy) / r4);
+                        ref_g2 += kv * (-inv_pi * (2.0 * dx * dy) / r4);
+                    }
+                }
+                ref_ax = ref_ax * pixel_scale + ext_shear[0] * tx + ext_shear[1] * ty;
+                ref_ay = ref_ay * pixel_scale + ext_shear[1] * tx - ext_shear[0] * ty;
+                ref_g1 += ext_shear[0];
+                ref_g2 += ext_shear[1];
+
+                let idx = iy * grid_n + ix;
+                max_err_ax = max_err_ax.max((ax[idx] - ref_ax).abs());
+                max_err_ay = max_err_ay.max((ay[idx] - ref_ay).abs());
+                max_err_g1 = max_err_g1.max((g1[idx] - ref_g1).abs());
+                max_err_g2 = max_err_g2.max((g2[idx] - ref_g2).abs());
+            }
+        }
+
+        assert!(max_err_ax < 1e-11, "alpha_x max err = {max_err_ax:.3e}");
+        assert!(max_err_ay < 1e-11, "alpha_y max err = {max_err_ay:.3e}");
+        assert!(max_err_g1 < 1e-11, "gamma_1 max err = {max_err_g1:.3e}");
+        assert!(max_err_g2 < 1e-11, "gamma_2 max err = {max_err_g2:.3e}");
     }
 }

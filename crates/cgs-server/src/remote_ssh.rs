@@ -2944,6 +2944,31 @@ fn is_hop_by_hop_resp_header(name: &str) -> bool {
     )
 }
 
+/// Endpoint-aware upstream response byte cap for the remote SSH tunnel proxy.
+///
+/// Most compute endpoints fit within [`crate::bounded_http::MAX_UPSTREAM_BINARY_BYTES`] (64 MiB),
+/// whereas `/api/volume/multilevel` concatenates up to 5 concentric `N^3` levels up to `N = 256`
+/// (`80 MiB` for scalar `u8`, `320 MiB` for `stars_gri` `RGBA8`).
+pub fn remote_proxy_response_limit_for_path(path: &str) -> usize {
+    remote_proxy_response_limit_for_path_with_caps(
+        path,
+        crate::bounded_http::MAX_UPSTREAM_BINARY_BYTES,
+        crate::bounded_http::MAX_UPSTREAM_MULTILEVEL_VOLUME_BYTES,
+    )
+}
+
+fn remote_proxy_response_limit_for_path_with_caps(
+    path: &str,
+    default_cap: usize,
+    multilevel_cap: usize,
+) -> usize {
+    if path == "/api/volume/multilevel" {
+        multilevel_cap
+    } else {
+        default_cap
+    }
+}
+
 /// Axum middleware that transparently proxies compute `/api/*` requests to the active remote
 /// SSH tunnel (`http://127.0.0.1:<local_port>`) with `Authorization: Bearer <auth_token>` while
 /// a remote cluster session is `Connected`, and falls back to local handlers when disconnected
@@ -2952,6 +2977,16 @@ pub async fn remote_tunnel_proxy_middleware(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
+) -> Response {
+    let max_resp_bytes = remote_proxy_response_limit_for_path(req.uri().path());
+    remote_tunnel_proxy_middleware_with_limit(state, req, next, max_resp_bytes).await
+}
+
+async fn remote_tunnel_proxy_middleware_with_limit(
+    state: AppState,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+    max_resp_bytes: usize,
 ) -> Response {
     let path = req.uri().path();
     if !is_remote_proxyable_api_path(path) || req.headers().contains_key(PROXY_LOOP_HEADER) {
@@ -3042,8 +3077,15 @@ pub async fn remote_tunnel_proxy_middleware(
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
     let resp_headers = upstream_resp.headers().clone();
-    let resp_bytes = match upstream_resp.bytes().await {
+    let resp_bytes = match crate::bounded_http::read_bounded_bytes(upstream_resp, max_resp_bytes).await
+    {
         Ok(b) => b,
+        Err(err @ crate::bounded_http::BoundedReadError::TooLarge { .. }) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("Remote compute response exceeds proxy limit: {err}"),
+            );
+        }
         Err(err) => {
             return json_error(
                 StatusCode::BAD_GATEWAY,
@@ -4613,5 +4655,333 @@ Host raven
         );
 
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[tokio::test]
+    async fn remote_tunnel_proxy_enforces_bounded_upstream_response() {
+        use axum::routing::get;
+
+        let upstream = axum::Router::new()
+            .route("/api/cloudy/models", get(|| async { r#"{"models":["ok"]}"# }))
+            .route(
+                "/api/volume/oversized",
+                get(|| async { "X".repeat(2048) }),
+            )
+            .route(
+                "/api/volume/multilevel",
+                get(
+                    |axum::extract::Query(params): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        let size = params
+                            .get("size")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1024);
+                        "M".repeat(size)
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-bounded-resp-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone()).with_remote_ssh_manager(
+            RemoteSshManager::new(
+                tmp_dir.clone(),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            ),
+        );
+        {
+            let mut st = state.remote_ssh.session.lock().unwrap();
+            *st = Some(ActiveRemoteSession {
+                state: ConnectionStateKind::Connected,
+                scheduler: SchedulerKind::Direct,
+                profile: RemoteClusterProfile {
+                    id: "bounded-resp-test".into(),
+                    name: "Bounded Resp Test".into(),
+                    ssh_host: "workstation".into(),
+                    user: None,
+                    port: None,
+                    scheduler: SchedulerKind::Direct,
+                    cpus: 2,
+                    ram_gb: 8,
+                    gpus: 0,
+                    gpu_type: None,
+                    partition: None,
+                    account: None,
+                    walltime: "01:00:00".into(),
+                    remote_binary: "cgs-server".into(),
+                    remote_cache_dir: None,
+                    remote_snapshot: None,
+                },
+                local_port: mock_port,
+                remote_node: "127.0.0.1".into(),
+                remote_port: mock_port,
+                job_id: None,
+                remote_pid: Some(12345),
+                rendezvous_file: None,
+                tunnel: Some(Box::new(MockTunnel {
+                    pid: 12345,
+                    alive: Arc::new(AtomicBool::new(true)),
+                })),
+                connected_since: 0,
+                error: None,
+                job_state: None,
+                auth_token: "deadbeef".into(),
+            });
+        }
+
+        let app = axum::Router::new()
+            .route("/api/cloudy/models", get(|| async { "local-fallback" }))
+            .route("/api/volume/oversized", get(|| async { "local-fallback" }))
+            .route("/api/volume/multilevel", get(|| async { "local-fallback" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                |State(s): State<AppState>, req: axum::extract::Request, next| async move {
+                    let limit =
+                        remote_proxy_response_limit_for_path_with_caps(req.uri().path(), 512, 2048);
+                    remote_tunnel_proxy_middleware_with_limit(s, req, next, limit).await
+                },
+            ));
+
+        // 1. Valid bounded upstream response succeeds and carries remote target header
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(COMPUTE_TARGET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("remote")
+        );
+        let ok_body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&ok_body[..], br#"{"models":["ok"]}"#);
+
+        // 2. Oversized generic upstream response is rejected with 502 Bad Gateway
+        let big_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/oversized")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), StatusCode::BAD_GATEWAY);
+        let big_body = big_resp.into_body().collect().await.unwrap().to_bytes();
+        let big_json: serde_json::Value = serde_json::from_slice(&big_body).unwrap();
+        assert!(
+            big_json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exceeds proxy limit"),
+            "unexpected error payload: {big_json}"
+        );
+
+        // 3. /api/volume/multilevel above the default cap (512) but within the multilevel cap (2048) succeeds
+        let ml_ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?size=1024")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ml_ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ml_ok_resp
+                .headers()
+                .get(COMPUTE_TARGET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("remote")
+        );
+        let ml_ok_body = ml_ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(ml_ok_body.len(), 1024);
+
+        // 4. /api/volume/multilevel exceeding the multilevel cap (2048) is still rejected with 502
+        let ml_big_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?size=2049")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ml_big_resp.status(), StatusCode::BAD_GATEWAY);
+        let ml_big_body = ml_big_resp.into_body().collect().await.unwrap().to_bytes();
+        let ml_big_json: serde_json::Value = serde_json::from_slice(&ml_big_body).unwrap();
+        assert!(
+            ml_big_json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exceeds proxy limit"),
+            "unexpected error payload: {ml_big_json}"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn remote_proxy_response_limit_supports_multilevel_256_rgba8() {
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 5 concentric levels * 4 RGBA8 channels * 256^3 voxels = 320 MiB
+        let max_multilevel_rgba8 = 5 * 4 * 256 * 256 * 256;
+        assert_eq!(
+            remote_proxy_response_limit_for_path("/api/volume/multilevel"),
+            crate::bounded_http::MAX_UPSTREAM_MULTILEVEL_VOLUME_BYTES
+        );
+        assert!(
+            remote_proxy_response_limit_for_path("/api/volume/multilevel") >= max_multilevel_rgba8
+        );
+        assert_eq!(
+            remote_proxy_response_limit_for_path("/api/volume/voxelize"),
+            crate::bounded_http::MAX_UPSTREAM_BINARY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_response_limit_for_path("/api/cloudy/models"),
+            crate::bounded_http::MAX_UPSTREAM_BINARY_BYTES
+        );
+
+        // Verify the production middleware enforces the endpoint-aware Content-Length caps upfront
+        // without allocating hundreds of MiB.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&req_buf[..n]);
+                    let advertised_len = if req_head.starts_with("GET /api/volume/multilevel") {
+                        crate::bounded_http::MAX_UPSTREAM_MULTILEVEL_VOLUME_BYTES + 1
+                    } else {
+                        5 * 256 * 256 * 256 // 80 MiB (> 64 MiB default)
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {advertised_len}\r\nContent-Type: application/octet-stream\r\n\r\n"
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-multilevel-cap-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone()).with_remote_ssh_manager(
+            RemoteSshManager::new(
+                tmp_dir.clone(),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            ),
+        );
+        {
+            let mut st = state.remote_ssh.session.lock().unwrap();
+            *st = Some(ActiveRemoteSession {
+                state: ConnectionStateKind::Connected,
+                scheduler: SchedulerKind::Direct,
+                profile: RemoteClusterProfile {
+                    id: "multilevel-cap-test".into(),
+                    name: "Multilevel Cap Test".into(),
+                    ssh_host: "workstation".into(),
+                    user: None,
+                    port: None,
+                    scheduler: SchedulerKind::Direct,
+                    cpus: 2,
+                    ram_gb: 8,
+                    gpus: 0,
+                    gpu_type: None,
+                    partition: None,
+                    account: None,
+                    walltime: "01:00:00".into(),
+                    remote_binary: "cgs-server".into(),
+                    remote_cache_dir: None,
+                    remote_snapshot: None,
+                },
+                local_port: mock_port,
+                remote_node: "127.0.0.1".into(),
+                remote_port: mock_port,
+                job_id: None,
+                remote_pid: Some(12345),
+                rendezvous_file: None,
+                tunnel: Some(Box::new(MockTunnel {
+                    pid: 12345,
+                    alive: Arc::new(AtomicBool::new(true)),
+                })),
+                connected_since: 0,
+                error: None,
+                job_state: None,
+                auth_token: "deadbeef".into(),
+            });
+        }
+
+        let app = axum::Router::new()
+            .route("/api/volume/voxelize", get(|| async { "local-fallback" }))
+            .route("/api/volume/multilevel", get(|| async { "local-fallback" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                remote_tunnel_proxy_middleware,
+            ));
+
+        // 80 MiB on /api/volume/voxelize exceeds the 64 MiB default cap -> 502 upfront
+        let vox_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/voxelize")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vox_resp.status(), StatusCode::BAD_GATEWAY);
+
+        // 320 MiB + 1 on /api/volume/multilevel exceeds the 320 MiB multilevel cap -> 502 upfront
+        let ml_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?resolution=256&field=stars_gri")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ml_resp.status(), StatusCode::BAD_GATEWAY);
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

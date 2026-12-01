@@ -26,8 +26,33 @@ class MockElement {
   id = '';
   className = '';
   hidden = false;
-  textContent = '';
+  private _textContent = '';
+  private _innerHTML = '';
   isConnected = true;
+
+  get textContent(): string {
+    return this._textContent;
+  }
+
+  set textContent(val: string) {
+    this._textContent = String(val ?? '');
+    this._innerHTML = this._textContent;
+  }
+
+  get innerHTML(): string {
+    return this._innerHTML;
+  }
+
+  set innerHTML(val: string) {
+    this._innerHTML = String(val ?? '');
+    this._textContent = this._innerHTML
+      .replace(/<[^>]+>/g, '')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
   parentElement: MockElement | null = null;
   children: MockElement[] = [];
   style: Record<string, string> = {};
@@ -560,5 +585,56 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     mockDoc.dispatch('pointerout', { target: btnB, relatedTarget: mockDoc.body });
     assert.equal(controller.isVisible(), false);
     assert.equal(btnB.getAttribute('aria-describedby'), 'desc-b', 'Anchor B aria-describedby must be restored');
+  });
+
+  it('renders math typography via XSS-safe formatMathHtml() with cgs-math class across tooltip slots', async () => {
+    settingsStore.update({ tooltipShowPhysics: true });
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Goodness of Fit chi^2 & F_CR');
+    btn.setAttribute('data-tip', 'Neutral fraction x_HI with <img src=x onerror=alert(1)>');
+    btn.setAttribute('data-tip-physics', 'W_r [mÅ] | log N_AOD [cm^-2]');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    const titleSlot = tipEl.children[0].children[0];
+    const bodySlot = tipEl.children[1];
+    const physicsSlot = tipEl.children[2];
+
+    assert.equal(titleSlot.classList.contains('cgs-math'), true);
+    assert.equal(bodySlot.classList.contains('cgs-math'), true);
+    assert.equal(physicsSlot.classList.contains('cgs-math'), true);
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+
+    // Real mathematical typography rendered in HTML
+    assert.ok(titleSlot.innerHTML.includes('<var class="cgs-var">χ</var><sup>2</sup>'), `expected chi^2 markup, got ${titleSlot.innerHTML}`);
+    assert.ok(titleSlot.innerHTML.includes('<var class="cgs-var">F</var><sub>CR</sub>'), `expected F_CR markup, got ${titleSlot.innerHTML}`);
+    assert.ok(bodySlot.innerHTML.includes('<var class="cgs-var">x</var><sub>HI</sub>'), `expected x_HI markup, got ${bodySlot.innerHTML}`);
+    assert.ok(physicsSlot.innerHTML.includes('<var class="cgs-var">W</var><sub>r</sub>'), `expected W_r markup, got ${physicsSlot.innerHTML}`);
+    assert.ok(physicsSlot.innerHTML.includes('<var class="cgs-var">N</var><sub>AOD</sub>'), `expected N_AOD markup, got ${physicsSlot.innerHTML}`);
+
+    // XSS payload must be escaped, never injected as raw HTML
+    assert.equal(bodySlot.innerHTML.includes('<img'), false);
+    assert.ok(bodySlot.innerHTML.includes('&lt;img'));
+  });
+
+  it('reflects dynamic setAttribute("data-tip", ...) updates even when static data-tip-title is present', async () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Copy LaTeX Kinematics Table');
+    btn.setAttribute('data-tip', 'Copy 12-ion LaTeX kinematics table');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    const bodySlot = tipEl.children[1];
+
+    btn.setAttribute('data-tip', 'Copy 16-ion LaTeX kinematics table');
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(bodySlot.textContent, 'Copy 16-ion LaTeX kinematics table');
   });
 });

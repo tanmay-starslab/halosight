@@ -25,7 +25,10 @@
 pub mod absorbers;
 pub mod adaptive_svo;
 pub mod agn_smbh;
+pub mod arepo_sublink_toolkit;
+pub mod athena_toolkit;
 pub mod atlas;
+pub mod bagpipes_toolkit;
 pub mod bayesian_absorber;
 pub mod blazar_neutrino;
 pub mod blind_finder;
@@ -36,6 +39,7 @@ pub mod cigale_toolkit;
 pub mod clipmap;
 pub mod cloudy_toolkit;
 pub mod cmb_spectra;
+pub mod colossus_toolkit;
 pub mod column_stats;
 pub mod columnar_ipc;
 pub mod compare;
@@ -46,6 +50,8 @@ pub mod derived_cache;
 pub mod diagnostics;
 pub mod dm_halos;
 pub mod dust_pol;
+pub mod eazy_sextractor_toolkit;
+pub mod emcee_dynesty_toolkit;
 pub mod emissivity;
 pub mod environment;
 pub mod exoplanet_spec;
@@ -54,9 +60,13 @@ pub mod frame;
 pub mod frb_tomography;
 pub mod galactic_dynamics;
 pub mod galaxy_props;
+pub mod galfit_toolkit;
+pub mod galpy_toolkit;
+pub mod gizmo_fire_toolkit;
 pub mod grb_afterglow;
 pub mod gw_smbh;
 pub mod habitability_ebm;
+pub mod halotools_toolkit;
 pub mod hih2;
 pub mod igm_eor;
 pub mod io;
@@ -70,6 +80,7 @@ pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod maps;
 pub mod merger_tree;
+pub mod mesa_toolkit;
 pub mod mhd_topology;
 pub mod ml_phase_space;
 pub mod mock_sps;
@@ -82,21 +93,27 @@ pub mod outflows;
 pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
+pub mod phoebe_toolkit;
 pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
 pub mod projections;
 pub mod prospector_toolkit;
 pub mod proto_disk;
+pub mod pynbody_toolkit;
 pub mod pyneb_toolkit;
+pub mod radex_toolkit;
 pub mod radio;
 pub mod raycast;
+pub mod rebound_toolkit;
 pub mod regions;
 pub mod reionization;
+pub mod rockstar_toolkit;
 pub mod roi;
 pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
+pub mod skirt_toolkit;
 pub mod snapshot;
 pub mod starforge_gmc;
 pub mod stellar_evo;
@@ -104,6 +121,7 @@ pub mod stellar_wind;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
+pub mod swift_toolkit;
 pub mod tau_attribution;
 pub mod tap_archive;
 pub mod timeseries;
@@ -115,9 +133,11 @@ pub mod voigt;
 pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
+pub mod vpfit_toolkit;
 pub mod xray;
 pub mod xray_binary;
 pub mod xrism_sz;
+pub mod xspec_toolkit;
 
 pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
 pub use adaptive_svo::{
@@ -142,6 +162,16 @@ pub use agn_smbh::{
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
     DiskPruneReport,
+};
+pub use bagpipes_toolkit::{
+    bagpipes_bibtex, calzetti_k_lambda, cosmic_age_gyr as bagpipes_cosmic_age_gyr,
+    detect_local_bagpipes_engine, dust_attenuation_ratio as bagpipes_dust_attenuation_ratio,
+    generate_bagpipes_python_script,
+    luminosity_distance_mpc as bagpipes_luminosity_distance_mpc,
+    redshift_from_cosmic_age as bagpipes_redshift_from_cosmic_age, run_bagpipes_studio,
+    BagpipesDustLaw, BagpipesEngineStatus, BagpipesPhotometryPoint, BagpipesPosteriorParam,
+    BagpipesRunRequest, BagpipesRunResult, BagpipesSfhKind, BagpipesSfhPoint,
+    BagpipesSpectrumPoint, BagpipesSummary,
 };
 pub use bayesian_absorber::{
     builtin_absorber_presets, censored_ion_log_likelihood, compare_absorber_models, erfc_approx,
@@ -231,7 +261,7 @@ pub use cosmo_evolution::{
     format_cosmo_evo_bibtex, format_cosmo_evo_csv, get_cosmo_evo_benchmarks, hubble_gyr_inv,
     moster18_shmr_efficiency, peeples14_reference_budget, popesso23_log10_sfr,
     redshift_from_cosmic_time_gyr, rho_crit_msun_kpc3 as cosmo_rho_crit_msun_kpc3,
-    scan_snapshot_sequence, speagle14_log10_sfr,
+    scan_snapshot_sequence, scan_snapshot_sequence_under_roots, speagle14_log10_sfr,
     virial_radius_kpc, virial_temp_k, virial_velocity_kms, CosmoEvoBenchmarksBundle,
     CosmoEvoBibtexRef, CosmoEvoPreset, CosmoEvoPresetSpec, CosmoEvoRequest, CosmoEvoResult,
     CosmoEvoStep, Peeples14ReferenceBudget, PresetComparisonRow as CosmoEvoComparisonRow,
@@ -333,6 +363,18 @@ pub use galaxy_props::{
     synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
     GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
     G_KPC_KMS2_PER_MSUN,
+};
+pub use galfit_toolkit::{
+    add_exp_disk_component, add_sersic_component, build_gaussian_psf_1d, compute_radial_profile,
+    compute_statmorph_diagnostics, convolve_gaussian_psf, detect_external_galfit_bridge,
+    estimate_border_sky, estimate_initial_sersic, fit_galfit_2d_lm, flux_to_mag,
+    galfit_statmorph_bibtex, generate_galfit_feedme, generate_run_statmorph_py,
+    ln_gamma as galfit_ln_gamma, mag_to_flux, render_galfit_model, run_galfit_toolkit,
+    sersic_bn_exact, sersic_ie_from_flux, synthesize_preset_cutout, ExpDiskComponent,
+    ExternalMorphologyBridgeStatus, GalfitFitStats, GalfitModelSpec, GalfitPreset,
+    GalfitToolkitRequest, GalfitToolkitResponse, RadialProfilePoint as GalfitRadialProfilePoint,
+    SersicComponent, SersicUncertainties, StatmorphDiagnostics, DEFAULT_MAG_ZEROPOINT,
+    EXP_DISK_RE_OVER_RS, MAX_CUTOUT_DIM, MIN_CUTOUT_DIM,
 };
 pub use grb_afterglow::{
     analyze_grb_afterglow, beaming_factor_fb, blandford_mckee_gamma, blastwave_gamma_at_time,
@@ -706,6 +748,21 @@ pub use reionization::{
     ReionizationResult, UvlfCurvePoint, UvlfModelKind, UvlfObsPoint, UvlfRedshiftSlice,
     XhiObsConstraint, PLANCK18_TAU_E, PLANCK18_TAU_E_ERR,
 };
+pub use athena_toolkit::{
+    detect_athena_pluto_bridge, generate_athinput, generate_pluto_ini, run_athena_studio,
+    sanitize_identifier as sanitize_athena_identifier, validate_and_clamp_request,
+    AthenaPlutoBridgeStatus, AthenaProblemPreset, AthenaRunRequest, AthenaRunResponse,
+    ConservationDiagnostics, Grid2DSnapshot, Profile1DSample, RiemannSolverKind, SlopeLimiterKind,
+    ATHENA_PLUTO_BIBTEX,
+};
+pub use phoebe_toolkit::{
+    detect_phoebe_bridge, eggleton_roche_radius, generate_run_phoebe_py,
+    limb_darkened_obscured_fraction, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
+    sanitize_identifier as sanitize_phoebe_identifier, solve_kepler_equation, solve_x_l1,
+    solve_x_l2, BinaryMorphology, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
+    PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest, PhoebeRunResponse, PhoebeRvPoint,
+    RocheContourPoint,
+};
 pub use prospector_toolkit::{
     compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
     prospector_age_of_universe_gyr, prospector_luminosity_distance_mpc, run_prospector_studio,
@@ -725,6 +782,12 @@ pub use proto_disk::{
     DiskRadialPoint, PlanetGapDiagnostic, PlanetSpec, ProtoDiskBenchmarksBundle,
     ProtoDiskBibtexRef, ProtoDiskPreset, ProtoDiskPresetSpec, ProtoDiskRequest, ProtoDiskResult,
     SnowlineInfo, VelocityKinkProfilePoint, T_SNOW_CO2_K, T_SNOW_CO_K, T_SNOW_H2O_K, T_SNOW_N2_K,
+};
+pub use radex_toolkit::{
+    detect_radex_bridge, einstein_a_linear_rotor, escape_probability, generate_radex_inp,
+    generate_run_despotic_py, rotational_energy_k, run_radex_studio, transition_freq_ghz,
+    RadexBridgeStatus, RadexGeometry, RadexMolecule, RadexRunRequest, RadexRunResponse,
+    RadexSummaryMetrics, RadexTransitionResult, RADEX_DESPOTIC_BIBTEX,
 };
 pub use radio::{
     compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,
@@ -871,12 +934,42 @@ pub use universal_import::{
     TipsyGasParticle, TipsyHeader, TipsyStarParticle, UnitConversionSpec, UnitPreset,
     UnitPresetInfo, UniversalImportError, VelocityUnit,
 };
+pub use swift_toolkit::{
+    detect_swift_bridge_status, generate_swift_bibtex, generate_swift_params_yml,
+    generate_swiftsimio_script, list_swift_presets, run_swift_toolkit,
+    validate_request as validate_swift_request, AgnMode, BaryonFractionPoint, GasPhaseDiagram,
+    GsmfPoint, PhaseBreakdown, RadialBaryonPoint, SfrdPoint, SwiftBridgeStatus, SwiftKpiSummary,
+    SwiftPresetId, SwiftPresetMeta, SwiftToolkitRequest, SwiftToolkitResult,
+};
+pub use mesa_toolkit::{
+    detect_mesa_bridge, generate_mesa_inlist, generate_mesa_run_script, main_sequence_lifetime_yr,
+    mesa_preset_request, run_mesa_toolkit, sanitize_mesa_identifier, stefan_boltzmann_log_teff,
+    surface_gravity_log_g, zams_conv_core_fraction, zams_log_l_lsun, zams_log_r_rsun,
+    MesaBridgeStatus, MesaPhase, MesaPhaseMarker, MesaResolvedConfig, MesaSummary,
+    MesaToolkitRequest, MesaToolkitResult, MesaTrackPoint, MesaWindScheme, LOG_G_SUN_CGS,
+    LOG_T_EFF_SUN, MESA_BIBTEX, T_EFF_SUN_K as MESA_T_EFF_SUN_K, Z_SUN_ASPLUND09,
+};
+pub use gizmo_fire_toolkit::{
+    compute_fire2_loading_factors, compute_virial_properties, detect_gizmo_fire_bridge,
+    evaluate_ks_point, generate_fire_studio_script, generate_gizmo_analysis_script,
+    gizmo_fire_bibtex, nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
+    run_gizmo_fire_toolkit, sanitize_identifier as gizmo_sanitize_identifier,
+    GizmoFireBridgeStatus, GizmoFirePreset, GizmoFirePresetSpec, GizmoFireRequest,
+    GizmoFireResolvedConfig, GizmoFireResult, GizmoFireSummary, GizmoKsPoint,
+    GizmoRadialProfilePoint, GizmoSfhPoint,
+};
 pub use trident_yt_toolkit::{
     canonical_bibtex as trident_yt_bibtex, generate_salsa_catalog_script,
     generate_yt_trident_script, run_trident_yt_toolkit, validate_request as validate_trident_yt_request,
     InstrumentLsf, InstrumentSpec, IonSightlineSummary, PreviewMap2D, RaySample,
     SalsaAbsorberPreview, SalsaConfig, SimCode, SimCodeMeta, SyntheticSpectrumPreview,
     TridentYtRequest, TridentYtResult, YtPlotConfig, YtPlotType,
+};
+pub use halotools_toolkit::{
+    canonical_bibtex as halotools_bibtex, generate_halotools_script, run_halotools_toolkit,
+    validate_request as validate_halotools_request, HaloModelFamily, HalotoolsRequest,
+    HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta, HodSurveyPreset,
+    PowerSpectrumPoint, ProjectedCorrPoint,
 };
 pub use vo_interop::{
     absorber_summary_rows_from_spectra, build_absorber_summary_votable,
@@ -915,6 +1008,20 @@ pub use volume::{
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
+};
+pub use skirt_toolkit::{
+    builtin_skirt_presets, detect_local_rt_engines, run_skirt_toolkit, SkirtExternalEngineStatus,
+    SkirtInclinationPoint, SkirtPresetSpec, SkirtSedPoint, SkirtToolkitRequest,
+    SkirtToolkitResponse, SKIRT_RADMC3D_BIBTEX,
+};
+pub use vpfit_toolkit::{
+    builtin_vpfit_presets, evaluate_vpfit_studio, format_voigtfit_py, format_vpfit_f26,
+    lookup_vpfit_ion, recover_thermal_turbulent, supported_vpfit_ions, synthesize_ion_flux,
+    thermal_turbulent_b_kms, vpfit_bibtex, VpfitBridgeStatus, VpfitComponentInput,
+    VpfitExternalToolStatus, VpfitIonSpec, VpfitIonSpectrumResult, VpfitObservedIon,
+    VpfitPresetSpec, VpfitRequest, VpfitResolvedComponent, VpfitResult, VpfitTieGroup,
+    VpfitTransitionSpec, MAX_VPFIT_COMPONENTS, MAX_VPFIT_IONS, MAX_VPFIT_OBSERVED_PIXELS,
+    MAX_VPFIT_TIE_GROUPS,
 };
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

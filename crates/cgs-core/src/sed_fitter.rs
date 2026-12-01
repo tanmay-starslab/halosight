@@ -1167,9 +1167,17 @@ struct ResolvedBand {
     flux_err_ujy: f64,
 }
 
+const MAX_PHOTOMETRY_BANDS: usize = 128;
+
 fn resolve_photometry(inputs: &[PhotometryBandInput]) -> Result<Vec<ResolvedBand>, String> {
     if inputs.len() < 3 {
         return Err("At least 3 photometric bands are required for SED fitting.".to_string());
+    }
+    if inputs.len() > MAX_PHOTOMETRY_BANDS {
+        return Err(format!(
+            "Too many photometric bands ({}): maximum allowed is {MAX_PHOTOMETRY_BANDS}.",
+            inputs.len()
+        ));
     }
     let mut bands = Vec::with_capacity(inputs.len());
     for item in inputs {
@@ -1223,39 +1231,61 @@ struct InternalBounds {
     dim: usize,
 }
 
+fn validate_and_intersect_prior(
+    name: &str,
+    raw: [f64; 2],
+    dom_min: f64,
+    dom_max: f64,
+) -> Result<[f64; 2], String> {
+    if !raw[0].is_finite() || !raw[1].is_finite() {
+        return Err(format!(
+            "Invalid {name} prior bounds: values must be finite."
+        ));
+    }
+    if raw[0] >= raw[1] {
+        return Err(format!(
+            "Invalid {name} prior [{:.4}, {:.4}]: lower bound must be strictly less than upper bound.",
+            raw[0], raw[1]
+        ));
+    }
+    let lo = raw[0].max(dom_min);
+    let hi = raw[1].min(dom_max);
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(format!(
+            "Invalid {name} prior [{:.4}, {:.4}]: empty intersection with valid physical domain [{:.4}, {:.4}].",
+            raw[0], raw[1], dom_min, dom_max
+        ));
+    }
+    Ok([lo, hi])
+}
+
 impl InternalBounds {
     fn from_priors(priors: &SedPriorBounds, cosmic_age: f64, include_agn: bool) -> Result<Self, String> {
-        if !priors.age_gyr[0].is_finite() || !priors.age_gyr[1].is_finite() {
-            return Err("Invalid age_gyr prior bounds: values must be finite.".to_string());
-        }
         const MIN_AGE_GYR: f64 = 0.01;
-        let age_lo = priors.age_gyr[0].max(MIN_AGE_GYR);
-        let age_hi = priors.age_gyr[1].min(cosmic_age);
-        if !age_lo.is_finite() || !age_hi.is_finite() || age_lo <= 0.0 || age_lo >= age_hi {
+        if !cosmic_age.is_finite() || cosmic_age <= MIN_AGE_GYR {
             return Err(format!(
-                "Invalid age_gyr prior [{:.4}, {:.4}] Gyr: empty intersection with valid cosmic age range [{:.2}, {:.4}] Gyr.",
-                priors.age_gyr[0], priors.age_gyr[1], MIN_AGE_GYR, cosmic_age
+                "Invalid cosmic age {:.4} Gyr for SED prior bounds.",
+                cosmic_age
             ));
         }
-        let tau_lo = priors.tau_gyr[0].max(0.01).log10();
-        let tau_hi = priors.tau_gyr[1].max(0.02).log10();
 
-        let lo = [
-            priors.log_mstar[0],
-            age_lo,
-            tau_lo,
-            priors.log_z_zsun[0],
-            priors.a_v[0].max(0.0),
-            priors.f_agn[0].clamp(0.0, 0.89),
-        ];
-        let hi = [
-            priors.log_mstar[1],
-            age_hi,
-            tau_hi,
-            priors.log_z_zsun[1],
-            priors.a_v[1].max(0.05),
-            priors.f_agn[1].clamp(0.01, 0.90),
-        ];
+        let [log_mstar_lo, log_mstar_hi] =
+            validate_and_intersect_prior("log_mstar", priors.log_mstar, 3.0, 15.0)?;
+        let [age_lo, age_hi] =
+            validate_and_intersect_prior("age_gyr", priors.age_gyr, MIN_AGE_GYR, cosmic_age)?;
+        let [tau_gyr_lo, tau_gyr_hi] =
+            validate_and_intersect_prior("tau_gyr", priors.tau_gyr, 0.01, 50.0)?;
+        let [log_z_lo, log_z_hi] =
+            validate_and_intersect_prior("log_z_zsun", priors.log_z_zsun, -3.0, 1.0)?;
+        let [a_v_lo, a_v_hi] = validate_and_intersect_prior("a_v", priors.a_v, 0.0, 20.0)?;
+        let [f_agn_lo, f_agn_hi] =
+            validate_and_intersect_prior("f_agn", priors.f_agn, 0.0, 0.90)?;
+
+        let tau_lo = tau_gyr_lo.log10();
+        let tau_hi = tau_gyr_hi.log10();
+
+        let lo = [log_mstar_lo, age_lo, tau_lo, log_z_lo, a_v_lo, f_agn_lo];
+        let hi = [log_mstar_hi, age_hi, tau_hi, log_z_hi, a_v_hi, f_agn_hi];
         let dim = if include_agn { 6 } else { 5 };
         for d in 0..dim {
             if !lo[d].is_finite() || !hi[d].is_finite() || lo[d] >= hi[d] {
@@ -1311,10 +1341,21 @@ fn log_likelihood_theta(
             dl_cm,
             &quad,
         );
+        if !f_mod.is_finite() {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
         let r = (b.flux_obs_ujy - f_mod) / b.flux_err_ujy;
-        chi2 += r * r;
+        let r2 = r * r;
+        if !r2.is_finite() {
+            return (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        chi2 += r2;
     }
-    (-0.5 * chi2, chi2)
+    let ll = -0.5 * chi2;
+    if !ll.is_finite() || !chi2.is_finite() {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    (ll, chi2)
 }
 
 /// Fast coarse search + coordinate refinement to find a strong MAP starting point.
@@ -1401,7 +1442,7 @@ fn find_map_seed(
                             apply_igm,
                             dl_cm,
                         );
-                        if ll > best_ll {
+                        if ll.is_finite() && ll > best_ll {
                             best_ll = ll;
                             best_theta = cand;
                         }
@@ -1429,7 +1470,7 @@ fn find_map_seed(
                     apply_igm,
                     dl_cm,
                 );
-                if ll > best_ll {
+                if ll.is_finite() && ll > best_ll {
                     best_ll = ll;
                     best_theta = cand;
                     improved = true;
@@ -1692,11 +1733,14 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
         );
         walkers[w] = th;
         log_probs[w] = ll;
-        if ll > best_ll {
+        if ll.is_finite() && ll > best_ll {
             best_ll = ll;
             best_chi2 = chi2;
             best_theta = th;
         }
+    }
+    if !best_ll.is_finite() {
+        return Err("Failed to evaluate a finite SED likelihood within the prior bounds.".to_string());
     }
 
     // 3. Goodman & Weare (2010) stretch-move ensemble MCMC
@@ -1744,15 +1788,19 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
                         req.apply_igm,
                         dl_cm,
                     );
-                    let log_acc = ((dim - 1) as f64) * z.ln() + (ll_prop - log_probs[k]);
-                    if log_acc >= 0.0 || rng.uniform().max(1.0e-15).ln() < log_acc {
-                        walkers[k] = prop;
-                        log_probs[k] = ll_prop;
-                        n_accept += 1;
-                        if ll_prop > best_ll {
-                            best_ll = ll_prop;
-                            best_chi2 = chi2_prop;
-                            best_theta = prop;
+                    if ll_prop.is_finite() {
+                        let log_acc = ((dim - 1) as f64) * z.ln() + (ll_prop - log_probs[k]);
+                        if log_acc.is_finite()
+                            && (log_acc >= 0.0 || rng.uniform().max(1.0e-15).ln() < log_acc)
+                        {
+                            walkers[k] = prop;
+                            log_probs[k] = ll_prop;
+                            n_accept += 1;
+                            if ll_prop > best_ll {
+                                best_ll = ll_prop;
+                                best_chi2 = chi2_prop;
+                                best_theta = prop;
+                            }
                         }
                     }
                 }
@@ -2295,5 +2343,126 @@ mod tests {
             "expected preset redshift 5.50, got {}",
             res.redshift
         );
+    }
+
+    #[test]
+    fn resolve_photometry_enforces_max_band_limit() {
+        let mk_band = |i: usize| PhotometryBandInput {
+            band: format!("CUSTOM_{i}"),
+            lambda_eff_um: Some(0.3 + 0.05 * (i as f64)),
+            width_um: Some(0.05),
+            flux_ujy: 10.0,
+            flux_err_ujy: 1.0,
+        };
+        let ok_bands: Vec<_> = (0..MAX_PHOTOMETRY_BANDS).map(mk_band).collect();
+        assert_eq!(resolve_photometry(&ok_bands).unwrap().len(), MAX_PHOTOMETRY_BANDS);
+
+        let too_many: Vec<_> = (0..=MAX_PHOTOMETRY_BANDS).map(mk_band).collect();
+        let err = resolve_photometry(&too_many)
+            .err()
+            .expect("exceeding MAX_PHOTOMETRY_BANDS must return Err");
+        assert!(err.contains("128"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn internal_bounds_validates_all_priors_and_rejects_nonfinite_or_invalid_ranges() {
+        // 1. Negative / disjoint ranges must be rejected instead of silently widened
+        let neg_av = SedPriorBounds {
+            a_v: [-5.0, -1.0],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&neg_av, 10.0, false).is_err());
+
+        let neg_fagn = SedPriorBounds {
+            f_agn: [-0.5, -0.1],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&neg_fagn, 10.0, true).is_err());
+
+        let tiny_tau = SedPriorBounds {
+            tau_gyr: [-1.0, 0.005],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&tiny_tau, 10.0, false).is_err());
+
+        // 2. Non-finite bounds on any field must fail before clamping
+        let nan_mstar = SedPriorBounds {
+            log_mstar: [f64::NAN, 12.0],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&nan_mstar, 10.0, false).is_err());
+
+        let inf_tau = SedPriorBounds {
+            tau_gyr: [0.1, f64::INFINITY],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&inf_tau, 10.0, false).is_err());
+
+        let nan_logz = SedPriorBounds {
+            log_z_zsun: [-1.0, f64::NAN],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&nan_logz, 10.0, false).is_err());
+
+        // 3. Inverted bounds (lo >= hi) must be rejected before clamping
+        let inv_mstar = SedPriorBounds {
+            log_mstar: [12.0, 8.0],
+            ..Default::default()
+        };
+        assert!(InternalBounds::from_priors(&inv_mstar, 10.0, false).is_err());
+
+        // 4. Wide finite bounds intersecting physical domain are safely capped
+        let wide = SedPriorBounds {
+            log_mstar: [1.0, 20.0],
+            age_gyr: [0.001, 20.0],
+            tau_gyr: [0.001, 100.0],
+            log_z_zsun: [-10.0, 5.0],
+            a_v: [-1.0, 50.0],
+            f_agn: [-0.2, 2.0],
+        };
+        let b = InternalBounds::from_priors(&wide, 10.0, true).expect("valid intersection");
+        assert!((b.lo[0] - 3.0).abs() < 1e-12 && (b.hi[0] - 15.0).abs() < 1e-12);
+        assert!((b.lo[1] - 0.01).abs() < 1e-12 && (b.hi[1] - 10.0).abs() < 1e-12);
+        assert!((b.lo[2] - 0.01_f64.log10()).abs() < 1e-12 && (b.hi[2] - 50.0_f64.log10()).abs() < 1e-12);
+        assert!((b.lo[3] - (-3.0)).abs() < 1e-12 && (b.hi[3] - 1.0).abs() < 1e-12);
+        assert!((b.lo[4] - 0.0).abs() < 1e-12 && (b.hi[4] - 20.0).abs() < 1e-12);
+        assert!((b.lo[5] - 0.0).abs() < 1e-12 && (b.hi[5] - 0.90).abs() < 1e-12);
+
+        // 5. Non-finite likelihoods return (-inf, +inf) and are rejected
+        let bands = resolve_photometry(&[
+            PhotometryBandInput {
+                band: "B1".to_string(),
+                lambda_eff_um: Some(0.5),
+                width_um: Some(0.1),
+                flux_ujy: 1.0e300,
+                flux_err_ujy: 1.0e-10,
+            },
+            PhotometryBandInput {
+                band: "B2".to_string(),
+                lambda_eff_um: Some(1.0),
+                width_um: Some(0.2),
+                flux_ujy: 1.0e300,
+                flux_err_ujy: 1.0e-10,
+            },
+            PhotometryBandInput {
+                band: "B3".to_string(),
+                lambda_eff_um: Some(2.0),
+                width_um: Some(0.3),
+                flux_ujy: 1.0e300,
+                flux_err_ujy: 1.0e-10,
+            },
+        ])
+        .unwrap();
+        let (ll, chi2) = log_likelihood_theta(
+            &[10.0, 2.0, 0.0, 0.0, 0.5, 0.0],
+            &bands,
+            0.5,
+            DustLaw::Calzetti2000,
+            false,
+            true,
+            1.0e28,
+        );
+        assert_eq!(ll, f64::NEG_INFINITY);
+        assert_eq!(chi2, f64::INFINITY);
     }
 }
