@@ -278,10 +278,18 @@ export class MapPanel {
   }
 
   private range(map: FieldMapResponse): [number, number] {
+    const p5Ok = typeof map.p5 === 'number' && Number.isFinite(map.p5);
+    const p99Ok = typeof map.p99 === 'number' && Number.isFinite(map.p99);
     if (this.signed()) {
-      const m = Math.max(Math.abs(map.p5), Math.abs(map.p99), 1e-6);
+      if (!p5Ok && !p99Ok) return [-1, 1];
+      const a5 = p5Ok ? Math.abs(map.p5) : 0;
+      const a99 = p99Ok ? Math.abs(map.p99) : 0;
+      const m = Math.max(a5, a99, 1e-6);
       return [-m, m];
     }
+    if (!p5Ok && !p99Ok) return [0, 1];
+    if (!p5Ok) return [map.p99 - 1, map.p99];
+    if (!p99Ok) return [map.p5, map.p5 + 1];
     return map.p99 > map.p5 ? [map.p5, map.p99] : [map.p5 - 1, map.p5 + 1];
   }
 
@@ -355,7 +363,11 @@ export class MapPanel {
     // physical width label under the image
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(`${Math.round(2 * this.data.half_extent_kpc)} kpc`, x0, y0 + side + 3);
+    const extentLabel =
+      typeof this.data.half_extent_kpc === 'number' && Number.isFinite(this.data.half_extent_kpc)
+        ? `${Math.round(2 * this.data.half_extent_kpc)} kpc`
+        : '— kpc';
+    ctx.fillText(extentLabel, x0, y0 + side + 3);
     ctx.textAlign = 'right';
     ctx.fillText(this.data.snapshot_name, x0 + side, y0 + side + 3);
 
@@ -369,7 +381,12 @@ export class MapPanel {
       ctx.fillRect(cbX, y0 + i, cbW, 1);
     }
     const [lo, hi] = this.range(this.data);
-    const fmt = (v: number) => (Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0) ? v.toExponential(1) : v.toFixed(Math.abs(v) >= 100 ? 0 : 1));
+    const fmt = (v: number): string => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+      return Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
+        ? v.toExponential(1)
+        : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+    };
     ctx.fillStyle = text;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';

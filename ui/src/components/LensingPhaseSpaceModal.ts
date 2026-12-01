@@ -3,7 +3,7 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
-import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
+import { safeFixed, safeLog10Fixed, safeRoundLocale, safeScaledFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -1231,31 +1231,31 @@ export class LensingPhaseSpaceModal {
       <div class="lp-kpi-row-5">
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('$\\Sigma_{\\rm crit}(z_l, z_s)$')}</div>
-          <div class="lp-kpi-v">${Math.round(d.cosmology.sigma_crit_msun_pc2).toLocaleString()} ${formatMathHtml('$M_\\odot\\,\\mathrm{pc}^{-2}$')}</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$D_l=${d.cosmology.d_l_mpc.toFixed(0)}$ Mpc | $D_s=${d.cosmology.d_s_mpc.toFixed(0)}$ Mpc`)}</div>
+          <div class="lp-kpi-v">${safeRoundLocale(d.cosmology?.sigma_crit_msun_pc2)} ${formatMathHtml('$M_\\odot\\,\\mathrm{pc}^{-2}$')}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$D_l=${safeFixed(d.cosmology?.d_l_mpc, 0)}$ Mpc | $D_s=${safeFixed(d.cosmology?.d_s_mpc, 0)}$ Mpc`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Einstein Radius $\\theta_E$')}</div>
-          <div class="lp-kpi-v">${d.theta_e_arcsec.toFixed(2)}''</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$R_E = ${d.r_e_kpc.toFixed(1)}$ kpc | ${d.cosmology.kpc_per_arcsec.toFixed(2)} kpc/''`)}</div>
+          <div class="lp-kpi-v">${safeFixed(d.theta_e_arcsec, 2)}''</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$R_E = ${safeFixed(d.r_e_kpc, 1)}$ kpc | ${safeFixed(d.cosmology?.kpc_per_arcsec, 2)} kpc/''`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Peak Convergence $\\kappa_{\\max}$')}</div>
           <div class="lp-kpi-v-row">
-            <span class="lp-kpi-v">${d.kappa_max.toFixed(2)}</span>
+            <span class="lp-kpi-v">${safeFixed(d.kappa_max, 2)}</span>
             <span class="lp-pill ${regimeClass}">${regimeText}</span>
           </div>
-          <div class="lp-kpi-sub">${formatMathHtml(`Peak $|\\gamma| = ${d.gamma_max.toFixed(2)}$`)}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`Peak $|\\gamma| = ${safeFixed(d.gamma_max, 2)}$`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Max Magnification $|\\mu|_{\\max}$')}</div>
-          <div class="lp-kpi-v" data-slot="mu-kpi">${d.abs_mu_max.toFixed(1)}x</div>
-          <div class="lp-kpi-sub" data-slot="src-mu-sub">${formatMathHtml(`Source flux $\\mu_{\\rm tot} = ${d.mock_arcs.total_magnification.toFixed(1)}\\times$`)}</div>
+          <div class="lp-kpi-v" data-slot="mu-kpi">${safeFixed(d.abs_mu_max, 1)}x</div>
+          <div class="lp-kpi-sub" data-slot="src-mu-sub">${formatMathHtml(`Source flux $\\mu_{\\rm tot} = ${safeFixed(d.mock_arcs?.total_magnification, 1)}\\times$`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Background Source $(\\beta_x, \\beta_y)$')}</div>
-          <div class="lp-kpi-v" data-slot="beta-kpi">(${d.mock_arcs.beta_x_arcsec.toFixed(2)}'', ${d.mock_arcs.beta_y_arcsec.toFixed(2)}'')</div>
-          <div class="lp-kpi-sub" data-slot="rt-ms-sub">Ray-trace ${d.mock_arcs.elapsed_ms.toFixed(2)} ms | Drag on map</div>
+          <div class="lp-kpi-v" data-slot="beta-kpi">(${safeFixed(d.mock_arcs?.beta_x_arcsec, 2)}'', ${safeFixed(d.mock_arcs?.beta_y_arcsec, 2)}'')</div>
+          <div class="lp-kpi-sub" data-slot="rt-ms-sub">Ray-trace ${safeFixed(d.mock_arcs?.elapsed_ms, 2)} ms | Drag on map</div>
         </div>
       </div>
       <div class="lp-split-main">
@@ -1389,17 +1389,17 @@ export class LensingPhaseSpaceModal {
           this.lensingData.mock_arcs = arc;
           const betaKpi = this.bodyEl.querySelector('[data-slot="beta-kpi"]');
           if (betaKpi) {
-            betaKpi.textContent = `(${arc.beta_x_arcsec.toFixed(2)}'', ${arc.beta_y_arcsec.toFixed(2)}'')`;
+            betaKpi.textContent = `(${safeFixed(arc.beta_x_arcsec, 2)}'', ${safeFixed(arc.beta_y_arcsec, 2)}'')`;
           }
           const srcMuSub = this.bodyEl.querySelector('[data-slot="src-mu-sub"]');
           if (srcMuSub) {
             srcMuSub.innerHTML = formatMathHtml(
-              `Source flux $\\mu_{\\rm tot} = ${arc.total_magnification.toFixed(1)}\\times$`,
+              `Source flux $\\mu_{\\rm tot} = ${safeFixed(arc.total_magnification, 1)}\\times$`,
             );
           }
           const rtMsSub = this.bodyEl.querySelector('[data-slot="rt-ms-sub"]');
           if (rtMsSub) {
-            rtMsSub.textContent = `Ray-trace ${arc.elapsed_ms.toFixed(2)} ms | Drag on map`;
+            rtMsSub.textContent = `Ray-trace ${safeFixed(arc.elapsed_ms, 2)} ms | Drag on map`;
           }
           this.drawLensingMapCanvas();
         }
@@ -1421,8 +1421,9 @@ export class LensingPhaseSpaceModal {
     if (!d) return;
     this.sourcePillEl.textContent = d.source_label;
 
-    const zA = d.zone_stats[0];
-    const zE = d.zone_stats[d.zone_stats.length - 1];
+    const zoneStats = Array.isArray(d.zone_stats) ? d.zone_stats : [];
+    const zA = zoneStats[0];
+    const zE = zoneStats[zoneStats.length - 1];
     const zoneColors: Record<string, string> = {
       A: 'rgba(56, 189, 248, 0.22); color: #38bdf8',
       B: 'rgba(52, 211, 153, 0.22); color: #34d399',
@@ -1431,21 +1432,22 @@ export class LensingPhaseSpaceModal {
       E: 'rgba(248, 113, 113, 0.22); color: #ef4444',
     };
 
-    const rowsHtml = d.zone_stats
+    const rowsHtml = zoneStats
       .map(
         (z) => `
           <tr>
             <td><span class="lp-zone-tag" style="background: ${zoneColors[z.code] ?? ''}">${escapeHtml(z.code)}</span>${escapeHtml(z.short_label)}</td>
-            <td>${z.count}</td>
-            <td>${(z.f_quenched * 100).toFixed(0)}%</td>
-            <td>${(z.f_hi_poor * 100).toFixed(0)}%</td>
-            <td>${z.median_t_infall_gyr.toFixed(2)} Gyr</td>
-            <td>${z.median_log_mstar.toFixed(2)}</td>
+            <td>${typeof z.count === 'number' && Number.isFinite(z.count) ? z.count : '—'}</td>
+            <td>${safeScaledFixed(z.f_quenched, 100, 0)}%</td>
+            <td>${safeScaledFixed(z.f_hi_poor, 100, 0)}%</td>
+            <td>${safeFixed(z.median_t_infall_gyr, 2)} Gyr</td>
+            <td>${safeFixed(z.median_log_mstar, 2)}</td>
           </tr>
         `,
       )
       .join('');
 
+    const nSatStr = typeof d.n_satellites === 'number' && Number.isFinite(d.n_satellites) ? String(d.n_satellites) : '—';
     this.bodyEl.innerHTML = `
       <div class="lp-kpi-row-4">
         <div class="lp-kpi-card">
@@ -1455,18 +1457,18 @@ export class LensingPhaseSpaceModal {
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Velocity Dispersion $\\sigma_v$')}</div>
-          <div class="lp-kpi-v">${Math.round(d.sigma_v_kms)} ${formatMathHtml('km/s')}</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$N_{\\rm sat} = ${d.n_satellites}$ satellites | $z = ${d.redshift.toFixed(2)}$`)}</div>
+          <div class="lp-kpi-v">${safeFixed(d.sigma_v_kms, 0)} ${formatMathHtml('km/s')}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$N_{\\rm sat} = ${nSatStr}$ satellites | $z = ${safeFixed(d.redshift, 2)}$`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Quenched Fraction $f_{\\rm quenched}$')}</div>
-          <div class="lp-kpi-v">${(d.global_f_quenched * 100).toFixed(1)}%</div>
-          <div class="lp-kpi-sub">Zone A ${(zA.f_quenched * 100).toFixed(0)}% to Zone E ${(zE.f_quenched * 100).toFixed(0)}%</div>
+          <div class="lp-kpi-v">${safeScaledFixed(d.global_f_quenched, 100, 1)}%</div>
+          <div class="lp-kpi-sub">Zone A ${safeScaledFixed(zA?.f_quenched, 100, 0)}% to Zone E ${safeScaledFixed(zE?.f_quenched, 100, 0)}%</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('HI-Poor Fraction $f_{\\rm HI-poor}$')}</div>
-          <div class="lp-kpi-v">${(d.global_f_hi_poor * 100).toFixed(1)}%</div>
-          <div class="lp-kpi-sub">Zone A ${(zA.f_hi_poor * 100).toFixed(0)}% to Zone E ${(zE.f_hi_poor * 100).toFixed(0)}%</div>
+          <div class="lp-kpi-v">${safeScaledFixed(d.global_f_hi_poor, 100, 1)}%</div>
+          <div class="lp-kpi-sub">Zone A ${safeScaledFixed(zA?.f_hi_poor, 100, 0)}% to Zone E ${safeScaledFixed(zE?.f_hi_poor, 100, 0)}%</div>
         </div>
       </div>
       <div class="lp-split-main">

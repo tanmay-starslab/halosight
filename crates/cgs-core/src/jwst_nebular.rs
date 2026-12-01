@@ -789,23 +789,28 @@ pub fn compute_strong_line_metallicity(
     f_halpha: f64,
     f_oii_sum: Option<f64>,
 ) -> StrongLineMetallicity {
-    let log_n2 = (f_nii_6584 / f_halpha).log10();
-    let log_o3 = (f_oiii_5007 / f_hbeta).log10();
+    let f_ha = f_halpha.max(1.0e-30);
+    let f_hb = f_hbeta.max(1.0e-30);
+    let log_n2 = (f_nii_6584 / f_ha).max(1.0e-12).log10();
+    let log_o3 = (f_oiii_5007 / f_hb).max(1.0e-12).log10();
     let o3n2_index = log_o3 - log_n2;
 
-    // Pettini & Pagel (2004)
-    let oh_n2_pp04_linear = 8.90 + 0.57 * log_n2;
+    // Pettini & Pagel (2004): N2 calibrated over [-2.5, -0.3]
+    let log_n2_pp04 = log_n2.clamp(-2.5, -0.3);
+    let oh_n2_pp04_linear = 8.90 + 0.57 * log_n2_pp04;
     let oh_n2_pp04_cubic =
-        9.37 + 2.03 * log_n2 + 1.26 * log_n2.powi(2) + 0.32 * log_n2.powi(3);
-    let oh_o3n2_pp04 = 8.73 - 0.32 * o3n2_index;
+        9.37 + 2.03 * log_n2_pp04 + 1.26 * log_n2_pp04.powi(2) + 0.32 * log_n2_pp04.powi(3);
+    let o3n2_pp04 = o3n2_index.clamp(-1.0, 2.5);
+    let oh_o3n2_pp04 = 8.73 - 0.32 * o3n2_pp04;
     // Marino et al. (2013)
-    let oh_o3n2_marino13 = 8.533 - 0.214 * o3n2_index;
+    let o3n2_m13 = o3n2_index.clamp(-1.1, 1.7);
+    let oh_o3n2_marino13 = 8.533 - 0.214 * o3n2_m13;
 
     let (log_r23, log_o32, oh_r23_branch, oh_r23_sanders24, log_u_o32) =
         if let Some(oii) = f_oii_sum.filter(|&v| v > 0.0) {
-            let r23 = (oii + f_oiii_4959 + f_oiii_5007) / f_hbeta;
+            let r23 = ((oii + f_oiii_4959.max(0.0) + f_oiii_5007.max(0.0)) / f_hb).max(1.0e-12);
             let lr23 = r23.log10();
-            let lo32 = (f_oiii_5007 / oii).log10();
+            let lo32 = (f_oiii_5007 / oii).max(1.0e-12).log10();
 
             // Select R23 branch using N2 and O32 (turnover near 12+log(O/H) ~ 8.0, log R23 ~ 0.96)
             let lower_branch = log_n2 < -1.1 || lo32 > 0.45;
@@ -1854,5 +1859,35 @@ mod tests {
         assert!(res.ne_oii.is_none());
         assert!(res.ne_sii.is_none());
         assert!(res.direct_te.is_none());
+    }
+
+    #[test]
+    fn strong_line_metallicity_extreme_primordial_zero_and_super_solar_nii() {
+        // Primordial [N II]/Halpha = 1e-5, zero [N II] = 0.0, and super-solar [N II]/Halpha = 2.0
+        for f_nii in [0.0_f64, 1.0e-5, 1.0e-3, 0.2, 2.0] {
+            let sl = compute_strong_line_metallicity(5.0, 1.67, 1.0, f_nii, 2.86, Some(1.2));
+            assert!(sl.log_n2.is_finite(), "log_n2 not finite for f_nii={f_nii}");
+            assert!(sl.o3n2_index.is_finite(), "o3n2_index not finite for f_nii={f_nii}");
+            assert!(
+                sl.oh_n2_pp04_linear.is_finite() && (7.0..=9.0).contains(&sl.oh_n2_pp04_linear),
+                "oh_n2_pp04_linear out of bounds for f_nii={f_nii}: {}",
+                sl.oh_n2_pp04_linear
+            );
+            assert!(
+                sl.oh_n2_pp04_cubic.is_finite() && (7.0..=9.0).contains(&sl.oh_n2_pp04_cubic),
+                "oh_n2_pp04_cubic out of bounds for f_nii={f_nii}: {}",
+                sl.oh_n2_pp04_cubic
+            );
+            assert!(
+                sl.oh_o3n2_pp04.is_finite() && (7.0..=9.5).contains(&sl.oh_o3n2_pp04),
+                "oh_o3n2_pp04 out of bounds for f_nii={f_nii}: {}",
+                sl.oh_o3n2_pp04
+            );
+            assert!(
+                sl.oh_o3n2_marino13.is_finite() && (7.5..=9.2).contains(&sl.oh_o3n2_marino13),
+                "oh_o3n2_marino13 out of bounds for f_nii={f_nii}: {}",
+                sl.oh_o3n2_marino13
+            );
+        }
     }
 }

@@ -29,7 +29,8 @@ use crate::volume::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
@@ -510,6 +511,39 @@ pub struct BrickStreamPlan {
     pub selected: Vec<SelectedBrickEntry>,
 }
 
+/// Min-heap entry for O(log B) priority/LRU eviction in [`BrickPool`].
+#[derive(Debug, Clone, Copy)]
+struct BrickHeapEntry {
+    priority: f64,
+    tick: u64,
+    node_id: u32,
+}
+
+impl PartialEq for BrickHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority.to_bits() == other.priority.to_bits()
+            && self.tick == other.tick
+            && self.node_id == other.node_id
+    }
+}
+
+impl Eq for BrickHeapEntry {}
+
+impl PartialOrd for BrickHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BrickHeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .total_cmp(&other.priority)
+            .then_with(|| self.tick.cmp(&other.tick))
+            .then_with(|| self.node_id.cmp(&other.node_id))
+    }
+}
+
 /// LRU GPU Brick Pool enforcing a strict VRAM byte ceiling.
 #[derive(Debug, Clone)]
 pub struct BrickPool {
@@ -519,6 +553,8 @@ pub struct BrickPool {
     evictions: usize,
     /// Map of `node_id -> (last_used_tick, priority, vram_bytes)`.
     entries: HashMap<u32, (u64, f64, usize)>,
+    /// Lazy min-heap ordered by `(priority, last_used_tick, node_id)` for O(log B) eviction.
+    evict_heap: BinaryHeap<Reverse<BrickHeapEntry>>,
 }
 
 impl BrickPool {
@@ -530,6 +566,7 @@ impl BrickPool {
             tick: 0,
             evictions: 0,
             entries: HashMap::new(),
+            evict_heap: BinaryHeap::new(),
         }
     }
 
@@ -564,31 +601,40 @@ impl BrickPool {
         if let Some(entry) = self.entries.get_mut(&node_id) {
             entry.0 = now;
             entry.1 = priority;
+            self.evict_heap.push(Reverse(BrickHeapEntry {
+                priority,
+                tick: now,
+                node_id,
+            }));
             return true;
         }
 
         while self.resident_bytes + vram_bytes > self.budget_bytes {
-            // Evict the resident brick with lowest priority (ties broken by oldest LRU tick)
-            let victim = self
-                .entries
-                .iter()
-                .min_by(|(_, a), (_, b)| {
-                    a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
-                })
-                .map(|(&id, _)| id);
-
-            match victim {
-                Some(vid) => {
-                    if let Some((_, _, vbytes)) = self.entries.remove(&vid) {
-                        self.resident_bytes = self.resident_bytes.saturating_sub(vbytes);
-                        self.evictions += 1;
+            // Evict the resident brick with lowest priority (ties broken by oldest LRU tick) in O(log B).
+            let mut evicted = false;
+            while let Some(Reverse(top)) = self.evict_heap.pop() {
+                if let Some(&(live_tick, _, _)) = self.entries.get(&top.node_id) {
+                    if live_tick == top.tick {
+                        if let Some((_, _, vbytes)) = self.entries.remove(&top.node_id) {
+                            self.resident_bytes = self.resident_bytes.saturating_sub(vbytes);
+                            self.evictions += 1;
+                            evicted = true;
+                            break;
+                        }
                     }
                 }
-                None => return false,
+            }
+            if !evicted {
+                return false;
             }
         }
 
         self.entries.insert(node_id, (now, priority, vram_bytes));
+        self.evict_heap.push(Reverse(BrickHeapEntry {
+            priority,
+            tick: now,
+            node_id,
+        }));
         self.resident_bytes += vram_bytes;
         true
     }
@@ -747,8 +793,8 @@ impl AdaptiveSvo {
         let mut nodes: Vec<SvoNode> = Vec::with_capacity(512);
         build_node_recursive(
             &cells,
-            &all_ids,
-            all_ids.clone(),
+            None,
+            all_ids,
             None,
             0,
             [0, 0, 0],
@@ -989,7 +1035,19 @@ impl AdaptiveSvo {
     /// bricks share identical values along their interface (`|A_ghost - B_interior| < 1e-5`).
     pub fn pack_ghost_apron_brick(&self, node_id: u32) -> Option<GhostApronBrick> {
         let node = self.nodes.get(node_id as usize)?;
-        // The build widens every `overlap_cells` list by one voxel, so it covers the apron.
+        // Interior nodes at depth >= 2 drop redundant `overlap_cells` to avoid 6x-20x tree
+        // memory duplication; fall back to the nearest ancestor retaining `overlap_cells` (depth <= 1).
+        if !node.is_leaf && node.overlap_cells.is_empty() && !node.empty {
+            let mut cur = node;
+            while let Some(pid) = cur.parent_id {
+                let parent = &self.nodes[pid as usize];
+                if !parent.overlap_cells.is_empty() {
+                    return Some(self.pack_ghost_apron_brick_from(node, &parent.overlap_cells));
+                }
+                cur = parent;
+            }
+        }
+        // The build widens every retained `overlap_cells` list by one voxel, so it covers the apron.
         Some(self.pack_ghost_apron_brick_from(node, &node.overlap_cells))
     }
 
@@ -1230,21 +1288,17 @@ impl AdaptiveSvo {
             }
         }
 
-        // Next schedule fine bricks in strict priority order while respecting VRAM ceiling
+        // Next schedule fine bricks in strict descending priority order while respecting VRAM ceiling.
+        // Track `min_resident_fine_prio` in O(1) so saturation terminates immediately without scanning `selected`.
+        let mut min_resident_fine_prio = f64::INFINITY;
         for (node, priority, hits_ray) in fine {
-            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes() {
-                // Evict only if this brick strictly outranks the weakest resident brick
-                // (BrickPool handles eviction cleanly; stop once budget is saturated by higher-priority bricks)
-                let min_resident_prio = selected
-                    .iter()
-                    .filter(|s| s.tier == "fine_leaf")
-                    .map(|s| s.priority_score)
-                    .fold(f64::INFINITY, f64::min);
-                if priority <= min_resident_prio {
-                    break;
-                }
+            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes()
+                && priority <= min_resident_fine_prio
+            {
+                break;
             }
             if pool.touch_or_insert(node.id, priority, bytes_per_brick) {
+                min_resident_fine_prio = min_resident_fine_prio.min(priority);
                 selected.push(SelectedBrickEntry {
                     node_id: node.id,
                     depth: node.depth,
@@ -1566,64 +1620,113 @@ impl AdaptiveSvo {
         }
 
         // Cell-centric 2D scatter: reject cells that do not cross the midplane in O(1),
-        // then scatter each crossing cell's 2D footprint onto the slice.
-        let mut num = vec![0.0_f64; total];
-        let mut den = if self.is_extensive {
-            Vec::new()
-        } else {
-            vec![0.0_f64; total]
-        };
+        // then scatter each crossing cell's 2D footprint onto the slice in parallel.
         let is_extensive = self.is_extensive;
-        for cell in &self.cells {
-            let (p_diff, u_rel, v_rel) = match ax {
-                "x" => (c[0] - cell.x, cell.y - c[1], cell.z - c[2]),
-                "y" => (c[1] - cell.y, cell.x - c[0], cell.z - c[2]),
-                _ => (c[2] - cell.z, cell.x - c[0], cell.y - c[1]),
-            };
-            let dp2 = p_diff * p_diff;
-            if dp2 >= cell.h2 {
-                continue;
-            }
-            let r_pix = (cell.h2 - dp2).sqrt() * inv_dx_pix;
-            let v_center_pix = (v_rel + hw) * inv_dx_pix - 0.5;
-            let v_lo_f = (v_center_pix - r_pix).floor();
-            let v_hi_f = (v_center_pix + r_pix).ceil();
-            if v_hi_f < 0.0 || v_lo_f > max_idx_f {
-                continue;
-            }
-            let u_center_pix = (u_rel + hw) * inv_dx_pix - 0.5;
-            let u_lo_f = (u_center_pix - r_pix).floor();
-            let u_hi_f = (u_center_pix + r_pix).ceil();
-            if u_hi_f < 0.0 || u_lo_f > max_idx_f {
-                continue;
-            }
-            let v0 = v_lo_f.max(0.0) as usize;
-            let v1 = (v_hi_f as usize).min(res - 1);
-            let u0 = u_lo_f.max(0.0) as usize;
-            let u1 = (u_hi_f as usize).min(res - 1);
-
-            for row in v0..=v1 {
-                let dv = coords[row] - v_rel;
-                let dpv2 = dp2 + dv * dv;
-                if dpv2 >= cell.h2 {
+        let scatter_chunk = |chunk: &[PreparedCell], num: &mut [f64], den: &mut [f64]| {
+            for cell in chunk {
+                let (p_diff, u_rel, v_rel) = match ax {
+                    "x" => (c[0] - cell.x, cell.y - c[1], cell.z - c[2]),
+                    "y" => (c[1] - cell.y, cell.x - c[0], cell.z - c[2]),
+                    _ => (c[2] - cell.z, cell.x - c[0], cell.y - c[1]),
+                };
+                let dp2 = p_diff * p_diff;
+                if dp2 >= cell.h2 {
                     continue;
                 }
-                let row_off = row * res;
-                for (col, &u_coord) in coords.iter().enumerate().take(u1 + 1).skip(u0) {
-                    let du = u_coord - u_rel;
-                    let dist2 = dpv2 + du * du;
-                    if dist2 >= cell.h2 {
+                let r_pix = (cell.h2 - dp2).sqrt() * inv_dx_pix;
+                let v_center_pix = (v_rel + hw) * inv_dx_pix - 0.5;
+                let v_lo_f = (v_center_pix - r_pix).floor();
+                let v_hi_f = (v_center_pix + r_pix).ceil();
+                if v_hi_f < 0.0 || v_lo_f > max_idx_f {
+                    continue;
+                }
+                let u_center_pix = (u_rel + hw) * inv_dx_pix - 0.5;
+                let u_lo_f = (u_center_pix - r_pix).floor();
+                let u_hi_f = (u_center_pix + r_pix).ceil();
+                if u_hi_f < 0.0 || u_lo_f > max_idx_f {
+                    continue;
+                }
+                let v0 = v_lo_f.max(0.0) as usize;
+                let v1 = (v_hi_f as usize).min(res - 1);
+                let u0 = u_lo_f.max(0.0) as usize;
+                let u1 = (u_hi_f as usize).min(res - 1);
+
+                for row in v0..=v1 {
+                    let dv = coords[row] - v_rel;
+                    let dpv2 = dp2 + dv * dv;
+                    if dpv2 >= cell.h2 {
                         continue;
                     }
-                    let w_s = sph_cubic_spline(dist2.sqrt() * cell.inv_h);
-                    let idx = row_off + col;
-                    num[idx] += cell.norm_num_weight * w_s;
-                    if !is_extensive {
-                        den[idx] += cell.norm_den_weight * w_s;
+                    let row_off = row * res;
+                    for (col, &u_coord) in coords.iter().enumerate().take(u1 + 1).skip(u0) {
+                        let du = u_coord - u_rel;
+                        let dist2 = dpv2 + du * du;
+                        if dist2 >= cell.h2 {
+                            continue;
+                        }
+                        let w_s = sph_cubic_spline(dist2.sqrt() * cell.inv_h);
+                        let idx = row_off + col;
+                        num[idx] += cell.norm_num_weight * w_s;
+                        if !is_extensive {
+                            den[idx] += cell.norm_den_weight * w_s;
+                        }
                     }
                 }
             }
-        }
+        };
+
+        let (num, den) = if self.cells.len() >= 1_024 {
+            self.cells
+                .par_chunks(1_024)
+                .fold(
+                    || {
+                        (
+                            vec![0.0_f64; total],
+                            if is_extensive {
+                                Vec::new()
+                            } else {
+                                vec![0.0_f64; total]
+                            },
+                        )
+                    },
+                    |(mut num_acc, mut den_acc), chunk| {
+                        scatter_chunk(chunk, &mut num_acc, &mut den_acc);
+                        (num_acc, den_acc)
+                    },
+                )
+                .reduce(
+                    || {
+                        (
+                            vec![0.0_f64; total],
+                            if is_extensive {
+                                Vec::new()
+                            } else {
+                                vec![0.0_f64; total]
+                            },
+                        )
+                    },
+                    |(mut na, mut da), (nb, db)| {
+                        for (a, b) in na.iter_mut().zip(nb.iter()) {
+                            *a += *b;
+                        }
+                        if !is_extensive {
+                            for (a, b) in da.iter_mut().zip(db.iter()) {
+                                *a += *b;
+                            }
+                        }
+                        (na, da)
+                    },
+                )
+        } else {
+            let mut num = vec![0.0_f64; total];
+            let mut den = if is_extensive {
+                Vec::new()
+            } else {
+                vec![0.0_f64; total]
+            };
+            scatter_chunk(&self.cells, &mut num, &mut den);
+            (num, den)
+        };
 
         let mut raw_values = vec![f32::NAN; total];
         for (row, &v_world) in coords.iter().enumerate() {
@@ -1997,7 +2100,7 @@ pub fn run_svo_benchmark(snapshot: &GasSnapshot, config: SvoBenchmarkConfig) -> 
 #[allow(clippy::too_many_arguments)]
 fn build_node_recursive(
     cells: &[PreparedCell],
-    contained: &[u32],
+    contained_opt: Option<&[u32]>,
     overlap: Vec<u32>,
     parent_id: Option<u32>,
     depth: u8,
@@ -2013,184 +2116,213 @@ fn build_node_recursive(
     let brick_size = cfg.normalized_brick_size();
     let voxel_size_kpc = (2.0 * half_size_kpc) / (brick_size as f64);
 
-    let is_touching = |c: &PreparedCell| -> bool {
-        let margin = half_size_kpc + c.h_kpc;
-        (c.x - center_kpc[0]).abs() <= margin
-            && (c.y - center_kpc[1]).abs() <= margin
-            && (c.z - center_kpc[2]).abs() <= margin
-    };
+    let (
+        min_val,
+        max_val,
+        mean_val,
+        empty,
+        cell_count,
+        h_min_f32,
+        gradient_score,
+        should_refine,
+        refinement_reason,
+        child_contained,
+    ) = {
+        let contained: &[u32] = contained_opt.unwrap_or(&overlap);
 
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
-    let mut sum_val = 0.0_f64;
-    let mut h_min = f64::INFINITY;
-    let mut min_rho = f32::INFINITY;
-    let mut max_rho = f32::NEG_INFINITY;
-    let mut min_temp = f32::INFINITY;
-    let mut max_temp = f32::NEG_INFINITY;
-    let mut max_mach = 0.0_f32;
-    let mut finite_count = 0usize;
+        let is_touching = |c: &PreparedCell| -> bool {
+            let margin = half_size_kpc + c.h_kpc;
+            (c.x - center_kpc[0]).abs() <= margin
+                && (c.y - center_kpc[1]).abs() <= margin
+                && (c.z - center_kpc[2]).abs() <= margin
+        };
 
-    // `overlap` below the root includes the one-voxel ghost-apron margin; compute touching
-    // counts and local statistics inline without allocating a temporary `touching_cells` Vec.
-    let mut accum_cell = |c: &PreparedCell| {
-        if c.log_val.is_finite() {
-            finite_count += 1;
-            if c.log_val < min_val {
-                min_val = c.log_val;
+        let mut min_val = f32::INFINITY;
+        let mut max_val = f32::NEG_INFINITY;
+        let mut sum_val = 0.0_f64;
+        let mut h_min = f64::INFINITY;
+        let mut min_rho = f32::INFINITY;
+        let mut max_rho = f32::NEG_INFINITY;
+        let mut min_temp = f32::INFINITY;
+        let mut max_temp = f32::NEG_INFINITY;
+        let mut max_mach = 0.0_f32;
+        let mut finite_count = 0usize;
+
+        // `overlap` below the root includes the one-voxel ghost-apron margin; compute touching
+        // counts and local statistics inline without allocating a temporary `touching_cells` Vec.
+        let mut accum_cell = |c: &PreparedCell| {
+            if c.log_val.is_finite() {
+                finite_count += 1;
+                if c.log_val < min_val {
+                    min_val = c.log_val;
+                }
+                if c.log_val > max_val {
+                    max_val = c.log_val;
+                }
+                sum_val += c.log_val as f64;
             }
-            if c.log_val > max_val {
-                max_val = c.log_val;
+            if c.h_kpc < h_min {
+                h_min = c.h_kpc;
             }
-            sum_val += c.log_val as f64;
-        }
-        if c.h_kpc < h_min {
-            h_min = c.h_kpc;
-        }
-        if c.log_rho < min_rho {
-            min_rho = c.log_rho;
-        }
-        if c.log_rho > max_rho {
-            max_rho = c.log_rho;
-        }
-        if c.log_temp < min_temp {
-            min_temp = c.log_temp;
-        }
-        if c.log_temp > max_temp {
-            max_temp = c.log_temp;
-        }
-        if c.mach_proxy > max_mach {
-            max_mach = c.mach_proxy;
-        }
-    };
+            if c.log_rho < min_rho {
+                min_rho = c.log_rho;
+            }
+            if c.log_rho > max_rho {
+                max_rho = c.log_rho;
+            }
+            if c.log_temp < min_temp {
+                min_temp = c.log_temp;
+            }
+            if c.log_temp > max_temp {
+                max_temp = c.log_temp;
+            }
+            if c.mach_proxy > max_mach {
+                max_mach = c.mach_proxy;
+            }
+        };
 
-    let touching_count: usize = if !contained.is_empty() {
-        for &cid in contained {
-            accum_cell(&cells[cid as usize]);
-        }
-        if depth == 0 {
+        let touching_count: usize = if !contained.is_empty() {
+            for &cid in contained {
+                accum_cell(&cells[cid as usize]);
+            }
+            if depth == 0 {
+                overlap.len()
+            } else if contained.len() >= 2 {
+                // Every contained cell is within `half_size_kpc <= half_size_kpc + h_kpc`, so
+                // `touching_count >= contained.len() >= 2`.
+                contained.len()
+            } else {
+                // `contained.len() == 1`: we only need to know whether `touching_count >= 2`.
+                let mut count = 0usize;
+                for &cid in &overlap {
+                    if is_touching(&cells[cid as usize]) {
+                        count += 1;
+                        if count >= 2 {
+                            break;
+                        }
+                    }
+                }
+                count
+            }
+        } else if depth == 0 {
+            for &cid in &overlap {
+                accum_cell(&cells[cid as usize]);
+            }
             overlap.len()
-        } else if contained.len() >= 2 {
-            // Every contained cell is within `half_size_kpc <= half_size_kpc + h_kpc`, so
-            // `touching_count >= contained.len() >= 2`.
-            contained.len()
         } else {
-            // `contained.len() == 1`: we only need to know whether `touching_count >= 2`.
             let mut count = 0usize;
             for &cid in &overlap {
-                if is_touching(&cells[cid as usize]) {
+                let c = &cells[cid as usize];
+                if is_touching(c) {
                     count += 1;
-                    if count >= 2 {
-                        break;
-                    }
+                    accum_cell(c);
                 }
             }
             count
+        };
+
+        let empty_threshold = cfg.effective_empty_log_threshold();
+        let empty = touching_count == 0
+            || finite_count == 0
+            || (!cfg.field.is_linear_velocity() && max_val <= empty_threshold);
+
+        if empty || !min_val.is_finite() {
+            min_val = empty_threshold;
+            max_val = empty_threshold;
         }
-    } else if depth == 0 {
-        for &cid in &overlap {
-            accum_cell(&cells[cid as usize]);
-        }
-        overlap.len()
-    } else {
-        let mut count = 0usize;
-        for &cid in &overlap {
-            let c = &cells[cid as usize];
-            if is_touching(c) {
-                count += 1;
-                accum_cell(c);
-            }
-        }
-        count
-    };
+        let mean_val = if finite_count > 0 {
+            (sum_val / finite_count as f64) as f32
+        } else {
+            min_val
+        };
 
-    let empty_threshold = cfg.effective_empty_log_threshold();
-    let empty = touching_count == 0
-        || finite_count == 0
-        || (!cfg.field.is_linear_velocity() && max_val <= empty_threshold);
+        let delta_rho = if max_rho.is_finite() && min_rho.is_finite() {
+            (max_rho - min_rho).max(0.0)
+        } else {
+            0.0
+        };
+        let delta_temp = if max_temp.is_finite() && min_temp.is_finite() {
+            (max_temp - min_temp).max(0.0)
+        } else {
+            0.0
+        };
+        let shock_term = ((max_mach - 2.0).max(0.0) * 0.12).min(1.5);
+        // Gradient contrast score combining density contrast, thermal phase transition, and shocks
+        let gradient_score = if contained.len() >= 2 || (!empty && touching_count >= 2) {
+            delta_rho + 0.65 * delta_temp + shock_term
+        } else {
+            0.0
+        };
 
-    if empty || !min_val.is_finite() {
-        min_val = empty_threshold;
-        max_val = empty_threshold;
-    }
-    let mean_val = if finite_count > 0 {
-        (sum_val / finite_count as f64) as f32
-    } else {
-        min_val
-    };
+        let h_min_f32 = if h_min.is_finite() {
+            h_min as f32
+        } else {
+            (2.0 * half_size_kpc) as f32
+        };
 
-    let delta_rho = if max_rho.is_finite() && min_rho.is_finite() {
-        (max_rho - min_rho).max(0.0)
-    } else {
-        0.0
-    };
-    let delta_temp = if max_temp.is_finite() && min_temp.is_finite() {
-        (max_temp - min_temp).max(0.0)
-    } else {
-        0.0
-    };
-    let shock_term = ((max_mach - 2.0).max(0.0) * 0.12).min(1.5);
-    // Gradient contrast score combining density contrast, thermal phase transition, and shocks
-    let gradient_score = if contained.len() >= 2 || (!empty && touching_count >= 2) {
-        delta_rho + 0.65 * delta_temp + shock_term
-    } else {
-        0.0
-    };
-
-    let h_min_f32 = if h_min.is_finite() {
-        h_min as f32
-    } else {
-        (2.0 * half_size_kpc) as f32
-    };
-
-    // Determine whether this node should subdivide
-    let (should_refine, refinement_reason) = if empty {
-        (false, "empty".to_string())
-    } else if depth >= cfg.max_depth {
-        (false, "max_depth".to_string())
-    } else {
-        match cfg.refinement_mode {
-            RefinementMode::SimulationDriven => {
-                // Only subdivide if at least min_cells_to_refine cells lie inside (or overlap if small)
-                let enough_cells =
-                    contained.len() >= cfg.min_cells_to_refine || (depth == 0 && overlap.len() >= cfg.min_cells_to_refine);
-                if !enough_cells {
-                    (false, "coarse".to_string())
-                } else {
-                    // Use contained cells' h_min so a distant compact cloud doesn't refine empty neighbors
-                    let local_h_min = if !contained.is_empty() {
-                        contained
-                            .iter()
-                            .map(|&cid| cells[cid as usize].h_kpc)
-                            .fold(f64::INFINITY, f64::min)
+        // Determine whether this node should subdivide
+        let (should_refine, refinement_reason) = if empty {
+            (false, "empty".to_string())
+        } else if depth >= cfg.max_depth {
+            (false, "max_depth".to_string())
+        } else {
+            match cfg.refinement_mode {
+                RefinementMode::SimulationDriven => {
+                    // Only subdivide if at least min_cells_to_refine cells lie inside (or overlap if small)
+                    let enough_cells = contained.len() >= cfg.min_cells_to_refine
+                        || (depth == 0 && overlap.len() >= cfg.min_cells_to_refine);
+                    if !enough_cells {
+                        (false, "coarse".to_string())
                     } else {
-                        h_min
-                    };
-                    let h_trigger = local_h_min < cfg.h_alpha * voxel_size_kpc;
-                    let grad_trigger = (gradient_score as f64) >= cfg.grad_threshold;
-                    match (h_trigger, grad_trigger) {
-                        (true, true) => (true, "h+gradient".to_string()),
-                        (true, false) => (true, "h_resolution".to_string()),
-                        (false, true) => (true, "gradient".to_string()),
-                        (false, false) => (false, "coarse".to_string()),
+                        // `h_min` was already accumulated over `contained` when non-empty.
+                        let h_trigger = h_min < cfg.h_alpha * voxel_size_kpc;
+                        let grad_trigger = (gradient_score as f64) >= cfg.grad_threshold;
+                        match (h_trigger, grad_trigger) {
+                            (true, true) => (true, "h+gradient".to_string()),
+                            (true, false) => (true, "h_resolution".to_string()),
+                            (false, true) => (true, "gradient".to_string()),
+                            (false, false) => (false, "coarse".to_string()),
+                        }
+                    }
+                }
+                RefinementMode::OriginPinned => {
+                    // Concentric origin-pinned baseline: refine nodes overlapping an inner shell around r = 0
+                    let dx = center_kpc[0] - domain_center[0];
+                    let dy = center_kpc[1] - domain_center[1];
+                    let dz = center_kpc[2] - domain_center[2];
+                    let dist_to_origin = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let target_r = domain_half_size * 0.55_f64.powi(depth as i32);
+                    let near_origin = dist_to_origin - half_size_kpc * 1.25 <= target_r;
+                    if depth == 0 || near_origin {
+                        (true, "origin_pinned".to_string())
+                    } else {
+                        (false, "coarse".to_string())
                     }
                 }
             }
-            RefinementMode::OriginPinned => {
-                // Concentric origin-pinned baseline: refine nodes overlapping an inner shell around r = 0
-                let dx = center_kpc[0] - domain_center[0];
-                let dy = center_kpc[1] - domain_center[1];
-                let dz = center_kpc[2] - domain_center[2];
-                let dist_to_origin = (dx * dx + dy * dy + dz * dz).sqrt();
-                let target_r = domain_half_size * 0.55_f64.powi(depth as i32);
-                let near_origin = dist_to_origin - half_size_kpc * 1.25 <= target_r;
-                if depth == 0 || near_origin {
-                    (true, "origin_pinned".to_string())
-                } else {
-                    (false, "coarse".to_string())
-                }
+        };
+
+        let mut child_contained: [Vec<u32>; 8] = Default::default();
+        if should_refine {
+            for &cid in contained {
+                let c = &cells[cid as usize];
+                let oct = octant_of([c.x, c.y, c.z], center_kpc);
+                child_contained[oct].push(cid);
             }
         }
+
+        (
+            min_val,
+            max_val,
+            mean_val,
+            empty,
+            contained.len() as u32,
+            h_min_f32,
+            gradient_score,
+            should_refine,
+            refinement_reason,
+            child_contained,
+        )
     };
 
     // Pack level-prefixed 63-bit Morton key
@@ -2213,7 +2345,7 @@ fn build_node_recursive(
             max_val,
             mean_val,
             empty,
-            cell_count: contained.len() as u32,
+            cell_count,
             h_min_kpc: h_min_f32,
             gradient_score,
             refinement_reason,
@@ -2222,53 +2354,96 @@ fn build_node_recursive(
         return id;
     }
 
-    // Partition contained cells into 8 octants
-    let mut child_contained: [Vec<u32>; 8] = Default::default();
-    for &cid in contained {
-        let c = &cells[cid as usize];
-        let oct = octant_of([c.x, c.y, c.z], center_kpc);
-        child_contained[oct].push(cid);
-    }
-
     let child_half = half_size_kpc * 0.5;
     let child_pad = child_half + (2.0 * child_half) / (brick_size as f64);
 
-    if depth == 0 {
-        // Rayon-parallelize the 8 top-level octree branches into independent local node arrays,
-        // then merge in deterministic octant order so node IDs and layout match sequential DFS.
-        let subtrees: Vec<Vec<SvoNode>> = child_contained
-            .into_par_iter()
+    // Single-pass classification of parent `overlap` into all 8 child octants (avoids 8x random cell lookups).
+    let cx_lo = center_kpc[0] - child_half;
+    let cx_hi = center_kpc[0] + child_half;
+    let cy_lo = center_kpc[1] - child_half;
+    let cy_hi = center_kpc[1] + child_half;
+    let cz_lo = center_kpc[2] - child_half;
+    let cz_hi = center_kpc[2] + child_half;
+
+    let mut child_overlaps: [Vec<u32>; 8] = Default::default();
+    for &cid in &overlap {
+        let c = &cells[cid as usize];
+        // One extra child voxel so the list also covers the ghost apron; same float
+        // expression as pack_ghost_apron_brick's `padded_half + h`.
+        let margin = child_pad + c.h_kpc;
+        let x_lo = (c.x - cx_lo).abs() <= margin;
+        let x_hi = (c.x - cx_hi).abs() <= margin;
+        if !(x_lo || x_hi) {
+            continue;
+        }
+        let y_lo = (c.y - cy_lo).abs() <= margin;
+        let y_hi = (c.y - cy_hi).abs() <= margin;
+        if !(y_lo || y_hi) {
+            continue;
+        }
+        let z_lo = (c.z - cz_lo).abs() <= margin;
+        let z_hi = (c.z - cz_hi).abs() <= margin;
+        if !(z_lo || z_hi) {
+            continue;
+        }
+        let x_mask = u8::from(x_lo) | (u8::from(x_hi) << 1);
+        let y_mask = u8::from(y_lo) | (u8::from(y_hi) << 1);
+        let z_mask = u8::from(z_lo) | (u8::from(z_hi) << 1);
+        for oz in 0..2usize {
+            if (z_mask & (1 << oz)) == 0 {
+                continue;
+            }
+            for oy in 0..2usize {
+                if (y_mask & (1 << oy)) == 0 {
+                    continue;
+                }
+                for ox in 0..2usize {
+                    if (x_mask & (1 << ox)) == 0 {
+                        continue;
+                    }
+                    child_overlaps[(oz << 2) | (oy << 1) | ox].push(cid);
+                }
+            }
+        }
+    }
+
+    // Retain `overlap_cells` only on root/coarse fallback interior nodes (depth <= 1);
+    // drop redundant interior overlap lists at depth >= 2 to prevent 6x-20x memory duplication.
+    let overlap_len = overlap.len();
+    let retained_overlap = if depth <= 1 { overlap } else { Vec::new() };
+    let should_parallel = depth <= 2 || overlap_len >= 16_384;
+
+    if should_parallel {
+        let child_inputs: Vec<(usize, Vec<u32>, Vec<u32>)> = child_contained
+            .into_iter()
+            .zip(child_overlaps)
             .enumerate()
-            .map(|(oct, oct_contained)| {
+            .map(|(oct, (cc, co))| (oct, cc, co))
+            .collect();
+
+        // Rayon-parallelize the 8 octree branches into independent local node arrays,
+        // then merge in deterministic octant order so node IDs and layout match sequential DFS.
+        let subtrees: Vec<Vec<SvoNode>> = child_inputs
+            .into_par_iter()
+            .map(|(oct, oct_contained, child_overlap)| {
                 let ox = (oct & 1) as u32;
                 let oy = ((oct >> 1) & 1) as u32;
                 let oz = ((oct >> 2) & 1) as u32;
                 let child_center = [
-                    center_kpc[0] + if ox == 1 { child_half } else { -child_half },
-                    center_kpc[1] + if oy == 1 { child_half } else { -child_half },
-                    center_kpc[2] + if oz == 1 { child_half } else { -child_half },
+                    if ox == 1 { cx_hi } else { cx_lo },
+                    if oy == 1 { cy_hi } else { cy_lo },
+                    if oz == 1 { cz_hi } else { cz_lo },
                 ];
                 let child_coord = [
                     (grid_coord[0] << 1) | ox,
                     (grid_coord[1] << 1) | oy,
                     (grid_coord[2] << 1) | oz,
                 ];
-                let child_overlap: Vec<u32> = overlap
-                    .iter()
-                    .copied()
-                    .filter(|&cid| {
-                        let c = &cells[cid as usize];
-                        let margin = child_pad + c.h_kpc;
-                        (c.x - child_center[0]).abs() <= margin
-                            && (c.y - child_center[1]).abs() <= margin
-                            && (c.z - child_center[2]).abs() <= margin
-                    })
-                    .collect();
 
                 let mut sub_nodes = Vec::with_capacity(64);
                 build_node_recursive(
                     cells,
-                    &oct_contained,
+                    Some(&oct_contained),
                     child_overlap,
                     None,
                     depth + 1,
@@ -2299,11 +2474,11 @@ fn build_node_recursive(
             max_val,
             mean_val,
             empty,
-            cell_count: contained.len() as u32,
+            cell_count,
             h_min_kpc: h_min_f32,
             gradient_score,
             refinement_reason,
-            overlap_cells: overlap,
+            overlap_cells: retained_overlap,
         });
 
         let mut child_ids = [None; 8];
@@ -2327,7 +2502,7 @@ fn build_node_recursive(
         return id;
     }
 
-    // Reserve slot for this interior node and move `overlap` in after filtering children.
+    // Reserve slot for this interior node.
     nodes.push(SvoNode {
         id,
         parent_id,
@@ -2343,22 +2518,24 @@ fn build_node_recursive(
         max_val,
         mean_val,
         empty,
-        cell_count: contained.len() as u32,
+        cell_count,
         h_min_kpc: h_min_f32,
         gradient_score,
         refinement_reason,
-        overlap_cells: Vec::new(),
+        overlap_cells: retained_overlap,
     });
 
     let mut child_ids = [None; 8];
-    for (oct, oct_contained) in child_contained.into_iter().enumerate() {
+    for (oct, (oct_contained, child_overlap)) in
+        child_contained.into_iter().zip(child_overlaps).enumerate()
+    {
         let ox = (oct & 1) as u32;
         let oy = ((oct >> 1) & 1) as u32;
         let oz = ((oct >> 2) & 1) as u32;
         let child_center = [
-            center_kpc[0] + if ox == 1 { child_half } else { -child_half },
-            center_kpc[1] + if oy == 1 { child_half } else { -child_half },
-            center_kpc[2] + if oz == 1 { child_half } else { -child_half },
+            if ox == 1 { cx_hi } else { cx_lo },
+            if oy == 1 { cy_hi } else { cy_lo },
+            if oz == 1 { cz_hi } else { cz_lo },
         ];
         let child_coord = [
             (grid_coord[0] << 1) | ox,
@@ -2366,24 +2543,9 @@ fn build_node_recursive(
             (grid_coord[2] << 1) | oz,
         ];
 
-        // Conservative overlap filter for this child octant
-        let child_overlap: Vec<u32> = overlap
-            .iter()
-            .copied()
-            .filter(|&cid| {
-                let c = &cells[cid as usize];
-                // One extra child voxel so the list also covers the ghost apron; same float
-                // expression as pack_ghost_apron_brick's `padded_half + h`.
-                let margin = child_pad + c.h_kpc;
-                (c.x - child_center[0]).abs() <= margin
-                    && (c.y - child_center[1]).abs() <= margin
-                    && (c.z - child_center[2]).abs() <= margin
-            })
-            .collect();
-
         let cid = build_node_recursive(
             cells,
-            &oct_contained,
+            Some(&oct_contained),
             child_overlap,
             Some(id),
             depth + 1,
@@ -2399,7 +2561,6 @@ fn build_node_recursive(
     }
 
     nodes[id as usize].children = child_ids;
-    nodes[id as usize].overlap_cells = overlap;
     id
 }
 
@@ -3250,6 +3411,125 @@ mod tests {
                 svo.nodes.iter().any(|n| n.is_leaf && !n.empty),
                 "expected at least one non-empty leaf node for {field:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_interior_nodes_depth_ge_2_drop_overlap_cells_and_pack_parity() {
+        let snap = build_off_center_cloud_snapshot();
+        let cfg = AdaptiveSvoConfig {
+            field: VolumeField::NH,
+            refinement_mode: RefinementMode::SimulationDriven,
+            max_depth: 4,
+            brick_size: 8,
+            h_alpha: 1.0,
+            grad_threshold: 0.2,
+            ..Default::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+        let root_list = &svo.nodes[0].overlap_cells;
+        let mut checked_deep_interior = 0usize;
+        for node in &svo.nodes {
+            if !node.is_leaf && node.depth >= 2 {
+                checked_deep_interior += 1;
+                assert!(
+                    node.overlap_cells.is_empty(),
+                    "interior node {} at depth {} must not retain redundant overlap_cells",
+                    node.id,
+                    node.depth
+                );
+                if !node.empty {
+                    let packed = svo.pack_ghost_apron_brick(node.id).unwrap();
+                    let full = svo.pack_ghost_apron_brick_from(node, root_list);
+                    assert!(
+                        packed
+                            .values
+                            .iter()
+                            .zip(&full.values)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "deep interior node {} brick differs from root-list brick",
+                        node.id
+                    );
+                }
+            }
+        }
+        assert!(checked_deep_interior > 0);
+    }
+
+    #[test]
+    fn test_brick_pool_min_heap_eviction_order_and_refresh() {
+        // Budget fits exactly 3 bricks of 100_000 bytes (~0.30 MB)
+        let mut pool = BrickPool::new(300_000.0 / (1024.0 * 1024.0));
+        let b = 100_000usize;
+        assert!(pool.touch_or_insert(1, 10.0, b)); // tick 1
+        assert!(pool.touch_or_insert(2, 10.0, b)); // tick 2
+        assert!(pool.touch_or_insert(3, 5.0, b)); // tick 3 (lowest prio)
+        // Refresh node 3 to higher priority (tick 4), making node 1 the lowest-prio/oldest victim
+        assert!(pool.touch_or_insert(3, 20.0, b));
+        assert_eq!(pool.evictions(), 0);
+        // Inserting node 4 must evict node 1 (prio 10.0, tick 1 < tick 2 of node 2)
+        assert!(pool.touch_or_insert(4, 15.0, b));
+        assert_eq!(pool.evictions(), 1);
+        assert!(!pool.contains(1));
+        assert!(pool.contains(2));
+        assert!(pool.contains(3));
+        assert!(pool.contains(4));
+    }
+
+    #[test]
+    fn test_render_midplane_slice_parallel_scatter_parity() {
+        // >= 1024 cells triggers the parallel fold-reduce midplane scatter path
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(1_536)).unwrap();
+        for field in [VolumeField::NH, VolumeField::T] {
+            let svo = AdaptiveSvo::build(
+                &snap,
+                AdaptiveSvoConfig {
+                    field,
+                    max_depth: 3,
+                    brick_size: 8,
+                    ..Default::default()
+                },
+            );
+            let res = 32usize;
+            let slice = svo.render_midplane_slice("z", res);
+            assert_eq!(slice.values.len(), res * res);
+
+            // Compare against direct point-gather reference on the midplane
+            let hw = svo.domain_half_size_kpc;
+            let c = svo.domain_center_kpc;
+            let span = 2.0 * hw;
+            let mut finite_checked = 0usize;
+            for row in 0..res {
+                let v_world = -hw + ((row as f64 + 0.5) / res as f64) * span;
+                for col in 0..res {
+                    let u_world = -hw + ((col as f64 + 0.5) / res as f64) * span;
+                    let pos = [c[0] + u_world, c[1] + v_world, c[2]];
+                    let expected = match svo.find_leaf_at(pos) {
+                        Some(leaf) if !leaf.empty => {
+                            svo.evaluate_continuous_point(pos, &leaf.overlap_cells)
+                        }
+                        _ => f32::NAN,
+                    };
+                    let actual = slice.values[row * res + col];
+                    if expected.is_finite() {
+                        finite_checked += 1;
+                        assert!(actual.is_finite());
+                        let rel = ((actual - expected).abs() as f64)
+                            / (expected.abs().max(1.0) as f64);
+                        assert!(
+                            rel <= 1e-5,
+                            "{field:?} parallel midplane mismatch at ({col},{row}): {actual} vs {expected}"
+                        );
+                    } else {
+                        let expected_sentinel = slice.min_val - 0.5;
+                        assert!(
+                            (actual - expected_sentinel).abs() <= 1e-5,
+                            "{field:?} expected empty sentinel {expected_sentinel} at ({col},{row}), got {actual}"
+                        );
+                    }
+                }
+            }
+            assert!(finite_checked > 0);
         }
     }
 }

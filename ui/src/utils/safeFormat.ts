@@ -14,6 +14,29 @@ export function safeExp(value: unknown, digits = 1, fallback = '\u2014'): string
   return value.toExponential(digits);
 }
 
+export function safePrecision(value: unknown, precision = 4, fallback = '\u2014'): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return value.toPrecision(precision);
+}
+
+export function safeRoundLocale(value: unknown, fallback = '\u2014'): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.round(value).toLocaleString();
+}
+
+export function safeSciThreshold(
+  value: unknown,
+  threshold: number,
+  expDigits = 1,
+  fixedDigits = 2,
+  fallback = '\u2014',
+): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const abs = Math.abs(value);
+  if (abs > 0 && abs < threshold) return value.toExponential(expDigits);
+  return value.toFixed(fixedDigits);
+}
+
 export function safeLog10Fixed(value: unknown, digits = 2, fallback = '\u2014'): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback;
   const lg = Math.log10(value);

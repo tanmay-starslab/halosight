@@ -20,6 +20,7 @@ import {
 } from '../api/client';
 import { decimateMinMaxEnvelope } from '../lib/spectralDecimation';
 import { escapeLatex } from '../lib/exportUtils';
+import { safeExp, safeFixed, safePrecision } from '../utils/safeFormat';
 import {
   SPECTRA_INTUITION_CARD_IDS,
   getScienceExplainer,
@@ -97,6 +98,13 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import {
+  computeAngularDiameterDistanceMpc,
+  computeKpcPerArcsec,
+  computeVirialRadiusScale,
+  getCosmologyPresetSpec,
+  settingsStore,
+} from '../state/settingsStore';
 import { modelChangeRecasts } from '../lib/castModel';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import {
@@ -2578,6 +2586,7 @@ export class SpectraPane {
   private unsubComparison!: () => void;
   private unsubObservatory!: () => void;
   private unsubShowExplanations!: () => void;
+  private unsubSettings: (() => void) | null = null;
   private intuitionStripEl!: HTMLElement;
   private intuitionBodyEl!: HTMLElement;
   private intuitionToggleBtn!: HTMLButtonElement;
@@ -2722,6 +2731,44 @@ export class SpectraPane {
     });
     this.unsubShowExplanations = subscribeShowExplanations(() => {
       this.syncPhysicalIntuition(store.get().uiMode);
+    });
+    const initIonTable = settingsStore.get().ionizationTable;
+    if (initIonTable === 'fg20') {
+      this.analysisView.setSelectedCloudyModel('c23-fg20');
+    } else if (initIonTable === 'hm12') {
+      this.analysisView.setSelectedCloudyModel('c17-fg11');
+    }
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (changed.has('lsfMode')) {
+        const st = store.get();
+        if (this.lastSource === 'rust-local') {
+          this.reconvolveSpectra(st);
+          this.syncInspector();
+          this.draw();
+        } else {
+          void this.castRay();
+        }
+      }
+      if (changed.has('velocityFrame')) {
+        this.syncInspector();
+        this.syncCaliperBadge();
+        this.syncProvenance(store.get());
+        this.draw();
+      }
+      if (changed.has('ionizationTable')) {
+        const mapped =
+          settings.ionizationTable === 'fg20'
+            ? 'c23-fg20'
+            : settings.ionizationTable === 'hm12'
+              ? 'c17-fg11'
+              : null;
+        if (mapped && this.analysisView.setSelectedCloudyModel(mapped)) {
+          void this.castRay();
+        }
+        this.syncProvenance(store.get());
+      } else if (changed.has('cosmologyPreset')) {
+        this.syncProvenance(store.get());
+      }
     });
     window.addEventListener('message', this.onWindowMessageBound);
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
@@ -3255,8 +3302,12 @@ export class SpectraPane {
         : payload.source_mode === 'disk_cache'
           ? 'Disk Cache'
           : 'Curated Archive';
+    const resLabel =
+      typeof payload.resolution_r === 'number' && Number.isFinite(payload.resolution_r)
+        ? String(Math.round(payload.resolution_r))
+        : '\u2014';
     this.lastProvenance = sanitizeDots(
-      `${payload.name} | ${payload.instrument} R=${Math.round(payload.resolution_r)} | z=${payload.z_abs.toFixed(4)} | ${modeTag}`,
+      `${payload.name} | ${payload.instrument} R=${resLabel} | z=${safeFixed(payload.z_abs, 4)} | ${modeTag}`,
     );
     this.viewMode = 'spectra';
     const st = store.get();
@@ -3917,18 +3968,39 @@ export class SpectraPane {
     ].join('|');
   }
 
+  /** Active velocity frame scaling (1 + z in observed frame, 1 in rest frame). */
+  private getVelocityFrameInfo(): {
+    isObsFrame: boolean;
+    zFrame: number;
+    scale: number;
+    vTag: string;
+  } {
+    const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+    const zFrame = isObsFrame
+      ? (getObservatoryState().zObs || store.get().activeObject.redshift || 0)
+      : 0;
+    const scale = isObsFrame ? 1 + zFrame : 1;
+    return {
+      isObsFrame,
+      zFrame,
+      scale,
+      vTag: isObsFrame ? 'v_obs' : 'v',
+    };
+  }
+
   /** R and S/N only change the LSF and noise, which `reconvolveSpectra` redoes from flux_true. */
   private buildLsfKey(st: StudioState): string {
     const c = st.spectraControls;
-    return [c.rUV, c.rEUV, c.rXray, c.snr].join('|');
+    return [c.rUV, c.rEUV, c.rXray, c.snr, settingsStore.get().lsfMode].join('|');
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
   private reconvolveSpectra(st: StudioState): void {
     const c = st.spectraControls;
+    const bypassLsf = settingsStore.get().lsfMode === 'none';
     this.spectra = this.spectra.map((sp, i) => {
       const idx = serverIonIndex(sp.ionId);
-      const r = bandResolvingPower(sp.band, c);
+      const r = bypassLsf ? 0 : bandResolvingPower(sp.band, c);
       return reconvolveServerSpectrum(sp, idx >= 0 ? idx : i, r, c.snr, this.lastNoiseSeed);
     });
     if (this.anomaliesDerived) this.lastAnomalies = this.deriveClientAnomalies(this.spectra);
@@ -4919,7 +4991,9 @@ export class SpectraPane {
         const activeSpec = visible[activeIdx] ?? null;
         this.hoverIonIdx = activeSpec ? activeIdx : null;
         if (activeSpec) {
-          this.hoverReadout.innerHTML = `<span>${escapeHtml(activeSpec.label)}</span><span class="v-sep" aria-hidden="true"></span><span>v = ${nextVel >= 0 ? '+' : ''}${nextVel.toFixed(0)} km/s</span>`;
+          const vf = this.getVelocityFrameInfo();
+          const vDisp = nextVel * vf.scale;
+          this.hoverReadout.innerHTML = `<span>${escapeHtml(activeSpec.label)}</span><span class="v-sep" aria-hidden="true"></span><span>${vf.vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s</span>`;
           this.hoverReadout.classList.add('visible');
           window.dispatchEvent(
             new CustomEvent('cgs:highlight-velocity', {
@@ -5773,8 +5847,9 @@ export class SpectraPane {
     const [v1, v2] = this.caliperRange;
     const vLo = Math.min(v1, v2);
     const vHi = Math.max(v1, v2);
-    const s1 = formatSignedVelocity(vLo);
-    const s2 = formatSignedVelocity(vHi);
+    const vf = this.getVelocityFrameInfo();
+    const s1 = formatSignedVelocity(vLo * vf.scale);
+    const s2 = formatSignedVelocity(vHi * vf.scale);
 
     const wrapW = this.lastStackLayout?.w ?? this.canvasWrap?.clientWidth ?? 640;
     const availW =
@@ -5955,21 +6030,24 @@ export class SpectraPane {
   }
 
   private applyXcorrReadout(res: VelocityXcorrResult): void {
-    const dvRounded = Math.round(res.dv_peak_kms);
-    const dvStr = dvRounded === 0 ? '0' : dvRounded > 0 ? `+${dvRounded}` : `${dvRounded}`;
+    const dvFinite = typeof res.dv_peak_kms === 'number' && Number.isFinite(res.dv_peak_kms);
+    const dvRounded = dvFinite ? Math.round(res.dv_peak_kms) : null;
+    const dvStr =
+      dvRounded === null ? '\u2014' : dvRounded === 0 ? '0' : dvRounded > 0 ? `+${dvRounded}` : `${dvRounded}`;
     this.xcorrDvEl.textContent = `Δv ${dvStr} km/s`;
     this.xcorrDvEl.classList.toggle('is-aligned', res.aligned);
-    this.xcorrREl.textContent = `r ${res.r_max.toFixed(2)}`;
+    this.xcorrREl.textContent = `r ${safeFixed(res.r_max, 2)}`;
+    const dvTip = dvFinite ? `${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)}` : '\u2014';
     this.xcorrTriggerBtn.setAttribute('data-tip-title', `Velocity Cross-Correlation (${this.xcorrPairLabel})`);
     this.xcorrTriggerBtn.setAttribute(
       'data-tip',
-      `Δv = ${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s, r_max = ${res.r_max.toFixed(3)}, FWHM = ${res.fwhm_kms.toFixed(1)} km/s`,
+      `Δv = ${dvTip} km/s, r_max = ${safeFixed(res.r_max, 3)}, FWHM = ${safeFixed(res.fwhm_kms, 1)} km/s`,
     );
 
     this.xcorrPopoverStatusEl.textContent = res.aligned ? 'Aligned' : 'Offset';
     this.xcorrPopoverStatusEl.classList.toggle('is-aligned', res.aligned);
-    const dvPrec = `${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s`;
-    this.xcorrPopoverMetaEl.innerHTML = `<span>Δv ${dvPrec}</span><span>r ${res.r_max.toFixed(2)}</span><span>FWHM ${res.fwhm_kms.toFixed(0)} km/s</span>`;
+    const dvPrec = `${dvTip} km/s`;
+    this.xcorrPopoverMetaEl.innerHTML = `<span>Δv ${dvPrec}</span><span>r ${safeFixed(res.r_max, 2)}</span><span>FWHM ${safeFixed(res.fwhm_kms, 0)} km/s</span>`;
   }
 
   private syncXcorrPopoverVisibility(): void {
@@ -7108,7 +7186,8 @@ export class SpectraPane {
           const vLo = Math.min(this.velocityBrushDrag.startVel, curVel);
           const vHi = Math.max(this.velocityBrushDrag.startVel, curVel);
           this.canvas.style.cursor = 'col-resize';
-          this.hoverReadout.textContent = `Brush v [${formatSignedVelocity(vLo)}, ${formatSignedVelocity(vHi)}] km/s`;
+          const vf = this.getVelocityFrameInfo();
+          this.hoverReadout.textContent = `Brush ${vf.vTag} [${formatSignedVelocity(vLo * vf.scale)}, ${formatSignedVelocity(vHi * vf.scale)}] km/s`;
           this.hoverReadout.classList.add('visible');
           this.draw();
           return;
@@ -7205,7 +7284,6 @@ export class SpectraPane {
               ),
             );
             const flux = spec.voigtFit[pix] ?? spec.intrinsic[pix] ?? 1;
-            const vTxt = formatSignedVelocity(this.hoverVel);
             let extraTxt = `logN ${spec.logNTotal.toFixed(2)}`;
             if (this.caliperRange) {
               const kin = computeWindowedKinematicsForIon(
@@ -7218,7 +7296,10 @@ export class SpectraPane {
                 kin.logNAod > 0 ? `${kin.saturated ? '>' : ''}${kin.logNAod.toFixed(2)}` : '—';
               extraTxt = `W ${formatCaliperEw(kin.ewMa)} mÅ  N ${nPart}`;
             }
-            this.hoverReadout.textContent = `${spec.label}  v = ${vTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
+            const vf = this.getVelocityFrameInfo();
+            const vDisp = this.hoverVel * vf.scale;
+            const vDispTxt = formatSignedVelocity(vDisp);
+            this.hoverReadout.textContent = `${spec.label}  ${vf.vTag} = ${vDispTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
@@ -7265,7 +7346,9 @@ export class SpectraPane {
           refMatch && Number.isFinite(spec.logNTotal) && Number.isFinite(refMatch.logNTotal)
             ? `  ΔlogN=${spec.logNTotal - refMatch.logNTotal >= 0 ? '+' : ''}${(spec.logNTotal - refMatch.logNTotal).toFixed(2)}`
             : '';
-        this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        const vf = this.getVelocityFrameInfo();
+        const vDisp = this.hoverVel * vf.scale;
+        this.hoverReadout.textContent = `${spec.label}  ${vf.vTag}=${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw();
@@ -7573,6 +7656,32 @@ export class SpectraPane {
         this.provenanceDetailEl.setAttribute('data-tip-title', modeLabel);
         this.provenanceDetailEl.setAttribute('data-tip', 'Live Rust SALSA + CLOUDY synthesis.');
       }
+
+      const physSettings = settingsStore.get();
+      const cosmo = getCosmologyPresetSpec(physSettings.cosmologyPreset);
+      const activeModel =
+        this.lastProvenanceCapsule?.cloudy_table ?? this.analysisView.getSelectedCloudyModel();
+      const frameTag = physSettings.velocityFrame === 'observed' ? 'obs' : 'rest';
+      const zCosmo = getObservatoryState().zObs || state.activeObject.redshift || 0;
+      const dAMpc = computeAngularDiameterDistanceMpc(zCosmo, physSettings.cosmologyPreset);
+      const kpcPerArcsec = computeKpcPerArcsec(zCosmo, physSettings.cosmologyPreset);
+      const rVirScale = computeVirialRadiusScale(physSettings.cosmologyPreset, zCosmo);
+      const bKpcVal = (isHostedActive || hasLocalSurvey) && this.activeHosted ? this.activeHosted.bKpc : physB;
+      const thetaArcsec = kpcPerArcsec > 0 ? bKpcVal / kpcPerArcsec : 0;
+      this.provenanceDetailEl.dataset.ionizationModel = activeModel;
+      this.provenanceDetailEl.dataset.cosmologyPreset = physSettings.cosmologyPreset;
+      this.provenanceDetailEl.dataset.velocityFrame = physSettings.velocityFrame;
+      this.provenanceDetailEl.dataset.rVirScale = rVirScale.toFixed(4);
+      const cosmoParts = [
+        `${cosmo.label} (H0=${cosmo.H0})`,
+        dAMpc > 0 ? `D_A=${dAMpc.toFixed(1)} Mpc, θ_b=${thetaArcsec.toFixed(1)}″` : `R_vir×${rVirScale.toFixed(3)}`,
+      ];
+      const existingTip = this.provenanceDetailEl.getAttribute('data-tip') ?? '';
+      const physSummary = `${activeModel} | ${cosmoParts.join(', ')} | ${frameTag} frame`;
+      this.provenanceDetailEl.setAttribute(
+        'data-tip',
+        existingTip ? `${existingTip} (${physSummary})` : physSummary,
+      );
     }
 
     const activeBText =
@@ -7897,20 +8006,27 @@ export class SpectraPane {
       this.multiMessengerStripEl.hidden = true;
       return;
     }
-    const dmTxt =
-      mm.dm_pc_cm3 >= 100
+    const dmOk = typeof mm.dm_pc_cm3 === 'number' && Number.isFinite(mm.dm_pc_cm3);
+    const dmTxt = !dmOk
+      ? '\u2014'
+      : mm.dm_pc_cm3 >= 100
         ? `${mm.dm_pc_cm3.toFixed(1)} pc cm⁻³`
         : mm.dm_pc_cm3 >= 1
           ? `${mm.dm_pc_cm3.toFixed(2)} pc cm⁻³`
           : `${this.formatSciCompact(mm.dm_pc_cm3)} pc cm⁻³`;
-    const rmSign = mm.rm_rad_m2 >= 0 ? '+' : '';
-    const rmTxt = mm.has_bfield
-      ? `${rmSign}${Math.abs(mm.rm_rad_m2) >= 100 ? mm.rm_rad_m2.toFixed(1) : mm.rm_rad_m2.toFixed(2)} rad m⁻²`
-      : '— (no B)';
+    const rmOk = typeof mm.rm_rad_m2 === 'number' && Number.isFinite(mm.rm_rad_m2);
+    const rmSign = rmOk && mm.rm_rad_m2 >= 0 ? '+' : '';
+    const rmTxt = !mm.has_bfield
+      ? '— (no B)'
+      : !rmOk
+        ? '\u2014'
+        : `${rmSign}${Math.abs(mm.rm_rad_m2) >= 100 ? mm.rm_rad_m2.toFixed(1) : mm.rm_rad_m2.toFixed(2)} rad m⁻²`;
     const yTxt = this.formatSciCompact(mm.compton_y);
-    const kszSign = mm.ksz_dt_uk >= 0 ? '+' : '';
-    const kszTxt =
-      Math.abs(mm.ksz_dt_uk) >= 1e-2 || mm.ksz_dt_uk === 0
+    const kszOk = typeof mm.ksz_dt_uk === 'number' && Number.isFinite(mm.ksz_dt_uk);
+    const kszSign = kszOk && mm.ksz_dt_uk >= 0 ? '+' : '';
+    const kszTxt = !kszOk
+      ? '\u2014'
+      : Math.abs(mm.ksz_dt_uk) >= 1e-2 || mm.ksz_dt_uk === 0
         ? `${kszSign}${mm.ksz_dt_uk.toFixed(2)} μK`
         : `${kszSign}${this.formatSciCompact(mm.ksz_dt_uk)} μK`;
 
@@ -7927,14 +8043,14 @@ export class SpectraPane {
       `</div>`;
     this.multiMessengerStripEl.setAttribute(
       'data-tip-title',
-      `Exact SALSA Voronoi Integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)`,
+      `Exact SALSA Voronoi Integrals (L = ${safeFixed(mm.path_length_kpc, 1)} kpc)`,
     );
     this.multiMessengerStripEl.setAttribute(
       'data-tip',
-      `FRB DM = ∫ nₑ / (1+z) dl = ${mm.dm_pc_cm3.toPrecision(5)} pc cm⁻³\n` +
-        `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
-        `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${mm.compton_y.toExponential(3)}\n` +
-        `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${mm.ksz_dt_uk.toPrecision(4)} μK (b(kSZ) = ${mm.ksz_b.toExponential(3)})`,
+      `FRB DM = ∫ nₑ / (1+z) dl = ${safePrecision(mm.dm_pc_cm3, 5)} pc cm⁻³\n` +
+        `Faraday RM = 0.8119 ∫ nₑ (B∥ / (1+z)²) dl = ${mm.has_bfield ? `${safePrecision(mm.rm_rad_m2, 5)} rad m⁻²` : 'unavailable (no B-field in snapshot)'}\n` +
+        `tSZ Compton-y = (σT / mₑ c²) ∫ nₑ kB T dl = ${safeExp(mm.compton_y, 3)}\n` +
+        `kSZ ΔT = −(σT / c) T(CMB) ∫ nₑ vₗₒₛ dl = ${safePrecision(mm.ksz_dt_uk, 4)} μK (b(kSZ) = ${safeExp(mm.ksz_b, 3)})`,
     );
     this.multiMessengerStripEl.hidden = false;
   }
@@ -8003,6 +8119,7 @@ export class SpectraPane {
         matchRayGeometry: store.shouldMatchNearestSightline(),
         rayEndpoints,
         model: this.analysisView.getSelectedCloudyModel(),
+        bypassLsf: settingsStore.get().lsfMode === 'none',
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
@@ -8248,6 +8365,7 @@ export class SpectraPane {
   }
 
   private getVisibleSpectra(): IonSpectrum[] {
+    if (this.viewMode === 'detectability') return this.spectra;
     const filter = store.get().spectraControls.bandFilter;
     if (filter === 'ALL') return this.spectra;
     return this.spectra.filter((s) => s.band === filter);
@@ -8762,14 +8880,16 @@ export class SpectraPane {
 
       // Bottom row velocity ticks (de-overlapped for narrow cells)
       if (row === rows - 1) {
+        const vf = this.getVelocityFrameInfo();
+        const vWinDisp = Math.round(vWin * vf.scale);
         ctx.font = `500 11.5px ${UI_FONT}`;
         ctx.fillStyle = pal.textSecondary;
         const tickY = y0 + ph + 17;
         ctx.textAlign = 'left';
-        ctx.fillText(`\u2212${vWin}`, plotX, tickY);
+        ctx.fillText(`\u2212${vWinDisp}`, plotX, tickY);
         drawMathText(ctx, plotW >= 132 ? '0 km s^-1' : '0', xZero, tickY, { align: 'center' });
         ctx.textAlign = 'right';
-        ctx.fillText(`+${vWin}`, plotX + plotW, tickY);
+        ctx.fillText(`+${vWinDisp}`, plotX + plotW, tickY);
       }
     }
   }
@@ -8850,22 +8970,24 @@ export class SpectraPane {
       }
     }
 
-    // Determine clean major velocity tick positions
-    const tickStep = vWin <= 250 ? 100 : vWin <= 650 ? 200 : vWin <= 1050 ? 250 : 500;
-    const rawTicks: number[] = [];
-    for (let v = -Math.floor(vWin / tickStep) * tickStep; v <= vWin; v += tickStep) {
-      rawTicks.push(v);
+    // Determine clean major velocity tick positions in the active velocity frame
+    const vf = this.getVelocityFrameInfo();
+    const vWinDisp = vWin * vf.scale;
+    const tickStep = vWinDisp <= 250 ? 100 : vWinDisp <= 650 ? 200 : vWinDisp <= 1050 ? 250 : 500;
+    const rawTicks: Array<{ velRest: number; labelVal: number }> = [];
+    for (let vd = -Math.floor(vWinDisp / tickStep) * tickStep; vd <= vWinDisp; vd += tickStep) {
+      rawTicks.push({ velRest: vd / vf.scale, labelVal: vd });
     }
-    if (!rawTicks.includes(0)) rawTicks.push(0);
+    if (!rawTicks.some((t) => t.labelVal === 0)) rawTicks.push({ velRest: 0, labelVal: 0 });
 
     // Continuous vertical major gridlines running across ALL strips
     ctx.save();
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (const tv of rawTicks) {
-      if (tv === 0) continue;
-      const gx = Math.round(mapX(tv)) + 0.5;
+    for (const tk of rawTicks) {
+      if (tk.labelVal === 0) continue;
+      const gx = Math.round(mapX(tk.velRest)) + 0.5;
       if (gx <= plotX + 2 || gx >= plotX + plotW - 2) continue;
       ctx.moveTo(gx, plotY + 1);
       ctx.lineTo(gx, axisY - 1);
@@ -9253,7 +9375,7 @@ export class SpectraPane {
       ctx.stroke();
 
       // Live v = +XX km/s pill anchored cleanly at the bottom axis
-      const vPillTxt = `v = ${formatSignedVelocity(this.hoverVel)} km/s`;
+      const vPillTxt = `${vf.vTag} = ${formatSignedVelocity(this.hoverVel * vf.scale)} km/s`;
       ctx.font = `600 10.5px ${UI_MONO}`;
       const pillW = Math.ceil(ctx.measureText(vPillTxt).width) + 10;
       const pillH = 17;
@@ -9288,8 +9410,8 @@ export class SpectraPane {
     // Filter ticks so adjacent labels never collide on narrow viewports
     const minLabelGapPx = 46;
     let lastDrawnX = -Infinity;
-    for (const tv of rawTicks) {
-      const tx = mapX(tv);
+    for (const tk of rawTicks) {
+      const tx = mapX(tk.velRest);
       if (tx < plotX + 4 || tx > plotX + plotW - 4) continue;
 
       ctx.beginPath();
@@ -9301,7 +9423,7 @@ export class SpectraPane {
       const blockedByHoverPill =
         this.hoverVel !== null && Math.abs(tx - mapX(this.hoverVel)) < 46;
       if (!blockedByHoverPill && tx - lastDrawnX >= minLabelGapPx) {
-        const lbl = tv === 0 ? '0' : tv > 0 ? `+${tv}` : `${tv}`;
+        const lbl = tk.labelVal === 0 ? '0' : tk.labelVal > 0 ? `+${tk.labelVal}` : `${tk.labelVal}`;
         ctx.fillText(lbl, tx, axisY + 16);
         lastDrawnX = tx;
       }
@@ -9309,7 +9431,13 @@ export class SpectraPane {
 
     ctx.font = `500 11.5px ${UI_SANS}`;
     ctx.fillStyle = pal.textMuted;
-    drawMathText(ctx, 'v [km s^-1]', plotX + plotW / 2, axisY + 30, { align: 'center' });
+    drawMathText(
+      ctx,
+      vf.isObsFrame ? 'v_obs [km s^-1]' : 'v [km s^-1]',
+      plotX + plotW / 2,
+      axisY + 30,
+      { align: 'center' },
+    );
     ctx.restore();
   }
 
@@ -9834,6 +9962,8 @@ export class SpectraPane {
     this.unsubCompareMode();
     this.unsubObservatory();
     this.unsubShowExplanations();
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.unsubSelection();
     if (this.pendingFrame) {
       cancelAnimationFrame(this.pendingFrame);

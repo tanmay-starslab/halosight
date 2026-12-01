@@ -8,6 +8,7 @@ import {
   type HostedSightlineMeta,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
+import { settingsStore } from '../state/settingsStore';
 import {
   computeSembachSavageKinematics,
   drawContinuumOverlay,
@@ -2429,7 +2430,8 @@ export class IonZoomModal {
   private caliperKinematicsSS: SembachSavageKinematics | null = null;
   private measureMode = false;
   private continuumMode = false;
-  private continuumDegree = 1;
+  private continuumDegree: number = settingsStore.get().continuumOrder;
+  private unsubscribeSettings: (() => void) | null = null;
   private continuumWindows: ContinuumWindow[] = [];
   private continuumFit: ContinuumFitResult | null = null;
   private continuumShowNormalized = false;
@@ -2529,6 +2531,58 @@ export class IonZoomModal {
         this.syncLineOverlayControls();
         this.draw();
       }
+    });
+
+    this.syncContinuumDegreeButtons();
+    this.unsubscribeSettings = settingsStore.subscribe((settings, changed) => {
+      if (changed.has('continuumOrder')) {
+        this.continuumDegree = settings.continuumOrder;
+        this.syncContinuumDegreeButtons();
+        if (this.openState && this.context) {
+          this.recomputeContinuumFit();
+          this.recomputeActiveKinematics();
+          this.recomputeCaliperKinematics();
+          this.syncHeaderAndTable();
+          this.draw();
+        }
+      }
+      if (changed.has('velocityFrame')) {
+        this.syncWaveAxisButtonLabel();
+        if (this.openState && this.context) {
+          this.syncHeaderAndTable();
+          this.syncCaliperReadout();
+          this.draw();
+        }
+      }
+    });
+    this.syncWaveAxisButtonLabel();
+  }
+
+  private getVelocityFrameInfo(): {
+    isObsFrame: boolean;
+    zFrame: number;
+    scale: number;
+    vTag: string;
+  } {
+    const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+    const zFrame = isObsFrame ? (getObservatoryState().zObs || this.getHostRedshift() || 0) : 0;
+    const scale = isObsFrame ? 1 + zFrame : 1;
+    return { isObsFrame, zFrame, scale, vTag: isObsFrame ? 'v_obs' : 'v' };
+  }
+
+  private syncWaveAxisButtonLabel(): void {
+    const waveBtn = this.el.querySelector<HTMLButtonElement>('[data-zoom-xaxis="wave"]');
+    if (waveBtn) {
+      const isObs = settingsStore.get().velocityFrame === 'observed';
+      waveBtn.innerHTML = formatMathHtml(isObs ? 'λ_obs [Å]' : 'λ_rest [Å]');
+    }
+  }
+
+  private syncContinuumDegreeButtons(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-cont-deg]').forEach((b) => {
+      const active = Number(b.dataset.contDeg) === this.continuumDegree;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -4145,6 +4199,8 @@ export class IonZoomModal {
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore();
     this.unsubscribeObservatory();
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     if (this.copyResetTimer !== null) {
       window.clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
@@ -4497,9 +4553,12 @@ export class IonZoomModal {
     }
     const kin = this.caliperKinematics;
     const [v1, v2] = this.caliperWindow;
-    const dec = v2 - v1 >= 30 ? 0 : 1;
-    const v1Str = formatSignedVelocity(v1, dec);
-    const v2Str = formatSignedVelocity(v2, dec);
+    const vf = this.getVelocityFrameInfo();
+    const v1Disp = v1 * vf.scale;
+    const v2Disp = v2 * vf.scale;
+    const dec = v2Disp - v1Disp >= 30 ? 0 : 1;
+    const v1Str = formatSignedVelocity(v1Disp, dec);
+    const v2Str = formatSignedVelocity(v2Disp, dec);
 
     const ewDec = kin && (kin.ewMa >= 10 || kin.ewErrMa >= 1) ? 1 : 2;
     const ewFmt = kin ? `${kin.ewMa.toFixed(ewDec)} ± ${kin.ewErrMa.toFixed(ewDec)}` : '0.00 ± 0.00';
@@ -4529,9 +4588,12 @@ export class IonZoomModal {
 
     const { spec } = this.context;
     const [v1, v2] = this.caliperWindow;
-    const dec = v2 - v1 >= 30 ? 0 : 1;
-    const v1Str = formatSignedVelocity(v1, dec);
-    const v2Str = formatSignedVelocity(v2, dec);
+    const vf = this.getVelocityFrameInfo();
+    const v1Disp = v1 * vf.scale;
+    const v2Disp = v2 * vf.scale;
+    const dec = v2Disp - v1Disp >= 30 ? 0 : 1;
+    const v1Str = formatSignedVelocity(v1Disp, dec);
+    const v2Str = formatSignedVelocity(v2Disp, dec);
     const ewDec = kin.ewMa >= 10 || kin.ewErrMa >= 1 ? 1 : 2;
     const ewFmt = `${kin.ewMa.toFixed(ewDec)} ± ${kin.ewErrMa.toFixed(ewDec)}`;
     const aodOp = kin.saturated ? '>' : '=';
@@ -5023,13 +5085,20 @@ export class IonZoomModal {
     const tau = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
     const res = this.residualsNorm[idx] ?? 0;
 
+    const isObsFrame = settingsStore.get().velocityFrame === 'observed';
+    const zFrame = isObsFrame ? (getObservatoryState().zObs || this.getHostRedshift() || 0) : 0;
+    const vDisp = isObsFrame ? vKms * (1 + zFrame) : vKms;
+    const vTag = isObsFrame ? 'v_obs' : 'v';
+
     if (this.xAxisMode === 'wave') {
       const atom = getAtomicParams(spec);
-      const lam = velocityToRestWavelength(vKms, atom.lam0A);
+      const lamRest = velocityToRestWavelength(vKms, atom.lam0A);
+      const lam = isObsFrame ? lamRest * (1 + zFrame) : lamRest;
+      const lamTag = isObsFrame ? 'λ_obs' : 'λ_rest';
       const lamDec = atom.lam0A >= 100 ? 3 : 4;
-      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `${lamTag} = ${lam.toFixed(lamDec)} Å (${vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     } else {
-      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `${vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     }
     this.hudEl.classList.add('visible');
   }
@@ -7112,11 +7181,12 @@ export class IonZoomModal {
       ctx.fillText(`HaloSight — ${cleanSource}`, plotX + plotW, h - 11);
     }
 
-    // X-axis tick positions (shared by both flux and residual panels)
+    // X-axis tick positions (shared by both flux and residual panels) in active velocity frame
+    const vf = this.getVelocityFrameInfo();
     const xTicks: Array<{ vel: number; label: string }> = [];
     if (isWaveAxis) {
-      const lamMin = velocityToRestWavelength(vMin, lam0A);
-      const lamMax = velocityToRestWavelength(vMax, lam0A);
+      const lamMin = velocityToRestWavelength(vMin, lam0A) * vf.scale;
+      const lamMax = velocityToRestWavelength(vMax, lam0A) * vf.scale;
       const { step, decimals } = chooseNiceWaveStep(
         lamMax - lamMin,
         Math.max(4, Math.floor(plotW / 118)),
@@ -7124,15 +7194,20 @@ export class IonZoomModal {
       const firstLam = Math.ceil(lamMin / step) * step;
       for (let lam = firstLam; lam <= lamMax + step * 1e-6; lam += step) {
         const rounded = Math.round(lam / step) * step;
-        const vel = restWavelengthToVelocity(rounded, lam0A);
+        const vel = restWavelengthToVelocity(rounded / vf.scale, lam0A);
         xTicks.push({ vel, label: `${rounded.toFixed(decimals)} Å` });
       }
     } else {
-      const tickStep = chooseNiceStep(vMax - vMin, Math.max(4, Math.floor(plotW / 95)));
-      const firstTick = Math.ceil(vMin / tickStep) * tickStep;
-      for (let tv = firstTick; tv <= vMax + 1e-6; tv += tickStep) {
+      const vMinDisp = vMin * vf.scale;
+      const vMaxDisp = vMax * vf.scale;
+      const tickStep = chooseNiceStep(vMaxDisp - vMinDisp, Math.max(4, Math.floor(plotW / 95)));
+      const firstTick = Math.ceil(vMinDisp / tickStep) * tickStep;
+      for (let tv = firstTick; tv <= vMaxDisp + 1e-6; tv += tickStep) {
         const rounded = Math.round(tv * 100) / 100;
-        xTicks.push({ vel: rounded, label: rounded > 0 ? `+${rounded}` : String(rounded) });
+        xTicks.push({
+          vel: rounded / vf.scale,
+          label: rounded > 0 ? `+${rounded}` : String(rounded),
+        });
       }
     }
 
@@ -7993,7 +8068,13 @@ export class IonZoomModal {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.fillText(
-      isWaveAxis ? 'Rest Wavelength λ_rest [Å]' : 'Velocity [km/s]',
+      isWaveAxis
+        ? vf.isObsFrame
+          ? 'Observed Wavelength λ_obs [Å]'
+          : 'Rest Wavelength λ_rest [Å]'
+        : vf.isObsFrame
+          ? 'Observed Velocity v_obs [km/s]'
+          : 'Velocity [km/s]',
       plotX + plotW / 2,
       botY + botH + 24,
     );
@@ -8176,6 +8257,8 @@ export class IonZoomModal {
     this.ro?.disconnect();
     this.ro = null;
     this.unsubscribeStore?.();
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     this.el.remove();
   }
 }

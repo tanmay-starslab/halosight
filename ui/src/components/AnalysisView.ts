@@ -49,6 +49,7 @@ import {
   type LosParcelPayload,
 } from '../state/selection';
 import { BrushOverlay, SubsetPillTray } from './BrushOverlay';
+import { safeFixed } from '../utils/safeFormat';
 import type {
   AnalysisIonKey,
   CosmicObject,
@@ -1703,7 +1704,8 @@ function niceTicks(min: number, max: number, targetCount: number): number[] {
   return ticks;
 }
 
-function formatTickValue(v: number): string {
+export function formatTickValue(v: number): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '\u2014';
   if (Math.abs(v) < 1e-9) return '0';
   if (Math.abs(v) >= 100 || Number.isInteger(v)) return String(Math.round(v));
   if (Math.abs(v) >= 10) return Number(v.toFixed(1)).toString();
@@ -2403,6 +2405,20 @@ export class AnalysisView {
     return this.selectedCloudyModel;
   }
 
+  setSelectedCloudyModel(model: CloudyModelId): boolean {
+    const nextModel = normalizeCloudyModelId(model);
+    if (nextModel === this.selectedCloudyModel) return false;
+    this.selectedCloudyModel = nextModel;
+    if (this.cloudyModelSelect) {
+      this.cloudyModelSelect.value = nextModel;
+    }
+    this.syncCloudyToggleUi();
+    this.ensureCloudyLocusLoaded();
+    this.ensureCloudyRatioLoaded();
+    this.draw();
+    return true;
+  }
+
   /**
    * Inject a Rayon-parallel local simulation sightline survey catalog into AnalysisView,
    * immediately populating Radial & Phase, Covering & Ratios, Azimuthal, and Halo Ensemble export.
@@ -2755,28 +2771,35 @@ export class AnalysisView {
           }
         }
       }
-      const sFrac = Math.max(0, Math.min(1, (pick.s_kpc - sMin) / sSpan));
-      const relNh = Math.max(0, Math.min(1, (pick.log_nh - floorLogNh) / denom));
+      const safeNum = (v: unknown, digits: number, fallback = 0): number =>
+        typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
+      const rawSFrac = Number.isFinite(pick.s_kpc) ? (pick.s_kpc - sMin) / sSpan : 0;
+      const sFrac = Number.isFinite(rawSFrac) ? Math.max(0, Math.min(1, rawSFrac)) : 0;
+      const rawRelNh = Number.isFinite(pick.log_nh) ? (pick.log_nh - floorLogNh) / denom : 0;
+      const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
       const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (pick.isCloudPeak ? 0.14 : 0)));
       parcels.push({
-        s_frac: Number(sFrac.toFixed(4)),
-        v_los_kms: Number(pick.v_los_kms.toFixed(2)),
-        log_nh: Number(pick.log_nh.toFixed(3)),
+        s_frac: safeNum(sFrac, 4),
+        v_los_kms: safeNum(pick.v_los_kms, 2),
+        log_nh: safeNum(pick.log_nh, 3),
         ...(Number.isFinite(pick.log_t) ? { log_t: Number(pick.log_t.toFixed(3)) } : {}),
-        weight: Number(weight.toFixed(4)),
+        weight: safeNum(weight, 4),
       });
     }
 
     const last = src[src.length - 1];
     if (parcels.length > 0 && parcels[parcels.length - 1].s_frac < 0.995) {
-      const relNh = Math.max(0, Math.min(1, (last.log_nh - floorLogNh) / denom));
+      const safeNum = (v: unknown, digits: number, fallback = 0): number =>
+        typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
+      const rawRelNh = Number.isFinite(last.log_nh) ? (last.log_nh - floorLogNh) / denom : 0;
+      const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
       const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (last.isCloudPeak ? 0.14 : 0)));
       parcels.push({
         s_frac: 1,
-        v_los_kms: Number(last.v_los_kms.toFixed(2)),
-        log_nh: Number(last.log_nh.toFixed(3)),
+        v_los_kms: safeNum(last.v_los_kms, 2),
+        log_nh: safeNum(last.log_nh, 3),
         ...(Number.isFinite(last.log_t) ? { log_t: Number(last.log_t.toFixed(3)) } : {}),
-        weight: Number(weight.toFixed(4)),
+        weight: safeNum(weight, 4),
       });
     }
 
@@ -10294,13 +10317,18 @@ export class AnalysisView {
         ? (this.losStateCache?.screenPts[idx]?.syNh ?? y)
         : (this.losKinCache?.screenPts[idx]?.syV ?? y);
 
-      const sSign = sample.s_kpc >= 0 ? '+' : '';
-      const sFmt =
-        Math.abs(sample.s_kpc) < 1 && Math.abs(sample.s_kpc) > 0
+      const sOk = typeof sample.s_kpc === 'number' && Number.isFinite(sample.s_kpc);
+      const sSign = sOk && sample.s_kpc >= 0 ? '+' : '';
+      const sFmt = !sOk
+        ? '\u2014'
+        : Math.abs(sample.s_kpc) < 1 && Math.abs(sample.s_kpc) > 0
           ? sample.s_kpc.toFixed(2)
           : sample.s_kpc.toFixed(1);
-      const zSign = sample.log_z >= 0 ? '+' : '';
-      const vSign = sample.v_los_kms > 0 ? '+' : '';
+      const zOk = typeof sample.log_z === 'number' && Number.isFinite(sample.log_z);
+      const zSign = zOk && sample.log_z >= 0 ? '+' : '';
+      const vOk = typeof sample.v_los_kms === 'number' && Number.isFinite(sample.v_los_kms);
+      const vSign = vOk && sample.v_los_kms > 0 ? '+' : '';
+      const vFmt = vOk ? `${vSign}${Math.round(sample.v_los_kms)}` : '\u2014';
       const cloudTag = sample.ionTag ? ` [${sample.ionTag}]` : '';
       const losPlotRect = isTop ? this.losStateCache?.rect : this.losKinCache?.rect;
 
@@ -10308,7 +10336,7 @@ export class AnalysisView {
         canvasEl,
         sx,
         sy,
-        `s=${sSign}${sFmt} kpc  v=${vSign}${Math.round(sample.v_los_kms)} km/s${cloudTag}\nlog nH=${sample.log_nh.toFixed(2)}  log T=${sample.log_t.toFixed(2)}  log Z=${zSign}${sample.log_z.toFixed(2)}`,
+        `s=${sSign}${sFmt} kpc  v=${vFmt} km/s${cloudTag}\nlog nH=${safeFixed(sample.log_nh, 2)}  log T=${safeFixed(sample.log_t, 2)}  log Z=${zSign}${safeFixed(sample.log_z, 2)}`,
         losPlotRect,
       );
       this.emitLosVelocityHighlight(sample);
@@ -10326,23 +10354,29 @@ export class AnalysisView {
   }
 
   private emitLosVelocityHighlight(sample: LosProfileSample): void {
+    const safeNum = (v: unknown, digits: number, fallback = 0): number =>
+      typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
     const { sMin, sMax } = this.getLosPathBounds();
-    const tNorm = Math.max(0, Math.min(1, (sample.s_kpc - sMin) / Math.max(1e-9, sMax - sMin)));
+    const sVal = typeof sample.s_kpc === 'number' && Number.isFinite(sample.s_kpc) ? sample.s_kpc : 0;
+    const rawT = (sVal - sMin) / Math.max(1e-9, sMax - sMin);
+    const tNorm = Number.isFinite(rawT) ? Math.max(0, Math.min(1, rawT)) : 0;
     const velWindow = this.lastUpdate?.state.spectraControls.velWindow ?? 500;
-    const vRounded = Number(sample.v_los_kms.toFixed(2));
-    const sig = `${sample.s_kpc.toFixed(2)}|${vRounded.toFixed(1)}|${tNorm.toFixed(3)}|${velWindow}`;
+    const vRounded = safeNum(sample.v_los_kms, 2);
+    const sig = `${safeFixed(sample.s_kpc, 2)}|${safeFixed(vRounded, 1)}|${safeFixed(tNorm, 3)}|${velWindow}`;
     if (sig === this.lastLosHighlightSig) return;
     this.lastLosHighlightSig = sig;
 
     const detail: LosVelocityHighlightDetail = {
       active: true,
       v_kms: vRounded,
-      s_kpc: Number(sample.s_kpc.toFixed(3)),
-      t: Number(tNorm.toFixed(4)),
-      ion: sample.ionTag ?? `LOS s=${sample.s_kpc >= 0 ? '+' : ''}${sample.s_kpc.toFixed(1)} kpc`,
-      log_nh: Number(sample.log_nh.toFixed(3)),
-      log_t: Number(sample.log_t.toFixed(3)),
-      log_z: Number(sample.log_z.toFixed(3)),
+      s_kpc: safeNum(sample.s_kpc, 3),
+      t: safeNum(tNorm, 4),
+      ion:
+        sample.ionTag ??
+        `LOS s=${typeof sample.s_kpc === 'number' && Number.isFinite(sample.s_kpc) ? `${sample.s_kpc >= 0 ? '+' : ''}${sample.s_kpc.toFixed(1)}` : '\u2014'} kpc`,
+      log_nh: safeNum(sample.log_nh, 3),
+      log_t: safeNum(sample.log_t, 3),
+      log_z: safeNum(sample.log_z, 3),
     };
 
     this.callbacks.onHighlightVelocity?.(detail);

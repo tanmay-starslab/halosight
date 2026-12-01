@@ -682,6 +682,7 @@ pub fn halo_potential_abs_kms2(
 #[derive(Clone, Copy)]
 struct PrecomputedHaloPotential {
     inv_r200: f64,
+    r_soft: f64,
     c: f64,
     nfw_prefactor: f64,
     a_star: f64,
@@ -691,16 +692,18 @@ struct PrecomputedHaloPotential {
 impl PrecomputedHaloPotential {
     #[inline]
     fn new(m200c_msun: f64, rvir_kpc: f64, c200: f64, m_star_msun: f64) -> Self {
-        let r200 = rvir_kpc.max(20.0);
-        let c = c200.clamp(2.5, 25.0);
+        let r200 = rvir_kpc.max(0.1);
+        let r_soft = (0.002 * r200).clamp(1.0e-3, 0.25);
+        let c = c200.clamp(1.5, 30.0);
         let f_c = (1.0 + c).ln() - c / (1.0 + c);
         let nfw_prefactor =
-            G_KPC_KMS2_PER_MSUN * m200c_msun.max(1.0e8) / (r200 * f_c.max(1.0e-6));
-        // Compact stellar Hernquist potential with scale radius a_star ~ 0.015 R_vir (~2.5-3.5 kpc)
-        let a_star = (0.015 * r200).clamp(0.8, 5.0);
+            G_KPC_KMS2_PER_MSUN * m200c_msun.max(1.0e6) / (r200 * f_c.max(1.0e-6));
+        // Compact stellar Hernquist potential with scale radius a_star ~ 0.015 R_vir (~2.5-3.5 kpc for MW)
+        let a_star = (0.015 * r200).clamp(0.01, 5.0);
         let star_prefactor = G_KPC_KMS2_PER_MSUN * m_star_msun.max(0.0);
         Self {
             inv_r200: 1.0 / r200,
+            r_soft,
             c,
             nfw_prefactor,
             a_star,
@@ -710,7 +713,7 @@ impl PrecomputedHaloPotential {
 
     #[inline]
     fn potential_abs_kms2(&self, r_kpc: f64) -> f64 {
-        let r = r_kpc.max(0.25);
+        let r = r_kpc.max(self.r_soft);
         let x = (r * self.inv_r200).max(1.0e-4);
         let phi_nfw = self.nfw_prefactor * ((1.0 + self.c * x).ln() / x);
         let phi_star = self.star_prefactor / (r + self.a_star);
@@ -794,16 +797,16 @@ struct ResolvedGalaxyMeta {
 fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> ResolvedGalaxyMeta {
     let center = snap.effective_center_kpc();
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(snap.meta.lhat);
-    let rvir_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 15.0 {
+    let rvir_kpc = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc >= 0.1 {
         snap.meta.rvir_kpc
     } else {
         160.0
     };
-    let z = snap.meta.redshift.clamp(0.0, 12.0);
+    let z = snap.meta.redshift.clamp(0.0, 20.0);
     let m200c_msun = req
         .m200c_override_msun
-        .filter(|m| m.is_finite() && *m > 1.0e8)
-        .unwrap_or_else(|| infer_m200c_from_rvir(rvir_kpc, z).max(1.0e10));
+        .filter(|m| m.is_finite() && *m >= 1.0e6)
+        .unwrap_or_else(|| infer_m200c_from_rvir(rvir_kpc, z).max(1.0e6));
     let c200 = nfw_concentration_c200(m200c_msun, z);
 
     // Sum SFR from explicit cell SFR column or estimate from dense star-forming gas (n_H > 0.1 cm^-3)
@@ -822,18 +825,18 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
         let r2 = dx * dx + dy * dy + dz * dz;
         let r = r2.sqrt();
         let m = (snap.mass_msun[i] as f64).max(0.0);
-        let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-3, 10.0);
+        let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(1.0e-5, 10.0);
         let nh = (snap.nh_cm3[i] as f64).max(0.0);
         let t = (snap.temp_k[i] as f64).max(10.0);
 
-        if r < 15.0 && t < 3.0e4 && nh > 1.0e-2 {
+        if r < 15.0_f64.min(rvir_kpc) && t < 3.0e4 && nh > 1.0e-2 {
             ism_mass += m;
             ism_z_mass += m * z_zsun;
         }
 
         let cell_sfr = if has_sfr {
             (snap.sfr_msun_yr[i] as f64).max(0.0)
-        } else if nh > 0.10 && t < 3.0e4 && r < 20.0 {
+        } else if nh > 0.10 && t < 3.0e4 && r < 20.0_f64.min(rvir_kpc) {
             // Kennicutt-Schmidt free-fall proxy: SFR ~ eps_ff * m_gas / t_ff, eps_ff ~ 0.015
             let t_ff_yr = 5.15e7 / nh.sqrt();
             0.015 * m / t_ff_yr
@@ -849,49 +852,56 @@ fn resolve_galaxy_meta(snap: &GasSnapshot, req: &OutflowAnalysisRequest) -> Reso
         }
     }
 
-    let sfr_msun_yr = req
-        .sfr_override_msun_yr
-        .filter(|v| v.is_finite() && *v > 1.0e-5)
-        .unwrap_or(if sfr_sum > 1.0e-4 { sfr_sum } else { 5.0 });
-
-    let r_sf_kpc = if sf_weight > 0.0 {
-        (sf_r_sq_weighted / sf_weight).sqrt().clamp(0.8, 12.0)
-    } else {
-        (0.025 * rvir_kpc).clamp(1.0, 6.0)
-    };
-    let sigma_sfr_msun_yr_kpc2 = (sfr_msun_yr / (PI * r_sf_kpc * r_sf_kpc)).clamp(1.0e-4, 500.0);
-
     let m_star_msun = req
         .m_star_override_msun
-        .filter(|v| v.is_finite() && *v > 1.0e6)
+        .filter(|v| v.is_finite() && *v > 1.0e2)
         .unwrap_or_else(|| {
             if let Some(stars) = &snap.stars {
                 if !stars.mass_msun.is_empty() {
                     let s: f64 = stars.mass_msun.iter().map(|&m| (m as f64).max(0.0)).sum();
-                    if s > 1.0e6 {
+                    if s > 1.0e2 {
                         return s;
                     }
                 }
             }
-            // Moster+13 SHMR fallback from M200c
+            // Moster+13 SHMR fallback from M200c, bounded below cosmic baryon fraction (<= 0.2 M200c)
             let x = m200c_msun / 1.15e12;
             let f_shmr = 0.0351 / (x.powf(-1.376) + x.powf(0.608));
-            (2.0 * f_shmr * m200c_msun).clamp(1.0e7, 5.0e11)
+            let m_star_cap = (0.2 * m200c_msun).min(5.0e11);
+            let m_star_floor = (1.0e-4 * m200c_msun).clamp(1.0e2, 1.0e7).min(m_star_cap);
+            (2.0 * f_shmr * m200c_msun).clamp(m_star_floor, m_star_cap)
         });
 
+    let sfr_fallback = (1.0e-10 * m_star_msun).clamp(1.0e-6, 5.0);
+    let sfr_msun_yr = req
+        .sfr_override_msun_yr
+        .filter(|v| v.is_finite() && *v > 1.0e-6)
+        .unwrap_or(if sfr_sum > 1.0e-6 { sfr_sum } else { sfr_fallback });
+
+    let r_sf_min = (0.01 * rvir_kpc).clamp(0.02, 0.8);
+    let r_sf_max = (0.15 * rvir_kpc).clamp(0.1, 12.0);
+    let r_sf_kpc = if sf_weight > 0.0 {
+        (sf_r_sq_weighted / sf_weight).sqrt().clamp(r_sf_min, r_sf_max)
+    } else {
+        (0.025 * rvir_kpc).clamp(r_sf_min, 6.0_f64.min(r_sf_max))
+    };
+    let sigma_sfr_msun_yr_kpc2 = (sfr_msun_yr / (PI * r_sf_kpc * r_sf_kpc)).clamp(1.0e-6, 500.0);
+
     let z_ism_zsun = if ism_mass > 0.0 {
-        (ism_z_mass / ism_mass).clamp(0.05, 4.0)
+        (ism_z_mass / ism_mass).clamp(1.0e-5, 10.0)
     } else {
         // Mass-metallicity relation fallback
         let log_m = m_star_msun.log10();
-        10.0_f64.powf((0.30 * (log_m - 10.0)).clamp(-1.0, 0.45))
+        10.0_f64.powf((0.30 * (log_m - 10.0)).clamp(-3.0, 0.45))
     };
 
     // Characteristic circular velocity at r ~ 2 R_sf (or 0.15 R_vir)
-    let r_vc = (2.0 * r_sf_kpc).clamp(3.0, (0.15 * rvir_kpc).max(3.0));
+    let r_vc_max = (0.15 * rvir_kpc).max(0.05);
+    let r_vc_min = (0.02 * rvir_kpc).clamp(0.02, 3.0).min(r_vc_max);
+    let r_vc = (2.0 * r_sf_kpc).clamp(r_vc_min, r_vc_max);
     let m_dm_enc = m200c_msun * nfw_enclosed_fraction(r_vc, rvir_kpc, c200);
     let m_enc = m_dm_enc + 0.85 * m_star_msun;
-    let v_circ_kms = (G_KPC_KMS2_PER_MSUN * m_enc / r_vc).sqrt().clamp(30.0, 600.0);
+    let v_circ_kms = (G_KPC_KMS2_PER_MSUN * m_enc / r_vc).sqrt().clamp(1.0, 600.0);
 
     ResolvedGalaxyMeta {
         sfr_msun_yr,
@@ -993,17 +1003,19 @@ pub fn compute_loading_profiles(
         .n_radial_bins
         .unwrap_or(DEFAULT_RADIAL_BINS)
         .clamp(6, 48);
+    let default_rmin = (0.02 * meta.rvir_kpc).clamp(0.05, DEFAULT_R_MIN_KPC);
     let r_min = req
         .r_min_kpc
         .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_R_MIN_KPC)
-        .clamp(0.2, 50.0);
-    let default_rmax = (0.45 * meta.rvir_kpc).clamp(20.0, 100.0);
+        .unwrap_or(default_rmin)
+        .clamp(0.02, 50.0);
+    let default_rmax = (0.45 * meta.rvir_kpc).clamp(0.2, 100.0);
+    let min_span = (0.05 * meta.rvir_kpc).clamp(0.05, 2.0);
     let r_max = req
         .r_max_kpc
         .filter(|v| v.is_finite())
         .unwrap_or(default_rmax)
-        .max(r_min + 2.0)
+        .max(r_min + min_span)
         .min(300.0);
     let dr = (r_max - r_min) / (n_bins as f64);
 
@@ -1057,7 +1069,7 @@ pub fn compute_loading_profiles(
                     }
                     let temp = (snap.temp_k[i] as f64).max(10.0);
                     let z_frac =
-                        (snap.metallicity_zsun[i] as f64).clamp(1.0e-4, 10.0) * Z_SOLAR_MASS_FRAC;
+                        (snap.metallicity_zsun[i] as f64).clamp(1.0e-5, 10.0) * Z_SOLAR_MASS_FRAC;
                     let phase3 = ThermalPhase3::classify(temp);
                     let phase4 = ThermalPhase4::classify(temp);
 
@@ -1146,7 +1158,7 @@ pub fn compute_loading_profiles(
 
     let sfr = meta.sfr_msun_yr.max(1.0e-6);
     let edot_sn = EPSILON_SN_ERG_S_PER_MSUN_YR * sfr;
-    let z_ism_frac = (meta.z_ism_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-5);
+    let z_ism_frac = (meta.z_ism_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-5 * Z_SOLAR_MASS_FRAC);
     let mdot_z_ism_norm = z_ism_frac * sfr;
     let mdot_z_yield_norm = METAL_YIELD_YZ * sfr;
     let pdot_sn = P_STAR_OVER_M_STAR_KMS * sfr;
@@ -1339,17 +1351,19 @@ pub fn compute_bernoulli_diagnostics(
     let t0 = Instant::now();
     let meta = resolve_galaxy_meta(snap, req);
     let map_size = req.map_size.unwrap_or(DEFAULT_MAP_SIZE).clamp(32, 128);
+    let default_rmin = (0.02 * meta.rvir_kpc).clamp(0.05, DEFAULT_R_MIN_KPC);
     let r_min = req
         .r_min_kpc
         .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_R_MIN_KPC)
-        .clamp(0.2, 50.0);
-    let default_rmax = (0.45 * meta.rvir_kpc).clamp(20.0, 100.0);
+        .unwrap_or(default_rmin)
+        .clamp(0.02, 50.0);
+    let default_rmax = (0.45 * meta.rvir_kpc).clamp(0.2, 100.0);
+    let min_span = (0.05 * meta.rvir_kpc).clamp(0.05, 2.0);
     let r_max = req
         .r_max_kpc
         .filter(|v| v.is_finite())
         .unwrap_or(default_rmax)
-        .max(r_min + 2.0)
+        .max(r_min + min_span)
         .min(300.0);
     let half_extent = r_max;
     let v_cut = req
@@ -1873,8 +1887,9 @@ pub fn synthesize_down_the_barrel(
     let include_em = req.include_pcygni_emission.unwrap_or(true);
     let r_max = req
         .r_max_kpc
-        .unwrap_or((0.45 * meta.rvir_kpc).clamp(25.0, 80.0))
-        .clamp(12.0, 200.0);
+        .filter(|v| v.is_finite())
+        .unwrap_or((0.45 * meta.rvir_kpc).clamp(0.2, 80.0))
+        .clamp(0.2, 200.0);
 
     // Observer unit vector n_obs = sin(i) * x_hat + cos(i) * l_hat
     let sin_i = inc_rad.sin();
@@ -1894,8 +1909,8 @@ pub fn synthesize_down_the_barrel(
     let e2 = meta.y_hat;
 
     // Generate deterministic golden-spiral aperture of continuum starlight origins
-    // across the central star-forming disk (radius R_sf ~ 2.8 kpc)
-    let r_ap_kpc = (0.020 * meta.rvir_kpc).clamp(1.5, 4.0);
+    // across the central star-forming disk (radius R_sf ~ 0.02 R_vir)
+    let r_ap_kpc = (0.020 * meta.rvir_kpc).clamp(0.02, 4.0);
     let mut ray_origins = Vec::with_capacity(num_rays);
     let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
     for k in 0..num_rays {
@@ -4006,5 +4021,103 @@ mod tests {
         let decoded: BernoulliDiagnosticsResult =
             serde_json::from_str(&json).expect("round-trip deserialize BernoulliDiagnosticsResult");
         assert_eq!(decoded.map_vr_kms.len(), bern.map_vr_kms.len());
+    }
+
+    #[test]
+    fn resolve_galaxy_meta_preserves_dwarf_highz_and_primordial_metallicity() {
+        // 1. 10^8 M_sun dwarf at z = 0 (R_200c = 9.82 kpc <= 15 kpc) with primordial Z = 1e-5 Z_sun
+        let mut dwarf = build_uniform_foreground_slab(0.5, 1.0e4, 1.0e-5, 50.0, 2.0, 1.0, 1.0, 4, 2, 0.5);
+        dwarf.meta.rvir_kpc = 9.82;
+        dwarf.meta.redshift = 0.0;
+        let meta_dwarf = resolve_galaxy_meta(&dwarf, &OutflowAnalysisRequest::default());
+        assert!(
+            (meta_dwarf.rvir_kpc - 9.82).abs() < 1e-9,
+            "dwarf rvir_kpc should not be replaced by 160 kpc, got {}",
+            meta_dwarf.rvir_kpc
+        );
+        assert!(
+            meta_dwarf.m200c_msun < 5.0e8,
+            "dwarf m200c_msun should stay ~1e8 M_sun, got {:.3e}",
+            meta_dwarf.m200c_msun
+        );
+        assert!(
+            (meta_dwarf.z_ism_zsun - 1.0e-5).abs() < 1.0e-7,
+            "primordial ISM metallicity should stay 1e-5 Z_sun, got {:.3e}",
+            meta_dwarf.z_ism_zsun
+        );
+
+        // 2. Explicit m200c_override_msun = 1e8 must be accepted without 1e10 floor
+        let req_override = OutflowAnalysisRequest {
+            m200c_override_msun: Some(1.0e8),
+            ..Default::default()
+        };
+        let meta_override = resolve_galaxy_meta(&dwarf, &req_override);
+        assert!(
+            (meta_override.m200c_msun - 1.0e8).abs() < 1.0,
+            "explicit m200c_override_msun=1e8 was rejected: got {:.3e}",
+            meta_override.m200c_msun
+        );
+
+        // 3. 10^10 M_sun halo at z = 15 (R_200c = 4.19 kpc <= 15 kpc)
+        let mut highz = build_uniform_foreground_slab(0.5, 1.0e4, 1.0e-5, 80.0, 1.5, 1.0, 1.0, 4, 2, 0.5);
+        highz.meta.rvir_kpc = 4.19;
+        highz.meta.redshift = 15.0;
+        let meta_z15 = resolve_galaxy_meta(&highz, &OutflowAnalysisRequest::default());
+        assert!(
+            (meta_z15.rvir_kpc - 4.19).abs() < 1e-9,
+            "z=15 halo rvir_kpc should be preserved, got {}",
+            meta_z15.rvir_kpc
+        );
+        assert!(
+            meta_z15.m200c_msun > 5.0e9 && meta_z15.m200c_msun < 2.0e10,
+            "z=15 R_vir=4.19 kpc halo should infer ~1e10 M_sun, got {:.3e}",
+            meta_z15.m200c_msun
+        );
+
+        // 4. Downstream analysis radii must scale to 0.45 * rvir for dwarf halos (not floor at 20/25 kpc)
+        let expected_rmax = 0.45 * dwarf.meta.rvir_kpc;
+        let loading_dwarf = compute_loading_profiles(&dwarf, &OutflowAnalysisRequest::default());
+        assert!(
+            (loading_dwarf.r_max_kpc - expected_rmax).abs() < 1e-6,
+            "dwarf loading r_max_kpc should scale to 0.45*rvir ({expected_rmax:.3}), got {:.3}",
+            loading_dwarf.r_max_kpc
+        );
+        assert!(loading_dwarf.r_min_kpc < loading_dwarf.r_max_kpc);
+        let bern_dwarf = compute_bernoulli_diagnostics(&dwarf, &OutflowAnalysisRequest::default());
+        assert!(
+            (bern_dwarf.half_extent_kpc - expected_rmax).abs() < 1e-6,
+            "dwarf bernoulli half_extent_kpc should scale to 0.45*rvir ({expected_rmax:.3}), got {:.3}",
+            bern_dwarf.half_extent_kpc
+        );
+        let dtb_dwarf = synthesize_down_the_barrel(&dwarf, &OutflowAnalysisRequest::default());
+        assert!(
+            !dtb_dwarf.flux_total.is_empty() && dtb_dwarf.flux_total.iter().all(|v| v.is_finite())
+        );
+
+        // 5. 10^6 M_sun minihalo without stars or SF gas must keep M_star << M_200c and low SFR/v_circ
+        let mut minihalo = build_uniform_foreground_slab(1.0e-3, 1.0e5, 1.0e-5, 20.0, 0.5, 0.5, 0.5, 4, 2, 0.2);
+        minihalo.meta.rvir_kpc = 2.1;
+        minihalo.meta.redshift = 0.0;
+        let req_mini = OutflowAnalysisRequest {
+            m200c_override_msun: Some(1.0e6),
+            ..Default::default()
+        };
+        let meta_mini = resolve_galaxy_meta(&minihalo, &req_mini);
+        assert!(
+            meta_mini.m_star_msun < 0.2 * meta_mini.m200c_msun,
+            "minihalo m_star ({:.3e}) must stay below 0.2 * m200c ({:.3e})",
+            meta_mini.m_star_msun,
+            meta_mini.m200c_msun
+        );
+        assert!(
+            meta_mini.sfr_msun_yr < 1.0e-2,
+            "minihalo fallback SFR should not default to 5.0 M_sun/yr, got {:.3e}",
+            meta_mini.sfr_msun_yr
+        );
+        assert!(
+            meta_mini.v_circ_kms < 15.0,
+            "minihalo v_circ_kms should be physical (< 15 km/s), got {:.2}",
+            meta_mini.v_circ_kms
+        );
     }
 }

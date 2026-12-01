@@ -92,6 +92,8 @@ pub enum CloudySedKind {
     AgnPowerLaw,
     /// Single-temperature stellar Blackbody continuum.
     Blackbody,
+    /// Pure Collisional Ionization Equilibrium (no incident photoionizing radiation).
+    Cie,
 }
 
 impl CloudySedKind {
@@ -101,6 +103,7 @@ impl CloudySedKind {
             Self::Fg20 => "FG20 UVB (Faucher-Giguere 2020)",
             Self::AgnPowerLaw => "AGN Power-Law Continuum",
             Self::Blackbody => "Stellar Blackbody",
+            Self::Cie => "CIE (Collisional Ionization Equilibrium)",
         }
     }
 
@@ -110,6 +113,7 @@ impl CloudySedKind {
             Self::Fg20 => "fg20",
             Self::AgnPowerLaw => "agn_power_law",
             Self::Blackbody => "blackbody",
+            Self::Cie => "cie",
         }
     }
 }
@@ -529,9 +533,18 @@ pub fn generate_cloudy_in_deck(req: &CloudyToolkitRequest, log_u_effective: f64)
             lines.push(format!("blackbody {bb_t:.0} K"));
             lines.push(format!("ionization parameter {log_u_eff:.2}"));
         }
+        CloudySedKind::Cie => {
+            let cie_t = finite_clamp(
+                req.constant_temperature_log.unwrap_or(req.log_t_eval),
+                T_MIN,
+                T_MAX,
+                5.5,
+            );
+            lines.push(format!("coronal {cie_t:.3} log"));
+        }
     }
 
-    if req.include_cmb {
+    if req.include_cmb && req.sed != CloudySedKind::Cie {
         lines.push(format!("CMB redshift {z:.3}"));
     }
 
@@ -546,9 +559,11 @@ pub fn generate_cloudy_in_deck(req: &CloudyToolkitRequest, log_u_effective: f64)
     if req.grains {
         lines.push("grains ISM".to_string());
     }
-    if let Some(const_log_t) = req.constant_temperature_log {
-        let clamped_t = finite_clamp(const_log_t, T_MIN, T_MAX, 4.3);
-        lines.push(format!("constant temperature {clamped_t:.3} log"));
+    if req.sed != CloudySedKind::Cie {
+        if let Some(const_log_t) = req.constant_temperature_log {
+            let clamped_t = finite_clamp(const_log_t, T_MIN, T_MAX, 4.3);
+            lines.push(format!("constant temperature {clamped_t:.3} log"));
+        }
     }
 
     lines.push(String::new());
@@ -653,21 +668,34 @@ fn evaluate_studio_ions(
                     _ => 0.0,
                 }
             }
-            CloudySedKind::Hm12 | CloudySedKind::Fg20 => 0.0,
+            CloudySedKind::Hm12 | CloudySedKind::Fg20 | CloudySedKind::Cie => 0.0,
         };
 
         // Optional cosmic rays mildly boost low-temperature ionization of H I.
-        let cr_shift = if req.cosmic_rays && matches!(ion, IonId::HI) && log_t_clamped < 4.3 {
+        let cr_shift = if req.cosmic_rays
+            && req.sed != CloudySedKind::Cie
+            && matches!(ion, IonId::HI)
+            && log_t_clamped < 4.3
+        {
             -0.08 * pie_weight
         } else {
             0.0
         };
 
-        let nh_query = 10.0_f64.powf((log_nh_eff + ion_shift + cr_shift).clamp(NH_MIN, NH_MAX));
+        // In pure CIE, evaluate in the high-density collisional limit (U -> 0) so UVB photoionization vanishes.
+        let nh_query = if req.sed == CloudySedKind::Cie {
+            10.0_f64.powf(NH_MAX)
+        } else {
+            10.0_f64.powf((log_nh_eff + ion_shift + cr_shift).clamp(NH_MIN, NH_MAX))
+        };
         let mut f = ion_fraction_cloudy_with_model(ion, nh_query, t_k, z_zsun, z.min(3.0), model);
 
         // Self-shielding boost for H I at high stopping column density (log N_H > 19.5) and cool T.
-        if matches!(ion, IonId::HI) && stop_nh > 19.5 && log_t_clamped < 4.2 {
+        if req.sed != CloudySedKind::Cie
+            && matches!(ion, IonId::HI)
+            && stop_nh > 19.5
+            && log_t_clamped < 4.2
+        {
             let shield = ((stop_nh - 19.5) / 2.0).clamp(0.0, 1.0)
                 * ((4.2 - log_t_clamped) / 0.7).clamp(0.0, 1.0);
             f = (f + shield * (1.0 - f) * 0.65).clamp(0.0, 1.0);
@@ -725,7 +753,9 @@ fn evaluate_cooling_point(
     // 2. Photoionization suppression of the 10^4.2 K H I and 10^5.0 K metal cooling peaks
     //    (Wiersma et al. 2009 Fig. 2): higher U strips bound electrons, lowering line cooling.
     let u_lin = 10.0_f64.powf(log_u_c);
-    let pie_suppression = if log_t_c < 5.8 {
+    let pie_suppression = if req.sed == CloudySedKind::Cie {
+        1.0
+    } else if log_t_c < 5.8 {
         let t_window = (-(log_t_c - 4.45).powi(2) / 0.55).exp();
         1.0 / (1.0 + 3.5 * (u_lin / 1e-2).powf(0.45) * t_window)
     } else {
@@ -744,7 +774,7 @@ fn evaluate_cooling_point(
     let x_e = ((1.0 - f_hi_c).clamp(1.0e-4, 1.0)
         + 0.16 * (1.0 / (1.0 + (-(log_t_c - 4.6) / 0.25).exp())))
     .clamp(1.0e-4, 1.18);
-    let compton_rate = if req.include_cmb {
+    let compton_rate = if req.include_cmb && req.sed != CloudySedKind::Cie {
         // Lambda_C / n_H^2 = 5.65e-36 * (1+z)^4 * x_e * (T - T_CMB) / n_H
         5.65e-36 * (1.0 + z).powi(4) * x_e * (t_k - t_cmb) / n_h.max(1.0e-7)
     } else {
@@ -764,11 +794,16 @@ fn evaluate_cooling_point(
         CloudySedKind::Fg20 => 1.05,
         CloudySedKind::Hm12 => 1.00,
         CloudySedKind::Blackbody => (bb_t / 40_000.0).powf(0.45).clamp(0.4, 2.2),
+        CloudySedKind::Cie => 0.0,
     };
     let alpha_b_scale = (t_k / 1.0e4).powf(-0.75);
     let u_heat_boost = (1.0 + 0.35 * (log_u_c + 3.0).clamp(-2.0, 4.0)).max(0.15);
     let hi_ceiling = (0.05 + 0.95 * (1.0 / (1.0 + ((log_t_c - 5.0) / 0.45).exp()))).clamp(0.02, 1.0);
-    let gamma_pi = 1.6e-24 * sed_e_factor * u_heat_boost * alpha_b_scale * hi_ceiling * x_e;
+    let gamma_pi = if req.sed == CloudySedKind::Cie {
+        0.0
+    } else {
+        1.6e-24 * sed_e_factor * u_heat_boost * alpha_b_scale * hi_ceiling * x_e
+    };
 
     // Optional cosmic-ray heating: Gamma_CR / n_H^2 ~ 3e-27 / n_H
     let gamma_cr = if req.cosmic_rays {
@@ -778,7 +813,7 @@ fn evaluate_cooling_point(
     };
 
     // Optional grain photoelectric heating (Bakes & Tielens 1994)
-    let gamma_grain = if req.grains {
+    let gamma_grain = if req.grains && req.sed != CloudySedKind::Cie {
         z_zsun * 8.0e-25 * (u_lin / 1e-2).powf(0.3).clamp(0.1, 10.0) / (1.0 + (t_k / 5.0e4).powi(2))
     } else {
         0.0
@@ -892,6 +927,7 @@ pub fn run_cloudy_toolkit(req: &CloudyToolkitRequest) -> CloudyToolkitResponse {
 
     let ionization_model = match req.sed {
         CloudySedKind::Fg20 => IonizationModel::Cloudy23Fg20.label().to_string(),
+        CloudySedKind::Cie => "CIE (Collisional Ionization Equilibrium)".to_string(),
         _ => IonizationModel::Cloudy17Fg11.label().to_string(),
     };
 
@@ -1212,5 +1248,33 @@ mod tests {
             .contains("table HM12 redshift 0.250\n"));
         assert!(!resp_default.cloudy_in_deck.contains("factor="));
         assert!(!resp_default.cloudy_in_deck.contains("ionization parameter"));
+    }
+
+    #[test]
+    fn test_cie_sed_emits_coronal_deck_and_zero_photoheating() {
+        let req = CloudyToolkitRequest {
+            sed: CloudySedKind::Cie,
+            log_nh: -4.0,
+            log_t_eval: 5.5,
+            include_cmb: false,
+            cosmic_rays: false,
+            grains: false,
+            ..Default::default()
+        };
+        let resp = run_cloudy_toolkit(&req);
+        assert!(
+            resp.cloudy_in_deck.contains("coronal 5.500 log"),
+            "CIE deck must use CLOUDY coronal equilibrium command:\n{}",
+            resp.cloudy_in_deck
+        );
+        assert!(
+            !resp.cloudy_in_deck.contains("HM12"),
+            "CIE deck must not inject HM12 photoionization:\n{}",
+            resp.cloudy_in_deck
+        );
+        assert!(
+            resp.cooling_curve.iter().all(|pt| pt.gamma_heat <= 1.0e-30),
+            "CIE without CR/CMB must have zero photoheating across the grid"
+        );
     }
 }

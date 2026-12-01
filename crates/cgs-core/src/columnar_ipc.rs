@@ -137,17 +137,82 @@ pub enum ColumnarArray {
     Float64(Vec<f64>),
     Float32(Vec<f32>),
     Int64(Vec<i64>),
-    Utf8(Vec<String>),
+    /// Arrow-native contiguous UTF-8 buffer: `offsets` has length `num_rows + 1` (starting at 0),
+    /// and row `i` is `&data[offsets[i] as usize..offsets[i + 1] as usize]`.
+    Utf8 {
+        offsets: Vec<u32>,
+        data: Vec<u8>,
+    },
 }
 
 impl ColumnarArray {
+    /// Construct an Arrow-native `Utf8` array from an iterator of string slices.
+    pub fn utf8_from_iter<S: AsRef<str>>(iter: impl IntoIterator<Item = S>) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut offsets = Vec::with_capacity(lower.saturating_add(1));
+        let mut data = Vec::with_capacity(lower.saturating_mul(8));
+        offsets.push(0u32);
+        let mut acc = 0u32;
+        for s in iter {
+            let bytes = s.as_ref().as_bytes();
+            acc = acc
+                .checked_add(u32::try_from(bytes.len()).expect("utf8 string exceeds u32"))
+                .expect("utf8 column exceeds 4 GiB");
+            data.extend_from_slice(bytes);
+            offsets.push(acc);
+        }
+        Self::Utf8 { offsets, data }
+    }
+
+    /// Construct an Arrow-native `Utf8` array repeating `val` `count` times without per-row heap allocations.
+    pub fn utf8_repeated(val: &str, count: usize) -> Self {
+        let bytes = val.as_bytes();
+        let step = u32::try_from(bytes.len()).expect("utf8 string exceeds u32");
+        let total_bytes = bytes
+            .len()
+            .checked_mul(count)
+            .expect("utf8 column exceeds addressable memory");
+        assert!(
+            u32::try_from(total_bytes).is_ok(),
+            "utf8 column exceeds 4 GiB"
+        );
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut acc = 0u32;
+        offsets.push(0u32);
+        for _ in 0..count {
+            acc += step;
+            offsets.push(acc);
+        }
+        let mut data = Vec::with_capacity(total_bytes);
+        if !bytes.is_empty() && count > 0 {
+            for _ in 0..count {
+                data.extend_from_slice(bytes);
+            }
+        }
+        Self::Utf8 { offsets, data }
+    }
+
+    /// Borrow row `row_idx` as `&str` if this is a `Utf8` column.
+    #[inline]
+    pub fn utf8_get(&self, row_idx: usize) -> Option<&str> {
+        match self {
+            Self::Utf8 { offsets, data } => {
+                let start = *offsets.get(row_idx)? as usize;
+                let end = *offsets.get(row_idx + 1)? as usize;
+                std::str::from_utf8(data.get(start..end)?).ok()
+            }
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn dtype(&self) -> ColumnarDtype {
         match self {
             Self::Float64(_) => ColumnarDtype::Float64,
             Self::Float32(_) => ColumnarDtype::Float32,
             Self::Int64(_) => ColumnarDtype::Int64,
-            Self::Utf8(_) => ColumnarDtype::Utf8,
+            Self::Utf8 { .. } => ColumnarDtype::Utf8,
         }
     }
 
@@ -157,7 +222,7 @@ impl ColumnarArray {
             Self::Float64(v) => v.len(),
             Self::Float32(v) => v.len(),
             Self::Int64(v) => v.len(),
-            Self::Utf8(v) => v.len(),
+            Self::Utf8 { offsets, .. } => offsets.len().saturating_sub(1),
         }
     }
 
@@ -186,7 +251,7 @@ impl ColumnarArray {
                 }
             }
             Self::Int64(v) => serde_json::json!(v.get(row_idx).copied().unwrap_or(0)),
-            Self::Utf8(v) => serde_json::json!(v.get(row_idx).cloned().unwrap_or_default()),
+            Self::Utf8 { .. } => serde_json::json!(self.utf8_get(row_idx).unwrap_or_default()),
         }
     }
 
@@ -226,7 +291,9 @@ impl ColumnarArray {
                 }
                 (total * v.len()) / sample
             }
-            Self::Utf8(v) => v.iter().map(|s| s.len() + 2).sum(),
+            Self::Utf8 { offsets, data } => {
+                data.len() + offsets.len().saturating_sub(1).saturating_mul(2)
+            }
         }
     }
 }
@@ -340,7 +407,7 @@ impl ColumnarTable {
                         ColumnarArray::Float64(v) => out.extend_from_slice(v),
                         ColumnarArray::Float32(v) => out.extend(v.iter().map(|&x| x as f64)),
                         ColumnarArray::Int64(v) => out.extend(v.iter().map(|&x| x as f64)),
-                        ColumnarArray::Utf8(_) => {}
+                        ColumnarArray::Utf8 { .. } => {}
                     }
                 }
             }
@@ -457,18 +524,137 @@ fn write_ipc_frame(out: &mut Vec<u8>, msg_type: u8, payload: &[u8]) -> Result<()
     Ok(())
 }
 
+fn write_le_slice_f64(out: &mut Vec<u8>, vals: &[f64]) {
+    #[cfg(target_endian = "little")]
+    if !vals.is_empty() {
+        // SAFETY: `f64` has no padding and any initialized slice can be viewed as its raw LE bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+        };
+        out.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_le_slice_f32(out: &mut Vec<u8>, vals: &[f32]) {
+    #[cfg(target_endian = "little")]
+    if !vals.is_empty() {
+        // SAFETY: `f32` has no padding and any initialized slice can be viewed as its raw LE bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+        };
+        out.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_le_slice_i64(out: &mut Vec<u8>, vals: &[i64]) {
+    #[cfg(target_endian = "little")]
+    if !vals.is_empty() {
+        // SAFETY: `i64` has no padding and any initialized slice can be viewed as its raw LE bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+        };
+        out.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_le_slice_u32(out: &mut Vec<u8>, vals: &[u32]) {
+    #[cfg(target_endian = "little")]
+    if !vals.is_empty() {
+        // SAFETY: `u32` has no padding and any initialized slice can be viewed as its raw LE bytes.
+        let raw = unsafe {
+            std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+        };
+        out.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn compute_batch_payload_len(batch: &ColumnarBatch) -> Result<usize, ColumnarIpcError> {
+    let mut len = 16usize; // num_rows (8) + num_cols (4) + pad (4)
+    for col in &batch.columns {
+        let col_bytes = match col {
+            ColumnarArray::Float64(vals) => 8usize
+                .checked_add(vals.len().checked_mul(8).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("f64 column byte length overflow".into())
+                })?)
+                .ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("batch payload length overflow".into())
+                })?,
+            ColumnarArray::Float32(vals) => {
+                let raw = vals.len().checked_mul(4).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("f32 column byte length overflow".into())
+                })?;
+                8usize
+                    .checked_add(raw)
+                    .and_then(|v| v.checked_add(pad8(raw)))
+                    .ok_or_else(|| {
+                        ColumnarIpcError::CorruptFraming("batch payload length overflow".into())
+                    })?
+            }
+            ColumnarArray::Int64(vals) => 8usize
+                .checked_add(vals.len().checked_mul(8).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("i64 column byte length overflow".into())
+                })?)
+                .ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("batch payload length overflow".into())
+                })?,
+            ColumnarArray::Utf8 { offsets, data } => {
+                let _ = u32::try_from(data.len()).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming("Utf8 column exceeds 4 GiB".into())
+                })?;
+                let expected_offsets = batch.num_rows.checked_add(1).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("Utf8 offsets count overflow".into())
+                })?;
+                if offsets.len() != expected_offsets {
+                    return Err(ColumnarIpcError::SchemaMismatch(format!(
+                        "Utf8 offsets length {} != num_rows + 1 ({expected_offsets})",
+                        offsets.len()
+                    )));
+                }
+                let off_bytes = offsets.len().checked_mul(4).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("Utf8 offsets byte length overflow".into())
+                })?;
+                let off_padded = off_bytes.checked_add(pad8(off_bytes)).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("Utf8 offsets padding overflow".into())
+                })?;
+                let data_padded = data.len().checked_add(pad8(data.len())).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("Utf8 data padding overflow".into())
+                })?;
+                8usize
+                    .checked_add(off_padded)
+                    .and_then(|v| v.checked_add(data_padded))
+                    .ok_or_else(|| {
+                        ColumnarIpcError::CorruptFraming("batch payload length overflow".into())
+                    })?
+            }
+        };
+        len = len.checked_add(col_bytes).ok_or_else(|| {
+            ColumnarIpcError::CorruptFraming("batch payload length overflow".into())
+        })?;
+    }
+    Ok(len)
+}
+
 /// Encode a [`ColumnarTable`] into an 8-byte-aligned Arrow-framed `CGSARROW` binary stream.
 pub fn encode_columnar_stream(table: &ColumnarTable) -> Result<Vec<u8>, ColumnarIpcError> {
     table.validate()?;
 
-    let mut out = Vec::with_capacity(256 + table.total_rows() * table.num_cols() * 6);
-    // 16-byte stream header: magic[8] + version[u16] + flags[u16] + reserved[u32]
-    out.extend_from_slice(CGS_ARROW_MAGIC);
-    out.write_u16::<LittleEndian>(CGS_ARROW_VERSION)?;
-    out.write_u16::<LittleEndian>(0)?; // flags
-    out.write_u32::<LittleEndian>(0)?; // reserved
-
-    // 1. Schema IPC frame
+    // 1. Serialize compact Schema payload first so we can compute exact total stream size.
     let mut schema_buf = Vec::with_capacity(256);
     schema_buf.write_u32::<LittleEndian>(table.schema.metadata.len() as u32)?;
     for (k, v) in &table.schema.metadata {
@@ -483,73 +669,89 @@ pub fn encode_columnar_stream(table: &ColumnarTable) -> Result<Vec<u8>, Columnar
         let unit_str = field.unit.as_deref().unwrap_or("");
         write_len_str(&mut schema_buf, unit_str)?;
     }
+
+    let mut batch_payload_lens = Vec::with_capacity(table.batches.len());
+    let mut total_bytes = 16usize // stream header
+        + 8 // schema frame header
+        + (1 + schema_buf.len())
+        + pad8(1 + schema_buf.len())
+        + 8; // EOS sentinel
+    for batch in &table.batches {
+        let payload_len = compute_batch_payload_len(batch)?;
+        let body_len = 1usize.checked_add(payload_len).ok_or_else(|| {
+            ColumnarIpcError::CorruptFraming("IPC message payload exceeds 4 GiB".into())
+        })?;
+        let _ = u32::try_from(body_len).map_err(|_| {
+            ColumnarIpcError::CorruptFraming("IPC message payload exceeds 4 GiB".into())
+        })?;
+        total_bytes = total_bytes
+            .checked_add(8 + body_len + pad8(body_len))
+            .ok_or_else(|| {
+                ColumnarIpcError::CorruptFraming("encoded stream exceeds addressable memory".into())
+            })?;
+        batch_payload_lens.push(payload_len);
+    }
+
+    // Single exact allocation for the entire stream — no intermediate `batch_buf` or `raw_bytes`.
+    let mut out = Vec::with_capacity(total_bytes);
+    // 16-byte stream header: magic[8] + version[u16] + flags[u16] + reserved[u32]
+    out.extend_from_slice(CGS_ARROW_MAGIC);
+    out.write_u16::<LittleEndian>(CGS_ARROW_VERSION)?;
+    out.write_u16::<LittleEndian>(0)?; // flags
+    out.write_u32::<LittleEndian>(0)?; // reserved
+
+    // 1. Schema IPC frame
     write_ipc_frame(&mut out, MSG_TYPE_SCHEMA, &schema_buf)?;
 
-    // 2. RecordBatch IPC frames
-    for batch in &table.batches {
-        let mut batch_buf = Vec::with_capacity(16 + batch.num_rows * table.num_cols() * 6);
-        batch_buf.write_u64::<LittleEndian>(batch.num_rows as u64)?;
-        batch_buf.write_u32::<LittleEndian>(batch.columns.len() as u32)?;
+    // 2. RecordBatch IPC frames streamed directly into `out`
+    for (batch, payload_len) in table.batches.iter().zip(batch_payload_lens) {
+        let body_len = (1 + payload_len) as u32;
+        out.write_u32::<LittleEndian>(ARROW_IPC_CONTINUATION)?;
+        out.write_u32::<LittleEndian>(body_len)?;
+        out.push(MSG_TYPE_RECORD_BATCH);
+
+        out.write_u64::<LittleEndian>(batch.num_rows as u64)?;
+        out.write_u32::<LittleEndian>(batch.columns.len() as u32)?;
         // Pad batch header to 8-byte boundary (12 + 4 = 16 bytes)
-        batch_buf.write_u32::<LittleEndian>(0)?;
+        out.write_u32::<LittleEndian>(0)?;
 
         for col in &batch.columns {
             match col {
                 ColumnarArray::Float64(vals) => {
                     let byte_len = vals.len() * 8;
-                    batch_buf.write_u64::<LittleEndian>(byte_len as u64)?;
-                    for &v in vals {
-                        batch_buf.write_f64::<LittleEndian>(v)?;
-                    }
+                    out.write_u64::<LittleEndian>(byte_len as u64)?;
+                    write_le_slice_f64(&mut out, vals);
                 }
                 ColumnarArray::Float32(vals) => {
                     let byte_len = vals.len() * 4;
-                    batch_buf.write_u64::<LittleEndian>(byte_len as u64)?;
-                    let start = batch_buf.len();
-                    for &v in vals {
-                        batch_buf.write_f32::<LittleEndian>(v)?;
-                    }
-                    let pad = pad8(batch_buf.len() - start);
+                    out.write_u64::<LittleEndian>(byte_len as u64)?;
+                    write_le_slice_f32(&mut out, vals);
+                    let pad = pad8(byte_len);
                     if pad > 0 {
-                        batch_buf.resize(batch_buf.len() + pad, 0u8);
+                        out.resize(out.len() + pad, 0u8);
                     }
                 }
                 ColumnarArray::Int64(vals) => {
                     let byte_len = vals.len() * 8;
-                    batch_buf.write_u64::<LittleEndian>(byte_len as u64)?;
-                    for &v in vals {
-                        batch_buf.write_i64::<LittleEndian>(v)?;
-                    }
+                    out.write_u64::<LittleEndian>(byte_len as u64)?;
+                    write_le_slice_i64(&mut out, vals);
                 }
-                ColumnarArray::Utf8(vals) => {
+                ColumnarArray::Utf8 { offsets, data } => {
                     // Arrow-style offsets buffer ([u32; n+1]) + contiguous UTF-8 data buffer
-                    let total_utf8: usize = vals.iter().map(|s| s.len()).sum();
-                    let _ = u32::try_from(total_utf8).map_err(|_| {
-                        ColumnarIpcError::CorruptFraming("Utf8 column exceeds 4 GiB".into())
-                    })?;
-                    batch_buf.write_u64::<LittleEndian>(total_utf8 as u64)?;
-                    let off_start = batch_buf.len();
-                    let mut acc = 0u32;
-                    batch_buf.write_u32::<LittleEndian>(0)?;
-                    for s in vals {
-                        acc = acc.checked_add(s.len() as u32).ok_or_else(|| {
-                            ColumnarIpcError::CorruptFraming("Utf8 offset overflow".into())
-                        })?;
-                        batch_buf.write_u32::<LittleEndian>(acc)?;
-                    }
-                    let off_pad = pad8(batch_buf.len() - off_start);
+                    out.write_u64::<LittleEndian>(data.len() as u64)?;
+                    write_le_slice_u32(&mut out, offsets);
+                    let off_pad = pad8(offsets.len() * 4);
                     if off_pad > 0 {
-                        batch_buf.resize(batch_buf.len() + off_pad, 0u8);
+                        out.resize(out.len() + off_pad, 0u8);
                     }
-                    let mut raw_bytes = Vec::with_capacity(total_utf8);
-                    for s in vals {
-                        raw_bytes.extend_from_slice(s.as_bytes());
-                    }
-                    write_padded_bytes(&mut batch_buf, &raw_bytes);
+                    write_padded_bytes(&mut out, data);
                 }
             }
         }
-        write_ipc_frame(&mut out, MSG_TYPE_RECORD_BATCH, &batch_buf)?;
+        let frame_pad = pad8(1 + payload_len);
+        if frame_pad > 0 {
+            out.resize(out.len() + frame_pad, 0u8);
+        }
     }
 
     // 3. Standard Arrow IPC end-of-stream marker: continuation (0xFFFF_FFFF) + metadata_len (0)
@@ -701,6 +903,128 @@ fn decode_schema_payload(payload: &[u8]) -> Result<ColumnarSchema, ColumnarIpcEr
     Ok(ColumnarSchema { fields, metadata })
 }
 
+#[inline]
+fn read_u64_le_slice(payload: &[u8], pos: &mut usize, label: &str) -> Result<u64, ColumnarIpcError> {
+    let end = pos
+        .checked_add(8)
+        .ok_or_else(|| ColumnarIpcError::Truncated(format!("offset overflow for {label}")))?;
+    if end > payload.len() {
+        return Err(ColumnarIpcError::Truncated(format!("missing {label}")));
+    }
+    let v = u64::from_le_bytes(payload[*pos..end].try_into().unwrap());
+    *pos = end;
+    Ok(v)
+}
+
+#[inline]
+fn read_u32_le_slice(payload: &[u8], pos: &mut usize, label: &str) -> Result<u32, ColumnarIpcError> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| ColumnarIpcError::Truncated(format!("offset overflow for {label}")))?;
+    if end > payload.len() {
+        return Err(ColumnarIpcError::Truncated(format!("missing {label}")));
+    }
+    let v = u32::from_le_bytes(payload[*pos..end].try_into().unwrap());
+    *pos = end;
+    Ok(v)
+}
+
+fn bulk_decode_f64_le(raw: &[u8], count: usize) -> Vec<f64> {
+    #[cfg(target_endian = "little")]
+    {
+        let mut vals = vec![0.0f64; count];
+        if count > 0 {
+            // SAFETY: `vals` has `count` initialized `f64` slots (`count * 8 == raw.len()`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    vals.as_mut_ptr().cast::<u8>(),
+                    count * 8,
+                );
+            }
+        }
+        vals
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        raw.chunks_exact(8)
+            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect()
+    }
+}
+
+fn bulk_decode_f32_le(raw: &[u8], count: usize) -> Vec<f32> {
+    #[cfg(target_endian = "little")]
+    {
+        let mut vals = vec![0.0f32; count];
+        if count > 0 {
+            // SAFETY: `vals` has `count` initialized `f32` slots (`count * 4 == raw.len()`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    vals.as_mut_ptr().cast::<u8>(),
+                    count * 4,
+                );
+            }
+        }
+        vals
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
+fn bulk_decode_i64_le(raw: &[u8], count: usize) -> Vec<i64> {
+    #[cfg(target_endian = "little")]
+    {
+        let mut vals = vec![0i64; count];
+        if count > 0 {
+            // SAFETY: `vals` has `count` initialized `i64` slots (`count * 8 == raw.len()`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    vals.as_mut_ptr().cast::<u8>(),
+                    count * 8,
+                );
+            }
+        }
+        vals
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        raw.chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect()
+    }
+}
+
+fn bulk_decode_u32_le(raw: &[u8], count: usize) -> Vec<u32> {
+    #[cfg(target_endian = "little")]
+    {
+        let mut vals = vec![0u32; count];
+        if count > 0 {
+            // SAFETY: `vals` has `count` initialized `u32` slots (`count * 4 == raw.len()`).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    vals.as_mut_ptr().cast::<u8>(),
+                    count * 4,
+                );
+            }
+        }
+        vals
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        raw.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
 fn decode_batch_payload(
     payload: &[u8],
     schema: &ColumnarSchema,
@@ -710,10 +1034,10 @@ fn decode_batch_payload(
             "RecordBatch header shorter than 16 bytes".into(),
         ));
     }
-    let mut cur = Cursor::new(payload);
-    let num_rows = cur.read_u64::<LittleEndian>()? as usize;
-    let num_cols = cur.read_u32::<LittleEndian>()? as usize;
-    let _pad = cur.read_u32::<LittleEndian>()?;
+    let mut pos = 0usize;
+    let num_rows = read_u64_le_slice(payload, &mut pos, "RecordBatch num_rows")? as usize;
+    let num_cols = read_u32_le_slice(payload, &mut pos, "RecordBatch num_cols")? as usize;
+    let _pad = read_u32_le_slice(payload, &mut pos, "RecordBatch pad")?;
 
     if num_rows > MAX_ROWS_PER_BATCH {
         return Err(ColumnarIpcError::CorruptFraming(format!(
@@ -731,10 +1055,7 @@ fn decode_batch_payload(
     for field in &schema.fields {
         match field.dtype {
             ColumnarDtype::Float64 => {
-                let byte_len = cur
-                    .read_u64::<LittleEndian>()
-                    .map_err(|_| ColumnarIpcError::Truncated("missing f64 buffer length".into()))?
-                    as usize;
+                let byte_len = read_u64_le_slice(payload, &mut pos, "f64 buffer length")? as usize;
                 let expected = num_rows.checked_mul(8).ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming("f64 byte length overflow".into())
                 })?;
@@ -744,24 +1065,21 @@ fn decode_batch_payload(
                         field.name
                     )));
                 }
-                let pos = cur.position() as usize;
-                if pos + byte_len > payload.len() {
+                let end = pos.checked_add(byte_len).ok_or_else(|| {
+                    ColumnarIpcError::Truncated(format!("column '{}' f64 buffer truncated", field.name))
+                })?;
+                if end > payload.len() {
                     return Err(ColumnarIpcError::Truncated(format!(
                         "column '{}' f64 buffer truncated",
                         field.name
                     )));
                 }
-                let mut vals = Vec::with_capacity(num_rows);
-                for _ in 0..num_rows {
-                    vals.push(cur.read_f64::<LittleEndian>()?);
-                }
+                let vals = bulk_decode_f64_le(&payload[pos..end], num_rows);
+                pos = end;
                 columns.push(ColumnarArray::Float64(vals));
             }
             ColumnarDtype::Float32 => {
-                let byte_len = cur
-                    .read_u64::<LittleEndian>()
-                    .map_err(|_| ColumnarIpcError::Truncated("missing f32 buffer length".into()))?
-                    as usize;
+                let byte_len = read_u64_le_slice(payload, &mut pos, "f32 buffer length")? as usize;
                 let expected = num_rows.checked_mul(4).ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming("f32 byte length overflow".into())
                 })?;
@@ -772,25 +1090,21 @@ fn decode_batch_payload(
                     )));
                 }
                 let padded = byte_len + pad8(byte_len);
-                let pos = cur.position() as usize;
-                if pos + padded > payload.len() {
+                let end_padded = pos.checked_add(padded).ok_or_else(|| {
+                    ColumnarIpcError::Truncated(format!("column '{}' f32 buffer truncated", field.name))
+                })?;
+                if end_padded > payload.len() {
                     return Err(ColumnarIpcError::Truncated(format!(
                         "column '{}' f32 buffer truncated",
                         field.name
                     )));
                 }
-                let mut vals = Vec::with_capacity(num_rows);
-                for _ in 0..num_rows {
-                    vals.push(cur.read_f32::<LittleEndian>()?);
-                }
-                cur.set_position((pos + padded) as u64);
+                let vals = bulk_decode_f32_le(&payload[pos..pos + byte_len], num_rows);
+                pos = end_padded;
                 columns.push(ColumnarArray::Float32(vals));
             }
             ColumnarDtype::Int64 => {
-                let byte_len = cur
-                    .read_u64::<LittleEndian>()
-                    .map_err(|_| ColumnarIpcError::Truncated("missing i64 buffer length".into()))?
-                    as usize;
+                let byte_len = read_u64_le_slice(payload, &mut pos, "i64 buffer length")? as usize;
                 let expected = num_rows.checked_mul(8).ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming("i64 byte length overflow".into())
                 })?;
@@ -800,23 +1114,21 @@ fn decode_batch_payload(
                         field.name
                     )));
                 }
-                let pos = cur.position() as usize;
-                if pos + byte_len > payload.len() {
+                let end = pos.checked_add(byte_len).ok_or_else(|| {
+                    ColumnarIpcError::Truncated(format!("column '{}' i64 buffer truncated", field.name))
+                })?;
+                if end > payload.len() {
                     return Err(ColumnarIpcError::Truncated(format!(
                         "column '{}' i64 buffer truncated",
                         field.name
                     )));
                 }
-                let mut vals = Vec::with_capacity(num_rows);
-                for _ in 0..num_rows {
-                    vals.push(cur.read_i64::<LittleEndian>()?);
-                }
+                let vals = bulk_decode_i64_le(&payload[pos..end], num_rows);
+                pos = end;
                 columns.push(ColumnarArray::Int64(vals));
             }
             ColumnarDtype::Utf8 => {
-                let total_utf8_u64 = cur
-                    .read_u64::<LittleEndian>()
-                    .map_err(|_| ColumnarIpcError::Truncated("missing utf8 byte length".into()))?;
+                let total_utf8_u64 = read_u64_le_slice(payload, &mut pos, "utf8 byte length")?;
                 let total_utf8 = usize::try_from(total_utf8_u64).map_err(|_| {
                     ColumnarIpcError::CorruptFraming(format!(
                         "column '{}' utf8 byte length exceeds platform usize",
@@ -835,8 +1147,7 @@ fn decode_batch_payload(
                         field.name
                     ))
                 })?;
-                let off_pos = cur.position() as usize;
-                let off_end = off_pos.checked_add(off_padded).ok_or_else(|| {
+                let off_end = pos.checked_add(off_padded).ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming(format!(
                         "column '{}' utf8 offsets end offset overflow",
                         field.name
@@ -848,13 +1159,10 @@ fn decode_batch_payload(
                         field.name
                     )));
                 }
-                let mut offsets = Vec::with_capacity(n_offsets);
-                for _ in 0..n_offsets {
-                    offsets.push(cur.read_u32::<LittleEndian>()? as usize);
-                }
-                cur.set_position(off_end as u64);
+                let offsets = bulk_decode_u32_le(&payload[pos..pos + off_bytes], n_offsets);
+                pos = off_end;
 
-                let data_pos = cur.position() as usize;
+                let data_pos = pos;
                 let data_padded = total_utf8.checked_add(pad8(total_utf8)).ok_or_else(|| {
                     ColumnarIpcError::CorruptFraming(format!(
                         "column '{}' utf8 padded data length overflow",
@@ -880,29 +1188,58 @@ fn decode_batch_payload(
                     ))
                 })?;
                 let data_slice = &payload[data_pos..data_end];
-                cur.set_position(data_end_padded as u64);
+                pos = data_end_padded;
 
-                let mut vals = Vec::with_capacity(num_rows);
+                // Validate offset monotonicity and UTF-8 validity without per-row String allocations.
+                let whole_valid_utf8 = std::str::from_utf8(data_slice).is_ok();
                 for w in offsets.windows(2) {
-                    let start = w[0];
-                    let end = w[1];
+                    let start = w[0] as usize;
+                    let end = w[1] as usize;
                     if start > end || end > total_utf8 {
                         return Err(ColumnarIpcError::CorruptFraming(format!(
                             "column '{}' invalid utf8 offset range [{start}..{end}] (len={total_utf8})",
                             field.name
                         )));
                     }
-                    let s = std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
-                        ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
-                    })?;
-                    vals.push(s.to_string());
+                    if whole_valid_utf8 {
+                        if (start < total_utf8 && (data_slice[start] & 0xC0) == 0x80)
+                            || (end < total_utf8 && (data_slice[end] & 0xC0) == 0x80)
+                        {
+                            return Err(ColumnarIpcError::InvalidUtf8(format!(
+                                "column '{}': offset splits UTF-8 codepoint",
+                                field.name
+                            )));
+                        }
+                    } else {
+                        std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
+                            ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
+                        })?;
+                    }
                 }
-                columns.push(ColumnarArray::Utf8(vals));
+                columns.push(ColumnarArray::Utf8 {
+                    offsets,
+                    data: data_slice.to_vec(),
+                });
             }
         }
     }
 
     Ok(ColumnarBatch { num_rows, columns })
+}
+
+#[inline]
+fn copy_f32_range_or_default(src: &[f32], start: usize, end: usize, default: f32) -> Vec<f32> {
+    let n = end - start;
+    if src.len() >= end {
+        src[start..end].to_vec()
+    } else if start >= src.len() {
+        vec![default; n]
+    } else {
+        let mut out = Vec::with_capacity(n);
+        out.extend_from_slice(&src[start..]);
+        out.resize(n, default);
+        out
+    }
 }
 
 /// Build a [`ColumnarTable`] from an active [`GasSnapshot`], optionally chunked into multiple
@@ -953,77 +1290,134 @@ pub fn columnar_from_gas_snapshot(
     metadata.insert("units".into(), "kpc,km/s,cm^-3,K,Z_sun,Msun,uG".into());
     metadata.insert("producer".into(), "Cosmic Gas Studio CGSARROW v1".into());
 
-    let indices: Vec<usize> = (0..total_gas).step_by(stride).take(cap).collect();
+    let num_gas_out = if cap == 0 || total_gas == 0 {
+        0
+    } else {
+        ((total_gas - 1) / stride + 1).min(cap)
+    };
     let chunk_size = batch_rows.unwrap_or(65_536).max(1);
 
-    let mut batches = Vec::new();
-    for chunk in indices.chunks(chunk_size) {
-        let n = chunk.len();
-        let mut cell_id = Vec::with_capacity(n);
-        let mut x = Vec::with_capacity(n);
-        let mut y = Vec::with_capacity(n);
-        let mut z = Vec::with_capacity(n);
-        let mut vx = Vec::with_capacity(n);
-        let mut vy = Vec::with_capacity(n);
-        let mut vz = Vec::with_capacity(n);
-        let mut density = Vec::with_capacity(n);
-        let mut temperature = Vec::with_capacity(n);
-        let mut metallicity = Vec::with_capacity(n);
-        let mut hsml = Vec::with_capacity(n);
-        let mut mass = Vec::with_capacity(n);
-        let mut x_hi = Vec::with_capacity(n);
-        let mut bx = Vec::with_capacity(if has_bfield { n } else { 0 });
-        let mut by = Vec::with_capacity(if has_bfield { n } else { 0 });
-        let mut bz = Vec::with_capacity(if has_bfield { n } else { 0 });
-        let mut species = Vec::with_capacity(n);
+    let mut batches = Vec::with_capacity(num_gas_out.div_ceil(chunk_size) + usize::from(include_stars));
+    let mut row_start = 0usize;
+    while row_start < num_gas_out {
+        let row_end = (row_start + chunk_size).min(num_gas_out);
+        let n = row_end - row_start;
 
-        for &idx in chunk {
-            cell_id.push(idx as i64);
-            x.push(snap.x_kpc[idx]);
-            y.push(snap.y_kpc[idx]);
-            z.push(snap.z_kpc[idx]);
-            vx.push(snap.vx_kms.get(idx).copied().unwrap_or(0.0));
-            vy.push(snap.vy_kms.get(idx).copied().unwrap_or(0.0));
-            vz.push(snap.vz_kms.get(idx).copied().unwrap_or(0.0));
-            density.push(snap.nh_cm3[idx]);
-            temperature.push(snap.temp_k[idx]);
-            metallicity.push(snap.metallicity_zsun.get(idx).copied().unwrap_or(0.3));
-            hsml.push(snap.hsml_kpc.get(idx).copied().unwrap_or(1.0));
-            mass.push(snap.mass_msun.get(idx).copied().unwrap_or(1e5) as f64);
-            x_hi.push(snap.x_hi.get(idx).copied().unwrap_or(0.0));
+        let cols = if stride == 1 {
+            let cell_id: Vec<i64> = (row_start as i64..row_end as i64).collect();
+            let x = snap.x_kpc[row_start..row_end].to_vec();
+            let y = snap.y_kpc[row_start..row_end].to_vec();
+            let z = snap.z_kpc[row_start..row_end].to_vec();
+            let vx = copy_f32_range_or_default(&snap.vx_kms, row_start, row_end, 0.0);
+            let vy = copy_f32_range_or_default(&snap.vy_kms, row_start, row_end, 0.0);
+            let vz = copy_f32_range_or_default(&snap.vz_kms, row_start, row_end, 0.0);
+            let density = snap.nh_cm3[row_start..row_end].to_vec();
+            let temperature = snap.temp_k[row_start..row_end].to_vec();
+            let metallicity =
+                copy_f32_range_or_default(&snap.metallicity_zsun, row_start, row_end, 0.3);
+            let hsml = copy_f32_range_or_default(&snap.hsml_kpc, row_start, row_end, 1.0);
+            let mass: Vec<f64> = if snap.mass_msun.len() >= row_end {
+                snap.mass_msun[row_start..row_end]
+                    .iter()
+                    .map(|&m| m as f64)
+                    .collect()
+            } else {
+                (row_start..row_end)
+                    .map(|idx| snap.mass_msun.get(idx).copied().unwrap_or(1e5) as f64)
+                    .collect()
+            };
+            let x_hi = copy_f32_range_or_default(&snap.x_hi, row_start, row_end, 0.0);
+            let mut cols = vec![
+                ColumnarArray::Int64(cell_id),
+                ColumnarArray::Float32(x),
+                ColumnarArray::Float32(y),
+                ColumnarArray::Float32(z),
+                ColumnarArray::Float32(vx),
+                ColumnarArray::Float32(vy),
+                ColumnarArray::Float32(vz),
+                ColumnarArray::Float32(density),
+                ColumnarArray::Float32(temperature),
+                ColumnarArray::Float32(metallicity),
+                ColumnarArray::Float32(hsml),
+                ColumnarArray::Float64(mass),
+                ColumnarArray::Float32(x_hi),
+            ];
             if has_bfield {
-                bx.push(snap.bx_ug[idx]);
-                by.push(snap.by_ug[idx]);
-                bz.push(snap.bz_ug[idx]);
+                cols.push(ColumnarArray::Float32(snap.bx_ug[row_start..row_end].to_vec()));
+                cols.push(ColumnarArray::Float32(snap.by_ug[row_start..row_end].to_vec()));
+                cols.push(ColumnarArray::Float32(snap.bz_ug[row_start..row_end].to_vec()));
             }
-            species.push("gas".to_string());
-        }
+            cols.push(ColumnarArray::utf8_repeated("gas", n));
+            cols
+        } else {
+            let mut cell_id = Vec::with_capacity(n);
+            let mut x = Vec::with_capacity(n);
+            let mut y = Vec::with_capacity(n);
+            let mut z = Vec::with_capacity(n);
+            let mut vx = Vec::with_capacity(n);
+            let mut vy = Vec::with_capacity(n);
+            let mut vz = Vec::with_capacity(n);
+            let mut density = Vec::with_capacity(n);
+            let mut temperature = Vec::with_capacity(n);
+            let mut metallicity = Vec::with_capacity(n);
+            let mut hsml = Vec::with_capacity(n);
+            let mut mass = Vec::with_capacity(n);
+            let mut x_hi = Vec::with_capacity(n);
+            let mut bx = Vec::with_capacity(if has_bfield { n } else { 0 });
+            let mut by = Vec::with_capacity(if has_bfield { n } else { 0 });
+            let mut bz = Vec::with_capacity(if has_bfield { n } else { 0 });
 
-        let mut cols = vec![
-            ColumnarArray::Int64(cell_id),
-            ColumnarArray::Float32(x),
-            ColumnarArray::Float32(y),
-            ColumnarArray::Float32(z),
-            ColumnarArray::Float32(vx),
-            ColumnarArray::Float32(vy),
-            ColumnarArray::Float32(vz),
-            ColumnarArray::Float32(density),
-            ColumnarArray::Float32(temperature),
-            ColumnarArray::Float32(metallicity),
-            ColumnarArray::Float32(hsml),
-            ColumnarArray::Float64(mass),
-            ColumnarArray::Float32(x_hi),
-        ];
-        if has_bfield {
-            cols.push(ColumnarArray::Float32(bx));
-            cols.push(ColumnarArray::Float32(by));
-            cols.push(ColumnarArray::Float32(bz));
-        }
-        cols.push(ColumnarArray::Utf8(species));
+            for k in row_start..row_end {
+                let idx = k * stride;
+                cell_id.push(idx as i64);
+                x.push(snap.x_kpc[idx]);
+                y.push(snap.y_kpc[idx]);
+                z.push(snap.z_kpc[idx]);
+                vx.push(snap.vx_kms.get(idx).copied().unwrap_or(0.0));
+                vy.push(snap.vy_kms.get(idx).copied().unwrap_or(0.0));
+                vz.push(snap.vz_kms.get(idx).copied().unwrap_or(0.0));
+                density.push(snap.nh_cm3[idx]);
+                temperature.push(snap.temp_k[idx]);
+                metallicity.push(snap.metallicity_zsun.get(idx).copied().unwrap_or(0.3));
+                hsml.push(snap.hsml_kpc.get(idx).copied().unwrap_or(1.0));
+                mass.push(snap.mass_msun.get(idx).copied().unwrap_or(1e5) as f64);
+                x_hi.push(snap.x_hi.get(idx).copied().unwrap_or(0.0));
+                if has_bfield {
+                    bx.push(snap.bx_ug[idx]);
+                    by.push(snap.by_ug[idx]);
+                    bz.push(snap.bz_ug[idx]);
+                }
+            }
+
+            let mut cols = vec![
+                ColumnarArray::Int64(cell_id),
+                ColumnarArray::Float32(x),
+                ColumnarArray::Float32(y),
+                ColumnarArray::Float32(z),
+                ColumnarArray::Float32(vx),
+                ColumnarArray::Float32(vy),
+                ColumnarArray::Float32(vz),
+                ColumnarArray::Float32(density),
+                ColumnarArray::Float32(temperature),
+                ColumnarArray::Float32(metallicity),
+                ColumnarArray::Float32(hsml),
+                ColumnarArray::Float64(mass),
+                ColumnarArray::Float32(x_hi),
+            ];
+            if has_bfield {
+                cols.push(ColumnarArray::Float32(bx));
+                cols.push(ColumnarArray::Float32(by));
+                cols.push(ColumnarArray::Float32(bz));
+            }
+            cols.push(ColumnarArray::utf8_repeated("gas", n));
+            cols
+        };
+
         batches.push(ColumnarBatch {
             num_rows: n,
             columns: cols,
         });
+        row_start = row_end;
     }
 
     // Optional PartType4 star particles appended as a distinct RecordBatch
@@ -1031,33 +1425,26 @@ pub fn columnar_from_gas_snapshot(
         if let Some(stars) = &snap.stars {
             let n_stars = stars.x_kpc.len().min(max_rows.unwrap_or(stars.x_kpc.len()));
             if n_stars > 0 {
-                let mut cell_id = Vec::with_capacity(n_stars);
-                let mut x = Vec::with_capacity(n_stars);
-                let mut y = Vec::with_capacity(n_stars);
-                let mut z = Vec::with_capacity(n_stars);
-                let mut vx = Vec::with_capacity(n_stars);
-                let mut vy = Vec::with_capacity(n_stars);
-                let mut vz = Vec::with_capacity(n_stars);
+                let cell_id: Vec<i64> = (0..n_stars).map(|i| (total_gas + i) as i64).collect();
+                let x = stars.x_kpc[..n_stars].to_vec();
+                let y = stars.y_kpc[..n_stars].to_vec();
+                let z = stars.z_kpc[..n_stars].to_vec();
+                let vx = copy_f32_range_or_default(&stars.vx_kms, 0, n_stars, 0.0);
+                let vy = copy_f32_range_or_default(&stars.vy_kms, 0, n_stars, 0.0);
+                let vz = copy_f32_range_or_default(&stars.vz_kms, 0, n_stars, 0.0);
                 let density = vec![0.0f32; n_stars];
                 let temperature = vec![5_778.0f32; n_stars];
-                let mut metallicity = Vec::with_capacity(n_stars);
+                let metallicity =
+                    copy_f32_range_or_default(&stars.metallicity_zsun, 0, n_stars, 1.0);
                 let hsml = vec![0.1f32; n_stars];
-                let mut mass = Vec::with_capacity(n_stars);
+                let mass: Vec<f64> = if stars.mass_msun.len() >= n_stars {
+                    stars.mass_msun[..n_stars].iter().map(|&m| m as f64).collect()
+                } else {
+                    (0..n_stars)
+                        .map(|i| stars.mass_msun.get(i).copied().unwrap_or(1e4) as f64)
+                        .collect()
+                };
                 let x_hi = vec![0.0f32; n_stars];
-                let mut species = Vec::with_capacity(n_stars);
-
-                for i in 0..n_stars {
-                    cell_id.push((total_gas + i) as i64);
-                    x.push(stars.x_kpc[i]);
-                    y.push(stars.y_kpc[i]);
-                    z.push(stars.z_kpc[i]);
-                    vx.push(stars.vx_kms.get(i).copied().unwrap_or(0.0));
-                    vy.push(stars.vy_kms.get(i).copied().unwrap_or(0.0));
-                    vz.push(stars.vz_kms.get(i).copied().unwrap_or(0.0));
-                    metallicity.push(stars.metallicity_zsun.get(i).copied().unwrap_or(1.0));
-                    mass.push(stars.mass_msun.get(i).copied().unwrap_or(1e4) as f64);
-                    species.push("star".to_string());
-                }
 
                 let mut cols = vec![
                     ColumnarArray::Int64(cell_id),
@@ -1079,7 +1466,7 @@ pub fn columnar_from_gas_snapshot(
                     cols.push(ColumnarArray::Float32(vec![0.0; n_stars]));
                     cols.push(ColumnarArray::Float32(vec![0.0; n_stars]));
                 }
-                cols.push(ColumnarArray::Utf8(species));
+                cols.push(ColumnarArray::utf8_repeated("star", n_stars));
                 batches.push(ColumnarBatch {
                     num_rows: n_stars,
                     columns: cols,
@@ -1094,44 +1481,381 @@ pub fn columnar_from_gas_snapshot(
     }
 }
 
-/// Decode and inspect a binary columnar IPC stream, returning schema, row count, compression ratio
-/// vs. CSV, and up to `sample_limit` preview rows.
+/// Inspect a single RecordBatch payload without decoding full column arrays: validates framing,
+/// accumulates CSV byte estimate from at most 256 sampled values per column, and extracts only
+/// up to `rows_needed` preview rows into `sample_rows`.
+fn inspect_batch_payload(
+    payload: &[u8],
+    schema: &ColumnarSchema,
+    rows_needed: usize,
+    sample_rows: &mut Vec<BTreeMap<String, serde_json::Value>>,
+) -> Result<(usize, usize), ColumnarIpcError> {
+    if payload.len() < 16 {
+        return Err(ColumnarIpcError::Truncated(
+            "RecordBatch header shorter than 16 bytes".into(),
+        ));
+    }
+    let mut pos = 0usize;
+    let num_rows = read_u64_le_slice(payload, &mut pos, "RecordBatch num_rows")? as usize;
+    let num_cols = read_u32_le_slice(payload, &mut pos, "RecordBatch num_cols")? as usize;
+    let _pad = read_u32_le_slice(payload, &mut pos, "RecordBatch pad")?;
+
+    if num_rows > MAX_ROWS_PER_BATCH {
+        return Err(ColumnarIpcError::CorruptFraming(format!(
+            "RecordBatch row count {num_rows} exceeds limit {MAX_ROWS_PER_BATCH}"
+        )));
+    }
+    if num_cols != schema.fields.len() {
+        return Err(ColumnarIpcError::SchemaMismatch(format!(
+            "RecordBatch has {num_cols} columns, schema expects {}",
+            schema.fields.len()
+        )));
+    }
+
+    let take_rows = rows_needed.min(num_rows);
+    let base_idx = sample_rows.len();
+    for _ in 0..take_rows {
+        sample_rows.push(BTreeMap::new());
+    }
+
+    let mut csv_bytes = num_rows.saturating_mul(schema.fields.len().max(1));
+    let csv_sample = num_rows.min(256);
+
+    for field in &schema.fields {
+        match field.dtype {
+            ColumnarDtype::Float64 => {
+                let byte_len = read_u64_le_slice(payload, &mut pos, "f64 buffer length")? as usize;
+                let expected = num_rows.checked_mul(8).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("f64 byte length overflow".into())
+                })?;
+                if byte_len != expected {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' f64 buffer length {byte_len} != expected {expected}",
+                        field.name
+                    )));
+                }
+                let end = pos.checked_add(byte_len).ok_or_else(|| {
+                    ColumnarIpcError::Truncated(format!("column '{}' f64 buffer truncated", field.name))
+                })?;
+                if end > payload.len() {
+                    return Err(ColumnarIpcError::Truncated(format!(
+                        "column '{}' f64 buffer truncated",
+                        field.name
+                    )));
+                }
+                let raw = &payload[pos..end];
+                if csv_sample > 0 {
+                    let mut total = 0usize;
+                    for r in 0..csv_sample {
+                        let x = f64::from_le_bytes(raw[r * 8..r * 8 + 8].try_into().unwrap());
+                        total += format!("{x:.6e}").len();
+                    }
+                    csv_bytes += (total * num_rows) / csv_sample;
+                }
+                for r in 0..take_rows {
+                    let x = f64::from_le_bytes(raw[r * 8..r * 8 + 8].try_into().unwrap());
+                    let jv = if x.is_finite() {
+                        serde_json::json!(x)
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    sample_rows[base_idx + r].insert(field.name.clone(), jv);
+                }
+                pos = end;
+            }
+            ColumnarDtype::Float32 => {
+                let byte_len = read_u64_le_slice(payload, &mut pos, "f32 buffer length")? as usize;
+                let expected = num_rows.checked_mul(4).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("f32 byte length overflow".into())
+                })?;
+                if byte_len != expected {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' f32 buffer length {byte_len} != expected {expected}",
+                        field.name
+                    )));
+                }
+                let padded = byte_len + pad8(byte_len);
+                let end_padded = pos.checked_add(padded).ok_or_else(|| {
+                    ColumnarIpcError::Truncated(format!("column '{}' f32 buffer truncated", field.name))
+                })?;
+                if end_padded > payload.len() {
+                    return Err(ColumnarIpcError::Truncated(format!(
+                        "column '{}' f32 buffer truncated",
+                        field.name
+                    )));
+                }
+                let raw = &payload[pos..pos + byte_len];
+                if csv_sample > 0 {
+                    let mut total = 0usize;
+                    for r in 0..csv_sample {
+                        let x = f32::from_le_bytes(raw[r * 4..r * 4 + 4].try_into().unwrap());
+                        total += format!("{x:.5e}").len();
+                    }
+                    csv_bytes += (total * num_rows) / csv_sample;
+                }
+                for r in 0..take_rows {
+                    let x = f32::from_le_bytes(raw[r * 4..r * 4 + 4].try_into().unwrap()) as f64;
+                    let jv = if x.is_finite() {
+                        serde_json::json!(x)
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    sample_rows[base_idx + r].insert(field.name.clone(), jv);
+                }
+                pos = end_padded;
+            }
+            ColumnarDtype::Int64 => {
+                let byte_len = read_u64_le_slice(payload, &mut pos, "i64 buffer length")? as usize;
+                let expected = num_rows.checked_mul(8).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("i64 byte length overflow".into())
+                })?;
+                if byte_len != expected {
+                    return Err(ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' i64 buffer length {byte_len} != expected {expected}",
+                        field.name
+                    )));
+                }
+                let end = pos.checked_add(byte_len).ok_or_else(|| {
+                    ColumnarIpcError::Truncated(format!("column '{}' i64 buffer truncated", field.name))
+                })?;
+                if end > payload.len() {
+                    return Err(ColumnarIpcError::Truncated(format!(
+                        "column '{}' i64 buffer truncated",
+                        field.name
+                    )));
+                }
+                let raw = &payload[pos..end];
+                if csv_sample > 0 {
+                    let mut total = 0usize;
+                    for r in 0..csv_sample {
+                        let x = i64::from_le_bytes(raw[r * 8..r * 8 + 8].try_into().unwrap());
+                        total += x.to_string().len();
+                    }
+                    csv_bytes += (total * num_rows) / csv_sample;
+                }
+                for r in 0..take_rows {
+                    let x = i64::from_le_bytes(raw[r * 8..r * 8 + 8].try_into().unwrap());
+                    sample_rows[base_idx + r].insert(field.name.clone(), serde_json::json!(x));
+                }
+                pos = end;
+            }
+            ColumnarDtype::Utf8 => {
+                let total_utf8_u64 = read_u64_le_slice(payload, &mut pos, "utf8 byte length")?;
+                let total_utf8 = usize::try_from(total_utf8_u64).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 byte length exceeds platform usize",
+                        field.name
+                    ))
+                })?;
+                let n_offsets = num_rows.checked_add(1).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("utf8 offsets count overflow".into())
+                })?;
+                let off_bytes = n_offsets.checked_mul(4).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming("utf8 offsets byte length overflow".into())
+                })?;
+                let off_padded = off_bytes.checked_add(pad8(off_bytes)).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 padded offsets length overflow",
+                        field.name
+                    ))
+                })?;
+                let off_end = pos.checked_add(off_padded).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 offsets end offset overflow",
+                        field.name
+                    ))
+                })?;
+                if off_end > payload.len() {
+                    return Err(ColumnarIpcError::Truncated(format!(
+                        "column '{}' utf8 offsets truncated",
+                        field.name
+                    )));
+                }
+                let off_raw = &payload[pos..pos + off_bytes];
+                pos = off_end;
+
+                let data_padded = total_utf8.checked_add(pad8(total_utf8)).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 padded data length overflow",
+                        field.name
+                    ))
+                })?;
+                let data_end_padded = pos.checked_add(data_padded).ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(format!(
+                        "column '{}' utf8 data buffer end offset overflow",
+                        field.name
+                    ))
+                })?;
+                if data_end_padded > payload.len() {
+                    return Err(ColumnarIpcError::Truncated(format!(
+                        "column '{}' utf8 data buffer truncated",
+                        field.name
+                    )));
+                }
+                let data_slice = &payload[pos..pos + total_utf8];
+                pos = data_end_padded;
+
+                csv_bytes += total_utf8 + num_rows.saturating_mul(2);
+                // Validate every row's UTF-8 offset monotonicity, bounds, and UTF-8 validity
+                // (matching `decode_batch_payload`) while only allocating JSON preview values
+                // for the first `take_rows` rows.
+                let whole_valid_utf8 = std::str::from_utf8(data_slice).is_ok();
+                for r in 0..num_rows {
+                    let start = u32::from_le_bytes(off_raw[r * 4..r * 4 + 4].try_into().unwrap()) as usize;
+                    let end = u32::from_le_bytes(
+                        off_raw[(r + 1) * 4..(r + 1) * 4 + 4].try_into().unwrap(),
+                    ) as usize;
+                    if start > end || end > total_utf8 {
+                        return Err(ColumnarIpcError::CorruptFraming(format!(
+                            "column '{}' invalid utf8 offset range [{start}..{end}] (len={total_utf8})",
+                            field.name
+                        )));
+                    }
+                    let validated_str = if whole_valid_utf8 {
+                        if (start < total_utf8 && (data_slice[start] & 0xC0) == 0x80)
+                            || (end < total_utf8 && (data_slice[end] & 0xC0) == 0x80)
+                        {
+                            return Err(ColumnarIpcError::InvalidUtf8(format!(
+                                "column '{}': offset splits UTF-8 codepoint",
+                                field.name
+                            )));
+                        }
+                        if r < take_rows {
+                            Some(std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
+                                ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
+                            })?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let s = std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
+                            ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
+                        })?;
+                        if r < take_rows { Some(s) } else { None }
+                    };
+                    if let Some(s) = validated_str {
+                        sample_rows[base_idx + r].insert(field.name.clone(), serde_json::json!(s));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((num_rows, csv_bytes))
+}
+
+/// Inspect a binary columnar IPC stream without decoding full column buffers, returning schema,
+/// row count, compression ratio vs. CSV, and up to `sample_limit` preview rows.
 pub fn inspect_columnar_bytes(
     bytes: &[u8],
     sample_limit: usize,
 ) -> Result<ColumnarInspectReport, ColumnarIpcError> {
     let t0 = Instant::now();
-    let table = decode_columnar_stream(bytes)?;
-    let row_count = table.total_rows();
-    let col_count = table.num_cols();
-    let batch_count = table.batches.len();
+    if bytes.len() < 16 {
+        return Err(ColumnarIpcError::Truncated(
+            "stream shorter than 16-byte CGSARROW header".into(),
+        ));
+    }
+    if &bytes[..8] != CGS_ARROW_MAGIC {
+        return Err(ColumnarIpcError::InvalidMagic);
+    }
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if version != CGS_ARROW_VERSION {
+        return Err(ColumnarIpcError::UnsupportedVersion(version));
+    }
+
+    let limit = sample_limit.clamp(1, 64);
+    let mut schema: Option<ColumnarSchema> = None;
+    let mut row_count = 0usize;
+    let mut batch_count = 0usize;
+    let mut data_csv_bytes = 0usize;
+    let mut sample_rows = Vec::with_capacity(limit);
+    let mut saw_eos = false;
+    let mut pos = 16usize;
+
+    while pos < bytes.len() {
+        let rem = bytes.len() - pos;
+        if rem < 8 {
+            return Err(ColumnarIpcError::Truncated(
+                "truncated IPC frame header".into(),
+            ));
+        }
+        let marker = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let body_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if marker != ARROW_IPC_CONTINUATION {
+            return Err(ColumnarIpcError::CorruptFraming(format!(
+                "expected Arrow IPC continuation 0xFFFFFFFF, got 0x{marker:08X}"
+            )));
+        }
+        if body_len == 0 {
+            saw_eos = true;
+            break;
+        }
+        let padded_len = body_len + pad8(body_len);
+        if pos + padded_len > bytes.len() {
+            return Err(ColumnarIpcError::Truncated(format!(
+                "IPC frame requires {padded_len} bytes, only {} remaining",
+                bytes.len().saturating_sub(pos)
+            )));
+        }
+        let msg_type = bytes[pos];
+        let payload = &bytes[pos + 1..pos + body_len];
+        pos += padded_len;
+
+        match msg_type {
+            MSG_TYPE_SCHEMA => {
+                schema = Some(decode_schema_payload(payload)?);
+            }
+            MSG_TYPE_RECORD_BATCH => {
+                let s = schema.as_ref().ok_or_else(|| {
+                    ColumnarIpcError::CorruptFraming(
+                        "encountered RecordBatch before Schema message".into(),
+                    )
+                })?;
+                let rows_needed = limit.saturating_sub(sample_rows.len());
+                let (b_rows, b_csv) =
+                    inspect_batch_payload(payload, s, rows_needed, &mut sample_rows)?;
+                row_count += b_rows;
+                batch_count += 1;
+                data_csv_bytes += b_csv;
+            }
+            other => {
+                return Err(ColumnarIpcError::CorruptFraming(format!(
+                    "unknown IPC message type {other}"
+                )));
+            }
+        }
+    }
+
+    if !saw_eos {
+        return Err(ColumnarIpcError::Truncated(
+            "missing Arrow IPC end-of-stream sentinel".into(),
+        ));
+    }
+    let schema = schema.ok_or_else(|| {
+        ColumnarIpcError::CorruptFraming("stream did not contain a Schema message".into())
+    })?;
+
+    let col_count = schema.fields.len();
+    let header_bytes: usize = schema
+        .fields
+        .iter()
+        .map(|f| f.name.len() + 1)
+        .sum::<usize>()
+        + 1;
+    let estimated_csv_bytes = header_bytes + data_csv_bytes;
     let binary_bytes = bytes.len();
-    let estimated_csv_bytes = table.estimated_csv_bytes();
     let compression_ratio_vs_csv = if binary_bytes > 0 {
         estimated_csv_bytes as f64 / binary_bytes as f64
     } else {
         1.0
     };
 
-    let limit = sample_limit.clamp(1, 64);
-    let mut sample_rows = Vec::with_capacity(limit.min(row_count));
-    'outer: for batch in &table.batches {
-        for r in 0..batch.num_rows {
-            if sample_rows.len() >= limit {
-                break 'outer;
-            }
-            let mut row = BTreeMap::new();
-            for (field, col) in table.schema.fields.iter().zip(&batch.columns) {
-                row.insert(field.name.clone(), col.value_to_json(r));
-            }
-            sample_rows.push(row);
-        }
-    }
-
     Ok(ColumnarInspectReport {
         format: "cgs_arrow_ipc_v1".into(),
         wire_version: CGS_ARROW_VERSION,
-        schema: table.schema,
+        schema,
         row_count,
         col_count,
         batch_count,
@@ -1173,13 +1897,11 @@ mod tests {
         let z: Vec<f64> = (0..n).map(|i| (i as f64 * 0.19).cos() * 35.0).collect();
         let nh: Vec<f32> = (0..n).map(|i| 1e-4 * (1.0 + (i % 100) as f32)).collect();
         let temp: Vec<f32> = (0..n).map(|i| 1e4 + (i % 50) as f32 * 2e4).collect();
-        let phase: Vec<String> = (0..n)
-            .map(|i| match i % 3 {
-                0 => "cool_cgm".to_string(),
-                1 => "warm_hot_whim".to_string(),
-                _ => "hot_corona".to_string(),
-            })
-            .collect();
+        let phase = ColumnarArray::utf8_from_iter((0..n).map(|i| match i % 3 {
+            0 => "cool_cgm",
+            1 => "warm_hot_whim",
+            _ => "hot_corona",
+        }));
 
         let batch = ColumnarBatch::new(vec![
             ColumnarArray::Int64(ids),
@@ -1188,7 +1910,7 @@ mod tests {
             ColumnarArray::Float64(z),
             ColumnarArray::Float32(nh),
             ColumnarArray::Float32(temp),
-            ColumnarArray::Utf8(phase),
+            phase,
         ])
         .unwrap();
 
@@ -1371,5 +2093,96 @@ mod tests {
                 "expected CorruptFraming for total_utf8={malicious_len}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_inspect_columnar_bytes_exact_parity_with_full_decode() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(600)).expect("demo-cgm");
+        // Test both stride == 1 and stride > 1, multi-batch, with stars
+        for max_rows in [None, Some(250)] {
+            let table = columnar_from_gas_snapshot(&snap, max_rows, Some(128), true);
+            let bytes = encode_columnar_stream(&table).expect("encode");
+            let decoded = decode_columnar_stream(&bytes).expect("decode");
+            assert_eq!(decoded, table);
+
+            let report = inspect_columnar_bytes(&bytes, 12).expect("inspect");
+            assert_eq!(report.row_count, decoded.total_rows());
+            assert_eq!(report.col_count, decoded.num_cols());
+            assert_eq!(report.batch_count, decoded.batches.len());
+            assert_eq!(report.estimated_csv_bytes, decoded.estimated_csv_bytes());
+            assert_eq!(report.sample_rows.len(), 12);
+
+            // Verify every preview row matches full-decode `value_to_json` bit-for-bit
+            let mut row_idx = 0usize;
+            'outer: for batch in &decoded.batches {
+                for r in 0..batch.num_rows {
+                    if row_idx >= report.sample_rows.len() {
+                        break 'outer;
+                    }
+                    let mut expected_row = BTreeMap::new();
+                    for (field, col) in decoded.schema.fields.iter().zip(&batch.columns) {
+                        expected_row.insert(field.name.clone(), col.value_to_json(r));
+                    }
+                    assert_eq!(report.sample_rows[row_idx], expected_row);
+                    row_idx += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_inspect_columnar_bytes_rejects_corrupt_utf8_beyond_preview_limit() {
+        let schema = ColumnarSchema {
+            fields: vec![ColumnarField {
+                name: "label".into(),
+                dtype: ColumnarDtype::Utf8,
+                unit: None,
+                nullable: false,
+            }],
+            metadata: BTreeMap::new(),
+        };
+        let batch = ColumnarBatch::new(vec![ColumnarArray::utf8_from_iter(
+            (0..8).map(|i| format!("row_{i:02}")),
+        )])
+        .unwrap();
+        let table = ColumnarTable {
+            schema,
+            batches: vec![batch],
+        };
+        let valid_bytes = encode_columnar_stream(&table).expect("encode");
+
+        // Locate the final offset (row 8 = 48u32) and corrupt it to exceed total_utf8 (48 -> 999)
+        // Row 7 is beyond sample_limit = 2.
+        let mut bad_offset_bytes = valid_bytes.clone();
+        let needle = 48u32.to_le_bytes();
+        let pos = bad_offset_bytes
+            .windows(4)
+            .rposition(|w| w == needle)
+            .expect("find final utf8 offset");
+        bad_offset_bytes[pos..pos + 4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(
+            decode_columnar_stream(&bad_offset_bytes).is_err(),
+            "decode must reject out-of-bounds trailing utf8 offset"
+        );
+        assert!(
+            inspect_columnar_bytes(&bad_offset_bytes, 2).is_err(),
+            "inspect must also reject out-of-bounds trailing utf8 offset beyond preview limit"
+        );
+
+        // Corrupt a UTF-8 byte in the last row ("row_07") beyond preview limit = 2
+        let mut bad_utf8_bytes = valid_bytes;
+        let row7_pos = bad_utf8_bytes
+            .windows(6)
+            .rposition(|w| w == b"row_07")
+            .expect("find row_07");
+        bad_utf8_bytes[row7_pos] = 0xFF;
+        assert!(
+            decode_columnar_stream(&bad_utf8_bytes).is_err(),
+            "decode must reject invalid trailing utf8 bytes"
+        );
+        assert!(
+            inspect_columnar_bytes(&bad_utf8_bytes, 2).is_err(),
+            "inspect must also reject invalid trailing utf8 bytes beyond preview limit"
+        );
     }
 }
