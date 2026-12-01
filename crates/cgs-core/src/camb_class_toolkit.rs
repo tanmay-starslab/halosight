@@ -445,11 +445,29 @@ pub fn validate_and_clamp_request(req: &CambClassRequest) -> Result<(CambClassRe
     let h2 = h * h;
     let omega_nu_h2 = clean.sum_mnu_ev / MNU_EV_PER_OMEGA_NU_H2;
     let omega_m_h2 = clean.omega_b_h2 + clean.omega_c_h2 + omega_nu_h2;
-    if omega_m_h2 / h2 >= 0.96 {
+    let omega_m = omega_m_h2 / h2;
+    if omega_m >= 0.96 {
         return Err(
             "Total matter density Omega_m exceeds flat-universe closure bound (Omega_m < 0.96)"
                 .to_string(),
         );
+    }
+
+    // Ensure CPL dark energy remains subdominant in the early universe (matter domination at
+    // a_init = 1e-3) so the linear growth ODE initial condition D(a_init) = D'(a_init) = a_init
+    // is physically valid.
+    let omega_r_h2 = OMEGA_GAMMA_H2 * (1.0 + NEFF_RAD_FACTOR * clean.n_eff);
+    let omega_r = omega_r_h2 / h2;
+    let omega_lambda = (1.0 - omega_m - omega_r).max(1.0e-4);
+    let a_init: f64 = 1.0e-3;
+    let ln_de_over_m_init = (omega_lambda / omega_m).ln()
+        + 3.0 * (clean.w0 + clean.wa) * (1.0 / a_init).ln()
+        - 3.0 * clean.wa * (1.0 - a_init);
+    if clean.w0 + clean.wa >= 0.0 || ln_de_over_m_init > (0.02_f64).ln() {
+        return Err(format!(
+            "CPL dark energy parameters (w0={:.3}, wa={:.3}) violate early-time matter domination at a_init=1e-3 (requires w0 + wa < 0 and Omega_DE/Omega_m <= 0.02 at z=999)",
+            clean.w0, clean.wa
+        ));
     }
 
     Ok((clean, preset_id, preset_label))
@@ -511,7 +529,7 @@ impl BackgroundCosmo {
         let zp1 = 1.0 + z.max(0.0);
         let a = 1.0 / zp1;
         let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * zp1.ln() - 3.0 * self.wa * (1.0 - a))
-            .clamp(-40.0, 20.0);
+            .clamp(-40.0, 40.0);
         let de_term = self.omega_lambda * de_exp.exp();
         let e2 = self.omega_r * zp1.powi(4) + self.omega_m * zp1.powi(3) + de_term;
         e2.max(1.0e-12).sqrt()
@@ -646,7 +664,7 @@ impl BackgroundCosmo {
             let inv_a = 1.0 / a.max(1.0e-6);
             let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * inv_a.ln()
                 - 3.0 * self.wa * (1.0 - a))
-                .clamp(-40.0, 20.0);
+                .clamp(-40.0, 40.0);
             let de_term = self.omega_lambda * de_exp.exp();
             (self.omega_m * inv_a.powi(3) + de_term).max(1.0e-12).sqrt()
         };
@@ -1904,6 +1922,33 @@ mod tests {
             r_evol.derived.sigma_8_z0,
             r_quint.derived.sigma_8_z0
         );
+    }
+
+    #[test]
+    fn cpl_models_without_early_matter_domination_are_rejected() {
+        for (w0, wa) in [(-0.3, 1.5), (-0.5, 0.5), (-0.5, 0.45)] {
+            let mut req = CambClassPreset::Planck18Lcdm.default_request();
+            req.preset = None;
+            req.w0 = w0;
+            req.wa = wa;
+            let err = run_camb_class_toolkit(&req)
+                .expect_err(&format!("Expected early-DE model (w0={w0}, wa={wa}) to be rejected"));
+            assert!(
+                err.contains("early-time matter domination"),
+                "Unexpected error for (w0={w0}, wa={wa}): {err}"
+            );
+        }
+
+        // Valid matter-dominated CPL models at the boundary should still succeed.
+        for (w0, wa) in [(-0.3, 0.0), (-1.5, 1.0)] {
+            let mut req = CambClassPreset::Planck18Lcdm.default_request();
+            req.preset = None;
+            req.w0 = w0;
+            req.wa = wa;
+            let res = run_camb_class_toolkit(&req)
+                .unwrap_or_else(|e| panic!("Valid CPL model (w0={w0}, wa={wa}) failed: {e}"));
+            assert!(res.derived.sigma_8_z0.is_finite() && res.derived.sigma_8_z0 > 0.2);
+        }
     }
 
     #[test]
