@@ -1468,7 +1468,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
             species_id: sp.id().into(),
             label: sp.label().into(),
             formula_unicode: sp.formula_unicode().into(),
-            log10_vmr: log10_vmrs[s_idx],
+            log10_vmr: opacity_vmrs[s_idx].max(1.0e-14).log10(),
             flagship_band_um: sp.flagship_band_um(),
             peak_feature_ppm: peak_feat,
             detection_sigma: sig_ntr,
@@ -1990,7 +1990,26 @@ mod tests {
                 res_zero.species_breakdown[co2_idx].peak_feature_ppm,
                 other.species_breakdown[co2_idx].peak_feature_ppm
             );
+            assert!(
+                (res_zero.species_breakdown[co2_idx].log10_vmr
+                    - other.species_breakdown[co2_idx].log10_vmr)
+                    .abs()
+                    < 1.0e-9,
+                "CO2 reported log10_vmr must be invariant to trace/bulk partition ({}): {} vs {}",
+                label,
+                res_zero.species_breakdown[co2_idx].log10_vmr,
+                other.species_breakdown[co2_idx].log10_vmr
+            );
         }
+
+        // Reported CO2 log10_vmr must reflect effective total (trace + bulk) CO2 VMR (~1.0),
+        // not trace-only -13.0.
+        assert!(
+            res_zero.species_breakdown[co2_idx].log10_vmr > -0.1
+                && res_zero.species_breakdown[co2_idx].log10_vmr <= 0.0,
+            "CO2-dominated atmosphere must report effective total log10_vmr near 0, got {}",
+            res_zero.species_breakdown[co2_idx].log10_vmr
+        );
 
         // Bulk CO2 must produce strong 4.3 um absorption even when trace log10_co2 = -13.
         let depth_at = |res: &ExoplanetSpecResult, target_um: f64| -> f64 {
@@ -2036,6 +2055,11 @@ mod tests {
         assert_eq!(
             res_n2.species_breakdown[co2_idx].detection_sigma_1tr, 0.0,
             "N2 background with log10_co2=-13 must have zero CO2 detection sigma"
+        );
+        assert!(
+            (res_n2.species_breakdown[co2_idx].log10_vmr - (-13.0)).abs() < 1.0e-9,
+            "N2 background with log10_co2=-13 must report trace log10_vmr = -13.0, got {}",
+            res_n2.species_breakdown[co2_idx].log10_vmr
         );
     }
 
