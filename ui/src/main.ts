@@ -978,6 +978,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
@@ -1413,6 +1414,16 @@ function bootstrap(): void {
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('trident'),
+      }),
+    lazyModalBase,
+  );
+  const galpyToolkitModal = createLazyModal(
+    'galpyToolkit',
+    () => import('./components/GalpyToolkitModal'),
+    (m) =>
+      new m.GalpyToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('galpy-gala'),
       }),
     lazyModalBase,
   );
@@ -2610,6 +2621,12 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'galpy-gala':
+      case 'galpy':
+      case 'gala':
+      case 'galpy-toolkit':
+        openGalpyToolkit();
+        return true;
       case 'eazy-sextractor':
       case 'eazy':
       case 'sextractor':
@@ -3696,6 +3713,10 @@ function bootstrap(): void {
     void tridentYtToolkitModal.open(opts);
   };
 
+  openGalpyToolkit = (opts?: { popout?: boolean }) => {
+    void galpyToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -4754,6 +4775,7 @@ function bootstrap(): void {
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+    onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),

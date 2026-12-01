@@ -51,6 +51,7 @@ export type LabHubActionKey =
   | 'onOpenLyaMcrt'
   | 'onOpenMultiSimCompare'
   | 'onOpenTridentYtToolkit'
+  | 'onOpenGalpyToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -283,6 +284,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
+  },
+  {
+    id: 'galpy-gala',
+    actionKey: 'onOpenGalpyToolkit',
+    title: 'galpy / gala Dynamics Studio',
+    description: 'MWPotential2014 + rotating bar orbits, Staeckel actions, and Fardal+15 tidal streams.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
   },
   {
     id: 'camels-suite',
