@@ -76,6 +76,7 @@ export type LabHubActionKey =
   | 'onOpenMesaToolkit'
   | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
+  | 'onOpenArepoSublinkToolkit'
   | 'onOpenPhoebeToolkit'
   | 'onOpenGizmoFireToolkit'
   | 'onOpenEmceeDynestyToolkit'
@@ -512,6 +513,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
+  },
+  {
+    id: 'arepo-sublink-toolkit',
+    actionKey: 'onOpenArepoSublinkToolkit',
+    title: 'AREPO / SubLink Studio',
+    description: 'Moving-mesh Voronoi cells, TNG SMBH kinetic vs thermal quenching, and SubLink merger trees.',
+    category: 'galaxy-ism',
+    icon: 'history-tree',
+    keywords: ['arepo', 'sublink', 'voronoi', 'moving mesh', 'tng', 'illustris', 'merger tree', 'ex-situ'],
   },
   {
     id: 'phoebe-toolkit',
