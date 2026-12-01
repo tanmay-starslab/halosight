@@ -1073,6 +1073,9 @@ pub struct TngApiConfig {
     /// Maximum allowed byte size for upstream TNG JSON metadata/search responses
     /// (default: 8 MiB).
     pub max_metadata_bytes: usize,
+    /// Shared no-redirect HTTP client built once at startup to reuse TCP/TLS/HTTP2
+    /// connections and avoid loading system TLS roots on Tokio worker threads per request.
+    pub http_client: reqwest::Client,
 }
 
 impl std::fmt::Debug for TngApiConfig {
@@ -1087,6 +1090,7 @@ impl std::fmt::Debug for TngApiConfig {
             .field("download_timeout", &self.download_timeout)
             .field("retry_delays_ms", &self.retry_delays_ms)
             .field("max_metadata_bytes", &self.max_metadata_bytes)
+            .field("http_client", &"<shared>")
             .finish()
     }
 }
@@ -1100,6 +1104,7 @@ impl Default for TngApiConfig {
             download_timeout: Duration::from_secs(900),
             retry_delays_ms: vec![1500, 3500],
             max_metadata_bytes: crate::bounded_http::MAX_UPSTREAM_METADATA_BYTES,
+            http_client: build_shared_no_redirect_client(),
         }
     }
 }
@@ -1781,14 +1786,55 @@ pub struct TngVerifyKeyResponse {
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 
-fn build_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, String> {
+fn build_shared_no_redirect_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
-        .timeout(timeout)
         .build()
-        .map_err(|_| "Failed to initialize TNG HTTP client".to_string())
+        .expect("failed to initialize shared TNG HTTP client")
+}
+
+/// Logical cache-relative identifier for a cached cutout (never exposes raw host paths).
+pub(crate) fn logical_cutout_path(sim: &str, snap: u32, subhalo_id: u64) -> String {
+    format!("tng/{sim}/snap_{snap:03}/subhalo_{subhalo_id}/cutout.hdf5")
+}
+
+/// Logical cache-relative identifier for a cached SubLink MPB tree (never exposes raw host paths).
+pub(crate) fn logical_mpb_path(sim: &str, snap: u32, subhalo_id: u64) -> String {
+    format!("tng/{sim}/snap_{snap:03}/subhalo_{subhalo_id}/mpb.hdf5")
+}
+
+/// Resolve a logical TNG cutout identifier (`tng/<sim>/snap_<snap>/subhalo_<id>/cutout.hdf5`,
+/// or `sub_<id>`) back to its validated on-disk path under `cache_root`.
+pub(crate) fn resolve_logical_tng_cutout_path(
+    cache_root: &Path,
+    logical_path: &str,
+) -> Option<PathBuf> {
+    let trimmed = logical_path.trim().trim_start_matches("./");
+    let mut parts = trimmed.split('/');
+    let prefix = parts.next()?;
+    let sim = parts.next()?;
+    let snap_seg = parts.next()?;
+    let sub_seg = parts.next()?;
+    let filename = parts.next()?;
+    if parts.next().is_some() || prefix != "tng" || filename != "cutout.hdf5" {
+        return None;
+    }
+    let sim_info = validate_sim(sim).ok()?;
+    let snap_str = snap_seg.strip_prefix("snap_")?;
+    if snap_str.is_empty() || !snap_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let snap = validate_snap(snap_str.parse::<u32>().ok()?).ok()?;
+    let sub_str = sub_seg
+        .strip_prefix("subhalo_")
+        .or_else(|| sub_seg.strip_prefix("sub_"))?;
+    if sub_str.is_empty() || !sub_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let subhalo_id = validate_subhalo_id(sub_str.parse::<u64>().ok()?).ok()?;
+    Some(subhalo_cache_dir(cache_root, sim_info.name, snap, subhalo_id).join("cutout.hdf5"))
 }
 
 enum UpstreamFailure {
@@ -2126,6 +2172,7 @@ async fn tng_get_following_redirects(
     initial_url: &str,
     base_url: &str,
     api_key: Option<&str>,
+    timeout: Duration,
 ) -> Result<reqwest::Response, UpstreamFailure> {
     let allowed_base = reqwest::Url::parse(base_url)
         .map_err(|_| UpstreamFailure::Network("Invalid configured TNG API base URL".to_string()))?;
@@ -2145,7 +2192,7 @@ async fn tng_get_following_redirects(
                 || (current.scheme() == "https" && is_tng_project_host(&host)));
 
         let send_request = |with_key: bool| {
-            let mut req = client.get(current.clone());
+            let mut req = client.get(current.clone()).timeout(timeout);
             if with_key {
                 if let Some(key) = api_key {
                     req = req.header("api-key", key);
@@ -2307,18 +2354,20 @@ fn backoff_duration_with_jitter(base_delay_ms: u64) -> Duration {
 /// retry restarting from `hop = 0` on transient upstream errors (`429`, `502`, `503`,
 /// `504`, network resets, and optionally `hop > 0` HTTP `403` when `meta` already proved
 /// the API key valid).
+#[allow(clippy::too_many_arguments)]
 async fn tng_get_with_retry(
     client: &reqwest::Client,
     initial_url: &str,
     base_url: &str,
     api_key: Option<&str>,
+    timeout: Duration,
     retry_delays_ms: &[u64],
     retry_hop_gt_zero_403: bool,
     is_cutout: bool,
 ) -> Result<reqwest::Response, UpstreamFailure> {
     let total_attempts = 1 + retry_delays_ms.len();
     for attempt in 0..total_attempts {
-        match tng_get_following_redirects(client, initial_url, base_url, api_key).await {
+        match tng_get_following_redirects(client, initial_url, base_url, api_key, timeout).await {
             Ok(resp) => return Ok(resp),
             Err(fail) => {
                 let next_delay_ms = retry_delays_ms.get(attempt).copied();
@@ -2920,11 +2969,11 @@ pub fn enumerate_cached_cutouts(cache_root: &Path) -> Vec<CachedTngCutout> {
                         sim: sim_name.clone(),
                         snap,
                         subhalo_id,
-                        path: cutout_path.to_string_lossy().into_owned(),
+                        path: logical_cutout_path(&sim_name, snap, subhalo_id),
                         size_bytes: cutout_md.len(),
                         has_mpb,
                         mpb_path: if has_mpb {
-                            Some(mpb_path_buf.to_string_lossy().into_owned())
+                            Some(logical_mpb_path(&sim_name, snap, subhalo_id))
                         } else {
                             None
                         },
@@ -3026,29 +3075,16 @@ pub async fn tng_verify_key_handler(
             .into_response();
     };
 
-    let client = match build_no_redirect_client(state.tng_api.request_timeout) {
-        Ok(c) => c,
-        Err(msg) => {
-            return (
-                StatusCode::OK,
-                Json(TngVerifyKeyResponse {
-                    valid: false,
-                    key_source: key_source.to_string(),
-                    simulation_count: 0,
-                    sample_simulations: Vec::new(),
-                    status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    detail: msg,
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                }),
-            )
-                .into_response();
-        }
-    };
-
     let base = &state.tng_api.api_base;
     let verify_url = format!("{}/", base.trim_end_matches('/'));
-    let resp = match tng_get_following_redirects(&client, &verify_url, base, Some(&resolved_key))
-        .await
+    let resp = match tng_get_following_redirects(
+        &state.tng_api.http_client,
+        &verify_url,
+        base,
+        Some(&resolved_key),
+        state.tng_api.request_timeout,
+    )
+    .await
     {
         Ok(r) => r,
         Err(fail) => {
@@ -3474,22 +3510,13 @@ pub async fn tng_search_handler(
     }
 
     let api_key = resolve_api_key(&headers, &state.tng_api);
-    let client = match build_no_redirect_client(state.tng_api.request_timeout) {
-        Ok(c) => c,
-        Err(msg) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
-        }
-    };
 
     let resp = match tng_get_with_retry(
-        &client,
+        &state.tng_api.http_client,
         url.as_str(),
         base,
         api_key.as_deref(),
+        state.tng_api.request_timeout,
         &state.tng_api.retry_delays_ms,
         false,
         false,
@@ -3880,7 +3907,7 @@ async fn fetch_single_cutout_inner(
                         snap,
                         subhalo_id,
                         fields_preset: effective_preset,
-                        cutout_path: cutout_path.to_string_lossy().into_owned(),
+                        cutout_path: logical_cutout_path(sim_info.name, snap, subhalo_id),
                         meta,
                         cached: true,
                         bytes: md.len(),
@@ -3909,23 +3936,16 @@ async fn fetch_single_cutout_inner(
     // 2. Cache miss (or preset upgrade) -> fetch metadata + stream cutout.hdf5 atomically
     let base = &state.tng_api.api_base;
     let retry_delays = &state.tng_api.retry_delays_ms;
-
-    let meta_client = build_no_redirect_client(state.tng_api.request_timeout).map_err(|msg| {
-        CutoutFetchFailure {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: msg,
-            category: "internal",
-            hint: "Failed to build HTTP client.",
-        }
-    })?;
+    let client = &state.tng_api.http_client;
 
     let meta_url = format!("{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/", sim_info.name);
     let mut meta_succeeded = false;
     let mut meta = match tng_get_with_retry(
-        &meta_client,
+        client,
         &meta_url,
         base,
         api_key,
+        state.tng_api.request_timeout,
         retry_delays,
         false,
         false,
@@ -3962,15 +3982,6 @@ async fn fetch_single_cutout_inner(
         Err(_) => parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null),
     };
 
-    let dl_client = build_no_redirect_client(state.tng_api.download_timeout).map_err(|msg| {
-        CutoutFetchFailure {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: msg,
-            category: "internal",
-            hint: "Failed to build download HTTP client.",
-        }
-    })?;
-
     let effective_query = build_effective_cutout_query(sim_info, preset_name, &meta);
     let cutout_url = format!(
         "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/cutout.hdf5?{effective_query}",
@@ -3979,10 +3990,11 @@ async fn fetch_single_cutout_inner(
 
     let mut used_fallback = false;
     let resp = match tng_get_with_retry(
-        &dl_client,
+        client,
         &cutout_url,
         base,
         api_key,
+        state.tng_api.download_timeout,
         retry_delays,
         meta_succeeded,
         true,
@@ -4010,10 +4022,11 @@ async fn fetch_single_cutout_inner(
                 sim_info.name
             );
             match tng_get_with_retry(
-                &dl_client,
+                client,
                 &fallback_url,
                 base,
                 api_key,
+                state.tng_api.download_timeout,
                 retry_delays,
                 meta_succeeded,
                 true,
@@ -4129,7 +4142,7 @@ async fn fetch_single_cutout_inner(
         snap,
         subhalo_id,
         fields_preset: persisted_preset.to_string(),
-        cutout_path: cutout_path.to_string_lossy().into_owned(),
+        cutout_path: logical_cutout_path(sim_info.name, snap, subhalo_id),
         meta,
         cached: false,
         bytes,
@@ -4477,7 +4490,7 @@ pub async fn tng_fetch_tree_handler(
                         sim: sim_info.name.to_string(),
                         snap,
                         subhalo_id,
-                        mpb_path: mpb_path.to_string_lossy().into_owned(),
+                        mpb_path: logical_mpb_path(sim_info.name, snap, subhalo_id),
                         cached: true,
                         bytes: md.len(),
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -4490,26 +4503,17 @@ pub async fn tng_fetch_tree_handler(
 
     let api_key = resolve_api_key(&headers, &state.tng_api);
     let base = &state.tng_api.api_base;
-    let dl_client = match build_no_redirect_client(state.tng_api.download_timeout) {
-        Ok(c) => c,
-        Err(msg) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
-        }
-    };
 
     let tree_url = format!(
         "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/sublink/mpb.hdf5",
         sim_info.name
     );
     let resp = match tng_get_with_retry(
-        &dl_client,
+        &state.tng_api.http_client,
         &tree_url,
         base,
         api_key.as_deref(),
+        state.tng_api.download_timeout,
         &state.tng_api.retry_delays_ms,
         false,
         false,
@@ -4547,7 +4551,7 @@ pub async fn tng_fetch_tree_handler(
             sim: sim_info.name.to_string(),
             snap,
             subhalo_id,
-            mpb_path: mpb_path.to_string_lossy().into_owned(),
+            mpb_path: logical_mpb_path(sim_info.name, snap, subhalo_id),
             cached: false,
             bytes,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -5032,7 +5036,17 @@ mod tests {
         assert!(!fetch1.cached);
         assert!(fetch1.bytes > 20);
         assert_eq!(mock_state.cutout_hits.load(AtomicOrdering::SeqCst), 1);
-        assert!(Path::new(&fetch1.cutout_path).is_file());
+        assert_eq!(
+            fetch1.cutout_path,
+            "tng/TNG50-1/snap_099/subhalo_488530/cutout.hdf5"
+        );
+        assert!(
+            !fetch1.cutout_path.contains(&cache_dir.to_string_lossy().to_string()),
+            "cutout_path must not leak host filesystem root"
+        );
+        assert!(subhalo_cache_dir(&cache_dir, "TNG50-1", 99, 488530)
+            .join("cutout.hdf5")
+            .is_file());
 
         // 5. Repeat POST /api/tng/fetch-cutout WITHOUT any API key -> instant SSD cache hit!
         let resp = router
@@ -5212,11 +5226,16 @@ mod tests {
 
         let base_url = format!("http://{www_addr}/api");
         let initial_url = format!("{base_url}/TNG50-1/snapshots/99/subhalos/488530/cutout.hdf5");
-        let client = build_no_redirect_client(Duration::from_secs(10)).unwrap();
+        let client = build_shared_no_redirect_client();
 
-        let resp =
-            tng_get_following_redirects(&client, &initial_url, &base_url, Some(expected_key))
-                .await
+        let resp = tng_get_following_redirects(
+            &client,
+            &initial_url,
+            &base_url,
+            Some(expected_key),
+            Duration::from_secs(10),
+        )
+        .await
                 .unwrap_or_else(|e| panic!("Expected 200 OK, got error: {}", e.message()));
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body = resp.bytes().await.unwrap();
@@ -5278,11 +5297,16 @@ mod tests {
 
         let base_url = format!("http://{addr}/api");
         let initial_url = format!("{base_url}/start");
-        let client = build_no_redirect_client(Duration::from_secs(10)).unwrap();
+        let client = build_shared_no_redirect_client();
 
-        let resp =
-            tng_get_following_redirects(&client, &initial_url, &base_url, Some(expected_key))
-                .await
+        let resp = tng_get_following_redirects(
+            &client,
+            &initial_url,
+            &base_url,
+            Some(expected_key),
+            Duration::from_secs(10),
+        )
+        .await
                 .unwrap_or_else(|e| panic!("Expected 200 OK on first attempt, got error: {}", e.message()));
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body = resp.bytes().await.unwrap();
@@ -5699,11 +5723,16 @@ mod tests {
 
         let base_url = format!("http://{addr}/api");
         let initial_url = format!("{base_url}/start");
-        let client = build_no_redirect_client(Duration::from_secs(10)).unwrap();
+        let client = build_shared_no_redirect_client();
 
-        let resp =
-            tng_get_following_redirects(&client, &initial_url, &base_url, Some(expected_key))
-                .await
+        let resp = tng_get_following_redirects(
+            &client,
+            &initial_url,
+            &base_url,
+            Some(expected_key),
+            Duration::from_secs(10),
+        )
+        .await
                 .unwrap_or_else(|e| panic!("Expected token-only retry 200 OK, got: {}", e.message()));
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(&resp.bytes().await.unwrap()[..], b"TOKEN_ONLY_FALLBACK_OK");
@@ -6922,6 +6951,7 @@ mod tests {
                 download_timeout: Duration::from_secs(5),
                 retry_delays_ms: vec![],
                 max_metadata_bytes: 512,
+                ..TngApiConfig::default()
             },
         );
         let app = crate::build_router(state);
@@ -7029,6 +7059,79 @@ mod tests {
         assert!(!dest.exists(), "rejected cutout must not create destination file");
 
         mock_handle.abort();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn cached_cutouts_expose_logical_paths_only_and_config_shares_http_client() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = std::env::temp_dir().join(format!("cgs-tng-logical-path-{uniq}"));
+        let sub_dir = subhalo_cache_dir(&cache_dir, "TNG50-1", 99, 488530);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("cutout.hdf5"), b"fake-hdf5-cutout").unwrap();
+        std::fs::write(sub_dir.join("mpb.hdf5"), b"fake-hdf5-mpb").unwrap();
+
+        let entries = enumerate_cached_cutouts(&cache_dir);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(
+            entry.path,
+            "tng/TNG50-1/snap_099/subhalo_488530/cutout.hdf5"
+        );
+        assert_eq!(
+            entry.mpb_path.as_deref(),
+            Some("tng/TNG50-1/snap_099/subhalo_488530/mpb.hdf5")
+        );
+        let root_str = cache_dir.to_string_lossy();
+        assert!(!entry.path.contains(root_str.as_ref()));
+        assert!(!entry.mpb_path.as_deref().unwrap().contains(root_str.as_ref()));
+
+        // Logical cutout identifiers round-trip cleanly back to the real SSD cache file
+        // while rejecting traversal, unknown simulations, or non-cutout targets.
+        let resolved = resolve_logical_tng_cutout_path(&cache_dir, &entry.path)
+            .expect("logical cutout path must resolve against cache_root");
+        assert_eq!(resolved, sub_dir.join("cutout.hdf5"));
+        assert!(resolved.is_file());
+        assert_eq!(
+            resolve_logical_tng_cutout_path(
+                &cache_dir,
+                "tng/TNG50-1/snap_99/sub_488530/cutout.hdf5"
+            ),
+            Some(sub_dir.join("cutout.hdf5"))
+        );
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/../etc/snap_099/subhalo_488530/cutout.hdf5"
+        )
+        .is_none());
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/TNG50-1/snap_099/subhalo_488530/mpb.hdf5"
+        )
+        .is_none());
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/UNKNOWN-SIM/snap_099/subhalo_488530/cutout.hdf5"
+        )
+        .is_none());
+        assert!(resolve_logical_tng_cutout_path(
+            &cache_dir,
+            "tng/TNG50-1/snap_999/subhalo_488530/cutout.hdf5"
+        )
+        .is_none());
+
+        // TngApiConfig Debug output shows shared client and redacts server_api_key.
+        let cfg = TngApiConfig {
+            server_api_key: Some("secret-tng-key".to_string()),
+            ..TngApiConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("<shared>"));
+        assert!(!dbg.contains("secret-tng-key"));
+
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }
