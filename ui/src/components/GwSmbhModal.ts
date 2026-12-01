@@ -394,7 +394,11 @@ export class GwSmbhModal {
   private recoilGaugeCanvas!: HTMLCanvasElement;
   private emLightcurveCanvas!: HTMLCanvasElement;
 
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: GwSmbhModalOptions = {}) {
     this.el = document.createElement('div');
@@ -403,7 +407,7 @@ export class GwSmbhModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -421,8 +425,9 @@ export class GwSmbhModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -431,10 +436,37 @@ export class GwSmbhModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null || this.benchAbortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending) {
+      this.loading = false;
+      if (markDirty) this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -874,16 +906,33 @@ export class GwSmbhModal {
   }
 
   private async fetchBenchmarks(): Promise<void> {
-    const resp = await fetch(`${API_BASE}/api/gw/benchmarks`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    this.benchmarks = (await resp.json()) as GwBenchmarksBundle;
-    this.renderPtaBenchmarksTable();
-    if (this.openFlag && this.activeTab === 'sgwb') {
-      requestAnimationFrame(() => this.redrawActiveTab());
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
+    try {
+      const resp = await fetch(`${API_BASE}/api/gw/benchmarks`, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bench = (await resp.json()) as GwBenchmarksBundle;
+      if (ctrl.signal.aborted) return;
+      this.benchmarks = bench;
+      this.renderPtaBenchmarksTable();
+      if (this.openFlag && this.activeTab === 'sgwb') {
+        requestAnimationFrame(() => this.redrawActiveTab());
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      throw err;
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.setStatus('Computing...');
@@ -891,11 +940,13 @@ export class GwSmbhModal {
       const resp = await fetch(`${API_BASE}/api/gw/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as GwSmbhAnalysisResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
       this.loading = false;
       this.setStatus(`${json.elapsed_ms.toFixed(1)} ms`);
@@ -905,10 +956,12 @@ export class GwSmbhModal {
       this.syncBadges();
       requestAnimationFrame(() => this.redrawActiveTab());
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
       this.setStatus('Offline');
       this.opts.onNotify?.('GW SMBH API Unavailable', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

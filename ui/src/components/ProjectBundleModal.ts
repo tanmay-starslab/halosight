@@ -906,6 +906,8 @@ export class ProjectBundleModal {
   private templates: ProjectTemplateEntry[] = [];
   private templatesLoaded = false;
   private recentProjects: RecentProjectRecord[] = [];
+  private draftAbortCtrl: AbortController | null = null;
+  private draftGeneration = 0;
 
   private titleInput!: HTMLInputElement;
   private authorInput!: HTMLInputElement;
@@ -941,6 +943,8 @@ export class ProjectBundleModal {
   open(initialTab: ProjectBundleTabId = 'save-restore'): void {
     this.openFlag = true;
     this.activeTab = initialTab;
+    this.invalidateDraftRequests();
+    this.latestReport = null;
     this.draftBundle = this.opts.captureCurrentBundle();
     this.recentProjects = readRecentProjects();
     this.statusBannerEl.hidden = true;
@@ -964,10 +968,23 @@ export class ProjectBundleModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.invalidateDraftRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openFlag = false;
+    this.invalidateDraftRequests();
+  }
+
+  private invalidateDraftRequests(): number {
+    this.draftAbortCtrl?.abort();
+    this.draftAbortCtrl = null;
+    this.draftGeneration += 1;
+    return this.draftGeneration;
   }
 
   private renderShell(): void {
@@ -1184,6 +1201,8 @@ export class ProjectBundleModal {
     });
 
     const syncMeta = () => {
+      this.invalidateDraftRequests();
+      this.latestReport = null;
       this.draftBundle.title = this.titleInput.value.trim() || 'Untitled HaloSight Project';
       this.draftBundle.author = this.authorInput.value.trim();
       this.draftBundle.notes = this.notesInput.value.trim();
@@ -1360,18 +1379,26 @@ export class ProjectBundleModal {
     }
   }
 
-  private async validateDraftWithServer(announce = false): Promise<ProjectValidationReport | null> {
+  private async validateDraftWithServer(
+    announce = false,
+  ): Promise<{ status: 'ok'; report: ProjectValidationReport } | { status: 'aborted' } | { status: 'error' }> {
+    const gen = this.invalidateDraftRequests();
+    const ctrl = new AbortController();
+    this.draftAbortCtrl = ctrl;
     this.renderValidationState();
     try {
       const resp = await fetch(`${API_BASE}/api/project/validate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.draftBundle),
       });
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const report = (await resp.json()) as ProjectValidationReport;
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
       this.latestReport = report;
       this.draftBundle = report.normalized;
       this.renderLiveSummary();
@@ -1387,18 +1414,25 @@ export class ProjectBundleModal {
           this.setStatus('error', `Validation issues: ${report.errors.join(' | ')}`);
         }
       }
-      return report;
+      return { status: 'ok', report };
     } catch (err) {
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
       if (announce) {
         const msg = err instanceof Error ? err.message : String(err);
         this.setStatus('warn', `Server validation offline (${msg}); local deep-link preview remains active.`);
       }
-      return null;
+      return { status: 'error' };
+    } finally {
+      if (this.draftAbortCtrl === ctrl) {
+        this.draftAbortCtrl = null;
+      }
     }
   }
 
   private async downloadCurrentBundle(): Promise<void> {
-    const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
+    const res = await this.validateDraftWithServer(false);
+    if (res.status === 'aborted' || !this.openFlag) return;
+    const report = res.status === 'ok' ? res.report : this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
     const slug = buildProjectSlug(bundle.title, 'halosight-project');
     triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(bundle, null, 2)}\n`, 'application/json');
@@ -1410,7 +1444,9 @@ export class ProjectBundleModal {
   }
 
   private async saveCurrentToLocalLibrary(): Promise<void> {
-    const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
+    const res = await this.validateDraftWithServer(false);
+    if (res.status === 'aborted' || !this.openFlag) return;
+    const report = res.status === 'ok' ? res.report : this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
     const shortFnv1a = report?.short_fnv1a ?? 'local';
     const deepLinkQuery = report?.deep_link_query ?? buildLocalFallbackQuery(bundle);
@@ -1440,18 +1476,25 @@ export class ProjectBundleModal {
   }
 
   private async handleImportFile(file: File): Promise<void> {
+    const gen = this.invalidateDraftRequests();
+    const ctrl = new AbortController();
+    this.draftAbortCtrl = ctrl;
     try {
       const text = await file.text();
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
       const parsed = JSON.parse(text) as CgsProjectBundle;
       const resp = await fetch(`${API_BASE}/api/project/validate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(parsed),
       });
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
       if (!resp.ok) {
         throw new Error(`Server returned HTTP ${resp.status}`);
       }
       const report = (await resp.json()) as ProjectValidationReport;
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
       this.latestReport = report;
       this.draftBundle = report.normalized;
       this.syncDraftInputs();
@@ -1479,6 +1522,7 @@ export class ProjectBundleModal {
       uisfx.play('select');
       this.opts.onNotify?.('Restored project bundle', report.normalized.title);
     } catch (err) {
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus('error', `Could not import "${file.name}": ${msg}`);
       uisfx.play('click');
@@ -1547,16 +1591,18 @@ export class ProjectBundleModal {
         const tpl = this.templates.find((t) => t.template_id === tid);
         if (!tpl) return;
         uisfx.play('select');
+        this.invalidateDraftRequests();
+        this.latestReport = null;
         this.draftBundle = structuredClone(tpl.bundle);
         this.syncDraftInputs();
         this.renderLiveSummary();
-        void this.validateDraftWithServer(false);
         const shouldOpenLab = Boolean(tpl.bundle.active_lab?.lab_id);
         this.opts.applyProjectBundle(tpl.bundle, { openLab: shouldOpenLab });
         this.opts.onNotify?.('Loaded starter project', tpl.name);
         if (shouldOpenLab) {
           this.close({ silent: true });
         } else {
+          void this.validateDraftWithServer(false);
           this.activeTab = 'save-restore';
           this.syncTabUi();
           this.setStatus('ok', `Loaded starter template "${tpl.name}" (SHA-256 ${tpl.bundle.fingerprint.slice(0, 12)}).`);
@@ -1611,6 +1657,8 @@ export class ProjectBundleModal {
         const rec = this.recentProjects[idx];
         if (!rec) return;
         uisfx.play('select');
+        this.invalidateDraftRequests();
+        this.latestReport = null;
         this.draftBundle = structuredClone(rec.bundle);
         this.syncDraftInputs();
         this.renderLiveSummary();
