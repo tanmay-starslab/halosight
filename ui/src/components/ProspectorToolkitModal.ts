@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -662,8 +663,12 @@ export class ProspectorToolkitModal {
 
     const copyPy = (): void => {
       if (!this.result) return;
-      void navigator.clipboard.writeText(this.result.run_prospector_py).then(() => {
-        this.opts.onNotify?.('Copied run_prospector.py', 'Johnson et al. (2021)');
+      void copyTextToClipboard(this.result.run_prospector_py).then((ok) => {
+        if (ok) {
+          this.opts.onNotify?.('Copied run_prospector.py', 'Johnson et al. (2021)');
+        } else {
+          this.opts.onNotify?.('Copy unavailable', 'Clipboard access denied');
+        }
       });
     };
 
@@ -683,8 +688,12 @@ export class ProspectorToolkitModal {
 
     const copyBib = (): void => {
       if (!this.result) return;
-      void navigator.clipboard.writeText(this.result.bibtex).then(() => {
-        this.opts.onNotify?.('Copied BibTeX', 'Johnson2021ApJS..254...22J');
+      void copyTextToClipboard(this.result.bibtex).then((ok) => {
+        if (ok) {
+          this.opts.onNotify?.('Copied BibTeX', 'Johnson2021ApJS..254...22J');
+        } else {
+          this.opts.onNotify?.('Copy unavailable', 'Clipboard access denied');
+        }
       });
     };
 

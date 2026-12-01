@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -1296,11 +1297,9 @@ export class HalotoolsToolkitModal {
   }
 
   private copyText(text: string, label: string): void {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).then(() => {
-        this.opts.onNotify?.(`Copied ${label}`);
-      });
-    }
+    void copyTextToClipboard(text).then((ok) => {
+      this.opts.onNotify?.(ok ? `Copied ${label}` : 'Copy unavailable');
+    });
   }
 
   private downloadText(content: string, filename: string, mime: string): void {

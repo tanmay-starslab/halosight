@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
@@ -1037,8 +1038,12 @@ export class LensingPhaseSpaceModal {
         .querySelector('[data-export="lensing-latex"]')
         ?.addEventListener('click', () => {
           if (!this.lensingData) return;
-          void navigator.clipboard?.writeText(this.lensingData.latex);
-          this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Gravitational lensing deluxetable');
+          void copyTextToClipboard(this.lensingData.latex).then((ok) => {
+            this.opts.onNotify?.(
+              ok ? 'Copied ApJ LaTeX Table' : 'Copy unavailable',
+              ok ? 'Gravitational lensing deluxetable' : 'Clipboard access denied',
+            );
+          });
         });
     } else {
       this.subbarEl.innerHTML = `
@@ -1099,8 +1104,12 @@ export class LensingPhaseSpaceModal {
       });
       this.subbarEl.querySelector('[data-export="ps-latex"]')?.addEventListener('click', () => {
         if (!this.phaseData) return;
-        void navigator.clipboard?.writeText(this.phaseData.latex);
-        this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Rhee+17 infall zone summary');
+        void copyTextToClipboard(this.phaseData.latex).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied ApJ LaTeX Table' : 'Copy unavailable',
+            ok ? 'Rhee+17 infall zone summary' : 'Clipboard access denied',
+          );
+        });
       });
     }
   }

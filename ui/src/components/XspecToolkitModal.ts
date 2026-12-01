@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeExp, safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
@@ -780,8 +781,13 @@ export class XspecToolkitModal {
     this.backdrop.querySelector('[data-xspec-copy]')?.addEventListener('click', () => {
       const text = this.activeScriptText();
       if (!text) return;
-      void navigator.clipboard?.writeText(text);
-      this.options.onNotify?.('Copied script to clipboard', this.activeScriptFilename());
+      const filename = this.activeScriptFilename();
+      void copyTextToClipboard(text).then((ok) => {
+        this.options.onNotify?.(
+          ok ? 'Copied script to clipboard' : 'Copy unavailable',
+          ok ? filename : 'Clipboard access denied',
+        );
+      });
     });
 
     this.backdrop.querySelector('[data-xspec-download]')?.addEventListener('click', () => {

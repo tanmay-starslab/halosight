@@ -3846,9 +3846,13 @@ export class SpectraPane {
     if (this.zoomModal) {
       this.zoomModal.open(payload);
     } else {
-      void this.ensureZoomModal().then((modal) => {
-        modal.open(payload);
-      });
+      void this.ensureZoomModal()
+        .then((modal) => {
+          modal.open(payload);
+        })
+        .catch((err) => {
+          console.warn('Failed to load IonZoomModal', err);
+        });
     }
   }
 
@@ -5408,7 +5412,12 @@ export class SpectraPane {
     if (this.finderCatalogObjectId === obj.id && this.finderCatalogEntries.length > 0) {
       return;
     }
-    const cat = await fetchHostedCatalog(obj);
+    let cat: Awaited<ReturnType<typeof fetchHostedCatalog>> = null;
+    try {
+      cat = await fetchHostedCatalog(obj);
+    } catch {
+      return;
+    }
     if (!cat || store.get().activeObject.id !== obj.id) return;
     this.finderCatalogObjectId = obj.id;
     this.finderCatalogEntries = cat.entries;

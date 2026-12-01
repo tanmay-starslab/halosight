@@ -820,9 +820,17 @@ export class ObsOverlayPicker {
       if (!nameInput.value.trim() || nameInput.value === 'Custom Obs Table') {
         nameInput.value = f.name.replace(/\.(csv|tsv|txt)$/i, '');
       }
-      void f.text().then((txt) => {
-        csvArea.value = txt;
-      });
+      void f
+        .text()
+        .then((txt) => {
+          errBox.hidden = true;
+          csvArea.value = txt;
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          errBox.textContent = `Failed to read file: ${msg}`;
+          errBox.hidden = false;
+        });
     });
 
     submitBtn.addEventListener('click', () => {

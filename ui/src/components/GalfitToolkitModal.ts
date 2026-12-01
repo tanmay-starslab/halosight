@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -780,8 +781,13 @@ export class GalfitToolkitModal {
     root.querySelector<HTMLButtonElement>('[data-gf-copy]')?.addEventListener('click', () => {
       const text = this.currentExportText();
       if (!text) return;
-      void navigator.clipboard?.writeText(text);
-      this.opts.onNotify?.('Copied to clipboard', this.currentExportFilename());
+      const filename = this.currentExportFilename();
+      void copyTextToClipboard(text).then((ok) => {
+        this.opts.onNotify?.(
+          ok ? 'Copied to clipboard' : 'Copy unavailable',
+          ok ? filename : 'Clipboard access denied',
+        );
+      });
     });
 
     root.querySelector<HTMLButtonElement>('[data-gf-download]')?.addEventListener('click', () => {

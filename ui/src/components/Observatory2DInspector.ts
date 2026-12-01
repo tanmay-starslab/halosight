@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import {
   buildTangentWcs,
   computeAperturePhotometry,
@@ -2060,9 +2061,15 @@ export class Observatory2DInspector {
     });
     ov.querySelector('[data-obs2d-ds9-close]')?.addEventListener('click', () => this.closeDs9Dialog());
     ov.querySelector('[data-obs2d-ds9-copy]')?.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(this.ds9Textarea.value);
-      this.ds9StatusEl.textContent = 'Copied DS9 .reg to clipboard';
-      this.opts.onNotify?.('Copied DS9 .reg', `${this.regions.length} regions`);
+      void copyTextToClipboard(this.ds9Textarea.value).then((ok) => {
+        if (ok) {
+          this.ds9StatusEl.textContent = 'Copied DS9 .reg to clipboard';
+          this.opts.onNotify?.('Copied DS9 .reg', `${this.regions.length} regions`);
+        } else {
+          this.ds9StatusEl.textContent = 'Clipboard unavailable — copy from text box above';
+          this.opts.onNotify?.('Copy unavailable', 'Clipboard access denied');
+        }
+      });
     });
     ov.querySelector('[data-obs2d-ds9-download]')?.addEventListener('click', () => {
       const blob = new Blob([this.ds9Textarea.value], { type: 'text/plain;charset=utf-8' });

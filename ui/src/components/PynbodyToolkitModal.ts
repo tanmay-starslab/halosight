@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -1470,7 +1471,11 @@ export class PynbodyToolkitModal {
 
   private copyBibtex(): void {
     if (!this.lastResponse) return;
-    void navigator.clipboard?.writeText(this.lastResponse.bibtex);
-    this.opts.onNotify?.('Copied BibTeX citations', 'Pontzen et al. (2013) and Pontzen & Tremmel (2018)');
+    void copyTextToClipboard(this.lastResponse.bibtex).then((ok) => {
+      this.opts.onNotify?.(
+        ok ? 'Copied BibTeX citations' : 'Copy unavailable',
+        ok ? 'Pontzen et al. (2013) and Pontzen & Tremmel (2018)' : 'Clipboard access denied',
+      );
+    });
   }
 }

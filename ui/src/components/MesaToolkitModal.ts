@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -856,8 +857,12 @@ export class MesaToolkitModal {
               ? this.result?.run_mesa_sh
               : this.result?.bibtex;
         if (!text) return;
-        void navigator.clipboard?.writeText(text);
-        this.opts.onNotify?.('Copied to clipboard', kind ?? 'MESA export');
+        void copyTextToClipboard(text).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied to clipboard' : 'Copy unavailable',
+            ok ? (kind ?? 'MESA export') : 'Clipboard access denied',
+          );
+        });
       });
     });
 

@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -616,8 +617,12 @@ export class RadexToolkitModal {
         const key = btn.dataset.radexCopy as 'radex_inp' | 'run_despotic_py' | 'bibtex' | undefined;
         if (!key || !this.result) return;
         const text = this.result[key];
-        void navigator.clipboard?.writeText(text);
-        this.opts.onNotify?.('Copied to clipboard', key);
+        void copyTextToClipboard(text).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied to clipboard' : 'Copy unavailable',
+            ok ? key : 'Clipboard access denied',
+          );
+        });
       });
     });
 
