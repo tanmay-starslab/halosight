@@ -667,6 +667,10 @@ function ensureInspectorStyles(): void {
     .obs2d-pv-panel.visible {
       display: flex;
     }
+    .obs2d-pv-panel.visible .obs2d-pv-canvas-wrap {
+      flex: 1 1 auto;
+      min-height: 96px;
+    }
     [data-theme='light'] .obs2d-pv-panel {
       background: #ffffff;
       border-color: rgba(17, 19, 24, 0.14);

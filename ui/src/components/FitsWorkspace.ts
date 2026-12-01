@@ -196,6 +196,16 @@ function ensureFitsWorkspaceStyles(): void {
       min-height: 140px;
       margin: 0 10px 8px;
     }
+    .cgs-fits-body > .obs2d-pv-panel.visible {
+      height: 168px;
+      min-height: 136px;
+    }
+    @media (max-height: 760px) {
+      .cgs-fits-body > .obs2d-pv-panel.visible {
+        height: 136px;
+        min-height: 112px;
+      }
+    }
     .cgs-fits-body > .obs2d-drawer {
       flex-shrink: 0;
       margin: 0 10px 10px;
