@@ -35839,7 +35839,7 @@ html[data-font-scale='120'] {
   right: 16px;
   bottom: 16px;
   z-index: 1180;
-  height: min(440px, 56vh);
+  height: min(var(--cgs-terminal-height, 360px), 78vh);
   display: flex;
   flex-direction: column;
   background: var(--bg-surface-solid);
@@ -36122,7 +36122,7 @@ html[data-font-scale='120'] {
 
 .terminal-entry-cmd {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
+  font-size: var(--cgs-terminal-font-size, 12px);
   font-weight: 600;
   color: var(--text-primary);
   word-break: break-word;
@@ -36183,7 +36183,7 @@ html[data-font-scale='120'] {
   margin: 0;
   padding: 10px 12px;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
+  font-size: var(--cgs-terminal-font-size, 12px);
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;
@@ -36222,7 +36222,7 @@ html[data-font-scale='120'] {
 
 .terminal-prompt {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 13px;
+  font-size: var(--cgs-terminal-font-size, 13px);
   font-weight: 700;
   color: var(--accent-text);
 }
@@ -36231,7 +36231,7 @@ html[data-font-scale='120'] {
   flex: 1 1 auto;
   min-width: 0;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 13px;
+  font-size: var(--cgs-terminal-font-size, 13px);
   padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid var(--border-strong);
@@ -36512,4 +36512,186 @@ html[data-font-scale='120'] {
   min-height: 0;
   overflow-y: auto !important;
   overscroll-behavior: contain;
+}
+
+/* ============================================================================
+   Customizable Accent Themes (WCAG 2.2 AA Dark & Light), Layout, Terminal & Callouts
+   ============================================================================ */
+
+[data-theme='dark'][data-accent-theme='sapphire'] {
+  --accent: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-border: rgba(96, 165, 250, 0.48);
+  --accent-text: #93c5fd;
+  --focus-ring: rgba(96, 165, 250, 0.82);
+  --focus-ring-soft: rgba(96, 165, 250, 0.22);
+}
+
+[data-theme='light'][data-accent-theme='sapphire'] {
+  --accent: #1d4ed8;
+  --accent-soft: rgba(29, 78, 216, 0.12);
+  --accent-border: rgba(29, 78, 216, 0.48);
+  --accent-text: #1e40af;
+  --focus-ring: rgba(29, 78, 216, 0.80);
+  --focus-ring-soft: rgba(29, 78, 216, 0.18);
+}
+
+[data-theme='dark'][data-accent-theme='solar'] {
+  --accent: #dca843;
+  --accent-soft: rgba(217, 164, 65, 0.15);
+  --accent-border: rgba(217, 164, 65, 0.46);
+  --accent-text: #f2cf80;
+  --focus-ring: rgba(220, 168, 67, 0.78);
+  --focus-ring-soft: rgba(220, 168, 67, 0.22);
+}
+
+[data-theme='light'][data-accent-theme='solar'] {
+  --accent: #9a6508;
+  --accent-soft: rgba(154, 101, 8, 0.14);
+  --accent-border: rgba(154, 101, 8, 0.50);
+  --accent-text: #5c3b00;
+  --focus-ring: rgba(154, 101, 8, 0.80);
+  --focus-ring-soft: rgba(154, 101, 8, 0.18);
+}
+
+[data-theme='dark'][data-accent-theme='emerald'] {
+  --accent: #34d399;
+  --accent-soft: rgba(16, 185, 129, 0.16);
+  --accent-border: rgba(52, 211, 153, 0.46);
+  --accent-text: #6ee7b7;
+  --focus-ring: rgba(52, 211, 153, 0.80);
+  --focus-ring-soft: rgba(52, 211, 153, 0.22);
+}
+
+[data-theme='light'][data-accent-theme='emerald'] {
+  --accent: #047857;
+  --accent-soft: rgba(4, 120, 87, 0.13);
+  --accent-border: rgba(4, 120, 87, 0.48);
+  --accent-text: #065f46;
+  --focus-ring: rgba(4, 120, 87, 0.80);
+  --focus-ring-soft: rgba(4, 120, 87, 0.18);
+}
+
+[data-theme='dark'][data-accent-theme='amethyst'] {
+  --accent: #a78bfa;
+  --accent-soft: rgba(139, 92, 246, 0.18);
+  --accent-border: rgba(167, 139, 250, 0.48);
+  --accent-text: #c4b5fd;
+  --focus-ring: rgba(167, 139, 250, 0.82);
+  --focus-ring-soft: rgba(167, 139, 250, 0.22);
+}
+
+[data-theme='light'][data-accent-theme='amethyst'] {
+  --accent: #6d28d9;
+  --accent-soft: rgba(109, 40, 217, 0.12);
+  --accent-border: rgba(109, 40, 217, 0.48);
+  --accent-text: #5b21b6;
+  --focus-ring: rgba(109, 40, 217, 0.80);
+  --focus-ring-soft: rgba(109, 40, 217, 0.18);
+}
+
+[data-theme='dark'][data-accent-theme='graphite'] {
+  --accent: #d4d4d8;
+  --accent-soft: rgba(212, 212, 216, 0.14);
+  --accent-border: rgba(212, 212, 216, 0.42);
+  --accent-text: #e4e4e7;
+  --focus-ring: rgba(228, 228, 231, 0.78);
+  --focus-ring-soft: rgba(228, 228, 231, 0.20);
+}
+
+[data-theme='light'][data-accent-theme='graphite'] {
+  --accent: #27272a;
+  --accent-soft: rgba(39, 39, 42, 0.10);
+  --accent-border: rgba(39, 39, 42, 0.42);
+  --accent-text: #18181b;
+  --focus-ring: rgba(39, 39, 42, 0.78);
+  --focus-ring-soft: rgba(39, 39, 42, 0.16);
+}
+
+.settings-group-heading {
+  font-size: var(--fs-xs, 11.5px);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 10px 14px 4px;
+}
+
+.settings-accent-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.settings-accent-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 32px;
+  min-width: 24px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: var(--fs-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.settings-accent-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.settings-accent-btn.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.settings-accent-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.settings-accent-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--swatch-dark);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+[data-theme='light'] .settings-accent-swatch {
+  background: var(--swatch-light);
+  border-color: rgba(17, 19, 24, 0.22);
+}
+
+.settings-accent-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 720px) {
+  .settings-accent-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.terminal-meta-autosave {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+[data-beginner-explanations='false'] [data-beginner-callout],
+[data-beginner-explanations='false'] .beginner-callout {
+  display: none !important;
 }

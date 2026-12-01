@@ -3,22 +3,28 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  ACCENT_THEME_OPTIONS,
   AI_PROVIDER_DEFAULTS,
   AI_PROVIDER_ORDER,
   AI_TOOL_ORDER,
   BRAND_LOGO_OPTIONS,
   SETTINGS_STORAGE_KEY,
   SettingsStore,
+  WORKSPACE_LAYOUT_PRESETS,
+  clampTerminalFontSize,
+  clampTerminalHeightPx,
   clearAiProviderApiKey,
   clearAiSessionApiKey,
   clearAllAiProviderApiKeys,
   filterAllowedAiTools,
   findBlockedAiTools,
+  getAccentThemeOption,
   getAiKeyStorageMode,
   getAiProviderApiKey,
   getAiSessionApiKey,
   getBrandLogoOption,
   getDefaultSettings,
+  getWorkspaceLayoutPresetSpec,
   isAiSessionStorageOptIn,
   isAiToolAllowed,
   resolveAiFallbackChain,
@@ -58,11 +64,28 @@ function installFakeDom() {
   const prevLocal = globalThis.localStorage;
   const prevSession = globalThis.sessionStorage;
   const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
   const local = new MemoryStorage();
   const session = new MemoryStorage();
   const styleProps = new Map<string, string>();
+  const classSet = new Set<string>();
+  const attrs = new Map<string, string>();
   const fakeEl = {
     dataset: {} as Record<string, string>,
+    setAttribute: (k: string, v: string) => attrs.set(k, v),
+    getAttribute: (k: string) => attrs.get(k) ?? null,
+    removeAttribute: (k: string) => attrs.delete(k),
+    classList: {
+      add: (...cls: string[]) => cls.forEach((c) => classSet.add(c)),
+      remove: (...cls: string[]) => cls.forEach((c) => classSet.delete(c)),
+      toggle: (c: string, force?: boolean) => {
+        const next = force !== undefined ? force : !classSet.has(c);
+        if (next) classSet.add(c);
+        else classSet.delete(c);
+        return next;
+      },
+      contains: (c: string) => classSet.has(c),
+    },
     style: {
       setProperty: (k: string, v: string) => styleProps.set(k, v),
       getPropertyValue: (k: string) => styleProps.get(k) ?? '',
@@ -93,6 +116,14 @@ function installFakeDom() {
     configurable: true,
   });
 
+  Object.defineProperty(globalThis, 'requestAnimationFrame', {
+    value: (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    },
+    configurable: true,
+  });
+
   return {
     local,
     session,
@@ -104,6 +135,7 @@ function installFakeDom() {
       Object.defineProperty(globalThis, 'localStorage', { value: prevLocal, configurable: true });
       Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
       Object.defineProperty(globalThis, 'document', { value: prevDoc, configurable: true });
+      Object.defineProperty(globalThis, 'requestAnimationFrame', { value: prevRaf, configurable: true });
     },
   };
 }
@@ -625,6 +657,7 @@ describe('settingsStore', () => {
       assert.equal(upgradedCfg.modelId, 'gpt-4.1-nano');
       assert.equal(upgraded.get().aiProfiles.openai.baseUrl, 'https://legacy-local.example.org/v1');
       assert.equal(upgraded.get().aiProfiles.openai.modelId, 'gpt-4.1-nano');
+      upgraded.dispose();
 
       // 4. constructor() with provider-only persisted state syncs aiBaseUrl/aiModelId to that provider
       env.local.setItem(
@@ -639,6 +672,7 @@ describe('settingsStore', () => {
       assert.equal(synced.get().aiFallbackProvider, 'none');
       assert.equal(synced.get().aiBaseUrl, AI_PROVIDER_DEFAULTS.openrouter.baseUrl);
       assert.equal(synced.get().aiModelId, AI_PROVIDER_DEFAULTS.openrouter.modelId);
+      synced.dispose();
 
       settingsStore.reset();
     } finally {
@@ -750,5 +784,138 @@ describe('settingsStore', () => {
     } finally {
       env.restore();
     }
+  });
+
+  it('supports customizable accentTheme, workspaceLayoutPreset, terminal preferences, and showBeginnerExplanations', () => {
+    const d = getDefaultSettings();
+    assert.equal(d.accentTheme, 'sapphire');
+    assert.equal(d.workspaceLayoutPreset, 'balanced');
+    assert.equal(d.terminalFontSize, 12);
+    assert.equal(d.terminalHeightPx, 360);
+    assert.equal(d.terminalAutoSaveArtifacts, false);
+    assert.equal(d.showBeginnerExplanations, true);
+
+    assert.deepEqual(
+      ACCENT_THEME_OPTIONS.map((o) => o.id),
+      ['sapphire', 'solar', 'emerald', 'amethyst', 'graphite'],
+    );
+    assert.deepEqual(
+      WORKSPACE_LAYOUT_PRESETS.map((p) => p.id),
+      ['balanced', 'spectra_focus', 'canvas_focus', 'compact'],
+    );
+
+    assert.equal(clampTerminalFontSize(8), 11);
+    assert.equal(clampTerminalFontSize(22), 16);
+    assert.equal(clampTerminalFontSize(13.6), 14);
+    assert.equal(clampTerminalFontSize('bad'), 12);
+
+    assert.equal(clampTerminalHeightPx(90), 180);
+    assert.equal(clampTerminalHeightPx(900), 520);
+    assert.equal(clampTerminalHeightPx(415.4), 415);
+    assert.equal(clampTerminalHeightPx(Number.NaN), 360);
+
+    const sanitized = sanitizeSettingsPatch({
+      accentTheme: 'neon_rainbow',
+      workspaceLayoutPreset: 'unknown_layout',
+      terminalFontSize: 99,
+      terminalHeightPx: 100,
+      terminalAutoSaveArtifacts: true,
+      showBeginnerExplanations: false,
+    });
+    assert.equal(sanitized.accentTheme, undefined);
+    assert.equal(sanitized.workspaceLayoutPreset, undefined);
+    assert.equal(sanitized.terminalFontSize, 16);
+    assert.equal(sanitized.terminalHeightPx, 180);
+    assert.equal(sanitized.terminalAutoSaveArtifacts, true);
+    assert.equal(sanitized.showBeginnerExplanations, false);
+
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+
+      // Switch accentTheme in dark mode and verify CSS custom properties
+      settingsStore.update({ accentTheme: 'emerald' });
+      assert.equal(env.fakeEl.dataset.accentTheme, 'emerald');
+      assert.equal(env.styleProps.get('--accent-text'), getAccentThemeOption('emerald').dark.accentText);
+
+      // Switch theme to light and verify accent tokens swap to light WCAG AA palette
+      settingsStore.update({ themePreference: 'light' });
+      assert.equal(env.styleProps.get('--accent-text'), getAccentThemeOption('emerald').light.accentText);
+      assert.equal(env.styleProps.get('--accent-border'), getAccentThemeOption('emerald').light.accentBorder);
+
+      // Workspace layout presets apply split ratio & density automatically
+      settingsStore.update({ workspaceLayoutPreset: 'spectra_focus' });
+      assert.equal(settingsStore.get().workspaceLayoutPreset, 'spectra_focus');
+      assert.equal(
+        settingsStore.get().defaultSpectraSplitPct,
+        getWorkspaceLayoutPresetSpec('spectra_focus').spectraSplitPct,
+      );
+      assert.equal(settingsStore.get().uiDensity, 'standard');
+      assert.equal(env.fakeEl.dataset.workspaceLayout, 'spectra_focus');
+
+      settingsStore.update({ workspaceLayoutPreset: 'compact' });
+      assert.equal(settingsStore.get().uiDensity, 'compact');
+      assert.equal(
+        settingsStore.get().defaultSpectraSplitPct,
+        getWorkspaceLayoutPresetSpec('compact').spectraSplitPct,
+      );
+
+      // Terminal preferences & beginner explanations sync live CSS variables and dataset
+      settingsStore.update({
+        terminalFontSize: 15,
+        terminalHeightPx: 460,
+        terminalAutoSaveArtifacts: true,
+        showBeginnerExplanations: false,
+      });
+      assert.equal(env.styleProps.get('--cgs-terminal-font-size'), '15px');
+      assert.equal(env.styleProps.get('--cgs-terminal-height'), '460px');
+      assert.equal(env.fakeEl.dataset.terminalFontSize, '15');
+      assert.equal(env.fakeEl.dataset.terminalHeightPx, '460');
+      assert.equal(env.fakeEl.dataset.terminalAutoSave, 'true');
+      assert.equal(env.fakeEl.dataset.beginnerExplanations, 'false');
+
+      // JSON export/import round-trip
+      const exported = settingsStore.exportJson();
+      settingsStore.reset();
+      assert.equal(settingsStore.get().accentTheme, 'sapphire');
+      assert.equal(settingsStore.get().terminalFontSize, 12);
+
+      const imported = settingsStore.importJson(exported);
+      assert.equal(imported.ok, true);
+      assert.equal(settingsStore.get().accentTheme, 'emerald');
+      assert.equal(settingsStore.get().workspaceLayoutPreset, 'compact');
+      assert.equal(settingsStore.get().terminalFontSize, 15);
+      assert.equal(settingsStore.get().terminalHeightPx, 460);
+      assert.equal(settingsStore.get().terminalAutoSaveArtifacts, true);
+      assert.equal(settingsStore.get().showBeginnerExplanations, false);
+
+      settingsStore.reset();
+    } finally {
+      env.restore();
+    }
+
+    // Verify SettingsModal, TerminalDrawer, and studio.css wiring
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    const termSrc = readFileSync(resolve(process.cwd(), 'src/components/TerminalDrawer.ts'), 'utf8');
+    const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+
+    assert.ok(modalSrc.includes('data-setting-seg="accentTheme"'));
+    assert.ok(modalSrc.includes('data-setting-seg="workspaceLayoutPreset"'));
+    assert.ok(modalSrc.includes('data-setting-range="terminalFontSize"'));
+    assert.ok(modalSrc.includes('data-setting-range="terminalHeightPx"'));
+    assert.ok(modalSrc.includes('data-setting="terminalAutoSaveArtifacts"'));
+    assert.ok(modalSrc.includes('data-setting="showBeginnerExplanations"'));
+
+    assert.ok(termSrc.includes('--cgs-terminal-font-size'));
+    assert.ok(termSrc.includes('--cgs-terminal-height'));
+    assert.ok(termSrc.includes('terminalAutoSaveArtifacts'));
+
+    for (const themeId of ['sapphire', 'solar', 'emerald', 'amethyst', 'graphite']) {
+      assert.ok(cssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']`));
+      assert.ok(cssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']`));
+    }
+    assert.ok(cssSrc.includes('var(--cgs-terminal-height'));
+    assert.ok(cssSrc.includes('var(--cgs-terminal-font-size'));
+    assert.ok(cssSrc.includes("[data-beginner-explanations='false']"));
   });
 });

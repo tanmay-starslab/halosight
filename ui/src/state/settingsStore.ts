@@ -7,6 +7,162 @@ export type MathTypographyMode = 'latex' | 'plain';
 export type UiDensityMode = 'compact' | 'standard';
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type FontScalePct = 90 | 100 | 110 | 120;
+export type AccentThemeId = 'sapphire' | 'solar' | 'emerald' | 'amethyst' | 'graphite';
+export type WorkspaceLayoutPreset = 'balanced' | 'spectra_focus' | 'canvas_focus' | 'compact';
+
+export interface AccentThemeTokens {
+  accent: string;
+  accentSoft: string;
+  accentBorder: string;
+  accentText: string;
+  focusRing: string;
+  focusRingSoft: string;
+}
+
+export interface AccentThemeOption {
+  id: AccentThemeId;
+  label: string;
+  swatchDark: string;
+  swatchLight: string;
+  dark: AccentThemeTokens;
+  light: AccentThemeTokens;
+}
+
+export const ACCENT_THEME_OPTIONS: readonly AccentThemeOption[] = [
+  {
+    id: 'sapphire',
+    label: 'Sapphire',
+    swatchDark: '#60a5fa',
+    swatchLight: '#1d4ed8',
+    dark: {
+      accent: '#60a5fa',
+      accentSoft: 'rgba(59, 130, 246, 0.16)',
+      accentBorder: 'rgba(96, 165, 250, 0.48)',
+      accentText: '#93c5fd',
+      focusRing: 'rgba(96, 165, 250, 0.82)',
+      focusRingSoft: 'rgba(96, 165, 250, 0.22)',
+    },
+    light: {
+      accent: '#1d4ed8',
+      accentSoft: 'rgba(29, 78, 216, 0.12)',
+      accentBorder: 'rgba(29, 78, 216, 0.48)',
+      accentText: '#1e40af',
+      focusRing: 'rgba(29, 78, 216, 0.80)',
+      focusRingSoft: 'rgba(29, 78, 216, 0.18)',
+    },
+  },
+  {
+    id: 'solar',
+    label: 'Solar',
+    swatchDark: '#dca843',
+    swatchLight: '#9a6508',
+    dark: {
+      accent: '#dca843',
+      accentSoft: 'rgba(217, 164, 65, 0.15)',
+      accentBorder: 'rgba(217, 164, 65, 0.46)',
+      accentText: '#f2cf80',
+      focusRing: 'rgba(220, 168, 67, 0.78)',
+      focusRingSoft: 'rgba(220, 168, 67, 0.22)',
+    },
+    light: {
+      accent: '#9a6508',
+      accentSoft: 'rgba(154, 101, 8, 0.14)',
+      accentBorder: 'rgba(154, 101, 8, 0.50)',
+      accentText: '#5c3b00',
+      focusRing: 'rgba(154, 101, 8, 0.80)',
+      focusRingSoft: 'rgba(154, 101, 8, 0.18)',
+    },
+  },
+  {
+    id: 'emerald',
+    label: 'Emerald',
+    swatchDark: '#34d399',
+    swatchLight: '#047857',
+    dark: {
+      accent: '#34d399',
+      accentSoft: 'rgba(16, 185, 129, 0.16)',
+      accentBorder: 'rgba(52, 211, 153, 0.46)',
+      accentText: '#6ee7b7',
+      focusRing: 'rgba(52, 211, 153, 0.80)',
+      focusRingSoft: 'rgba(52, 211, 153, 0.22)',
+    },
+    light: {
+      accent: '#047857',
+      accentSoft: 'rgba(4, 120, 87, 0.13)',
+      accentBorder: 'rgba(4, 120, 87, 0.48)',
+      accentText: '#065f46',
+      focusRing: 'rgba(4, 120, 87, 0.80)',
+      focusRingSoft: 'rgba(4, 120, 87, 0.18)',
+    },
+  },
+  {
+    id: 'amethyst',
+    label: 'Amethyst',
+    swatchDark: '#a78bfa',
+    swatchLight: '#6d28d9',
+    dark: {
+      accent: '#a78bfa',
+      accentSoft: 'rgba(139, 92, 246, 0.18)',
+      accentBorder: 'rgba(167, 139, 250, 0.48)',
+      accentText: '#c4b5fd',
+      focusRing: 'rgba(167, 139, 250, 0.82)',
+      focusRingSoft: 'rgba(167, 139, 250, 0.22)',
+    },
+    light: {
+      accent: '#6d28d9',
+      accentSoft: 'rgba(109, 40, 217, 0.12)',
+      accentBorder: 'rgba(109, 40, 217, 0.48)',
+      accentText: '#5b21b6',
+      focusRing: 'rgba(109, 40, 217, 0.80)',
+      focusRingSoft: 'rgba(109, 40, 217, 0.18)',
+    },
+  },
+  {
+    id: 'graphite',
+    label: 'Graphite',
+    swatchDark: '#d4d4d8',
+    swatchLight: '#27272a',
+    dark: {
+      accent: '#d4d4d8',
+      accentSoft: 'rgba(212, 212, 216, 0.14)',
+      accentBorder: 'rgba(212, 212, 216, 0.42)',
+      accentText: '#e4e4e7',
+      focusRing: 'rgba(228, 228, 231, 0.78)',
+      focusRingSoft: 'rgba(228, 228, 231, 0.20)',
+    },
+    light: {
+      accent: '#27272a',
+      accentSoft: 'rgba(39, 39, 42, 0.10)',
+      accentBorder: 'rgba(39, 39, 42, 0.42)',
+      accentText: '#18181b',
+      focusRing: 'rgba(39, 39, 42, 0.78)',
+      focusRingSoft: 'rgba(39, 39, 42, 0.16)',
+    },
+  },
+];
+
+export function getAccentThemeOption(id: AccentThemeId): AccentThemeOption {
+  return ACCENT_THEME_OPTIONS.find((opt) => opt.id === id) ?? ACCENT_THEME_OPTIONS[0];
+}
+
+export interface WorkspaceLayoutPresetSpec {
+  id: WorkspaceLayoutPreset;
+  label: string;
+  spectraSplitPct: number;
+  uiDensity: UiDensityMode;
+}
+
+export const WORKSPACE_LAYOUT_PRESETS: readonly WorkspaceLayoutPresetSpec[] = [
+  { id: 'balanced', label: 'Balanced', spectraSplitPct: 58, uiDensity: 'standard' },
+  { id: 'spectra_focus', label: 'Spectra Focus', spectraSplitPct: 70, uiDensity: 'standard' },
+  { id: 'canvas_focus', label: 'Canvas Focus', spectraSplitPct: 36, uiDensity: 'standard' },
+  { id: 'compact', label: 'Compact', spectraSplitPct: 54, uiDensity: 'compact' },
+];
+
+export function getWorkspaceLayoutPresetSpec(id: WorkspaceLayoutPreset): WorkspaceLayoutPresetSpec {
+  return WORKSPACE_LAYOUT_PRESETS.find((p) => p.id === id) ?? WORKSPACE_LAYOUT_PRESETS[0];
+}
+
 export type BrandLogoId =
   | 'solar_sapphire'
   | 'liquid_crystal'
@@ -141,10 +297,14 @@ export interface StudioSettings {
   tooltipShowPhysics: boolean;
   /** Show the explanatory body text on hover, not just the title. */
   tooltipShowDetails: boolean;
+  /** Show progressive-disclosure scientific intuition callouts. */
+  showBeginnerExplanations: boolean;
 
   // Appearance & Workspace
   theme: ThemeMode;
   themePreference: ThemePreference;
+  accentTheme: AccentThemeId;
+  workspaceLayoutPreset: WorkspaceLayoutPreset;
   brandLogo: BrandLogoId;
   colorblindSafe: boolean;
   mathTypography: MathTypographyMode;
@@ -155,6 +315,11 @@ export interface StudioSettings {
   soundEnabled: boolean;
   defaultScale: ScaleId;
   showPerfFooter: boolean;
+
+  // Terminal & Developer
+  terminalFontSize: number;
+  terminalHeightPx: number;
+  terminalAutoSaveArtifacts: boolean;
 
   // 3D & GPU Rendering
   rendererPreference: RendererPreference;
@@ -584,6 +749,35 @@ function isValidBrandLogo(v: unknown): v is BrandLogoId {
   );
 }
 
+function isValidAccentTheme(v: unknown): v is AccentThemeId {
+  return (
+    v === 'sapphire' ||
+    v === 'solar' ||
+    v === 'emerald' ||
+    v === 'amethyst' ||
+    v === 'graphite'
+  );
+}
+
+function isValidWorkspaceLayoutPreset(v: unknown): v is WorkspaceLayoutPreset {
+  return (
+    v === 'balanced' ||
+    v === 'spectra_focus' ||
+    v === 'canvas_focus' ||
+    v === 'compact'
+  );
+}
+
+export function clampTerminalFontSize(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 12;
+  return Math.max(11, Math.min(16, Math.round(v)));
+}
+
+export function clampTerminalHeightPx(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 360;
+  return Math.max(180, Math.min(520, Math.round(v)));
+}
+
 function isValidMathMode(v: unknown): v is MathTypographyMode {
   return v === 'latex' || v === 'plain';
 }
@@ -901,9 +1095,12 @@ export function getDefaultSettings(): StudioSettings {
     tooltipShowShortcuts: true,
     tooltipShowPhysics: false,
     tooltipShowDetails: false,
+    showBeginnerExplanations: true,
 
     theme: 'dark',
     themePreference: 'dark',
+    accentTheme: 'sapphire',
+    workspaceLayoutPreset: 'balanced',
     brandLogo: 'solar_sapphire',
     colorblindSafe: false,
     mathTypography: 'latex',
@@ -914,6 +1111,10 @@ export function getDefaultSettings(): StudioSettings {
     soundEnabled: false,
     defaultScale: 'CGM',
     showPerfFooter: true,
+
+    terminalFontSize: 12,
+    terminalHeightPx: 360,
+    terminalAutoSaveArtifacts: false,
 
     rendererPreference: 'auto',
     svoBrickBudgetMb: 512,
@@ -959,6 +1160,9 @@ export function sanitizeSettingsPatch(
   }
   if (typeof raw.tooltipShowPhysics === 'boolean') out.tooltipShowPhysics = raw.tooltipShowPhysics;
   if (typeof raw.tooltipShowDetails === 'boolean') out.tooltipShowDetails = raw.tooltipShowDetails;
+  if (typeof raw.showBeginnerExplanations === 'boolean') {
+    out.showBeginnerExplanations = raw.showBeginnerExplanations;
+  }
 
   if (isValidThemePref(raw.themePreference)) {
     out.themePreference = raw.themePreference;
@@ -968,6 +1172,10 @@ export function sanitizeSettingsPatch(
     out.themePreference = raw.theme;
   }
 
+  if (isValidAccentTheme(raw.accentTheme)) out.accentTheme = raw.accentTheme;
+  if (isValidWorkspaceLayoutPreset(raw.workspaceLayoutPreset)) {
+    out.workspaceLayoutPreset = raw.workspaceLayoutPreset;
+  }
   if (isValidBrandLogo(raw.brandLogo)) out.brandLogo = raw.brandLogo;
 
   if (typeof raw.colorblindSafe === 'boolean') out.colorblindSafe = raw.colorblindSafe;
@@ -981,6 +1189,16 @@ export function sanitizeSettingsPatch(
   if (typeof raw.soundEnabled === 'boolean') out.soundEnabled = raw.soundEnabled;
   if (isValidScale(raw.defaultScale)) out.defaultScale = raw.defaultScale;
   if (typeof raw.showPerfFooter === 'boolean') out.showPerfFooter = raw.showPerfFooter;
+
+  if (raw.terminalFontSize !== undefined) {
+    out.terminalFontSize = clampTerminalFontSize(raw.terminalFontSize);
+  }
+  if (raw.terminalHeightPx !== undefined) {
+    out.terminalHeightPx = clampTerminalHeightPx(raw.terminalHeightPx);
+  }
+  if (typeof raw.terminalAutoSaveArtifacts === 'boolean') {
+    out.terminalAutoSaveArtifacts = raw.terminalAutoSaveArtifacts;
+  }
 
   if (isValidRenderer(raw.rendererPreference)) out.rendererPreference = raw.rendererPreference;
   if (raw.svoBrickBudgetMb !== undefined) {
@@ -1099,6 +1317,8 @@ export class SettingsStore {
   private listeners = new Set<SettingsListener>();
   private syncingStore = false;
   private syncingSound = false;
+  private unsubStore: (() => void) | null = null;
+  private unsubSound: (() => void) | null = null;
 
   constructor() {
     const defaults = getDefaultSettings();
@@ -1125,7 +1345,7 @@ export class SettingsStore {
     this.persist();
 
     // Bidirectional sync from StudioStore -> SettingsStore
-    store.subscribe((st, changed) => {
+    this.unsubStore = store.subscribe((st, changed) => {
       if (this.syncingStore) return;
       const patch: Partial<StudioSettings> = {};
       if (changed.has('theme') && st.theme !== this.state.theme) {
@@ -1141,7 +1361,7 @@ export class SettingsStore {
     });
 
     // Bidirectional sync from uisfx -> SettingsStore
-    uisfx.subscribe((enabled) => {
+    this.unsubSound = uisfx.subscribe((enabled) => {
       if (this.syncingSound) return;
       if (enabled !== this.state.soundEnabled) {
         this.applyInternalPatch({ soundEnabled: enabled }, { skipSoundSync: true });
@@ -1198,6 +1418,16 @@ export class SettingsStore {
     );
     if (Object.keys(sanitized).length === 0) return;
 
+    if (sanitized.workspaceLayoutPreset !== undefined) {
+      const preset = getWorkspaceLayoutPresetSpec(sanitized.workspaceLayoutPreset);
+      if (sanitized.defaultSpectraSplitPct === undefined) {
+        sanitized.defaultSpectraSplitPct = preset.spectraSplitPct;
+      }
+      if (sanitized.uiDensity === undefined) {
+        sanitized.uiDensity = preset.uiDensity;
+      }
+    }
+
     this.applyInternalPatch(normalizeAiSettingsPatch(sanitized, this.state));
   }
 
@@ -1230,6 +1460,14 @@ export class SettingsStore {
   reset(): void {
     const defaults = getDefaultSettings();
     this.applyInternalPatch(defaults);
+  }
+
+  dispose(): void {
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.unsubSound?.();
+    this.unsubSound = null;
+    this.listeners.clear();
   }
 
   /** Export sanitized non-secret settings as formatted JSON. */
@@ -1395,19 +1633,35 @@ export class SettingsStore {
     if (typeof document === 'undefined') return;
     const s = this.state;
     const logoOpt = getBrandLogoOption(s.brandLogo);
+    const accentOpt = getAccentThemeOption(s.accentTheme);
+    const accentTokens = s.theme === 'light' ? accentOpt.light : accentOpt.dark;
     const apply = (el: HTMLElement | null) => {
       if (!el) return;
       el.dataset.brandLogo = s.brandLogo;
+      el.dataset.accentTheme = s.accentTheme;
+      el.dataset.workspaceLayout = s.workspaceLayoutPreset;
       el.dataset.mathMode = s.mathTypography;
       el.dataset.density = s.uiDensity;
       el.dataset.fontScale = String(s.fontScale);
       el.dataset.reducedMotion = String(s.reducedMotion);
       el.dataset.tooltipsEnabled = String(s.tooltipsEnabled);
+      el.dataset.beginnerExplanations = String(s.showBeginnerExplanations);
       el.dataset.perfFooter = String(s.showPerfFooter);
       el.dataset.rendererPref = s.rendererPreference;
       el.dataset.powerSave = String(s.powerSaveMode);
+      el.dataset.terminalFontSize = String(s.terminalFontSize);
+      el.dataset.terminalHeightPx = String(s.terminalHeightPx);
+      el.dataset.terminalAutoSave = String(s.terminalAutoSaveArtifacts);
       if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
         el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
+        el.style.setProperty('--accent', accentTokens.accent);
+        el.style.setProperty('--accent-soft', accentTokens.accentSoft);
+        el.style.setProperty('--accent-border', accentTokens.accentBorder);
+        el.style.setProperty('--accent-text', accentTokens.accentText);
+        el.style.setProperty('--focus-ring', accentTokens.focusRing);
+        el.style.setProperty('--focus-ring-soft', accentTokens.focusRingSoft);
+        el.style.setProperty('--cgs-terminal-font-size', `${s.terminalFontSize}px`);
+        el.style.setProperty('--cgs-terminal-height', `${s.terminalHeightPx}px`);
       }
     };
     apply(document.documentElement);

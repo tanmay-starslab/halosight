@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { settingsStore, type StudioSettings } from '../state/settingsStore';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -208,6 +209,8 @@ export class TerminalDrawer {
   private historyDraft = '';
   private entrySeq = 1;
   private returnFocusEl: HTMLElement | null = null;
+  private autoSaveArtifacts = false;
+  private unsubSettings: (() => void) | null = null;
 
   constructor(opts: TerminalDrawerOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
@@ -312,8 +315,32 @@ export class TerminalDrawer {
 
     this.el.append(header, this.bannerEl, this.presetsEl, this.logEl, this.formEl);
     this.bindEvents();
+    this.applyTerminalSettings(settingsStore.get());
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (
+        changed.has('terminalFontSize') ||
+        changed.has('terminalHeightPx') ||
+        changed.has('terminalAutoSaveArtifacts')
+      ) {
+        this.applyTerminalSettings(settings);
+        this.renderStatus();
+      }
+    });
     this.renderStatus();
     this.renderLog();
+  }
+
+  private applyTerminalSettings(
+    settings: Pick<
+      StudioSettings,
+      'terminalFontSize' | 'terminalHeightPx' | 'terminalAutoSaveArtifacts'
+    >,
+  ): void {
+    this.el.style.setProperty('--cgs-terminal-font-size', `${settings.terminalFontSize}px`);
+    this.el.style.setProperty('--cgs-terminal-height', `${settings.terminalHeightPx}px`);
+    this.el.dataset.terminalFontSize = String(settings.terminalFontSize);
+    this.el.dataset.terminalHeightPx = String(settings.terminalHeightPx);
+    this.autoSaveArtifacts = settings.terminalAutoSaveArtifacts;
   }
 
   private bindEvents(): void {
@@ -413,6 +440,13 @@ export class TerminalDrawer {
       authChip.className = 'terminal-meta-chip terminal-meta-auth';
       authChip.textContent = 'Auth Token';
       this.metaEl.appendChild(authChip);
+    }
+
+    if (this.autoSaveArtifacts) {
+      const autoChip = document.createElement('span');
+      autoChip.className = 'terminal-meta-chip terminal-meta-autosave';
+      autoChip.textContent = 'Auto-Save';
+      this.metaEl.appendChild(autoChip);
     }
 
     if (enabled) {
@@ -602,7 +636,7 @@ export class TerminalDrawer {
           this.status.disabled_reason = data.error ?? this.status.disabled_reason;
         }
       } else {
-        this.entries.push({
+        const entry: TerminalEntry = {
           id,
           command: data.command ?? trimmed,
           cwd: data.cwd ?? this.status.cwd,
@@ -612,7 +646,11 @@ export class TerminalDrawer {
           truncated: Boolean(data.truncated),
           timed_out: Boolean(data.timed_out),
           duration_ms: data.duration_ms ?? 0,
-        });
+        };
+        this.entries.push(entry);
+        if (this.autoSaveArtifacts && !entry.timed_out && entry.exit_code === 0) {
+          void this.autoSaveEntryArtifact(entry);
+        }
       }
     } catch (err) {
       this.entries.push({
@@ -704,7 +742,30 @@ export class TerminalDrawer {
     return this.openState;
   }
 
+  private async autoSaveEntryArtifact(entry: TerminalEntry): Promise<void> {
+    if (entry.savedArtifactLabel) return;
+    try {
+      const payload = buildTerminalArtifactPayload(entry);
+      const resp = await fetch(`${this.apiBase}/api/ai/artifacts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      const ver = data.artifact?.version ?? 1;
+      entry.savedArtifactLabel = `Saved v${ver}`;
+      this.renderLog();
+      this.onNotify?.('Auto-Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
+    } catch {
+      // silent fallback for auto-save
+    }
+  }
+
   destroy(): void {
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.el.remove();
   }
 }
