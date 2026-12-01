@@ -1481,6 +1481,29 @@ fn build_loopback_probe_client(user_agent: &str) -> Result<reqwest::Client, reqw
         .build()
 }
 
+fn build_loopback_proxy_client(user_agent: &str, timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(user_agent)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .expect("failed to build loopback AI proxy client")
+}
+
+fn is_loopback_url_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 struct AiWorkspaceInner {
     next_id: AtomicU64,
     tasks: RwLock<Vec<AiTask>>,
@@ -1490,6 +1513,7 @@ struct AiWorkspaceInner {
     automations: RwLock<Vec<AiAutomation>>,
     skills_dir: PathBuf,
     proxy_client: reqwest::Client,
+    loopback_proxy_client: reqwest::Client,
     loopback_probe_client: Result<reqwest::Client, String>,
     proxy_timeout: Duration,
     proxy_max_bytes: usize,
@@ -1497,6 +1521,18 @@ struct AiWorkspaceInner {
     ollama_tags_url: String,
     openrouter_exchange_url: String,
     env_override: Option<HashMap<String, String>>,
+}
+
+impl AiWorkspaceInner {
+    fn proxy_client_for(&self, provider: AiProvider, url: &reqwest::Url) -> &reqwest::Client {
+        if matches!(provider, AiProvider::Ollama | AiProvider::OpenaiCompatible)
+            || is_loopback_url_host(url)
+        {
+            &self.loopback_proxy_client
+        } else {
+            &self.proxy_client
+        }
+    }
 }
 
 impl Default for AiWorkspaceState {
@@ -1515,6 +1551,7 @@ impl AiWorkspaceState {
             .timeout(proxy_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let loopback_proxy_client = build_loopback_proxy_client(&user_agent, proxy_timeout);
         let loopback_probe_client =
             build_loopback_probe_client(&user_agent).map_err(|e| e.to_string());
 
@@ -1528,6 +1565,7 @@ impl AiWorkspaceState {
                 automations: RwLock::new(starter_automations()),
                 skills_dir,
                 proxy_client,
+                loopback_proxy_client,
                 loopback_probe_client,
                 proxy_timeout,
                 proxy_max_bytes: MAX_PROXY_RESPONSE_BYTES,
@@ -1571,6 +1609,8 @@ impl AiWorkspaceState {
             .timeout(timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let loopback_proxy_client =
+            build_loopback_proxy_client("cosmic-gas-studio-test", timeout);
         let loopback_probe_client =
             build_loopback_probe_client("cosmic-gas-studio-test").map_err(|e| e.to_string());
 
@@ -1584,6 +1624,7 @@ impl AiWorkspaceState {
                 automations: RwLock::new(starter_automations()),
                 skills_dir,
                 proxy_client,
+                loopback_proxy_client,
                 loopback_probe_client,
                 proxy_timeout: timeout,
                 proxy_max_bytes: max_bytes,
@@ -2374,7 +2415,7 @@ pub async fn proxy_post_handler(
     let mut builder = state
         .ai_workspace
         .inner
-        .proxy_client
+        .proxy_client_for(req.provider, &url)
         .post(url)
         .timeout(state.ai_workspace.inner.proxy_timeout);
 
@@ -2627,7 +2668,7 @@ pub async fn proxy_test_handler(
     let mut builder = state
         .ai_workspace
         .inner
-        .proxy_client
+        .proxy_client_for(req.provider, &url)
         .get(url)
         .timeout(timeout);
 
@@ -4965,7 +5006,7 @@ async fn invoke_llm_completion(
     let mut builder = state
         .ai_workspace
         .inner
-        .proxy_client
+        .proxy_client_for(provider, &url)
         .post(url)
         .timeout(state.ai_workspace.inner.proxy_timeout);
 
@@ -9770,5 +9811,60 @@ mod tests {
             "Live LLM synthesis for single-step raycast at 45 kpc."
         );
         assert_eq!(turn_counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn loopback_providers_select_no_proxy_client_and_refuse_redirects() {
+        let ws = AiWorkspaceState::new(temp_skills_dir("loopback-no-proxy"));
+        let ollama_url = reqwest::Url::parse("http://127.0.0.1:11434/v1/chat/completions").unwrap();
+        let compat_url = reqwest::Url::parse("http://localhost:8000/v1/chat/completions").unwrap();
+        let ipv6_url = reqwest::Url::parse("http://[::1]:11434/v1/chat/completions").unwrap();
+        let cloud_url = reqwest::Url::parse("https://api.openai.com/v1/chat/completions").unwrap();
+
+        assert!(std::ptr::eq(
+            ws.inner.proxy_client_for(AiProvider::Ollama, &ollama_url),
+            &ws.inner.loopback_proxy_client
+        ));
+        assert!(std::ptr::eq(
+            ws.inner
+                .proxy_client_for(AiProvider::OpenaiCompatible, &compat_url),
+            &ws.inner.loopback_proxy_client
+        ));
+        assert!(std::ptr::eq(
+            ws.inner.proxy_client_for(AiProvider::Openai, &ipv6_url),
+            &ws.inner.loopback_proxy_client
+        ));
+        assert!(std::ptr::eq(
+            ws.inner.proxy_client_for(AiProvider::Openai, &cloud_url),
+            &ws.inner.proxy_client
+        ));
+
+        // Verify loopback_proxy_client refuses redirects (Policy::none)
+        let mock_redirect = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "http://127.0.0.1:1/blocked")],
+                    "redirect",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_redirect).await;
+        });
+
+        let target = reqwest::Url::parse(&format!("http://{addr}/v1/chat/completions")).unwrap();
+        let resp = ws
+            .inner
+            .proxy_client_for(AiProvider::Ollama, &target)
+            .post(target)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        handle.abort();
     }
 }
