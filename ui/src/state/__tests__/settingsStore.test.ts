@@ -4,14 +4,23 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   AI_PROVIDER_DEFAULTS,
+  AI_PROVIDER_ORDER,
+  AI_TOOL_ORDER,
   SETTINGS_STORAGE_KEY,
+  clearAiProviderApiKey,
   clearAiSessionApiKey,
+  clearAllAiProviderApiKeys,
+  getAiKeyStorageMode,
+  getAiProviderApiKey,
   getAiSessionApiKey,
   getDefaultSettings,
   isAiSessionStorageOptIn,
+  resolveAiFallbackChain,
   sanitizeAiApiKey,
   sanitizeBaseUrl,
   sanitizeSettingsPatch,
+  setAiKeyStorageMode,
+  setAiProviderApiKey,
   setAiSessionApiKey,
   setAiSessionStorageOptIn,
   settingsStore,
@@ -298,5 +307,168 @@ describe('settingsStore', () => {
 
     assert.ok(cssSrc.includes('var(--cgs-font-scale'), 'studio.css must wire var(--cgs-font-scale)');
     assert.ok(cssSrc.includes('264px'), 'studio.css must widen settings sidebar rail to at least 264px');
+  });
+
+  it('supports independent multi-provider profiles including OpenRouter with tuning clamps', () => {
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+      assert.deepEqual(AI_PROVIDER_ORDER, ['anthropic', 'openai', 'gemini', 'openrouter', 'ollama']);
+
+      settingsStore.updateAiProviderProfile('openrouter', {
+        baseUrl: 'https://openrouter.ai/api/v1/',
+        modelId: 'deepseek/deepseek-r1',
+        reasoningEffort: 'high',
+        temperature: 3.5, // clamped to 2.0
+        maxOutputTokens: 999999, // clamped to 32768
+      });
+
+      settingsStore.updateAiProviderProfile('ollama', {
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        modelId: 'qwen2.5:14b',
+        reasoningEffort: 'low',
+        temperature: -0.5, // clamped to 0
+        maxOutputTokens: 100, // clamped to 256
+      });
+
+      // Switch active provider to openrouter and verify legacy fields sync from profile
+      settingsStore.update({ aiProvider: 'openrouter' });
+      let cfg = settingsStore.getAiProviderConfig();
+      assert.equal(cfg.provider, 'openrouter');
+      assert.equal(cfg.baseUrl, 'https://openrouter.ai/api/v1');
+      assert.equal(cfg.modelId, 'deepseek/deepseek-r1');
+      assert.equal(cfg.reasoningEffort, 'high');
+      assert.equal(cfg.temperature, 2);
+      assert.equal(cfg.maxOutputTokens, 32768);
+
+      // Switch to ollama and verify openrouter profile stays preserved
+      settingsStore.update({ aiProvider: 'ollama' });
+      cfg = settingsStore.getAiProviderConfig();
+      assert.equal(cfg.provider, 'ollama');
+      assert.equal(cfg.baseUrl, 'http://127.0.0.1:11434/v1');
+      assert.equal(cfg.modelId, 'qwen2.5:14b');
+      assert.equal(cfg.reasoningEffort, 'low');
+      assert.equal(cfg.temperature, 0);
+      assert.equal(cfg.maxOutputTokens, 256);
+      assert.equal(
+        settingsStore.get().aiProfiles.openrouter.modelId,
+        'deepseek/deepseek-r1',
+      );
+
+      // Reject credentials in profile baseUrl
+      settingsStore.updateAiProviderProfile('openai', {
+        baseUrl: 'https://user:pass@api.openai.com/v1',
+      });
+      assert.equal(
+        settingsStore.get().aiProfiles.openai.baseUrl,
+        AI_PROVIDER_DEFAULTS.openai.baseUrl,
+      );
+
+      settingsStore.reset();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('supports per-provider Session Only vs Remember on Device key storage and excludes all keys from JSON exports', () => {
+    const env = installFakeDom();
+    try {
+      clearAllAiProviderApiKeys();
+      settingsStore.reset();
+
+      // Default mode is session
+      assert.equal(getAiKeyStorageMode('anthropic'), 'session');
+      assert.equal(setAiProviderApiKey('anthropic', 'sk-ant-session-secret-999', 'session'), true);
+      assert.equal(getAiProviderApiKey('anthropic'), 'sk-ant-session-secret-999');
+      assert.equal(env.session.getItem('cgs_ai_session_api_key_anthropic'), 'sk-ant-session-secret-999');
+      assert.equal(env.local.getItem('cgs_ai_device_api_key_anthropic'), null);
+
+      // Switch to Remember on Device -> moves key from sessionStorage to localStorage
+      setAiKeyStorageMode('anthropic', 'device');
+      assert.equal(getAiKeyStorageMode('anthropic'), 'device');
+      assert.equal(env.session.getItem('cgs_ai_session_api_key_anthropic'), null);
+      assert.equal(env.local.getItem('cgs_ai_device_api_key_anthropic'), 'sk-ant-session-secret-999');
+
+      // Store an OpenRouter key too
+      assert.equal(setAiProviderApiKey('openrouter', 'sk-or-v1-secret-abc', 'device'), true);
+      assert.equal(getAiProviderApiKey('openrouter'), 'sk-or-v1-secret-abc');
+
+      // Strictly excluded from exported JSON and SETTINGS_STORAGE_KEY
+      const exported = settingsStore.exportJson();
+      const persistedSettings = env.local.getItem(SETTINGS_STORAGE_KEY) ?? '';
+      assert.ok(!exported.includes('sk-ant-session-secret-999'));
+      assert.ok(!exported.includes('sk-or-v1-secret-abc'));
+      assert.ok(!persistedSettings.includes('sk-ant-session-secret-999'));
+      assert.ok(!persistedSettings.includes('sk-or-v1-secret-abc'));
+
+      // Switching back to session removes device key
+      setAiKeyStorageMode('anthropic', 'session');
+      assert.equal(env.local.getItem('cgs_ai_device_api_key_anthropic'), null);
+      assert.equal(env.session.getItem('cgs_ai_session_api_key_anthropic'), 'sk-ant-session-secret-999');
+
+      // Clear removes from everywhere
+      clearAiProviderApiKey('anthropic');
+      assert.equal(getAiProviderApiKey('anthropic'), undefined);
+      assert.equal(env.session.getItem('cgs_ai_session_api_key_anthropic'), null);
+      assert.equal(env.local.getItem('cgs_ai_device_api_key_anthropic'), null);
+    } finally {
+      clearAllAiProviderApiKeys();
+      env.restore();
+    }
+  });
+
+  it('validates per-tool allowlists, fallback chains, and runtime budget caps', () => {
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+      assert.deepEqual(AI_TOOL_ORDER, [
+        'raycast',
+        'voigt_fit',
+        'tng_spectra',
+        'field_map',
+        'survey',
+        'export',
+        'slurm',
+      ]);
+
+      // Defaults: scientific tools enabled, slurm opt-in (false)
+      assert.equal(settingsStore.get().aiToolAllowlist.raycast, true);
+      assert.equal(settingsStore.get().aiToolAllowlist.slurm, false);
+
+      settingsStore.setAiToolAllowed('slurm', true);
+      settingsStore.setAiToolAllowed('export', false);
+      assert.equal(settingsStore.get().aiToolAllowlist.slurm, true);
+      assert.equal(settingsStore.get().aiToolAllowlist.export, false);
+
+      // Fallback chain validation: prevents self-fallback
+      assert.deepEqual(resolveAiFallbackChain('anthropic', 'none'), ['anthropic']);
+      assert.deepEqual(resolveAiFallbackChain('anthropic', 'anthropic'), ['anthropic']);
+      assert.deepEqual(resolveAiFallbackChain('anthropic', 'openrouter'), [
+        'anthropic',
+        'openrouter',
+      ]);
+
+      settingsStore.update({
+        aiProvider: 'anthropic',
+        aiFallbackProvider: 'openrouter',
+        aiMaxToolSteps: 100, // clamped to 50
+        aiTokenBudget: 999999, // clamped to 200000
+      });
+      let cfg = settingsStore.getAiProviderConfig();
+      assert.equal(cfg.fallbackProvider, 'openrouter');
+      assert.deepEqual(cfg.fallbackChain, ['anthropic', 'openrouter']);
+      assert.equal(cfg.maxToolSteps, 50);
+      assert.equal(cfg.tokenBudget, 200000);
+
+      // Switching primary provider to match fallback auto-clears self-fallback to 'none'
+      settingsStore.update({ aiProvider: 'openrouter' });
+      cfg = settingsStore.getAiProviderConfig();
+      assert.equal(cfg.fallbackProvider, 'none');
+      assert.deepEqual(cfg.fallbackChain, ['openrouter']);
+
+      settingsStore.reset();
+    } finally {
+      env.restore();
+    }
   });
 });
