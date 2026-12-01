@@ -91,6 +91,7 @@ describe('ExternalToolkitSpec registry', () => {
     }
     assert.ok(registryIds.includes('colossus'), 'Missing colossus toolkit in registry');
     assert.ok(registryIds.includes('halotools'), 'Missing halotools toolkit in registry');
+    assert.ok(registryIds.includes('rebound'), 'Missing rebound toolkit in registry');
 
     for (const id of expectedIds) {
       const spec = getToolkitById(id);

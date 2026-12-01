@@ -1667,6 +1667,15 @@ function bootstrap(): void {
   const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
     void cloudyToolkitModal.open(opts);
   };
+  const reboundToolkitModal = createLazyModal(
+    'reboundToolkit',
+    () => import('./components/ReboundToolkitModal'),
+    (m) => new m.ReboundToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openReboundToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void reboundToolkitModal.open(opts);
+  };
   const colossusToolkitModal = createLazyModal(
     'colossusToolkit',
     () => import('./components/ColossusToolkitModal'),
@@ -2512,6 +2521,11 @@ function bootstrap(): void {
       case 'cloudy-toolkit':
       case 'cloudy-studio':
         openCloudyToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'rebound':
+      case 'rebound-toolkit':
+      case 'rebound-studio':
+        openReboundToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'colossus':
       case 'colossus-toolkit':
@@ -4801,6 +4815,7 @@ function bootstrap(): void {
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
+    onOpenReboundToolkit: () => openReboundToolkit(),
     onOpenColossusToolkit: () => openColossusToolkit(),
     onOpenPynbodyToolkit: () => openPynbodyToolkit(),
     onOpenRockstarToolkit: () => openRockstarToolkit(),

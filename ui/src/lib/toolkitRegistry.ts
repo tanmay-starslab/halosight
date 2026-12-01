@@ -524,6 +524,44 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'halotools',
     keywords: ['halotools', 'halomod', 'hod', 'zheng07', 'clustering', 'power spectrum', 'wp', 'bias', 'satellite'],
   },
+  {
+    id: 'rebound',
+    name: 'REBOUND',
+    domain: 'dynamics',
+    domainLabel: 'Symplectic N-Body Dynamics',
+    summary:
+      'WHFast and Velocity-Verlet symplectic N-body integration with energy conservation, orbital elements, and MEGNO chaos diagnostics.',
+    citation: 'Rein & Liu (2012), A&A, 537, A128; Rein & Tamayo (2015), MNRAS, 452, 376',
+    bibtex: `@article{Rein2012AA...537A.128R,
+  author  = {Rein, Hanno and Liu, Shang-Fei},
+  title   = {REBOUND: an open-source multi-purpose N-body code for collisional dynamics},
+  journal = {A&A},
+  year    = {2012},
+  volume  = {537},
+  pages   = {A128},
+  doi     = {10.1051/0004-6361/201118085}
+}`,
+    nativeEngineLabel: 'Instant Rust WHFast & Verlet',
+    externalCodeName: 'REBOUND (C99 / Python)',
+    installCmd: 'pip install rebound',
+    canonicalDeckFilename: 'run_rebound.py',
+    supportsPopout: true,
+    deepLinkLabId: 'rebound-toolkit',
+    keywords: [
+      'rebound',
+      'n-body',
+      'symplectic',
+      'whfast',
+      'verlet',
+      'kozai',
+      'lidov',
+      'megno',
+      'chaos',
+      'exoplanet',
+      'smbh',
+      'orbits',
+    ],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -543,6 +581,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'rebound-toolkit': 'rebound',
+  'rebound-studio': 'rebound',
   halomod: 'halotools',
   'halotools-halomod': 'halotools',
   'halotools-toolkit': 'halotools',
@@ -790,6 +830,22 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'rebound':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale}`,
+        `import rebound`,
+        `sim = rebound.Simulation()`,
+        `sim.integrator = "whfast"`,
+        `sim.dt = 0.01`,
+        `sim.add(m=1.0)`,
+        `sim.add(m=1e-3, a=1.0, e=0.05)`,
+        `sim.add(m=0.5, a=9.5, e=0.2, inc=1.2566)`,
+        `sim.move_to_com()`,
+        `sim.init_megno()`,
+        `sim.integrate(628.3185)`,
       ].join('\n');
 
     case 'halotools':

@@ -44,6 +44,7 @@ export type LabHubActionKey =
   | 'onOpenVoigtLab'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
+  | 'onOpenReboundToolkit'
   | 'onOpenColossusToolkit'
   | 'onOpenPynbodyToolkit'
   | 'onOpenBlindFinder'
@@ -241,6 +242,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'scatter',
     keywords: ['cloudy', 'photoionization', 'cooling', 'hm12', 'fg20', 'agn', 'hden', 'deck'],
+  },
+  {
+    id: 'rebound-toolkit',
+    actionKey: 'onOpenReboundToolkit',
+    title: 'REBOUND N-Body Dynamics Studio',
+    description: 'Integrate exoplanets, Kozai-Lidov triples, and binary SMBHs with WHFast and MEGNO.',
+    category: 'cosmology-exoplanets',
+    icon: 'scatter',
+    keywords: ['rebound', 'n-body', 'symplectic', 'whfast', 'verlet', 'kozai', 'megno', 'chaos'],
   },
   {
     id: 'colossus-toolkit',

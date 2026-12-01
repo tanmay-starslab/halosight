@@ -54,6 +54,7 @@ pub mod proto_disk_api;
 pub mod pynbody_toolkit_api;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
+pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
 pub mod remote_ssh;
@@ -889,6 +890,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
         .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
+        .route(
+            "/api/toolkits/rebound/run",
+            post(rebound_toolkit_api::rebound_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/rebound/status",
+            get(rebound_toolkit_api::rebound_toolkit_status_handler),
+        )
         .route(
             "/api/toolkits/colossus/run",
             post(colossus_toolkit_api::colossus_run_handler),

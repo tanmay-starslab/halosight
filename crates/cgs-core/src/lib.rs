@@ -97,6 +97,7 @@ pub mod pynbody_toolkit;
 pub mod pyneb_toolkit;
 pub mod radio;
 pub mod raycast;
+pub mod rebound_toolkit;
 pub mod regions;
 pub mod reionization;
 pub mod rockstar_toolkit;
