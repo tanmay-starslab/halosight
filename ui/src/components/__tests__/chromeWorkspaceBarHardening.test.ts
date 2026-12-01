@@ -4,7 +4,9 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { FitsWorkspace } from '../FitsWorkspace';
 import { Observatory2DInspector, type Map2DDescriptor } from '../Observatory2DInspector';
+import { SplitPane } from '../SplitPane';
 import { TngApiTab } from '../TngApiTab';
+import { resolveEffectiveWorkspaceTab } from '../WorkspaceBar';
 import { WORKSPACES } from '../../state/workspaceRouter';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -405,5 +407,79 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
     assert.match(uiSrc('components/FitsWorkspace.ts'), /setAttribute\('role', 'tabpanel'\)/);
     assert.match(uiSrc('components/StudioWorkspace.ts'), /setAttribute\('role', 'tabpanel'\)/);
     assert.match(uiSrc('components/SplitPane.ts'), /setAttribute\('role', 'tabpanel'\)/);
+  });
+
+  it('Codex P2: workspace tab selection and SplitPane tabpanel semantics stay synchronized across layout transitions', () => {
+    // resolveEffectiveWorkspaceTab maps split/spectra layout transitions cleanly
+    assert.equal(resolveEffectiveWorkspaceTab('cgm', 'split'), 'cgm');
+    assert.equal(resolveEffectiveWorkspaceTab('cgm', '3d'), 'cgm');
+    assert.equal(resolveEffectiveWorkspaceTab('cgm', 'spectra'), 'spectra');
+    assert.equal(resolveEffectiveWorkspaceTab('spectra', 'spectra'), 'spectra');
+    assert.equal(resolveEffectiveWorkspaceTab('spectra', 'split'), 'cgm');
+    assert.equal(resolveEffectiveWorkspaceTab('spectra', '3d'), 'cgm');
+    assert.equal(resolveEffectiveWorkspaceTab('fits', 'spectra'), 'fits');
+    assert.equal(resolveEffectiveWorkspaceTab('studio', 'spectra'), 'studio');
+
+    // SplitPane.applySizes updates role/aria-labelledby/aria-hidden across split, 3d, and spectra modes
+    const makeMockEl = () => {
+      const attrs = new Map<string, string>();
+      const classes = new Set<string>();
+      return {
+        attrs,
+        classes,
+        dataset: {} as Record<string, string>,
+        style: {} as Record<string, string>,
+        classList: {
+          add: (c: string) => classes.add(c),
+          remove: (c: string) => classes.delete(c),
+          contains: (c: string) => classes.has(c),
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => attrs.delete(k),
+      };
+    };
+
+    const el = makeMockEl();
+    const leftPane = makeMockEl();
+    const rightPane = makeMockEl();
+    const divider = makeMockEl();
+    const pane = Object.create(SplitPane.prototype) as SplitPane;
+    const internals = pane as unknown as Record<string, unknown>;
+    internals.el = el;
+    internals.leftPane = leftPane;
+    internals.rightPane = rightPane;
+    internals.divider = divider;
+    internals.ratio = 0.42;
+
+    const applySizes = internals.applySizes as (mode: 'split' | '3d' | 'spectra', swapped: boolean) => void;
+
+    // Split mode: leftPane is active CGM tabpanel; rightPane is companion region (not an unselected visible tabpanel)
+    applySizes.call(pane, 'split', false);
+    assert.equal(leftPane.getAttribute('role'), 'tabpanel');
+    assert.equal(leftPane.getAttribute('aria-labelledby'), 'cgs-ws-tab-cgm');
+    assert.equal(leftPane.getAttribute('aria-hidden'), null);
+    assert.equal(rightPane.getAttribute('role'), 'region');
+    assert.equal(rightPane.getAttribute('aria-labelledby'), null);
+    assert.equal(rightPane.getAttribute('aria-label'), 'Spectra Pane');
+    assert.equal(rightPane.getAttribute('aria-hidden'), null);
+
+    // Spectra-only mode: rightPane is active Spectra tabpanel; leftPane is hidden
+    applySizes.call(pane, 'spectra', false);
+    assert.equal(leftPane.classes.has('hidden'), true);
+    assert.equal(leftPane.getAttribute('aria-hidden'), 'true');
+    assert.equal(rightPane.classes.has('hidden'), false);
+    assert.equal(rightPane.getAttribute('role'), 'tabpanel');
+    assert.equal(rightPane.getAttribute('aria-labelledby'), 'cgs-ws-tab-spectra');
+    assert.equal(rightPane.getAttribute('aria-hidden'), null);
+
+    // 3D-only mode: leftPane is active CGM tabpanel; rightPane is hidden
+    applySizes.call(pane, '3d', false);
+    assert.equal(leftPane.classes.has('hidden'), false);
+    assert.equal(leftPane.getAttribute('role'), 'tabpanel');
+    assert.equal(leftPane.getAttribute('aria-labelledby'), 'cgs-ws-tab-cgm');
+    assert.equal(leftPane.getAttribute('aria-hidden'), null);
+    assert.equal(rightPane.classes.has('hidden'), true);
+    assert.equal(rightPane.getAttribute('aria-hidden'), 'true');
   });
 });
