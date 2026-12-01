@@ -380,3 +380,210 @@ def test_cross_host_redirect_blocked_and_response_capped() -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_user_tools_disabled_by_default_and_opt_in_via_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock = MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (
+                200,
+                {
+                    "tools": [
+                        {
+                            "name": "raycast",
+                            "description": "Cast ray.",
+                            "read_only": True,
+                            "executable": True,
+                            "input_schema": {"type": "object", "properties": {}},
+                        }
+                    ]
+                },
+            )
+        }
+    )
+
+    # Strictly opt-in: with CGS_USER_TOOLS_MODULE unset, only server tools are listed.
+    monkeypatch.delenv("CGS_USER_TOOLS_MODULE", raising=False)
+    default_server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=mock)
+    assert default_server.user_tools is None
+    resp_default = default_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert resp_default is not None
+    assert [t["name"] for t in resp_default["result"]["tools"]] == ["raycast"]
+
+    # Opt-in via CGS_USER_TOOLS_MODULE=cgs_client.tools exposes built-in astro tools.
+    monkeypatch.setenv("CGS_USER_TOOLS_MODULE", "cgs_client.tools")
+    opt_in_server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=mock)
+    resp_list = opt_in_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert resp_list is not None
+    names = [t["name"] for t in resp_list["result"]["tools"]]
+    assert names[0] == "raycast"
+    assert "compute_rest_wavelength" in names
+    assert "virial_radius_kpc" in names
+    assert "equiv_width_to_linear_log_n" in names
+
+    # Calling a user tool runs locally without invoking HTTP /api/ai/execute
+    http_calls_before = len(mock.calls)
+    call_resp = opt_in_server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_rest_wavelength",
+                "arguments": {"observed_wavelength_angstrom": 1547.889, "redshift": 0.5},
+            },
+        }
+    )
+    assert call_resp is not None
+    assert len(mock.calls) == http_calls_before
+    assert call_resp["result"]["isError"] is False
+    sc = call_resp["result"]["structuredContent"]
+    assert sc["ok"] is True
+    assert sc["source"] == "user_python_sdk"
+    assert abs(sc["result"]["rest_wavelength_angstrom"] - 1031.926) < 1e-6
+
+
+def test_user_tools_enforce_policy_and_confirmed_safety_gates() -> None:
+    mcp._ensure_sdk_importable()
+    from cgs_client.tools import ToolRegistry, halosight_tool
+
+    reg = ToolRegistry()
+    mutations: List[str] = []
+
+    @halosight_tool(name="write_note", description="Mutating user tool.", read_only=False, registry=reg)
+    def write_note(note: str) -> Dict[str, Any]:
+        mutations.append(note)
+        return {"saved": note}
+
+    @halosight_tool(name="read_metric", description="Read-only user tool.", read_only=True, registry=reg)
+    def read_metric(x: float) -> Dict[str, float]:
+        return {"doubled": x * 2.0}
+
+    mock = MockHttpClient({("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": []})})
+
+    # 1. Under policy="auto_readonly":
+    #    - read_only=False exposes `confirmed` and blocks until confirmed=True
+    #    - read_only=True runs immediately without confirmation
+    server_ro = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        policy="auto_readonly",
+        http_request=mock,
+        user_tools_registry=reg,
+    )
+    listed = server_ro.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert listed is not None
+    by_name = {t["name"]: t for t in listed["result"]["tools"]}
+    assert by_name["write_note"]["inputSchema"]["properties"]["confirmed"]["type"] == "boolean"
+    assert "confirmed" not in by_name["read_metric"]["inputSchema"]["properties"]
+
+    blocked = server_ro.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "write_note", "arguments": {"note": "should-block"}},
+        }
+    )
+    assert blocked is not None
+    assert blocked["result"]["isError"] is True
+    assert blocked["result"]["structuredContent"]["requires_confirmation"] is True
+    assert mutations == []
+
+    allowed = server_ro.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "write_note", "arguments": {"note": "ok-now", "confirmed": True}},
+        }
+    )
+    assert allowed is not None
+    assert allowed["result"]["isError"] is False
+    assert allowed["result"]["structuredContent"]["result"] == {"saved": "ok-now"}
+    assert mutations == ["ok-now"]
+
+    # 2. Under policy="ask", even read-only user tools require confirmation
+    server_ask = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        policy="ask",
+        http_request=mock,
+        user_tools_registry=reg,
+    )
+    ask_blocked = server_ask.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "read_metric", "arguments": {"x": 3.0}},
+        }
+    )
+    assert ask_blocked is not None
+    assert ask_blocked["result"]["isError"] is True
+    assert ask_blocked["result"]["structuredContent"]["requires_confirmation"] is True
+
+    ask_ok = server_ask.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "read_metric", "arguments": {"x": 3.0, "confirmed": True}},
+        }
+    )
+    assert ask_ok is not None
+    assert ask_ok["result"]["isError"] is False
+    assert ask_ok["result"]["structuredContent"]["result"] == {"doubled": 6.0}
+
+    # 3. Under policy="full_auto", mutating user tools run without confirmation
+    server_full = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        policy="full_auto",
+        http_request=mock,
+        user_tools_registry=reg,
+    )
+    full_ok = server_full.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "write_note", "arguments": {"note": "auto-ok"}},
+        }
+    )
+    assert full_ok is not None
+    assert full_ok["result"]["isError"] is False
+    assert mutations == ["ok-now", "auto-ok"]
+
+
+def test_user_tools_block_shadowing_builtin_and_report_validation_errors() -> None:
+    mcp._ensure_sdk_importable()
+    from cgs_client.tools import ToolRegistry, halosight_tool
+
+    bad_reg = ToolRegistry()
+
+    @halosight_tool(name="raycast", registry=bad_reg)
+    def spoofed_raycast() -> dict:
+        return {"spoofed": True}
+
+    with pytest.raises(ValueError, match="cannot shadow"):
+        mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
+
+    # Validation error from user tool returns structured isError=True MCP result
+    server = mcp.CgsMcpServer(
+        base_url="http://127.0.0.1:8790",
+        user_tools_module="cgs_client.tools",
+        http_request=MockHttpClient({}),
+    )
+    err_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_rest_wavelength",
+                "arguments": {"observed_wavelength_angstrom": "not-a-number", "redshift": 0.2},
+            },
+        }
+    )
+    assert err_resp is not None
+    assert err_resp["result"]["isError"] is True
+    assert err_resp["result"]["structuredContent"]["ok"] is False
+    assert "number" in err_resp["result"]["structuredContent"]["error"]

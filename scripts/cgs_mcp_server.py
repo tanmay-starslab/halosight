@@ -7,10 +7,13 @@ Cosmic Gas Studio server (`CGS_URL`, default `http://127.0.0.1:8790`) via:
   - `POST /api/ai/execute` -> MCP `tools/call`
 
 Environment variables:
-  - `CGS_URL`         Base URL of the CGS server (default: http://127.0.0.1:8790)
-  - `CGS_AUTH_TOKEN`  Optional Bearer token if the CGS server requires auth
-  - `CGS_TOOL_POLICY` Execution policy: ask | auto_readonly | full_auto (default: auto_readonly)
-  - `CGS_TIMEOUT_S`   HTTP request timeout in seconds (default: 60)
+  - `CGS_URL`               Base URL of the CGS server (default: http://127.0.0.1:8790)
+  - `CGS_AUTH_TOKEN`        Optional Bearer token if the CGS server requires auth
+  - `CGS_TOOL_POLICY`       Execution policy: ask | auto_readonly | full_auto (default: auto_readonly)
+  - `CGS_TIMEOUT_S`         HTTP request timeout in seconds (default: 60)
+  - `CGS_USER_TOOLS_MODULE` Opt-in dotted Python module path(s) (comma-separated) exporting
+                            `@halosight_tool` user tools. Unset by default (never loads
+                            arbitrary code unless explicitly configured).
 """
 
 from __future__ import annotations
@@ -19,9 +22,11 @@ import copy
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -181,6 +186,24 @@ def _convert_manifest_tool(spec: Dict[str, Any], policy: str = "auto_readonly") 
     }
 
 
+def _ensure_sdk_importable() -> None:
+    """Ensure the in-repo `python/cgs_client` package is on `sys.path` if not installed."""
+    sdk_dir = Path(__file__).resolve().parents[1] / "python" / "cgs_client"
+    if sdk_dir.is_dir() and str(sdk_dir) not in sys.path:
+        sys.path.insert(0, str(sdk_dir))
+
+
+def _load_opt_in_user_tools(module_spec: str) -> Any:
+    """Safely load opt-in `@halosight_tool` user tools from `CGS_USER_TOOLS_MODULE`."""
+    cleaned = module_spec.strip()
+    if not cleaned:
+        return None
+    _ensure_sdk_importable()
+    from cgs_client.tools import load_user_tools_module
+
+    return load_user_tools_module(cleaned, reserved_names=EXECUTABLE_TOOL_NAMES)
+
+
 class CgsMcpServer:
     """Stateless JSON-RPC 2.0 MCP server delegating to a live CGS HTTP backend."""
 
@@ -191,6 +214,8 @@ class CgsMcpServer:
         policy: Optional[str] = None,
         timeout_s: Optional[float] = None,
         http_request: HttpRequester = default_http_request,
+        user_tools_module: Optional[str] = None,
+        user_tools_registry: Optional[Any] = None,
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
         self.base_url = validate_base_url(raw_url)
@@ -205,6 +230,21 @@ class CgsMcpServer:
             except ValueError:
                 self.timeout_s = 60.0
         self._http = http_request
+
+        if user_tools_registry is not None:
+            for spec in user_tools_registry.list_tools():
+                if spec.name in EXECUTABLE_TOOL_NAMES:
+                    raise ValueError(
+                        f"User tool '{spec.name}' cannot shadow a built-in HaloSight server tool."
+                    )
+            self.user_tools = user_tools_registry
+        else:
+            raw_user_mod = (
+                user_tools_module
+                if user_tools_module is not None
+                else os.environ.get("CGS_USER_TOOLS_MODULE", "")
+            )
+            self.user_tools = _load_opt_in_user_tools(raw_user_mod)
 
     def _headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -278,6 +318,11 @@ class CgsMcpServer:
                 for t in raw_tools
                 if isinstance(t, dict) and t.get("name") and _is_executable_tool(t)
             ]
+            if self.user_tools is not None:
+                server_names = {t["name"] for t in mcp_tools}
+                for user_spec in self.user_tools.list_tools():
+                    if user_spec.name not in server_names:
+                        mcp_tools.append(_convert_manifest_tool(user_spec.to_manifest_spec(), self.policy))
             return self._ok(req_id, {"tools": mcp_tools})
 
         if method == "tools/call":
@@ -303,8 +348,70 @@ class CgsMcpServer:
             else:
                 confirmed = bool(params.get("confirmed", False))
 
+            tool_name_clean = tool_name.strip()
+            user_spec = self.user_tools.get(tool_name_clean) if self.user_tools is not None else None
+            if user_spec is not None:
+                manifest_spec = user_spec.to_manifest_spec()
+                if _tool_needs_confirmation(manifest_spec, self.policy) and not confirmed:
+                    blocked_body: Dict[str, Any] = {
+                        "ok": False,
+                        "tool": tool_name_clean,
+                        "source": "user_python_sdk",
+                        "requires_confirmation": True,
+                        "policy": self.policy,
+                        "error": (
+                            f"Confirmation required to execute user tool '{tool_name_clean}' "
+                            f"under policy '{self.policy}'. Re-run with confirmed=true."
+                        ),
+                    }
+                    return self._ok(
+                        req_id,
+                        {
+                            "content": [{"type": "text", "text": json.dumps(blocked_body, indent=2, sort_keys=False)}],
+                            "isError": True,
+                            "structuredContent": blocked_body,
+                        },
+                    )
+                t0 = time.monotonic()
+                effective_timeout = min(float(user_spec.timeout_s), float(self.timeout_s))
+                try:
+                    result_val = user_spec.invoke(clean_arguments, timeout_s=effective_timeout)
+                    latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+                    ok_body: Dict[str, Any] = {
+                        "ok": True,
+                        "tool": tool_name_clean,
+                        "source": "user_python_sdk",
+                        "latency_ms": latency_ms,
+                        "result": result_val,
+                    }
+                    return self._ok(
+                        req_id,
+                        {
+                            "content": [{"type": "text", "text": json.dumps(ok_body, indent=2, sort_keys=False)}],
+                            "isError": False,
+                            "structuredContent": ok_body,
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+                    err_body: Dict[str, Any] = {
+                        "ok": False,
+                        "tool": tool_name_clean,
+                        "source": "user_python_sdk",
+                        "latency_ms": latency_ms,
+                        "error": str(exc),
+                    }
+                    return self._ok(
+                        req_id,
+                        {
+                            "content": [{"type": "text", "text": json.dumps(err_body, indent=2, sort_keys=False)}],
+                            "isError": True,
+                            "structuredContent": err_body,
+                        },
+                    )
+
             exec_payload: Dict[str, Any] = {
-                "tool": tool_name.strip(),
+                "tool": tool_name_clean,
                 "arguments": clean_arguments,
                 "policy": self.policy,
                 "confirmed": confirmed,
