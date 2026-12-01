@@ -86,6 +86,7 @@ pub mod project_bundle;
 pub mod projections;
 pub mod prospector_toolkit;
 pub mod proto_disk;
+pub mod radex_toolkit;
 pub mod radio;
 pub mod raycast;
 pub mod regions;
@@ -711,6 +712,12 @@ pub use proto_disk::{
     DiskRadialPoint, PlanetGapDiagnostic, PlanetSpec, ProtoDiskBenchmarksBundle,
     ProtoDiskBibtexRef, ProtoDiskPreset, ProtoDiskPresetSpec, ProtoDiskRequest, ProtoDiskResult,
     SnowlineInfo, VelocityKinkProfilePoint, T_SNOW_CO2_K, T_SNOW_CO_K, T_SNOW_H2O_K, T_SNOW_N2_K,
+};
+pub use radex_toolkit::{
+    detect_radex_bridge, einstein_a_linear_rotor, escape_probability, generate_radex_inp,
+    generate_run_despotic_py, rotational_energy_k, run_radex_studio, transition_freq_ghz,
+    RadexBridgeStatus, RadexGeometry, RadexMolecule, RadexRunRequest, RadexRunResponse,
+    RadexSummaryMetrics, RadexTransitionResult, RADEX_DESPOTIC_BIBTEX,
 };
 pub use radio::{
     compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,

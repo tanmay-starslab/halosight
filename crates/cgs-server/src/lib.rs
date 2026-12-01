@@ -33,6 +33,7 @@ pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
+pub mod radex_toolkit_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod maps_api;
@@ -1049,6 +1050,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/prospector/bridge",
             get(prospector_bridge_handler),
+        )
+        // RADEX / DESPOTIC Non-LTE Molecular Line RT Studio (van der Tak+07, Krumholz 2014)
+        .route(
+            "/api/toolkits/radex/run",
+            post(radex_toolkit_api::radex_run_handler),
+        )
+        .route(
+            "/api/toolkits/radex/status",
+            get(radex_toolkit_api::radex_status_handler),
         )
         // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
         .route(

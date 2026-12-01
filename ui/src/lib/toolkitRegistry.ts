@@ -31,7 +31,8 @@ export type FlagshipToolkitId =
   | 'trident'
   | 'galfit'
   | 'vpfit'
-  | 'ppxf';
+  | 'ppxf'
+  | 'radex';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -212,6 +213,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'ppxf',
     keywords: ['kinematics', 'losvd', 'dispersion', 'ifu', 'muse', 'stellar', 'emission'],
   },
+  {
+    id: 'radex',
+    name: 'RADEX / DESPOTIC',
+    domain: 'radiative-transfer',
+    domainLabel: 'Molecular Line RT',
+    summary: 'Non-LTE escape-probability statistical equilibrium solver for CO, HCN, HCO+, and CS.',
+    citation: 'van der Tak et al. (2007), A&A, 468, 627; Krumholz (2014), MNRAS, 437, 1662',
+    bibtex: `@article{vanderTak2007Radex,
+  author  = {van der Tak, F. F. S. and Black, J. H. and Sch{\\"o}ier, F. L. and Jansen, D. J. and van Dishoeck, E. F.},
+  title   = {A computer program for fast non-LTE analysis of interstellar line spectra},
+  journal = {A\\&A},
+  year    = {2007},
+  volume  = {468},
+  pages   = {627--635},
+  doi     = {10.1051/0004-6361:20066820}
+}`,
+    nativeEngineLabel: 'Instant Rust Non-LTE LVG',
+    externalCodeName: 'RADEX + DESPOTIC',
+    installCmd: 'pip install despotic spectralradex',
+    canonicalDeckFilename: 'radex.inp',
+    supportsPopout: true,
+    deepLinkLabId: 'radex',
+    keywords: ['radex', 'despotic', 'lvg', 'non-lte', 'co', 'sled', 'hcn', 'hco+', 'cs', 'molecular'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -228,6 +253,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  despotic: 'radex',
+  'radex-despotic': 'radex',
+  'radex-toolkit': 'radex',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -442,6 +470,24 @@ export function generateCanonicalDeckPreview(
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
       ].join('\n');
+
+    case 'radex': {
+      const tBg = (2.7255 * (1 + Math.max(0, z))).toFixed(4);
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: ${target})`,
+        `co.dat`,
+        `${targetStem}_radex.out`,
+        `100.0 1400.0`,
+        `50.0`,
+        `1`,
+        `H2`,
+        `1.0000e+04`,
+        `${tBg}`,
+        `1.0000e+18`,
+        `5.000`,
+        `0`,
+      ].join('\n');
+    }
 
     default:
       return [
