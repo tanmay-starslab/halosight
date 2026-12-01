@@ -32,6 +32,7 @@ pub mod blind_finder;
 pub mod camels_suite;
 pub mod catalog;
 pub mod chem_evo;
+pub mod cigale_toolkit;
 pub mod clipmap;
 pub mod cloudy_toolkit;
 pub mod cmb_spectra;
@@ -191,6 +192,11 @@ pub use chem_evo::{
     resolve_chem_params, AlphaKneeSummary, ChemBenchmarksBundle, ChemEvoPreset, ChemEvoRequest,
     ChemEvoResult, ChemEvoStep, ChemPresetInfo, JwstNoGalaxyPoint, MetalBudgetResult,
     Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
+};
+pub use cigale_toolkit::{
+    generate_pcigale_ini, luminosity_distance_mpc as cigale_luminosity_distance_mpc,
+    run_cigale_sed, CigaleAgnModel, CigaleBandFlux, CigaleDustModel, CigaleEnergySummary,
+    CigalePreset, CigaleRequest, CigaleResponse, CigaleSedPoint, CIGALE_BIBTEX,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use cmb_spectra::{

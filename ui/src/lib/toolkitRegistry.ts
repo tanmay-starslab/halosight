@@ -32,7 +32,8 @@ export type FlagshipToolkitId =
   | 'galfit'
   | 'vpfit'
   | 'ppxf'
-  | 'pyneb';
+  | 'pyneb'
+  | 'cigale';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -237,6 +238,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'pyneb-toolkit',
     keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'temperature', 'density', 'abundance', 'icf'],
   },
+  {
+    id: 'cigale',
+    name: 'CIGALE',
+    domain: 'sed-sps',
+    domainLabel: 'SED & Stellar Populations',
+    summary: 'UV-to-Radio energy-balance SED modeling with stellar, dust, AGN torus, and radio components.',
+    citation: 'Boquien et al. (2019), A&A, 622, A103; Yang et al. (2022), ApJ, 927, 192',
+    bibtex: `@article{Boquien2019Cigale,
+  author  = {Boquien, M. and Burgarella, D. and Roehlly, Y. and Buat, V. and Ciesla, L. and Corre, D. and Inoue, A. K. and Salas, H.},
+  title   = {CIGALE: a python Code Investigating GALaxy Emission},
+  journal = {A&A},
+  year    = {2019},
+  volume  = {622},
+  pages   = {A103},
+  doi     = {10.1051/0004-6361/201834156}
+}`,
+    nativeEngineLabel: 'Instant Rust Energy-Balance SED',
+    externalCodeName: 'CIGALE (pcigale)',
+    installCmd: 'pip install pcigale',
+    canonicalDeckFilename: 'pcigale.ini',
+    supportsPopout: true,
+    deepLinkLabId: 'cigale-toolkit',
+    keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -255,6 +280,8 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt-toolkit': 'trident',
   'pyneb-toolkit': 'pyneb',
   pyneb_toolkit: 'pyneb',
+  'cigale-toolkit': 'cigale',
+  pcigale: 'cigale',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -479,6 +506,23 @@ export function generateCanonicalDeckPreview(
         `tem, den = diags.getCrossTemDen("[OIII] 4363/5007", "[SII] 6731/6716", 0.0046, 1.0 / 0.85)`,
         `O3 = pn.Atom("O", 3)`,
         `ab_O2p = O3.getIonAbundance(int_ratio=350.0, tem=tem, den=den, wave=5007)`,
+      ].join('\n');
+
+    case 'cigale':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `data_file = ${targetStem}_photometry.txt`,
+        `sed_modules = sfhdelayed, bc03, dustatt_modified_starburst, dl2014, skirtor2016, radio, redshifting`,
+        `analysis_method = pdf_analysis`,
+        `[sed_modules_params]`,
+        `  [[sfhdelayed]]`,
+        `    tau_main = 3000`,
+        `    age_main = 6500`,
+        `    sfr_A = 6.2460e4`,
+        `    normalise = False`,
+        `  [[redshifting]]`,
+        `    redshift = ${z.toFixed(4)}`,
       ].join('\n');
 
     default:

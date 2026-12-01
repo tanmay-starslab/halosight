@@ -64,6 +64,7 @@ export type LabHubActionKey =
   | 'onOpenMockSps'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
+  | 'onOpenCigaleToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -402,6 +403,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'cigale-toolkit',
+    actionKey: 'onOpenCigaleToolkit',
+    title: 'CIGALE UV-to-Radio SED',
+    description: 'Energy-balance stellar, dust, AGN torus, and radio SEDs with pcigale.ini export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
   },
   {
     id: 'sed-fitter',

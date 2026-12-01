@@ -960,6 +960,7 @@ function bootstrap(): void {
   let openMockSps = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openCigaleToolkit = (): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1450,6 +1451,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cigaleToolkitModal = createLazyModal(
+    'cigaleToolkit',
+    () => import('./components/CigaleToolkitModal'),
+    (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2485,6 +2492,11 @@ function bootstrap(): void {
       case 'pyneb-toolkit':
       case 'pyneb':
         openPynebToolkit();
+        return true;
+      case 'cigale':
+      case 'cigale-toolkit':
+      case 'pcigale':
+        openCigaleToolkit();
         return true;
       case 'neutron-star':
       case 'tov':
@@ -3607,6 +3619,10 @@ function bootstrap(): void {
     void prospectorToolkitModal.open(opts);
   };
 
+  openCigaleToolkit = () => {
+    void cigaleToolkitModal.open();
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4585,6 +4601,7 @@ function bootstrap(): void {
     onOpenMockSps: () => openMockSps(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

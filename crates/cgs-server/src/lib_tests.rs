@@ -6603,3 +6603,98 @@ use std::io::Read;
         assert!(!j["engine_mode"].as_str().unwrap().is_empty());
         assert!(!j["install_hint"].as_str().unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn test_axum_cigale_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cigale");
+        let app = build_router(state);
+
+        // 1. Valid ULIRG request with Dale+14 dust & SKIRTOR AGN
+        let payload = serde_json::json!({
+            "preset": "ulirg_starburst",
+            "dust_model": "dale2014",
+            "agn_model": "skirtor2016",
+            "av_mag": 2.8,
+            "frac_agn": 0.25,
+            "q_ir": 2.50,
+            "num_points": 240
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let l_abs = json["summary"]["l_abs_lsun"].as_f64().unwrap();
+        let l_dust = json["summary"]["l_dust_lsun"].as_f64().unwrap();
+        let rel_err = json["summary"]["energy_balance_rel_err"].as_f64().unwrap();
+        assert!(l_abs > 0.0);
+        assert!(l_dust > 0.0);
+        assert!((l_dust - l_abs).abs() / l_abs < 1.0e-3);
+        assert!(rel_err < 1.0e-3);
+
+        let sed = json["sed"].as_array().unwrap();
+        assert_eq!(sed.len(), 240);
+        assert!((sed.first().unwrap()["lambda_rest_um"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+        assert!((sed.last().unwrap()["lambda_rest_um"].as_f64().unwrap() - 1.0e6).abs() < 1e-1);
+
+        let ini = json["pcigale_ini"].as_str().unwrap();
+        assert!(ini.contains("[[dale2014]]"));
+        assert!(ini.contains("[[skirtor2016]]"));
+        assert!(ini.contains("normalise = False"));
+        assert!(json["summary"]["m_dust_msun"].is_null());
+        assert!(json["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("Boquien2019A&A...622A.103B"));
+
+        // 2. Reject invalid dust_model with 400 Bad Request
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "dust_model": "invalid_dust" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. GET /api/toolkits/cigale/status reports Dual-Engine availability
+        let status_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/cigale/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["toolkit"], "cigale");
+        assert_eq!(status_json["native_available"], true);
+        assert_eq!(status_json["external_engine"], "pcigale");
+        assert_eq!(status_json["mode"], "dual_engine");
+        assert!(status_json["external_available"].is_boolean());
+        if let Some(bin) = status_json["external_binary"].as_str() {
+            assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
