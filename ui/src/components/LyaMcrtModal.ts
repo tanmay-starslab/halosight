@@ -14,6 +14,7 @@ import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { safeFixed, safeScaledFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -967,28 +968,28 @@ export class LyaMcrtModal {
     this.kpiGridEl.innerHTML = `
       <div class="lya-kpi-card" data-tip-title="Peak Separation" data-tip="Velocity separation between blue and red Ly-alpha peaks; Delta v_peak < 300 km/s signals LyC escape.">
         <span class="lya-kpi-label">&Delta;<i>v</i><sub>peak</sub> [km s<sup>&minus;1</sup>]</span>
-        <span class="lya-kpi-val">${r.delta_v_peak_kms.toFixed(0)}</span>
-        <span class="lya-kpi-sub">Neufeld ref ${r.neufeld_delta_v_kms.toFixed(0)} km s<sup>&minus;1</sup></span>
+        <span class="lya-kpi-val">${safeFixed(r.delta_v_peak_kms, 0)}</span>
+        <span class="lya-kpi-sub">Neufeld ref ${safeFixed(r.neufeld_delta_v_kms, 0)} km s<sup>&minus;1</sup></span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Blue-to-Red Flux Ratio" data-tip="B/R < 1 traces outflowing gas; B/R > 1 traces infalling cold streams.">
         <span class="lya-kpi-label">Blue / Red (<i>B</i>/<i>R</i>)</span>
-        <span class="lya-kpi-val">${r.blue_to_red_ratio.toFixed(2)}</span>
+        <span class="lya-kpi-val">${safeFixed(r.blue_to_red_ratio, 2)}</span>
         <span class="lya-kpi-sub">${escapeHtml(brClass)}</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Ly-alpha Escape Fraction" data-tip="Fraction of emitted Ly-alpha photon packets escaping without dust absorption.">
         <span class="lya-kpi-label"><i>f</i><sub>esc</sub>(Ly&alpha;)</span>
-        <span class="lya-kpi-val">${(r.f_esc_lya * 100).toFixed(1)}%</span>
-        <span class="lya-kpi-sub">${r.n_escaped.toLocaleString()} / ${r.n_photons.toLocaleString()} escaped</span>
+        <span class="lya-kpi-val">${safeScaledFixed(r.f_esc_lya, 100, 1)}%</span>
+        <span class="lya-kpi-sub">${Number.isFinite(r.n_escaped) ? r.n_escaped.toLocaleString() : '—'} / ${Number.isFinite(r.n_photons) ? r.n_photons.toLocaleString() : '—'} escaped</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="LyC Escape Proxy" data-tip="Empirical Izotov+18 / Verhamme+15 Lyman-continuum escape fraction from peak separation and porous channels.">
         <span class="lya-kpi-label"><i>f</i><sub>esc</sub>(LyC) Proxy</span>
-        <span class="lya-kpi-val">${(r.f_esc_lyc_proxy * 100).toFixed(1)}%</span>
+        <span class="lya-kpi-val">${safeScaledFixed(r.f_esc_lyc_proxy, 100, 1)}%</span>
         <span class="lya-kpi-sub">${escapeHtml(r.lyc_regime.split('(')[0].trim())}</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Extended Halo Scale Length" data-tip="Exponential surface brightness scale length r_h compared to VLT/MUSE Leclercq+17 median (5.4 kpc).">
         <span class="lya-kpi-label">Halo Scale <i>r</i><sub>h</sub></span>
-        <span class="lya-kpi-val">${r.halo_scale_length_kpc.toFixed(1)} kpc</span>
-        <span class="lya-kpi-sub">mean <i>N</i><sub>scat</sub> = ${Math.round(r.mean_n_scat).toLocaleString()}</span>
+        <span class="lya-kpi-val">${safeFixed(r.halo_scale_length_kpc, 1)} kpc</span>
+        <span class="lya-kpi-sub">mean <i>N</i><sub>scat</sub> = ${Number.isFinite(r.mean_n_scat) ? Math.round(r.mean_n_scat).toLocaleString() : '—'}</span>
       </div>
     `;
   }
