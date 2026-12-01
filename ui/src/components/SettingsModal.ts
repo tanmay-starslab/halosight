@@ -1,11 +1,8 @@
 import { API_BASE } from '../api/client';
 import {
   buildOpenRouterAuthUrl,
-  consumePkceVerifier,
   createPkcePair,
   detectLocalAiProviders,
-  exchangeOpenRouterPkceCode,
-  extractOpenRouterCallbackCode,
   storePkceVerifier,
   type DetectedAiProviders,
 } from '../lib/aiAuth';
@@ -191,7 +188,6 @@ export class SettingsModal {
       }
     });
     this.syncWorkspaceSwitches(store.get().swapPanes);
-    void this.completePendingOpenRouterOAuth();
   }
 
   isOpen(): boolean {
@@ -1842,50 +1838,6 @@ export class SettingsModal {
     } catch {
       if (statusEl) statusEl.textContent = 'Could not initialize OpenRouter OAuth PKCE flow.';
       this.opts.onNotify?.('OpenRouter OAuth unavailable', 'Web Crypto API is required for PKCE');
-    }
-  }
-
-  private async completePendingOpenRouterOAuth(): Promise<void> {
-    if (typeof window === 'undefined') return;
-    const code = extractOpenRouterCallbackCode(window.location.search);
-    if (!code) return;
-    const verifier = consumePkceVerifier();
-    if (!verifier) return;
-
-    try {
-      const cleanedUrl = new URL(window.location.href);
-      cleanedUrl.searchParams.delete('code');
-      window.history.replaceState({}, document.title, cleanedUrl.toString());
-    } catch {
-      // Ignore history errors in restricted frames
-    }
-
-    try {
-      const exchanged = await exchangeOpenRouterPkceCode(code, verifier, API_BASE);
-      const sessionOptIn = isAiSessionStorageOptIn();
-      setAiSessionApiKey(exchanged.key, sessionOptIn);
-      const cur = settingsStore.get();
-      const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
-      const patch: Partial<StudioSettings> = {
-        aiProvider: 'openrouter',
-        aiBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
-      };
-      if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
-        patch.aiModelId = AI_PROVIDER_DEFAULTS.openrouter.modelId;
-      }
-      settingsStore.update(patch);
-      this.syncKeyBadges();
-      this.opts.onNotify?.(
-        'Signed in with OpenRouter',
-        sessionOptIn
-          ? 'OAuth PKCE session key stored in sessionStorage (tab only)'
-          : 'OAuth PKCE session key stored in memory only',
-      );
-    } catch {
-      this.opts.onNotify?.(
-        'OpenRouter OAuth exchange failed',
-        'Please retry sign-in from Settings',
-      );
     }
   }
 

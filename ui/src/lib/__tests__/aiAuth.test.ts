@@ -7,13 +7,21 @@ import {
   OPENROUTER_AUTH_BASE_URL,
   base64UrlEncode,
   buildOpenRouterAuthUrl,
+  completePendingOpenRouterOAuth,
   computePkceChallenge,
   createPkcePair,
   detectLocalAiProviders,
   exchangeOpenRouterPkceCode,
   extractOpenRouterCallbackCode,
   generatePkceVerifier,
+  storePkceVerifier,
 } from '../aiAuth';
+import {
+  AI_PROVIDER_DEFAULTS,
+  clearAiSessionApiKey,
+  getAiSessionApiKey,
+  settingsStore,
+} from '../../state/settingsStore';
 
 describe('Zero-Friction AI Auth (RFC 7636 PKCE + Local Provider Detection)', () => {
   it('generates RFC 7636 compliant PKCE verifiers within 43..128 unreserved chars', () => {
@@ -142,10 +150,99 @@ describe('Zero-Friction AI Auth (RFC 7636 PKCE + Local Provider Detection)', () 
     assert.equal(result.provider, 'openrouter');
   });
 
-  it('SettingsModal wires Detect Local Providers, detected badges, and OpenRouter OAuth with zero dot separators', () => {
+  it('completes pending OpenRouter OAuth PKCE callback at startup before lazy modal creation', async () => {
+    const storeMap = new Map<string, string>();
+    const prevSessionStorage = (globalThis as Record<string, unknown>).sessionStorage;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => storeMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storeMap.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          storeMap.delete(k);
+        },
+      },
+    });
+
+    try {
+      clearAiSessionApiKey();
+      settingsStore.update({
+        aiProvider: 'anthropic',
+        aiBaseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
+        aiModelId: AI_PROVIDER_DEFAULTS.anthropic.modelId,
+      });
+
+      const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+      storePkceVerifier(verifier);
+
+      let replacedUrl = '';
+      const notices: Array<[string, string | undefined]> = [];
+      const mockFetch = (async () =>
+        new Response(
+          JSON.stringify({
+            key: 'sk-or-v1-startup-oauth-key',
+            provider: 'openrouter',
+            source: 'oauth_pkce',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )) as typeof fetch;
+
+      const result = await completePendingOpenRouterOAuth({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: mockFetch,
+        locationSearch: '?code=oauth-startup-123&view=cgm',
+        locationHref: 'http://127.0.0.1:8790/?code=oauth-startup-123&view=cgm',
+        replaceUrl: (url) => {
+          replacedUrl = url;
+        },
+        onNotify: (title, sub) => {
+          notices.push([title, sub]);
+        },
+      });
+
+      assert.equal(result.status, 'completed');
+      assert.equal(replacedUrl, 'http://127.0.0.1:8790/?view=cgm');
+      assert.equal(getAiSessionApiKey(), 'sk-or-v1-startup-oauth-key');
+      assert.equal(settingsStore.get().aiProvider, 'openrouter');
+      assert.equal(settingsStore.get().aiBaseUrl, AI_PROVIDER_DEFAULTS.openrouter.baseUrl);
+      assert.equal(settingsStore.get().aiModelId, AI_PROVIDER_DEFAULTS.openrouter.modelId);
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0][0], 'Signed in with OpenRouter');
+
+      // Idle when no code is present
+      const idle = await completePendingOpenRouterOAuth({
+        locationSearch: '',
+        locationHref: 'http://127.0.0.1:8790/',
+      });
+      assert.equal(idle.status, 'idle');
+    } finally {
+      clearAiSessionApiKey();
+      if (prevSessionStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).sessionStorage;
+      } else {
+        Object.defineProperty(globalThis, 'sessionStorage', {
+          configurable: true,
+          value: prevSessionStorage,
+        });
+      }
+    }
+  });
+
+  it('main.ts handles OpenRouter OAuth callback at startup and SettingsModal wires detection & OAuth with zero dot separators', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
     const modalSrc = readFileSync(
       resolve(process.cwd(), 'src/components/SettingsModal.ts'),
       'utf8',
+    );
+    assert.ok(
+      mainSrc.includes('completePendingOpenRouterOAuth('),
+      'main.ts must invoke completePendingOpenRouterOAuth at startup before lazy modal creation',
+    );
+    assert.ok(
+      !modalSrc.includes('this.completePendingOpenRouterOAuth()'),
+      'SettingsModal constructor must not defer OAuth callback completion until lazy modal open',
     );
     assert.ok(modalSrc.includes('data-action="detect-local-ai"'), 'Missing Detect Local Providers button');
     assert.ok(modalSrc.includes('data-action="openrouter-oauth-signin"'), 'Missing OpenRouter OAuth button');
@@ -153,10 +250,6 @@ describe('Zero-Friction AI Auth (RFC 7636 PKCE + Local Provider Detection)', () 
     assert.ok(
       modalSrc.includes('data-setting-seg="aiProvider" data-value="openrouter"'),
       'Missing OpenRouter provider segmented button',
-    );
-    assert.ok(
-      modalSrc.includes("aiProvider: 'openrouter'"),
-      'completePendingOpenRouterOAuth must set aiProvider to openrouter',
     );
     assert.ok(!modalSrc.includes('\u00b7'), 'SettingsModal must not contain middle-dot separators');
     assert.ok(!modalSrc.includes('\u2022'), 'SettingsModal must not contain bullet dot separators');

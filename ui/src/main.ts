@@ -42,6 +42,7 @@ import {
 import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
 import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
+import { completePendingOpenRouterOAuth } from './lib/aiAuth';
 import { createLazyModal } from './lib/lazyModal';
 import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
@@ -1063,6 +1064,12 @@ function bootstrap(): void {
 
   const showToast = createToastController(root);
   const modalManager = new ModalManager();
+
+  // Complete any pending OpenRouter OAuth PKCE redirect before lazy modals are created.
+  void completePendingOpenRouterOAuth({
+    apiBase: API_BASE,
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
 
   const copyShareableLink = async () => {
     const url = store.getShareableUrl();

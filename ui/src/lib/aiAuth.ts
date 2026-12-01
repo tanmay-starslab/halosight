@@ -9,6 +9,14 @@
  * - Never logs OAuth codes, verifiers, or returned API keys.
  */
 
+import {
+  AI_PROVIDER_DEFAULTS,
+  isAiSessionStorageOptIn,
+  setAiSessionApiKey,
+  settingsStore,
+  type StudioSettings,
+} from '../state/settingsStore';
+
 export const OPENROUTER_AUTH_BASE_URL = 'https://openrouter.ai/auth';
 export const PKCE_VERIFIER_SESSION_KEY = 'cgs_openrouter_pkce_verifier';
 
@@ -244,4 +252,87 @@ export async function exchangeOpenRouterPkceCode(
     provider: String(body.provider ?? 'openrouter'),
     source: String(body.source ?? 'oauth_pkce'),
   };
+}
+
+export interface CompleteOpenRouterOAuthOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  onNotify?: (title: string, subtitle?: string) => void;
+  locationSearch?: string;
+  locationHref?: string;
+  replaceUrl?: (cleanedUrl: string) => void;
+}
+
+export type OpenRouterOAuthCompletionResult =
+  | { status: 'idle' }
+  | { status: 'completed'; provider: 'openrouter'; sessionOptIn: boolean }
+  | { status: 'failed'; error: string };
+
+/**
+ * Complete any pending OpenRouter OAuth PKCE redirect (`?code=...`) at application startup
+ * before lazy modals are instantiated.
+ */
+export async function completePendingOpenRouterOAuth(
+  options: CompleteOpenRouterOAuthOptions = {},
+): Promise<OpenRouterOAuthCompletionResult> {
+  const hasWindow = typeof window !== 'undefined';
+  const search = options.locationSearch ?? (hasWindow ? window.location.search : '');
+  const code = extractOpenRouterCallbackCode(search);
+  if (!code) return { status: 'idle' };
+
+  const verifier = consumePkceVerifier();
+  if (!verifier) return { status: 'idle' };
+
+  const href = options.locationHref ?? (hasWindow ? window.location.href : '');
+  if (href) {
+    try {
+      const cleanedUrl = new URL(href);
+      cleanedUrl.searchParams.delete('code');
+      const nextUrl = cleanedUrl.toString();
+      if (options.replaceUrl) {
+        options.replaceUrl(nextUrl);
+      } else if (hasWindow) {
+        window.history.replaceState({}, document.title, nextUrl);
+      }
+    } catch {
+      // Ignore history errors in restricted frames
+    }
+  }
+
+  try {
+    const exchanged = await exchangeOpenRouterPkceCode(
+      code,
+      verifier,
+      options.apiBase ?? '',
+      options.fetchImpl ?? fetch,
+    );
+    const sessionOptIn = isAiSessionStorageOptIn();
+    setAiSessionApiKey(exchanged.key, sessionOptIn);
+    const cur = settingsStore.get();
+    const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
+    const patch: Partial<StudioSettings> = {
+      aiProvider: 'openrouter',
+      aiBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
+    };
+    if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
+      patch.aiModelId = AI_PROVIDER_DEFAULTS.openrouter.modelId;
+    }
+    settingsStore.update(patch);
+    options.onNotify?.(
+      'Signed in with OpenRouter',
+      sessionOptIn
+        ? 'OAuth PKCE session key stored in sessionStorage (tab only)'
+        : 'OAuth PKCE session key stored in memory only',
+    );
+    return { status: 'completed', provider: 'openrouter', sessionOptIn };
+  } catch (err) {
+    options.onNotify?.(
+      'OpenRouter OAuth exchange failed',
+      'Please retry sign-in from Settings',
+    );
+    return {
+      status: 'failed',
+      error: err instanceof Error ? err.message : 'OpenRouter OAuth exchange failed',
+    };
+  }
 }
