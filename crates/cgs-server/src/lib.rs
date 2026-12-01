@@ -6,6 +6,7 @@ pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod cache;
+pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
@@ -1038,7 +1039,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
-        .route("/ws/live", get(live_rpc::ws_live_handler));
+        .route("/ws/live", get(live_rpc::ws_live_handler))
+        .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
+        .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)

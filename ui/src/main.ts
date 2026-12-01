@@ -978,6 +978,7 @@ function bootstrap(): void {
   let openProtoDisk = (): void => {};
   let openExoplanetSpec = (): void => {};
   let openLssBao = (): void => {};
+  let openCamelsSuite = (): void => {};
   let openCmbSpectra = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
@@ -1473,6 +1474,12 @@ function bootstrap(): void {
     'lssBao',
     () => import('./components/LssBaoModal'),
     (m) => new m.LssBaoModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const camelsSuiteModal = createLazyModal(
+    'camelsSuite',
+    () => import('./components/CamelsSuiteModal'),
+    (m) => new m.CamelsSuiteModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cmbSpectraModal = createLazyModal(
@@ -3501,6 +3508,10 @@ function bootstrap(): void {
     void lssBaoModal.open();
   };
 
+  openCamelsSuite = () => {
+    void camelsSuiteModal.open();
+  };
+
   openCmbSpectra = () => {
     void cmbSpectraModal.open();
   };
@@ -4475,6 +4486,7 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenLssBao: () => openLssBao(),
+    onOpenCamelsSuite: () => openCamelsSuite(),
     onOpenCmbSpectra: () => openCmbSpectra(),
     onOpenReionization: () => openReionization(),
     onOpenIgmEor: () => openIgmEor(),

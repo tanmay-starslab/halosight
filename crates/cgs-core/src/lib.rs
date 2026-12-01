@@ -29,6 +29,7 @@ pub mod atlas;
 pub mod bayesian_absorber;
 pub mod blazar_neutrino;
 pub mod blind_finder;
+pub mod camels_suite;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
@@ -164,6 +165,11 @@ pub use blind_finder::{
     DoubletRatioCheck, FinderExportPayload, FinderPresetInfo, MatchedFilterResult,
     MatchedSystemLine, DEFAULT_CONTINUUM_POLY_ORDER, DEFAULT_DELTA_BIC_THRESHOLD,
     DEFAULT_FILTER_SCALES_KMS, DEFAULT_MAX_BIC_COMPONENTS, DEFAULT_SIGMA_THRESH,
+};
+pub use camels_suite::{
+    analyze_camels_suite, format_camels_apj_latex, format_camels_csv, CamelsAnalyzeRequest,
+    CamelsAnalyzeResult, CamelsParamsResolved, CamelsPkPoint, CamelsRadialPoint, CamelsSetKind,
+    CamelsSuite, CamelsSuitePrediction, CamelsSuiteSummary, CAMELS_H, CAMELS_OMEGA_B,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,

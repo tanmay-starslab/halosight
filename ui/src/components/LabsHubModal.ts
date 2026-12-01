@@ -80,6 +80,7 @@ export type LabHubActionKey =
   | 'onOpenShocksCavities'
   | 'onOpenMultiMessenger'
   | 'onOpenLssBao'
+  | 'onOpenCamelsSuite'
   | 'onOpenCmbSpectra'
   | 'onOpenReionization'
   | 'onOpenIgmEor'
@@ -230,6 +231,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark'],
+  },
+  {
+    id: 'camels-suite',
+    actionKey: 'onOpenCamelsSuite',
+    title: 'CAMELS Feedback Suite',
+    description: 'Compare IllustrisTNG, SIMBA, and Astrid across 1P and LH feedback parameters.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['camels', 'illustristng', 'simba', 'astrid', 'feedback', 'agn', 'sn', '1p', 'lh', 'baryon'],
   },
   {
     id: 'scaling-explorer',
