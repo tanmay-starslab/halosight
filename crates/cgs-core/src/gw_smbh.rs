@@ -505,6 +505,39 @@ pub fn peters_coalescence_time_circular_s(m1_msun: f64, m2_msun: f64, a0_m: f64)
     num / den
 }
 
+/// Peters (1964, Phys. Rev. 136, B1224, Eq. 5.6) eccentricity enhancement factor
+/// $F(e) = (1 + \frac{73}{24} e^2 + \frac{37}{96} e^4) / (1 - e^2)^{7/2}$
+/// entering the instantaneous semi-major axis decay rate $\langle da/dt \rangle_{\rm GW} = -(\beta / a^3) F(e)$.
+#[inline]
+pub fn peters_eccentricity_enhancement(e: f64) -> f64 {
+    let e = e.clamp(0.0, 0.995);
+    let e2 = e * e;
+    let one_m_e2 = 1.0 - e2;
+    (1.0 + (73.0 / 24.0) * e2 + (37.0 / 96.0) * e2 * e2) / one_m_e2.powf(3.5)
+}
+
+/// Instantaneous Peters (1964, Eq. 5.6) local GW hardening timescale in seconds:
+/// $t_{\rm GW,local}(a, e) = a / |\langle da/dt \rangle_{\rm GW}| = 4 \, t_{\rm GW,circ}(a) / F(e)$.
+#[inline]
+pub fn peters_local_hardening_time_s(m1_msun: f64, m2_msun: f64, a_m: f64, e: f64) -> f64 {
+    4.0 * peters_coalescence_time_circular_s(m1_msun, m2_msun, a_m)
+        / peters_eccentricity_enhancement(e)
+}
+
+/// Peters (1964, Eq. 5.10) pure-GW eccentricity circularization derivative:
+/// $(de / d\ln a)_{\rm GW} = \frac{19}{12} \frac{e (1 - e^2) (1 + \frac{121}{304} e^2)}{1 + \frac{73}{24} e^2 + \frac{37}{96} e^4}$.
+#[inline]
+pub fn peters_de_dlna(e: f64) -> f64 {
+    let e = e.clamp(0.0, 0.995);
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let e2 = e * e;
+    let num = (19.0 / 12.0) * e * (1.0 - e2) * (1.0 + (121.0 / 304.0) * e2);
+    let den = 1.0 + (73.0 / 24.0) * e2 + (37.0 / 96.0) * e2 * e2;
+    num / den
+}
+
 /// Exact Peters (1964, Eq. 5.14) eccentric gravitational-wave coalescence time in seconds.
 /// Reduces smoothly to `peters_coalescence_time_circular_s` when $e_0 = 0$.
 pub fn peters_coalescence_time_s(m1_msun: f64, m2_msun: f64, a0_m: f64, e0: f64) -> f64 {
@@ -884,25 +917,15 @@ pub fn compute_hardening_evolution(
         }
     };
 
-    // 4. GW inspiral local hardening timescale: Peters (1964, Phys. Rev. 136, B1224, Eqs. 5.6 & 5.14).
-    //    Since the total Peters coalescence time t_GW,coal(a, e) = int_0^a da'/|da'/dt|_GW \propto a^4,
-    //    the local hardening timescale is a / |da/dt|_GW = 4 * t_GW,coal(a, e).
-    //    Precompute the a-independent eccentricity factor once for O(1) evaluation along the track.
-    let ecc_time_factor = {
-        let t_c_unit = peters_coalescence_time_circular_s(m1, m2, r_infl_m.max(1.0));
-        let t_e_unit = peters_coalescence_time_s(m1, m2, r_infl_m.max(1.0), eccentricity);
-        if t_c_unit > 0.0 && t_e_unit.is_finite() {
-            t_e_unit / t_c_unit
-        } else {
-            1.0
-        }
-    };
-    let t_gw_coal_fn =
-        |a_m: f64| -> f64 { ecc_time_factor * peters_coalescence_time_circular_s(m1, m2, a_m) };
-    let t_gw_fn = |a_m: f64| -> f64 { 4.0 * t_gw_coal_fn(a_m) };
+    // 4. GW inspiral instantaneous local hardening timescale: Peters (1964, Phys. Rev. 136, B1224, Eq. 5.6).
+    //    <da/dt>_GW = -(beta / a^3) * F(e), so the local hardening timescale is
+    //    t_GW,local(a, e) = a / |da/dt|_GW = 4 * t_GW,circ(a) / F(e).
+    //    Eccentricity circularizes along the track via Peters (1964, Eq. 5.10) as GW emission acts.
+    let e0 = eccentricity.clamp(0.0, 0.995);
+    let t_gw_fn = |a_m: f64, e: f64| -> f64 { peters_local_hardening_time_s(m1, m2, a_m, e) };
 
-    // Determine GW-domination separation a_GW where local GW hardening rate equals the combined
-    // environmental hardening rate: t_GW,local(a_GW) == (1/t_LC + 1/t_gas)^{-1}.
+    // Determine GW-domination separation a_GW where instantaneous local GW hardening rate equals
+    // the combined environmental hardening rate: t_GW,local(a_GW, e0) == (1/t_LC + 1/t_gas)^{-1}.
     // Log-bisection between 2*r_isco and r_infl.
     let mut lo = (2.0 * r_isco_m).ln();
     let mut hi = (r_infl_m.max(10.0 * r_isco_m)).ln();
@@ -910,7 +933,7 @@ pub fn compute_hardening_evolution(
         let mid = 0.5 * (lo + hi);
         let a_mid = mid.exp();
         let t_env = 1.0 / (1.0 / t_lc_fn(a_mid) + 1.0 / t_gas_fn(a_mid));
-        if t_gw_fn(a_mid) < t_env {
+        if t_gw_fn(a_mid, e0) < t_env {
             lo = mid;
         } else {
             hi = mid;
@@ -924,13 +947,15 @@ pub fn compute_hardening_evolution(
         .map(|pc| pc * PC_M)
         .unwrap_or(a_gw_m);
     let t_gw_circ_ref_s = peters_coalescence_time_circular_s(m1, m2, a_ref_m);
-    let t_gw_ecc_ref_s = peters_coalescence_time_s(m1, m2, a_ref_m, eccentricity);
+    let t_gw_ecc_ref_s = peters_coalescence_time_s(m1, m2, a_ref_m, e0);
     let ecc_speedup = (t_gw_circ_ref_s / t_gw_ecc_ref_s.max(1e-12)).max(1.0);
 
-    // Integrate separation a(t) from a_start down to r_isco in 120 log-spaced steps using
-    // per-interval Simpson quadrature in ln(a):
-    //   dt = (dln_a / 6) * (t_eff(a_prev) + 4 * t_eff(a_mid) + t_eff(a_curr))
-    // which is 4th-order accurate for power-law timescales (t_GW \propto a^4, t_DF \propto a^2).
+    // Integrate coupled separation a(t) and eccentricity e(a) from a_start down to r_isco in 120
+    // log-spaced output points using 4th-order Runge-Kutta substeps in u = -ln(a):
+    //   dt/du = t_eff(a, e)
+    //   de/du = -(t_eff(a, e) / t_GW,local(a, e)) * (de / d ln a)_GW(e)
+    // In the environmental regime (t_eff << t_GW), eccentricity remains ~e0; in the GW-dominated
+    // regime (t_eff -> t_GW), (a, e) follows Peters (1964, Eq. 5.11) and recovers Eq. 5.14.
     let a_start_m = (30.0 * r_infl_m).clamp(10.0 * PC_M, 2.0 * KPC_M);
     let a_end_m = r_isco_m.max(1.0);
     let n_steps = 120usize;
@@ -938,11 +963,11 @@ pub fn compute_hardening_evolution(
     let ln_a_end = a_end_m.ln();
     let dln_a = (ln_a_start - ln_a_end) / ((n_steps - 1) as f64);
 
-    let eval_rates = |a_m: f64| -> (f64, f64, f64, f64, f64, &'static str) {
+    let eval_rates = |a_m: f64, e: f64| -> (f64, f64, f64, f64, f64, &'static str) {
         let t_df = t_df_fn(a_m);
         let t_lc = t_lc_fn(a_m);
         let t_gas = t_gas_fn(a_m);
-        let t_gw = t_gw_fn(a_m);
+        let t_gw = t_gw_fn(a_m, e);
 
         let rate_df = 1.0 / t_df;
         let rate_lc = 1.0 / t_lc;
@@ -962,35 +987,60 @@ pub fn compute_hardening_evolution(
         (t_df, t_lc, t_gas, t_gw, t_eff, regime)
     };
 
+    let derivs = |ln_a: f64, e: f64| -> (f64, f64, &'static str) {
+        let e_clamped = e.clamp(0.0, 0.995);
+        let (_, _, _, t_gw, t_eff, regime) = eval_rates(ln_a.exp(), e_clamped);
+        let de_du = if e_clamped > 0.0 {
+            -(t_eff / t_gw) * peters_de_dlna(e_clamped)
+        } else {
+            0.0
+        };
+        (t_eff, de_du, regime)
+    };
+
     let mut track = Vec::with_capacity(n_steps);
     let mut t_cum_s = 0.0;
     let mut t_df_acc = 0.0;
     let mut t_lc_acc = 0.0;
     let mut t_gas_acc = 0.0;
     let mut t_gw_acc = 0.0;
-    let mut prev_t_eff = 0.0;
+    let mut e_curr = e0;
+    const RK4_SUBSTEPS: usize = 8;
 
     for i in 0..n_steps {
         let ln_a = ln_a_start - (i as f64) * dln_a;
+        if i > 0 {
+            let h = dln_a / (RK4_SUBSTEPS as f64);
+            let mut ln_a_sub = ln_a + dln_a;
+            for _ in 0..RK4_SUBSTEPS {
+                let (k1_t, k1_e, _) = derivs(ln_a_sub, e_curr);
+                let (k2_t, k2_e, regime_mid) =
+                    derivs(ln_a_sub - 0.5 * h, (e_curr + 0.5 * h * k1_e).clamp(0.0, 0.995));
+                let (k3_t, k3_e, _) =
+                    derivs(ln_a_sub - 0.5 * h, (e_curr + 0.5 * h * k2_e).clamp(0.0, 0.995));
+                let (k4_t, k4_e, _) =
+                    derivs(ln_a_sub - h, (e_curr + h * k3_e).clamp(0.0, 0.995));
+
+                let dt_sub = (h / 6.0) * (k1_t + 2.0 * k2_t + 2.0 * k3_t + k4_t);
+                e_curr = (e_curr + (h / 6.0) * (k1_e + 2.0 * k2_e + 2.0 * k3_e + k4_e))
+                    .clamp(0.0, 0.995);
+                ln_a_sub -= h;
+
+                t_cum_s += dt_sub;
+                match regime_mid {
+                    "Dynamical Friction" => t_df_acc += dt_sub,
+                    "Stellar Loss-Cone" => t_lc_acc += dt_sub,
+                    "Gas Disk" => t_gas_acc += dt_sub,
+                    _ => t_gw_acc += dt_sub,
+                }
+            }
+        }
+
         let a_m = ln_a.exp();
-        let (t_df, t_lc, t_gas, t_gw, t_eff, regime) = eval_rates(a_m);
+        let (t_df, t_lc, t_gas, t_gw, _, regime) = eval_rates(a_m, e_curr);
 
         // Keplerian GW frequency f_GW = 2 * f_orb = (1/pi) * sqrt(G M / a^3)
         let f_gw = (1.0 / PI) * (G_SI * (mtot * MSUN_KG) / a_m.powi(3)).sqrt();
-
-        if i > 0 {
-            let a_mid = (ln_a + 0.5 * dln_a).exp();
-            let (_, _, _, _, t_eff_mid, regime_mid) = eval_rates(a_mid);
-            let dt = (dln_a / 6.0) * (prev_t_eff + 4.0 * t_eff_mid + t_eff);
-            t_cum_s += dt;
-            match regime_mid {
-                "Dynamical Friction" => t_df_acc += dt,
-                "Stellar Loss-Cone" => t_lc_acc += dt,
-                "Gas Disk" => t_gas_acc += dt,
-                _ => t_gw_acc += dt,
-            }
-        }
-        prev_t_eff = t_eff;
 
         track.push(HardeningTrackPoint {
             time_gyr: t_cum_s / GYR_S,
@@ -1035,7 +1085,7 @@ pub fn compute_hardening_evolution(
         t_df_gyr: t_df_acc / GYR_S,
         t_lc_gyr: t_lc_acc / GYR_S,
         t_gas_gyr: t_gas_acc / GYR_S,
-        t_gw_at_agw_gyr: t_gw_coal_fn(a_gw_m) / GYR_S,
+        t_gw_at_agw_gyr: peters_coalescence_time_s(m1, m2, a_gw_m, e0) / GYR_S,
         t_gw_circular_ref_yr: t_gw_circ_ref_s / YR_S,
         t_gw_eccentric_ref_yr: t_gw_ecc_ref_s / YR_S,
         eccentric_speedup_factor: ecc_speedup,
@@ -1923,11 +1973,30 @@ mod tests {
         );
     }
 
+    /// Invert the strictly monotone Peters enhancement factor $F(e)$ on $[0, 0.995]$ by bisection.
+    fn invert_peters_enhancement(f_target: f64) -> f64 {
+        if f_target <= 1.0 {
+            return 0.0;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 0.995_f64;
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if peters_eccentricity_enhancement(mid) < f_target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
     #[test]
     fn test_hardening_integrator_matches_peters_gw_and_chandrasekhar_df() {
-        // Issue #467: Hardening integrator must integrate local timescales a / |da/dt|_i
-        // (4 * t_GW for Peters 1964; 2 * t_DF for Chandrasekhar 1943 SIS) so that pure
-        // GW-dominated inspiral recovers exact Peters t_GW(a0) and pure DF recovers t_DF(a0).
+        // Issue #467 & #513: Hardening integrator must integrate instantaneous local timescales
+        // a / |da/dt|_i (Peters 1964 Eq. 5.6 + Eq. 5.10 eccentricity evolution; 2 * t_DF for
+        // Chandrasekhar 1943 SIS) so that pure GW-dominated inspiral recovers exact Peters
+        // t_GW(a0, e(a0)) and pure DF recovers t_DF(a0).
 
         // 1. Pure GW-dominated hardening (circular e = 0.0 and eccentric e = 0.6)
         let m1 = 1.0e7_f64;
@@ -1955,16 +2024,39 @@ mod tests {
             let a0_m = gw_pt.separation_pc * PC_M;
             let a_end_m = last.separation_pc * PC_M;
             let dt_integrated_s = (last.time_gyr - gw_pt.time_gyr) * GYR_S;
-            let t_peters_a0_s = peters_coalescence_time_s(m1, m2, a0_m, ecc);
+
+            // Recover local evolved eccentricity at gw_pt and last from t_GW,local = 4 * t_circ / F(e)
+            let f_a0 = 4.0 * peters_coalescence_time_circular_s(m1, m2, a0_m)
+                / (gw_pt.t_gw_gyr * GYR_S);
+            let f_end = 4.0 * peters_coalescence_time_circular_s(m1, m2, a_end_m)
+                / (last.t_gw_gyr * GYR_S);
+            let e_a0 = if ecc == 0.0 {
+                0.0
+            } else {
+                let e_loc = invert_peters_enhancement(f_a0);
+                assert!(
+                    e_loc > 0.0 && e_loc < ecc,
+                    "Expected GW circularization at gw_pt for e0={ecc}: got e_loc={e_loc}"
+                );
+                e_loc
+            };
+            let e_end = if ecc == 0.0 {
+                0.0
+            } else {
+                invert_peters_enhancement(f_end)
+            };
+
+            let t_peters_a0_s = peters_coalescence_time_s(m1, m2, a0_m, e_a0);
             let t_peters_exact_s =
-                t_peters_a0_s - peters_coalescence_time_s(m1, m2, a_end_m, ecc);
+                t_peters_a0_s - peters_coalescence_time_s(m1, m2, a_end_m, e_end);
 
             let rel_err_exact = ((dt_integrated_s - t_peters_exact_s) / t_peters_exact_s).abs();
             let rel_err_a0 = ((dt_integrated_s - t_peters_a0_s) / t_peters_a0_s).abs();
             assert!(
                 rel_err_exact < 0.02 && rel_err_a0 < 0.02,
-                "Pure GW hardening (e={ecc}) diverged from Peters (1964): dt_int={dt_integrated_s:.4e} s, \
-                 t_peters={t_peters_a0_s:.4e} s, rel_err_exact={rel_err_exact:.4e}, rel_err_a0={rel_err_a0:.4e}"
+                "Pure GW hardening (e0={ecc}, e_a0={e_a0:.4}) diverged from Peters (1964): \
+                 dt_int={dt_integrated_s:.4e} s, t_peters={t_peters_a0_s:.4e} s, \
+                 rel_err_exact={rel_err_exact:.4e}, rel_err_a0={rel_err_a0:.4e}"
             );
         }
 
@@ -2019,6 +2111,142 @@ mod tests {
             rel_err_df < 0.02,
             "Pure DF hardening diverged from Chandrasekhar (1943) SIS: dt_int={dt_df_integrated_s:.4e} s, \
              dt_exact={dt_df_exact_s:.4e} s, rel_err={rel_err_df:.4e}"
+        );
+    }
+
+    #[test]
+    fn test_peters_instantaneous_decay_rate_and_high_eccentricity_binary() {
+        // Issue #513: Verify instantaneous Peters (1964, Eq. 5.6) local decay rate and coupled
+        // eccentricity evolution (Eq. 5.10) for high-eccentricity binaries (e = 0.6, 0.9).
+        let m1 = 1.0e8_f64;
+        let m2 = 5.0e7_f64;
+        let a_ref_m = 1.0e-2 * PC_M;
+
+        // 1. Instantaneous local timescale vs erroneous 4 * t_coal(a, e) at fixed e
+        let f_06 = peters_eccentricity_enhancement(0.6);
+        let f_09 = peters_eccentricity_enhancement(0.9);
+        let f_06_expected = (1.0 + (73.0 / 24.0) * 0.36 + (37.0 / 96.0) * 0.36 * 0.36)
+            / (1.0 - 0.36_f64).powf(3.5);
+        let f_09_expected = (1.0 + (73.0 / 24.0) * 0.81 + (37.0 / 96.0) * 0.81 * 0.81)
+            / (1.0 - 0.81_f64).powf(3.5);
+        assert!((peters_eccentricity_enhancement(0.0) - 1.0).abs() < 1e-12);
+        assert!(
+            ((f_06 - f_06_expected) / f_06_expected).abs() < 1e-12,
+            "Unexpected F(0.6)={f_06}, expected {f_06_expected}"
+        );
+        assert!(
+            ((f_09 - f_09_expected) / f_09_expected).abs() < 1e-12,
+            "Unexpected F(0.9)={f_09}, expected {f_09_expected}"
+        );
+
+        let ratio_06 = (4.0 * peters_coalescence_time_s(m1, m2, a_ref_m, 0.6))
+            / peters_local_hardening_time_s(m1, m2, a_ref_m, 0.6);
+        let ratio_09 = (4.0 * peters_coalescence_time_s(m1, m2, a_ref_m, 0.9))
+            / peters_local_hardening_time_s(m1, m2, a_ref_m, 0.9);
+        assert!(
+            (ratio_06 - 2.1).abs() < 0.15,
+            "At e=0.6, 4*t_coal / t_local should be ~2.1, got {ratio_06:.3}"
+        );
+        assert!(
+            (ratio_09 - 4.2).abs() < 0.25,
+            "At e=0.9, 4*t_coal / t_local should be ~4.2, got {ratio_09:.3}"
+        );
+
+        // 2. High-eccentricity (e0 = 0.9) hardening evolution
+        let sigma_kms = 200.0_f64;
+        let f_gas = 0.01_f64;
+        let e0 = 0.9_f64;
+        let (summary_circ, _) =
+            compute_hardening_evolution(m1, m2, 0.0, sigma_kms, f_gas, None);
+        let (summary_ecc, track_ecc) =
+            compute_hardening_evolution(m1, m2, e0, sigma_kms, f_gas, None);
+
+        // High eccentricity shifts a_GW significantly outward compared to circular
+        assert!(
+            summary_ecc.a_gw_pc > 3.0 * summary_circ.a_gw_pc,
+            "Expected e=0.9 a_GW ({:.4e} pc) >> circular a_GW ({:.4e} pc)",
+            summary_ecc.a_gw_pc,
+            summary_circ.a_gw_pc
+        );
+
+        // Just outside a_GW (environmental regime where e ~ e0 and t_gw_gyr is unclamped),
+        // track t_gw_gyr must match the instantaneous Peters local timescale, NOT 4 * t_coal.
+        let pre_gw_pt = track_ecc
+            .iter()
+            .find(|pt| {
+                let t_env_min = pt.t_df_gyr.min(pt.t_lc_gyr).min(pt.t_gas_gyr);
+                pt.regime != "GW Inspiral"
+                    && pt.t_gw_gyr < 1.0e5
+                    && pt.t_gw_gyr > 20.0 * t_env_min
+            })
+            .expect("expected pre-GW track point with unclamped t_gw_gyr");
+        let a_pre_m = pre_gw_pt.separation_pc * PC_M;
+        let t_gw_inst_gyr = peters_local_hardening_time_s(m1, m2, a_pre_m, e0) / GYR_S;
+        let t_gw_bogus_gyr = 4.0 * peters_coalescence_time_s(m1, m2, a_pre_m, e0) / GYR_S;
+        let rel_err_inst = ((pre_gw_pt.t_gw_gyr - t_gw_inst_gyr) / t_gw_inst_gyr).abs();
+        assert!(
+            rel_err_inst < 0.05,
+            "Pre-GW track t_gw_gyr ({:.4e}) must match instantaneous Peters timescale ({:.4e}), \
+             not 4*t_coal ({:.4e}); rel_err={:.4e}",
+            pre_gw_pt.t_gw_gyr,
+            t_gw_inst_gyr,
+            t_gw_bogus_gyr,
+            rel_err_inst
+        );
+        assert!(
+            pre_gw_pt.t_gw_gyr < 0.4 * t_gw_bogus_gyr,
+            "Pre-GW track t_gw_gyr ({:.4e}) must be far shorter than 4*t_coal ({:.4e}) at e=0.9",
+            pre_gw_pt.t_gw_gyr,
+            t_gw_bogus_gyr
+        );
+
+        // Deep inside the GW-dominated regime, eccentricity circularizes monotonically and
+        // the integrated time to r_ISCO recovers exact Peters (1964, Eq. 5.14) coalescence time.
+        let gw_points: Vec<&HardeningTrackPoint> = track_ecc
+            .iter()
+            .filter(|pt| {
+                let t_env_min = pt.t_df_gyr.min(pt.t_lc_gyr).min(pt.t_gas_gyr);
+                pt.regime == "GW Inspiral"
+                    && pt.t_gw_gyr < 1.0e-3 * t_env_min
+                    && pt.separation_pc > 10.0 * summary_ecc.r_isco_pc
+            })
+            .collect();
+        assert!(
+            gw_points.len() >= 3,
+            "Expected multiple GW-dominated track points for e=0.9"
+        );
+
+        let mut prev_e = e0;
+        for pt in &gw_points {
+            let a_m = pt.separation_pc * PC_M;
+            let f_loc = 4.0 * peters_coalescence_time_circular_s(m1, m2, a_m)
+                / (pt.t_gw_gyr * GYR_S);
+            let e_loc = invert_peters_enhancement(f_loc);
+            assert!(
+                e_loc < prev_e,
+                "Eccentricity must decrease monotonically during GW inspiral: prev={prev_e:.5}, curr={e_loc:.5}"
+            );
+            prev_e = e_loc;
+        }
+
+        let first_gw = gw_points[0];
+        let last = track_ecc.last().expect("non-empty hardening track");
+        let a0_m = first_gw.separation_pc * PC_M;
+        let a_end_m = last.separation_pc * PC_M;
+        let e_a0 = invert_peters_enhancement(
+            4.0 * peters_coalescence_time_circular_s(m1, m2, a0_m) / (first_gw.t_gw_gyr * GYR_S),
+        );
+        let e_end = invert_peters_enhancement(
+            4.0 * peters_coalescence_time_circular_s(m1, m2, a_end_m) / (last.t_gw_gyr * GYR_S),
+        );
+        let dt_int_s = (last.time_gyr - first_gw.time_gyr) * GYR_S;
+        let t_peters_exact_s = peters_coalescence_time_s(m1, m2, a0_m, e_a0)
+            - peters_coalescence_time_s(m1, m2, a_end_m, e_end);
+        let rel_err = ((dt_int_s - t_peters_exact_s) / t_peters_exact_s).abs();
+        assert!(
+            rel_err < 0.02,
+            "High-eccentricity (e0=0.9, e_a0={e_a0:.4}) GW track diverged from Peters (1964): \
+             dt_int={dt_int_s:.4e} s, t_peters={t_peters_exact_s:.4e} s, rel_err={rel_err:.4e}"
         );
     }
 }
