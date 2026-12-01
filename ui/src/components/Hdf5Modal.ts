@@ -988,12 +988,14 @@ export class Hdf5Modal {
   private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
   private inspectReqId = 0;
+  private openerEl: HTMLElement | null = null;
 
   constructor(opts: Hdf5ModalOptions = {}) {
     this.opts = opts;
     ensureBrowserStyles();
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
     this.render();
     this.syncWindowDropOverlayCopy();
 
@@ -1004,7 +1006,9 @@ export class Hdf5Modal {
 
     const syncOpenState = (open: boolean) => {
       this.el.classList.toggle('open', open);
+      this.el.setAttribute('aria-hidden', open ? 'false' : 'true');
       if (open) {
+        this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
         this.feedbackEl.classList.remove('is-error');
         void this.browseDir(this.currentDir ?? undefined);
@@ -1021,6 +1025,11 @@ export class Hdf5Modal {
         });
       } else {
         this.tngTab.stopArchivePolling();
+        const opener = this.openerEl;
+        this.openerEl = null;
+        if (opener && document.contains(opener)) {
+          opener.focus();
+        }
       }
     };
 

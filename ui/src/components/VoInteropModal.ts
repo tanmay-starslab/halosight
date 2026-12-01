@@ -600,6 +600,7 @@ const MODULE_TOGGLES = [
 export class VoInteropModal {
   readonly el: HTMLElement;
   private openState = false;
+  private openerEl: HTMLElement | null = null;
   private activeTab: VoInteropTabId = 'votable';
   private votableKind: VoTableKind = 'components';
   private lastVotable: VotableJsonEnvelope | null = null;
@@ -654,9 +655,16 @@ export class VoInteropModal {
   }
 
   open(tab: VoInteropTabId = 'votable'): void {
+    const wasOpen = this.openState;
+    if (!wasOpen) {
+      this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (!wasOpen) {
+      this.el.querySelector<HTMLElement>('.vo-card')?.focus({ preventScroll: true });
+    }
     uisfx.play('popover-open');
     this.syncDefaultsFromActiveScale();
     this.updateSubtitle();
@@ -671,6 +679,11 @@ export class VoInteropModal {
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
+    const opener = this.openerEl;
+    this.openerEl = null;
+    if (opener && document.contains(opener)) {
+      opener.focus();
+    }
     this.opts.onClose?.();
   }
 
@@ -718,7 +731,7 @@ export class VoInteropModal {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="vo-card" role="dialog" aria-modal="true" aria-labelledby="cgs-vo-modal-title">
+      <div class="vo-card" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="cgs-vo-modal-title">
         <div class="vo-header">
           <div class="vo-title-group">
             <div id="cgs-vo-modal-title" class="vo-title">Virtual Observatory, Session Bundles &amp; Auto-BibTeX</div>

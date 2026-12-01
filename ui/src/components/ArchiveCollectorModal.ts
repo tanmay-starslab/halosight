@@ -712,6 +712,9 @@ export class ArchiveCollectorModal {
   private obsFetchedSpectrum: ObsArchiveSpectrumPayload | null = null;
   private busy = false;
   private errorMsg: string | null = null;
+  private readonly abortCtrls = new Map<string, AbortController>();
+  private readonly reqSeqs = new Map<string, number>();
+  private busySeq = 0;
 
   private bodyEl!: HTMLElement;
   private statusEl!: HTMLElement;
@@ -864,12 +867,41 @@ export class ArchiveCollectorModal {
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
     this.openState = false;
+    this.abortAllRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts.silent) {
       uisfx.play('popover-close');
     }
     this.opts.onClose?.();
+  }
+
+  dispose(): void {
+    this.openState = false;
+    this.abortAllRequests();
+  }
+
+  private beginFetch(channel: string): { ctrl: AbortController; seq: number } {
+    this.abortCtrls.get(channel)?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrls.set(channel, ctrl);
+    const seq = (this.reqSeqs.get(channel) ?? 0) + 1;
+    this.reqSeqs.set(channel, seq);
+    return { ctrl, seq };
+  }
+
+  private isFetchCurrent(channel: string, ctrl: AbortController, seq: number): boolean {
+    return this.openState && !ctrl.signal.aborted && this.reqSeqs.get(channel) === seq;
+  }
+
+  private abortAllRequests(): void {
+    for (const [channel, ctrl] of this.abortCtrls) {
+      ctrl.abort();
+      this.reqSeqs.set(channel, (this.reqSeqs.get(channel) ?? 0) + 1);
+    }
+    this.abortCtrls.clear();
+    this.busySeq += 1;
+    this.busy = false;
   }
 
   private setTab(tab: ArchiveCollectorTabId): void {
@@ -902,31 +934,42 @@ export class ArchiveCollectorModal {
   private async bootstrapData(): Promise<void> {
     if (this.activeTab === 'spectra' && this.obsTargets.length === 0) {
       await this.refreshObsCatalog();
+      if (!this.openState) return;
     }
     if (this.providers.length === 0) {
       await this.refreshProviders();
+      if (!this.openState) return;
     }
-    if (!this.activeTable && this.activeTab !== 'spectra') {
+    if (!this.activeTable && this.activeTab !== 'spectra' && this.openState) {
       // Auto-load initial COS-Halos sample via offline mirror for immediate zero-wait inspection
       await this.runConeSearch({ forceOfflineOnInitial: true });
     }
   }
 
   private async refreshObsCatalog(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('obs-catalog');
     try {
-      const resp = await fetch(`${API_BASE}/api/obs-archive/catalog`, { cache: 'no-store' });
+      const resp = await fetch(`${API_BASE}/api/obs-archive/catalog`, {
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      if (!this.isFetchCurrent('obs-catalog', ctrl, seq)) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as ObsArchiveCatalogResponse;
+      if (!this.isFetchCurrent('obs-catalog', ctrl, seq)) return;
       this.obsTargets = data.targets ?? [];
       this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
       this.renderBody();
     } catch (err) {
+      if (!this.isFetchCurrent('obs-catalog', ctrl, seq)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/obs-archive/catalog';
       this.renderBody();
     }
   }
 
   private async fetchObsSpectrum(opts: { targetId?: string; url?: string }): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('obs-spectrum');
+    const busyToken = ++this.busySeq;
     this.busy = true;
     this.errorMsg = null;
     this.statusEl.textContent = 'Fetching observed 1D spectrum...';
@@ -945,9 +988,12 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/obs-archive/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(body),
       });
+      if (!this.isFetchCurrent('obs-spectrum', ctrl, seq)) return;
       const data = (await resp.json()) as ObsArchiveSpectrumPayload & { error?: string };
+      if (!this.isFetchCurrent('obs-spectrum', ctrl, seq)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -955,19 +1001,30 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = `Loaded ${data.name} (${data.spectrum.n_pixels} px, ${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       this.opts.onLoadObservedSpectrum?.(data);
     } catch (err) {
+      if (!this.isFetchCurrent('obs-spectrum', ctrl, seq)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Observed spectrum fetch failed';
       this.statusEl.textContent = 'Spectrum fetch error';
     } finally {
-      this.busy = false;
-      this.renderBody();
+      if (this.busySeq === busyToken) {
+        this.busy = false;
+      }
+      if (this.isFetchCurrent('obs-spectrum', ctrl, seq)) {
+        this.renderBody();
+      }
     }
   }
 
   private async refreshProviders(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('providers');
     try {
-      const resp = await fetch(`${API_BASE}/api/archive/providers`, { cache: 'no-store' });
+      const resp = await fetch(`${API_BASE}/api/archive/providers`, {
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
+      if (!this.isFetchCurrent('providers', ctrl, seq)) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as ArchiveProvidersResponse;
+      if (!this.isFetchCurrent('providers', ctrl, seq)) return;
       this.providers = data.providers ?? [];
       this.presets = data.presets ?? [];
       this.cachedDatasets = data.cached_datasets ?? [];
@@ -978,6 +1035,7 @@ export class ArchiveCollectorModal {
       }
       this.renderBody();
     } catch (err) {
+      if (!this.isFetchCurrent('providers', ctrl, seq)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/archive/providers';
       this.renderBody();
     }
@@ -998,6 +1056,8 @@ export class ArchiveCollectorModal {
   }
 
   private async runConeSearch(opts?: { forceOfflineOnInitial?: boolean }): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('query');
+    const busyToken = ++this.busySeq;
     this.busy = true;
     this.errorMsg = null;
     this.statusEl.textContent = 'Querying IVOA TAP archive...';
@@ -1006,6 +1066,7 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/cone-search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           provider_id: this.selectedProviderId,
           preset_id: this.selectedPresetId,
@@ -1016,7 +1077,9 @@ export class ArchiveCollectorModal {
           prefer_offline: this.preferOffline || Boolean(opts?.forceOfflineOnInitial),
         }),
       });
+      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       const data = (await resp.json()) as TapTableResult & { error?: string };
+      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1027,15 +1090,22 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = `Loaded ${data.row_count} rows from ${data.provider_name} (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       await this.refreshProviders();
     } catch (err) {
+      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Cone search failed';
       this.statusEl.textContent = 'Cone search error';
     } finally {
-      this.busy = false;
-      this.renderBody();
+      if (this.busySeq === busyToken) {
+        this.busy = false;
+      }
+      if (this.isFetchCurrent('query', ctrl, seq)) {
+        this.renderBody();
+      }
     }
   }
 
   private async runAdqlQuery(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('query');
+    const busyToken = ++this.busySeq;
     this.busy = true;
     this.errorMsg = null;
     this.statusEl.textContent = 'Validating and executing ADQL query...';
@@ -1044,6 +1114,7 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/adql`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           provider_id: this.selectedProviderId,
           preset_id: this.selectedPresetId,
@@ -1052,7 +1123,9 @@ export class ArchiveCollectorModal {
           prefer_offline: this.preferOffline,
         }),
       });
+      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       const data = (await resp.json()) as TapTableResult & { error?: string };
+      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1061,15 +1134,22 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = `ADQL returned ${data.row_count} rows (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       await this.refreshProviders();
     } catch (err) {
+      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       this.errorMsg = err instanceof Error ? err.message : 'ADQL query blocked or failed';
       this.statusEl.textContent = 'ADQL validation / execution error';
     } finally {
-      this.busy = false;
-      this.renderBody();
+      if (this.busySeq === busyToken) {
+        this.busy = false;
+      }
+      if (this.isFetchCurrent('query', ctrl, seq)) {
+        this.renderBody();
+      }
     }
   }
 
   private async runCrossmatch(): Promise<void> {
+    const { ctrl, seq } = this.beginFetch('crossmatch');
+    const busyToken = ++this.busySeq;
     this.busy = true;
     this.errorMsg = null;
     this.statusEl.textContent = 'Cross-matching Galaxy–QSO pairs under Planck18 cosmology...';
@@ -1088,25 +1168,35 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/crossmatch-pairs`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(body),
       });
+      if (!this.isFetchCurrent('crossmatch', ctrl, seq)) return;
       const data = (await resp.json()) as GalaxyQsoCrossmatchResult & { error?: string };
+      if (!this.isFetchCurrent('crossmatch', ctrl, seq)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       this.crossmatchResult = data;
       this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R₂₀₀)`;
     } catch (err) {
+      if (!this.isFetchCurrent('crossmatch', ctrl, seq)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Cross-match failed';
       this.statusEl.textContent = 'Cross-match requires both galaxies and background QSOs';
     } finally {
-      this.busy = false;
-      this.renderBody();
-      requestAnimationFrame(() => this.drawCrossmatchCanvases());
+      if (this.busySeq === busyToken) {
+        this.busy = false;
+      }
+      if (this.isFetchCurrent('crossmatch', ctrl, seq)) {
+        this.renderBody();
+        requestAnimationFrame(() => this.drawCrossmatchCanvases());
+      }
     }
   }
 
   private async ingestActiveDataset(usePairs = false): Promise<ArchiveIngestResponse | null> {
+    const { ctrl, seq } = this.beginFetch('ingest');
+    const busyToken = ++this.busySeq;
     this.busy = true;
     this.errorMsg = null;
     this.statusEl.textContent = 'Ingesting dataset into HaloSight...';
@@ -1131,9 +1221,12 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/ingest`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(payload),
       });
+      if (!this.isFetchCurrent('ingest', ctrl, seq)) return null;
       const data = (await resp.json()) as ArchiveIngestResponse & { error?: string };
+      if (!this.isFetchCurrent('ingest', ctrl, seq)) return null;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1147,12 +1240,17 @@ export class ArchiveCollectorModal {
       this.opts.onIngested?.(data.survey_id, data.survey_name, data.points_ingested);
       return data;
     } catch (err) {
+      if (!this.isFetchCurrent('ingest', ctrl, seq)) return null;
       this.errorMsg = err instanceof Error ? err.message : 'Ingest failed';
       this.statusEl.textContent = 'Ingest failed';
       return null;
     } finally {
-      this.busy = false;
-      this.renderBody();
+      if (this.busySeq === busyToken) {
+        this.busy = false;
+      }
+      if (this.isFetchCurrent('ingest', ctrl, seq)) {
+        this.renderBody();
+      }
     }
   }
 
@@ -1831,7 +1929,6 @@ export class ArchiveCollectorModal {
     this.bodyEl.querySelector<HTMLButtonElement>('[data-action="go-crossmatch"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.setTab('crossmatch');
-      void this.runCrossmatch();
     });
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-action="send-catalog"]').forEach((btn) => {
       btn.addEventListener('click', () => {

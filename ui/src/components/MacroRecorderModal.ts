@@ -877,6 +877,8 @@ export class MacroRecorderModal {
   private compiling = false;
   private replaying = false;
   private compileSeq = 0;
+  private openerEl: HTMLElement | null = null;
+  private unsubMacroStore: (() => void) | null = null;
 
   private titleInput!: HTMLInputElement;
   private recordBtn!: HTMLButtonElement;
@@ -895,23 +897,23 @@ export class MacroRecorderModal {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop mrm-backdrop';
     this.el.setAttribute('data-modal', 'macro-recorder');
+    this.el.setAttribute('aria-hidden', 'true');
     this.renderShell();
 
     let lastCompileKey = '';
-    macroStore.subscribe((state) => {
+    this.unsubMacroStore = macroStore.subscribe((state) => {
+      if (!this.openState) return;
       this.renderLeftColumn(state);
-      if (this.openState) {
-        const key = JSON.stringify([
-          state.title,
-          state.description,
-          state.activeObjectSummary,
-          state.steps,
-          state.paramOverrides,
-        ]);
-        if (key !== lastCompileKey) {
-          lastCompileKey = key;
-          void this.refreshCompilation();
-        }
+      const key = JSON.stringify([
+        state.title,
+        state.description,
+        state.activeObjectSummary,
+        state.steps,
+        state.paramOverrides,
+      ]);
+      if (key !== lastCompileKey) {
+        lastCompileKey = key;
+        void this.refreshCompilation();
       }
     });
   }
@@ -921,14 +923,22 @@ export class MacroRecorderModal {
   }
 
   open(tab?: MacroPreviewTabId): void {
+    const wasOpen = this.openState;
+    if (!wasOpen) {
+      this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     if (tab) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     this.syncTabs();
     const activeObj = store.get().activeObject;
     macroStore.setActiveObjectSummary(`${activeObj.name} (${activeObj.scale})`);
     this.renderLeftColumn(macroStore.get());
     void this.refreshCompilation();
+    if (!wasOpen) {
+      this.el.querySelector<HTMLElement>('.mrm-card')?.focus({ preventScroll: true });
+    }
     uisfx.play('popover-open');
   }
 
@@ -936,13 +946,27 @@ export class MacroRecorderModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
+    const opener = this.openerEl;
+    this.openerEl = null;
+    if (opener && document.contains(opener)) {
+      opener.focus();
+    }
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openState = false;
+    this.openerEl = null;
+    this.unsubMacroStore?.();
+    this.unsubMacroStore = null;
+    this.el.remove();
   }
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="mrm-card" role="dialog" aria-modal="true" aria-label="Python Macro Recorder and Jupyter Notebook Compiler">
+      <div class="mrm-card" role="dialog" aria-modal="true" tabindex="-1" aria-label="Python Macro Recorder and Jupyter Notebook Compiler">
         <div class="mrm-header">
           <div class="mrm-header-left">
             <div class="mrm-title-row">
@@ -1465,7 +1489,7 @@ export class MacroRecorderModal {
       const batch = this.batchPlan;
       this.previewMetaEl.innerHTML = `
         <span>Multi-Object Batch Sweep Compiler | CSV Aggregation</span>
-        <span class="mono">${batch ? `${batch.target_count} targets -> ${batch.output_csv}` : 'Configure sweep targets below'}</span>
+        <span class="mono">${batch ? `${Number(batch.target_count)} targets -> ${escapeHtml(batch.output_csv)}` : 'Configure sweep targets below'}</span>
       `;
 
       const sweepOptions = ['subhalo_id', 'object_id', 'snapshot', 'impact_kpc', 'redshift'];

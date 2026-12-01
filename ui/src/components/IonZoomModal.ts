@@ -2414,6 +2414,7 @@ export class IonZoomModal {
   private copyThermalLatexBtn!: HTMLButtonElement;
 
   private openState = false;
+  private openerEl: HTMLElement | null = null;
   private context: IonZoomContext | null = null;
   private ionList: IonSpectrum[] = [];
   private activeModelFlux: Float32Array = new Float32Array(0);
@@ -2662,6 +2663,7 @@ export class IonZoomModal {
         data-slot="card"
         role="dialog"
         aria-modal="true"
+        tabindex="-1"
         aria-label="High-Resolution Single-Ion Velocity Zoom and Voigt Decomposition"
       >
         <div class="ion-zoom-head">
@@ -3720,10 +3722,14 @@ export class IonZoomModal {
     }
 
     const wasOpen = this.openState;
+    if (!wasOpen) {
+      this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     if (!wasOpen) {
+      this.el.querySelector<HTMLElement>('.ion-zoom-card')?.focus({ preventScroll: true });
       uisfx.play('popover-open');
     }
 
@@ -3806,6 +3812,11 @@ export class IonZoomModal {
     this.setMeasureMode(false);
     this.hudEl.classList.remove('visible');
     this.canvas.classList.remove('is-handle-hover');
+    const opener = this.openerEl;
+    this.openerEl = null;
+    if (opener && document.contains(opener)) {
+      opener.focus();
+    }
     uisfx.play('popover-close');
   }
 
@@ -5230,7 +5241,7 @@ export class IonZoomModal {
         .map((c) => {
           const cnt = c.matches.length;
           const sel = chosen && c.spec.ionId === chosen.spec.ionId ? ' selected' : '';
-          return `<option value="${c.spec.ionId}"${sel}>${c.spec.label} (${cnt})</option>`;
+          return `<option value="${escapeHtml(c.spec.ionId)}"${sel}>${escapeHtml(c.spec.label)} (${cnt})</option>`;
         })
         .join('');
       if (chosen) {
@@ -5349,8 +5360,8 @@ export class IonZoomModal {
         <th>#</th>
         <th>v<sub>cen</sub> [km/s]</th>
         <th>Δv</th>
-        <th>b<sub>${lightShort}</sub> [km/s]</th>
-        <th>b<sub>${heavyShort}</sub> [km/s]</th>
+        <th>b<sub>${escapeHtml(lightShort)}</sub> [km/s]</th>
+        <th>b<sub>${escapeHtml(heavyShort)}</sub> [km/s]</th>
         <th>log<sub>10</sub> T [K]</th>
         <th>b<sub>nt</sub> [km/s]</th>
         <th>Regime</th>
@@ -5363,7 +5374,7 @@ export class IonZoomModal {
       this.tableBodyEl.innerHTML = `
         <tr>
           <td colspan="8" style="text-align:center;color:var(--text-muted);padding:12px 8px;">
-            No velocity-matched Voigt components within |Δv| &le; 20 km/s between <strong>${this.thermalLightLabel}</strong> and <strong>${this.thermalHeavyLabel}</strong>. Try selecting another partner ion in the toolbar above.
+            No velocity-matched Voigt components within |Δv| &le; 20 km/s between <strong>${escapeHtml(this.thermalLightLabel)}</strong> and <strong>${escapeHtml(this.thermalHeavyLabel)}</strong>. Try selecting another partner ion in the toolbar above.
           </td>
         </tr>
       `;

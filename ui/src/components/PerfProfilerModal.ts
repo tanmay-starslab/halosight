@@ -737,6 +737,11 @@ export class PerfProfilerModal {
   private autoRefresh = true;
   private refreshTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private unsubStore: (() => void) | null = null;
+  private telemetryAbortCtrl: AbortController | null = null;
+  private telemetrySeq = 0;
+  private hdf5PlanAbortCtrl: AbortController | null = null;
+  private hdf5PlanSeq = 0;
 
   private telemetry: PerfTelemetryResponse | null = null;
   private benchmark: BenchmarkReport | null = null;
@@ -772,7 +777,7 @@ export class PerfProfilerModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         requestAnimationFrame(() => this.redrawVisibleCharts());
       }
@@ -807,6 +812,7 @@ export class PerfProfilerModal {
     if (!this.openFlag) return;
     this.openFlag = false;
     this.stopAutoRefresh();
+    this.abortPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) {
@@ -816,9 +822,22 @@ export class PerfProfilerModal {
   }
 
   destroy(): void {
+    this.openFlag = false;
     this.stopAutoRefresh();
+    this.abortPendingRequests();
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.resizeObserver?.disconnect();
     this.el.remove();
+  }
+
+  private abortPendingRequests(): void {
+    this.telemetryAbortCtrl?.abort();
+    this.telemetryAbortCtrl = null;
+    this.telemetrySeq += 1;
+    this.hdf5PlanAbortCtrl?.abort();
+    this.hdf5PlanAbortCtrl = null;
+    this.hdf5PlanSeq += 1;
   }
 
   private renderShell(): void {
@@ -1529,11 +1548,17 @@ export class PerfProfilerModal {
   }
 
   private async fetchTelemetry(): Promise<void> {
+    this.telemetryAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.telemetryAbortCtrl = ctrl;
+    const seq = ++this.telemetrySeq;
     const statusBadge = this.el.querySelector<HTMLElement>('[data-slot="live-status"]');
     try {
-      const res = await fetch(`${API_BASE}/api/perf/telemetry`);
+      const res = await fetch(`${API_BASE}/api/perf/telemetry`, { signal: ctrl.signal });
+      if (!this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as PerfTelemetryResponse;
+      if (!this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
       this.telemetry = data;
       if (statusBadge) {
         statusBadge.textContent = `Live (${data.rss_source})`;
@@ -1544,6 +1569,7 @@ export class PerfProfilerModal {
       this.updateMemoryDom();
       this.redrawVisibleCharts();
     } catch {
+      if (!this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
       if (statusBadge) {
         statusBadge.textContent = 'Offline / Hosted Mode';
         statusBadge.classList.remove('is-ok');
@@ -1908,6 +1934,10 @@ export class PerfProfilerModal {
   }
 
   private async fetchHdf5Plan(): Promise<void> {
+    this.hdf5PlanAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.hdf5PlanAbortCtrl = ctrl;
+    const seq = ++this.hdf5PlanSeq;
     try {
       const payload = {
         path: this.plannerPath || undefined,
@@ -1919,13 +1949,18 @@ export class PerfProfilerModal {
       const res = await fetch(`${API_BASE}/api/perf/hdf5-plan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(payload),
       });
+      if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      this.hdf5Plan = (await res.json()) as Hdf5StreamingPlan;
+      const plan = (await res.json()) as Hdf5StreamingPlan;
+      if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
+      this.hdf5Plan = plan;
       this.updateHdf5PlanDom();
       this.redrawVisibleCharts();
     } catch (err) {
+      if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('Streaming plan error', msg);
     }
