@@ -1,16 +1,17 @@
 import {
   batchFetchTngCutouts,
   cleanTngApiKey,
+  clearTngApiKey,
   deleteTngCacheEntry,
   fetchTngCache,
   fetchTngCutout,
   fetchTngSimulations,
   fetchTngTree,
   getTngSessionApiKey,
-  isTngRememberSessionEnabled,
+  isTngSessionOnlyMode,
   searchTngSubhalos,
-  setTngRememberSessionEnabled,
   setTngSessionApiKey,
+  setTngSessionOnlyMode,
   subscribeTngSessionApiKey,
   verifyTngApiKey,
   type CachedTngCutout,
@@ -29,18 +30,25 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import {
   FALLBACK_SALSA_CATALOG,
+  TngSpectraNotFoundError,
   exportTngSightlines,
   fetchTngSightlines,
   fetchTngSpectraCache,
   fetchTngSpectraCatalog,
+  fetchTngSpectraFiles,
   fetchTngSpectrum,
-  filterConfigsForSimulation,
+  filterIntegralFieldsForSimulation,
+  filterSalsaHostedFiles,
   formatArchiveProgress,
   formatSalsaLineSummary,
   loadLocalTngSpectra,
   pollTngArchiveDownload,
+  preferredSimulationForConfig,
   resolveSalsaPickRequest,
+  resolveSimulationSelectionForLoadMode,
+  snapForSalsaRedshift,
   startTngArchiveDownload,
+  zTagForSalsaSnapshot,
   type CachedTngSpectrumEntry,
   type TngArchiveDownloadJob,
   type TngLoadedSalsaEvent,
@@ -49,6 +57,7 @@ import {
   type TngSightlineExportFormat,
   type TngSightlinePickMode,
   type TngSpectraCatalog,
+  type TngSpectraFileEntry,
   type TngSpectraInspectLocalResponse,
   type TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
@@ -99,10 +108,18 @@ const FALLBACK_SIMULATIONS: TngSimulationInfo[] = [
 const FALLBACK_PRESETS: TngRedshiftPreset[] = [
   { snap: 99, redshift: 0.0, label: 'Snap 99 (z=0.0)' },
   { snap: 91, redshift: 0.1, label: 'Snap 91 (z=0.1)' },
+  { snap: 84, redshift: 0.2, label: 'Snap 84 (z=0.2)' },
+  { snap: 78, redshift: 0.3, label: 'Snap 78 (z=0.3)' },
+  { snap: 72, redshift: 0.4, label: 'Snap 72 (z=0.4)' },
   { snap: 67, redshift: 0.5, label: 'Snap 67 (z=0.5)' },
+  { snap: 59, redshift: 0.7, label: 'Snap 59 (z=0.7)' },
   { snap: 50, redshift: 1.0, label: 'Snap 50 (z=1.0)' },
+  { snap: 40, redshift: 1.5, label: 'Snap 40 (z=1.5)' },
   { snap: 33, redshift: 2.0, label: 'Snap 33 (z=2.0)' },
   { snap: 25, redshift: 3.0, label: 'Snap 25 (z=3.0)' },
+  { snap: 21, redshift: 4.0, label: 'Snap 21 (z=4.0)' },
+  { snap: 17, redshift: 5.0, label: 'Snap 17 (z=5.0)' },
+  { snap: 13, redshift: 6.0, label: 'Snap 13 (z=6.0)' },
 ];
 
 const FALLBACK_SEARCH_CATEGORIES: TngSearchCategory[] = [
@@ -442,6 +459,10 @@ export class TngApiTab {
   private salsaLocalInspectBtn!: HTMLButtonElement;
   private salsaLocalLoadBtn!: HTMLButtonElement;
   private salsaDownloadArchiveBtn!: HTMLButtonElement;
+  private salsaIntegralFieldSelect!: HTMLSelectElement;
+  private salsaDownloadIntegralBtn!: HTMLButtonElement;
+  private salsaBrowseFilesBtn!: HTMLButtonElement;
+  private salsaFilesListEl!: HTMLElement;
   private salsaExportCsvBtn!: HTMLButtonElement;
   private salsaExportJsonBtn!: HTMLButtonElement;
   private salsaArchiveProgressEl!: HTMLElement;
@@ -465,7 +486,8 @@ export class TngApiTab {
   private apiKeyInput!: HTMLInputElement;
   private toggleKeyVisBtn!: HTMLButtonElement;
   private verifyKeyBtn!: HTMLButtonElement;
-  private rememberSessionCheckbox!: HTMLInputElement;
+  private clearKeyBtn!: HTMLButtonElement;
+  private sessionOnlyCheckbox!: HTMLInputElement;
   private serverKeyBadgeEl!: HTMLElement;
   private keyStatusEl!: HTMLElement;
   private keyVisible = false;
@@ -678,7 +700,7 @@ export class TngApiTab {
 
         <div class="tng-key-row">
           <div class="tng-field tng-key-field">
-            <span class="tng-label">Session API Key <span class="tng-label-sub">(tab session only, never saved to disk)</span></span>
+            <span class="tng-label">TNG API Key <span class="tng-label-sub">(saved in browser localStorage, never logged or exported)</span></span>
             <div class="tng-key-input-wrap">
               <input
                 type="password"
@@ -687,7 +709,7 @@ export class TngApiTab {
                 autocomplete="off"
                 spellcheck="false"
                 placeholder="Paste TNG API key (optional if server key active or cutout cached)"
-                aria-label="IllustrisTNG session API key"
+                aria-label="IllustrisTNG API key"
               />
               <button
                 type="button"
@@ -706,11 +728,17 @@ export class TngApiTab {
                 ${iconSvg('shield-check', 13)}
                 <span>Test Key</span>
               </button>
+              <button
+                type="button"
+                class="mini-pill-btn tng-clear-key-btn"
+                data-action="tng-clear-key"
+                title="Forget saved TNG API key from browser storage"
+              >Forget Key</button>
             </div>
           </div>
-          <label class="tng-check-label" title="Keep key in browser sessionStorage until tab closes (never saved to disk)">
-            <input type="checkbox" data-slot="tng-remember-session" checked />
-            <span>Keep in tab session</span>
+          <label class="tng-check-label" title="Keep key in tab sessionStorage only instead of persisting across sessions in localStorage">
+            <input type="checkbox" data-slot="tng-session-only" />
+            <span>Session only</span>
           </label>
         </div>
 
@@ -831,6 +859,29 @@ export class TngApiTab {
               ${iconSvg('download', 12)}
               <span>Download HDF5 Archive</span>
             </button>
+            <select
+              class="studio-select tng-select tng-salsa-integral-select"
+              data-slot="tng-salsa-integral-field"
+              aria-label="SALSA line-of-sight integral product"
+            ></select>
+            <button
+              type="button"
+              class="mini-pill-btn tng-salsa-archive-btn"
+              data-action="tng-salsa-download-integral"
+              title="Download line-of-sight Dispersion Measure (DM) or Faraday Rotation Measure (FRM) HDF5 file"
+            >
+              ${iconSvg('download', 12)}
+              <span>Download DM/FRM</span>
+            </button>
+            <button
+              type="button"
+              class="mini-pill-btn tng-salsa-archive-btn"
+              data-action="tng-salsa-browse-files"
+              title="List live hosted SALSA spectra and DM/FRM integral files from IllustrisTNG API"
+            >
+              ${iconSvg('search', 12)}
+              <span>Browse Hosted Files</span>
+            </button>
           </div>
           <div class="tng-salsa-export-group" data-slot="tng-salsa-export-group" role="group" aria-label="Export matched SALSA sightlines">
             <span class="tng-salsa-export-label">Export Sightlines</span>
@@ -848,6 +899,8 @@ export class TngApiTab {
             >JSON</button>
           </div>
         </div>
+
+        <div class="tng-salsa-files-list" data-slot="tng-salsa-files-list" hidden></div>
 
         <div class="tng-salsa-archive-progress" data-slot="tng-salsa-archive-progress" aria-live="polite" hidden>
           <div class="tng-salsa-archive-progress-head">
@@ -1065,6 +1118,10 @@ export class TngApiTab {
     this.salsaLocalInspectBtn = this.el.querySelector('[data-action="tng-salsa-local-inspect"]')!;
     this.salsaLocalLoadBtn = this.el.querySelector('[data-action="tng-salsa-local-load"]')!;
     this.salsaDownloadArchiveBtn = this.el.querySelector('[data-action="tng-salsa-download-archive"]')!;
+    this.salsaIntegralFieldSelect = this.el.querySelector('[data-slot="tng-salsa-integral-field"]')!;
+    this.salsaDownloadIntegralBtn = this.el.querySelector('[data-action="tng-salsa-download-integral"]')!;
+    this.salsaBrowseFilesBtn = this.el.querySelector('[data-action="tng-salsa-browse-files"]')!;
+    this.salsaFilesListEl = this.el.querySelector('[data-slot="tng-salsa-files-list"]')!;
     this.salsaExportCsvBtn = this.el.querySelector('[data-action="tng-salsa-export-csv"]')!;
     this.salsaExportJsonBtn = this.el.querySelector('[data-action="tng-salsa-export-json"]')!;
     this.salsaArchiveProgressEl = this.el.querySelector('[data-slot="tng-salsa-archive-progress"]')!;
@@ -1083,7 +1140,8 @@ export class TngApiTab {
     this.apiKeyInput = this.el.querySelector('[data-slot="tng-api-key"]')!;
     this.toggleKeyVisBtn = this.el.querySelector('[data-action="tng-toggle-key-vis"]')!;
     this.verifyKeyBtn = this.el.querySelector('[data-action="tng-verify-key"]')!;
-    this.rememberSessionCheckbox = this.el.querySelector('[data-slot="tng-remember-session"]')!;
+    this.clearKeyBtn = this.el.querySelector('[data-action="tng-clear-key"]')!;
+    this.sessionOnlyCheckbox = this.el.querySelector('[data-slot="tng-session-only"]')!;
     this.serverKeyBadgeEl = this.el.querySelector('[data-slot="tng-server-key-badge"]')!;
     this.keyStatusEl = this.el.querySelector('[data-slot="tng-key-status"]')!;
 
@@ -1181,7 +1239,22 @@ export class TngApiTab {
     });
 
     this.simSelect.addEventListener('change', () => {
-      this.populateSalsaConfigsForSelectedSim();
+      this.populateSalsaConfigsForSelectedSim(true);
+      this.populateSalsaIntegralFields();
+    });
+
+    this.salsaConfigSelect.addEventListener('change', () => {
+      const cfgKey = this.salsaConfigSelect.value;
+      const curSim = this.getSelectedSim();
+      const targetSim = preferredSimulationForConfig(cfgKey, curSim, this.salsaCatalog.simulations);
+      if (targetSim !== curSim && Array.from(this.simSelect.options).some((o) => o.value === targetSim)) {
+        this.simSelect.value = targetSim;
+        if (targetSim === 'TNG-Cluster' && this.getSelectedSnap() < 67) {
+          this.snapNumInput.value = '99';
+          this.snapPresetSelect.value = '99';
+        }
+        this.populateSalsaIntegralFields();
+      }
     });
 
     this.salsaInfoBtn.addEventListener('click', (e) => {
@@ -1242,6 +1315,16 @@ export class TngApiTab {
       void this.handleDownloadSalsaArchive();
     });
 
+    this.salsaDownloadIntegralBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.handleDownloadSalsaIntegral();
+    });
+
+    this.salsaBrowseFilesBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.handleBrowseHostedSalsaFiles();
+    });
+
     this.salsaExportCsvBtn.addEventListener('click', () => {
       uisfx.play('click');
       void this.handleExportSalsaSightlines('csv');
@@ -1271,7 +1354,7 @@ export class TngApiTab {
       if (normalizeInput && raw !== cleaned && (cleaned.length > 0 || raw.trim().length === 0)) {
         this.apiKeyInput.value = cleaned;
       }
-      setTngSessionApiKey(cleaned || raw, this.rememberSessionCheckbox.checked);
+      setTngSessionApiKey(cleaned || raw, !this.sessionOnlyCheckbox.checked);
     };
 
     this.apiKeyInput.addEventListener('input', () => syncApiKey(false));
@@ -1287,9 +1370,16 @@ export class TngApiTab {
       }
     });
 
-    this.rememberSessionCheckbox.addEventListener('change', () => {
-      setTngRememberSessionEnabled(this.rememberSessionCheckbox.checked);
+    this.sessionOnlyCheckbox.addEventListener('change', () => {
+      setTngSessionOnlyMode(this.sessionOnlyCheckbox.checked);
       syncApiKey(false);
+    });
+
+    this.clearKeyBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.apiKeyInput.value = '';
+      clearTngApiKey();
+      this.setKeyStatus('TNG API key forgotten from browser storage.', 'info');
     });
 
     this.toggleKeyVisBtn.addEventListener('click', () => {
@@ -1801,7 +1891,7 @@ export class TngApiTab {
   }
 
   private restoreSessionKey(): void {
-    this.rememberSessionCheckbox.checked = isTngRememberSessionEnabled();
+    this.sessionOnlyCheckbox.checked = isTngSessionOnlyMode();
     const saved = getTngSessionApiKey();
     if (saved) {
       this.apiKeyInput.value = saved;
@@ -1810,11 +1900,41 @@ export class TngApiTab {
 
   private populateSimulationsSelect(): void {
     const prev = this.simSelect.value || 'TNG50-1';
-    const hydro = this.simulations.filter((s) => !s.is_dark);
-    const dark = this.simulations.filter((s) => s.is_dark);
+    const salsaSims = this.salsaCatalog.simulations;
+    const selection = resolveSimulationSelectionForLoadMode(
+      this.loadMode,
+      this.simulations,
+      salsaSims,
+      prev,
+    );
 
     const optHtml = (s: TngSimulationInfo) =>
       `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${s.box_size_mpc.toFixed(0)} Mpc)</option>`;
+
+    const salsaOptHtml = (s: {
+      name: string;
+      spectra_file_count: number;
+      integral_file_count: number;
+    }) => {
+      const intBit = s.integral_file_count > 0 ? ` + ${s.integral_file_count} DM/FRM` : '';
+      return `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${s.spectra_file_count} spectra${intBit})</option>`;
+    };
+
+    if (selection.mode === 'spectra_only') {
+      this.simSelect.innerHTML = `
+        <optgroup label="IllustrisTNG SALSA Published Simulations (${salsaSims.length})">
+          ${salsaSims.map(salsaOptHtml).join('')}
+        </optgroup>
+      `;
+      this.simSelect.value = selection.selectedSim;
+      return;
+    }
+
+    // In cutout_only and cutout_and_spectra modes, exclude spectra-only partner simulations
+    // (Eagle100-1, Simba100-1) because subhalo search, merger tree, and cutout endpoints only
+    // accept backend SUPPORTED_TNG_SIMULATIONS.
+    const hydro = this.simulations.filter((s) => !s.is_dark);
+    const dark = this.simulations.filter((s) => s.is_dark);
 
     this.simSelect.innerHTML = `
       <optgroup label="Full-Physics Hydrodynamic">
@@ -1826,20 +1946,34 @@ export class TngApiTab {
           : ''
       }
     `;
-    if (this.simulations.some((s) => s.name === prev)) {
-      this.simSelect.value = prev;
-    }
+    this.simSelect.value = selection.selectedSim;
   }
 
   private populatePresetsSelect(): void {
     const currentSnap = Number(this.snapNumInput.value || 99);
+    // Merge all 14 SALSA published epochs with any additional TNG presets
+    const bySnap = new Map<number, TngRedshiftPreset>();
+    for (const ep of this.salsaCatalog.redshifts) {
+      bySnap.set(ep.tng_snapshot, {
+        snap: ep.tng_snapshot,
+        redshift: ep.redshift,
+        label: `Snap ${ep.tng_snapshot} (z=${ep.z_tag})`,
+      });
+    }
+    for (const p of this.presets) {
+      if (!bySnap.has(p.snap)) {
+        bySnap.set(p.snap, p);
+      }
+    }
+    const merged = Array.from(bySnap.values()).sort((a, b) => b.snap - a.snap);
+
     this.snapPresetSelect.innerHTML = `
-      ${this.presets
+      ${merged
         .map((p) => `<option value="${p.snap}">${escapeHtml(p.label)}</option>`)
         .join('')}
       <option value="custom">Custom (0-99)</option>
     `;
-    const matched = this.presets.find((p) => p.snap === currentSnap);
+    const matched = merged.find((p) => p.snap === currentSnap);
     this.snapPresetSelect.value = matched ? String(matched.snap) : 'custom';
   }
 
@@ -1873,6 +2007,10 @@ export class TngApiTab {
     this.prevPageBtn.disabled = busy || this.pageOffset <= 0;
     this.nextPageBtn.disabled = busy || this.pageOffset + this.searchRows.length >= this.totalCount;
     this.salsaDownloadArchiveBtn.disabled = busy || this.archivePolling;
+    const noIntegrals = this.getSupportedSalsaIntegralFields().length === 0;
+    this.salsaIntegralFieldSelect.disabled = busy || this.archivePolling || noIntegrals;
+    this.salsaDownloadIntegralBtn.disabled = busy || this.archivePolling || noIntegrals;
+    this.salsaBrowseFilesBtn.disabled = busy;
     this.salsaExportCsvBtn.disabled = busy;
     this.salsaExportJsonBtn.disabled = busy;
   }
@@ -1902,7 +2040,7 @@ export class TngApiTab {
     }
     if (cleaned && raw !== cleaned) {
       this.apiKeyInput.value = cleaned;
-      setTngSessionApiKey(cleaned, this.rememberSessionCheckbox.checked);
+      setTngSessionApiKey(cleaned, !this.sessionOnlyCheckbox.checked);
     }
 
     this.setBusy(true);
@@ -2612,6 +2750,10 @@ export class TngApiTab {
     this.searchCardEl.hidden = !showCutout;
     this.cachedCardEl.hidden = !showCutout;
 
+    this.populateSimulationsSelect();
+    this.populateSalsaConfigsForSelectedSim(true);
+    this.populateSalsaIntegralFields();
+
     const fetchBtnSpan = this.fetchOpenBtn.querySelector('span');
     if (fetchBtnSpan) {
       fetchBtnSpan.textContent =
@@ -2622,9 +2764,14 @@ export class TngApiTab {
   }
 
   private populateSalsaControls(): void {
-    this.populateSalsaConfigsForSelectedSim();
+    this.populateSimulationsSelect();
+    this.populatePresetsSelect();
+    this.populateSalsaConfigsForSelectedSim(false);
+    this.populateSalsaIntegralFields();
 
-    const prevInst = this.salsaInstrumentSelect.value || 'COS-G130M';
+    // Default to `idealized` + `OVI` which is hosted at z=0.0 across ALL 4 SALSA simulations
+    // (TNG50-1, Eagle100-1, Simba100-1, TNG-Cluster), preventing out-of-the-box HTTP 404s.
+    const prevInst = this.salsaInstrumentSelect.value || 'idealized';
     this.salsaInstrumentSelect.innerHTML = this.salsaCatalog.instruments
       .map((inst) => `<option value="${escapeHtml(inst.key)}">${escapeHtml(inst.label)}</option>`)
       .join('');
@@ -2644,20 +2791,76 @@ export class TngApiTab {
     }
   }
 
-  private populateSalsaConfigsForSelectedSim(): void {
+  private populateSalsaConfigsForSelectedSim(preferSimDefault = false): void {
     const simName = this.getSelectedSim();
-    const filtered = filterConfigsForSimulation(
-      simName,
-      this.salsaCatalog.sightline_configs,
+    const simSpec = this.salsaCatalog.simulations.find((s) => s.name === simName);
+    const allConfigs = this.salsaCatalog.sightline_configs;
+    const prevCfg = this.salsaConfigSelect.value;
+
+    // Expose ALL 3 published sightline configurations (n1000d2-fullbox, n2000d2-rndfullbox,
+    // n50d2-rndzoomhalos) with clear simulation tags so zoom halos are always directly selectable.
+    this.salsaConfigSelect.innerHTML = allConfigs
+      .map((cfg) => {
+        const supportingSims = this.salsaCatalog.simulations
+          .filter((s) => s.sightline_configs.includes(cfg.key))
+          .map((s) => s.name);
+        const simTag =
+          supportingSims.length === 1 && supportingSims[0] !== simName
+            ? ` [${supportingSims[0]}]`
+            : '';
+        return `<option value="${escapeHtml(cfg.key)}">${escapeHtml(cfg.label)}${escapeHtml(simTag)}</option>`;
+      })
+      .join('');
+
+    if (preferSimDefault && simSpec && simSpec.sightline_configs.length > 0) {
+      if (simSpec.sightline_configs.includes(prevCfg)) {
+        this.salsaConfigSelect.value = prevCfg;
+      } else {
+        this.salsaConfigSelect.value = simSpec.sightline_configs[0];
+      }
+      return;
+    }
+
+    if (allConfigs.some((c) => c.key === prevCfg)) {
+      this.salsaConfigSelect.value = prevCfg;
+    } else if (simSpec && simSpec.sightline_configs.length > 0) {
+      this.salsaConfigSelect.value = simSpec.sightline_configs[0];
+    }
+  }
+
+  private getSupportedSalsaIntegralFields() {
+    return filterIntegralFieldsForSimulation(
+      this.getSelectedSim(),
+      this.salsaCatalog.integral_fields,
       this.salsaCatalog.simulations,
     );
-    const prevCfg = this.salsaConfigSelect.value;
-    this.salsaConfigSelect.innerHTML = filtered
-      .map((cfg) => `<option value="${escapeHtml(cfg.key)}">${escapeHtml(cfg.label)}</option>`)
-      .join('');
-    if (filtered.some((c) => c.key === prevCfg)) {
-      this.salsaConfigSelect.value = prevCfg;
+  }
+
+  private populateSalsaIntegralFields(): void {
+    const supportedFields = this.getSupportedSalsaIntegralFields();
+    const prev = this.salsaIntegralFieldSelect.value;
+
+    if (supportedFields.length === 0) {
+      this.salsaIntegralFieldSelect.innerHTML =
+        '<option value="">No DM/FRM integrals for this sim</option>';
+      this.salsaIntegralFieldSelect.value = '';
+      this.salsaIntegralFieldSelect.disabled = true;
+      this.salsaDownloadIntegralBtn.disabled = true;
+      return;
     }
+
+    this.salsaIntegralFieldSelect.innerHTML = supportedFields
+      .map((f) => `<option value="${escapeHtml(f.key)}">${escapeHtml(f.label)}</option>`)
+      .join('');
+
+    if (supportedFields.some((f) => f.key === prev)) {
+      this.salsaIntegralFieldSelect.value = prev;
+    } else {
+      this.salsaIntegralFieldSelect.value = supportedFields[0].key;
+    }
+    const disabled = this.busy || this.archivePolling;
+    this.salsaIntegralFieldSelect.disabled = disabled;
+    this.salsaDownloadIntegralBtn.disabled = disabled;
   }
 
   private setSalsaStatus(message: string, kind: 'loading' | 'success' | 'error'): void {
@@ -2670,8 +2873,9 @@ export class TngApiTab {
     if (this.busy) return;
     const sim = this.getSelectedSim();
     const snap = this.getSelectedSnap();
+    const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
     const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const instrument = this.salsaInstrumentSelect.value || 'idealized';
     const ion = this.salsaIonSelect.value || 'OVI';
     const pickMode = (this.salsaPickModeSelect.value || 'index') as TngSightlinePickMode;
     const localPath = this.salsaLocalPathInput.value.trim();
@@ -2690,7 +2894,7 @@ export class TngApiTab {
 
     this.setBusy(true);
     this.setSalsaStatus(
-      `Fetching SALSA ${sim} Snap ${snap} ${instrument} ${ion} (${String(indexVal)})...`,
+      `Fetching SALSA ${sim} ${zTag ? `z=${zTag}` : `Snap ${snap}`} ${instrument} ${ion} (${String(indexVal)})...`,
       'loading',
     );
     try {
@@ -2698,6 +2902,7 @@ export class TngApiTab {
         {
           sim,
           snap,
+          z_tag: zTag,
           config,
           instrument,
           ion,
@@ -2726,6 +2931,9 @@ export class TngApiTab {
       });
     } catch (err) {
       this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      if (err instanceof TngSpectraNotFoundError && err.availableFiles.length > 0) {
+        this.renderSalsaHostedFiles(err.availableFiles, `Available hosted alternatives for ${sim}`);
+      }
     } finally {
       this.setBusy(false);
     }
@@ -2736,8 +2944,9 @@ export class TngApiTab {
     snap: number,
     subhaloPos: [number, number, number] | null,
   ): Promise<void> {
+    const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
     const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const instrument = this.salsaInstrumentSelect.value || 'idealized';
     const ion = this.salsaIonSelect.value || 'OVI';
     const localPath = this.salsaLocalPathInput.value.trim();
 
@@ -2750,6 +2959,7 @@ export class TngApiTab {
           {
             sim,
             snap,
+            z_tag: zTag,
             config,
             instrument,
             ion,
@@ -2781,6 +2991,7 @@ export class TngApiTab {
         {
           sim,
           snap,
+          z_tag: zTag,
           config,
           instrument,
           ion,
@@ -2801,6 +3012,9 @@ export class TngApiTab {
       });
     } catch (err) {
       this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      if (err instanceof TngSpectraNotFoundError && err.availableFiles.length > 0) {
+        this.renderSalsaHostedFiles(err.availableFiles, `Available hosted alternatives for ${sim}`);
+      }
     }
   }
 
@@ -2874,8 +3088,15 @@ export class TngApiTab {
       this.archivePollTimer = null;
     }
     this.archivePolling = false;
+    const noIntegrals = this.getSupportedSalsaIntegralFields().length === 0;
     if (this.salsaDownloadArchiveBtn) {
       this.salsaDownloadArchiveBtn.disabled = this.busy;
+    }
+    if (this.salsaIntegralFieldSelect) {
+      this.salsaIntegralFieldSelect.disabled = this.busy || noIntegrals;
+    }
+    if (this.salsaDownloadIntegralBtn) {
+      this.salsaDownloadIntegralBtn.disabled = this.busy || noIntegrals;
     }
   }
 
@@ -2904,22 +3125,25 @@ export class TngApiTab {
     if (this.busy || this.archivePolling) return;
     const sim = this.getSelectedSim();
     const snap = this.getSelectedSnap();
+    const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
     const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
-    const instrument = this.salsaInstrumentSelect.value || 'COS-G130M';
+    const instrument = this.salsaInstrumentSelect.value || 'idealized';
     const ion = this.salsaIonSelect.value || 'OVI';
 
     this.stopArchivePolling();
     const epoch = this.archivePollEpoch;
     this.archivePolling = true;
     this.salsaDownloadArchiveBtn.disabled = true;
+    this.salsaIntegralFieldSelect.disabled = true;
+    this.salsaDownloadIntegralBtn.disabled = true;
     this.setSalsaStatus(
-      `Starting HDF5 archive download for ${sim} Snap ${snap} ${instrument} ${ion}...`,
+      `Starting HDF5 archive download for ${sim} ${zTag ? `z=${zTag}` : `Snap ${snap}`} ${instrument} ${ion}...`,
       'loading',
     );
 
     try {
       const job = await startTngArchiveDownload(
-        { sim, snap, config, instrument, ion },
+        { sim, snap, z_tag: zTag, config, instrument, ion },
         this.getSessionApiKey(),
       );
       if (epoch !== this.archivePollEpoch) return;
@@ -2942,6 +3166,189 @@ export class TngApiTab {
       this.stopArchivePolling();
       this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
     }
+  }
+
+  private async handleDownloadSalsaIntegral(): Promise<void> {
+    if (this.busy || this.archivePolling) return;
+    const sim = this.getSelectedSim();
+    const supported = this.getSupportedSalsaIntegralFields();
+    if (supported.length === 0) {
+      this.setSalsaStatus(`No DM/FRM LOS integral archives are hosted for ${sim}.`, 'error');
+      return;
+    }
+    const snap = this.getSelectedSnap();
+    const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
+    const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
+    const integralField = this.salsaIntegralFieldSelect.value || supported[0].key;
+
+    this.stopArchivePolling();
+    const epoch = this.archivePollEpoch;
+    this.archivePolling = true;
+    this.salsaDownloadArchiveBtn.disabled = true;
+    this.salsaIntegralFieldSelect.disabled = true;
+    this.salsaDownloadIntegralBtn.disabled = true;
+    this.setSalsaStatus(
+      `Starting ${integralField.toUpperCase()} LOS integral download for ${sim} ${zTag ? `z=${zTag}` : `Snap ${snap}`} (${config})...`,
+      'loading',
+    );
+
+    try {
+      const job = await startTngArchiveDownload(
+        { sim, snap, z_tag: zTag, config, integral_field: integralField },
+        this.getSessionApiKey(),
+      );
+      if (epoch !== this.archivePollEpoch) return;
+      this.updateArchiveProgressUi(job);
+
+      if (job.status === 'completed') {
+        this.finishArchiveDownload(job);
+        return;
+      }
+      if (job.status === 'failed') {
+        this.stopArchivePolling();
+        this.setSalsaStatus(job.error ?? 'LOS integral download failed.', 'error');
+        return;
+      }
+
+      this.updateActiveArchiveStatus(job);
+      this.scheduleArchivePoll(job.job_id, epoch);
+    } catch (err) {
+      if (epoch !== this.archivePollEpoch) return;
+      this.stopArchivePolling();
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async handleBrowseHostedSalsaFiles(): Promise<void> {
+    if (this.busy) return;
+    const sim = this.getSelectedSim();
+    this.setBusy(true);
+    this.setSalsaStatus(`Querying live hosted SALSA files for ${sim}...`, 'loading');
+    try {
+      const res = await fetchTngSpectraFiles(
+        { sim, include_integrals: true, source: 'auto' },
+        this.getSessionApiKey(),
+      );
+      this.renderSalsaHostedFiles(
+        res.files,
+        `${res.total_files} hosted SALSA files for ${res.sim}`,
+      );
+      this.setSalsaStatus(
+        `Found ${res.total_files} hosted SALSA files for ${res.sim}. Click any entry to apply it.`,
+        'success',
+      );
+    } catch (err) {
+      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
+  private renderSalsaHostedFiles(files: TngSpectraFileEntry[], heading: string): void {
+    this.salsaFilesListEl.innerHTML = '';
+    if (!Array.isArray(files) || files.length === 0) {
+      this.salsaFilesListEl.hidden = true;
+      return;
+    }
+    this.salsaFilesListEl.hidden = false;
+
+    const head = document.createElement('div');
+    head.className = 'tng-salsa-files-head';
+    head.innerHTML = `
+      <span class="mono" data-slot="tng-salsa-files-heading">${escapeHtml(heading)}</span>
+      <button type="button" class="mini-pill-btn" data-action="tng-salsa-files-close">Hide</button>
+    `;
+    const headingEl = head.querySelector<HTMLElement>('[data-slot="tng-salsa-files-heading"]');
+    head.querySelector('[data-action="tng-salsa-files-close"]')?.addEventListener('click', () => {
+      this.salsaFilesListEl.hidden = true;
+    });
+    this.salsaFilesListEl.appendChild(head);
+
+    const filterInput = document.createElement('input');
+    filterInput.type = 'search';
+    filterInput.className = 'tng-salsa-files-filter mono';
+    filterInput.placeholder = 'Filter by z, ion, instrument, config, or DM/FRM...';
+    filterInput.setAttribute('aria-label', 'Filter hosted SALSA files');
+    this.salsaFilesListEl.appendChild(filterInput);
+
+    const list = document.createElement('div');
+    list.className = 'tng-salsa-files-scroll';
+
+    const renderRows = (query: string) => {
+      list.innerHTML = '';
+      const matched = filterSalsaHostedFiles(files, query);
+      if (headingEl) {
+        headingEl.textContent =
+          query.trim().length > 0
+            ? `${heading} (${matched.length} of ${files.length} shown)`
+            : `${heading} (${files.length} shown)`;
+      }
+      if (matched.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'tng-salsa-files-empty mono';
+        empty.textContent = `No hosted files match "${query.trim()}".`;
+        list.appendChild(empty);
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (const file of matched) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'tng-salsa-file-item mono';
+        const label = file.is_integral
+          ? `z=${file.z_tag} | ${file.config} | LOS ${file.ion.toUpperCase()} integral`
+          : `z=${file.z_tag} | ${file.config} | ${file.instrument} | ${file.ion}`;
+        const badge = file.cached_locally ? ' [SSD]' : '';
+        row.textContent = `${label}${badge}`;
+        row.title = file.filename;
+        row.addEventListener('click', () => {
+          uisfx.play('select');
+          if (Array.from(this.simSelect.options).some((o) => o.value === file.sim)) {
+            this.simSelect.value = file.sim;
+          }
+          const snap = file.snapshot ?? snapForSalsaRedshift(file.z_tag, this.salsaCatalog.redshifts);
+          if (snap !== null) {
+            this.snapNumInput.value = String(snap);
+            this.snapPresetSelect.value = String(snap);
+          }
+          this.populateSalsaConfigsForSelectedSim(false);
+          if (Array.from(this.salsaConfigSelect.options).some((o) => o.value === file.config)) {
+            this.salsaConfigSelect.value = file.config;
+          }
+          if (file.is_integral) {
+            this.populateSalsaIntegralFields();
+            if (Array.from(this.salsaIntegralFieldSelect.options).some((o) => o.value === file.ion)) {
+              this.salsaIntegralFieldSelect.value = file.ion;
+            }
+            this.setSalsaStatus(
+              `Selected ${file.filename}. Click Download DM/FRM to fetch this LOS integral archive.`,
+              'success',
+            );
+          } else {
+            if (Array.from(this.salsaInstrumentSelect.options).some((o) => o.value === file.instrument)) {
+              this.salsaInstrumentSelect.value = file.instrument;
+            }
+            if (Array.from(this.salsaIonSelect.options).some((o) => o.value === file.ion)) {
+              this.salsaIonSelect.value = file.ion;
+            }
+            this.setSalsaStatus(
+              `Selected ${file.filename}. Click Load SALSA Spectrum to fetch.`,
+              'success',
+            );
+          }
+        });
+        frag.appendChild(row);
+      }
+      list.appendChild(frag);
+    };
+
+    filterInput.addEventListener('input', () => {
+      renderRows(filterInput.value);
+    });
+
+    renderRows('');
+    this.salsaFilesListEl.appendChild(list);
   }
 
   private updateActiveArchiveStatus(job: TngArchiveDownloadJob): void {

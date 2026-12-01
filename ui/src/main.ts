@@ -15,6 +15,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ExplorerHud } from './components/ExplorerHud';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
+import { FitsWorkspace } from './components/FitsWorkspace';
 import { mountIconSprite } from './components/IconSprite';
 import { LabsHubModal, type LabsHubActions } from './components/LabsHubModal';
 import type { MacroPreviewTabId } from './components/MacroRecorderModal';
@@ -28,8 +29,10 @@ import { SpectraPane } from './components/SpectraPane';
 import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
+import { StudioWorkspace } from './components/StudioWorkspace';
 import { installTooltipManager } from './components/TooltipManager';
 import { TopHeader } from './components/TopHeader';
+import { WorkspaceBar } from './components/WorkspaceBar';
 import {
   Viewport3D,
   type CameraPreset,
@@ -42,7 +45,14 @@ import {
 import type { VoInteropTabId } from './components/VoInteropModal';
 import { WorkflowStepper } from './components/WorkflowStepper';
 import { APP_VERSION, CATALOG_OBJECTS, EMISSION_LINE_MAP } from './data/catalog';
+import {
+  classifyDroppedFile,
+  MAX_DROPPED_TEXT_BYTES,
+  parseSpectrumTableText,
+  pickPrimaryDroppedFile,
+} from './lib/fileDropRouter';
 import { createLazyModal } from './lib/lazyModal';
+import { type WorkspaceId, workspaceRouter } from './state/workspaceRouter';
 import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
@@ -399,14 +409,6 @@ interface TauriGlobalLike {
   };
 }
 
-function isSimulationFilename(name: string): boolean {
-  const trimmed = name.trim();
-  return (
-    /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap)$/i.test(trimmed) ||
-    /(?:^|[\\/])snapdir[_-][^\\/]*$/i.test(trimmed)
-  );
-}
-
 function basenameOf(path: string): string {
   const cleaned = path.replace(/[\\/]+$/, '');
   const parts = cleaned.split(/[\\/]/);
@@ -480,10 +482,19 @@ function extractNativePathFromDrop(file: File | null, dt: DataTransfer | null): 
   return null;
 }
 
+interface GlobalDropRouteHandlers {
+  onActivateWorkspace: (ws: WorkspaceId) => void;
+  onRouteFitsFile: (file: File) => void;
+  onRouteDs9RegionFile: (file: File) => void;
+  onRouteSpectrumTableFile: (file: File) => void;
+  onRouteNativeFitsPath: (fullPath: string) => void;
+}
+
 function installWindowHdf5DropOverlay(
   root: HTMLElement,
   ensureHdf5Modal: () => Promise<{ el: HTMLElement }>,
   showToast: (message: string, sub?: string) => void,
+  handlers: GlobalDropRouteHandlers,
 ): () => void {
   const overlay = document.createElement('div');
   overlay.className = 'cgs-dnd-overlay';
@@ -491,7 +502,7 @@ function installWindowHdf5DropOverlay(
   overlay.setAttribute('role', 'region');
   overlay.setAttribute(
     'aria-label',
-    'Drop simulation snapshot or 3D cube (.hdf5, .h5, .fits, .fit, .npz, .npy)',
+    'Drop astronomy data file (.fits, .fits.gz, .hdf5, .h5, .csv, .tsv, .reg)',
   );
   overlay.setAttribute('aria-hidden', 'true');
   overlay.innerHTML = `
@@ -503,18 +514,16 @@ function installWindowHdf5DropOverlay(
           <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
         </svg>
       </div>
-      <div class="cgs-dnd-title">Drop .hdf5, .h5, .fits, .fit, .npz, or .npy Simulation to Load</div>
+      <div class="cgs-dnd-title">Drop FITS, HDF5, Spectrum Table, or DS9 Region</div>
       <div class="cgs-dnd-sub">
-        Streams snapshots, multi-file snapdirs, cutouts, FITS 3D cubes, and NPZ volumes into the local Rust KD-tree &amp; CLOUDY c17.03 engine
+        Auto-routes to 2D FITS, 1D Spectra, or CGM &amp; 3D workspace
       </div>
       <div class="cgs-dnd-badges mono">
-        <span>IllustrisTNG</span>
-        <span>FIRE-2</span>
-        <span>SIMBA</span>
-        <span>EAGLE</span>
-        <span>SWIFT</span>
-        <span>FITS 3D</span>
-        <span>NPZ</span>
+        <span>.fits / .fits.gz</span>
+        <span>.hdf5 / .h5</span>
+        <span>.csv / .tsv</span>
+        <span>.reg</span>
+        <span>.npz / .npy</span>
       </div>
     </div>
   `;
@@ -595,13 +604,32 @@ function installWindowHdf5DropOverlay(
   const handleNativePaths = (paths: string[]) => {
     const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
     if (cleaned.length === 0) return;
-    const target = cleaned.find(isSimulationFilename) ?? cleaned[0];
-    if (isSimulationFilename(target)) {
-      void loadNativePath(target);
-    } else {
-      uisfx.play('click');
-      showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', basenameOf(target));
+    const primary = pickPrimaryDroppedFile(cleaned);
+    if (!primary) return;
+    const targetPath = cleaned.find((p) => basenameOf(p) === primary.filename) ?? cleaned[0];
+
+    if (primary.category === 'fits') {
+      handlers.onActivateWorkspace('fits');
+      handlers.onRouteNativeFitsPath(targetPath);
+      return;
     }
+    if (primary.category === 'hdf5' || primary.category === 'numpy-volume') {
+      handlers.onActivateWorkspace('cgm');
+      void loadNativePath(targetPath);
+      return;
+    }
+    if (primary.category === 'spectrum-table') {
+      handlers.onActivateWorkspace('spectra');
+      showToast('Routed to 1D Spectra workspace', primary.filename);
+      return;
+    }
+    if (primary.category === 'ds9-region') {
+      handlers.onActivateWorkspace('fits');
+      showToast('Routed to 2D FITS workspace', primary.filename);
+      return;
+    }
+    uisfx.play('click');
+    showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', basenameOf(targetPath));
   };
 
   const onDragEnter = (e: DragEvent) => {
@@ -631,7 +659,10 @@ function installWindowHdf5DropOverlay(
   const onDrop = (e: DragEvent) => {
     const dt = e.dataTransfer;
     const files = Array.from(dt?.files ?? []);
-    const targetFile = files.find((f) => isSimulationFilename(f.name)) ?? files[0] ?? null;
+    const primaryRoute = pickPrimaryDroppedFile(files.map((f) => f.name));
+    const targetFile = primaryRoute
+      ? files.find((f) => f.name === primaryRoute.filename) ?? files[0] ?? null
+      : files[0] ?? null;
     const nativePath = extractNativePathFromDrop(targetFile, dt);
     const isFileDrop = hasDraggedFiles(e) || files.length > 0 || nativePath !== null;
     resetOverlay();
@@ -641,23 +672,35 @@ function installWindowHdf5DropOverlay(
     e.stopPropagation();
 
     if (nativePath) {
-      if (isSimulationFilename(nativePath)) {
-        void loadNativePath(nativePath);
-      } else {
-        uisfx.play('click');
-        showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', basenameOf(nativePath));
-      }
+      handleNativePaths([nativePath]);
       return;
     }
 
     if (targetFile) {
-      if (isSimulationFilename(targetFile.name)) {
+      const route = classifyDroppedFile(targetFile.name);
+      if (!route.supported) {
+        uisfx.play('click');
+        showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', targetFile.name);
+        return;
+      }
+
+      if (route.category === 'fits') {
+        uisfx.play('select');
+        handlers.onActivateWorkspace('fits');
+        handlers.onRouteFitsFile(targetFile);
+      } else if (route.category === 'ds9-region') {
+        uisfx.play('select');
+        handlers.onActivateWorkspace('fits');
+        handlers.onRouteDs9RegionFile(targetFile);
+      } else if (route.category === 'spectrum-table') {
+        uisfx.play('select');
+        handlers.onActivateWorkspace('spectra');
+        handlers.onRouteSpectrumTableFile(targetFile);
+      } else {
         uisfx.play('popover-open');
+        handlers.onActivateWorkspace('cgm');
         openHdf5ModalPrefilled(targetFile.name);
         showToast('Simulation file ready to load', targetFile.name);
-      } else {
-        uisfx.play('click');
-        showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', targetFile.name);
       }
     }
   };
@@ -946,6 +989,8 @@ function bootstrap(): void {
   let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
   let openLabsHub = (): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
+  let activateWorkspace = (_ws: WorkspaceId, _opts?: { updateUrl?: boolean }): void => {};
+  let popOutWorkspace = (_ws?: WorkspaceId): void => {};
 
   const openIonZoomFromHub = (): void => {
     const st = store.get();
@@ -1063,6 +1108,7 @@ function bootstrap(): void {
     onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
+    onPopOutWorkspace: () => popOutWorkspace(),
   });
 
   const showToast = createToastController(root);
@@ -1089,6 +1135,9 @@ function bootstrap(): void {
     const prev = store.get().uiMode;
     if (mode === 'explorer') {
       modalManager.closeAll({ silent: true, includeNonExclusive: true });
+      if (workspaceRouter.getActive() !== 'cgm') {
+        activateWorkspace('cgm');
+      }
     }
     store.setUiMode(mode);
     requestAnimationFrame(handleResize);
@@ -4303,6 +4352,8 @@ function bootstrap(): void {
       onOpenLabsHub: () => openLabsHub(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
       onSetUiMode: (mode) => setUiMode(mode),
+      onSelectWorkspace: (ws) => activateWorkspace(ws),
+      onPopOutWorkspace: (ws) => popOutWorkspace(ws),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -4668,11 +4719,149 @@ function bootstrap(): void {
     perfHud.updateGpuTelemetry(data);
   });
 
+  const fitsWorkspace = new FitsWorkspace({
+    onOpenIfuViewer: (initialPath) => openIfuViewer(initialPath),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const studioWorkspace = new StudioWorkspace({
+    actions: labsHubModal.getActions(),
+  });
+
+  let prevCgmLayoutMode: 'split' | '3d' | 'spectra' = store.get().layoutMode;
+
+  activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => {
+    const st = store.get();
+    if (ws !== 'cgm' && st.uiMode === 'explorer') {
+      setUiMode('research', { silentToast: true });
+    }
+    const prevWs = workspaceRouter.getActive();
+    if (prevWs === 'cgm' && ws !== 'cgm') {
+      prevCgmLayoutMode = store.get().layoutMode;
+    }
+
+    workspaceRouter.setActive(ws, opts);
+    document.documentElement.dataset.workspace = ws;
+
+    const showSplit = ws === 'cgm' || ws === 'spectra';
+    split.el.style.display = showSplit ? '' : 'none';
+    fitsWorkspace.setActive(ws === 'fits');
+    studioWorkspace.setActive(ws === 'studio');
+
+    if (ws === 'spectra') {
+      if (store.get().layoutMode !== 'spectra') {
+        store.patch({ layoutMode: 'spectra' });
+      }
+      setActiveRightTab(spectra.el, 'spectra');
+    } else if (ws === 'cgm') {
+      const targetLayout = prevCgmLayoutMode === 'spectra' ? 'split' : prevCgmLayoutMode;
+      if (store.get().layoutMode !== targetLayout) {
+        store.patch({ layoutMode: targetLayout });
+      }
+    }
+
+    requestAnimationFrame(() => {
+      handleResize();
+    });
+  };
+
+  popOutWorkspace = (ws?: WorkspaceId) => {
+    const target = ws ?? workspaceRouter.getActive();
+    const res = workspaceRouter.popOut(target);
+    if (res.opened) {
+      showToast('Opened workspace in new window', `?workspace=${target}`);
+    } else {
+      void copyTextReliable(res.url);
+      showToast('Pop-up blocked — workspace URL copied', res.url);
+    }
+  };
+
+  const workspaceBar = new WorkspaceBar({
+    onSelectWorkspace: (ws) => activateWorkspace(ws),
+    onPopOutWorkspace: (ws) => popOutWorkspace(ws),
+  });
+
+  // Live BroadcastChannel sync across popped-out workspace windows
+  store.subscribe((state, changed) => {
+    if (workspaceRouter.isApplyingRemoteSync()) return;
+    const payload: {
+      objectId?: string;
+      scale?: typeof state.activeScale;
+      theme?: typeof state.theme;
+      colorblindSafe?: boolean;
+      ray?: typeof state.ray;
+    } = {};
+    let shouldSend = false;
+    if (changed.has('activeObject') || changed.has('activeScale')) {
+      payload.objectId = state.activeObject.id;
+      payload.scale = state.activeScale;
+      shouldSend = true;
+    }
+    if (changed.has('theme')) {
+      payload.theme = state.theme;
+      shouldSend = true;
+    }
+    if (changed.has('colorblindSafe')) {
+      payload.colorblindSafe = state.colorblindSafe;
+      shouldSend = true;
+    }
+    if (changed.has('ray')) {
+      payload.ray = { ...state.ray };
+      shouldSend = true;
+    }
+    if (shouldSend) {
+      workspaceRouter.broadcastState(payload);
+    }
+  });
+
+  workspaceRouter.onRemoteSync((payload) => {
+    const cur = store.get();
+    if (payload.theme && payload.theme !== cur.theme) {
+      store.patch({ theme: payload.theme });
+    }
+    if (typeof payload.colorblindSafe === 'boolean' && payload.colorblindSafe !== cur.colorblindSafe) {
+      store.patch({ colorblindSafe: payload.colorblindSafe });
+    }
+    if (payload.objectId && payload.objectId !== cur.activeObject.id) {
+      const candidate =
+        cur.nativeSnapshots.find((o) => o.id === payload.objectId) ??
+        CATALOG_OBJECTS.find((o) => o.id === payload.objectId);
+      if (candidate) {
+        store.selectObject(candidate);
+      }
+    }
+    const afterObj = store.get();
+    if (payload.scale && payload.scale !== afterObj.activeScale) {
+      store.patch({ activeScale: payload.scale });
+    }
+    if (payload.ray) {
+      const r = afterObj.ray;
+      if (
+        Math.abs(r.impactB - payload.ray.impactB) > 1e-4 ||
+        Math.abs(r.azimuthDeg - payload.ray.azimuthDeg) > 1e-3 ||
+        Math.abs(r.inclinationDeg - payload.ray.inclinationDeg) > 1e-3
+      ) {
+        store.patch({ ray: { ...payload.ray } });
+      }
+    }
+  });
+
+  workspaceRouter.setStateProvider(() => {
+    const st = store.get();
+    return {
+      objectId: st.activeObject.id,
+      scale: st.activeScale,
+      theme: st.theme,
+      colorblindSafe: st.colorblindSafe,
+      ray: { ...st.ray },
+    };
+  });
+  workspaceRouter.announcePresence();
+
   const body = document.createElement('div');
   body.className = 'studio-body';
-  body.append(rail.el, split.el);
+  body.append(rail.el, split.el, fitsWorkspace.el, studioWorkspace.el);
 
-  shell.append(header.el, body, statusBar.el);
+  shell.append(header.el, workspaceBar.el, body, statusBar.el);
   root.append(
     shell,
     palette.el,
@@ -5029,6 +5218,29 @@ function bootstrap(): void {
       return;
     }
 
+    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      if (e.code === 'Digit1') {
+        e.preventDefault();
+        activateWorkspace('cgm');
+        return;
+      }
+      if (e.code === 'Digit2') {
+        e.preventDefault();
+        activateWorkspace('fits');
+        return;
+      }
+      if (e.code === 'Digit3') {
+        e.preventDefault();
+        activateWorkspace('spectra');
+        return;
+      }
+      if (e.code === 'Digit4') {
+        e.preventDefault();
+        activateWorkspace('studio');
+        return;
+      }
+    }
+
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'l') {
       e.preventDefault();
       if (labsHubModal.isOpen()) {
@@ -5368,7 +5580,53 @@ function bootstrap(): void {
     });
   });
 
-  installWindowHdf5DropOverlay(root, () => hdf5Modal.ensureLoaded(), showToast);
+  installWindowHdf5DropOverlay(root, () => hdf5Modal.ensureLoaded(), showToast, {
+    onActivateWorkspace: (ws) => activateWorkspace(ws),
+    onRouteFitsFile: (file) => {
+      void fitsWorkspace.loadFitsFile(file);
+    },
+    onRouteDs9RegionFile: (file) => {
+      void fitsWorkspace.loadDs9RegionsFile(file);
+    },
+    onRouteSpectrumTableFile: (file) => {
+      if (file.size > MAX_DROPPED_TEXT_BYTES) {
+        const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
+        showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
+        return;
+      }
+      void file
+        .text()
+        .then((text) => {
+          const parsed = parseSpectrumTableText(text, file.name);
+          if (parsed) {
+            spectra.loadImportedSpectrumTable(parsed);
+            showToast(
+              'Loaded 1D Spectrum Table',
+              `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
+            );
+          } else {
+            openUniversalImporter();
+            showToast('Opened Universal Importer', file.name);
+          }
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to read spectrum file', msg);
+        });
+    },
+    onRouteNativeFitsPath: (fullPath) => {
+      openIfuViewer(fullPath);
+      showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
+    },
+  });
+
+  // Activate URL-selected workspace (?workspace=cgm|fits|spectra|studio) on boot
+  const initialWs = workspaceRouter.getActive();
+  if (initialWs !== 'cgm') {
+    activateWorkspace(initialWs, { updateUrl: false });
+  } else {
+    document.documentElement.dataset.workspace = 'cgm';
+  }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
   const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();

@@ -835,7 +835,7 @@ export class SettingsModal {
                         <span>IllustrisTNG API Key</span>
                         <span class="settings-status-pill" data-diag="tng-key-badge">Checking...</span>
                       </div>
-                      <div class="settings-row-sub" data-diag="tng-meta">Session-only credential, never saved to localStorage.</div>
+                      <div class="settings-row-sub" data-diag="tng-meta">Saved in browser localStorage by default (never logged or exported).</div>
                     </div>
                     <button type="button" class="mini-pill-btn" data-action="open-tng-tab">Open TNG Tab</button>
                   </div>
@@ -844,18 +844,18 @@ export class SettingsModal {
                       type="password"
                       class="settings-text-input mono"
                       data-slot="tng-key-input"
-                      placeholder="Paste TNG API key (session only)"
+                      placeholder="Paste TNG API key"
                       aria-label="IllustrisTNG API key"
                       autocomplete="off"
                       spellcheck="false"
                     />
                     <button type="button" class="mini-pill-btn" data-action="save-tng-key">Save Key</button>
-                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Clear Key</button>
+                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Forget Key</button>
                   </div>
                   <div class="settings-inline-check">
                     <label class="settings-checkbox-label">
                       <input type="checkbox" data-slot="tng-remember-session" checked />
-                      <span>Keep in tab sessionStorage until tab closes</span>
+                      <span>Remember across sessions (uncheck for tab session only)</span>
                     </label>
                   </div>
                 </div>
@@ -1324,7 +1324,12 @@ export class SettingsModal {
       tngInput.value = '';
       uisfx.play('select');
       if (saved) {
-        this.opts.onNotify?.('IllustrisTNG session key saved', 'Stored for this browser tab session only');
+        this.opts.onNotify?.(
+          'IllustrisTNG API key saved',
+          (tngRemember?.checked ?? true)
+            ? 'Saved in browser localStorage across sessions'
+            : 'Stored for this browser tab session only',
+        );
       } else {
         this.opts.onNotify?.('IllustrisTNG key cleared', 'Input was empty or invalid');
       }
@@ -1334,7 +1339,7 @@ export class SettingsModal {
     this.el.querySelector('[data-action="clear-tng-key"]')?.addEventListener('click', () => {
       setTngSessionApiKey('');
       uisfx.play('select');
-      this.opts.onNotify?.('IllustrisTNG session key cleared', 'Removed from tab session');
+      this.opts.onNotify?.('IllustrisTNG API key forgotten', 'Removed from browser storage');
       this.syncKeyBadges();
       void this.refreshDiagnostics();
     });

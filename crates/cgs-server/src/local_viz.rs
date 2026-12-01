@@ -78,6 +78,8 @@ pub type LocalVizCacheKey = (u64, String, usize, usize);
 pub type LocalVizCache = LruTtlCache<LocalVizCacheKey, Arc<CachedLocalVizLevel>>;
 /// Deduplication key for background `L1..L4` / `S1..S4` prewarming tasks.
 pub type LocalVizPrewarmKey = (u64, String, usize);
+/// Single-flight deduplication map for in-progress level computations, scoped per `AppState`.
+pub type LocalVizInflightLevels = Arc<Mutex<HashMap<LocalVizCacheKey, Arc<Notify>>>>;
 
 pub fn new_local_viz_cache() -> LocalVizCache {
     LruTtlCache::new(
@@ -85,6 +87,10 @@ pub fn new_local_viz_cache() -> LocalVizCache {
         LOCAL_VIZ_CACHE_MAX_BYTES,
         LOCAL_VIZ_CACHE_TTL,
     )
+}
+
+pub fn new_local_viz_inflight() -> LocalVizInflightLevels {
+    Arc::new(Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -929,21 +935,15 @@ impl Drop for PrewarmGuard {
     }
 }
 
-type InflightMap = Mutex<HashMap<LocalVizCacheKey, Arc<Notify>>>;
-
-fn shared_inflight_levels() -> &'static InflightMap {
-    static MAP: OnceLock<InflightMap> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 struct InflightGuard {
+    inflight: LocalVizInflightLevels,
     key: LocalVizCacheKey,
     notify: Arc<Notify>,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = shared_inflight_levels().lock() {
+        if let Ok(mut map) = self.inflight.lock() {
             map.remove(&self.key);
         }
         self.notify.notify_waiters();
@@ -1031,7 +1031,7 @@ fn maybe_spawn_prewarm_levels(
                     }
                     // Skip if an active HTTP request is already computing this exact level
                     let inflight_guard = {
-                        let Ok(mut map) = shared_inflight_levels().lock() else {
+                        let Ok(mut map) = state_bg.local_viz_inflight.lock() else {
                             continue;
                         };
                         if map.contains_key(&level_key) {
@@ -1040,6 +1040,7 @@ fn maybe_spawn_prewarm_levels(
                         let notify = Arc::new(Notify::new());
                         map.insert(level_key.clone(), Arc::clone(&notify));
                         InflightGuard {
+                            inflight: Arc::clone(&state_bg.local_viz_inflight),
                             key: level_key.clone(),
                             notify,
                         }
@@ -1167,7 +1168,8 @@ async fn get_or_compute_cached_level(
         // Single-flight coalescing: if a prewarm or sibling request is already computing this
         // exact `(ver, field, n, level_idx)` cube, await its completion instead of duplicating CPU.
         let (wait_notify, inflight_guard) = {
-            let mut map = shared_inflight_levels()
+            let mut map = state
+                .local_viz_inflight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&cache_key) {
@@ -1178,6 +1180,7 @@ async fn get_or_compute_cached_level(
                 (
                     None,
                     Some(InflightGuard {
+                        inflight: Arc::clone(&state.local_viz_inflight),
                         key: cache_key.clone(),
                         notify,
                     }),
@@ -1502,5 +1505,131 @@ mod tests {
         assert!(should_trigger_prewarm(VolumeField::StarsGri, 0));
         assert!(should_trigger_prewarm(VolumeField::StarsGri, 1));
         assert!(!should_trigger_prewarm(VolumeField::StarsGri, 2));
+    }
+
+    #[tokio::test]
+    async fn test_local_viz_prewarm_isolated_across_concurrent_app_states() {
+        use std::time::Instant;
+
+        let pid = std::process::id();
+        let tmp_a = std::env::temp_dir().join(format!("cgs_local_viz_iso_a_{pid}"));
+        let tmp_b = std::env::temp_dir().join(format!("cgs_local_viz_iso_b_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
+
+        let state_a = AppState::new("ui/dist", &tmp_a);
+        let state_b = AppState::new("ui/dist", &tmp_b);
+
+        let snap_a = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        let snap_b = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        let _ = state_a.load_snapshot_blocking(snap_a, "demo-cgm".to_string());
+        let _ = state_b.load_snapshot_blocking(snap_b, "demo-cgm".to_string());
+
+        let ver_a = state_a.current_snapshot_version();
+        let ver_b = state_b.current_snapshot_version();
+        assert_eq!(ver_a, ver_b, "Both fresh AppState instances should share the same snapshot_version");
+        let ver = ver_a;
+
+        // 1. Deterministically hold (ver, "nH", 16, 1..5) in-flight on state_a.
+        // With a process-global inflight map, state_b's prewarm would skip all four levels
+        // and never populate state_b.local_viz_cache.
+        {
+            let mut inflight_a = state_a.local_viz_inflight.lock().unwrap();
+            for li in 1..5 {
+                inflight_a.insert((ver, "nH".to_string(), 16, li), Arc::new(Notify::new()));
+            }
+        }
+
+        let loaded_b = state_b.loaded.read().unwrap().as_ref().cloned().unwrap();
+        let res_b = get_or_compute_cached_level(
+            &state_b,
+            loaded_b,
+            ver,
+            VolumeField::NH,
+            "nH".to_string(),
+            16,
+            0,
+            StretchMode::Manifest,
+        )
+        .await;
+        assert!(res_b.is_ok(), "state_b L0 computation should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let b_warm = loop {
+            let warm = {
+                let cache = state_b.local_viz_cache.read().unwrap();
+                (1..5).all(|li| cache.contains_fresh(&(ver, "nH".to_string(), 16, li)))
+            };
+            if warm || Instant::now() >= deadline {
+                break warm;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            b_warm,
+            "state_b background prewarm must populate L1..L4 even while state_a holds identical inflight keys"
+        );
+
+        // 2. Release state_a's synthetic holds and run state_a + a third concurrent AppState
+        // simultaneously on the exact same (ver, "nH", 16) key.
+        state_a.local_viz_inflight.lock().unwrap().clear();
+
+        let tmp_c = std::env::temp_dir().join(format!("cgs_local_viz_iso_c_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_c);
+        let state_c = AppState::new("ui/dist", &tmp_c);
+        let snap_c = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        let _ = state_c.load_snapshot_blocking(snap_c, "demo-cgm".to_string());
+        assert_eq!(state_c.current_snapshot_version(), ver);
+
+        let loaded_a = state_a.loaded.read().unwrap().as_ref().cloned().unwrap();
+        let loaded_c = state_c.loaded.read().unwrap().as_ref().cloned().unwrap();
+        let (res_a, res_c) = tokio::join!(
+            get_or_compute_cached_level(
+                &state_a,
+                loaded_a,
+                ver,
+                VolumeField::NH,
+                "nH".to_string(),
+                16,
+                0,
+                StretchMode::Manifest,
+            ),
+            get_or_compute_cached_level(
+                &state_c,
+                loaded_c,
+                ver,
+                VolumeField::NH,
+                "nH".to_string(),
+                16,
+                0,
+                StretchMode::Manifest,
+            ),
+        );
+        assert!(res_a.is_ok(), "state_a L0 computation should succeed");
+        assert!(res_c.is_ok(), "state_c L0 computation should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let both_warm = loop {
+            let a_ok = {
+                let cache = state_a.local_viz_cache.read().unwrap();
+                (1..5).all(|li| cache.contains_fresh(&(ver, "nH".to_string(), 16, li)))
+            };
+            let c_ok = {
+                let cache = state_c.local_viz_cache.read().unwrap();
+                (1..5).all(|li| cache.contains_fresh(&(ver, "nH".to_string(), 16, li)))
+            };
+            if (a_ok && c_ok) || Instant::now() >= deadline {
+                break a_ok && c_ok;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            both_warm,
+            "Concurrent AppState instances with identical (ver, field, n) must both prewarm L1..L4"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_a);
+        let _ = std::fs::remove_dir_all(&tmp_b);
+        let _ = std::fs::remove_dir_all(&tmp_c);
     }
 }
