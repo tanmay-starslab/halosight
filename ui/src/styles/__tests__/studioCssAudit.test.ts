@@ -302,5 +302,21 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
 
     assert.match(spectraSrc, /@media\s*\(max-width:\s*1360px\)\s*\{/);
     assert.doesNotMatch(spectraSrc, /@media\s*\(max-width:\s*1180px\)\s*\{/);
+    assert.match(
+      spectraSrc,
+      /\.spectra-view-tabs \.segmented-btn,\s*\.studio-shell \.spectra-view-tabs \.segmented-btn\s*\{[^}]*height:\s*24px;[^}]*padding:\s*0 5px;/,
+    );
+    assert.match(
+      spectraSrc,
+      /\.spectra-bar-toggle,\s*\.studio-shell \.spectra-bar-toggle\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*3px;/,
+    );
+    assert.match(
+      studioCss,
+      /@media\s*\(max-width:\s*1360px\)\s*\{[\s\S]*?\.studio-shell \.spectra-view-tabs \.segmented-btn\s*\{[^}]*height:\s*24px;[^}]*padding:\s*0 5px;[^}]*font-size:\s*11px;/,
+    );
+    assert.match(
+      studioCss,
+      /@media\s*\(max-width:\s*1360px\)\s*\{[\s\S]*?\.studio-shell \.spectra-bar-toggle\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*3px;/,
+    );
   });
 });

@@ -2341,7 +2341,8 @@ function ensureObservatoryStyles(): void {
       .spectra-view-tabs {
         padding: 1px;
       }
-      .spectra-view-tabs .segmented-btn {
+      .spectra-view-tabs .segmented-btn,
+      .studio-shell .spectra-view-tabs .segmented-btn {
         font-size: 11px;
         min-height: 24px;
         height: 24px;
@@ -2350,7 +2351,8 @@ function ensureObservatoryStyles(): void {
       .spectra-scrubber-group {
         gap: 4px;
       }
-      .spectra-bar-toggle {
+      .spectra-bar-toggle,
+      .studio-shell .spectra-bar-toggle {
         padding: 0 6px;
         gap: 3px;
       }
