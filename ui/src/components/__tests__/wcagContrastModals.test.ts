@@ -124,11 +124,22 @@ describe('WCAG 2.1 contrast fixes across PhoebeToolkitModal, JwstNebularModal, a
 
     const darkBlock = src.match(/const COMP_COLORS_DARK\s*=\s*\[([\s\S]*?)\];/);
     const lightBlock = src.match(/const COMP_COLORS_LIGHT\s*=\s*\[([\s\S]*?)\];/);
-    assert.ok(darkBlock && lightBlock, 'COMP_COLORS_DARK and COMP_COLORS_LIGHT must exist');
+    const cvdBlock = src.match(/const COMP_COLORS_CVD\s*=\s*\[([\s\S]*?)\];/);
+    assert.ok(darkBlock && lightBlock && cvdBlock, 'COMP_COLORS_DARK, COMP_COLORS_LIGHT, and COMP_COLORS_CVD must exist');
 
     const darkColors = darkBlock[1].match(/#[0-9a-fA-F]{6}/g) ?? [];
     const lightColors = lightBlock[1].match(/#[0-9a-fA-F]{6}/g) ?? [];
-    assert.ok(darkColors.length >= 6 && lightColors.length >= 6);
+    const cvdColors = cvdBlock[1].match(/#[0-9a-fA-F]{6}/g) ?? [];
+    assert.ok(darkColors.length >= 6 && lightColors.length >= 6 && cvdColors.length >= 6);
+
+    assert.match(
+      src,
+      /badgeForegroundForHex\(color\)/,
+      'VoigtLabModal must compute per-swatch badge foreground color for CVD/theme palettes',
+    );
+
+    const pickFg = (bg: string): '#0b0f19' | '#ffffff' =>
+      contrastRatio('#0b0f19', bg) >= contrastRatio('#ffffff', bg) ? '#0b0f19' : '#ffffff';
 
     for (const bg of darkColors) {
       const ratio = contrastRatio('#0b0f19', bg);
@@ -137,6 +148,11 @@ describe('WCAG 2.1 contrast fixes across PhoebeToolkitModal, JwstNebularModal, a
     for (const bg of lightColors) {
       const ratio = contrastRatio('#ffffff', bg);
       assert.ok(ratio >= 4.5, `Light badge #ffffff on ${bg} contrast ${ratio.toFixed(2)} < 4.5`);
+    }
+    for (const bg of cvdColors) {
+      const fg = pickFg(bg);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `CVD badge ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`);
     }
   });
 });
