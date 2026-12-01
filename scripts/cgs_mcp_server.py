@@ -20,6 +20,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
@@ -38,6 +39,47 @@ SERVER_VERSION = "0.1.0"
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
+    "arepo-sublink",
+    "athena",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "cloudy",
+    "colossus",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "enzo-grackle",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "halotools",
+    "lenstronomy",
+    "mesa",
+    "phoebe",
+    "ppxf",
+    "prospector",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rebound",
+    "rockstar",
+    "skirt",
+    "swift",
+    "trident-yt",
+    "vpfit",
+    "xspec",
+)
+
+TOOLKIT_STATUS_SUBPATH: Dict[str, str] = {
+    "prospector": "bridge",
+    "vpfit": "bridge",
+    "skirt": "engines",
+    "eazy-sextractor": "engines",
+}
 
 # Built-in policy-gated MCP bridge tools mapped directly to HaloSight REST routes.
 BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
@@ -123,7 +165,10 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "halosight_toolkit_status": {
         "name": "halosight_toolkit_status",
-        "description": "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status.",
+        "description": (
+            "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status "
+            "(or /bridge, /engines for toolkits mounted on those subpaths)."
+        ),
         "read_only": True,
         "requires_confirmation": False,
         "executable": True,
@@ -132,8 +177,9 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             "properties": {
                 "toolkit_id": {
                     "type": "string",
+                    "enum": list(CANONICAL_TOOLKIT_SLUGS),
                     "pattern": "^[a-z0-9_-]+$",
-                    "description": "Toolkit slug (e.g., cloudy, rebound, colossus, cigale, xspec).",
+                    "description": "Canonical dual-engine toolkit slug (one of the 30 mounted toolkits).",
                 },
             },
             "required": ["toolkit_id"],
@@ -150,8 +196,9 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             "properties": {
                 "toolkit_id": {
                     "type": "string",
+                    "enum": list(CANONICAL_TOOLKIT_SLUGS),
                     "pattern": "^[a-z0-9_-]+$",
-                    "description": "Toolkit slug (e.g., cloudy, rebound, colossus, cigale, xspec).",
+                    "description": "Canonical dual-engine toolkit slug (one of the 30 mounted toolkits).",
                 },
                 "payload": {
                     "type": "object",
@@ -159,6 +206,148 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 },
             },
             "required": ["toolkit_id"],
+        },
+    },
+    "halosight_camels_export": {
+        "name": "halosight_camels_export",
+        "description": "Export CAMELS cosmological suite analysis results via POST /api/camels/export.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "description": "Export format (e.g., csv, json, latex)."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/camels/export.",
+                },
+            },
+        },
+    },
+    "halosight_jwst_nebular_presets": {
+        "name": "halosight_jwst_nebular_presets",
+        "description": "List curated JWST nebular line diagnostic presets via GET /api/jwst-nebular/presets.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_jwst_nebular_analyze": {
+        "name": "halosight_jwst_nebular_analyze",
+        "description": "Run JWST nebular line diagnostic analysis via POST /api/jwst-nebular/analyze.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string", "description": "Optional JWST nebular preset identifier."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/jwst-nebular/analyze.",
+                },
+            },
+        },
+    },
+    "halosight_maps_render": {
+        "name": "halosight_maps_render",
+        "description": "Render a 2D temet-style field map via POST /api/maps/render.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "field": {"type": "string", "description": "Physical field name (e.g., nH, T, Z, OVI)."},
+                "weight": {"type": "string", "description": "Projection weight (e.g., mass, volume)."},
+                "method": {"type": "string", "description": "Projection method (e.g., column, slice, average)."},
+                "view": {"type": "string", "description": "Camera view preset (e.g., face-on, edge-on, xy, xz, yz)."},
+                "n_pix": {"type": "integer", "description": "Output square image resolution in pixels."},
+                "box_rvir": {"type": "number", "description": "Full box width in units of R_200c."},
+                "width_rvir": {"type": "number", "description": "Image width in units of virial radius."},
+                "half_extent_kpc": {"type": "number", "description": "Explicit half-width in kpc."},
+                "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "scale": {"type": "string", "description": "Object scale (ISM, CGM, ICM, IGM)."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/maps/render.",
+                },
+            },
+        },
+    },
+    "halosight_maps_fits": {
+        "name": "halosight_maps_fits",
+        "description": "Render a 2D field map and export as FITS/WCS via POST /api/maps/fits.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "field": {"type": "string", "description": "Physical field name (e.g., nH, T, Z, OVI)."},
+                "weight": {"type": "string", "description": "Projection weight (e.g., mass, volume)."},
+                "method": {"type": "string", "description": "Projection method (e.g., column, slice, average)."},
+                "view": {"type": "string", "description": "Camera view preset."},
+                "n_pix": {"type": "integer", "description": "Output square image resolution in pixels."},
+                "box_rvir": {"type": "number", "description": "Full box width in units of R_200c."},
+                "half_extent_kpc": {"type": "number", "description": "Explicit half-width in kpc."},
+                "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/maps/fits.",
+                },
+            },
+        },
+    },
+    "halosight_maps_panel_grid": {
+        "name": "halosight_maps_panel_grid",
+        "description": "Render a synchronized multi-panel 2D field map grid via POST /api/maps/panel-grid.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "panels": {
+                    "type": "array",
+                    "description": "List of panel field names or detailed panel spec objects.",
+                },
+                "view": {"type": "string", "description": "Shared camera view preset."},
+                "n_pix": {"type": "integer", "description": "Per-panel square resolution in pixels."},
+                "box_rvir": {"type": "number", "description": "Shared full box width in units of R_200c."},
+                "demo_scale": {"type": "string", "description": "Optional demo snapshot scale (cgm or icm)."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/maps/panel-grid.",
+                },
+            },
+        },
+    },
+    "halosight_ai_tasks": {
+        "name": "halosight_ai_tasks",
+        "description": "List AI workspace tasks via GET /api/ai/tasks.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_ai_task_cancel": {
+        "name": "halosight_ai_task_cancel",
+        "description": "Cancel a running AI workspace task via POST /api/ai/tasks/{task_id}/cancel.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._-]+$",
+                    "description": "Identifier of the AI workspace task to cancel.",
+                },
+            },
+            "required": ["task_id"],
         },
     },
 }
@@ -171,6 +360,18 @@ def validate_toolkit_id(toolkit_id: Any) -> str:
     if not isinstance(toolkit_id, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit_id):
         raise ValueError(f"Invalid toolkit_id {toolkit_id!r}: must match ^[a-z0-9_-]+$")
     return toolkit_id
+
+
+def validate_task_id(task_id: Any) -> str:
+    """Validate that `task_id` is a safe identifier (`[A-Za-z0-9._-]+`, no `..`)."""
+    if (
+        not isinstance(task_id, str)
+        or not task_id
+        or ".." in task_id
+        or not _TASK_ID_RE.fullmatch(task_id)
+    ):
+        raise ValueError(f"Invalid task_id {task_id!r}")
+    return task_id
 
 # Fallback allowlist matching `EXECUTABLE_TOOLS` in crates/cgs-server/src/ai_workspace.rs
 # when talking to a server manifest that omits the `executable` boolean field.
@@ -267,7 +468,17 @@ def default_http_request(
     opener = urllib.request.build_opener(_SameOriginRedirectHandler)
     try:
         with opener.open(req, timeout=timeout_s) as resp:
-            raw = _read_bounded(resp, MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+            raw_bytes = _read_bounded(resp, MAX_RESPONSE_BYTES)
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if "application/fits" in content_type or "application/octet-stream" in content_type:
+                return int(resp.status), {
+                    "ok": True,
+                    "content_type": content_type,
+                    "size_bytes": len(raw_bytes),
+                    "fits_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                    "content_disposition": resp.headers.get("Content-Disposition", ""),
+                }
+            raw = raw_bytes.decode("utf-8", errors="replace")
             body = json.loads(raw) if raw.strip() else {}
             return int(resp.status), body if isinstance(body, dict) else {"result": body}
     except urllib.error.HTTPError as err:
@@ -714,8 +925,9 @@ class CgsMcpServer:
                 slug = validate_toolkit_id(arguments.get("toolkit_id"))
             except ValueError as exc:
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            subpath = TOOLKIT_STATUS_SUBPATH.get(slug, "status")
             http_method = "GET"
-            path = f"/api/toolkits/{slug}/status"
+            path = f"/api/toolkits/{slug}/{subpath}"
             payload = None
         elif tool_name == "halosight_toolkit_run":
             try:
@@ -731,6 +943,48 @@ class CgsMcpServer:
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_toolkit_run 'payload' must be an object")
             http_method = "POST"
             path = f"/api/toolkits/{slug}/run"
+        elif tool_name in (
+            "halosight_camels_export",
+            "halosight_jwst_nebular_analyze",
+            "halosight_maps_render",
+            "halosight_maps_fits",
+            "halosight_maps_panel_grid",
+        ):
+            endpoint_map = {
+                "halosight_camels_export": "/api/camels/export",
+                "halosight_jwst_nebular_analyze": "/api/jwst-nebular/analyze",
+                "halosight_maps_render": "/api/maps/render",
+                "halosight_maps_fits": "/api/maps/fits",
+                "halosight_maps_panel_grid": "/api/maps/panel-grid",
+            }
+            raw_payload = arguments.get("payload")
+            if raw_payload is not None:
+                if not isinstance(raw_payload, dict):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, f"{tool_name} 'payload' must be an object")
+                payload = dict(raw_payload)
+                for k, v in arguments.items():
+                    if k != "payload" and k not in payload:
+                        payload[k] = v
+            else:
+                payload = dict(arguments)
+            http_method = "POST"
+            path = endpoint_map[tool_name]
+        elif tool_name == "halosight_jwst_nebular_presets":
+            http_method = "GET"
+            path = "/api/jwst-nebular/presets"
+            payload = None
+        elif tool_name == "halosight_ai_tasks":
+            http_method = "GET"
+            path = "/api/ai/tasks"
+            payload = None
+        elif tool_name == "halosight_ai_task_cancel":
+            try:
+                task_id = validate_task_id(arguments.get("task_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            http_method = "POST"
+            path = f"/api/ai/tasks/{urllib.parse.quote(task_id, safe='')}/cancel"
+            payload = {}
         else:  # pragma: no cover
             return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Unknown bridge tool: {tool_name}")
 

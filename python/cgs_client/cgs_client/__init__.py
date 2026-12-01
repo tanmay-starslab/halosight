@@ -1,6 +1,14 @@
 """Zero-dependency Python SDK for HaloSight (`cgs-server`)."""
 
-from .client import CgsClient, CgsError, LiveRpcError, validate_base_url, validate_toolkit_id
+from .client import (
+    CANONICAL_TOOLKIT_SLUGS,
+    TOOLKIT_STATUS_SUBPATH,
+    CgsClient,
+    CgsError,
+    LiveRpcError,
+    validate_base_url,
+    validate_toolkit_id,
+)
 from .tools import (
     DEFAULT_REGISTRY,
     ToolError,
@@ -18,10 +26,12 @@ from .tools import (
 )
 
 __all__ = [
+    "CANONICAL_TOOLKIT_SLUGS",
     "CgsClient",
     "CgsError",
     "DEFAULT_REGISTRY",
     "LiveRpcError",
+    "TOOLKIT_STATUS_SUBPATH",
     "ToolError",
     "ToolRegistrationError",
     "ToolRegistry",
