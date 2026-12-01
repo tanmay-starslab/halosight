@@ -2,6 +2,7 @@
 
 pub mod agn_smbh_api;
 pub mod ai_workspace;
+pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
@@ -19,6 +20,7 @@ pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;
+pub mod emcee_dynesty_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
 pub mod frb_api;
@@ -1250,9 +1252,27 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/arepo-sublink/run",
+            post(arepo_sublink_toolkit_api::arepo_sublink_run_handler),
+        )
+        .route(
+            "/api/toolkits/arepo-sublink/status",
+            get(arepo_sublink_toolkit_api::arepo_sublink_status_handler),
+        )
         // XSPEC / Sherpa X-Ray Spectral Fitting Studio (Dual-Engine)
         .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
         .route("/api/toolkits/xspec/status", get(xspec_toolkit_status_handler))
+        // emcee / dynesty Bayesian MCMC & Nested Sampling Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/emcee-dynesty/run",
+            post(emcee_dynesty_api::emcee_dynesty_run_handler),
+        )
+        .route(
+            "/api/toolkits/emcee-dynesty/status",
+            get(emcee_dynesty_api::emcee_dynesty_status_handler),
+        )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 

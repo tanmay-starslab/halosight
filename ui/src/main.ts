@@ -996,8 +996,10 @@ function bootstrap(): void {
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openEmceeDynestyToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1574,6 +1576,12 @@ function bootstrap(): void {
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const arepoSublinkToolkitModal = createLazyModal(
+    'arepoSublinkToolkit',
+    () => import('./components/ArepoSublinkToolkitModal'),
+    (m) => new m.ArepoSublinkToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const phoebeToolkitModal = createLazyModal(
     'phoebeToolkit',
     () => import('./components/PhoebeToolkitModal'),
@@ -1584,6 +1592,12 @@ function bootstrap(): void {
     'gizmoFireToolkit',
     () => import('./components/GizmoFireToolkitModal'),
     (m) => new m.GizmoFireToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const emceeDynestyToolkitModal = createLazyModal(
+    'emceeDynestyToolkit',
+    () => import('./components/EmceeDynestyToolkitModal'),
+    (m) => new m.EmceeDynestyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2769,6 +2783,18 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'arepo-sublink':
+      case 'arepo-sublink-toolkit':
+      case 'arepo':
+      case 'sublink':
+        openArepoSublinkToolkit({ presetId });
+        return true;
+      case 'emcee-dynesty':
+      case 'emcee-dynesty-toolkit':
+      case 'emcee':
+      case 'dynesty':
+        openEmceeDynestyToolkit({ presetId: presetId ?? null });
+        return true;
       case 'neutron-star':
       case 'tov':
         openNeutronStar();
@@ -3942,12 +3968,20 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openArepoSublinkToolkit = (opts?: { presetId?: string | null }) => {
+    void arepoSublinkToolkitModal.open(opts);
+  };
+
   openPhoebeToolkit = (opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }) => {
     void phoebeToolkitModal.open(opts);
   };
 
   openGizmoFireToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void gizmoFireToolkitModal.open(opts);
+  };
+
+  openEmceeDynestyToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void emceeDynestyToolkitModal.open(opts);
   };
 
   openSedFitter = () => {
@@ -4953,8 +4987,10 @@ function bootstrap(): void {
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
+    onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

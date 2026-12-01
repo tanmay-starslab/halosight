@@ -76,8 +76,10 @@ export type LabHubActionKey =
   | 'onOpenMesaToolkit'
   | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
+  | 'onOpenArepoSublinkToolkit'
   | 'onOpenPhoebeToolkit'
   | 'onOpenGizmoFireToolkit'
+  | 'onOpenEmceeDynestyToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -513,6 +515,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
   },
   {
+    id: 'arepo-sublink-toolkit',
+    actionKey: 'onOpenArepoSublinkToolkit',
+    title: 'AREPO / SubLink Studio',
+    description: 'Moving-mesh Voronoi cells, TNG SMBH kinetic vs thermal quenching, and SubLink merger trees.',
+    category: 'galaxy-ism',
+    icon: 'history-tree',
+    keywords: ['arepo', 'sublink', 'voronoi', 'moving mesh', 'tng', 'illustris', 'merger tree', 'ex-situ'],
+  },
+  {
     id: 'phoebe-toolkit',
     actionKey: 'onOpenPhoebeToolkit',
     title: 'PHOEBE Eclipsing Binary Studio',
@@ -529,6 +540,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'morph-web',
     keywords: ['gizmo', 'fire', 'fire-2', 'outflow', 'feedback', 'sfh', 'cgm', 'wetzel', 'hopkins'],
+  },
+  {
+    id: 'emcee-dynesty-toolkit',
+    actionKey: 'onOpenEmceeDynestyToolkit',
+    title: 'emcee / dynesty Bayesian Studio',
+    description: 'Affine-invariant ensemble MCMC, dynamic nested sampling log-evidence, and corner posteriors.',
+    category: 'data-compute',
+    icon: 'scatter',
+    keywords: ['emcee', 'dynesty', 'mcmc', 'nested sampling', 'bayesian', 'evidence', 'bayes factor', 'corner'],
   },
   {
     id: 'sed-fitter',

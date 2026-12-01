@@ -25,6 +25,7 @@
 pub mod absorbers;
 pub mod adaptive_svo;
 pub mod agn_smbh;
+pub mod arepo_sublink_toolkit;
 pub mod athena_toolkit;
 pub mod atlas;
 pub mod bagpipes_toolkit;
@@ -50,6 +51,7 @@ pub mod diagnostics;
 pub mod dm_halos;
 pub mod dust_pol;
 pub mod eazy_sextractor_toolkit;
+pub mod emcee_dynesty_toolkit;
 pub mod emissivity;
 pub mod environment;
 pub mod exoplanet_spec;
@@ -258,7 +260,7 @@ pub use cosmo_evolution::{
     format_cosmo_evo_bibtex, format_cosmo_evo_csv, get_cosmo_evo_benchmarks, hubble_gyr_inv,
     moster18_shmr_efficiency, peeples14_reference_budget, popesso23_log10_sfr,
     redshift_from_cosmic_time_gyr, rho_crit_msun_kpc3 as cosmo_rho_crit_msun_kpc3,
-    scan_snapshot_sequence, speagle14_log10_sfr,
+    scan_snapshot_sequence, scan_snapshot_sequence_under_roots, speagle14_log10_sfr,
     virial_radius_kpc, virial_temp_k, virial_velocity_kms, CosmoEvoBenchmarksBundle,
     CosmoEvoBibtexRef, CosmoEvoPreset, CosmoEvoPresetSpec, CosmoEvoRequest, CosmoEvoResult,
     CosmoEvoStep, Peeples14ReferenceBudget, PresetComparisonRow as CosmoEvoComparisonRow,
