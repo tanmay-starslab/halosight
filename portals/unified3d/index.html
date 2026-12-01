@@ -8619,11 +8619,22 @@ app.loadHostedCatalog().finally(() => {
 });
 
 window.addEventListener("message", (ev) => {
+  if (ev.source && ev.source !== window.parent && ev.source !== window) return;
   const expectedOrigin = window.location.origin;
+  const isLoopbackHost =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost" ||
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]";
+  const isTauriParentOrigin =
+    isLoopbackHost &&
+    (ev.origin === "tauri://localhost" ||
+      ev.origin === "http://tauri.localhost" ||
+      ev.origin === "https://tauri.localhost");
   const originAllowed =
     expectedOrigin === "null"
       ? ev.origin === "null"
-      : ev.origin === expectedOrigin;
+      : ev.origin === expectedOrigin || isTauriParentOrigin;
   if (!originAllowed) return;
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
