@@ -1558,6 +1558,15 @@ function bootstrap(): void {
   const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
     void cloudyToolkitModal.open(opts);
   };
+  const reboundToolkitModal = createLazyModal(
+    'reboundToolkit',
+    () => import('./components/ReboundToolkitModal'),
+    (m) => new m.ReboundToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openReboundToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void reboundToolkitModal.open(opts);
+  };
   const habitabilityEbmModal = createLazyModal(
     'habitabilityEbm',
     () => import('./components/HabitabilityEbmModal'),
@@ -2365,6 +2374,11 @@ function bootstrap(): void {
       case 'cloudy-toolkit':
       case 'cloudy-studio':
         openCloudyToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'rebound':
+      case 'rebound-toolkit':
+      case 'rebound-studio':
+        openReboundToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'voigt-lab':
       case 'voigt':
@@ -4519,6 +4533,7 @@ function bootstrap(): void {
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
+    onOpenReboundToolkit: () => openReboundToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),

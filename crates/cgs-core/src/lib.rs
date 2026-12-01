@@ -86,6 +86,7 @@ pub mod projections;
 pub mod proto_disk;
 pub mod radio;
 pub mod raycast;
+pub mod rebound_toolkit;
 pub mod regions;
 pub mod reionization;
 pub mod roi;
