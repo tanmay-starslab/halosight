@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { DEFAULT_ROCKSTAR_PARAMS, formatFinite } from '../RockstarToolkitModal';
+import {
+  DEFAULT_ROCKSTAR_PARAMS,
+  formatFinite,
+  resolveAppliedPresetParams,
+} from '../RockstarToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import {
   generateCanonicalDeckPreview,
@@ -92,5 +96,35 @@ describe('RockstarToolkitModal helpers and registration invariants', () => {
     assert.match(modalSrc, /url\.searchParams\.delete\('workflow'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('step'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('lab'\)/);
+
+    // No raw host path fields or broken preset_id self-comparison gate
+    assert.ok(!modalSrc.includes('rockstar_binary_path'));
+    assert.ok(!modalSrc.includes('consistent_trees_path'));
+    assert.ok(!modalSrc.includes('matched.id !== this.params.preset_id'));
+  });
+
+  it('applies deep-linked / pre-load preset parameters unconditionally when applyPresetId matches', () => {
+    const comaParams = {
+      ...DEFAULT_ROCKSTAR_PARAMS,
+      title: 'Coma-Like Massive Cluster',
+      preset_id: 'coma_cluster',
+      log_host_mass: 15.1,
+      concentration: 4.2,
+      n_subhalos: 18,
+    };
+    const presets = [
+      { id: 'mw_lstar', params: { ...DEFAULT_ROCKSTAR_PARAMS } },
+      { id: 'coma_cluster', params: comaParams },
+    ];
+
+    const resolved = resolveAppliedPresetParams(presets, 'coma_cluster');
+    assert.ok(resolved);
+    assert.equal(resolved.preset_id, 'coma_cluster');
+    assert.equal(resolved.log_host_mass, 15.1);
+    assert.equal(resolved.concentration, 4.2);
+    assert.notEqual(resolved, comaParams, 'should return a fresh shallow copy');
+
+    assert.equal(resolveAppliedPresetParams(presets, 'unknown_preset'), null);
+    assert.equal(resolveAppliedPresetParams(presets, undefined), null);
   });
 });

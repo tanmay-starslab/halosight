@@ -437,9 +437,7 @@ pub struct ConsistentTreesSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RockstarBinaryStatus {
     pub rockstar_available: bool,
-    pub rockstar_binary_path: Option<String>,
     pub consistent_trees_available: bool,
-    pub consistent_trees_path: Option<String>,
     pub engine_mode: String,
     pub install_hint: String,
 }
@@ -761,12 +759,15 @@ fn generate_nbody_cloud(
     }
     let w_sum: f64 = sub_weights.iter().sum();
     let min_sub_n = req.min_halo_particles.max(12);
+    let max_before_bg = n_total.saturating_sub(n_bg);
 
     for (idx, &w) in sub_weights.iter().enumerate() {
-        let n_p = ((n_sub_budget as f64 * (w / w_sum)).round() as usize).max(min_sub_n + 4);
-        if particles.len() + n_p > n_total + 400 {
+        let remaining = max_before_bg.saturating_sub(particles.len());
+        if remaining < min_sub_n {
             break;
         }
+        let target_p = ((n_sub_budget as f64 * (w / w_sum)).round() as usize).max(min_sub_n + 4);
+        let n_p = target_p.min(remaining);
         let m_sub = m_part * n_p as f64;
         let r_sub = radius_from_overdensity(m_sub, delta_vir, rho_crit);
         let c_sub = (c_host * 1.45 * (m_host / m_sub.max(1.0)).powf(0.08)).clamp(5.0, 26.0);
@@ -811,7 +812,8 @@ fn generate_nbody_cloud(
     }
 
     // 4. Diffuse interhalo / filament background particles
-    for _ in 0..n_bg {
+    let n_bg_actual = n_bg.min(n_total.saturating_sub(particles.len()));
+    for _ in 0..n_bg_actual {
         let r = r_vir * (0.9 + 0.85 * rng.uniform());
         let dir = rng.unit_vec();
         let pos = [r * dir[0], r * dir[1], r * dir[2]];
@@ -1381,7 +1383,7 @@ fn build_consistent_trees_mah(
     let mut rng = Rng64::new(req.seed ^ 0xA5A5_5A5A_1357_9BDF);
     let n_snap = req.mah_snapshots.clamp(MIN_SNAPSHOTS, MAX_SNAPSHOTS);
     let z_0 = req.redshift;
-    let z_max = (z_0 + 5.5).clamp(z_0 + 2.0, 9.0);
+    let z_max = (z_0 + 5.5).min(12.0).max(z_0 + 2.0);
     let a_min = 1.0 / (1.0 + z_max);
     let a_max = 1.0 / (1.0 + z_0);
 
@@ -1664,6 +1666,25 @@ for z_i, m_i in list(zip(prog_z, prog_m))[:10]:
     )
 }
 
+/// Check whether `path` refers to a regular file with executable permission (on Unix).
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Cached read-only binary detector for local `rockstar` and `consistent-trees` installations.
 /// Zero shell interpolation — inspects `ROCKSTAR_EXE`, `CONSISTENT_TREES_DIR`, and `PATH` only.
 pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
@@ -1678,20 +1699,20 @@ pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
         }
     }
 
-    let mut rockstar_bin: Option<PathBuf> = None;
+    let mut rockstar_available = false;
     if let Some(env_exe) = std::env::var_os("ROCKSTAR_EXE") {
         let p = PathBuf::from(env_exe);
-        if p.is_file() {
-            rockstar_bin = Some(p);
+        if is_executable_file(&p) {
+            rockstar_available = true;
         }
     }
-    if rockstar_bin.is_none() {
+    if !rockstar_available {
         if let Some(path_var) = std::env::var_os("PATH") {
             'outer: for dir in std::env::split_paths(&path_var) {
                 for name in ["rockstar", "rockstar-galaxies"] {
                     let cand = dir.join(name);
-                    if cand.is_file() {
-                        rockstar_bin = Some(cand);
+                    if is_executable_file(&cand) {
+                        rockstar_available = true;
                         break 'outer;
                     }
                 }
@@ -1699,16 +1720,14 @@ pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
         }
     }
 
-    let mut ctrees_path: Option<PathBuf> = None;
+    let mut consistent_trees_available = false;
     if let Some(env_dir) = std::env::var_os("CONSISTENT_TREES_DIR") {
         let p = PathBuf::from(env_dir);
         if p.is_dir() && p.join("do_merger_tree.pl").is_file() {
-            ctrees_path = Some(p);
+            consistent_trees_available = true;
         }
     }
 
-    let rockstar_available = rockstar_bin.is_some();
-    let consistent_trees_available = ctrees_path.is_some();
     let engine_mode = if rockstar_available && consistent_trees_available {
         "Dual-Engine Ready (Native Rust + Local ROCKSTAR & Consistent-Trees)".to_string()
     } else if rockstar_available {
@@ -1719,9 +1738,7 @@ pub fn detect_local_rockstar_binary() -> RockstarBinaryStatus {
 
     let status = RockstarBinaryStatus {
         rockstar_available,
-        rockstar_binary_path: rockstar_bin.map(|p| p.to_string_lossy().into_owned()),
         consistent_trees_available,
-        consistent_trees_path: ctrees_path.map(|p| p.to_string_lossy().into_owned()),
         engine_mode,
         install_hint: "git clone https://bitbucket.org/gfcstanford/rockstar && make; pip install ytree".to_string(),
     };
@@ -2106,6 +2123,101 @@ mod tests {
             assert!(res.host_halo.m_vir_msun.is_finite());
             assert_eq!(res.shmf.len(), 12);
             assert!(res.shmf_slope_alpha >= 0.4 && res.shmf_slope_alpha <= 1.5);
+            assert!(
+                res.total_particles <= res.params.n_particles,
+                "Preset {} exceeded particle budget: {} > {}",
+                preset.id,
+                res.total_particles,
+                res.params.n_particles
+            );
         }
+    }
+
+    #[test]
+    fn high_redshift_above_seven_does_not_panic_in_mah() {
+        for z in [7.1, 7.5, 8.0, 9.5] {
+            let req = RockstarToolkitRequest {
+                redshift: z,
+                ..RockstarToolkitRequest::default()
+            };
+            let res = run_rockstar_toolkit(&req);
+            assert!(res.params.redshift <= 8.0);
+            assert_eq!(res.mah_track.len(), res.params.mah_snapshots);
+            let first = res.mah_track.first().unwrap();
+            let last = res.mah_track.last().unwrap();
+            assert!(first.scale_factor < last.scale_factor);
+            assert!(first.redshift >= res.params.redshift + 2.0 - 1e-6);
+            assert!((last.redshift - res.params.redshift).abs() < 1e-6);
+            assert!(res.trees_summary.z_half_mass.is_finite());
+        }
+    }
+
+    #[test]
+    fn generated_particle_cloud_respects_n_particles_budget() {
+        let extreme_small = RockstarToolkitRequest {
+            n_particles: 300,
+            n_subhalos: 28,
+            min_halo_particles: 30,
+            include_major_merger: true,
+            ..RockstarToolkitRequest::default()
+        };
+        let res_small = run_rockstar_toolkit(&extreme_small);
+        assert!(
+            res_small.total_particles <= extreme_small.n_particles,
+            "Expected total_particles ({}) <= n_particles ({})",
+            res_small.total_particles,
+            extreme_small.n_particles
+        );
+
+        let extreme_large = RockstarToolkitRequest {
+            n_particles: MAX_PARTICLES,
+            n_subhalos: 28,
+            min_halo_particles: 30,
+            include_major_merger: true,
+            ..RockstarToolkitRequest::default()
+        };
+        let res_large = run_rockstar_toolkit(&extreme_large);
+        assert!(
+            res_large.total_particles <= MAX_PARTICLES,
+            "Expected total_particles ({}) <= MAX_PARTICLES ({})",
+            res_large.total_particles,
+            MAX_PARTICLES
+        );
+    }
+
+    #[test]
+    fn executable_file_check_requires_execute_permission() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-rockstar-exec-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!is_executable_file(&tmp), "directory must not be treated as executable file");
+
+        let non_exec = tmp.join("rockstar_non_exec");
+        std::fs::write(&non_exec, "#!/bin/sh\necho hi\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                !is_executable_file(&non_exec),
+                "non-executable regular file must be rejected"
+            );
+
+            let exec = tmp.join("rockstar_exec");
+            std::fs::write(&exec, "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                is_executable_file(&exec),
+                "executable regular file must be accepted"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,6 +1,6 @@
 //! Axum HTTP handlers for the ROCKSTAR / Consistent-Trees 6D Phase-Space Halo Finder Studio:
 //! - `GET /api/toolkits/rockstar/status`: Dual-Engine local bridge probe reporting native
-//!   Rust 6D FOF engine readiness, local `rockstar` / `consistent-trees` binary paths, and
+//!   Rust 6D FOF engine readiness, local `rockstar` / `consistent-trees` binary availability, and
 //!   optional Python `ytree` / `halotools` / `pynbody` package availability (cached, <= 3s timeout).
 //! - `POST /api/toolkits/rockstar/run`: Runs the 6D phase-space ROCKSTAR halo/subhalo finder,
 //!   spherical overdensities, Bullock/Peebles spin, SHMF, Consistent-Trees MAH, and exporters.
@@ -30,10 +30,7 @@ pub struct RockstarEngineStatus {
     pub native_engine: String,
     pub native_available: bool,
     pub rockstar_available: bool,
-    pub rockstar_binary_path: Option<String>,
     pub consistent_trees_available: bool,
-    pub consistent_trees_path: Option<String>,
-    pub python_executable: Option<String>,
     pub ytree_available: bool,
     pub ytree_version: Option<String>,
     pub halotools_available: bool,
@@ -47,7 +44,6 @@ pub struct RockstarEngineStatus {
 
 #[derive(Debug, Deserialize)]
 struct PyProbeOutput {
-    python: Option<String>,
     ytree: Option<String>,
     halotools: Option<String>,
     pynbody: Option<String>,
@@ -78,7 +74,7 @@ async fn probe_python_with_timeout(
 /// Safely probe local ROCKSTAR / Consistent-Trees binaries and Python analysis packages
 /// with a strict subprocess timeout (zero user-controlled shell interpolation).
 pub async fn detect_local_engine_status_async() -> RockstarEngineStatus {
-    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
+    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
 def pkg_ver(name):
     if iu.find_spec(name) is None:
         return None
@@ -86,14 +82,14 @@ def pkg_ver(name):
         return md.version(name)
     except Exception:
         return "installed"
-print(json.dumps({"python": sys.executable, "ytree": pkg_ver("ytree"), "halotools": pkg_ver("halotools"), "pynbody": pkg_ver("pynbody")}))"#;
+print(json.dumps({"ytree": pkg_ver("ytree"), "halotools": pkg_ver("halotools"), "pynbody": pkg_ver("pynbody")}))"#;
 
     let bin_status = detect_local_rockstar_binary();
     let py = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
-    let (python_executable, ytree_version, halotools_version, pynbody_version) = match py {
-        Some(p) => (p.python, p.ytree, p.halotools, p.pynbody),
-        None => (None, None, None, None),
+    let (ytree_version, halotools_version, pynbody_version) = match py {
+        Some(p) => (p.ytree, p.halotools, p.pynbody),
+        None => (None, None, None),
     };
     let ytree_available = ytree_version.is_some();
     let halotools_available = halotools_version.is_some();
@@ -115,10 +111,7 @@ print(json.dumps({"python": sys.executable, "ytree": pkg_ver("ytree"), "halotool
         native_engine: "cgs-core::rockstar_toolkit (Rust 6D FOF)".to_string(),
         native_available: true,
         rockstar_available: bin_status.rockstar_available,
-        rockstar_binary_path: bin_status.rockstar_binary_path,
         consistent_trees_available: bin_status.consistent_trees_available,
-        consistent_trees_path: bin_status.consistent_trees_path,
-        python_executable,
         ytree_available,
         ytree_version,
         halotools_available,
@@ -226,6 +219,20 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Behroozi2013ApJ...762..109B"));
+        assert!(val["bridge"].get("rockstar_binary_path").is_none());
+        assert!(val["bridge"].get("consistent_trees_path").is_none());
+
+        // High-redshift z = 7.8 must succeed without panicking
+        let highz_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/rockstar/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "redshift": 7.8, "n_particles": 400 }).to_string(),
+            ))
+            .unwrap();
+        let highz_resp = app.clone().oneshot(highz_req).await.unwrap();
+        assert_eq!(highz_resp.status(), StatusCode::OK);
 
         // GET /api/toolkits/rockstar/status
         let status_req = Request::builder()
@@ -238,6 +245,9 @@ mod tests {
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["native_available"], true);
+        assert!(status_val.get("rockstar_binary_path").is_none());
+        assert!(status_val.get("consistent_trees_path").is_none());
+        assert!(status_val.get("python_executable").is_none());
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()

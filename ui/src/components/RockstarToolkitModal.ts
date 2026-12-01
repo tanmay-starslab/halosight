@@ -104,9 +104,7 @@ interface RockstarEngineStatus {
   native_engine: string;
   native_available: boolean;
   rockstar_available: boolean;
-  rockstar_binary_path: string | null;
   consistent_trees_available: boolean;
-  consistent_trees_path: string | null;
   ytree_available: boolean;
   ytree_version: string | null;
   halotools_available: boolean;
@@ -167,6 +165,15 @@ export const DEFAULT_ROCKSTAR_PARAMS: RockstarToolkitParams = {
 export function formatFinite(n: number | null | undefined, digits = 2, fallback = 'N/A'): string {
   if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
   return n < 0 ? `\u2212${Math.abs(n).toFixed(digits)}` : n.toFixed(digits);
+}
+
+export function resolveAppliedPresetParams(
+  presets: readonly { id: string; params: RockstarToolkitParams }[],
+  applyPresetId?: string,
+): RockstarToolkitParams | null {
+  if (!applyPresetId) return null;
+  const matched = presets.find((p) => p.id === applyPresetId);
+  return matched ? { ...matched.params } : null;
 }
 
 export interface RockstarToolkitModalOptions {
@@ -489,12 +496,19 @@ export class RockstarToolkitModal {
     this.backdrop.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
 
+    let applyPresetId: string | undefined;
     if (openOpts?.presetId) {
-      this.params.preset_id = openOpts.presetId;
+      const existing = resolveAppliedPresetParams(this.result?.presets ?? [], openOpts.presetId);
+      if (existing) {
+        this.params = existing;
+        this.syncControlsFromParams();
+      } else {
+        applyPresetId = openOpts.presetId;
+      }
     }
 
     void this.fetchStatus();
-    await this.runSolve(openOpts?.presetId);
+    await this.runSolve(applyPresetId);
   }
 
   public close(): void {
@@ -780,7 +794,6 @@ export class RockstarToolkitModal {
         this.syncControlsFromParams();
         void this.runSolve();
       } else {
-        this.params.preset_id = pid;
         void this.runSolve(pid);
       }
     });
@@ -933,14 +946,12 @@ export class RockstarToolkitModal {
       const data = (await resp.json()) as RockstarToolkitResponse;
       if (gen !== this.requestGen) return;
 
-      if (applyPresetId) {
-        const matched = data.presets.find((p) => p.id === applyPresetId);
-        if (matched && matched.id !== this.params.preset_id) {
-          this.params = { ...matched.params };
-          this.syncControlsFromParams();
-          await this.runSolve();
-          return;
-        }
+      const appliedPreset = resolveAppliedPresetParams(data.presets, applyPresetId);
+      if (appliedPreset) {
+        this.params = appliedPreset;
+        this.syncControlsFromParams();
+        await this.runSolve();
+        return;
       }
 
       this.result = data;
