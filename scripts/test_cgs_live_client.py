@@ -8,19 +8,28 @@ from __future__ import annotations
 
 import http.server
 import json
+import math
 import os
+import socket
+import struct
 import sys
 import threading
 import unittest
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import cgs_live_client  # noqa: E402
 from cgs_live_client import (  # noqa: E402
+    MAX_HTTP_RESPONSE_BYTES,
+    MAX_WS_FRAME_PAYLOAD_BYTES,
+    MAX_WS_HANDSHAKE_HEADER_BYTES,
     SDK_VERSION,
     CgsClient,
     CgsResult,
     CosmicGasLiveClient,
+    _MinimalWebSocket,
     decode_f32_le_base64,
     encode_f32_le_base64,
 )
@@ -180,6 +189,108 @@ class TestCgsClientV2(unittest.TestCase):
             self.assertEqual(arr.shape, (3,))
             all_arrs = arr_res.to_numpy()
             self.assertIn("flux", all_arrs)
+
+    def test_cast_ray_and_set_sightline_send_raycast_api_request_schema(self) -> None:
+        res_explicit = self.client.cast_ray(
+            origin_kpc=[-150.0, 25.0, 0.0],
+            direction=[1.0, 0.0, 0.0],
+            length_kpc=300.0,
+            redshift=0.2,
+            include_samples=False,
+        )
+        echo_explicit = res_explicit["echo"]
+        self.assertIn("ray", echo_explicit)
+        self.assertEqual(echo_explicit["ray"]["origin_kpc"], [-150.0, 25.0, 0.0])
+        self.assertEqual(echo_explicit["ray"]["direction"], [1.0, 0.0, 0.0])
+        self.assertEqual(echo_explicit["ray"]["length_kpc"], 300.0)
+        self.assertEqual(echo_explicit["ray"]["redshift"], 0.2)
+        self.assertFalse(echo_explicit["include_samples"])
+
+        res_sl = self.client.set_sightline(
+            impact_b_kpc=35.0,
+            azimuth_deg=30.0,
+            inclination_deg=60.0,
+            cast_now=True,
+            length_kpc=400.0,
+        )
+        echo_sl = res_sl["echo"]
+        self.assertIn("ray", echo_sl)
+        ray = echo_sl["ray"]
+        self.assertEqual(set(ray.keys()), {"origin_kpc", "direction", "length_kpc"})
+        self.assertEqual(len(ray["origin_kpc"]), 3)
+        self.assertEqual(len(ray["direction"]), 3)
+        self.assertAlmostEqual(ray["length_kpc"], 400.0, places=6)
+        # Midpoint of the ray should be at distance impact_b_kpc = 35.0 from origin
+        mid = [ray["origin_kpc"][i] + 0.5 * ray["length_kpc"] * ray["direction"][i] for i in range(3)]
+        self.assertAlmostEqual(math.sqrt(sum(c * c for c in mid)), 35.0, places=5)
+
+    def test_default_token_env_precedence(self) -> None:
+        with mock.patch.dict(os.environ, {"CGS_AUTH_TOKEN": "auth-tok", "CGS_LIVE_TOKEN": "live-tok"}, clear=True):
+            c = CgsClient(self.base_url)
+            self.assertEqual(c.token, "auth-tok")
+        with mock.patch.dict(os.environ, {"CGS_LIVE_TOKEN": "live-tok"}, clear=True):
+            c = CgsClient(self.base_url)
+            self.assertEqual(c.token, "live-tok")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            c = CgsClient(self.base_url)
+            self.assertIsNone(c.token)
+
+    def test_crlf_rejected_in_token_and_path(self) -> None:
+        with self.assertRaises(ValueError):
+            CgsClient(self.base_url, token="bad\r\nX-Injected: 1")
+        with self.assertRaises(ValueError):
+            CgsClient(self.base_url, token="bad\ntoken")
+        with self.assertRaises(ValueError):
+            self.client._http_json("GET", "/api/health\r\nX-Injected: 1")
+        with self.assertRaises(ValueError):
+            _MinimalWebSocket("ws://127.0.0.1:8790/ws/live\r\nEvil: 1")
+        with self.assertRaises(ValueError):
+            _MinimalWebSocket("ws://127.0.0.1:8790/ws/live", token="abc\r\ndef")
+
+    def test_ws_and_http_response_caps(self) -> None:
+        self.assertEqual(MAX_WS_HANDSHAKE_HEADER_BYTES, 64 * 1024)
+        self.assertEqual(MAX_WS_FRAME_PAYLOAD_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(MAX_HTTP_RESPONSE_BYTES, 64 * 1024 * 1024)
+
+        # HTTP response cap enforcement
+        with mock.patch.object(cgs_live_client, "MAX_HTTP_RESPONSE_BYTES", 8):
+            with self.assertRaises(ValueError):
+                self.client.health()
+
+        # WS handshake header cap enforcement against local loopback socket
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _serve_oversized_headers() -> None:
+            conn, _ = srv.accept()
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: " + b"A" * (70 * 1024) + b"\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=_serve_oversized_headers, daemon=True)
+        t.start()
+        ws = _MinimalWebSocket(f"ws://127.0.0.1:{port}/ws/live", timeout=5.0)
+        with self.assertRaises(ValueError):
+            ws.connect()
+        t.join(timeout=2.0)
+
+        # WS frame payload cap enforcement using fake buffered socket
+        ws_frame = _MinimalWebSocket("ws://127.0.0.1:8790/ws/live")
+        ws_frame._sock = mock.MagicMock()
+        # FIN=1, text opcode=1; unmasked, 64-bit extended length = MAX_WS_FRAME_PAYLOAD_BYTES + 1
+        ws_frame._buf = bytearray(
+            bytes([0x81, 127]) + struct.pack("!Q", MAX_WS_FRAME_PAYLOAD_BYTES + 1)
+        )
+        with self.assertRaises(ValueError):
+            ws_frame.recv_text()
 
 
 if __name__ == "__main__":
