@@ -887,15 +887,15 @@ mod tests {
         std::fs::write(&enzo_dd, "InitialTime = 2.0\n").unwrap();
         std::fs::write(&plain_no_ext, "not an enzo file\n").unwrap();
         assert!(
-            validate_import_path(&enzo_rd.to_string_lossy()).is_ok(),
+            super::validate_import_path(&enzo_rd.to_string_lossy()).is_ok(),
             "RD0042 Enzo parameter file must be accepted"
         );
         assert!(
-            validate_import_path(&enzo_dd.to_string_lossy()).is_ok(),
+            super::validate_import_path(&enzo_dd.to_string_lossy()).is_ok(),
             "DD0046 Enzo parameter file must be accepted"
         );
         assert!(
-            validate_import_path(&plain_no_ext.to_string_lossy()).is_err(),
+            super::validate_import_path(&plain_no_ext.to_string_lossy()).is_err(),
             "arbitrary extensionless file must be rejected"
         );
 
