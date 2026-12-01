@@ -702,33 +702,180 @@ export function computeZScale(
   return { z1, z2, zmin, zmax, median, slope, nSamples: npix, converged };
 }
 
-/** Parse a DS9 angular length (`12.5"`, `2'`, `0.01d`, or plain degrees) into pixels via WCS. */
-function parseDs9RadiusToPx(raw: string, isSky: boolean, arcsecPerPx: number): number | null {
+/** Parse a DS9 length (`12.5"`, `2'`, `0.01d`, `15p`, or plain numeric) with explicit unit. */
+function parseDs9Length(
+  raw: string,
+  isSky: boolean,
+): { value: number; unit: 'px' | 'arcsec' } | null {
   const s = raw.trim();
   if (!s) return null;
   if (!isSky) {
-    const v = Number(s.replace(/p$/i, ''));
-    return Number.isFinite(v) ? v : null;
+    const v = Number(s.replace(/[pi]$/i, ''));
+    return Number.isFinite(v) ? { value: v, unit: 'px' } : null;
   }
   if (s.endsWith('"')) {
     const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? v / arcsecPerPx : null;
+    return Number.isFinite(v) ? { value: v, unit: 'arcsec' } : null;
   }
   if (s.endsWith("'")) {
     const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? (v * 60) / arcsecPerPx : null;
+    return Number.isFinite(v) ? { value: v * 60, unit: 'arcsec' } : null;
   }
   if (s.endsWith('d') || s.endsWith('D')) {
     const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? (v * 3600) / arcsecPerPx : null;
+    return Number.isFinite(v) ? { value: v * 3600, unit: 'arcsec' } : null;
   }
   if (s.endsWith('p') || s.endsWith('P') || s.endsWith('i') || s.endsWith('I')) {
     const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? v : null;
+    return Number.isFinite(v) ? { value: v, unit: 'px' } : null;
   }
   // Plain numeric in sky frame defaults to degrees in DS9
   const v = Number(s);
-  return Number.isFinite(v) ? (v * 3600) / arcsecPerPx : null;
+  return Number.isFinite(v) ? { value: v * 3600, unit: 'arcsec' } : null;
+}
+
+/**
+ * Local 2x2 Jacobian `[a11, a12, a21, a22]` mapping pixel offsets `(dx, dy)` to DS9 sky
+ * tangent-plane offsets `(dWestArcsec, dNorthArcsec)` where West = -East and North = +Dec.
+ * For standard North-up East-left WCS (`CD = [[-s, 0], [0, s]]`), this equals `[[s, 0], [0, s]]`.
+ */
+function computeLocalSkyJacobian(
+  wcs: WcsParams,
+  px: number,
+  py: number,
+): [number, number, number, number] | null {
+  const h = 1e-3;
+  const p0 = pixelToSky(wcs, px, py);
+  const pX = pixelToSky(wcs, px + h, py);
+  const pY = pixelToSky(wcs, px, py + h);
+  if (p0 && pX && pY) {
+    const cosDec = Math.cos(p0.decDeg * DEG2RAD);
+    if (Math.abs(cosDec) > 1e-6) {
+      const a11 = (-wrapDeltaDeg(pX.raDeg - p0.raDeg) * cosDec * 3600) / h;
+      const a21 = ((pX.decDeg - p0.decDeg) * 3600) / h;
+      const a12 = (-wrapDeltaDeg(pY.raDeg - p0.raDeg) * cosDec * 3600) / h;
+      const a22 = ((pY.decDeg - p0.decDeg) * 3600) / h;
+      const det = a11 * a22 - a12 * a21;
+      if (Number.isFinite(det) && Math.abs(det) > 1e-18) {
+        return [a11, a12, a21, a22];
+      }
+    }
+  }
+  const [cd11, cd12, cd21, cd22] = resolveWcsCdMatrix(wcs);
+  const cosFallback = wcs.projection === 'CAR' ? Math.max(1e-6, Math.cos(wcs.crval2 * DEG2RAD)) : 1;
+  const a11 = -cd11 * 3600 * cosFallback;
+  const a12 = -cd12 * 3600 * cosFallback;
+  const a21 = cd21 * 3600;
+  const a22 = cd22 * 3600;
+  const det = a11 * a22 - a12 * a21;
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-18) return null;
+  return [a11, a12, a21, a22];
+}
+
+function invert2x2(
+  m: [number, number, number, number],
+): [number, number, number, number] | null {
+  const [a, b, c, d] = m;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) <= 1e-18) return null;
+  return [d / det, -b / det, -c / det, a / det];
+}
+
+function normalizeAngle180(deg: number): number {
+  const a = ((deg % 180) + 180) % 180;
+  return Math.abs(a - 180) < 1e-9 || Math.abs(a) < 1e-9 ? 0 : a;
+}
+
+function normalizeAngle360(deg: number): number {
+  const a = ((deg % 360) + 360) % 360;
+  return Math.abs(a - 360) < 1e-9 || Math.abs(a) < 1e-9 ? 0 : a;
+}
+
+/**
+ * Transform an ellipse `(rx, ry, angleDeg)` through an arbitrary invertible 2x2 matrix `m`
+ * using the exact singular value decomposition of `m * E`.
+ */
+function transformEllipse2x2(
+  m: [number, number, number, number],
+  rx: number,
+  ry: number,
+  angleDeg: number,
+): { rx: number; ry: number; angleDeg: number; isCircular: boolean } {
+  const theta = angleDeg * DEG2RAD;
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+  const u0 = rx * c;
+  const u1 = rx * s;
+  const v0 = -ry * s;
+  const v1 = ry * c;
+
+  const g11 = m[0] * u0 + m[1] * u1;
+  const g21 = m[2] * u0 + m[3] * u1;
+  const g12 = m[0] * v0 + m[1] * v1;
+  const g22 = m[2] * v0 + m[3] * v1;
+
+  const s11 = g11 * g11 + g12 * g12;
+  const s22 = g21 * g21 + g22 * g22;
+  const s12 = g11 * g21 + g12 * g22;
+
+  const tr = s11 + s22;
+  const diff = s11 - s22;
+  const rad = Math.hypot(diff, 2 * s12);
+  const r1 = Math.sqrt(Math.max(0, 0.5 * (tr + rad)));
+  const r2 = Math.sqrt(Math.max(0, 0.5 * (tr - rad)));
+  const isCircular = Math.abs(r1 - r2) <= 1e-4 * Math.max(r1, r2, 1e-12);
+  const rawAngle = isCircular ? 0 : 0.5 * Math.atan2(2 * s12, diff) * RAD2DEG;
+  return {
+    rx: r1,
+    ry: r2,
+    angleDeg: normalizeAngle180(rawAngle),
+    isCircular,
+  };
+}
+
+/**
+ * Transform a box `(width, height, angleDeg)` through a 2x2 matrix `m`.
+ * Returns `isBox: true` when transformed edge vectors remain orthogonal; otherwise returns
+ * the exact transformed half-edge vectors `u`, `v` for parallelogram / polygon representation.
+ */
+function transformBox2x2(
+  m: [number, number, number, number],
+  width: number,
+  height: number,
+  angleDeg: number,
+): {
+  isBox: boolean;
+  width: number;
+  height: number;
+  angleDeg: number;
+  u: [number, number];
+  v: [number, number];
+} {
+  const theta = angleDeg * DEG2RAD;
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+  const u0 = 0.5 * width * c;
+  const u1 = 0.5 * width * s;
+  const v0 = -0.5 * height * s;
+  const v1 = 0.5 * height * c;
+
+  const ux = m[0] * u0 + m[1] * u1;
+  const uy = m[2] * u0 + m[3] * u1;
+  const vx = m[0] * v0 + m[1] * v1;
+  const vy = m[2] * v0 + m[3] * v1;
+
+  const lenU = Math.hypot(ux, uy);
+  const lenV = Math.hypot(vx, vy);
+  const cosOrth = Math.abs(ux * vx + uy * vy) / Math.max(1e-18, lenU * lenV);
+  const isBox = cosOrth <= 1e-3;
+  return {
+    isBox,
+    width: 2 * lenU,
+    height: 2 * lenV,
+    angleDeg: isBox ? normalizeAngle360(Math.atan2(uy, ux) * RAD2DEG) : 0,
+    u: [ux, uy],
+    v: [vx, vy],
+  };
 }
 
 function parseDs9Point(
@@ -760,7 +907,6 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
   let frame: Ds9CoordFrame = 'image';
   const regions: Ds9Region[] = [];
   const warnings: string[] = [];
-  const arcsecPerPx = wcs ? Math.max(1e-9, wcsPixelScaleArcsec(wcs)) : 1;
 
   const lines = text.split(/\r?\n/);
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
@@ -773,22 +919,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
     const meta = hashIdx >= 0 ? rawLine.slice(hashIdx + 1) : '';
     if (!body) continue;
 
-    const lower = body.toLowerCase();
-    if (lower.startsWith('global ')) continue;
-    if (lower === 'image' || lower === 'physical') {
-      frame = 'image';
-      continue;
-    }
-    if (lower === 'fk5' || lower === 'j2000') {
-      frame = 'fk5';
-      continue;
-    }
-    if (lower === 'icrs') {
-      frame = 'icrs';
-      continue;
-    }
-
-    // Support semicolon-separated shapes on a single line (common in DS9)
+    // Support semicolon-separated frame prefixes and shapes on a single line (e.g. `fk5;circle(...)`)
     const statements = body
       .split(';')
       .map((s) => s.trim())
@@ -800,6 +931,21 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
     const label = labelMatch ? labelMatch[1] ?? labelMatch[2] ?? labelMatch[3] : undefined;
 
     for (const stmt of statements) {
+      const stmtLower = stmt.toLowerCase();
+      if (stmtLower === 'global' || stmtLower.startsWith('global ')) continue;
+      if (stmtLower === 'image' || stmtLower === 'physical') {
+        frame = 'image';
+        continue;
+      }
+      if (stmtLower === 'fk5' || stmtLower === 'j2000') {
+        frame = 'fk5';
+        continue;
+      }
+      if (stmtLower === 'icrs') {
+        frame = 'icrs';
+        continue;
+      }
+
       const m = stmt.match(/^[+-]?([a-zA-Z]+)\s*\(([^)]+)\)$/);
       if (!m) {
         warnings.push(`Line ${lineIdx + 1}: unrecognized syntax "${stmt}"`);
@@ -816,40 +962,157 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
 
       if (shape === 'circle' && args.length >= 3) {
         const pt = parseDs9Point(args[0], args[1], frame, wcs);
-        const r = parseDs9RadiusToPx(args[2], isSky, arcsecPerPx);
-        if (pt && r !== null && r > 0) {
-          regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r, label, color });
-        } else {
+        const rLen = parseDs9Length(args[2], isSky);
+        if (!pt || !rLen || rLen.value <= 0) {
           warnings.push(`Line ${lineIdx + 1}: invalid circle arguments`);
+          continue;
+        }
+        if (!isSky || rLen.unit === 'px') {
+          regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r: rLen.value, label, color });
+        } else {
+          const jac = computeLocalSkyJacobian(wcs!, pt.x, pt.y);
+          const inv = jac ? invert2x2(jac) : null;
+          if (!inv) {
+            warnings.push(`Line ${lineIdx + 1}: singular WCS for circle`);
+            continue;
+          }
+          const t = transformEllipse2x2(inv, rLen.value, rLen.value, 0);
+          if (t.isCircular) {
+            regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r: 0.5 * (t.rx + t.ry), label, color });
+          } else {
+            regions.push({
+              kind: 'ellipse',
+              cx: pt.x,
+              cy: pt.y,
+              rx: t.rx,
+              ry: t.ry,
+              angle_deg: t.angleDeg,
+              label,
+              color,
+            });
+          }
         }
       } else if (shape === 'annulus' && args.length >= 4) {
         const pt = parseDs9Point(args[0], args[1], frame, wcs);
-        const r1 = parseDs9RadiusToPx(args[2], isSky, arcsecPerPx);
-        const r2 = parseDs9RadiusToPx(args[3], isSky, arcsecPerPx);
-        if (pt && r1 !== null && r2 !== null && r2 > r1 && r1 >= 0) {
+        const r1Len = parseDs9Length(args[2], isSky);
+        const r2Len = parseDs9Length(args[3], isSky);
+        if (!pt || !r1Len || !r2Len) {
+          warnings.push(`Line ${lineIdx + 1}: invalid annulus arguments`);
+          continue;
+        }
+        const jac = isSky ? computeLocalSkyJacobian(wcs!, pt.x, pt.y) : null;
+        const inv = jac ? invert2x2(jac) : null;
+        const localPxPerArcsec = inv ? Math.sqrt(Math.abs(inv[0] * inv[3] - inv[1] * inv[2])) : 1;
+        if (isSky && (r1Len.unit === 'arcsec' || r2Len.unit === 'arcsec') && !inv) {
+          warnings.push(`Line ${lineIdx + 1}: singular WCS for annulus`);
+          continue;
+        }
+        const r1 = r1Len.unit === 'arcsec' ? r1Len.value * localPxPerArcsec : r1Len.value;
+        const r2 = r2Len.unit === 'arcsec' ? r2Len.value * localPxPerArcsec : r2Len.value;
+        if (r2 > r1 && r1 >= 0) {
           regions.push({ kind: 'annulus', cx: pt.x, cy: pt.y, r_inner: r1, r_outer: r2, label, color });
         } else {
           warnings.push(`Line ${lineIdx + 1}: invalid annulus arguments`);
         }
       } else if (shape === 'box' && args.length >= 4) {
         const pt = parseDs9Point(args[0], args[1], frame, wcs);
-        const w = parseDs9RadiusToPx(args[2], isSky, arcsecPerPx);
-        const h = parseDs9RadiusToPx(args[3], isSky, arcsecPerPx);
+        const wLen = parseDs9Length(args[2], isSky);
+        const hLen = parseDs9Length(args[3], isSky);
         const angle = args.length >= 5 ? Number(args[4]) : 0;
-        if (pt && w !== null && h !== null && w > 0 && h > 0 && Number.isFinite(angle)) {
-          regions.push({ kind: 'box', cx: pt.x, cy: pt.y, width: w, height: h, angle_deg: angle, label, color });
-        } else {
+        if (!pt || !wLen || !hLen || wLen.value <= 0 || hLen.value <= 0 || !Number.isFinite(angle)) {
           warnings.push(`Line ${lineIdx + 1}: invalid box arguments`);
+          continue;
+        }
+        if (!isSky || (wLen.unit === 'px' && hLen.unit === 'px')) {
+          regions.push({
+            kind: 'box',
+            cx: pt.x,
+            cy: pt.y,
+            width: wLen.value,
+            height: hLen.value,
+            angle_deg: angle,
+            label,
+            color,
+          });
+        } else {
+          const jac = computeLocalSkyJacobian(wcs!, pt.x, pt.y);
+          const inv = jac ? invert2x2(jac) : null;
+          if (!jac || !inv) {
+            warnings.push(`Line ${lineIdx + 1}: singular WCS for box`);
+            continue;
+          }
+          const localArcsecPerPx = Math.sqrt(Math.abs(jac[0] * jac[3] - jac[1] * jac[2]));
+          const wArcsec = wLen.unit === 'arcsec' ? wLen.value : wLen.value * localArcsecPerPx;
+          const hArcsec = hLen.unit === 'arcsec' ? hLen.value : hLen.value * localArcsecPerPx;
+          const t = transformBox2x2(inv, wArcsec, hArcsec, angle);
+          if (t.isBox) {
+            regions.push({
+              kind: 'box',
+              cx: pt.x,
+              cy: pt.y,
+              width: t.width,
+              height: t.height,
+              angle_deg: t.angleDeg,
+              label,
+              color,
+            });
+          } else {
+            const [ux, uy] = t.u;
+            const [vx, vy] = t.v;
+            regions.push({
+              kind: 'polygon',
+              vertices: [
+                [pt.x - ux - vx, pt.y - uy - vy],
+                [pt.x + ux - vx, pt.y + uy - vy],
+                [pt.x + ux + vx, pt.y + uy + vy],
+                [pt.x - ux + vx, pt.y - uy + vy],
+              ],
+              label,
+              color,
+            });
+          }
         }
       } else if (shape === 'ellipse' && args.length >= 4) {
         const pt = parseDs9Point(args[0], args[1], frame, wcs);
-        const rx = parseDs9RadiusToPx(args[2], isSky, arcsecPerPx);
-        const ry = parseDs9RadiusToPx(args[3], isSky, arcsecPerPx);
+        const rxLen = parseDs9Length(args[2], isSky);
+        const ryLen = parseDs9Length(args[3], isSky);
         const angle = args.length >= 5 ? Number(args[4]) : 0;
-        if (pt && rx !== null && ry !== null && rx > 0 && ry > 0 && Number.isFinite(angle)) {
-          regions.push({ kind: 'ellipse', cx: pt.x, cy: pt.y, rx, ry, angle_deg: angle, label, color });
-        } else {
+        if (!pt || !rxLen || !ryLen || rxLen.value <= 0 || ryLen.value <= 0 || !Number.isFinite(angle)) {
           warnings.push(`Line ${lineIdx + 1}: invalid ellipse arguments`);
+          continue;
+        }
+        if (!isSky || (rxLen.unit === 'px' && ryLen.unit === 'px')) {
+          regions.push({
+            kind: 'ellipse',
+            cx: pt.x,
+            cy: pt.y,
+            rx: rxLen.value,
+            ry: ryLen.value,
+            angle_deg: angle,
+            label,
+            color,
+          });
+        } else {
+          const jac = computeLocalSkyJacobian(wcs!, pt.x, pt.y);
+          const inv = jac ? invert2x2(jac) : null;
+          if (!jac || !inv) {
+            warnings.push(`Line ${lineIdx + 1}: singular WCS for ellipse`);
+            continue;
+          }
+          const localArcsecPerPx = Math.sqrt(Math.abs(jac[0] * jac[3] - jac[1] * jac[2]));
+          const rxArcsec = rxLen.unit === 'arcsec' ? rxLen.value : rxLen.value * localArcsecPerPx;
+          const ryArcsec = ryLen.unit === 'arcsec' ? ryLen.value : ryLen.value * localArcsecPerPx;
+          const t = transformEllipse2x2(inv, rxArcsec, ryArcsec, angle);
+          regions.push({
+            kind: 'ellipse',
+            cx: pt.x,
+            cy: pt.y,
+            rx: t.rx,
+            ry: t.ry,
+            angle_deg: t.angleDeg,
+            label,
+            color,
+          });
         }
       } else if (shape === 'polygon' && args.length >= 6 && args.length % 2 === 0) {
         const verts: Array<[number, number]> = [];
@@ -889,7 +1152,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
 /**
  * Serialize 0-based pixel-center `Ds9Region[]` into a standards-compliant SAOImage DS9 v4.1 `.reg` string.
  * When `frame` is `fk5` or `icrs` and `wcs` is provided, coordinates are emitted in sexagesimal
- * RA/Dec and angular sizes in arcseconds (`"`).
+ * RA/Dec and angular sizes in arcseconds (`"`), transformed through the full local WCS Jacobian.
  */
 export function exportDs9Regions(
   regions: ReadonlyArray<Ds9Region>,
@@ -899,7 +1162,6 @@ export function exportDs9Regions(
     (opts.frame === 'fk5' || opts.frame === 'icrs') && opts.wcs ? opts.frame : 'image';
   const isSky = frame === 'fk5' || frame === 'icrs';
   const wcs = opts.wcs;
-  const arcsecPerPx = wcs ? wcsPixelScaleArcsec(wcs) : 1;
   const defaultColor = opts.color ?? 'green';
 
   const lines: string[] = [
@@ -917,10 +1179,7 @@ export function exportDs9Regions(
     return `${formatRaSexagesimal(sky.raDeg, 3)},${formatDecSexagesimal(sky.decDeg, 2)}`;
   };
 
-  const fmtLen = (px: number): string => {
-    if (!isSky) return px.toFixed(4);
-    return `${(px * arcsecPerPx).toFixed(3)}"`;
-  };
+  const fmtArcsec = (val: number): string => `${val.toFixed(3)}"`;
 
   const fmtMeta = (reg: Ds9Region, extra?: string): string => {
     const parts: string[] = [];
@@ -933,24 +1192,86 @@ export function exportDs9Regions(
   for (const reg of regions) {
     if (reg.kind === 'circle') {
       const pt = fmtPoint(reg.cx, reg.cy);
-      if (pt) lines.push(`circle(${pt},${fmtLen(reg.r)})${fmtMeta(reg)}`);
+      if (!pt) continue;
+      if (!isSky || !wcs) {
+        lines.push(`circle(${pt},${reg.r.toFixed(4)})${fmtMeta(reg)}`);
+      } else {
+        const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
+        if (!jac) continue;
+        const t = transformEllipse2x2(jac, reg.r, reg.r, 0);
+        if (t.isCircular) {
+          lines.push(`circle(${pt},${fmtArcsec(0.5 * (t.rx + t.ry))})${fmtMeta(reg)}`);
+        } else {
+          lines.push(
+            `ellipse(${pt},${fmtArcsec(t.rx)},${fmtArcsec(t.ry)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
+          );
+        }
+      }
     } else if (reg.kind === 'annulus') {
       const pt = fmtPoint(reg.cx, reg.cy);
-      if (pt) {
-        lines.push(`annulus(${pt},${fmtLen(reg.r_inner)},${fmtLen(reg.r_outer)})${fmtMeta(reg)}`);
+      if (!pt) continue;
+      if (!isSky || !wcs) {
+        lines.push(`annulus(${pt},${reg.r_inner.toFixed(4)},${reg.r_outer.toFixed(4)})${fmtMeta(reg)}`);
+      } else {
+        const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
+        if (!jac) continue;
+        const localArcsecPerPx = Math.sqrt(Math.abs(jac[0] * jac[3] - jac[1] * jac[2]));
+        lines.push(
+          `annulus(${pt},${fmtArcsec(reg.r_inner * localArcsecPerPx)},${fmtArcsec(reg.r_outer * localArcsecPerPx)})${fmtMeta(reg)}`,
+        );
       }
     } else if (reg.kind === 'box') {
       const pt = fmtPoint(reg.cx, reg.cy);
-      if (pt) {
+      if (!pt) continue;
+      if (!isSky || !wcs) {
         lines.push(
-          `box(${pt},${fmtLen(reg.width)},${fmtLen(reg.height)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
+          `box(${pt},${reg.width.toFixed(4)},${reg.height.toFixed(4)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
         );
+      } else {
+        const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
+        if (!jac) continue;
+        const t = transformBox2x2(jac, reg.width, reg.height, reg.angle_deg);
+        if (t.isBox) {
+          lines.push(
+            `box(${pt},${fmtArcsec(t.width)},${fmtArcsec(t.height)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
+          );
+        } else {
+          const theta = reg.angle_deg * DEG2RAD;
+          const c = Math.cos(theta);
+          const s = Math.sin(theta);
+          const ux = 0.5 * reg.width * c;
+          const uy = 0.5 * reg.width * s;
+          const vx = -0.5 * reg.height * s;
+          const vy = 0.5 * reg.height * c;
+          const corners: Array<[number, number]> = [
+            [reg.cx - ux - vx, reg.cy - uy - vy],
+            [reg.cx + ux - vx, reg.cy + uy - vy],
+            [reg.cx + ux + vx, reg.cy + uy + vy],
+            [reg.cx - ux + vx, reg.cy - uy + vy],
+          ];
+          const pts: string[] = [];
+          for (const [cx, cy] of corners) {
+            const p = fmtPoint(cx, cy);
+            if (p) pts.push(p);
+          }
+          if (pts.length === 4) {
+            lines.push(`polygon(${pts.join(',')})${fmtMeta(reg)}`);
+          }
+        }
       }
     } else if (reg.kind === 'ellipse') {
       const pt = fmtPoint(reg.cx, reg.cy);
-      if (pt) {
+      if (!pt) continue;
+      if (!isSky || !wcs) {
         lines.push(
-          `ellipse(${pt},${fmtLen(reg.rx)},${fmtLen(reg.ry)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
+          `ellipse(${pt},${reg.rx.toFixed(4)},${reg.ry.toFixed(4)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
+        );
+      } else {
+        const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
+        if (!jac) continue;
+        const t = transformEllipse2x2(jac, reg.rx, reg.ry, reg.angle_deg);
+        lines.push(
+          `ellipse(${pt},${fmtArcsec(t.rx)},${fmtArcsec(t.ry)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
         );
       }
     } else if (reg.kind === 'polygon' && reg.vertices.length >= 3) {

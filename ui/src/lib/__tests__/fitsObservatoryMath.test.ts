@@ -257,6 +257,140 @@ describe('fitsObservatoryMath: DS9 .reg Import & Export', () => {
     assert.equal(e.kind, 'ellipse');
     assert.ok(Math.abs(e.rx - 14.0) < 0.05 && Math.abs(e.ry - 7.5) < 0.05);
   });
+
+  it('processes inline coordinate-frame prefixes inside semicolon-separated statements', () => {
+    const wcs = buildTangentWcs({
+      width: 128,
+      height: 128,
+      raDeg: 187.70593,
+      decDeg: 12.39112,
+      halfExtentArcsec: 64, // 1 arcsec/px
+    });
+    const centerSky = pixelToSky(wcs, 63.5, 63.5)!;
+    const p1 = pixelToSky(wcs, 50, 50)!;
+    const p2 = pixelToSky(wcs, 70, 50)!;
+    const p3 = pixelToSky(wcs, 60, 75)!;
+
+    const regText = [
+      `fk5;circle(${formatRaSexagesimal(centerSky.raDeg, 3)},${formatDecSexagesimal(centerSky.decDeg, 2)},10") # text={InlineCircle}`,
+      `icrs;polygon(${formatRaSexagesimal(p1.raDeg, 3)},${formatDecSexagesimal(p1.decDeg, 2)},${formatRaSexagesimal(p2.raDeg, 3)},${formatDecSexagesimal(p2.decDeg, 2)},${formatRaSexagesimal(p3.raDeg, 3)},${formatDecSexagesimal(p3.decDeg, 2)})`,
+      `image;box(31,41,12,8,15)`,
+    ].join('\n');
+
+    const parsed = parseDs9Regions(regText, wcs);
+    assert.equal(parsed.warnings.length, 0, `unexpected warnings: ${parsed.warnings.join('; ')}`);
+    assert.equal(parsed.regions.length, 3);
+    assert.equal(parsed.frame, 'image');
+
+    const [circ, poly, box] = parsed.regions;
+    assert.equal(circ.kind, 'circle');
+    assert.ok(Math.abs(circ.cx - 63.5) < 0.05 && Math.abs(circ.cy - 63.5) < 0.05);
+    assert.ok(Math.abs(circ.r - 10.0) < 0.05);
+    assert.equal(circ.label, 'InlineCircle');
+
+    assert.equal(poly.kind, 'polygon');
+    assert.equal(poly.vertices.length, 3);
+    assert.ok(Math.abs(poly.vertices[0][0] - 50) < 0.05 && Math.abs(poly.vertices[0][1] - 50) < 0.05);
+    assert.ok(Math.abs(poly.vertices[1][0] - 70) < 0.05 && Math.abs(poly.vertices[1][1] - 50) < 0.05);
+    assert.ok(Math.abs(poly.vertices[2][0] - 60) < 0.05 && Math.abs(poly.vertices[2][1] - 75) < 0.05);
+
+    assert.equal(box.kind, 'box');
+    assert.ok(Math.abs(box.cx - 30) < 1e-6 && Math.abs(box.cy - 40) < 1e-6);
+    assert.ok(Math.abs(box.width - 12) < 1e-6 && Math.abs(box.height - 8) < 1e-6);
+  });
+
+  it('transforms sky-region dimensions through the full CD matrix for non-square and sheared WCS', () => {
+    // Non-square WCS: 1 arcsec/px along X, 2 arcsec/px along Y
+    const nonSquareWcs: WcsParams = {
+      projection: 'TAN',
+      crpix1: 64.5,
+      crpix2: 64.5,
+      crval1: 187.70593,
+      crval2: 12.39112,
+      cd1_1: -1 / 3600,
+      cd1_2: 0,
+      cd2_1: 0,
+      cd2_2: 2 / 3600,
+    };
+
+    // 1. Sky circle of radius 10" must become a pixel ellipse (rx=10 px, ry=5 px, angle=0)
+    const skyCircText = `fk5;circle(${formatRaSexagesimal(187.70593, 3)},${formatDecSexagesimal(12.39112, 2)},10")`;
+    const parsedCirc = parseDs9Regions(skyCircText, nonSquareWcs);
+    assert.equal(parsedCirc.warnings.length, 0);
+    assert.equal(parsedCirc.regions.length, 1);
+    const pxEll = parsedCirc.regions[0];
+    assert.equal(pxEll.kind, 'ellipse', 'sky circle under non-square CD must import as pixel ellipse');
+    assert.ok(Math.abs(pxEll.rx - 10.0) < 0.05, `expected rx ~ 10, got ${pxEll.rx}`);
+    assert.ok(Math.abs(pxEll.ry - 5.0) < 0.05, `expected ry ~ 5, got ${pxEll.ry}`);
+    assert.ok(Math.abs(pxEll.angle_deg) < 0.5 || Math.abs(pxEll.angle_deg - 180) < 0.5);
+
+    // 2. Exporting a pixel circle (r=10 px) under non-square CD must emit a sky ellipse (20", 10", 90 deg)
+    const exportedCirc = exportDs9Regions(
+      [{ kind: 'circle', cx: 63.5, cy: 63.5, r: 10 }],
+      { frame: 'fk5', wcs: nonSquareWcs },
+    );
+    assert.ok(exportedCirc.includes('ellipse('), `expected sky ellipse export, got:\n${exportedCirc}`);
+    assert.ok(exportedCirc.includes('20.000",10.000",90.00'), `unexpected exported dims:\n${exportedCirc}`);
+    const reimported = parseDs9Regions(exportedCirc, nonSquareWcs);
+    assert.equal(reimported.warnings.length, 0);
+    assert.equal(reimported.regions.length, 1);
+    const r0 = reimported.regions[0];
+    assert.equal(r0.kind, 'ellipse');
+    assert.ok(Math.abs(r0.rx - 10.0) < 0.05 && Math.abs(r0.ry - 10.0) < 0.05);
+
+    // 3. Axis-aligned sky box (10" x 20") under non-square CD must import as 10 px x 10 px box
+    const skyBoxText = `fk5;box(${formatRaSexagesimal(187.70593, 3)},${formatDecSexagesimal(12.39112, 2)},10",20",0)`;
+    const parsedBox = parseDs9Regions(skyBoxText, nonSquareWcs);
+    assert.equal(parsedBox.warnings.length, 0);
+    const pxBox = parsedBox.regions[0];
+    assert.equal(pxBox.kind, 'box');
+    assert.ok(Math.abs(pxBox.width - 10.0) < 0.05, `expected width ~ 10, got ${pxBox.width}`);
+    assert.ok(Math.abs(pxBox.height - 10.0) < 0.05, `expected height ~ 10, got ${pxBox.height}`);
+
+    // 4. Sheared CD matrix: imported sky circle perimeter must map back to exact 10" radius on sky
+    const shearedWcs: WcsParams = {
+      projection: 'TAN',
+      crpix1: 64.5,
+      crpix2: 64.5,
+      crval1: 187.70593,
+      crval2: 12.39112,
+      cd1_1: -1 / 3600,
+      cd1_2: 0.5 / 3600,
+      cd2_1: 0,
+      cd2_2: 1 / 3600,
+    };
+    const shearedParsed = parseDs9Regions(skyCircText, shearedWcs);
+    assert.equal(shearedParsed.warnings.length, 0);
+    const sEll = shearedParsed.regions[0];
+    assert.equal(sEll.kind, 'ellipse');
+    const centerSky = pixelToSky(shearedWcs, sEll.cx, sEll.cy)!;
+    const cosDec = Math.cos((centerSky.decDeg * Math.PI) / 180);
+    const phi = (sEll.angle_deg * Math.PI) / 180;
+    for (let deg = 0; deg < 360; deg += 30) {
+      const t = (deg * Math.PI) / 180;
+      const dx = sEll.rx * Math.cos(t) * Math.cos(phi) - sEll.ry * Math.sin(t) * Math.sin(phi);
+      const dy = sEll.rx * Math.cos(t) * Math.sin(phi) + sEll.ry * Math.sin(t) * Math.cos(phi);
+      const skyPt = pixelToSky(shearedWcs, sEll.cx + dx, sEll.cy + dy)!;
+      const dRaArcsec = (skyPt.raDeg - centerSky.raDeg) * cosDec * 3600;
+      const dDecArcsec = (skyPt.decDeg - centerSky.decDeg) * 3600;
+      const distArcsec = Math.hypot(dRaArcsec, dDecArcsec);
+      assert.ok(
+        Math.abs(distArcsec - 10.0) < 0.05,
+        `sheared ellipse perimeter at ${deg} deg mapped to ${distArcsec.toFixed(4)}" instead of 10"`,
+      );
+    }
+
+    // 5. Sheared CD matrix: pixel box exported to sky becomes 4-vertex polygon preserving exact corners
+    const shearedBoxExport = exportDs9Regions(
+      [{ kind: 'box', cx: 63.5, cy: 63.5, width: 10, height: 10, angle_deg: 0 }],
+      { frame: 'fk5', wcs: shearedWcs },
+    );
+    assert.ok(shearedBoxExport.includes('polygon('), `expected polygon for sheared box export:\n${shearedBoxExport}`);
+    const shearedBoxImport = parseDs9Regions(shearedBoxExport, shearedWcs);
+    assert.equal(shearedBoxImport.warnings.length, 0);
+    assert.equal(shearedBoxImport.regions[0].kind, 'polygon');
+    assert.equal(shearedBoxImport.regions[0].vertices.length, 4);
+  });
 });
 
 describe('fitsObservatoryMath: Circular & Annular Aperture Photometry', () => {

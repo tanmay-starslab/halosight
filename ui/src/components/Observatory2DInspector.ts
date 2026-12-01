@@ -769,6 +769,8 @@ export class Observatory2DInspector {
   private bias = 0.5;
   private showWcsGrid = false;
   private wcsProjection: WcsProjection = 'TAN';
+  private wcsProjectionOverride: WcsProjection | null = null;
+  private lastExplicitWcs: WcsParams | null = null;
   private ds9CoordFrame: Ds9CoordFrame = 'image';
   private showContours = false;
   private contourMode: ContourAutoMode = 'sigma';
@@ -828,6 +830,11 @@ export class Observatory2DInspector {
   constructor(opts: Observatory2DInspectorOptions) {
     this.opts = opts;
     this.stretch = opts.initialStretch ?? 'asinh';
+    const initialWcs = opts.getActiveMap()?.wcs;
+    if (initialWcs) {
+      this.wcsProjection = initialWcs.projection;
+      this.lastExplicitWcs = initialWcs;
+    }
     ensureInspectorStyles();
 
     this.toolbarEl = this.buildToolbar();
@@ -955,11 +962,14 @@ export class Observatory2DInspector {
   }
 
   getWcsProjection(): WcsProjection {
-    return this.wcsProjection;
+    if (this.wcsProjectionOverride) return this.wcsProjectionOverride;
+    const activeWcs = this.opts.getActiveMap()?.wcs;
+    return activeWcs ? activeWcs.projection : this.wcsProjection;
   }
 
   setWcsProjection(proj: WcsProjection): void {
     this.wcsProjection = proj;
+    this.wcsProjectionOverride = proj;
     if (this.wcsProjSelectEl) this.wcsProjSelectEl.value = proj;
     this.redrawProfiler();
     this.opts.onRedraw();
@@ -971,7 +981,8 @@ export class Observatory2DInspector {
 
   resolveMapWcs(map: Map2DDescriptor): WcsParams {
     if (map.wcs) {
-      return { ...map.wcs, projection: this.wcsProjection };
+      const projection = this.wcsProjectionOverride ?? map.wcs.projection;
+      return { ...map.wcs, projection };
     }
     const halfKpc = Math.max(1e-3, map.halfExtentKpc);
     const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
@@ -982,8 +993,18 @@ export class Observatory2DInspector {
       raDeg: map.raDeg ?? 187.70593,
       decDeg: map.decDeg ?? 12.39112,
       halfExtentArcsec: halfArcsec,
-      projection: this.wcsProjection,
+      projection: this.wcsProjectionOverride ?? this.wcsProjection,
     });
+  }
+
+  private clearRegionStats(metaText?: string): void {
+    this.statsReqSeq++;
+    this.statsAbort?.abort();
+    this.statsAbort = null;
+    this.lastStats = null;
+    if (metaText !== undefined && this.statsMetaEl) {
+      this.statsMetaEl.textContent = metaText;
+    }
   }
 
   private computeActivePhotometry(map: Map2DDescriptor | null, region: Region2D | null): AperturePhotometryResult | null {
@@ -1048,6 +1069,11 @@ export class Observatory2DInspector {
     this.regions.push(region);
     this.activeRegionIdx = this.regions.length - 1;
     this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), region);
+    if (region.kind === 'ellipse') {
+      this.clearRegionStats('ELLIPSE | Region stats unavailable');
+    } else {
+      this.clearRegionStats();
+    }
     this.renderStatsPanel();
     this.opts.onRedraw();
     if (region.kind !== 'ellipse') {
@@ -1063,7 +1089,7 @@ export class Observatory2DInspector {
     this.activeRegionIdx = -1;
     this.draftRegion = null;
     this.polyDraftVerts = [];
-    this.lastStats = null;
+    this.clearRegionStats('Select Circle / Box / Annulus / Poly');
     this.lastPhotometry = null;
     this.lastPv = null;
     this.pvPanelEl.classList.remove('visible');
@@ -1074,13 +1100,27 @@ export class Observatory2DInspector {
 
   /** Notify inspector when the underlying map changes (e.g., new band/source/slab). */
   onMapDataUpdated(): void {
+    const activeMap = this.opts.getActiveMap();
+    if (activeMap?.wcs && activeMap.wcs !== this.lastExplicitWcs) {
+      this.lastExplicitWcs = activeMap.wcs;
+      this.wcsProjectionOverride = null;
+      this.wcsProjection = activeMap.wcs.projection;
+      if (this.wcsProjSelectEl) this.wcsProjSelectEl.value = this.wcsProjection;
+    } else if (!activeMap?.wcs) {
+      this.lastExplicitWcs = null;
+    }
     this.redrawProfiler();
     if (this.showContours) {
       void this.fetchContours();
     }
     if (this.activeRegionIdx >= 0 && this.regions[this.activeRegionIdx]) {
       const active = this.regions[this.activeRegionIdx];
-      this.lastPhotometry = this.computeActivePhotometry(this.opts.getActiveMap(), active);
+      this.lastPhotometry = this.computeActivePhotometry(activeMap, active);
+      if (active.kind === 'ellipse') {
+        this.clearRegionStats('ELLIPSE | Region stats unavailable');
+      } else {
+        this.clearRegionStats();
+      }
       this.renderStatsPanel();
       if (active.kind !== 'ellipse') {
         void this.fetchRegionStats(active);
@@ -1089,6 +1129,7 @@ export class Observatory2DInspector {
         void this.fetchPvSlice(active);
       }
     } else {
+      this.clearRegionStats('Select Circle / Box / Annulus / Poly');
       this.lastPhotometry = null;
       this.renderStatsPanel();
     }
@@ -2135,6 +2176,7 @@ export class Observatory2DInspector {
     this.wcsBtnEl.classList.toggle('active', this.showWcsGrid);
     this.wcsBtnEl.setAttribute('aria-pressed', String(this.showWcsGrid));
     this.wcsProjSelectEl.style.display = this.showWcsGrid ? '' : 'none';
+    this.wcsProjSelectEl.value = this.getWcsProjection();
     this.contoursBtnEl.classList.toggle('active', this.showContours);
     this.contoursBtnEl.setAttribute('aria-pressed', String(this.showContours));
     this.contourModeSelectEl.style.display = this.showContours ? '' : 'none';
@@ -2825,6 +2867,11 @@ export class Observatory2DInspector {
     this.activeRegionIdx = imported.length - 1;
     const active = this.regions[this.activeRegionIdx];
     this.lastPhotometry = this.computeActivePhotometry(map, active);
+    if (active && active.kind === 'ellipse') {
+      this.clearRegionStats('ELLIPSE | Region stats unavailable');
+    } else {
+      this.clearRegionStats();
+    }
     this.renderStatsPanel();
     this.closeDs9Dialog();
     this.opts.onRedraw();
