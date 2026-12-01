@@ -1479,17 +1479,19 @@ export class LabsHubModal {
     });
 
     this.searchInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        const firstCard = this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card');
-        if (firstCard) {
+      if (e.key === 'Enter' || e.key === 'ArrowDown') {
+        const firstTarget =
+          (!this.toolkitsOnly
+            ? this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card')
+            : null) ??
+          this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]');
+        if (firstTarget) {
           e.preventDefault();
-          firstCard.click();
-        }
-      } else if (e.key === 'ArrowDown') {
-        const firstCard = this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card');
-        if (firstCard) {
-          e.preventDefault();
-          firstCard.focus();
+          if (e.key === 'Enter') {
+            firstTarget.click();
+          } else {
+            firstTarget.focus();
+          }
         }
       }
     });

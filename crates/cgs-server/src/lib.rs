@@ -2038,8 +2038,16 @@ pub async fn cigale_toolkit_run_handler(
         req.num_points = n;
     }
 
-    let result = run_cigale_sed(&req);
-    (axum::http::StatusCode::OK, axum::Json(result)).into_response()
+    match tokio::task::spawn_blocking(move || run_cigale_sed(&req)).await {
+        Ok(result) => (axum::http::StatusCode::OK, axum::Json(result)).into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("CIGALE solver task failed: {join_err}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// Dual-engine status payload for the CIGALE toolkit (native Rust + optional local `pcigale` CLI).
@@ -2144,19 +2152,36 @@ mod tests;
 /// and generate `halosight.ski`, `radmc3d.inp`, `run_radmc3d.py`, and BibTeX exports.
 async fn skirt_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::skirt_toolkit::SkirtToolkitRequest>,
-) -> axum::Json<cgs_core::skirt_toolkit::SkirtToolkitResponse> {
-    let resp = tokio::task::spawn_blocking(move || cgs_core::skirt_toolkit::run_skirt_toolkit(&req))
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    match tokio::task::spawn_blocking(move || cgs_core::skirt_toolkit::run_skirt_toolkit(&req))
         .await
-        .expect("skirt toolkit worker panicked");
-    axum::Json(resp)
+    {
+        Ok(resp) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("SKIRT toolkit worker failed: {join_err}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// `GET /api/toolkits/skirt/engines` — Report Dual-Engine availability for native Rust preview
 /// and optional local `skirt` / `radmc3d` binaries on `PATH`.
-async fn skirt_toolkit_engines_handler(
-) -> axum::Json<cgs_core::skirt_toolkit::SkirtExternalEngineStatus> {
-    let status = tokio::task::spawn_blocking(cgs_core::skirt_toolkit::detect_local_rt_engines)
-        .await
-        .expect("skirt engine probe panicked");
-    axum::Json(status)
+async fn skirt_toolkit_engines_handler() -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    match tokio::task::spawn_blocking(cgs_core::skirt_toolkit::detect_local_rt_engines).await {
+        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("SKIRT engine probe failed: {join_err}")
+            })),
+        )
+            .into_response(),
+    }
 }

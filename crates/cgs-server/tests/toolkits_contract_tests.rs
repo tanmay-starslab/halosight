@@ -2,7 +2,7 @@
 //! (`Closes #683`).
 //!
 //! Boots the real Axum `Router` via `cgs_server::build_router(AppState)` in-process and exercises
-//! ALL 26 merged Dual-Engine toolkit API route pairs (`/status` | `/bridge` | `/engines` and `/run`)
+//! ALL 30 merged Dual-Engine toolkit API route pairs (`/status` | `/bridge` | `/engines` and `/run`)
 //! via `tower::ServiceExt::oneshot`, verifying:
 //! 1. Discovery endpoints return HTTP 200 JSON and NEVER leak raw host filesystem paths
 //!    (`/home/`, `/Users/`, `/usr/bin/`, `C:\`, `sys.executable`).
@@ -39,7 +39,7 @@ fn empty_object() -> Value {
     json!({})
 }
 
-/// All 26 merged Dual-Engine toolkits mounted under `/api/toolkits/*`.
+/// All 30 merged Dual-Engine toolkits mounted under `/api/toolkits/*`.
 fn all_toolkits() -> Vec<ToolkitContractSpec> {
     vec![
         ToolkitContractSpec {
@@ -58,6 +58,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "bagpipes",
             discovery_route: "/api/toolkits/bagpipes/status",
             run_route: "/api/toolkits/bagpipes/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "camb-class",
+            discovery_route: "/api/toolkits/camb-class/status",
+            run_route: "/api/toolkits/camb-class/run",
             default_payload: empty_object,
         },
         ToolkitContractSpec {
@@ -91,6 +97,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "enzo-grackle",
+            discovery_route: "/api/toolkits/enzo-grackle/status",
+            run_route: "/api/toolkits/enzo-grackle/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "galfit",
             discovery_route: "/api/toolkits/galfit/status",
             run_route: "/api/toolkits/galfit/run",
@@ -112,6 +124,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "halotools",
             discovery_route: "/api/toolkits/halotools/status",
             run_route: "/api/toolkits/halotools/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "lenstronomy",
+            discovery_route: "/api/toolkits/lenstronomy/status",
+            run_route: "/api/toolkits/lenstronomy/run",
             default_payload: empty_object,
         },
         ToolkitContractSpec {
@@ -155,6 +173,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             discovery_route: "/api/toolkits/radex/status",
             run_route: "/api/toolkits/radex/run",
             default_payload: || json!({ "preset": "starburst_ulirg" }),
+        },
+        ToolkitContractSpec {
+            name: "ramses",
+            discovery_route: "/api/toolkits/ramses/status",
+            run_route: "/api/toolkits/ramses/run",
+            default_payload: empty_object,
         },
         ToolkitContractSpec {
             name: "rebound",
@@ -354,7 +378,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 26, "expected all 26 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 30, "expected all 30 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(
