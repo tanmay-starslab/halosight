@@ -179,6 +179,11 @@ mod tests {
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["native_available"], true);
+        assert!(status_val["python_available"].is_boolean());
+        assert!(
+            status_val.get("python_executable").is_none(),
+            "status endpoint must not expose raw host python executable paths"
+        );
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()

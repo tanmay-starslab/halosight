@@ -102,7 +102,7 @@ interface TangosTrackPoint {
 interface PynbodyBridgeStatus {
   native_engine: string;
   native_available: boolean;
-  python_executable: string | null;
+  python_available: boolean;
   pynbody_available: boolean;
   pynbody_version: string | null;
   tangos_available: boolean;
@@ -158,6 +158,89 @@ export const DEFAULT_PYNBODY_PARAMS: PynbodyToolkitParams = {
   n_tree_steps: 20,
   major_merger_z: 1.4,
 };
+
+export const PYNBODY_PRESET_PARAMS: Readonly<Record<string, PynbodyToolkitParams>> = {
+  nihao_mw: DEFAULT_PYNBODY_PARAMS,
+  romulus25_etg: {
+    target_name: 'Romulus25 Halo 12 Massive ETG',
+    sim_format: 'tipsy',
+    snapshot_path: 'romulus25/cosmo25p.768sg1bwK1BHe75.008192',
+    halo_id: 12,
+    alignment: 'principal_axes',
+    align_radius_kpc: 15.0,
+    log_m200_msun: 12.93,
+    concentration: 7.2,
+    log_mstar_msun: 11.25,
+    bulge_fraction: 0.78,
+    disk_scale_kpc: 4.8,
+    bulge_scale_kpc: 2.6,
+    gas_fraction: 0.03,
+    sigma_gas_kms: 48.0,
+    spin_lambda: 0.015,
+    redshift: 0.05,
+    n_radial_bins: 40,
+    r_max_kpc: 60.0,
+    tangos_db_name: 'romulus25.db',
+    n_tree_steps: 22,
+    major_merger_z: 0.65,
+  },
+  fire2_dwarf: {
+    target_name: 'FIRE-2 m10q Isolated Dwarf',
+    sim_format: 'gadget',
+    snapshot_path: 'fire2/m10q_res250/output/snapshot_600.hdf5',
+    halo_id: 1,
+    alignment: 'face_on',
+    align_radius_kpc: 4.0,
+    log_m200_msun: 10.54,
+    concentration: 13.5,
+    log_mstar_msun: 8.45,
+    bulge_fraction: 0.18,
+    disk_scale_kpc: 1.4,
+    bulge_scale_kpc: 0.45,
+    gas_fraction: 0.48,
+    sigma_gas_kms: 11.0,
+    spin_lambda: 0.055,
+    redshift: 0.0,
+    n_radial_bins: 36,
+    r_max_kpc: 16.0,
+    tangos_db_name: 'fire2_m10q.db',
+    n_tree_steps: 18,
+    major_merger_z: null,
+  },
+  tng50_highz_disk: {
+    target_name: 'TNG50 Subhalo 104210 z=2 Disk',
+    sim_format: 'arepo',
+    snapshot_path: 'tng50/snapdir_033/snap_033.0.hdf5',
+    halo_id: 104210,
+    alignment: 'edge_on',
+    align_radius_kpc: 6.0,
+    log_m200_msun: 11.78,
+    concentration: 5.5,
+    log_mstar_msun: 10.4,
+    bulge_fraction: 0.34,
+    disk_scale_kpc: 2.1,
+    bulge_scale_kpc: 0.7,
+    gas_fraction: 0.38,
+    sigma_gas_kms: 42.0,
+    spin_lambda: 0.048,
+    redshift: 2.0,
+    n_radial_bins: 40,
+    r_max_kpc: 24.0,
+    tangos_db_name: 'tng50_subhalos.db',
+    n_tree_steps: 16,
+    major_merger_z: 2.6,
+  },
+};
+
+export function resolvePynbodyPresetParams(
+  presetId: string,
+  serverPresets?: ReadonlyArray<{ id: string; params: PynbodyToolkitParams }>,
+): PynbodyToolkitParams | null {
+  const fromServer = serverPresets?.find((p) => p.id === presetId);
+  if (fromServer) return { ...fromServer.params };
+  const fromBuiltIn = PYNBODY_PRESET_PARAMS[presetId];
+  return fromBuiltIn ? { ...fromBuiltIn } : null;
+}
 
 export function formatFinite(n: number | null | undefined, digits = 2, fallback = 'N/A'): string {
   if (typeof n !== 'number' || !Number.isFinite(n)) return fallback;
@@ -508,6 +591,7 @@ export class PynbodyToolkitModal {
   private activeTab: ActiveTab = 'profiles';
   private params: PynbodyToolkitParams = { ...DEFAULT_PYNBODY_PARAMS };
   private activePresetId = 'nihao_mw';
+  private pendingPresetId: string | null = null;
   private lastResponse: PynbodyToolkitResponse | null = null;
   private bridgeStatus: PynbodyBridgeStatus | null = null;
   private abortCtrl: AbortController | null = null;
@@ -535,7 +619,17 @@ export class PynbodyToolkitModal {
     uisfx.play('popover-open');
 
     if (options?.presetId) {
-      this.activePresetId = options.presetId;
+      const resolved = resolvePynbodyPresetParams(options.presetId, this.lastResponse?.presets);
+      if (resolved) {
+        this.activePresetId = options.presetId;
+        this.params = resolved;
+        this.pendingPresetId = null;
+        this.syncControlsFromParams();
+      } else {
+        this.pendingPresetId = options.presetId;
+      }
+    } else {
+      this.pendingPresetId = null;
     }
     void this.fetchBridgeStatus();
     void this.runModel();
@@ -544,6 +638,7 @@ export class PynbodyToolkitModal {
   public close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.pendingPresetId = null;
     if (this.fetchTimer !== null) {
       clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -821,11 +916,12 @@ export class PynbodyToolkitModal {
     backdrop.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.preset;
-        if (!id || !this.lastResponse) return;
-        const found = this.lastResponse.presets.find((p) => p.id === id);
-        if (!found) return;
+        if (!id) return;
+        const resolved = resolvePynbodyPresetParams(id, this.lastResponse?.presets);
+        if (!resolved) return;
+        this.pendingPresetId = null;
         this.activePresetId = id;
-        this.params = { ...found.params };
+        this.params = resolved;
         this.syncControlsFromParams();
         this.scheduleRun();
       });
@@ -985,6 +1081,18 @@ export class PynbodyToolkitModal {
       if (!this.isOpen || gen !== this.requestGen) return;
 
       this.lastResponse = data;
+      if (this.pendingPresetId) {
+        const requestedId = this.pendingPresetId;
+        this.pendingPresetId = null;
+        const resolved = resolvePynbodyPresetParams(requestedId, data.presets);
+        if (resolved) {
+          this.activePresetId = requestedId;
+          this.params = resolved;
+          this.syncControlsFromParams();
+          void this.runModel();
+          return;
+        }
+      }
       this.renderResponse(data);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || !this.isOpen || gen !== this.requestGen) return;

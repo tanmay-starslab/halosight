@@ -133,7 +133,7 @@ impl AlignmentMode {
         match self {
             Self::FaceOn => "pynbody.analysis.angmom.faceon",
             Self::EdgeOn => "pynbody.analysis.angmom.sideon",
-            Self::PrincipalAxes => "pynbody.analysis.angmom.faceon",
+            Self::PrincipalAxes => "pynbody.analysis.halo.center + principal_axes_rotate",
         }
     }
 }
@@ -331,7 +331,7 @@ pub struct TangosTrackPoint {
 pub struct PynbodyBridgeStatus {
     pub native_engine: String,
     pub native_available: bool,
-    pub python_executable: Option<String>,
+    pub python_available: bool,
     pub pynbody_available: bool,
     pub pynbody_version: Option<String>,
     pub tangos_available: bool,
@@ -953,10 +953,26 @@ fn build_python_script(
     safe_target: &str,
     r200_kpc: f64,
 ) -> String {
-    let align_fn = req.alignment.pynbody_call();
     let r_max = finite_clamp(req.r_max_kpc, 5.0, 300.0, 35.0);
     let n_bins = req.n_radial_bins.clamp(16, 80);
     let align_r = finite_clamp(req.align_radius_kpc, 1.0, 50.0, 10.0);
+    let align_import = match req.alignment {
+        AlignmentMode::FaceOn | AlignmentMode::EdgeOn => {
+            "import pynbody.analysis.angmom as angmom"
+        }
+        AlignmentMode::PrincipalAxes => "import pynbody.analysis.halo as halo_analysis",
+    };
+    let align_block = match req.alignment {
+        AlignmentMode::FaceOn => {
+            "    # Center on shrinking sphere and align angular momentum (Face-On (L || +z))\n    pynbody.analysis.angmom.faceon(h, cen_size=f\"{ALIGN_RADIUS_KPC} kpc\")"
+        }
+        AlignmentMode::EdgeOn => {
+            "    # Center on shrinking sphere and align angular momentum (Edge-On (L || +y))\n    pynbody.analysis.angmom.sideon(h, cen_size=f\"{ALIGN_RADIUS_KPC} kpc\")"
+        }
+        AlignmentMode::PrincipalAxes => {
+            "    # Center on shrinking sphere and align principal inertia axes (a -> x, b -> y, c -> z)\n    halo_analysis.center(h, mode=\"ssc\")\n    core = h.s[pynbody.filt.Sphere(f\"{ALIGN_RADIUS_KPC} kpc\")]\n    pos = np.asarray(core[\"pos\"].in_units(\"kpc\"), dtype=float)\n    mass = np.asarray(core[\"mass\"].in_units(\"Msol\"), dtype=float)\n    r2 = np.sum(pos ** 2, axis=1)\n    w = mass / np.maximum(r2, 1e-6)\n    shape_tensor = (pos.T * w) @ pos / max(float(np.sum(w)), 1e-30)\n    eigvals, eigvecs = np.linalg.eigh(shape_tensor)\n    order = np.argsort(eigvals)[::-1]\n    rot = eigvecs[:, order].T\n    if np.linalg.det(rot) < 0.0:\n        rot[2, :] *= -1.0\n    h.rotate(rot)"
+        }
+    };
     format!(
         r#"#!/usr/bin/env python3
 """
@@ -970,7 +986,7 @@ References:
 
 import numpy as np
 import pynbody
-import pynbody.analysis.angmom as angmom
+{align_import}
 import pynbody.analysis.decomp as decomp
 import pynbody.analysis.profile as profile
 
@@ -989,8 +1005,7 @@ def run_pynbody_analysis():
     halos = s.halos()
     h = halos[HALO_ID]
 
-    # Center on shrinking sphere and align angular momentum ({align_label})
-    {align_fn}(h, cen_size=f"{{ALIGN_RADIUS_KPC}} kpc")
+{align_block}
 
     # Radial profiles (NFW DM + stellar/gas disks + rotation curve)
     p_all = profile.Profile(h, ndim=3, type="log", rmin="0.3 kpc", rmax=f"{{R_MAX_KPC}} kpc", nbins=N_RADIAL_BINS)
@@ -1030,14 +1045,15 @@ if __name__ == "__main__":
         safe_target = safe_target,
         fmt_label = req.sim_format.label(),
         fmt_id = req.sim_format.short_id(),
+        align_import = align_import,
         snap_json = serde_json::to_string(safe_snap).unwrap_or_else(|_| "\"snapshot\"".to_string()),
-        halo_id = req.halo_id.clamp(1, 100_000),
+        halo_id = req.halo_id,
         align_r = align_r,
         r_max = r_max,
         n_bins = n_bins,
         db_json = serde_json::to_string(safe_db).unwrap_or_else(|_| "\"tangos.db\"".to_string()),
         align_label = req.alignment.label(),
-        align_fn = align_fn,
+        align_block = align_block,
         r200_kpc = r200_kpc,
     )
 }
@@ -1050,7 +1066,7 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let safe_db = validate_safe_path(&req.tangos_db_name, "tangos_db_name")?;
     let safe_target = sanitize_label(&req.target_name, "HaloSight Simulation Halo");
 
-    let halo_id = req.halo_id.clamp(1, 100_000);
+    let halo_id = req.halo_id;
     let align_radius_kpc = finite_clamp(req.align_radius_kpc, 1.0, 50.0, 10.0);
     let log_m200 = finite_clamp(req.log_m200_msun, 9.5, 15.0, 12.08);
     let concentration = finite_clamp(req.concentration, 2.0, 25.0, 10.5);
@@ -1146,20 +1162,25 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
         v_circ_arr.push(v_tot);
     }
 
-    // 3. Epicyclic frequency kappa, Toomre Q, and Kennicutt-Schmidt SFR surface density
-    let mut radial_profile = Vec::with_capacity(n_radial_bins);
+    // 3. Peak circular velocity V_max and its radius (computed before Toomre-Q loop)
     let mut v_max_kms = 0.0_f64;
     let mut r_vmax_kpc = radii[0];
+    for (&r, &vc_raw) in radii.iter().zip(v_circ_arr.iter()) {
+        let vc = vc_raw.max(1e-3);
+        if vc > v_max_kms {
+            v_max_kms = vc;
+            r_vmax_kpc = r;
+        }
+    }
+
+    // 4. Epicyclic frequency kappa, Toomre Q, and Kennicutt-Schmidt SFR surface density
+    let mut radial_profile = Vec::with_capacity(n_radial_bins);
     let mut min_toomre_q = f64::INFINITY;
     let mut sfr_total = 0.0_f64;
 
     for i in 0..n_radial_bins {
         let r = radii[i];
         let vc = v_circ_arr[i].max(1e-3);
-        if vc > v_max_kms {
-            v_max_kms = vc;
-            r_vmax_kpc = r;
-        }
 
         // Finite-difference logarithmic slope d(ln v_c) / d(ln r)
         let dlnv_dlnr = if i == 0 {
@@ -1315,7 +1336,7 @@ pub fn fallback_native_bridge_status() -> PynbodyBridgeStatus {
     PynbodyBridgeStatus {
         native_engine: "cgs-core::pynbody_toolkit (Rust)".to_string(),
         native_available: true,
-        python_executable: None,
+        python_available: false,
         pynbody_available: false,
         pynbody_version: None,
         tangos_available: false,
@@ -1327,7 +1348,8 @@ pub fn fallback_native_bridge_status() -> PynbodyBridgeStatus {
 
 #[derive(Debug, Deserialize)]
 struct PyBridgeProbeJson {
-    python: Option<String>,
+    #[serde(default)]
+    python_available: bool,
     pynbody: Option<String>,
     tangos: Option<String>,
 }
@@ -1335,8 +1357,8 @@ struct PyBridgeProbeJson {
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Read-only Python probe snippet (zero user-controlled interpolation).
-pub const PYNBODY_PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
+/// Read-only Python probe snippet (zero user-controlled interpolation, no host path leakage).
+pub const PYNBODY_PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
 def pkg_ver(name):
     if iu.find_spec(name) is None:
         return None
@@ -1344,7 +1366,7 @@ def pkg_ver(name):
         return md.version(name)
     except Exception:
         return "installed"
-print(json.dumps({"python": sys.executable, "pynbody": pkg_ver("pynbody"), "tangos": pkg_ver("tangos")}))"#;
+print(json.dumps({"python_available": True, "pynbody": pkg_ver("pynbody"), "tangos": pkg_ver("tangos")}))"#;
 
 static SYNC_BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, PynbodyBridgeStatus)>>> = OnceLock::new();
 
@@ -1356,7 +1378,7 @@ pub fn parse_bridge_probe_output(stdout: &[u8]) -> Option<PynbodyBridgeStatus> {
     Some(PynbodyBridgeStatus {
         native_engine: "cgs-core::pynbody_toolkit (Rust)".to_string(),
         native_available: true,
-        python_executable: parsed.python,
+        python_available: parsed.python_available,
         pynbody_available,
         pynbody_version: parsed.pynbody,
         tangos_available,
@@ -1632,18 +1654,29 @@ mod tests {
 
     #[test]
     fn bridge_probe_parser_and_status_are_safe() {
+        assert!(
+            !PYNBODY_PROBE_CODE.contains("sys.executable"),
+            "probe snippet must not leak host executable paths"
+        );
+
         let parsed = parse_bridge_probe_output(
-            br#"{"python": "/usr/bin/python3", "pynbody": "2.1.0", "tangos": "1.10.0"}"#,
+            br#"{"python_available": true, "pynbody": "2.1.0", "tangos": "1.10.0"}"#,
         )
         .expect("valid probe JSON should parse");
+        assert!(parsed.python_available);
         assert!(parsed.pynbody_available);
         assert!(parsed.tangos_available);
         assert!(parsed.external_bridge_ready);
 
+        let serialized = serde_json::to_value(&parsed).expect("status should serialize");
+        assert!(serialized.get("python_executable").is_none());
+        assert_eq!(serialized["python_available"], true);
+
         let partial = parse_bridge_probe_output(
-            br#"{"python": "/usr/bin/python3", "pynbody": "2.1.0", "tangos": null}"#,
+            br#"{"python_available": true, "pynbody": "2.1.0", "tangos": null}"#,
         )
         .expect("partial probe JSON should parse");
+        assert!(partial.python_available);
         assert!(partial.pynbody_available);
         assert!(!partial.tangos_available);
         assert!(!partial.external_bridge_ready);
@@ -1652,5 +1685,78 @@ mod tests {
         assert!(live.native_available);
         assert!(live.install_command.contains("pynbody"));
         assert!(live.install_command.contains("tangos"));
+    }
+
+    #[test]
+    fn preserves_full_u32_halo_ids_including_tng50_preset() {
+        let presets = pynbody_presets();
+        let tng50 = presets
+            .iter()
+            .find(|p| p.id == "tng50_highz_disk")
+            .expect("tng50_highz_disk preset must exist");
+        assert_eq!(tng50.params.halo_id, 104_210);
+
+        let res = run_pynbody_toolkit(&tng50.params).expect("tng50 preset should run");
+        assert_eq!(res.halo_id, 104_210);
+        assert!(
+            res.run_pynbody_tangos_py.contains("HALO_ID = 104210"),
+            "exported script must preserve halo_id 104210"
+        );
+
+        let high_id_req = PynbodyToolkitRequest {
+            halo_id: 2_500_000,
+            ..PynbodyToolkitRequest::default()
+        };
+        let high_res = run_pynbody_toolkit(&high_id_req).expect("large halo_id should run");
+        assert_eq!(high_res.halo_id, 2_500_000);
+        assert!(high_res.run_pynbody_tangos_py.contains("HALO_ID = 2500000"));
+    }
+
+    #[test]
+    fn principal_axes_script_exports_inertia_eigendecomposition_not_faceon() {
+        let presets = pynbody_presets();
+        let romulus = presets
+            .iter()
+            .find(|p| p.id == "romulus25_etg")
+            .expect("romulus25_etg preset must exist");
+        assert_eq!(romulus.params.alignment, AlignmentMode::PrincipalAxes);
+
+        let res = run_pynbody_toolkit(&romulus.params).expect("romulus preset should run");
+        let py = &res.run_pynbody_tangos_py;
+        assert!(
+            !py.contains("angmom.faceon"),
+            "PrincipalAxes export must not emit angmom.faceon"
+        );
+        assert!(py.contains("halo_analysis.center(h, mode=\"ssc\")"));
+        assert!(py.contains("np.linalg.eigh(shape_tensor)"));
+        assert!(py.contains("h.rotate(rot)"));
+    }
+
+    #[test]
+    fn inner_toomre_q_star_uses_global_v_max_not_running_partial_max() {
+        let req = PynbodyToolkitRequest::default();
+        let res = run_pynbody_toolkit(&req).expect("default run should succeed");
+
+        // Inner bin (index 0) must sit well inside r_vmax_kpc with v_circ(r_0) < v_max_kms
+        let p0 = &res.radial_profile[0];
+        assert!(p0.r_kpc < res.r_vmax_kpc);
+        assert!(p0.v_circ_kms < res.v_max_kms * 0.8);
+
+        // Recompute expected Q_star at r_0 using final global res.v_max_kms
+        let kappa_kms_kpc = p0.kappa_inv_gyr / KMS_PER_KPC_TO_INV_GYR;
+        let expected_sigma_star = (req.sigma_gas_kms * 1.45
+            + 0.18 * res.v_max_kms * (-p0.r_kpc / (2.0 * req.disk_scale_kpc)).exp())
+        .clamp(12.0, 280.0);
+        let expected_q_star = (kappa_kms_kpc * expected_sigma_star
+            / (3.36 * G_KPC_KMS2_MSUN * p0.sigma_star_msun_kpc2.max(1e-6)))
+        .clamp(0.1, 100.0);
+
+        assert!(
+            (p0.toomre_q_star - expected_q_star).abs() < 1e-9,
+            "inner Q_star={} did not use global v_max_kms={} (expected {})",
+            p0.toomre_q_star,
+            res.v_max_kms,
+            expected_q_star
+        );
     }
 }

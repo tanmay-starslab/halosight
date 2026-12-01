@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { DEFAULT_PYNBODY_PARAMS, formatFinite } from '../PynbodyToolkitModal';
+import {
+  DEFAULT_PYNBODY_PARAMS,
+  PYNBODY_PRESET_PARAMS,
+  formatFinite,
+  resolvePynbodyPresetParams,
+} from '../PynbodyToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import {
   generateCanonicalDeckPreview,
@@ -83,5 +88,34 @@ describe('PynbodyToolkitModal helpers and registration invariants', () => {
     assert.match(modalSrc, /url\.searchParams\.delete\('workflow'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('step'\)/);
     assert.match(modalSrc, /url\.searchParams\.delete\('lab'\)/);
+    assert.ok(!modalSrc.includes('python_executable'), 'UI bridge type must not reference python_executable');
+    assert.match(modalSrc, /resolvePynbodyPresetParams\(options\.presetId/);
+    assert.match(modalSrc, /this\.pendingPresetId/);
+  });
+
+  it('resolves built-in and server presets for deep-linked open({ presetId }) without leaking defaults', () => {
+    const tng50 = resolvePynbodyPresetParams('tng50_highz_disk');
+    assert.ok(tng50, 'tng50_highz_disk preset must resolve');
+    assert.equal(tng50.halo_id, 104210);
+    assert.equal(tng50.sim_format, 'arepo');
+    assert.equal(tng50.alignment, 'edge_on');
+    assert.equal(tng50.redshift, 2.0);
+
+    const romulus = resolvePynbodyPresetParams('romulus25_etg');
+    assert.ok(romulus, 'romulus25_etg preset must resolve');
+    assert.equal(romulus.alignment, 'principal_axes');
+    assert.equal(romulus.halo_id, 12);
+
+    const customServer = resolvePynbodyPresetParams('custom_sim', [
+      {
+        id: 'custom_sim',
+        params: { ...PYNBODY_PRESET_PARAMS.fire2_dwarf, halo_id: 987654, target_name: 'Custom Sim' },
+      },
+    ]);
+    assert.ok(customServer, 'server-supplied preset must resolve');
+    assert.equal(customServer.halo_id, 987654);
+    assert.equal(customServer.target_name, 'Custom Sim');
+
+    assert.equal(resolvePynbodyPresetParams('nonexistent_preset'), null);
   });
 });
