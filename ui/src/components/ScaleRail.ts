@@ -59,7 +59,7 @@ const SCALE_TOOLTIPS: Record<
   ISM: {
     title: 'ISM — Interstellar Medium',
     body: 'Parsec-scale turbulent molecular clouds, supernovae, and multiphase disk slabs.',
-    physics: 'L ~ 1 pc to 1 kpc  |  n_H ~ 10⁻¹–10⁴ cm⁻³  |  TIGRESS / STARFORGE',
+    physics: 'L ~ 1 pc to 1 kpc  |  nₕ ~ 10⁻¹–10⁴ cm⁻³  |  TIGRESS / STARFORGE',
     shortcut: 'Shift+1',
   },
   CGM: {
@@ -77,7 +77,7 @@ const SCALE_TOOLTIPS: Record<
   IGM: {
     title: 'IGM — Intergalactic Medium',
     body: 'Large-scale cosmic web filaments, WHIM bridges, and cosmological voids.',
-    physics: 'L ~ 5–100 Mpc  |  n_H ~ 10⁻⁶–10⁻⁴ cm⁻³  |  CAMELS / Cosmic Web',
+    physics: 'L ~ 5–100 Mpc  |  nₕ ~ 10⁻⁶–10⁻⁴ cm⁻³  |  CAMELS / Cosmic Web',
     shortcut: 'Shift+4',
   },
 };

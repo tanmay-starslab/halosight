@@ -555,8 +555,8 @@ export const FALLBACK_SALSA_CATALOG: TngSpectraCatalog = {
   ions: FALLBACK_SALSA_IONS,
   sightline_configs: FALLBACK_SALSA_CONFIGS,
   integral_fields: [
-    { key: 'dm', label: 'Dispersion Measure (DM)', units: 'pc cm^-3', description: 'Line-of-sight electron column integral' },
-    { key: 'frm', label: 'Faraday Rotation Measure (RM)', units: 'rad m^-2', description: 'Line-of-sight magnetized plasma rotation measure' },
+    { key: 'dm', label: 'Dispersion Measure (DM)', units: 'pc cm⁻³', description: 'Line-of-sight electron column integral' },
+    { key: 'frm', label: 'Faraday Rotation Measure (RM)', units: 'rad m⁻²', description: 'Line-of-sight magnetized plasma rotation measure' },
   ],
   supported_modes: ['cutout_only', 'spectra_only', 'cutout_and_spectra'],
   has_server_key: false,

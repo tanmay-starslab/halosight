@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildMainWindowUrl,
   buildWorkspaceUrl,
+  isPopoutSearch,
   normalizeWorkspaceId,
   parseWorkspaceFromSearch,
   sanitizeSyncPayload,
@@ -114,20 +116,37 @@ test('normalizeWorkspaceId & parseWorkspaceFromSearch handle canonical ids, alia
   assert.equal(parseWorkspaceFromSearch('?ws=studio'), 'studio');
   assert.equal(parseWorkspaceFromSearch('?workspace=unknown'), 'cgm');
   assert.equal(parseWorkspaceFromSearch(''), 'cgm');
+
+  assert.equal(isPopoutSearch(''), false);
+  assert.equal(isPopoutSearch('?theme=dark'), false);
+  assert.equal(isPopoutSearch('?workspace=fits'), true);
+  assert.equal(isPopoutSearch('?workspace=spectra&popout=1'), true);
+  assert.equal(isPopoutSearch('?workspace=studio'), true);
+  assert.equal(isPopoutSearch('?workspace=cgm'), true);
+  assert.equal(isPopoutSearch('?workspace=fits&popout=0'), false);
+  assert.equal(isPopoutSearch('?workspace=unknown'), false);
 });
 
-test('buildWorkspaceUrl preserves existing query parameters and hash fragment', () => {
+test('buildWorkspaceUrl and buildMainWindowUrl handle popout flags cleanly', () => {
   const url = buildWorkspaceUrl('fits', 'http://127.0.0.1:19160/?theme=light#scale=CGM&obj=tng50_0');
   const parsed = new URL(url);
   assert.equal(parsed.searchParams.get('workspace'), 'fits');
   assert.equal(parsed.searchParams.get('theme'), 'light');
   assert.equal(parsed.hash, '#scale=CGM&obj=tng50_0');
 
-  const updated = buildWorkspaceUrl('spectra', url);
-  const parsed2 = new URL(updated);
-  assert.equal(parsed2.searchParams.get('workspace'), 'spectra');
-  assert.equal(parsed2.searchParams.get('theme'), 'light');
-  assert.equal(parsed2.hash, '#scale=CGM&obj=tng50_0');
+  const popped = buildWorkspaceUrl('spectra', url, { popout: true });
+  const parsedPop = new URL(popped);
+  assert.equal(parsedPop.searchParams.get('workspace'), 'spectra');
+  assert.equal(parsedPop.searchParams.get('popout'), '1');
+  assert.equal(parsedPop.searchParams.get('theme'), 'light');
+  assert.equal(parsedPop.hash, '#scale=CGM&obj=tng50_0');
+
+  const mainUrl = buildMainWindowUrl(popped);
+  const parsedMain = new URL(mainUrl);
+  assert.equal(parsedMain.searchParams.get('workspace'), null);
+  assert.equal(parsedMain.searchParams.get('popout'), null);
+  assert.equal(parsedMain.searchParams.get('theme'), 'light');
+  assert.equal(parsedMain.hash, '#scale=CGM&obj=tng50_0');
 });
 
 test('WorkspaceRouter BroadcastChannel syncs state safely without echo loops', () => {
