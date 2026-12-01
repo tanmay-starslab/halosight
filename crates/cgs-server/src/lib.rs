@@ -9,6 +9,7 @@ pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod bounded_http;
 pub mod cache;
+pub mod camb_class_toolkit_api;
 pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
@@ -1253,6 +1254,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // CAMB / CLASS Boltzmann Cosmology Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/camb-class/run",
+            post(camb_class_toolkit_api::camb_class_toolkit_run_handler),
+        )
+        .route(
+            "/api/toolkits/camb-class/status",
+            get(camb_class_toolkit_api::camb_class_toolkit_status_handler),
+        )
         // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
         .route(
             "/api/toolkits/lenstronomy/run",

@@ -996,6 +996,7 @@ function bootstrap(): void {
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openCambClassToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
@@ -1575,6 +1576,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cambClassToolkitModal = createLazyModal(
+    'cambClassToolkit',
+    () => import('./components/CambClassToolkitModal'),
+    (m) => new m.CambClassToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const lenstronomyToolkitModal = createLazyModal(
@@ -2790,6 +2797,13 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'camb-class':
+      case 'camb-class-toolkit':
+      case 'camb':
+      case 'class':
+      case 'classy':
+        openCambClassToolkit({ presetId: presetId ?? undefined });
+        return true;
       case 'lenstronomy':
       case 'lenstronomy-toolkit':
         openLenstronomyToolkit({ presetId: presetId ?? undefined });
@@ -3979,6 +3993,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openCambClassToolkit = (opts?: { presetId?: string | null }) => {
+    void cambClassToolkitModal.open(opts);
+  };
+
   openLenstronomyToolkit = (opts?: { presetId?: string | null }) => {
     void lenstronomyToolkitModal.open(opts);
   };
@@ -5002,6 +5020,7 @@ function bootstrap(): void {
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenCambClassToolkit: () => openCambClassToolkit(),
     onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
     onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),

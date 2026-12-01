@@ -32,6 +32,7 @@ pub mod bagpipes_toolkit;
 pub mod bayesian_absorber;
 pub mod blazar_neutrino;
 pub mod blind_finder;
+pub mod camb_class_toolkit;
 pub mod camels_suite;
 pub mod catalog;
 pub mod chem_evo;
