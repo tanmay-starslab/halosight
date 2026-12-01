@@ -34,7 +34,8 @@ export type FlagshipToolkitId =
   | 'ppxf'
   | 'pyneb'
   | 'cigale'
-  | 'xspec';
+  | 'xspec'
+  | 'skirt';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -287,6 +288,30 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'xspec-toolkit',
     keywords: ['xray', 'x-ray', 'xspec', 'sherpa', 'phabs', 'apec', 'diskbb', 'chandra', 'xmm', 'xrism', 'cstat'],
   },
+  {
+    id: 'skirt',
+    name: 'SKIRT / RADMC-3D',
+    domain: 'radiative-transfer',
+    domainLabel: '3D Dust Radiative Transfer',
+    summary: '3D Monte Carlo dust radiative transfer, attenuation curves, and ALMA continuum maps.',
+    citation: 'Camps & Baes (2020), A&C, 31, 100381; Dullemond et al. (2012), ASCL, 1202.015',
+    bibtex: `@article{Camps2020A&C....3100381C,
+  author  = {Camps, Peter and Baes, Maarten},
+  title   = {SKIRT 9: Redesigning an advanced dust radiative transfer code to allow kinematics, line transfer and polarization by aligned dust grains},
+  journal = {Astronomy and Computing},
+  year    = {2020},
+  volume  = {31},
+  pages   = {100381},
+  doi     = {10.1016/j.ascom.2020.100381}
+}`,
+    nativeEngineLabel: 'Instant Rust 3D Dust RT Engine',
+    externalCodeName: 'SKIRT 9 / RADMC-3D',
+    installCmd: 'conda install -c conda-forge skirt radmc3d',
+    canonicalDeckFilename: 'halosight.ski',
+    supportsPopout: true,
+    deepLinkLabId: 'skirt-radmc3d-toolkit',
+    keywords: ['skirt', 'radmc3d', 'dust', 'radiative transfer', 'sed', 'alma', 'attenuation'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -311,6 +336,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   xspec_toolkit: 'xspec',
   'xspec-sherpa': 'xspec',
   sherpa: 'xspec',
+  'skirt-radmc3d': 'skirt',
+  'skirt-radmc3d-toolkit': 'skirt',
+  radmc3d: 'skirt',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -574,6 +602,20 @@ export function generateCanonicalDeckPreview(
         `fit 100`,
         `flux 0.5 2.0`,
         `flux 2.0 10.0`,
+      ].join('\n');
+
+    case 'skirt':
+      return [
+        `<?xml version="1.0" encoding="UTF-8"?>`,
+        `<!-- ${deckHeaderName} (HaloSight Dual-Engine Bridge: SKIRT 9 / RADMC-3D) -->`,
+        `<!-- Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)} -->`,
+        `<skirt-simulation-hierarchy type="MonteCarloSimulation" format="9">`,
+        `  <MonteCarloSimulation numPackets="1000000">`,
+        `    <instrumentSystem type="InstrumentSystem">`,
+        `      <FullInstrument instrumentName="halosight_sed" inclination="${inc.toFixed(2)} deg" azimuth="${az.toFixed(2)} deg"/>`,
+        `    </instrumentSystem>`,
+        `  </MonteCarloSimulation>`,
+        `</skirt-simulation-hierarchy>`,
       ].join('\n');
 
     default:

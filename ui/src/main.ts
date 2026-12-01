@@ -948,6 +948,7 @@ function bootstrap(): void {
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
   let openDustPolarization = (): void => {};
+  let openSkirtToolkit = (): void => {};
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1356,6 +1357,12 @@ function bootstrap(): void {
     'dustPolarization',
     () => import('./components/DustPolarizationModal'),
     (m) => new m.DustPolarizationModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const skirtToolkitModal = createLazyModal(
+    'skirtToolkit',
+    () => import('./components/SkirtToolkitModal'),
+    (m) => new m.SkirtToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const frbTomographyModal = createLazyModal(
@@ -2436,6 +2443,13 @@ function bootstrap(): void {
       case 'dust-polarization':
       case 'dust-pol':
         openDustPolarization();
+        return true;
+      case 'skirt':
+      case 'skirt-toolkit':
+      case 'skirt-radmc3d':
+      case 'skirt-radmc3d-toolkit':
+      case 'radmc3d':
+        openSkirtToolkit();
         return true;
       case 'mhd-topology':
       case 'mhd':
@@ -3547,6 +3561,10 @@ function bootstrap(): void {
     void dustPolarizationModal.open();
   };
 
+  openSkirtToolkit = () => {
+    void skirtToolkitModal.open();
+  };
+
   openFrbTomography = () => {
     void frbTomographyModal.open();
   };
@@ -4625,6 +4643,7 @@ function bootstrap(): void {
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMhdTopology: () => openMhdTopology(),
     onOpenDustPolarization: () => openDustPolarization(),
+    onOpenSkirtToolkit: () => openSkirtToolkit(),
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenStellarWind: () => openStellarWind(),
     onOpenPynebToolkit: () => openPynebToolkit(),

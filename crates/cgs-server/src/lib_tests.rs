@@ -6461,6 +6461,104 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_axum_skirt_toolkit_run() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-skirt");
+        let app = build_router(state);
+
+        let face_req = serde_json::json!({
+            "preset": "mw_spiral",
+            "inclination_deg": 0.0,
+            "dust_mix": "themis",
+            "map_size": 24,
+            "num_photons": 500000
+        });
+        let resp_face = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/skirt/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(face_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_face.status(), StatusCode::OK);
+        let j_face: serde_json::Value = serde_json::from_slice(
+            &resp_face.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+
+        let edge_req = serde_json::json!({
+            "preset": "edge_on_dust_lane",
+            "inclination_deg": 89.0,
+            "dust_mix": "zubko",
+            "map_size": 24,
+            "num_photons": 500000
+        });
+        let resp_edge = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/skirt/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(edge_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_edge.status(), StatusCode::OK);
+        let j_edge: serde_json::Value = serde_json::from_slice(
+            &resp_edge.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+
+        assert!(j_edge["a_v_mag"].as_f64().unwrap() > j_face["a_v_mag"].as_f64().unwrap());
+        assert_eq!(j_edge["sed"].as_array().unwrap().len(), 80);
+        assert_eq!(j_edge["optical_map"].as_array().unwrap().len(), 24 * 24);
+        assert_eq!(j_edge["alma_map"].as_array().unwrap().len(), 24 * 24);
+        assert!(j_edge["skirt_ski_xml"]
+            .as_str()
+            .unwrap()
+            .contains("<skirt-simulation-hierarchy"));
+        assert!(j_edge["skirt_ski_xml"]
+            .as_str()
+            .unwrap()
+            .contains("<ZubkoDustMix/>"));
+        assert!(j_edge["radmc3d_inp"]
+            .as_str()
+            .unwrap()
+            .contains("nphot = 500000"));
+        assert!(j_edge["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("Camps2020A&C....3100381C"));
+        assert_eq!(j_edge["engine_status"]["active_engine"], "native_rust");
+
+        let resp_engines = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/skirt/engines")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_engines.status(), StatusCode::OK);
+        let j_eng: serde_json::Value = serde_json::from_slice(
+            &resp_engines.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_eng["active_engine"], "native_rust");
+        assert_eq!(j_eng["recommended_skirt_command"], "skirt halosight.ski");
+        assert!(j_eng.get("skirt_cli_path").is_none());
+        assert!(j_eng.get("radmc3d_cli_path").is_none());
+    }
+
+    #[tokio::test]
     async fn test_sed_fitter_run_and_presets_axum() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-sed");
         let app = build_router(state);
