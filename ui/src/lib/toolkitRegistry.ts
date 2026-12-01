@@ -366,6 +366,31 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'bagpipes-toolkit',
     keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti', 'jwst'],
   },
+  {
+    id: 'rockstar',
+    name: 'ROCKSTAR / Consistent-Trees',
+    domain: 'cosmology',
+    domainLabel: '6D Halo Finding & Merger Trees',
+    summary: '6D phase-space FOF halo and subhalo finder with Consistent-Trees merger-tree MAH.',
+    citation: 'Behroozi et al. (2013a,b), ApJ, 762, 109; ApJ, 763, 18',
+    bibtex: `@article{Behroozi2013Rockstar,
+  author  = {Behroozi, Peter S. and Wechsler, Risa H. and Wu, Hao-Yi},
+  title   = {The ROCKSTAR Phase-space Temporal Halo Finder and the Velocity Offsets of Cluster Cores},
+  journal = {ApJ},
+  year    = {2013},
+  volume  = {762},
+  number  = {2},
+  pages   = {109},
+  doi     = {10.1088/0004-637X/762/2/109}
+}`,
+    nativeEngineLabel: 'Instant Rust 6D Phase-Space FOF',
+    externalCodeName: 'ROCKSTAR + Consistent-Trees',
+    installCmd: 'git clone https://bitbucket.org/gfcstanford/rockstar && make; pip install ytree',
+    canonicalDeckFilename: 'rockstar.cfg',
+    supportsPopout: true,
+    deepLinkLabId: 'rockstar-toolkit',
+    keywords: ['rockstar', 'consistent-trees', 'halo', 'subhalo', 'fof', 'phase-space', 'shmf', 'mah', 'spin', 'nbody'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -385,6 +410,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'rockstar-trees': 'rockstar',
+  'rockstar-toolkit': 'rockstar',
+  'consistent-trees': 'rockstar',
   eazy: 'eazy-sextractor',
   sextractor: 'eazy-sextractor',
   sep: 'eazy-sextractor',
@@ -618,6 +646,19 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'rockstar':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `FILE_FORMAT = "GADGET2"`,
+        `MASS_DEFINITION = "vir"`,
+        `FOF_LINKING_LENGTH = 0.280`,
+        `FOF_FRACTION = 0.700`,
+        `MIN_HALO_OUTPUT_SIZE = 16`,
+        `UNBOUND_THRESHOLD = 0.500`,
+        `OUTBASE = "./${targetStem}_rockstar"`,
       ].join('\n');
 
     case 'eazy-sextractor':

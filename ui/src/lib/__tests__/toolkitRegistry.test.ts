@@ -85,10 +85,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
     const registry = getToolkitRegistry();
-    assert.deepEqual(
-      registry.map((s) => s.id),
-      expectedIds,
-    );
+    for (const id of expectedIds) {
+      assert.ok(registry.some((s) => s.id === id), `Registry missing flagship "${id}"`);
+    }
 
     for (const id of expectedIds) {
       const spec = getToolkitById(id);

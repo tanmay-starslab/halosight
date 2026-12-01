@@ -1620,6 +1620,15 @@ function bootstrap(): void {
   const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
     void cloudyToolkitModal.open(opts);
   };
+  const rockstarToolkitModal = createLazyModal(
+    'rockstarToolkit',
+    () => import('./components/RockstarToolkitModal'),
+    (m) => new m.RockstarToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openRockstarToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void rockstarToolkitModal.open(opts);
+  };
   const habitabilityEbmModal = createLazyModal(
     'habitabilityEbm',
     () => import('./components/HabitabilityEbmModal'),
@@ -2438,6 +2447,12 @@ function bootstrap(): void {
       case 'cloudy-toolkit':
       case 'cloudy-studio':
         openCloudyToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'rockstar':
+      case 'rockstar-toolkit':
+      case 'rockstar-trees':
+      case 'consistent-trees':
+        openRockstarToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'voigt-lab':
       case 'voigt':
@@ -4691,6 +4706,7 @@ function bootstrap(): void {
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
+    onOpenRockstarToolkit: () => openRockstarToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),

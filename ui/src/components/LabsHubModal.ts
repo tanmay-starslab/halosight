@@ -101,6 +101,7 @@ export type LabHubActionKey =
   | 'onOpenCosmoEvolution'
   | 'onOpenDmHaloLab'
   | 'onOpenSubstructureLab'
+  | 'onOpenRockstarToolkit'
   | 'onOpenLensingPhaseSpace'
   | 'onOpenExoplanetSpec'
   | 'onOpenHabitabilityEbm'
@@ -737,6 +738,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'scatter',
     keywords: ['substructure', 'satellites', 'subhalos', 'streams', 'tidal'],
+  },
+  {
+    id: 'rockstar-toolkit',
+    actionKey: 'onOpenRockstarToolkit',
+    title: 'ROCKSTAR / Consistent-Trees',
+    description: 'Find 6D phase-space halos, subhalos, spin, SHMF, and merger-tree MAH.',
+    category: 'cosmology-exoplanets',
+    icon: 'hex',
+    keywords: ['rockstar', 'consistent-trees', 'fof', 'phase-space', 'halo', 'subhalo', 'shmf', 'mah', 'spin'],
   },
   {
     id: 'lensing-phase-space',
