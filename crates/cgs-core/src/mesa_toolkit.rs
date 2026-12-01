@@ -468,7 +468,12 @@ pub fn zams_log_l_lsun(mass_msun: f64, metallicity_z: f64) -> f64 {
         l_at_15 + 2.68 * x - 0.45 * x * x
     };
     // Lower metallicity reduces bound-free opacity -> brighter ZAMS
-    let feh = (metallicity_z / Z_SUN_ASPLUND09).log10();
+    let z_eff = if metallicity_z.is_finite() {
+        metallicity_z.max(1.0e-12)
+    } else {
+        Z_SUN_ASPLUND09
+    };
+    let feh = (z_eff / Z_SUN_ASPLUND09).log10().clamp(-3.0, 0.5);
     let z_shift = -0.18 * feh * (1.0 / (1.0 + 0.04 * m));
     let log_l_edd = (3.2e4 * m).log10();
     (log_l_sol + z_shift).min(log_l_edd - 0.05)
@@ -487,7 +492,12 @@ pub fn zams_log_r_rsun(mass_msun: f64, metallicity_z: f64) -> f64 {
         let x = log_m - lm13;
         r_at_13 + 0.59 * x + 0.015 * x * x
     };
-    let feh = (metallicity_z / Z_SUN_ASPLUND09).log10();
+    let z_eff = if metallicity_z.is_finite() {
+        metallicity_z.max(1.0e-12)
+    } else {
+        Z_SUN_ASPLUND09
+    };
+    let feh = (z_eff / Z_SUN_ASPLUND09).log10().clamp(-3.0, 0.5);
     let z_shift = 0.085 * feh;
     log_r_sol + z_shift
 }
@@ -1830,6 +1840,33 @@ mod tests {
         if let Some(ref v) = status.py_mesa_reader_version {
             assert!(!v.contains('/'));
             assert!(!v.contains('\\'));
+        }
+    }
+
+    #[test]
+    fn zams_fits_extreme_primordial_zero_and_super_solar_metallicity() {
+        let zs = [
+            -1.0e-4,
+            0.0,
+            1.0e-5 * Z_SUN_ASPLUND09,
+            1.0e-3 * Z_SUN_ASPLUND09,
+            Z_SUN_ASPLUND09,
+            10.0 * Z_SUN_ASPLUND09,
+        ];
+        for z in zs {
+            let log_l = zams_log_l_lsun(1.0, z);
+            let log_r = zams_log_r_rsun(1.0, z);
+            let log_teff = stefan_boltzmann_log_teff(log_l, log_r);
+            let log_g = surface_gravity_log_g(1.0, log_r);
+            assert!(log_l.is_finite(), "log_l not finite at Z={z}");
+            assert!(log_r.is_finite(), "log_r not finite at Z={z}");
+            assert!(log_teff.is_finite(), "log_teff not finite at Z={z}");
+            assert!(log_g.is_finite(), "log_g not finite at Z={z}");
+            let teff_k = 10.0_f64.powf(log_teff);
+            assert!(
+                (4000.0..=11500.0).contains(&teff_k),
+                "1 M_sun ZAMS T_eff unphysical at Z={z}: {teff_k} K"
+            );
         }
     }
 }

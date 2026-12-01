@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { queuedJobLabel, validateRemoteResources } from '../lib/remoteQueue';
+import { settingsStore } from '../state/settingsStore';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -205,6 +206,16 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function createDefaultDraft(overrides: Partial<DraftClusterForm> = {}): DraftClusterForm {
+  const s = settingsStore.get();
+  return {
+    ...DEFAULT_DRAFT,
+    cpus: s.slurmCores,
+    partition: s.slurmPartition,
+    ...overrides,
+  };
+}
+
 export class RemoteComputeModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -225,7 +236,8 @@ export class RemoteComputeModal {
   private lastProbe: ProbeResponse | null = null;
   private lastPreview: ScriptPreviewResponse | null = null;
 
-  private draft: DraftClusterForm = { ...DEFAULT_DRAFT };
+  private draft: DraftClusterForm = createDefaultDraft();
+  private unsubSettings: (() => void) | null = null;
   private selectedProfileId: string | null = null;
   private selectedSshAlias: string | null = null;
 
@@ -284,6 +296,22 @@ export class RemoteComputeModal {
     this.bindEvents();
     this.syncFormToDom();
     this.syncHeaderAndFooter();
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (this.selectedProfileId !== null) return;
+      let dirty = false;
+      if (changed.has('slurmPartition')) {
+        this.draft.partition = settings.slurmPartition;
+        dirty = true;
+      }
+      if (changed.has('slurmCores')) {
+        this.draft.cpus = settings.slurmCores;
+        dirty = true;
+      }
+      if (dirty) {
+        this.syncFormToDom();
+        this.schedulePreview();
+      }
+    });
   }
 
   isOpen(): boolean {
@@ -313,6 +341,8 @@ export class RemoteComputeModal {
   destroy(): void {
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.el.remove();
   }
@@ -645,12 +675,11 @@ export class RemoteComputeModal {
       this.selectedSshAlias = null;
       this.lastProbe = null;
       this.formError = null;
-      this.draft = {
-        ...DEFAULT_DRAFT,
+      this.draft = createDefaultDraft({
         id: '',
         name: 'New HPC Cluster',
         ssh_host: '',
-      };
+      });
       this.syncFormToDom();
       this.renderRailLists();
       this.renderProbeStrip();

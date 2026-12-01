@@ -471,16 +471,20 @@ pub fn rar_mcgaugh16_ms2(g_bar_ms2: f64) -> f64 {
     g_bar_ms2 / denom
 }
 
-/// Dutton & Macciò (2014) Planck $\Lambda$CDM median concentration $c_{200c}(M_{200c}, z)$.
+/// Dutton & Macciò (2014) Planck $\Lambda$CDM median concentration $c_{200c}(M_{200c}, z)$ (calibrated for $z \in [0, 5]$).
 #[inline]
 pub fn dutton_maccio14_c200c(m200c_msun: f64, redshift: f64) -> f64 {
     if !m200c_msun.is_finite() || m200c_msun <= 0.0 {
         return 10.0;
     }
-    let z = redshift.max(0.0);
+    let z = if redshift.is_finite() {
+        redshift.clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
     let h = 0.671;
     let a = 0.520 + (0.905 - 0.520) * (-0.617 * z.powf(1.21)).exp();
-    let b = -0.101 + 0.026 * z;
+    let b = (-0.101 + 0.026 * z).min(0.0);
     let log_m_h = (m200c_msun * h / 1.0e12).max(1e-8).log10();
     let log_c = a + b * log_m_h;
     10.0_f64.powf(log_c).clamp(2.0, 40.0)
@@ -3250,5 +3254,22 @@ mod tests {
                 true_th[j]
             );
         }
+    }
+
+    #[test]
+    fn dutton_maccio14_extreme_z_and_mass_no_inversion() {
+        let masses = [1.0e8_f64, 1.0e12, 10.0_f64.powf(15.5)];
+        for z in [-1.0_f64, 0.0, 3.0, 5.0, 15.0] {
+            let cs: Vec<f64> = masses.iter().map(|&m| dutton_maccio14_c200c(m, z)).collect();
+            for (&m, &c) in masses.iter().zip(cs.iter()) {
+                assert!(c.is_finite() && (2.0..=40.0).contains(&c), "z={z} m={m:.2e} -> c={c}");
+            }
+            assert!(
+                cs[0] >= cs[1] && cs[1] >= cs[2],
+                "dutton_maccio14_c200c inverted at z={z}: {:?}",
+                cs
+            );
+        }
+        assert!(dutton_maccio14_c200c(10.0_f64.powf(15.5), 15.0) < 5.0);
     }
 }

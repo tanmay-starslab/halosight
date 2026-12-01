@@ -431,13 +431,13 @@ fn nfw_proj_g(x_raw: f64) -> f64 {
 
 /// Compute NFW scale parameters `(r_s_kpc, rho_s_msun_kpc3, r200c_kpc)` from `(M200c, c200c, z)`.
 pub fn nfw_scale_params(m200c_msun: f64, c200c: f64, z: f64) -> (f64, f64, f64) {
+    let m = m200c_msun.max(1.0);
     let rho_c = rho_crit_planck18_msun_kpc3(z);
-    let r200c_kpc = (3.0 * m200c_msun / (4.0 * PI * 200.0 * rho_c)).cbrt().max(1.0);
+    let r200c_kpc = (3.0 * m / (4.0 * PI * 200.0 * rho_c)).cbrt().max(1.0e-4);
     let c = c200c.clamp(1.5, 30.0);
-    let r_s = (r200c_kpc / c).max(0.5);
+    let r_s = (r200c_kpc / c).max(1.0e-4);
     let a_c = (1.0 + c).ln() - c / (1.0 + c);
-    let delta_c = (200.0 / 3.0) * (c * c * c) / a_c;
-    let rho_s = delta_c * rho_c;
+    let rho_s = m / (4.0 * PI * r_s.powi(3) * a_c);
     (r_s, rho_s, r200c_kpc)
 }
 
@@ -2475,5 +2475,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nfw_scale_params_conserves_mass_for_extreme_dwarf_highz_and_cluster() {
+        let cases = [
+            (1.0e8_f64, 4.0_f64, 15.0_f64),
+            (1.0e8, 12.0, 0.0),
+            (1.0e12, 8.0, 2.0),
+            (10.0_f64.powf(15.5), 4.0, 0.0),
+            (10.0_f64.powf(15.5), 3.5, 15.0),
+        ];
+        for (m200c, c, z) in cases {
+            let (r_s, rho_s, r200c) = nfw_scale_params(m200c, c, z);
+            assert!(r_s.is_finite() && r_s > 0.0);
+            assert!(rho_s.is_finite() && rho_s > 0.0);
+            assert!(r200c.is_finite() && r200c > 0.0);
+            let c_eff = c.clamp(1.5, 30.0);
+            let a_c = (1.0 + c_eff).ln() - c_eff / (1.0 + c_eff);
+            let m_implied = 4.0 * PI * rho_s * r_s.powi(3) * a_c;
+            let rel_err = (m_implied - m200c).abs() / m200c;
+            assert!(
+                rel_err < 1.0e-10,
+                "NFW mass conservation violated for M={m200c:.2e}, c={c}, z={z}: implied={m_implied:.4e}, rel_err={rel_err:.2e}"
+            );
+            let sig = nfw_sigma_msun_kpc2(r_s, m200c, c, z);
+            let dsig = nfw_delta_sigma_msun_pc2(r_s, m200c, c, z);
+            assert!(sig.is_finite() && sig > 0.0);
+            assert!(dsig.is_finite() && dsig > 0.0);
+        }
+        // Specifically verify 10^8 M_sun at z = 15 has sub-kpc r200c and r_s < 0.5 kpc (not clamped)
+        let (r_s_dwarf, _, r200c_dwarf) = nfw_scale_params(1.0e8, 4.0, 15.0);
+        assert!(r200c_dwarf < 1.0, "expected sub-kpc r200c at z=15, got {r200c_dwarf}");
+        assert!(r_s_dwarf < 0.3, "expected r_s ~ 0.225 kpc at z=15, got {r_s_dwarf}");
     }
 }
