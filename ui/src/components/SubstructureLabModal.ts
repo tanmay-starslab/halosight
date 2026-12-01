@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type SubstructurePresetId =
   | 'milky_way_tng50'
   | 'm31_elvis_pair'
@@ -325,6 +326,7 @@ function getThemePalette(isLight: boolean, cvd: boolean): ThemePalette {
 }
 
 export class SubstructureLabModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: SubstructureLabModalOptions;
 
@@ -723,6 +725,7 @@ export class SubstructureLabModal {
   }
 
   open(preset?: SubstructurePresetId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (preset) {
       this.preset = preset;
       this.presetSelectEl.value = preset;
@@ -741,6 +744,7 @@ export class SubstructureLabModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -750,6 +754,8 @@ export class SubstructureLabModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.abortCtrl?.abort();
     this.ro?.disconnect();
     this.unsubStore?.();

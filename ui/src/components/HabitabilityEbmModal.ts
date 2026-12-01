@@ -4,6 +4,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -573,6 +574,8 @@ const PRESET_DEFAULTS: Record<HabitabilityPresetId, PresetParams> = {
 };
 
 export class HabitabilityEbmModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: HabitabilityTabId = 'hz';
@@ -625,7 +628,7 @@ export class HabitabilityEbmModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
@@ -637,6 +640,7 @@ export class HabitabilityEbmModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -650,6 +654,7 @@ export class HabitabilityEbmModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -2386,5 +2391,16 @@ export class HabitabilityEbmModal {
         }
       </div>
     `;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

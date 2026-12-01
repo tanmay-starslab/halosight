@@ -13,6 +13,7 @@ import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export interface WorkflowWorkbenchModalOptions {
   getContext: () => WorkflowContextSnapshot;
   onLaunchWorkflowStep: (workflow: ScienceWorkflowDef, stepIndex: number) => void;
@@ -42,6 +43,7 @@ const CHECK_ICON_SVG = `
 `;
 
 export class WorkflowWorkbenchModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeCategory: WorkflowCategoryId = 'all';
@@ -456,6 +458,7 @@ export class WorkflowWorkbenchModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.renderDynamic();
     this.el.classList.add('open');
@@ -463,6 +466,7 @@ export class WorkflowWorkbenchModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -473,5 +477,12 @@ export class WorkflowWorkbenchModal {
 
   isOpen(): boolean {
     return this.openState;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.el.remove();
   }
 }

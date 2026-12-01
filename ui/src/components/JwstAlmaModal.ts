@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type NebularSourceId = 'demo_nebular_disk' | 'demo_starburst' | 'active';
 export type DustLawId = 'calzetti2000' | 'cardelli1989';
 export type BptDiagramMode = 'nii' | 'sii' | 'oi' | 'whan';
@@ -311,6 +312,7 @@ function escapeHtml(raw: string): string {
 }
 
 export class JwstAlmaModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: JwstAlmaModalOptions;
 
@@ -720,6 +722,7 @@ export class JwstAlmaModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -738,6 +741,7 @@ export class JwstAlmaModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -749,6 +753,8 @@ export class JwstAlmaModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.abortCtrl?.abort();
     this.sedAbortCtrl?.abort();
     this.ro?.disconnect();

@@ -12,6 +12,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export interface MorphEnvModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -532,6 +533,7 @@ function ensureMorphEnvStyles(): void {
 }
 
 export class MorphEnvModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: MorphEnvModalOptions;
 
@@ -816,6 +818,7 @@ export class MorphEnvModal {
   }
 
   open(initialPreset?: MorphEnvPreset): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -828,6 +831,7 @@ export class MorphEnvModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1939,6 +1943,8 @@ export class MorphEnvModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.ro?.disconnect();
     this.unsubStore?.();
   }

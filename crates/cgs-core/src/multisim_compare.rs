@@ -2471,7 +2471,7 @@ fn build_compare_csv(
 }
 
 fn escape_latex(s: &str) -> String {
-    s.replace('_', "\\_").replace('&', "\\&").replace('%', "\\%")
+    crate::vo_interop::escape_latex(s)
 }
 
 fn build_compare_latex(
