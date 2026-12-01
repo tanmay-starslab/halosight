@@ -293,6 +293,7 @@ struct Grids {
     b: Vec<f64>,
     c: Vec<f64>,
     cells: usize,
+    stencil: Vec<(usize, f64)>,
 }
 
 /// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside).
@@ -405,6 +406,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         b: vec![0.0; n_pix],
         c: if sigma { vec![0.0; n_pix] } else { Vec::new() },
         cells: 0,
+        stencil: Vec::with_capacity(128),
     };
     // Bound the number of fold accumulators (each holds up to 3 n^2 f64 grids).
     let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
@@ -561,11 +563,13 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 return g;
             }
 
-            // Pass 1: full-stencil M4 kernel normalization over exact circular chord bounds
-            // (eliminates ~21% square-corner work without inner-loop branch mispredictions).
+            // Single-pass M4 kernel normalization + in-bounds stencil capture over exact circular
+            // chord bounds (avoids recomputing sqrt() and m4_kernel_weight() in Pass 2).
+            g.stencil.clear();
             let mut w_sum = 0.0;
             for oy in -r_pix..=r_pix {
-                let ddy = (cy + oy) as f64 - py;
+                let iy = cy + oy;
+                let ddy = iy as f64 - py;
                 let ddy2 = (ddy * ddy) * inv_r2;
                 if ddy2 >= 1.0 {
                     continue;
@@ -573,9 +577,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
                 let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
                 let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+                let y_in_bounds = iy >= 0 && iy <= last;
+                let row_off = if y_in_bounds { iy as usize * n } else { 0 };
                 for ix in ix0..=ix1 {
                     let ddx = ix as f64 - px;
-                    w_sum += m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                    let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                    w_sum += k;
+                    if y_in_bounds && ix >= 0 && ix <= last && k > 0.0 {
+                        g.stencil.push((row_off + ix as usize, k));
+                    }
                 }
             }
             if w_sum <= 1e-18 {
@@ -591,46 +601,20 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             let sq_s = (w * val * val) * inv_w_sum;
             g.cells += 1;
 
-            let y0 = (cy - r_pix).max(0);
-            let y1 = (cy + r_pix).min(last);
-            let x_min = (cx - r_pix).max(0);
-            let x_max = (cx + r_pix).min(last);
-            for iy in y0..=y1 {
-                let ddy = iy as f64 - py;
-                let ddy2 = (ddy * ddy) * inv_r2;
-                if ddy2 >= 1.0 {
-                    continue;
+            if column.is_some() {
+                for &(p, k) in &g.stencil {
+                    g.a[p] += num_s * k;
                 }
-                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                let ix0 = ((px - x_half).floor() as i32).max(x_min);
-                let ix1 = ((px + x_half).ceil() as i32).min(x_max);
-                if ix0 > ix1 {
-                    continue;
+            } else if sigma {
+                for &(p, k) in &g.stencil {
+                    g.a[p] += num_s * k;
+                    g.b[p] += den_s * k;
+                    g.c[p] += sq_s * k;
                 }
-                let row_off = iy as usize * n;
-                if column.is_some() {
-                    for ix in ix0..=ix1 {
-                        let ddx = ix as f64 - px;
-                        let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
-                        g.a[row_off + ix as usize] += num_s * k;
-                    }
-                } else if sigma {
-                    for ix in ix0..=ix1 {
-                        let ddx = ix as f64 - px;
-                        let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
-                        let p = row_off + ix as usize;
-                        g.a[p] += num_s * k;
-                        g.b[p] += den_s * k;
-                        g.c[p] += sq_s * k;
-                    }
-                } else {
-                    for ix in ix0..=ix1 {
-                        let ddx = ix as f64 - px;
-                        let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
-                        let p = row_off + ix as usize;
-                        g.a[p] += num_s * k;
-                        g.b[p] += den_s * k;
-                    }
+            } else {
+                for &(p, k) in &g.stencil {
+                    g.a[p] += num_s * k;
+                    g.b[p] += den_s * k;
                 }
             }
             g
@@ -871,12 +855,14 @@ pub fn render_stellar_composite(
         r: Vec<f64>,
         g: Vec<f64>,
         used: usize,
+        stencil: Vec<(usize, f64)>,
     }
     let make_star_acc = || StarAcc {
         i: vec![0.0; n_pix],
         r: vec![0.0; n_pix],
         g: vec![0.0; n_pix],
         used: 0,
+        stencil: Vec::with_capacity(128),
     };
 
     let mut acc = (0..stars.len())
@@ -918,9 +904,12 @@ pub fn render_stellar_composite(
             let (cx, cy) = (px.round() as i32, py.round() as i32);
             let inv_r = pix / r_max;
             let inv_r2 = inv_r * inv_r;
+            let last = n as i32 - 1;
+            a.stencil.clear();
             let mut w_sum = 0.0;
             for oy in -r_pix..=r_pix {
-                let ddy = (cy + oy) as f64 - py;
+                let iy = cy + oy;
+                let ddy = iy as f64 - py;
                 let ddy2 = (ddy * ddy) * inv_r2;
                 if ddy2 >= 1.0 {
                     continue;
@@ -928,11 +917,17 @@ pub fn render_stellar_composite(
                 let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
                 let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
                 let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+                let y_in_bounds = iy >= 0 && iy <= last;
+                let row_off = if y_in_bounds { iy as usize * n } else { 0 };
                 for ix in ix0..=ix1 {
                     let ddx = ix as f64 - px;
                     let q2 = ddy2 + (ddx * ddx) * inv_r2;
                     if q2 < 1.0 {
-                        w_sum += m4_kernel_weight(q2.sqrt());
+                        let k = m4_kernel_weight(q2.sqrt());
+                        w_sum += k;
+                        if y_in_bounds && ix >= 0 && ix <= last && k > 0.0 {
+                            a.stencil.push((row_off + ix as usize, k));
+                        }
                     }
                 }
             }
@@ -944,39 +939,10 @@ pub fn render_stellar_composite(
             let lr_n = lr.max(0.0) * norm;
             let lg_n = lg.max(0.0) * norm;
             a.used += 1;
-            let last = n as i32 - 1;
-            let y0 = (cy - r_pix).max(0);
-            let y1 = (cy + r_pix).min(last);
-            let x_min = (cx - r_pix).max(0);
-            let x_max = (cx + r_pix).min(last);
-            for iy in y0..=y1 {
-                let ddy = iy as f64 - py;
-                let ddy2 = (ddy * ddy) * inv_r2;
-                if ddy2 >= 1.0 {
-                    continue;
-                }
-                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                let ix0 = ((px - x_half).floor() as i32).max(x_min);
-                let ix1 = ((px + x_half).ceil() as i32).min(x_max);
-                if ix0 > ix1 {
-                    continue;
-                }
-                let row_off = iy as usize * n;
-                for ix in ix0..=ix1 {
-                    let ddx = ix as f64 - px;
-                    let q2 = ddy2 + (ddx * ddx) * inv_r2;
-                    if q2 >= 1.0 {
-                        continue;
-                    }
-                    let k = m4_kernel_weight(q2.sqrt());
-                    if k <= 0.0 {
-                        continue;
-                    }
-                    let p = row_off + ix as usize;
-                    a.i[p] += li_n * k;
-                    a.r[p] += lr_n * k;
-                    a.g[p] += lg_n * k;
-                }
+            for &(p, k) in &a.stencil {
+                a.i[p] += li_n * k;
+                a.r[p] += lr_n * k;
+                a.g[p] += lg_n * k;
             }
             a
         })
@@ -3182,6 +3148,95 @@ mod tests {
                     _ => panic!("panel {idx} kind mismatch"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn single_pass_stencil_matches_two_pass_m4_reference() {
+        // Verify single-pass M4 stencil capture matches exact two-pass chord evaluation to <= 1e-12
+        let n = 32usize;
+        let last = n as i32 - 1;
+        let px = 14.37_f64;
+        let py = 18.62_f64;
+        let r_max_pix = 4.25_f64;
+        let r_pix = r_max_pix.ceil() as i32;
+        let (cx, cy) = (px.round() as i32, py.round() as i32);
+        let inv_r2 = 1.0 / (r_max_pix * r_max_pix);
+
+        // Two-pass reference
+        let mut ref_w_sum = 0.0_f64;
+        for oy in -r_pix..=r_pix {
+            let ddy = (cy + oy) as f64 - py;
+            let ddy2 = (ddy * ddy) * inv_r2;
+            if ddy2 >= 1.0 {
+                continue;
+            }
+            let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+            let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
+            let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+            for ix in ix0..=ix1 {
+                let ddx = ix as f64 - px;
+                ref_w_sum += m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+            }
+        }
+        let mut ref_grid = vec![0.0_f64; n * n];
+        let y0 = (cy - r_pix).max(0);
+        let y1 = (cy + r_pix).min(last);
+        let x_min = (cx - r_pix).max(0);
+        let x_max = (cx + r_pix).min(last);
+        for iy in y0..=y1 {
+            let ddy = iy as f64 - py;
+            let ddy2 = (ddy * ddy) * inv_r2;
+            if ddy2 >= 1.0 {
+                continue;
+            }
+            let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+            let ix0 = ((px - x_half).floor() as i32).max(x_min);
+            let ix1 = ((px + x_half).ceil() as i32).min(x_max);
+            if ix0 > ix1 {
+                continue;
+            }
+            for ix in ix0..=ix1 {
+                let ddx = ix as f64 - px;
+                let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                ref_grid[iy as usize * n + ix as usize] += k / ref_w_sum;
+            }
+        }
+
+        // Single-pass stencil capture
+        let mut stencil = Vec::with_capacity(128);
+        let mut fast_w_sum = 0.0_f64;
+        for oy in -r_pix..=r_pix {
+            let iy = cy + oy;
+            let ddy = iy as f64 - py;
+            let ddy2 = (ddy * ddy) * inv_r2;
+            if ddy2 >= 1.0 {
+                continue;
+            }
+            let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+            let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
+            let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+            let y_in_bounds = iy >= 0 && iy <= last;
+            let row_off = if y_in_bounds { iy as usize * n } else { 0 };
+            for ix in ix0..=ix1 {
+                let ddx = ix as f64 - px;
+                let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
+                fast_w_sum += k;
+                if y_in_bounds && ix >= 0 && ix <= last && k > 0.0 {
+                    stencil.push((row_off + ix as usize, k));
+                }
+            }
+        }
+        let mut fast_grid = vec![0.0_f64; n * n];
+        let inv_w = 1.0 / fast_w_sum;
+        for &(p, k) in &stencil {
+            fast_grid[p] += k * inv_w;
+        }
+
+        assert_eq!(fast_w_sum, ref_w_sum);
+        for p in 0..(n * n) {
+            let err = (fast_grid[p] - ref_grid[p]).abs();
+            assert!(err <= 1.0e-12 * ref_grid[p].abs().max(1.0e-15), "px {p}: err={err:.3e}");
         }
     }
 }
