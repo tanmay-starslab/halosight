@@ -399,7 +399,7 @@ fn xray_band_lambda_proxy_fast(temp_k: f64, t_sqrt_cached: f64, z_zsun: f64) -> 
         return (kt_sqrt * (-0.5 / kt_kev).exp()).max(0.0);
     }
     let lut = xray_proxy_lut();
-    let pos = ((kt_kev.ln() - lut.u_min) * lut.inv_h).clamp(0.0, (XRAY_LUT_BINS - 1) as f64);
+    let pos = ((kt_kev.ln() - lut.u_min) * lut.inv_h).clamp(0.0, XRAY_LUT_BINS as f64);
     let idx = (pos as usize).min(XRAY_LUT_BINS - 1);
     let s = pos - (idx as f64);
     let s2 = s * s;
@@ -2332,11 +2332,15 @@ mod tests {
 
     #[test]
     fn xray_proxy_fast_lut_and_combined_quantiles_parity() {
-        // 1. X-ray proxy LUT parity (<= 1e-12 relative error across all hot temperatures & Z)
+        // 1. X-ray proxy LUT parity (<= 1e-12 relative error across all hot temperatures & Z,
+        //    including the top LUT interval right below XRAY_KT_MAX = 100 keV)
         let z_vals = [0.001, 0.01, 0.1, 0.3, 1.0, 3.0, 5.0, 10.0];
-        for step in 0..=2000 {
-            let log_t = 5.5 + (step as f64) * (9.5 - 5.5) / 2000.0;
-            let temp = 10.0_f64.powf(log_t);
+        let mut temps: Vec<f64> = (0..=2000)
+            .map(|step| 10.0_f64.powf(5.5 + (step as f64) * (9.5 - 5.5) / 2000.0))
+            .collect();
+        temps.push(99.99 / K_B_KEV);
+        temps.push(99.999 / K_B_KEV);
+        for temp in temps {
             let t_sqrt = temp.sqrt();
             for &z in &z_vals {
                 let ref_val = xray_band_lambda_proxy(temp, z);

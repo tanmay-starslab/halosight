@@ -1855,6 +1855,10 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         }
     }
 
+    if matches!(req.integrator, ReboundIntegrator::Whfast) {
+        whfast_sync(&mut pos, &mut vel, &masses, dt_code, &mut whfast_scratch);
+    }
+
     let energy_final = total_energy(&pos, &vel, &masses, eps2);
     let angmom_final = total_angular_momentum(&pos, &vel, &masses).norm();
     let n_rec = rel_energy_error.len().max(1) as f64;
