@@ -83,19 +83,61 @@ function clampFinite(val: unknown, min: number, max: number): number | null {
 }
 
 /**
+ * Resolves the expected origin for the hosted 3D viewport iframe.
+ * In browser mode (`apiBase === ''`), this matches `hostOrigin` (or `iframeSrc`'s origin).
+ * In Tauri desktop mode (`tauri://localhost` / `http://tauri.localhost`), `Viewport3D` loads
+ * the iframe from `API_BASE` (e.g. `http://127.0.0.1:8790`), so the expected origin is derived
+ * from `apiBase` / `iframeSrc` instead of `window.location.origin`.
+ */
+export function resolveViewportExpectedOrigin(
+  hostOrigin: string,
+  iframeSrc?: string | null,
+  apiBase?: string,
+): string {
+  if (apiBase) {
+    try {
+      const parsed = new URL(apiBase);
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through to iframeSrc / hostOrigin
+    }
+  }
+  if (iframeSrc) {
+    try {
+      const parsed =
+        hostOrigin && hostOrigin !== 'null'
+          ? new URL(iframeSrc, hostOrigin)
+          : new URL(iframeSrc);
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through to hostOrigin
+    }
+  }
+  return hostOrigin;
+}
+
+/**
  * Strict origin + source check for `cgs:keydown` postMessage events from the hosted 3D viewport iframe.
  * Requires a mounted iframe whose `contentWindow` strictly matches `ev.source`, and requires exact
- * origin match whenever the host origin is not `'null'`.
+ * origin match against the resolved viewport origin (handling Tauri desktop `API_BASE` cross-origin
+ * iframes while still rejecting sandboxed `'null'` and untrusted origins).
  */
 export function isTrustedViewportKeydownMessage(
   ev: Pick<MessageEvent, 'origin' | 'source'>,
   iframeWindow: Window | null | undefined,
   hostOrigin: string,
+  iframeSrc?: string | null,
+  apiBase?: string,
 ): boolean {
   if (!iframeWindow || ev.source !== iframeWindow) {
     return false;
   }
-  if (hostOrigin !== 'null' && ev.origin !== hostOrigin) {
+  const expectedOrigin = resolveViewportExpectedOrigin(hostOrigin, iframeSrc, apiBase);
+  if (expectedOrigin !== 'null' && ev.origin !== expectedOrigin) {
     return false;
   }
   return true;

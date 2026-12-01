@@ -104,7 +104,53 @@ describe('main.ts security, shortcuts, deep-link, modal & lifecycle hardening', 
       true,
     );
 
-    assert.match(mainSrc, /isTrustedViewportKeydownMessage\s*\(\s*ev,\s*iframe\?\.contentWindow,\s*window\.location\.origin\s*\)/);
+    // Tauri desktop mode: host is tauri://localhost or http://tauri.localhost while iframe is served from API_BASE (http://127.0.0.1:8790)
+    assert.equal(
+      isTrustedViewportKeydownMessage(
+        { origin: 'http://127.0.0.1:8790', source: iframeWin },
+        iframeWin,
+        'tauri://localhost',
+        'http://127.0.0.1:8790/portals/unified3d/index.html?load_id=1',
+        'http://127.0.0.1:8790',
+      ),
+      true,
+    );
+    assert.equal(
+      isTrustedViewportKeydownMessage(
+        { origin: 'http://127.0.0.1:8790', source: iframeWin },
+        iframeWin,
+        'http://tauri.localhost',
+        'http://127.0.0.1:8790/portals/unified3d/index.html?load_id=1',
+        'http://127.0.0.1:8790',
+      ),
+      true,
+    );
+    // Rejects wrong origin or sandboxed 'null' even in Tauri desktop mode
+    assert.equal(
+      isTrustedViewportKeydownMessage(
+        { origin: 'https://evil.example', source: iframeWin },
+        iframeWin,
+        'tauri://localhost',
+        'http://127.0.0.1:8790/portals/unified3d/index.html?load_id=1',
+        'http://127.0.0.1:8790',
+      ),
+      false,
+    );
+    assert.equal(
+      isTrustedViewportKeydownMessage(
+        { origin: 'null', source: iframeWin },
+        iframeWin,
+        'tauri://localhost',
+        'http://127.0.0.1:8790/portals/unified3d/index.html?load_id=1',
+        'http://127.0.0.1:8790',
+      ),
+      false,
+    );
+
+    assert.match(
+      mainSrc,
+      /isTrustedViewportKeydownMessage\s*\(\s*ev,\s*iframe\?\.contentWindow,\s*window\.location\.origin,\s*iframe\?\.src,\s*API_BASE,?\s*\)/,
+    );
   });
 
   it('Finding 2: store-driven lazy modals report open & clear store flags while unloaded, and store.subscribe gates noteOpened on changed keys', async () => {

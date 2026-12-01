@@ -6424,7 +6424,15 @@ function bootstrap(): void {
       | undefined;
     if (!data || typeof data !== 'object' || data.type !== 'cgs:keydown') return;
     const iframe = viewport.el.querySelector<HTMLIFrameElement>('iframe');
-    if (!isTrustedViewportKeydownMessage(ev, iframe?.contentWindow, window.location.origin)) {
+    if (
+      !isTrustedViewportKeydownMessage(
+        ev,
+        iframe?.contentWindow,
+        window.location.origin,
+        iframe?.src,
+        API_BASE,
+      )
+    ) {
       return;
     }
     const key = typeof data.key === 'string' ? data.key : '';
