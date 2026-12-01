@@ -260,6 +260,67 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(msRatio >= 4.5, `Expected >= 4.5:1 for Light Mode .ms-header-icon, got ${msRatio.toFixed(2)}:1`);
   });
 
+  it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in studio.css', () => {
+    const modalCard = extractRuleBody(studioCss, '.modal-card');
+    assert.match(modalCard, /background:\s*var\(--bg-surface-solid\);/);
+    assert.match(modalCard, /color:\s*var\(--text-primary\);/);
+    assert.match(modalCard, /border:\s*1px solid var\(--border-strong\);/);
+    assert.match(modalCard, /border-radius:\s*14px;/);
+    assert.match(modalCard, /box-shadow:\s*var\(--shadow-modal\);/);
+    assert.match(modalCard, /overflow:\s*hidden;/);
+
+    const modalHeader = extractRuleBody(studioCss, '.modal-card > .modal-header');
+    assert.match(modalHeader, /background:\s*var\(--bg-chrome\);/);
+    assert.match(modalHeader, /padding:\s*12px 16px;/);
+    assert.match(modalHeader, /border-bottom:\s*1px solid var\(--border-hairline\);/);
+  });
+
+  it('gives FitsWorkspace PV diagram panel and canvas wrapper non-zero visible heights', () => {
+    const fitsSrc = readFileSync(resolve(process.cwd(), 'src/components/FitsWorkspace.ts'), 'utf8');
+    const pvVisible = extractRuleBody(fitsSrc, '.cgs-fits-body > .obs2d-pv-panel.visible');
+    assert.match(pvVisible, /height:\s*168px;/);
+    assert.match(pvVisible, /min-height:\s*136px;/);
+    assert.match(
+      fitsSrc,
+      /@media\s*\(max-height:\s*760px\)\s*\{\s*\.cgs-fits-body\s*>\s*\.obs2d-pv-panel\.visible\s*\{[^}]*height:\s*136px;[^}]*min-height:\s*112px;/,
+    );
+
+    const obs2dSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/Observatory2DInspector.ts'),
+      'utf8',
+    );
+    const pvCanvasWrap = extractRuleBody(obs2dSrc, '.obs2d-pv-panel.visible .obs2d-pv-canvas-wrap');
+    assert.match(pvCanvasWrap, /flex:\s*1 1 auto;/);
+    assert.match(pvCanvasWrap, /min-height:\s*96px;/);
+  });
+
+  it('prevents .spectra-row-primary clipping at 1280px with overflow-x and widened 1360px compact breakpoint', () => {
+    const spectraSrc = readFileSync(resolve(process.cwd(), 'src/components/SpectraPane.ts'), 'utf8');
+    const rowPrimary = extractRuleBody(spectraSrc, '.spectra-row-primary');
+    assert.match(rowPrimary, /overflow-x:\s*auto;/);
+    assert.match(rowPrimary, /scrollbar-width:\s*none;/);
+    assert.match(rowPrimary, /min-width:\s*0;/);
+
+    assert.match(spectraSrc, /@media\s*\(max-width:\s*1360px\)\s*\{/);
+    assert.doesNotMatch(spectraSrc, /@media\s*\(max-width:\s*1180px\)\s*\{/);
+    assert.match(
+      spectraSrc,
+      /\.spectra-view-tabs \.segmented-btn,\s*\.studio-shell \.spectra-view-tabs \.segmented-btn\s*\{[^}]*height:\s*24px;[^}]*padding:\s*0 5px;/,
+    );
+    assert.match(
+      spectraSrc,
+      /\.spectra-bar-toggle,\s*\.studio-shell \.spectra-bar-toggle\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*3px;/,
+    );
+    assert.match(
+      studioCss,
+      /@media\s*\(max-width:\s*1360px\)\s*\{[\s\S]*?\.studio-shell \.spectra-view-tabs \.segmented-btn\s*\{[^}]*height:\s*24px;[^}]*padding:\s*0 5px;[^}]*font-size:\s*11px;/,
+    );
+    assert.match(
+      studioCss,
+      /@media\s*\(max-width:\s*1360px\)\s*\{[\s\S]*?\.studio-shell \.spectra-bar-toggle\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*3px;/,
+    );
+  });
+
   it('defines --accent-primary, --bg-elevated, and --bg-input in both Dark and Light themes with WCAG AA button contrast', () => {
     assert.equal(getVarValue(darkThemeBlock, '--bg-elevated'), 'var(--bg-surface-2)');
     assert.equal(getVarValue(lightThemeBlock, '--bg-elevated'), 'var(--bg-surface-2)');
