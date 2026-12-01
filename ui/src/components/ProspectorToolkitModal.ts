@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -670,14 +671,7 @@ export class ProspectorToolkitModal {
     const downloadPy = (): void => {
       if (!this.result) return;
       const blob = new Blob([this.result.run_prospector_py], { type: 'text/x-python' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `run_prospector_z${this.config.redshift.toFixed(2)}.py`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `run_prospector_z${this.config.redshift.toFixed(2)}.py`);
       this.opts.onNotify?.('Downloaded run_prospector.py');
     };
 

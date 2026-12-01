@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import {
   buildOpenRouterAuthUrl,
@@ -2002,14 +2003,7 @@ export class SettingsModal {
       uisfx.play('click');
       const json = settingsStore.exportJson();
       const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'halosight-settings.json';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, 'halosight-settings.json');
       this.opts.onNotify?.('Settings exported', 'Non-secret preferences saved as JSON');
     });
 

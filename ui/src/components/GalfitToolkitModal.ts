@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -788,12 +789,7 @@ export class GalfitToolkitModal {
       const text = this.currentExportText();
       if (!text) return;
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-      const href = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = href;
-      a.download = this.currentExportFilename();
-      a.click();
-      URL.revokeObjectURL(href);
+      triggerBlobDownload(blob, this.currentExportFilename());
     });
   }
 

@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -1415,14 +1416,7 @@ export class RockstarToolkitModal {
     const { filename, content } = this.currentExportText();
     if (!content) return;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
     this.opts.onNotify?.(`Downloaded ${filename}`, 'ROCKSTAR / Consistent-Trees export');
   }
 }

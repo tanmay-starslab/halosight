@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -1235,12 +1236,7 @@ export class SwiftToolkitModal {
 
       stage.querySelector('[data-swt-download]')?.addEventListener('click', () => {
         const blob = new Blob([activeText], { type: 'text/plain;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, filename);
         this.opts.onNotify?.('Downloaded export', filename);
       });
     }

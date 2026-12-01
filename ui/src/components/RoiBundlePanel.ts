@@ -1358,11 +1358,11 @@ export class RoiBundlePanel {
 
   exportCsv(): void {
     const objSlug = sanitizeFilenamePart(this.activeObject?.id ?? 'object');
-    let filename = `cgs_roi_${objSlug}.csv`;
+    let filename = `halosight_roi_${objSlug}.csv`;
     let csv = '';
 
     if (this.activeTab === '2d-pixels') {
-      filename = `cgs_roi_2d_pixels_${objSlug}.csv`;
+      filename = `halosight_roi_2d_pixels_${objSlug}.csv`;
       const d = this.hist2D;
       const lines = [
         `# field=${d.field},unit=${d.unit},samples=${d.sample_count},median=${d.median.toFixed(6)},p16=${d.p16.toFixed(6)},p84=${d.p84.toFixed(6)},sigma_clipped_mean=${d.sigma_clipped_mean.toFixed(6)}`,
@@ -1375,7 +1375,7 @@ export class RoiBundlePanel {
       }
       csv = lines.join('\n');
     } else if (this.activeTab === '3d-cells') {
-      filename = `cgs_roi_3d_cells_${this.activeCellField}_${objSlug}.csv`;
+      filename = `halosight_roi_3d_cells_${this.activeCellField}_${objSlug}.csv`;
       const h3 =
         this.hist3D ??
         deriveHosted3DHistogram(this.roiBox, this.hostedSightlines, this.activeObject, 28);
@@ -1392,7 +1392,7 @@ export class RoiBundlePanel {
       csv = lines.join('\n');
     } else {
       const ionSlug = sanitizeFilenamePart(this.selectedIon.ion);
-      filename = `cgs_roi_bundle_${ionSlug}_${this.gridSize}x${this.gridSize}_${objSlug}.csv`;
+      filename = `halosight_roi_bundle_${ionSlug}_${this.gridSize}x${this.gridSize}_${objSlug}.csv`;
       const b =
         this.bundleData ??
         buildFallbackBundle(

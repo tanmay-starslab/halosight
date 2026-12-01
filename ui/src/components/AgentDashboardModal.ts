@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { escapeHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth';
@@ -2232,14 +2233,7 @@ export class AgentDashboardModal {
 
   private downloadArtifact(art: AiArtifact): void {
     const blob = new Blob([art.content], { type: art.mime_type || 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = art.name;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, art.name);
   }
 
   private async saveSkill(payload: { id: string; title: string; body: string }): Promise<void> {

@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -1825,14 +1826,10 @@ export class DmHaloLabModal {
   private exportCsv(): void {
     if (!this.data?.csv) return;
     const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `cgs_dm_halos_${this.data.source_id}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const filename = `halosight_dm_halos_${this.data.source_id}.csv`;
+    triggerBlobDownload(blob, filename);
     uisfx.play('select');
-    this.opts.onNotify?.('Exported DM Halo CSV', a.download);
+    this.opts.onNotify?.('Exported DM Halo CSV', filename);
   }
 
   private async copyLatex(): Promise<void> {
@@ -1843,13 +1840,9 @@ export class DmHaloLabModal {
       this.opts.onNotify?.('Copied ApJ LaTeX table', '4-model halo comparison ready to paste');
     } catch {
       const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `cgs_dm_halos_${this.data.source_id}.tex`;
-      a.click();
-      URL.revokeObjectURL(url);
-      this.opts.onNotify?.('Downloaded ApJ LaTeX table', a.download);
+      const filename = `halosight_dm_halos_${this.data.source_id}.tex`;
+      triggerBlobDownload(blob, filename);
+      this.opts.onNotify?.('Downloaded ApJ LaTeX table', filename);
     }
   }
 }
