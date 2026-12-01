@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1005,28 +1006,28 @@ export class StellarEvoModal {
     this.kpiStripEl.innerHTML = `
       <div class="stevo-kpi stevo-kpi-accent">
         <span class="stevo-kpi-label">Turnoff Mass <i>M</i><sub>TO</sub></span>
-        <span class="stevo-kpi-val mono">${d.turnoff_mass_msun.toFixed(2)} M<sub>⊙</sub></span>
-        <span class="stevo-kpi-sub mono">${Math.round(d.turnoff_teff_k)} K | <i>M</i><sub>G</sub> ${d.turnoff_m_g_obs.toFixed(2)}</span>
+        <span class="stevo-kpi-val mono">${safeFixed(d.turnoff_mass_msun, 2)} M<sub>⊙</sub></span>
+        <span class="stevo-kpi-sub mono">${Number.isFinite(d.turnoff_teff_k) ? Math.round(d.turnoff_teff_k) : '—'} K | <i>M</i><sub>G</sub> ${safeFixed(d.turnoff_m_g_obs, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Isochrone Age &amp; [Fe/H]</span>
         <span class="stevo-kpi-val mono">${formatAgeLabel(d.age_gyr)}</span>
-        <span class="stevo-kpi-sub mono">[Fe/H] ${formatSigned(d.feh, 2)} | <i>A</i><sub>G</sub> ${d.a_g_mag.toFixed(2)}</span>
+        <span class="stevo-kpi-sub mono">[Fe/H] ${formatSigned(d.feh, 2)} | <i>A</i><sub>G</sub> ${safeFixed(d.a_g_mag, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">RGB Tip &amp; Red Clump</span>
-        <span class="stevo-kpi-val mono">log <i>L</i> ${d.rgb_tip_log_lum.toFixed(2)}</span>
-        <span class="stevo-kpi-sub mono">RC <i>M</i><sub>G</sub> ${d.red_clump_m_g_obs.toFixed(2)} | RMS ${d.cmd_rms_mag.toFixed(2)}</span>
+        <span class="stevo-kpi-val mono">log <i>L</i> ${safeFixed(d.rgb_tip_log_lum, 2)}</span>
+        <span class="stevo-kpi-sub mono">RC <i>M</i><sub>G</sub> ${safeFixed(d.red_clump_m_g_obs, 2)} | RMS ${safeFixed(d.cmd_rms_mag, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Seismic Large Sep. Δ<i>ν</i></span>
-        <span class="stevo-kpi-val mono">${st.delta_nu_uhz.toFixed(2)} μHz</span>
-        <span class="stevo-kpi-sub mono"><i>δν</i><sub>02</sub> = ${d.asteroseismology.small_sep_d02_uhz.toFixed(2)} μHz</span>
+        <span class="stevo-kpi-val mono">${safeFixed(st.delta_nu_uhz, 2)} μHz</span>
+        <span class="stevo-kpi-sub mono"><i>δν</i><sub>02</sub> = ${safeFixed(d.asteroseismology.small_sep_d02_uhz, 2)} μHz</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Peak Power Freq. <i>ν</i><sub>max</sub></span>
-        <span class="stevo-kpi-val mono">${st.nu_max_uhz.toFixed(1)} μHz</span>
-        <span class="stevo-kpi-sub mono"><i>R</i> = ${st.radius_rsun.toFixed(2)} R<sub>⊙</sub> | log <i>g</i> ${st.log_g.toFixed(2)}</span>
+        <span class="stevo-kpi-val mono">${safeFixed(st.nu_max_uhz, 1)} μHz</span>
+        <span class="stevo-kpi-sub mono"><i>R</i> = ${safeFixed(st.radius_rsun, 2)} R<sub>⊙</sub> | log <i>g</i> ${safeFixed(st.log_g, 2)}</span>
       </div>
       <div class="stevo-kpi ${dpiClass}">
         <span class="stevo-kpi-label">Period Spacing Δ<i>Π</i><sub>1</sub></span>

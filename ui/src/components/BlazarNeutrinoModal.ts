@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
+import { safeLog10Fixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -2439,7 +2440,7 @@ export class BlazarNeutrinoModal {
           </div>
           <div class="blz-diag-stat">
             <span class="blz-diag-k">Eddington Ratio P<sub>jet</sub> / L<sub>Edd</sub></span>
-            <span class="blz-diag-v mono">${fmtSci(pb.eddington_ratio, 2)} (M<sub>BH</sub> = 10<sup>${Math.log10(d.m_bh_msun).toFixed(1)}</sup> M<sub>&#9737;</sub>)</span>
+            <span class="blz-diag-v mono">${fmtSci(pb.eddington_ratio, 2)} (M<sub>BH</sub> = 10<sup>${safeLog10Fixed(d.m_bh_msun, 1)}</sup> M<sub>&#9737;</sub>)</span>
           </div>
           <div class="blz-diag-stat">
             <span class="blz-diag-k">1 GeV / 1 TeV Observed &#957;F<sub>&#957;</sub></span>

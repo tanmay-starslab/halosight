@@ -717,6 +717,12 @@ export class ShocksCavitiesModal {
   readonly el: HTMLElement;
   private readonly opts: ShocksCavitiesModalOptions;
   private openState = false;
+  private unsubStore: (() => void) | null = null;
+  private readonly onWindowResize = (): void => {
+    if (this.openState) {
+      requestAnimationFrame(() => this.drawActiveCanvases());
+    }
+  };
   private activeTab: ShocksModalTab = 'shocks';
 
   // Tab 1 state
@@ -755,16 +761,12 @@ export class ShocksCavitiesModal {
     this.renderShell();
 
     // Redraw canvases cleanly when theme changes
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && changed.has('theme')) {
         requestAnimationFrame(() => this.drawActiveCanvases());
       }
     });
-    window.addEventListener('resize', () => {
-      if (this.openState) {
-        requestAnimationFrame(() => this.drawActiveCanvases());
-      }
-    });
+    window.addEventListener('resize', this.onWindowResize);
   }
 
   isOpen(): boolean {
@@ -791,6 +793,13 @@ export class ShocksCavitiesModal {
       uisfx.play('popover-close');
       this.opts.onClose?.();
     }
+  }
+
+  destroy(): void {
+    window.removeEventListener('resize', this.onWindowResize);
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 
   private isLightTheme(): boolean {

@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
@@ -758,6 +759,12 @@ export class LensingPhaseSpaceModal {
   readonly el: HTMLElement;
   private readonly opts: LensingPhaseSpaceModalOptions;
   private openState = false;
+  private unsubStore: (() => void) | null = null;
+  private readonly onWindowResize = (): void => {
+    if (this.openState) {
+      requestAnimationFrame(() => this.drawActiveCanvases());
+    }
+  };
   private activeTab: LensingPhaseModalTab = 'lensing';
 
   // Tab 1 (Gravitational Lensing) state
@@ -795,16 +802,12 @@ export class LensingPhaseSpaceModal {
     this.el.dataset.modal = 'lensing-phase-space';
     this.renderShell();
 
-    store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && changed.has('theme')) {
         requestAnimationFrame(() => this.drawActiveCanvases());
       }
     });
-    window.addEventListener('resize', () => {
-      if (this.openState) {
-        requestAnimationFrame(() => this.drawActiveCanvases());
-      }
-    });
+    window.addEventListener('resize', this.onWindowResize);
   }
 
   isOpen(): boolean {
@@ -832,6 +835,13 @@ export class LensingPhaseSpaceModal {
       uisfx.play('popover-close');
       this.opts.onClose?.();
     }
+  }
+
+  destroy(): void {
+    window.removeEventListener('resize', this.onWindowResize);
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 
   private isLightTheme(): boolean {
@@ -1251,7 +1261,7 @@ export class LensingPhaseSpaceModal {
         <div class="lp-panel">
           <div class="lp-panel-head">
             <span class="lp-panel-title">${formatMathHtml('Weak-Lensing Excess Surface Density $\\Delta\\Sigma(R)$')}</span>
-            <span class="lp-panel-meta">${formatMathHtml(`$\\log_{10} M_{200c} = ${Math.log10(d.m200c_msun).toFixed(2)}$ | $c_{200c} = ${d.c200c.toFixed(1)}$`)}</span>
+            <span class="lp-panel-meta">${formatMathHtml(`$\\log_{10} M_{200c} = ${safeLog10Fixed(d.m200c_msun, 2)}$ | $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</span>
           </div>
           <div class="lp-canvas-wrap">
             <canvas class="lp-canvas" data-canvas="delta-sigma"></canvas>
@@ -1425,8 +1435,8 @@ export class LensingPhaseSpaceModal {
       <div class="lp-kpi-row-4">
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Host Halo $M_{200c}$ & $R_{200c}$')}</div>
-          <div class="lp-kpi-v">${formatMathHtml(`$10^{${Math.log10(d.m200c_msun).toFixed(2)}}\\,M_\\odot$`)}</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$R_{200c} = ${d.r200c_kpc.toFixed(0)}$ kpc | $c_{200c} = ${d.c200c.toFixed(1)}$`)}</div>
+          <div class="lp-kpi-v">${formatMathHtml(`$10^{${safeLog10Fixed(d.m200c_msun, 2)}}\\,M_\\odot$`)}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$R_{200c} = ${safeFixed(d.r200c_kpc, 0)}$ kpc | $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Velocity Dispersion $\\sigma_v$')}</div>
