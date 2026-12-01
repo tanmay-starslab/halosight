@@ -1869,6 +1869,7 @@ pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
 
 struct ParsedNpyArray {
     data: Vec<f32>,
+    shape: Vec<usize>,
     fortran_order: bool,
 }
 
@@ -1886,16 +1887,72 @@ fn header_is_fortran_order(header_str: &str) -> bool {
     rest[colon + 1..].trim_start().starts_with("True")
 }
 
+fn header_shape(header_str: &str) -> Result<Vec<usize>, SnapshotError> {
+    let key_pos = header_str
+        .find("'shape'")
+        .or_else(|| header_str.find("\"shape\""))
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!("Missing 'shape' in NPY header: {header_str}"))
+        })?;
+    let rest = &header_str[key_pos..];
+    let colon = rest.find(':').ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!("Malformed 'shape' in NPY header: {header_str}"))
+    })?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let Some(after_open) = after_colon.strip_prefix('(') else {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "Malformed 'shape' tuple in NPY header: {header_str}"
+        )));
+    };
+    let Some(close_idx) = after_open.find(')') else {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "Unterminated 'shape' tuple in NPY header: {header_str}"
+        )));
+    };
+    let inner = after_open[..close_idx].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dims = Vec::new();
+    for part in inner.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let dim = token.parse::<usize>().map_err(|_| {
+            SnapshotError::InvalidFormat(format!(
+                "Invalid dimension '{token}' in NPY shape: {header_str}"
+            ))
+        })?;
+        dims.push(dim);
+    }
+    Ok(dims)
+}
+
 type Vec3Columns = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 fn split_vec3_npy(arr: &ParsedNpyArray, label: &str) -> Result<Vec3Columns, SnapshotError> {
-    if !arr.data.len().is_multiple_of(3) {
+    let (n, is_planar) = match arr.shape.as_slice() {
+        [n, 3] => (*n, arr.fortran_order),
+        [3, n] => (*n, !arr.fortran_order),
+        _ => {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "{label} array must have shape (N, 3) or (3, N), got {:?}",
+                arr.shape
+            )));
+        }
+    };
+    let expected = n.checked_mul(3).ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!("{label} array shape {:?} overflows", arr.shape))
+    })?;
+    if arr.data.len() != expected {
         return Err(SnapshotError::InvalidFormat(format!(
-            "{label} array length not divisible by 3"
+            "{label} array payload length {} does not match shape {:?}",
+            arr.data.len(),
+            arr.shape
         )));
     }
-    let n = arr.data.len() / 3;
-    if arr.fortran_order {
+    if is_planar {
         Ok((
             arr.data[..n].to_vec(),
             arr.data[n..2 * n].to_vec(),
@@ -1942,6 +1999,7 @@ fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
     let header_str = std::str::from_utf8(&bytes[data_offset - header_len..data_offset])
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     let fortran_order = header_is_fortran_order(header_str);
+    let shape = header_shape(header_str)?;
     let payload = &bytes[data_offset..];
 
     let has_dtype = |toks: &[&str]| toks.iter().any(|t| header_str.contains(t));
@@ -2000,8 +2058,22 @@ fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
         )));
     };
 
+    let expected_len = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!("Overflow computing NPY shape {shape:?}"))
+        })?;
+    if data.len() != expected_len {
+        return Err(SnapshotError::InvalidFormat(format!(
+            "NPY payload length {} does not match header shape {shape:?} (expected {expected_len})",
+            data.len()
+        )));
+    }
+
     Ok(ParsedNpyArray {
         data,
+        shape,
         fortran_order,
     })
 }
@@ -2556,5 +2628,114 @@ mod tests {
             matches!(err, SnapshotError::InvalidFormat(_)),
             "Expected SnapshotError::InvalidFormat for mismatched NPZ column length, got {err:?}"
         );
+    }
+
+    #[test]
+    fn test_split_vec3_npy_shape_and_order_combinations() {
+        let to_le_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // 2 particles: p0 = (10, 30, 50), p1 = (20, 40, 60)
+        // Planar memory: [x0, x1, y0, y1, z0, z1]
+        let planar = to_le_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        // Interleaved memory: [x0, y0, z0, x1, y1, z1]
+        let interleaved = to_le_f32(&[10.0, 30.0, 50.0, 20.0, 40.0, 60.0]);
+
+        let expected = (vec![10.0, 20.0], vec![30.0, 40.0], vec![50.0, 60.0]);
+
+        // (N, 3), C-order -> interleaved
+        let arr_n3_c =
+            parse_npy_array(&build_npy_bytes("<f4", false, "(2, 3)", &interleaved)).unwrap();
+        assert_eq!(arr_n3_c.shape, vec![2, 3]);
+        assert_eq!(split_vec3_npy(&arr_n3_c, "Coordinates").unwrap(), expected);
+
+        // (N, 3), Fortran-order -> planar
+        let arr_n3_f = parse_npy_array(&build_npy_bytes("<f4", true, "(2, 3)", &planar)).unwrap();
+        assert_eq!(arr_n3_f.shape, vec![2, 3]);
+        assert_eq!(split_vec3_npy(&arr_n3_f, "Coordinates").unwrap(), expected);
+
+        // (3, N), C-order -> planar
+        let arr_3n_c = parse_npy_array(&build_npy_bytes("<f4", false, "(3, 2)", &planar)).unwrap();
+        assert_eq!(arr_3n_c.shape, vec![3, 2]);
+        assert_eq!(split_vec3_npy(&arr_3n_c, "Coordinates").unwrap(), expected);
+
+        // (3, N), Fortran-order -> interleaved
+        let arr_3n_f =
+            parse_npy_array(&build_npy_bytes("<f4", true, "(3, 2)", &interleaved)).unwrap();
+        assert_eq!(arr_3n_f.shape, vec![3, 2]);
+        assert_eq!(split_vec3_npy(&arr_3n_f, "Coordinates").unwrap(), expected);
+
+        // Malformed shape (6, 2) with length 12 (divisible by 3) must be rejected
+        let twelve = to_le_f32(&[1.0; 12]);
+        let arr_bad_2d =
+            parse_npy_array(&build_npy_bytes("<f4", false, "(6, 2)", &twelve)).unwrap();
+        let err_2d = split_vec3_npy(&arr_bad_2d, "Coordinates").unwrap_err();
+        assert!(
+            matches!(err_2d, SnapshotError::InvalidFormat(_)),
+            "Expected InvalidFormat for (6, 2) shape, got {err_2d:?}"
+        );
+
+        // 1D shape (6,) must also be rejected for vec3 arrays
+        let arr_bad_1d = parse_npy_array(&build_npy_bytes("<f4", false, "(6,)", &planar)).unwrap();
+        let err_1d = split_vec3_npy(&arr_bad_1d, "Coordinates").unwrap_err();
+        assert!(
+            matches!(err_1d, SnapshotError::InvalidFormat(_)),
+            "Expected InvalidFormat for (6,) shape, got {err_1d:?}"
+        );
+    }
+
+    #[test]
+    fn test_load_npz_3xn_coordinates_and_velocities_both_orders() {
+        use std::io::Write as _;
+
+        let to_le_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // Coordinates: (3, 2) Fortran-order -> interleaved [x0, y0, z0, x1, y1, z1]
+        let coords_npy = build_npy_bytes(
+            "<f4",
+            true,
+            "(3, 2)",
+            &to_le_f32(&[10.0, 30.0, 50.0, 20.0, 40.0, 60.0]),
+        );
+        // Velocities: (3, 2) C-order -> planar [vx0, vx1, vy0, vy1, vz0, vz1]
+        let vels_npy = build_npy_bytes(
+            "<f4",
+            false,
+            "(3, 2)",
+            &to_le_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        );
+
+        let unique = format!(
+            "cgs_npz_3xn_test_{}_{}.npz",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        {
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [("Coordinates.npy", coords_npy), ("Velocities.npy", vels_npy)] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let snap = GasSnapshot::load_npz_file(&path).expect("(3, N) NPZ should load cleanly");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(snap.x_kpc, vec![10.0, 20.0]);
+        assert_eq!(snap.y_kpc, vec![30.0, 40.0]);
+        assert_eq!(snap.z_kpc, vec![50.0, 60.0]);
+        assert_eq!(snap.vx_kms, vec![1.0, 2.0]);
+        assert_eq!(snap.vy_kms, vec![3.0, 4.0]);
+        assert_eq!(snap.vz_kms, vec![5.0, 6.0]);
     }
 }
