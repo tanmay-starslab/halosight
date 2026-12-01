@@ -1626,8 +1626,14 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         let dy = snap.y_kpc[i] as f64 - cy;
         let dz = snap.z_kpc[i] as f64 - cz;
         let r = (dx * dx + dy * dy + dz * dz).sqrt();
-        let m_cell = (snap.mass_msun[i] as f64).max(0.0);
-        let z_sol = (snap.metallicity_zsun[i] as f64).clamp(0.0, 12.0);
+        let m_cell = {
+            let v = snap.mass_msun[i] as f64;
+            if v.is_finite() { v.max(0.0) } else { 0.0 }
+        };
+        let z_sol = {
+            let v = snap.metallicity_zsun[i] as f64;
+            if v.is_finite() { v.clamp(0.0, 12.0) } else { 0.0 }
+        };
         let m_z_cell = m_cell * z_sol * SOLAR_Z_MASS;
         let temp = (snap.temp_k[i] as f64).max(10.0);
         let nh = (snap.nh_cm3[i] as f64).max(0.0);
@@ -1636,7 +1642,13 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         if is_ism {
             m_gas_ism += m_cell;
             let dust_i = if has_dust {
-                (snap.dust_msun[i] as f64).clamp(0.0, m_z_cell * 0.85)
+                let d = snap.dust_msun[i] as f64;
+                let max_dust = (m_z_cell * 0.85).max(0.0);
+                if d.is_finite() {
+                    d.clamp(0.0, max_dust)
+                } else {
+                    0.0
+                }
             } else {
                 // Remy-Ruyer+14 / De Vis+19 metallicity-dependent dust-to-metals fraction
                 let dtm = 0.42 * (z_sol / (0.18 + z_sol));
@@ -2513,5 +2525,31 @@ mod tests {
             last_80.alpha_fe,
             last_ref.alpha_fe
         );
+    }
+
+    #[test]
+    fn snapshot_metal_budget_handles_nan_metallicity_with_dust_without_panic() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(256)).expect("demo-cgm");
+        // Ensure dust is populated and inject NaN metallicity & dust on an ISM cell
+        snap.dust_msun = vec![1.0_f32; snap.len()];
+        let [cx, cy, cz] = snap.effective_center_kpc();
+        snap.x_kpc[0] = cx as f32;
+        snap.y_kpc[0] = cy as f32;
+        snap.z_kpc[0] = cz as f32;
+        snap.temp_k[0] = 1.0e3;
+        snap.nh_cm3[0] = 1.0;
+        snap.metallicity_zsun[0] = f32::NAN;
+        snap.dust_msun[0] = 10.0;
+        if snap.len() > 1 {
+            snap.x_kpc[1] = cx as f32;
+            snap.y_kpc[1] = cy as f32;
+            snap.z_kpc[1] = cz as f32;
+            snap.temp_k[1] = 1.0e3;
+            snap.nh_cm3[1] = 1.0;
+            snap.dust_msun[1] = f32::NAN;
+        }
+        let budget = extract_snapshot_metal_budget(&snap, "NaN Dust Test");
+        assert!(budget.m_z_dust_msun.is_finite() && budget.m_z_ism_gas_msun.is_finite());
+        assert!(budget.frac_dust.is_finite() && budget.frac_ism_gas.is_finite());
     }
 }

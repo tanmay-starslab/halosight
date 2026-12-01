@@ -1510,9 +1510,21 @@ pub fn synthesize_asteroseismology(
     star: StellarStatePoint,
     target_mode: SeismicTargetMode,
 ) -> AsteroseismologyResult {
-    let dnu = star.delta_nu_uhz.max(0.25);
-    let numax = star.nu_max_uhz.max(2.0);
-    let teff = star.teff_k.max(2800.0);
+    let dnu = if star.delta_nu_uhz.is_finite() {
+        star.delta_nu_uhz.max(0.25)
+    } else {
+        DELTA_NU_SUN_UHZ
+    };
+    let numax = if star.nu_max_uhz.is_finite() {
+        star.nu_max_uhz.max(2.0)
+    } else {
+        NU_MAX_SUN_UHZ
+    };
+    let teff = if star.teff_k.is_finite() {
+        star.teff_k.max(2800.0)
+    } else {
+        T_EFF_SUN_K
+    };
 
     // Inverse seismic scaling relations (Kjeldsen & Bedding 1995)
     let seismic_radius_rsun =
@@ -1784,13 +1796,30 @@ pub fn analyze_stellar_evo(req: &StellarEvoRequest) -> StellarEvoResult {
     let t0 = Instant::now();
     let spec = req.preset.spec();
 
-    let age_gyr = req.age_gyr.unwrap_or(spec.age_gyr).clamp(0.010, 13.5);
-    let feh = req.feh.unwrap_or(spec.feh).clamp(-2.5, 0.5);
-    let ebv = req.ebv.unwrap_or(spec.ebv).clamp(0.0, 1.0);
-    let binary_fraction = req.binary_fraction.unwrap_or(0.35).clamp(0.0, 1.0);
+    let age_gyr = req
+        .age_gyr
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.age_gyr)
+        .clamp(0.010, 13.5);
+    let feh = req
+        .feh
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.feh)
+        .clamp(-2.5, 0.5);
+    let ebv = req
+        .ebv
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.ebv)
+        .clamp(0.0, 1.0);
+    let binary_fraction = req
+        .binary_fraction
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.35)
+        .clamp(0.0, 1.0);
     let seismic_mode = req.seismic_target.unwrap_or(spec.default_seismic_target);
     let target_mass_msun = req
         .target_mass_msun
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.default_target_mass_msun)
         .clamp(0.15, 60.0);
 
@@ -2245,5 +2274,34 @@ mod tests {
             assert!(bib.contains("@ARTICLE{Bedding2011"));
             assert!(bib.contains("@ARTICLE{KjeldsenBedding1995"));
         }
+    }
+
+    #[test]
+    fn test_nan_request_and_asteroseismology_bounds_do_not_panic() {
+        let req = StellarEvoRequest {
+            age_gyr: Some(f64::NAN),
+            feh: Some(f64::NAN),
+            ebv: Some(f64::NAN),
+            binary_fraction: Some(f64::NAN),
+            target_mass_msun: Some(f64::NAN),
+            ..Default::default()
+        };
+        let res = analyze_stellar_evo(&req);
+        assert!(!res.isochrone.is_empty());
+        assert!(res
+            .asteroseismology
+            .psd
+            .iter()
+            .all(|b| b.freq_uhz.is_finite() && b.psd_total.is_finite()));
+
+        // Direct call to synthesize_asteroseismology with NaN seismic fields must not panic
+        let mut bad_star = res.isochrone[0].clone();
+        bad_star.delta_nu_uhz = f64::NAN;
+        bad_star.nu_max_uhz = f64::NAN;
+        bad_star.teff_k = f64::NAN;
+        bad_star.has_mixed_modes = true;
+        bad_star.delta_pi1_s = 80.0;
+        let seismo = synthesize_asteroseismology(bad_star, SeismicTargetMode::Solar);
+        assert!(seismo.psd.iter().all(|b| b.psd_total.is_finite()));
     }
 }
