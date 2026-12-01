@@ -1186,6 +1186,75 @@ struct CoreEvaluation {
     neutrino_spectrum: Vec<NeutrinoSpectrumPoint>,
 }
 
+/// Solve the coupled SSC photon-density and radiative-cooling fixed-point equations:
+///   u_tot(u) = u_B' + f_KN,SSC * u + f_KN,EC * u_ext' + 1e-30
+///   t_cool(u) = 3 m_e c^2 / (4 sigma_T c * max(u_tot(u), 1e-12) * max(gamma_b, 2))
+///   eta(u) = clamp(t_dyn' / (t_dyn' + t_cool(u)), 0.05, 0.85)
+///   G(u) = u_e' * eta(u) * (u_B' / u_tot(u))
+///
+/// Because eta(u) / u_tot(u) is continuous and strictly decreasing for u >= 0,
+/// G(u) is strictly decreasing and F(u) = u - G(u) has a unique fixed point u* in [G(G(0)), G(0)].
+fn solve_self_consistent_ssc_cooling(
+    u_b_prime: f64,
+    u_ext_kn_prime: f64,
+    f_kn_ssc: f64,
+    u_e_prime: f64,
+    t_dyn_prime: f64,
+    gamma_b: f64,
+) -> (f64, f64, f64) {
+    let gamma_eff = gamma_b.max(2.0);
+    let eval = |u_sync: f64| -> (f64, f64, f64) {
+        let u_tot = u_b_prime + u_sync * f_kn_ssc + u_ext_kn_prime + 1e-30;
+        let t_cool = (3.0 * ME_C2_ERG)
+            / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_tot.max(1e-12) * gamma_eff);
+        let eff = (t_dyn_prime / (t_dyn_prime + t_cool)).clamp(0.05, 0.85);
+        let u_sync_supported = u_e_prime * eff * (u_b_prime / u_tot);
+        (u_sync_supported, u_tot, eff)
+    };
+
+    let (u_hi, u_tot_0, eff_0) = eval(0.0);
+    if !u_hi.is_finite() || u_hi <= 0.0 {
+        return (0.0, u_tot_0, eff_0);
+    }
+
+    let (u_lo, _, _) = eval(u_hi);
+    if (u_hi - u_lo).abs() <= 1e-12 * u_hi {
+        let (_, u_tot, eff) = eval(u_hi);
+        return (u_hi, u_tot, eff);
+    }
+
+    // Since G(u) is strictly decreasing, u* is guaranteed to lie in [u_lo, u_hi].
+    let mut lo = u_lo.max(0.0);
+    let mut hi = u_hi;
+    for _ in 0..80 {
+        let mid = if lo > 0.0 {
+            (0.5 * (lo.ln() + hi.ln())).exp()
+        } else {
+            0.5 * hi
+        };
+        let (g_mid, u_tot_mid, eff_mid) = eval(mid);
+        if (mid - g_mid).abs() <= 1e-12 * mid.max(g_mid).max(1e-30) {
+            return (mid, u_tot_mid, eff_mid);
+        }
+        if mid < g_mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if (hi - lo) <= 1e-12 * hi {
+            break;
+        }
+    }
+
+    let u_sync_star = if lo > 0.0 {
+        (0.5 * (lo.ln() + hi.ln())).exp()
+    } else {
+        0.5 * (lo + hi)
+    };
+    let (_, u_tot_star, eff_star) = eval(u_sync_star);
+    (u_sync_star, u_tot_star, eff_star)
+}
+
 fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let z = req.redshift;
     let d_l_mpc = blazar_luminosity_distance_mpc(z);
@@ -1233,26 +1302,19 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let x_kn_ec = (4.0 * gamma_b * H_PLANCK_CGS * nu_ext_prime) / ME_C2_ERG;
     let f_kn_ec = 1.0 / (1.0 + x_kn_ec).powf(0.85);
 
-    // Radiative cooling timescale ratio t_dyn / t_cool -> electron radiative efficiency.
-    // First-pass estimate includes magnetic + KN-weighted external radiation energy density
-    // to self-consistently estimate u_sync_prime, then iterates once with full
-    // u_tot_cool = u_b_prime + u_sync_prime * f_kn_ssc + u_ext_prime * f_kn_ec.
+    // Radiative cooling timescale ratio t_dyn / t_cool -> electron radiative efficiency,
+    // solved self-consistently with the comoving synchrotron photon energy density u_sync_prime
+    // and full cooling field u_tot_cool = u_b_prime + u_sync_prime * f_kn_ssc + u_ext_prime * f_kn_ec.
     let t_dyn_prime = r_blob / C_LIGHT_CGS;
-    let u_cool_init = (u_b_prime + u_ext_prime * f_kn_ec).max(1e-12);
-    let t_cool_init_prime = (3.0 * ME_C2_ERG)
-        / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_cool_init * gamma_b.max(2.0));
-    let cooling_eff_init = (t_dyn_prime / (t_dyn_prime + t_cool_init_prime)).clamp(0.05, 0.85);
-
-    // Self-consistent synchrotron comoving energy density
-    let l_sync_est_prime =
-        cooling_eff_init * l_e_prime * (u_b_prime / (u_b_prime + u_ext_prime * f_kn_ec + 1e-15));
-    let u_sync_prime =
-        l_sync_est_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
-
-    let u_tot_cool = u_b_prime + u_sync_prime * f_kn_ssc + u_ext_prime * f_kn_ec + 1e-30;
-    let t_cool_rad_prime = (3.0 * ME_C2_ERG)
-        / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_tot_cool.max(1e-12) * gamma_b.max(2.0));
-    let cooling_eff = (t_dyn_prime / (t_dyn_prime + t_cool_rad_prime)).clamp(0.05, 0.85);
+    let u_e_prime = l_e_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
+    let (u_sync_prime, u_tot_cool, cooling_eff) = solve_self_consistent_ssc_cooling(
+        u_b_prime,
+        u_ext_prime * f_kn_ec,
+        f_kn_ssc,
+        u_e_prime,
+        t_dyn_prime,
+        gamma_b,
+    );
 
     let l_rad_e_prime = cooling_eff * l_e_prime;
     let l_sync_prime = l_rad_e_prime * (u_b_prime / u_tot_cool);
@@ -1266,7 +1328,6 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let l_ec_obs = l_ec_prime * d4;
 
     // Synchrotron Self-Absorption frequency (observer frame)
-    let u_e_prime = l_e_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
     let nu_ssa_prime = 1.2e10
         * (b_g / 1.0).powf(0.35)
         * ((u_e_prime * r_blob / 1e15).max(1e-12)).powf(0.28);
@@ -2230,6 +2291,100 @@ mod tests {
         assert!(
             tested_off_axis_below_unity,
             "Test must cover deep off-axis angles with delta_D^4 / Gamma^2 < 0.01"
+        );
+    }
+
+    #[test]
+    fn test_compact_luminous_ssc_zone_converges_self_consistently() {
+        // Compact, luminous SSC zone using valid UI inputs (negligible external field):
+        // log10(R) = 13.2, log10(L_e) = 47, log10(gamma_b) = 1.5, B = 0.8 G, Gamma = 15.
+        // Without fixed-point convergence, the first pass overestimates u_sync_prime (~2.3e5 erg/cm^3),
+        // driving cooling_eff spuriously to 0.85 while the resulting L'_sync only supports ~0.43 erg/cm^3.
+        let mut req = BlazarNeutrinoRequest::from_preset(BlazarPreset::Txs0506);
+        req.log10_r_blob_cm = 13.2;
+        req.log10_l_e_erg_s = 47.0;
+        req.log10_l_p_erg_s = 40.0; // negligible hadronic contribution so p_rad / L_e == cooling_eff
+        req.log10_gamma_b = 1.5;
+        req.b_field_g = 0.8;
+        req.gamma_bulk = 15.0;
+        req.log10_u_ext_cgs = -8.5;
+
+        let r_blob = 10.0_f64.powf(req.log10_r_blob_cm);
+        let l_e = 10.0_f64.powf(req.log10_l_e_erg_s);
+        let gamma = req.gamma_bulk;
+        let gamma_b = 10.0_f64.powf(req.log10_gamma_b);
+        let b_g = req.b_field_g;
+        let u_b_prime = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+        let u_ext_prime = gamma * gamma * 10.0_f64.powf(req.log10_u_ext_cgs);
+        let l_e_prime = l_e / (gamma * gamma);
+        let u_e_prime = l_e_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
+        let t_dyn_prime = r_blob / C_LIGHT_CGS;
+
+        let nu_sync_prime_pk = (4.0 / 3.0) * NU_LARMOR_PER_G * b_g * gamma_b * gamma_b;
+        let x_kn_ssc = (4.0 * gamma_b * H_PLANCK_CGS * nu_sync_prime_pk) / ME_C2_ERG;
+        let f_kn_ssc = 1.0 / (1.0 + x_kn_ssc).powf(0.85);
+        let nu_ext_prime = (1.2 * EV_TO_ERG / H_PLANCK_CGS) * gamma;
+        let x_kn_ec = (4.0 * gamma_b * H_PLANCK_CGS * nu_ext_prime) / ME_C2_ERG;
+        let f_kn_ec = 1.0 / (1.0 + x_kn_ec).powf(0.85);
+
+        let (u_sync_prime, u_tot_cool, cooling_eff) = solve_self_consistent_ssc_cooling(
+            u_b_prime,
+            u_ext_prime * f_kn_ec,
+            f_kn_ssc,
+            u_e_prime,
+            t_dyn_prime,
+            gamma_b,
+        );
+
+        // Verify fixed-point self-consistency: u_sync_prime == L'_sync / (4 pi R^2 c)
+        let l_sync_prime = cooling_eff * l_e_prime * (u_b_prime / u_tot_cool);
+        let u_sync_supported =
+            l_sync_prime / (4.0 * std::f64::consts::PI * r_blob * r_blob * C_LIGHT_CGS);
+        assert!(
+            (u_sync_prime - u_sync_supported).abs() <= 1e-10 * u_sync_prime,
+            "u_sync_prime must match supported synchrotron density: u_sync={u_sync_prime}, supported={u_sync_supported}"
+        );
+        assert!(
+            (u_sync_prime - 77.3).abs() < 2.0,
+            "Converged compact SSC density should be ~77 erg/cm^3 (got {u_sync_prime})"
+        );
+        assert!(
+            (cooling_eff - 0.05).abs() < 1e-9,
+            "Converged cooling efficiency should remain at the 0.05 floor (got {cooling_eff})"
+        );
+
+        // End-to-end check: intrinsic radiative efficiency matches converged cooling_eff (~0.05, not 0.85)
+        let res = analyze_blazar_neutrino(&req);
+        let measured_eff = res.power_budget.p_rad_erg_s / res.l_e_erg_s;
+        assert!(
+            (measured_eff - cooling_eff).abs() < 1e-4,
+            "End-to-end radiative efficiency must match converged cooling_eff (got {measured_eff}, expected {cooling_eff})"
+        );
+        assert!(res.compton_dominance.is_finite() && res.compton_dominance > 0.0);
+        assert!(res.tau_gg_internal_10gev.is_finite());
+
+        // Also check an intermediate/fast-cooling compact SSC zone (higher gamma_b = 10^3.2)
+        // to ensure convergence holds when cooling_eff is above the floor.
+        let gamma_b_fast = 10.0_f64.powf(3.2);
+        let nu_sync_fast = (4.0 / 3.0) * NU_LARMOR_PER_G * b_g * gamma_b_fast * gamma_b_fast;
+        let x_kn_fast = (4.0 * gamma_b_fast * H_PLANCK_CGS * nu_sync_fast) / ME_C2_ERG;
+        let f_kn_fast = 1.0 / (1.0 + x_kn_fast).powf(0.85);
+        let (u_sync_fast, u_tot_fast, eff_fast) = solve_self_consistent_ssc_cooling(
+            u_b_prime,
+            u_ext_prime * f_kn_ec,
+            f_kn_fast,
+            u_e_prime,
+            t_dyn_prime,
+            gamma_b_fast,
+        );
+        let u_sync_fast_supported = u_e_prime * eff_fast * (u_b_prime / u_tot_fast);
+        assert!(
+            (u_sync_fast - u_sync_fast_supported).abs() <= 1e-10 * u_sync_fast,
+            "Fast-cooling compact SSC zone must also satisfy fixed point: {u_sync_fast} vs {u_sync_fast_supported}"
+        );
+        assert!(
+            eff_fast > 0.05,
+            "Higher gamma_b compact SSC zone should cool above the 0.05 floor (got {eff_fast})"
         );
     }
 }
