@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Targeted regression tests for README, GUIDE, API, and JOSS paper accuracy."""
+
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class TestDocsAccuracy(unittest.TestCase):
+    def test_paper_module_modal_server_and_test_counts(self) -> None:
+        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
+
+        core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
+        pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+        self.assertIn(f"{pub_mod_count} public scientific modules", paper)
+        self.assertIn(f"{pub_mod_count} public modules", paper)
+
+        main_ts = (ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8")
+        lazy_modal_count = len(re.findall(r"\bcreateLazyModal\(", main_ts))
+        self.assertIn(f"{lazy_modal_count} registered interactive studio modals", paper)
+        self.assertIn(f"{lazy_modal_count} registered lazy modals", paper)
+
+        server_rs_count = len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
+        self.assertIn(f"{server_rs_count}-file Tokio/Axum", paper)
+
+        rust_tests = 0
+        for rs in (ROOT / "crates").rglob("*.rs"):
+            rust_tests += len(re.findall(r"#\[(?:tokio::)?test\]", rs.read_text(encoding="utf-8", errors="replace")))
+        self.assertGreaterEqual(rust_tests, 1700)
+        self.assertIn("`1,700+` Rust unit, physics, and full-observatory API contract tests", paper)
+
+        ts_tests = 0
+        for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
+            ts_tests += len(re.findall(r"(?:^|\W)(?:it|test)\(", ts.read_text(encoding="utf-8", errors="replace")))
+        self.assertGreaterEqual(ts_tests, 710)
+        self.assertIn("`710+` TypeScript unit tests", paper)
+        self.assertIn("6-invariant static UI/README audits", paper)
+
+    def test_guide_labs_hub_counts_and_30_toolkits(self) -> None:
+        guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        labs_ts = (ROOT / "ui" / "src" / "components" / "LabsHubModal.ts").read_text(encoding="utf-8")
+        cats = Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts))
+        total_tools = sum(cats.values())
+
+        self.assertIn(f"Labs Hub ({total_tools} Astrophysics Tools)", guide)
+        self.assertIn(f"**{total_tools} astrophysics tools**", guide)
+        self.assertIn(f"CGM &amp; Spectroscopy (`{cats['cgm-spectroscopy']}` tools)", guide)
+        self.assertIn(f"Galaxy, ISM &amp; Stars (`{cats['galaxy-ism']}` tools)", guide)
+        self.assertIn(f"High-Energy &amp; Clusters (`{cats['high-energy']}` tools)", guide)
+        self.assertIn(f"Cosmology &amp; Exoplanets (`{cats['cosmology-exoplanets']}` tools)", guide)
+        self.assertIn(f"Data &amp; Compute (`{cats['data-compute']}` tools)", guide)
+
+        reg_ts = (ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts").read_text(encoding="utf-8")
+        toolkit_count = len(re.findall(r"^\s+id:\s*['\"]([^'\"]+)['\"]", reg_ts, re.MULTILINE))
+        self.assertEqual(toolkit_count, 30)
+        self.assertIn("30/30 Dual-Engine", guide)
+
+        # Verify all 11 previously omitted toolkits are documented in GUIDE.md
+        for token in (
+            "RADEX",
+            "Enzo / Grackle",
+            "RAMSES",
+            "CAMB / CLASS",
+            "lenstronomy",
+            "emcee / dynesty",
+            "AREPO / SubLink",
+            "ROCKSTAR",
+            "GIZMO / FIRE-2",
+            "MESA",
+            "SWIFT",
+        ):
+            self.assertIn(token, guide, f"Missing toolkit '{token}' in docs/GUIDE.md")
+
+        # Verify pPXF is in CGM & Spectroscopy and pynbody is in Galaxy, ISM & Stars
+        cgm_line = next(l for l in guide.splitlines() if "CGM &amp; Spectroscopy (" in l)
+        gal_line = next(l for l in guide.splitlines() if "Galaxy, ISM &amp; Stars (" in l)
+        self.assertIn("pPXF", cgm_line)
+        self.assertNotIn("pPXF", gal_line)
+        self.assertIn("pynbody", gal_line)
+
+    def test_guide_four_workspace_tabs_and_shortcuts(self) -> None:
+        guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        router = (ROOT / "ui" / "src" / "state" / "workspaceRouter.ts").read_text(encoding="utf-8")
+
+        for label in ("3D View", "2D Maps", "Spectra", "Studio"):
+            self.assertIn(f"label: '{label}'", router)
+            self.assertIn(f"**{label}", guide)
+
+        for idx in range(1, 5):
+            self.assertIn(f"Alt+Shift+{idx}", guide)
+        self.assertIn("`Alt+Shift+1` / `2` / `3` / `4`", guide)
+
+    def test_api_vo_citations_halosight_branding(self) -> None:
+        api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
+        citations_line = next(l for l in api_md.splitlines() if "`/api/vo/citations`" in l)
+        self.assertIn("HaloSight", citations_line)
+        self.assertNotIn("Cosmic Gas Studio", citations_line)
+
+    def test_paper_bib_and_benchmark_summary_citations(self) -> None:
+        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
+        bib = (ROOT / "paper" / "paper.bib").read_text(encoding="utf-8")
+        summary_md = (ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
+        summary_json = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+
+        bib_keys = set(re.findall(r"@\w+\{([^,\s]+),", bib))
+        cited_keys = set(re.findall(r"@([A-Za-z0-9_:-]+)", paper)) & bib_keys
+        unused = bib_keys - cited_keys
+        self.assertEqual(unused, set(), f"Unused BibTeX entries found: {sorted(unused)}")
+        self.assertNotIn("Chatzikos2023", bib_keys)
+
+        n = len(cited_keys)
+        self.assertIn(f"JOSS Citations Resolved:** `{n} / {n}` (0 unresolved)", summary_md)
+        pv = summary_json["paper_validation"]
+        self.assertEqual(pv["cited_count"], n)
+        self.assertEqual(pv["bib_entries_count"], n)
+        self.assertEqual(pv["unresolved_citations"], [])
+        self.assertEqual(pv["unused_bib_entries"], [])
+
+    def test_readme_16_ion_consistency(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("### 3D Volumetric Halo and Linked 16-Ion Spectra", readme)
+        self.assertNotIn("Linked 12-Ion Spectra", readme)
+        self.assertIn("16-ion absorption spectra grid", readme)
+        self.assertIn("16-ion synthetic absorption grid", readme)
+
+    def test_all_relative_markdown_links_resolve(self) -> None:
+        md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+        html_link_re = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
+        docs = [
+            ROOT / "README.md",
+            ROOT / "docs" / "GUIDE.md",
+            ROOT / "docs" / "API.md",
+            ROOT / "paper" / "paper.md",
+            ROOT / "paper" / "benchmark_summary.md",
+        ]
+        broken: list[str] = []
+        for doc in docs:
+            text = doc.read_text(encoding="utf-8")
+            for link in md_link_re.findall(text) + html_link_re.findall(text):
+                if link.startswith(("http://", "https://", "mailto:", "data:", "#")):
+                    continue
+                clean = link.split("#", 1)[0].split("?", 1)[0].strip()
+                if not clean:
+                    continue
+                target = (doc.parent / clean).resolve()
+                if not target.exists():
+                    broken.append(f"{doc.relative_to(ROOT)}: broken link '{link}'")
+        self.assertEqual(broken, [], "\n".join(broken))
+
+
+if __name__ == "__main__":
+    unittest.main()
