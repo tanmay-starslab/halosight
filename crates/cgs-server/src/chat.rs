@@ -812,7 +812,13 @@ impl RateLimiter {
     }
 }
 
-/// Extract client IP from `X-Forwarded-For` (when `trust_proxy == true`) or peer address.
+/// Extract client IP from all `X-Forwarded-For` header lines (when `trust_proxy == true`)
+/// or the peer address.
+///
+/// Per RFC 7230, proxies may append the real client IP as a separate `X-Forwarded-For`
+/// header line rather than comma-joining into the first header, so all header occurrences
+/// are collected in order. The selected hop must parse as a valid `IpAddr`; otherwise we
+/// fall back to `peer` so spoofed garbage cannot bypass rate limits or churn buckets.
 pub fn extract_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -820,19 +826,26 @@ pub fn extract_client_ip(
     trusted_hops: usize,
 ) -> String {
     if trust_proxy {
-        if let Some(raw) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            let hops: Vec<&str> = raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !hops.is_empty() {
-                let back = trusted_hops.max(1).min(hops.len());
-                let picked = hops[hops.len() - back];
-                return picked.chars().take(64).collect();
+        let mut hops: Vec<&str> = Vec::new();
+        for val in headers.get_all("x-forwarded-for") {
+            if let Ok(raw) = val.to_str() {
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        hops.push(trimmed);
+                    }
+                }
+            }
+        }
+        if !hops.is_empty() {
+            let back = trusted_hops.max(1).min(hops.len());
+            let picked = hops[hops.len() - back];
+            let candidate = picked
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(picked);
+            if let Ok(ip) = candidate.parse::<IpAddr>() {
+                return ip.to_string();
             }
         }
     }
@@ -844,7 +857,7 @@ pub fn extract_client_ip(
 /// - IPv4 -> unchanged (`a.b.c.d`)
 /// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> `a.b.c.d`
 /// - IPv6 -> `/64` network prefix (`xxxx:xxxx:xxxx:xxxx::/64`)
-/// - Unparsable -> returned as-is
+/// - Unparsable -> collapsed to `"invalid"` so arbitrary strings cannot churn the LRU
 pub fn client_key(ip: &str) -> String {
     let trimmed = ip.trim();
     match trimmed.parse::<IpAddr>() {
@@ -856,7 +869,7 @@ pub fn client_key(ip: &str) -> String {
             let hi = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000u128;
             format!("{}/64", Ipv6Addr::from(hi))
         }
-        Err(_) => trimmed.to_string(),
+        Err(_) => "invalid".to_string(),
     }
 }
 
@@ -2339,6 +2352,35 @@ mod tests {
         assert_eq!(extract_client_ip(&h, Some(peer), true, 1), "3.3.3.3");
         assert_eq!(extract_client_ip(&h, Some(peer), true, 2), "2.2.2.2");
         assert_eq!(extract_client_ip(&h, Some(peer), true, 5), "1.1.1.1");
+    }
+
+    #[test]
+    fn test_extract_client_ip_multiple_xff_headers_and_invalid_fallback() {
+        let peer: SocketAddr = "10.0.0.1:12345".parse().unwrap();
+
+        // Attacker sends spoofed first XFF header; reverse proxy appends real client IP
+        // in a second XFF header line. Must read across all header lines, not just the first.
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", HeaderValue::from_static("9.9.9.9"));
+        h.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.20, 203.0.113.7"),
+        );
+        assert_eq!(extract_client_ip(&h, Some(peer), true, 1), "203.0.113.7");
+        assert_eq!(extract_client_ip(&h, Some(peer), true, 2), "198.51.100.20");
+        assert_eq!(extract_client_ip(&h, Some(peer), true, 3), "9.9.9.9");
+
+        // Unparsable XFF value falls back to peer address instead of returning spoofed string.
+        let mut h_bad = HeaderMap::new();
+        h_bad.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip-spoof-123"),
+        );
+        assert_eq!(extract_client_ip(&h_bad, Some(peer), true, 1), "10.0.0.1");
+
+        // client_key collapses unparsable strings to a single fixed bucket.
+        assert_eq!(client_key("spoof-a"), "invalid");
+        assert_eq!(client_key("spoof-b"), "invalid");
     }
 
     #[test]

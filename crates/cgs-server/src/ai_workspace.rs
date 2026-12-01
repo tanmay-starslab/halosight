@@ -20,8 +20,8 @@
 //!   CGS scientific tools with task trace recording and automatic artifact registration.
 
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{ConnectInfo, Path, Query, State},
+    http::{Extensions, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -29,17 +29,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 
 use crate::AppState;
 
 pub const MAX_TASKS: usize = 500;
+pub const MAX_PAUSED_AGENT_RUNS: usize = 64;
+pub const PAUSED_AGENT_RUN_TTL_MS: u64 = 30 * 60 * 1000;
 pub const MAX_ARTIFACTS: usize = 500;
 pub const MAX_AUTOMATIONS: usize = 200;
 pub const MAX_AUTOMATION_RUN_HISTORY: usize = 20;
@@ -52,6 +55,14 @@ pub const MAX_OLLAMA_TAGS_BYTES: usize = 256 * 1024;
 pub const MAX_OPENROUTER_EXCHANGE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_PROXY_TIMEOUT_SECS: u64 = 45;
 pub const OLLAMA_PROBE_TIMEOUT_MS: u64 = 800;
+
+const DEFAULT_LOCAL_LLM_PORTS: [u16; 6] = [11434, 11435, 1234, 8000, 8080, 5000];
+const DEFAULT_SERVER_ENV_PER_HOUR: u32 = 120;
+const DEFAULT_SERVER_ENV_BURST: u32 = 5;
+const DEFAULT_SERVER_ENV_MAX_CONCURRENT: usize = 4;
+const DEFAULT_SERVER_ENV_DAILY_CLIENT_LIMIT: u32 = 50;
+const DEFAULT_SERVER_ENV_DAILY_GLOBAL_LIMIT: u32 = 200;
+const SERVER_ENV_BUDGET_MAX_CLIENTS: usize = 4096;
 
 const DEFAULT_ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
@@ -1094,6 +1105,35 @@ fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn allowed_local_llm_ports() -> Vec<u16> {
+    if let Ok(raw) = std::env::var("CGS_AI_LOCAL_PORTS") {
+        let parsed: Vec<u16> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    DEFAULT_LOCAL_LLM_PORTS.to_vec()
+}
+
+fn is_allowed_gemini_path(path: &str) -> bool {
+    if path == "/v1beta/models" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+        if let Some(model_part) = rest.strip_suffix(":generateContent") {
+            return !model_part.is_empty()
+                && !model_part.contains('/')
+                && !model_part.contains("..")
+                && !model_part.contains('%');
+        }
+    }
+    false
+}
+
 /// Validate and resolve the upstream proxy URL against strict SSRF & provider allowlists.
 pub fn resolve_and_validate_proxy_url(
     provider: AiProvider,
@@ -1133,6 +1173,13 @@ pub fn resolve_and_validate_proxy_url(
     if parsed.fragment().is_some() {
         return Err("Endpoint URL must not contain fragments".into());
     }
+    if parsed.query().is_some() {
+        return Err("Endpoint URL must not contain query strings".into());
+    }
+    let normalized_path = parsed.path().trim_end_matches('/');
+    if normalized_path.contains("..") || normalized_path.contains("//") {
+        return Err("Endpoint URL path contains disallowed traversal sequences".into());
+    }
 
     let scheme = parsed.scheme();
     let host = parsed
@@ -1147,31 +1194,87 @@ pub fn resolve_and_validate_proxy_url(
 
     match provider {
         AiProvider::Anthropic => {
-            if scheme != "https" || host != "api.anthropic.com" {
-                return Err("Anthropic proxy only permits https://api.anthropic.com".into());
+            if scheme != "https"
+                || host != "api.anthropic.com"
+                || parsed.port_or_known_default() != Some(443)
+            {
+                return Err("Anthropic proxy only permits https://api.anthropic.com:443".into());
+            }
+            if !matches!(normalized_path, "/v1/messages" | "/v1/models") {
+                return Err(
+                    "Anthropic proxy only permits /v1/messages or /v1/models paths".into(),
+                );
             }
         }
         AiProvider::Openai => {
-            if scheme != "https" || host != "api.openai.com" {
-                return Err("OpenAI proxy only permits https://api.openai.com".into());
+            if scheme != "https"
+                || host != "api.openai.com"
+                || parsed.port_or_known_default() != Some(443)
+            {
+                return Err("OpenAI proxy only permits https://api.openai.com:443".into());
+            }
+            if !matches!(normalized_path, "/v1/chat/completions" | "/v1/models") {
+                return Err(
+                    "OpenAI proxy only permits /v1/chat/completions or /v1/models paths".into(),
+                );
             }
         }
         AiProvider::Gemini => {
-            if scheme != "https" || host != "generativelanguage.googleapis.com" {
+            if scheme != "https"
+                || host != "generativelanguage.googleapis.com"
+                || parsed.port_or_known_default() != Some(443)
+            {
                 return Err(
-                    "Gemini proxy only permits https://generativelanguage.googleapis.com".into(),
+                    "Gemini proxy only permits https://generativelanguage.googleapis.com:443"
+                        .into(),
+                );
+            }
+            if !is_allowed_gemini_path(normalized_path) {
+                return Err(
+                    "Gemini proxy only permits /v1beta/models or /v1beta/models/<model>:generateContent paths"
+                        .into(),
                 );
             }
         }
         AiProvider::Openrouter => {
-            if scheme != "https" || host != "openrouter.ai" {
-                return Err("OpenRouter proxy only permits https://openrouter.ai".into());
+            if scheme != "https"
+                || host != "openrouter.ai"
+                || parsed.port_or_known_default() != Some(443)
+            {
+                return Err("OpenRouter proxy only permits https://openrouter.ai:443".into());
+            }
+            if !matches!(
+                normalized_path,
+                "/api/v1/chat/completions" | "/api/v1/models"
+            ) {
+                return Err(
+                    "OpenRouter proxy only permits /api/v1/chat/completions or /api/v1/models paths"
+                        .into(),
+                );
             }
         }
         AiProvider::Ollama | AiProvider::OpenaiCompatible => {
             if (scheme != "http" && scheme != "https") || !is_loopback_host(&host) {
                 return Err(
                     "Local Ollama / OpenAI-compatible proxy only permits loopback hosts (127.0.0.1, localhost, ::1)".into(),
+                );
+            }
+            let Some(port) = parsed.port_or_known_default() else {
+                return Err("Local LLM endpoint URL must specify a valid port".into());
+            };
+            let allowed_ports = allowed_local_llm_ports();
+            if !allowed_ports.contains(&port) {
+                return Err(format!(
+                    "Local LLM proxy port {port} is not in the allowed local LLM ports ({allowed_ports:?}); set CGS_AI_LOCAL_PORTS to customize"
+                ));
+            }
+            if !matches!(
+                normalized_path,
+                "/v1/chat/completions" | "/v1/models" | "/api/chat" | "/api/tags"
+            ) {
+                return Err(
+                    "Local LLM proxy only permits /v1/chat/completions, /v1/models, /api/chat, or /api/tags paths"
+                        .into(),
                 );
             }
         }
@@ -1197,9 +1300,14 @@ pub fn resolve_and_validate_proxy_test_url(
 
     let candidate = match custom_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
+            if raw.contains('?') || raw.contains('#') {
+                return Err("Endpoint URL must not contain query strings or fragments".into());
+            }
             let trimmed = raw.trim_end_matches('/');
-            if trimmed.ends_with("/models") {
+            if trimmed.ends_with("/models") || trimmed.ends_with("/api/tags") {
                 trimmed.to_string()
+            } else if trimmed.ends_with("/api/chat") {
+                trimmed.replace("/api/chat", "/api/tags")
             } else if trimmed.ends_with("/v1/messages") {
                 trimmed.replace("/v1/messages", "/v1/models")
             } else if trimmed.ends_with("/chat/completions") {
@@ -1504,6 +1612,157 @@ fn is_loopback_url_host(url: &reqwest::Url) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+struct ServerEnvDailyBudget {
+    utc_day: u64,
+    global_used: u32,
+    per_client: HashMap<String, u32>,
+    daily_client_limit: u32,
+    daily_global_limit: u32,
+}
+
+impl ServerEnvDailyBudget {
+    fn new(daily_client_limit: u32, daily_global_limit: u32) -> Self {
+        Self {
+            utc_day: Self::current_utc_day(),
+            global_used: 0,
+            per_client: HashMap::new(),
+            daily_client_limit,
+            daily_global_limit,
+        }
+    }
+
+    fn current_utc_day() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0)
+    }
+
+    fn maybe_rollover(&mut self, day: u64) {
+        if self.utc_day != day {
+            self.utc_day = day;
+            self.global_used = 0;
+            self.per_client.clear();
+        }
+    }
+
+    fn try_consume(&mut self, client: &str) -> Result<(), &'static str> {
+        let day = Self::current_utc_day();
+        self.maybe_rollover(day);
+        if self.daily_global_limit > 0 && self.global_used >= self.daily_global_limit {
+            return Err("Server environment AI daily global budget exhausted");
+        }
+        let client_used = self.per_client.get(client).copied().unwrap_or(0);
+        if self.daily_client_limit > 0 && client_used >= self.daily_client_limit {
+            return Err("Server environment AI daily per-client budget exhausted");
+        }
+        self.global_used = self.global_used.saturating_add(1);
+        if self.per_client.len() >= SERVER_ENV_BUDGET_MAX_CLIENTS
+            && !self.per_client.contains_key(client)
+        {
+            if let Some(evict_key) = self.per_client.keys().next().cloned() {
+                self.per_client.remove(&evict_key);
+            }
+        }
+        *self.per_client.entry(client.to_string()).or_insert(0) += 1;
+        Ok(())
+    }
+}
+
+struct ServerEnvLimiter {
+    rate_limiter: Mutex<crate::chat::RateLimiter>,
+    daily_budget: Mutex<ServerEnvDailyBudget>,
+    concurrency: Arc<Semaphore>,
+}
+
+impl ServerEnvLimiter {
+    fn from_limits(
+        per_hour: u32,
+        burst: u32,
+        max_concurrent: usize,
+        daily_client_limit: u32,
+        daily_global_limit: u32,
+    ) -> Self {
+        Self {
+            rate_limiter: Mutex::new(crate::chat::RateLimiter::new(
+                per_hour.max(1),
+                burst.max(1),
+                SERVER_ENV_BUDGET_MAX_CLIENTS,
+            )),
+            daily_budget: Mutex::new(ServerEnvDailyBudget::new(
+                daily_client_limit,
+                daily_global_limit,
+            )),
+            concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
+    }
+
+    fn from_env_or_override(env_override: Option<&HashMap<String, String>>) -> Self {
+        let get = |k: &str| -> Option<String> {
+            if let Some(map) = env_override {
+                map.get(k).cloned()
+            } else {
+                std::env::var(k).ok()
+            }
+        };
+        let per_hour = get("CGS_AI_SERVER_ENV_PER_HOUR")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_SERVER_ENV_PER_HOUR);
+        let burst = get("CGS_AI_SERVER_ENV_BURST")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_SERVER_ENV_BURST);
+        let max_concurrent = get("CGS_AI_SERVER_ENV_MAX_CONCURRENT")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_SERVER_ENV_MAX_CONCURRENT);
+        let daily_client = get("CGS_AI_SERVER_ENV_DAILY_CLIENT")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_SERVER_ENV_DAILY_CLIENT_LIMIT);
+        let daily_global = get("CGS_AI_SERVER_ENV_DAILY_GLOBAL")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_SERVER_ENV_DAILY_GLOBAL_LIMIT);
+        Self::from_limits(per_hour, burst, max_concurrent, daily_client, daily_global)
+    }
+
+    fn try_acquire(
+        &self,
+        client_key: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, &'static str)> {
+        let permit = Arc::clone(&self.concurrency)
+            .try_acquire_owned()
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Server environment AI concurrency limit reached; retry shortly",
+                )
+            })?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        {
+            let mut rl = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            if rl.check(client_key, now) > 0.0 {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Server environment AI rate limit exceeded; retry shortly",
+                ));
+            }
+        }
+        {
+            let mut budget = self.daily_budget.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(msg) = budget.try_consume(client_key) {
+                let mut rl = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+                rl.refund(client_key);
+                return Err((StatusCode::TOO_MANY_REQUESTS, msg));
+            }
+        }
+        Ok(permit)
+    }
+}
+
 struct AiWorkspaceInner {
     next_id: AtomicU64,
     tasks: RwLock<Vec<AiTask>>,
@@ -1521,6 +1780,7 @@ struct AiWorkspaceInner {
     ollama_tags_url: String,
     openrouter_exchange_url: String,
     env_override: Option<HashMap<String, String>>,
+    server_env_limiter: ServerEnvLimiter,
 }
 
 impl AiWorkspaceInner {
@@ -1531,6 +1791,66 @@ impl AiWorkspaceInner {
             &self.loopback_proxy_client
         } else {
             &self.proxy_client
+        }
+    }
+
+    /// Centralized task insertion that enforces `MAX_TASKS` and cleans up both
+    /// `cancel_flags` and `paused_agent_runs` whenever an old task is evicted.
+    fn insert_task(&self, task: AiTask, cancel_flag: Arc<AtomicBool>) {
+        if let Ok(mut flags) = self.cancel_flags.write() {
+            flags.insert(task.id.clone(), cancel_flag);
+        }
+        if let Ok(mut guard) = self.tasks.write() {
+            if guard.len() >= MAX_TASKS {
+                let removed = guard.remove(0);
+                if let Ok(mut flags) = self.cancel_flags.write() {
+                    flags.remove(&removed.id);
+                }
+                if let Ok(mut paused) = self.paused_agent_runs.write() {
+                    paused.remove(&removed.id);
+                }
+            }
+            guard.push(task);
+        }
+    }
+
+    fn prune_expired_paused_runs(map: &mut HashMap<String, PausedAgentRun>, now: u64) {
+        map.retain(|_, run| now.saturating_sub(run.paused_at_ms) <= PAUSED_AGENT_RUN_TTL_MS);
+    }
+
+    /// Store a paused agent run with TTL pruning and a strict `MAX_PAUSED_AGENT_RUNS` cap.
+    fn insert_paused_run(&self, task_id: String, mut run: PausedAgentRun) {
+        let now = now_ms();
+        run.paused_at_ms = now;
+        if let Ok(mut map) = self.paused_agent_runs.write() {
+            Self::prune_expired_paused_runs(&mut map, now);
+            while map.len() >= MAX_PAUSED_AGENT_RUNS && !map.contains_key(&task_id) {
+                let oldest_id = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.paused_at_ms)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict) = oldest_id {
+                    map.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            map.insert(task_id, run);
+        }
+    }
+
+    /// Take a non-expired paused agent run for `task_id` (pruning expired runs first).
+    fn take_paused_run(&self, task_id: &str) -> Option<PausedAgentRun> {
+        let now = now_ms();
+        self.paused_agent_runs.write().ok().and_then(|mut map| {
+            Self::prune_expired_paused_runs(&mut map, now);
+            map.remove(task_id)
+        })
+    }
+
+    fn remove_paused_run(&self, task_id: &str) {
+        if let Ok(mut map) = self.paused_agent_runs.write() {
+            map.remove(task_id);
         }
     }
 }
@@ -1554,6 +1874,7 @@ impl AiWorkspaceState {
         let loopback_proxy_client = build_loopback_proxy_client(&user_agent, proxy_timeout);
         let loopback_probe_client =
             build_loopback_probe_client(&user_agent).map_err(|e| e.to_string());
+        let server_env_limiter = ServerEnvLimiter::from_env_or_override(None);
 
         Self {
             inner: Arc::new(AiWorkspaceInner {
@@ -1573,6 +1894,7 @@ impl AiWorkspaceState {
                 ollama_tags_url: DEFAULT_OLLAMA_TAGS_URL.to_string(),
                 openrouter_exchange_url: OPENROUTER_AUTH_KEYS_URL.to_string(),
                 env_override: None,
+                server_env_limiter,
             }),
         }
     }
@@ -1613,6 +1935,8 @@ impl AiWorkspaceState {
             build_loopback_proxy_client("cosmic-gas-studio-test", timeout);
         let loopback_probe_client =
             build_loopback_probe_client("cosmic-gas-studio-test").map_err(|e| e.to_string());
+        let server_env_limiter =
+            ServerEnvLimiter::from_env_or_override(env_override.as_ref());
 
         Self {
             inner: Arc::new(AiWorkspaceInner {
@@ -1632,6 +1956,7 @@ impl AiWorkspaceState {
                 ollama_tags_url,
                 openrouter_exchange_url,
                 env_override,
+                server_env_limiter,
             }),
         }
     }
@@ -1647,6 +1972,18 @@ impl AiWorkspaceState {
 
     fn has_env_key(&self, var_name: &str) -> bool {
         self.read_env_secret(var_name).is_some()
+    }
+
+    /// Whether `use_server_env: true` is permitted on AI proxy/agent endpoints.
+    /// Disabled by default on unauthenticated servers so public deployments cannot have
+    /// their server API keys drained via `/api/ai/proxy`; enabled when `CGS_AUTH_TOKEN`
+    /// is configured or `CGS_AI_ALLOW_SERVER_ENV=1` is explicitly set.
+    fn is_server_env_allowed(&self, auth_token_configured: bool) -> bool {
+        if auth_token_configured {
+            return true;
+        }
+        self.read_env_secret("CGS_AI_ALLOW_SERVER_ENV")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     }
 
     fn alloc_id(&self, prefix: &str) -> String {
@@ -1739,18 +2076,7 @@ pub async fn tasks_post_handler(
     };
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-        flags.insert(id.clone(), cancel_flag);
-    }
-    if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
-        if guard.len() >= MAX_TASKS {
-            let removed = guard.remove(0);
-            if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-                flags.remove(&removed.id);
-            }
-        }
-        guard.push(task.clone());
-    }
+    state.ai_workspace.inner.insert_task(task.clone(), cancel_flag);
 
     (StatusCode::CREATED, Json(json!({ "task": task }))).into_response()
 }
@@ -1765,9 +2091,7 @@ pub async fn tasks_cancel_handler(
             flag.store(true, Ordering::SeqCst);
         }
     }
-    if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
-        paused.remove(&id);
-    }
+    state.ai_workspace.inner.remove_paused_run(&id);
 
     let updated = {
         let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
@@ -2344,9 +2668,26 @@ pub async fn openrouter_pkce_exchange_handler(
     .into_response()
 }
 
+fn extract_server_env_client_key(
+    state: &AppState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> String {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let ip = crate::chat::extract_client_ip(
+        headers,
+        peer,
+        state.chat.config.trust_proxy,
+        state.chat.config.trusted_hops,
+    );
+    crate::chat::client_key(&ip)
+}
+
 /// `POST /api/ai/proxy`
 pub async fn proxy_post_handler(
     State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
     Json(req): Json<AiProxyRequest>,
 ) -> Response {
     let model = req.model.trim();
@@ -2374,12 +2715,31 @@ pub async fn proxy_post_handler(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let mut _server_env_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let resolved_api_key: Option<String> = if req_api_key.is_some() {
         req_api_key
     } else if req.use_server_env {
+        if !state
+            .ai_workspace
+            .is_server_env_allowed(state.auth_token.is_some())
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Server environment API keys are disabled for AI proxy endpoints (provide api_key, or set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)",
+            );
+        }
         match env_var_name_for_provider(req.provider) {
             Some(var_name) => match state.ai_workspace.read_env_secret(var_name) {
-                Some(secret) => Some(secret),
+                Some(secret) => {
+                    let client = extract_server_env_client_key(&state, &extensions, &headers);
+                    match state.ai_workspace.inner.server_env_limiter.try_acquire(&client) {
+                        Ok(permit) => {
+                            _server_env_permit = Some(permit);
+                            Some(secret)
+                        }
+                        Err((status, msg)) => return json_error(status, msg),
+                    }
+                }
                 None => {
                     return json_error(
                         StatusCode::BAD_REQUEST,
@@ -2590,6 +2950,8 @@ pub async fn proxy_post_handler(
 /// and zero API key logging or persistence.
 pub async fn proxy_test_handler(
     State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
     Json(req): Json<AiProxyTestRequest>,
 ) -> Response {
     let model = req.model.trim();
@@ -2617,12 +2979,31 @@ pub async fn proxy_test_handler(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let mut _server_env_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let resolved_api_key: Option<String> = if req_api_key.is_some() {
         req_api_key
     } else if req.use_server_env {
+        if !state
+            .ai_workspace
+            .is_server_env_allowed(state.auth_token.is_some())
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Server environment API keys are disabled for AI proxy endpoints (provide api_key, or set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)",
+            );
+        }
         match env_var_name_for_provider(req.provider) {
             Some(var_name) => match state.ai_workspace.read_env_secret(var_name) {
-                Some(secret) => Some(secret),
+                Some(secret) => {
+                    let client = extract_server_env_client_key(&state, &extensions, &headers);
+                    match state.ai_workspace.inner.server_env_limiter.try_acquire(&client) {
+                        Ok(permit) => {
+                            _server_env_permit = Some(permit);
+                            Some(secret)
+                        }
+                        Err((status, msg)) => return json_error(status, msg),
+                    }
+                }
                 None => {
                     return Json(AiProxyTestResponse {
                         ok: false,
@@ -3441,18 +3822,7 @@ pub async fn execute_post_handler(
             updated_at_ms: ts_start,
         };
         let new_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-            flags.insert(id.clone(), new_flag.clone());
-        }
-        if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
-            if guard.len() >= MAX_TASKS {
-                let removed = guard.remove(0);
-                if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-                    flags.remove(&removed.id);
-                }
-            }
-            guard.push(task);
-        }
+        state.ai_workspace.inner.insert_task(task, new_flag.clone());
         (id, Some(new_flag))
     };
 
@@ -3930,18 +4300,10 @@ pub async fn automations_run_handler(
         updated_at_ms: ts_start,
     };
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-        flags.insert(task_id.clone(), cancel_flag.clone());
-    }
-    if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
-        if guard.len() >= MAX_TASKS {
-            let removed = guard.remove(0);
-            if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-                flags.remove(&removed.id);
-            }
-        }
-        guard.push(initial_task);
-    }
+    state
+        .ai_workspace
+        .inner
+        .insert_task(initial_task, cancel_flag.clone());
 
     let is_cancelled = || -> bool {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -4471,6 +4833,7 @@ struct PausedAgentRun {
     collected_artifacts: Vec<AiArtifact>,
     last_failed_status: Option<StatusCode>,
     continuation: PausedAgentContinuation,
+    paused_at_ms: u64,
 }
 
 fn try_consume_step_confirmation(
@@ -5146,6 +5509,8 @@ async fn invoke_llm_completion(
 /// `cancel_flag`, task trace persistence, and versioned artifact registration.
 pub async fn agent_plan_and_run_handler(
     State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
     Json(req): Json<AgentPlanAndRunRequest>,
 ) -> Response {
     let goal = req.goal.trim().to_string();
@@ -5169,13 +5534,35 @@ pub async fn agent_plan_and_run_handler(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let mut _server_env_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let live_llm_config: Option<(AiProvider, String, Option<String>, Option<String>)> =
         if let Some(provider) = req.provider {
             let resolved_key = if req_api_key.is_some() {
                 req_api_key.clone()
             } else if req.use_server_env {
-                env_var_name_for_provider(provider)
-                    .and_then(|var| state.ai_workspace.read_env_secret(var))
+                if !state
+                    .ai_workspace
+                    .is_server_env_allowed(state.auth_token.is_some())
+                {
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        "Server environment API keys are disabled for AI agent endpoints (provide api_key, or set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)",
+                    );
+                }
+                let secret_opt = env_var_name_for_provider(provider)
+                    .and_then(|var| state.ai_workspace.read_env_secret(var));
+                if let Some(secret) = secret_opt {
+                    let client = extract_server_env_client_key(&state, &extensions, &headers);
+                    match state.ai_workspace.inner.server_env_limiter.try_acquire(&client) {
+                        Ok(permit) => {
+                            _server_env_permit = Some(permit);
+                            Some(secret)
+                        }
+                        Err((status, msg)) => return json_error(status, msg),
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -5251,9 +5638,7 @@ pub async fn agent_plan_and_run_handler(
             task.updated_at_ms = ts_start;
             let cancelled_task = task.clone();
             drop(guard);
-            if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
-                paused.remove(existing_id);
-            }
+            state.ai_workspace.inner.remove_paused_run(existing_id);
             return (
                 StatusCode::CONFLICT,
                 Json(AgentPlanAndRunResponse {
@@ -5281,13 +5666,7 @@ pub async fn agent_plan_and_run_handler(
         }
 
         // Check if this task_id has a paused agent run awaiting per-step confirmation.
-        let paused_opt = state
-            .ai_workspace
-            .inner
-            .paused_agent_runs
-            .write()
-            .ok()
-            .and_then(|mut map| map.remove(existing_id));
+        let paused_opt = state.ai_workspace.inner.take_paused_run(existing_id);
 
         if let Some(paused) = paused_opt {
             let tool_matches = confirmed_tool
@@ -5313,9 +5692,10 @@ pub async fn agent_plan_and_run_handler(
                 let artifacts_resp = paused.collected_artifacts.clone();
                 let paused_goal = paused.goal.clone();
                 let paused_max_steps = paused.max_steps;
-                if let Ok(mut map) = state.ai_workspace.inner.paused_agent_runs.write() {
-                    map.insert(existing_id.to_string(), paused);
-                }
+                state
+                    .ai_workspace
+                    .inner
+                    .insert_paused_run(existing_id.to_string(), paused);
                 return (
                     StatusCode::CONFLICT,
                     Json(AgentPlanAndRunResponse {
@@ -5370,21 +5750,10 @@ pub async fn agent_plan_and_run_handler(
             updated_at_ms: ts_start,
         };
         let flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-            flags.insert(new_id.clone(), flag.clone());
-        }
-        if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
-            if guard.len() >= MAX_TASKS {
-                let removed = guard.remove(0);
-                if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
-                    flags.remove(&removed.id);
-                }
-                if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
-                    paused.remove(&removed.id);
-                }
-            }
-            guard.push(initial_task);
-        }
+        state
+            .ai_workspace
+            .inner
+            .insert_task(initial_task, flag.clone());
         (new_id, flag)
     };
 
@@ -5481,24 +5850,23 @@ pub async fn agent_plan_and_run_handler(
                 pending_step,
             }) = resumed_continuation
             {
-                if let Ok(mut map) = state.ai_workspace.inner.paused_agent_runs.write() {
-                    map.insert(
-                        task_id.clone(),
-                        PausedAgentRun {
-                            goal,
-                            max_steps,
-                            pending_tool: pending_step.tool.clone(),
-                            pending_step: pending_step.clone(),
-                            step_outcomes,
-                            collected_artifacts,
-                            last_failed_status,
-                            continuation: PausedAgentContinuation::Llm {
-                                messages,
-                                pending_step,
-                            },
+                state.ai_workspace.inner.insert_paused_run(
+                    task_id.clone(),
+                    PausedAgentRun {
+                        goal,
+                        max_steps,
+                        pending_tool: pending_step.tool.clone(),
+                        pending_step: pending_step.clone(),
+                        step_outcomes,
+                        collected_artifacts,
+                        last_failed_status,
+                        continuation: PausedAgentContinuation::Llm {
+                            messages,
+                            pending_step,
                         },
-                    );
-                }
+                        paused_at_ms: now_ms(),
+                    },
+                );
             }
             return json_error(
                 StatusCode::BAD_REQUEST,
@@ -5715,26 +6083,23 @@ pub async fn agent_plan_and_run_handler(
                             "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass task_id and confirmed: true)",
                             meta.name, req.tool_policy
                         );
-                        if let Ok(mut paused_map) =
-                            state.ai_workspace.inner.paused_agent_runs.write()
-                        {
-                            paused_map.insert(
-                                task_id.clone(),
-                                PausedAgentRun {
-                                    goal: goal.clone(),
-                                    max_steps,
-                                    pending_tool: meta.name.to_string(),
+                        state.ai_workspace.inner.insert_paused_run(
+                            task_id.clone(),
+                            PausedAgentRun {
+                                goal: goal.clone(),
+                                max_steps,
+                                pending_tool: meta.name.to_string(),
+                                pending_step: canonical_pending.clone(),
+                                step_outcomes: step_outcomes.clone(),
+                                collected_artifacts: collected_artifacts.clone(),
+                                last_failed_status,
+                                continuation: PausedAgentContinuation::Llm {
+                                    messages: messages.clone(),
                                     pending_step: canonical_pending.clone(),
-                                    step_outcomes: step_outcomes.clone(),
-                                    collected_artifacts: collected_artifacts.clone(),
-                                    last_failed_status,
-                                    continuation: PausedAgentContinuation::Llm {
-                                        messages: messages.clone(),
-                                        pending_step: canonical_pending.clone(),
-                                    },
                                 },
-                            );
-                        }
+                                paused_at_ms: now_ms(),
+                            },
+                        );
                         let task = finalize_agent_task(
                             &state,
                             &task_id,
@@ -6041,24 +6406,23 @@ pub async fn agent_plan_and_run_handler(
                     "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass task_id and confirmed: true)",
                     meta.name, req.tool_policy
                 );
-                if let Ok(mut paused_map) = state.ai_workspace.inner.paused_agent_runs.write() {
-                    paused_map.insert(
-                        task_id.clone(),
-                        PausedAgentRun {
-                            goal: goal.clone(),
-                            max_steps,
-                            pending_tool: meta.name.to_string(),
-                            pending_step: canonical_pending.clone(),
-                            step_outcomes: step_outcomes.clone(),
-                            collected_artifacts: collected_artifacts.clone(),
-                            last_failed_status,
-                            continuation: PausedAgentContinuation::Offline {
-                                remaining_steps: planned_steps[idx..].to_vec(),
-                                total_planned,
-                            },
+                state.ai_workspace.inner.insert_paused_run(
+                    task_id.clone(),
+                    PausedAgentRun {
+                        goal: goal.clone(),
+                        max_steps,
+                        pending_tool: meta.name.to_string(),
+                        pending_step: canonical_pending.clone(),
+                        step_outcomes: step_outcomes.clone(),
+                        collected_artifacts: collected_artifacts.clone(),
+                        last_failed_status,
+                        continuation: PausedAgentContinuation::Offline {
+                            remaining_steps: planned_steps[idx..].to_vec(),
+                            total_planned,
                         },
-                    );
-                }
+                        paused_at_ms: now_ms(),
+                    },
+                );
                 let task = finalize_agent_task(
                     &state,
                     &task_id,
@@ -6378,9 +6742,7 @@ fn finalize_agent_task(
         .and_then(|flags| flags.get(task_id).map(|f| f.load(Ordering::SeqCst)))
         .unwrap_or(false);
     if status.is_terminal() {
-        if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
-            paused.remove(task_id);
-        }
+        state.ai_workspace.inner.remove_paused_run(task_id);
     }
     if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
         if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
@@ -7158,7 +7520,13 @@ mod tests {
             .unwrap();
         assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
 
-        // 3. Local loopback Ollama probe succeeds with 200 OK
+        // 3. Local loopback Ollama probe succeeds with 200 OK (using test loopback mode for ephemeral port)
+        let loopback_app = test_app_with_workspace(AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("proxy-test-loopback"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mock_server = tokio::spawn(async move {
@@ -7169,7 +7537,7 @@ mod tests {
             let _ = axum::serve(listener, mock_router).await;
         });
 
-        let ok_resp = app
+        let ok_resp = loopback_app
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -7532,6 +7900,7 @@ mod tests {
 
         let mut env_map = HashMap::new();
         env_map.insert("ANTHROPIC_API_KEY".to_string(), env_secret.to_string());
+        env_map.insert("CGS_AI_ALLOW_SERVER_ENV".to_string(), "1".to_string());
 
         let ws = AiWorkspaceState::with_auth_test_config(
             temp_skills_dir("proxy-env"),
@@ -9874,5 +10243,334 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FOUND);
         handle.abort();
+    }
+
+    #[test]
+    fn proxy_url_validator_enforces_ports_paths_and_rejects_query_strings() {
+        // Cloud providers: reject non-443 ports, query strings, and non-completion/models paths
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Anthropic,
+            "claude-sonnet-4-5",
+            Some("https://api.anthropic.com:8443/v1/messages"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Openai,
+            "gpt-4.1",
+            Some("https://api.openai.com/v1/files"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Openai,
+            "gpt-4.1",
+            Some("https://api.openai.com/v1/batches"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Openrouter,
+            "anthropic/claude-sonnet-4",
+            Some("https://openrouter.ai/api/v1/keys"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Anthropic,
+            "claude-sonnet-4-5",
+            Some("https://api.anthropic.com/v1/messages?debug=1"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Gemini,
+            "gemini-2.5-pro",
+            Some("https://generativelanguage.googleapis.com/v1beta/files"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Gemini,
+            "gemini-2.5-pro",
+            Some("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"),
+            false,
+        )
+        .is_ok());
+
+        // Local providers: reject arbitrary loopback ports, arbitrary paths, and query strings
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Ollama,
+            "llama3",
+            Some("http://127.0.0.1:8790/v1/models"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::OpenaiCompatible,
+            "local",
+            Some("http://127.0.0.1:2375/v1/chat/completions"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Ollama,
+            "llama3",
+            Some("http://127.0.0.1:11434/admin"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Ollama,
+            "llama3",
+            Some("http://127.0.0.1:11434/v1/models?probe=1"),
+            false,
+        )
+        .is_err());
+        assert!(resolve_and_validate_proxy_test_url(
+            AiProvider::Ollama,
+            "llama3",
+            Some("http://127.0.0.1:11434/api/tags"),
+            false,
+        )
+        .is_ok());
+        assert!(resolve_and_validate_proxy_test_url(
+            AiProvider::Ollama,
+            "llama3",
+            Some("http://127.0.0.1:8790/api/stats"),
+            false,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn use_server_env_disabled_by_default_and_rate_limited_when_enabled() {
+        let mock_anthropic = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                Json(json!({
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "usage": { "input_tokens": 1, "output_tokens": 1 }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_anthropic).await;
+        });
+
+        // 1. Without CGS_AI_ALLOW_SERVER_ENV or CGS_AUTH_TOKEN, use_server_env is rejected with 403
+        let mut env_no_optin = HashMap::new();
+        env_no_optin.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string());
+        let ws_blocked = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("env-blocked"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(env_no_optin.clone()),
+        );
+        let app_blocked = test_app_with_workspace(ws_blocked);
+
+        for (uri, body) in [
+            (
+                "/api/ai/proxy",
+                json!({
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-5",
+                    "endpoint_url": format!("http://{addr}/v1/messages"),
+                    "use_server_env": true,
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }),
+            ),
+            (
+                "/api/ai/proxy/test",
+                json!({
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-5",
+                    "endpoint_url": format!("http://{addr}/v1/messages"),
+                    "use_server_env": true
+                }),
+            ),
+            (
+                "/api/ai/agent/plan-and-run",
+                json!({
+                    "goal": "List available catalogs",
+                    "provider": "anthropic",
+                    "base_url": format!("http://{addr}/v1/messages"),
+                    "use_server_env": true
+                }),
+            ),
+        ] {
+            let resp = app_blocked
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{uri} must reject use_server_env when opt-in and CGS_AUTH_TOKEN are absent"
+            );
+        }
+
+        // 2. When CGS_AI_ALLOW_SERVER_ENV=1 is set with tight daily budget (2), 3rd request returns 429
+        let mut env_limited = HashMap::new();
+        env_limited.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string());
+        env_limited.insert("CGS_AI_ALLOW_SERVER_ENV".to_string(), "1".to_string());
+        env_limited.insert("CGS_AI_SERVER_ENV_BURST".to_string(), "10".to_string());
+        env_limited.insert("CGS_AI_SERVER_ENV_DAILY_CLIENT".to_string(), "2".to_string());
+        let ws_limited = AiWorkspaceState::with_auth_test_config(
+            temp_skills_dir("env-limited"),
+            Duration::from_secs(5),
+            64 * 1024,
+            true,
+            DEFAULT_OLLAMA_TAGS_URL.to_string(),
+            OPENROUTER_AUTH_KEYS_URL.to_string(),
+            Some(env_limited),
+        );
+        let app_limited = test_app_with_workspace(ws_limited);
+        let req_body = json!({
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "endpoint_url": format!("http://{addr}/v1/messages"),
+            "use_server_env": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        })
+        .to_string();
+
+        for i in 0..2 {
+            let resp = app_limited
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/proxy")
+                        .header("content-type", "application/json")
+                        .body(Body::from(req_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "request {i} should succeed");
+        }
+        let over_budget = app_limited
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(req_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            over_budget.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "3rd server-env request must be rejected by daily budget"
+        );
+
+        handle.abort();
+    }
+
+    #[test]
+    fn paused_agent_runs_are_evicted_with_tasks_capped_and_expired_by_ttl() {
+        let ws = AiWorkspaceState::new(temp_skills_dir("paused-evict"));
+
+        let make_paused = |id: &str| PausedAgentRun {
+            goal: format!("goal-{id}"),
+            max_steps: 2,
+            pending_tool: "run_voigt_fit".to_string(),
+            pending_step: AgentPlannedStep {
+                tool: "run_voigt_fit".to_string(),
+                arguments: json!({}),
+                rationale: "test".to_string(),
+            },
+            step_outcomes: Vec::new(),
+            collected_artifacts: Vec::new(),
+            last_failed_status: None,
+            continuation: PausedAgentContinuation::Offline {
+                remaining_steps: Vec::new(),
+                total_planned: 1,
+            },
+            paused_at_ms: now_ms(),
+        };
+
+        // 1. Task eviction via insert_task cleans up paused_agent_runs too
+        let first_id = "task-first".to_string();
+        ws.inner.insert_task(
+            AiTask {
+                id: first_id.clone(),
+                title: "first".into(),
+                status: AiTaskStatus::Queued,
+                progress: 0,
+                skill_id: None,
+                automation_id: None,
+                summary: String::new(),
+                tool_trace: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        ws.inner
+            .insert_paused_run(first_id.clone(), make_paused(&first_id));
+        assert!(ws.inner.paused_agent_runs.read().unwrap().contains_key(&first_id));
+
+        for i in 0..MAX_TASKS {
+            let tid = format!("task-fill-{i}");
+            ws.inner.insert_task(
+                AiTask {
+                    id: tid,
+                    title: "fill".into(),
+                    status: AiTaskStatus::Completed,
+                    progress: 100,
+                    skill_id: None,
+                    automation_id: None,
+                    summary: String::new(),
+                    tool_trace: Vec::new(),
+                    created_at_ms: i as u64,
+                    updated_at_ms: i as u64,
+                },
+                Arc::new(AtomicBool::new(false)),
+            );
+        }
+        assert!(
+            !ws.inner.paused_agent_runs.read().unwrap().contains_key(&first_id),
+            "evicting a task must also remove its paused_agent_runs entry"
+        );
+
+        // 2. Hard capacity cap MAX_PAUSED_AGENT_RUNS is enforced
+        for i in 0..(MAX_PAUSED_AGENT_RUNS + 15) {
+            let id = format!("paused-{i}");
+            ws.inner.insert_paused_run(id.clone(), make_paused(&id));
+        }
+        assert_eq!(
+            ws.inner.paused_agent_runs.read().unwrap().len(),
+            MAX_PAUSED_AGENT_RUNS
+        );
+
+        // 3. Expired entries are pruned on take_paused_run
+        let expired_id = "paused-expired".to_string();
+        {
+            let mut map = ws.inner.paused_agent_runs.write().unwrap();
+            let mut old = make_paused(&expired_id);
+            old.paused_at_ms = now_ms().saturating_sub(PAUSED_AGENT_RUN_TTL_MS + 10_000);
+            map.insert(expired_id.clone(), old);
+        }
+        assert!(
+            ws.inner.take_paused_run(&expired_id).is_none(),
+            "expired paused run must be pruned and not resumed"
+        );
     }
 }
