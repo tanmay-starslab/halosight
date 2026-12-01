@@ -72,7 +72,7 @@ type StateUpdateListener = (change: string, state: LiveSessionState) => void;
 
 const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
 
-function resolveLiveWsUrl(explicitToken?: string): string {
+export function resolveLiveWsUrl(explicitToken?: string): string {
   if (typeof window === 'undefined') {
     return 'ws://127.0.0.1:8790/ws/live';
   }
@@ -84,7 +84,20 @@ function resolveLiveWsUrl(explicitToken?: string): string {
   if (!token) {
     try {
       const q = new URLSearchParams(window.location.search).get('live_token');
-      if (q && q.trim()) token = q.trim();
+      if (q && q.trim()) {
+        token = q.trim();
+        try {
+          const cleanedUrl = new URL(window.location.href);
+          cleanedUrl.searchParams.delete('live_token');
+          window.history?.replaceState?.(
+            {},
+            typeof document !== 'undefined' ? document.title : '',
+            cleanedUrl.toString(),
+          );
+        } catch {
+          // Ignore history errors in restricted frames
+        }
+      }
     } catch {
       // ignore
     }

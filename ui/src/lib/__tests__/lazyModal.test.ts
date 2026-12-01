@@ -290,4 +290,52 @@ describe('createLazyModal + ModalManager', () => {
     assert.equal(flaky.isLoaded(), true);
     assert.equal(flaky.isOpen(), true);
   });
+
+  it('catches async open() rejections in both lazy-loaded and cached branches and forwards to onError', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let shouldReject = true;
+
+    class AsyncRejectingModal extends StubModal {
+      async open(...args: unknown[]): Promise<void> {
+        super.open(...args);
+        if (shouldReject) {
+          throw new Error(`async open boom: ${String(args[0] ?? '')}`);
+        }
+      }
+    }
+
+    const modal = createLazyModal(
+      'asyncFailLab',
+      async () => ({ AsyncRejectingModal }),
+      (m) => new m.AsyncRejectingModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    // First call: lazy-loaded branch rejects asynchronously
+    const lazyResult = await modal.open('first-load');
+    assert.equal(lazyResult, null);
+    assert.equal(modal.isLoaded(), true);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].id, 'asyncFailLab');
+    assert.match(String(errors[0].err), /async open boom: first-load/);
+
+    // Second call: cached instance branch rejects asynchronously
+    const cachedResult = await modal.open('cached-call');
+    assert.equal(cachedResult, null);
+    assert.equal(errors.length, 2);
+    assert.equal(errors[1].id, 'asyncFailLab');
+    assert.match(String(errors[1].err), /async open boom: cached-call/);
+
+    // Third call: succeeds once open() resolves
+    shouldReject = false;
+    const okResult = await modal.open('recovered');
+    assert.ok(okResult !== null);
+    assert.equal(errors.length, 2);
+  });
 });

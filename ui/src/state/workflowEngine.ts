@@ -634,7 +634,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Zoom seamlessly across 18 orders of magnitude from exoplanet atmospheres to the 1 Gpc cosmic web and inspect how Milky Way scales anchor the ladder.',
         expectedOutput: 'Interactive logarithmic scale comparator (km, AU, pc, kpc, Mpc, Gpc)',
-        pythonSnippet: `health = client.get("/api/health")\nprint("Step 4 [Scale Ladder]: Cosmic Gas Studio status =", health.get("status", "ok"))`,
+        pythonSnippet: `health = client.get("/api/health")\nprint("Step 4 [Scale Ladder]: HaloSight status =", health.get("status", "ok"))`,
       },
     ],
   },
@@ -685,6 +685,8 @@ export function buildWorkflowShareUrl(workflowId: string, stepIndex = 0): string
   }
   try {
     const url = new URL(window.location.href);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.set('workflow', workflowId);
     url.searchParams.set('step', String(oneBasedStep));
     return url.toString();
@@ -744,7 +746,7 @@ export function exportWorkflowPython(
   return [
     `#!/usr/bin/env python3`,
     `"""`,
-    `Cosmic Gas Studio -- Guided Science Workflow Pipeline`,
+    `HaloSight -- Guided Science Workflow Pipeline`,
     `Workflow  : ${wf.title} (${wf.id})`,
     `Category  : ${wf.categoryLabel}`,
     `Scale     : ${scale} | Target: ${objectName} (${suite})`,

@@ -145,7 +145,7 @@ export function isValidUiMode(v: string): v is UiMode {
 }
 
 /** Generate a safe ASCII filename slug from a project title for `.cgsproj.json` export. */
-export function buildProjectSlug(title: string, fallback = 'cosmic-gas-project'): string {
+export function buildProjectSlug(title: string, fallback = 'halosight-project'): string {
   const slug = title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
