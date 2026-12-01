@@ -281,6 +281,19 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       lightBtnRatio >= 4.5,
       `Expected Light Mode --accent-primary button text contrast >= 4.5:1, got ${lightBtnRatio.toFixed(2)}:1`,
     );
+
+    const ezsModalTs = readFileSync(
+      resolve(process.cwd(), 'src/components/EazySextractorToolkitModal.ts'),
+      'utf8',
+    );
+    const ezsActiveTab = extractRuleBody(ezsModalTs, '.ezs-tab.active');
+    const ezsFgMatch = ezsActiveTab.match(/color:\s*(#[0-9a-fA-F]{6});/);
+    assert.ok(ezsFgMatch, 'Expected hex foreground color on .ezs-tab.active');
+    const ezsRatio = contrastRatio(parseHexRgb(ezsFgMatch[1]), darkAccent);
+    assert.ok(
+      ezsRatio >= 4.5,
+      `Expected Dark Mode .ezs-tab.active contrast >= 4.5:1 against --accent-primary, got ${ezsRatio.toFixed(2)}:1`,
+    );
   });
 
   it('gives FitsWorkspace .obs2d-pv-panel explicit height and min-height so PV canvas never collapses to 0px', () => {
