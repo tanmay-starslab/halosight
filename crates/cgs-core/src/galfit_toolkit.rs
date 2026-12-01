@@ -13,8 +13,9 @@
 //!   exporter, and ADS BibTeX references (`Peng2010AJ....139.2097P`,
 //!   `RodriguezGomez2019MNRAS.483.4140R`).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 /// Maximum supported cutout dimension along each axis for synchronous API fitting.
 pub const MAX_CUTOUT_DIM: usize = 256;
@@ -457,6 +458,52 @@ pub fn build_gaussian_psf_1d(fwhm_px: f64) -> Vec<f64> {
     k
 }
 
+/// Separable 2D Gaussian PSF convolution with edge-clamped boundary conditions using
+/// caller-provided reusable scratch (`tmp`) and output (`out`) buffers.
+fn convolve_gaussian_psf_into(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    kernel: &[f64],
+    tmp: &mut [f64],
+    out: &mut [f64],
+) {
+    let npix = width * height;
+    if kernel.len() <= 1 || width == 0 || height == 0 {
+        out[..npix].copy_from_slice(&image[..npix]);
+        return;
+    }
+    let half = (kernel.len() / 2) as isize;
+    let w_max = width as isize - 1;
+    let h_max = height as isize - 1;
+
+    // Horizontal pass
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - half).clamp(0, w_max) as usize;
+                acc += image[row + sx] * kv;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    // Vertical pass
+    for y in 0..height {
+        let out_row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - half).clamp(0, h_max) as usize;
+                acc += tmp[sy * width + x] * kv;
+            }
+            out[out_row + x] = acc;
+        }
+    }
+}
+
 /// Separable 2D Gaussian PSF convolution with edge-clamped boundary conditions.
 pub fn convolve_gaussian_psf(
     image: &[f64],
@@ -471,34 +518,9 @@ pub fn convolve_gaussian_psf(
     if kernel.len() == 1 {
         return image.to_vec();
     }
-    let half = (kernel.len() / 2) as isize;
     let mut tmp = vec![0.0; width * height];
     let mut out = vec![0.0; width * height];
-
-    // Horizontal pass
-    for y in 0..height {
-        let row = y * width;
-        for x in 0..width {
-            let mut acc = 0.0;
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sx = (x as isize + ki as isize - half).clamp(0, width as isize - 1) as usize;
-                acc += image[row + sx] * kv;
-            }
-            tmp[row + x] = acc;
-        }
-    }
-
-    // Vertical pass
-    for y in 0..height {
-        for x in 0..width {
-            let mut acc = 0.0;
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sy = (y as isize + ki as isize - half).clamp(0, height as isize - 1) as usize;
-                acc += tmp[sy * width + x] * kv;
-            }
-            out[y * width + x] = acc;
-        }
-    }
+    convolve_gaussian_psf_into(image, width, height, &kernel, &mut tmp, &mut out);
     out
 }
 
@@ -998,13 +1020,65 @@ pub fn fit_galfit_2d_lm(
         c2
     };
 
-    let mut cur_spec = params_to_spec(
-        &params,
-        initial.mag_zeropoint,
-        initial.psf_fwhm_px,
-        two_comp,
+    let psf_kernel = build_gaussian_psf_1d(initial.psf_fwhm_px);
+    let zp = initial.mag_zeropoint;
+    let d_mag_factor = -0.4 * LN_10;
+
+    // Reusable buffers hoisted outside the LM loop
+    let mut raw_buf = vec![0.0_f64; npix];
+    let mut tmp_buf = vec![0.0_f64; npix];
+    let mut cur_sersic_psf = vec![0.0_f64; npix];
+    let mut cur_disk_psf = if two_comp {
+        vec![0.0_f64; npix]
+    } else {
+        Vec::new()
+    };
+    let mut cur_model = vec![0.0_f64; npix];
+    let mut cand_sersic_psf = vec![0.0_f64; npix];
+    let mut cand_disk_psf = if two_comp {
+        vec![0.0_f64; npix]
+    } else {
+        Vec::new()
+    };
+    let mut cand_model = vec![0.0_f64; npix];
+    let mut jac = vec![0.0_f64; npar * npix];
+    let mut w_res = vec![0.0_f64; npix];
+    let mut w_col = vec![0.0_f64; npix];
+
+    let render_components = |spec: &GalfitModelSpec,
+                             raw: &mut [f64],
+                             tmp: &mut [f64],
+                             sersic_psf: &mut [f64],
+                             disk_psf: &mut [f64],
+                             model_out: &mut [f64]| {
+        raw.fill(0.0);
+        add_sersic_component(raw, width, height, &spec.sersic, zp);
+        convolve_gaussian_psf_into(raw, width, height, &psf_kernel, tmp, sersic_psf);
+        if let Some(ref disk) = spec.exp_disk {
+            raw.fill(0.0);
+            add_exp_disk_component(raw, width, height, disk, zp);
+            convolve_gaussian_psf_into(raw, width, height, &psf_kernel, tmp, disk_psf);
+            let sky = spec.sky_level;
+            for i in 0..npix {
+                model_out[i] = sersic_psf[i] + disk_psf[i] + sky;
+            }
+        } else {
+            let sky = spec.sky_level;
+            for i in 0..npix {
+                model_out[i] = sersic_psf[i] + sky;
+            }
+        }
+    };
+
+    let mut cur_spec = params_to_spec(&params, zp, initial.psf_fwhm_px, two_comp);
+    render_components(
+        &cur_spec,
+        &mut raw_buf,
+        &mut tmp_buf,
+        &mut cur_sersic_psf,
+        &mut cur_disk_psf,
+        &mut cur_model,
     );
-    let mut cur_model = render_galfit_model(&cur_spec, width, height);
     let mut cur_chi2 = eval_chi2(&cur_model);
 
     let mut lambda = 1e-2_f64;
@@ -1015,42 +1089,94 @@ pub fn fit_galfit_2d_lm(
     for iter in 0..max_iter.clamp(1, 100) {
         iters = iter + 1;
 
-        // Build Jacobian columns via forward differences
-        let mut jac = vec![vec![0.0; npix]; npar];
-        for j in 0..npar {
-            let h = step_sizes[j];
-            let mut p_pert = params.clone();
-            p_pert[j] += h;
-            let spec_p = params_to_spec(
-                &p_pert,
-                initial.mag_zeropoint,
-                initial.psf_fwhm_px,
-                two_comp,
-            );
-            let mod_p = render_galfit_model(&spec_p, width, height);
-            let inv_h = 1.0 / h;
-            for i in 0..npix {
-                jac[j][i] = (mod_p[i] - cur_model[i]) * inv_h;
-            }
-        }
+        // Build Jacobian columns in parallel:
+        // - Exact analytic derivatives for sky_level (j=7) and m_tot (j=2, j=10)
+        // - Component-isolated FD (re-renders only the perturbed bulge OR disk, reusing cached partner)
+        let cur_sersic_ref = &cur_sersic_psf;
+        let cur_disk_ref = &cur_disk_psf;
+        let params_ref = &params;
+        let steps_ref = &step_sizes;
+        let kernel_ref = &psf_kernel;
+        let psf_fwhm = initial.psf_fwhm_px;
 
-        // Accumulate normal equations J^T W J and J^T W r
+        jac.par_chunks_mut(npix)
+            .enumerate()
+            .for_each_init(
+                || (vec![0.0_f64; npix], vec![0.0_f64; npix], vec![0.0_f64; npix]),
+                |(local_raw, local_tmp, local_conv), (j, col)| {
+                    if j == 7 {
+                        // Exact d(model)/d(sky_level) = 1.0
+                        col.fill(1.0);
+                    } else if j == 2 {
+                        // Exact d(model)/d(sersic.m_tot) = -0.4 * ln(10) * sersic_psf
+                        for i in 0..npix {
+                            col[i] = d_mag_factor * cur_sersic_ref[i];
+                        }
+                    } else if j == 10 {
+                        // Exact d(model)/d(disk.m_tot) = -0.4 * ln(10) * disk_psf
+                        for i in 0..npix {
+                            col[i] = d_mag_factor * cur_disk_ref[i];
+                        }
+                    } else if j < 7 {
+                        // Perturb only the Sérsic component
+                        let h = steps_ref[j];
+                        let mut p_pert = params_ref.clone();
+                        p_pert[j] += h;
+                        let spec_p = params_to_spec(&p_pert, zp, psf_fwhm, two_comp);
+                        local_raw.fill(0.0);
+                        add_sersic_component(local_raw, width, height, &spec_p.sersic, zp);
+                        convolve_gaussian_psf_into(
+                            local_raw, width, height, kernel_ref, local_tmp, local_conv,
+                        );
+                        let inv_h = 1.0 / h;
+                        for i in 0..npix {
+                            col[i] = (local_conv[i] - cur_sersic_ref[i]) * inv_h;
+                        }
+                    } else {
+                        // Perturb only the exponential disk component (j in 8..14, j != 10)
+                        let h = steps_ref[j];
+                        let mut p_pert = params_ref.clone();
+                        p_pert[j] += h;
+                        let spec_p = params_to_spec(&p_pert, zp, psf_fwhm, two_comp);
+                        if let Some(ref disk_p) = spec_p.exp_disk {
+                            local_raw.fill(0.0);
+                            add_exp_disk_component(local_raw, width, height, disk_p, zp);
+                            convolve_gaussian_psf_into(
+                                local_raw, width, height, kernel_ref, local_tmp, local_conv,
+                            );
+                            let inv_h = 1.0 / h;
+                            for i in 0..npix {
+                                col[i] = (local_conv[i] - cur_disk_ref[i]) * inv_h;
+                            }
+                        } else {
+                            col.fill(0.0);
+                        }
+                    }
+                },
+            );
+
+        // Accumulate normal equations J^T W J and J^T W r via contiguous column dot products
+        for i in 0..npix {
+            w_res[i] = inv_var[i] * (data[i] - cur_model[i]);
+        }
         let mut jtj = vec![vec![0.0; npar]; npar];
         let mut jtr = vec![0.0; npar];
-        for i in 0..npix {
-            let w = inv_var[i];
-            let r = data[i] - cur_model[i];
-            for j in 0..npar {
-                let wj = w * jac[j][i];
-                jtr[j] += wj * r;
-                for k in j..npar {
-                    jtj[j][k] += wj * jac[k][i];
-                }
-            }
-        }
         for j in 0..npar {
-            for k in 0..j {
-                jtj[j][k] = jtj[k][j];
+            let col_j = &jac[j * npix..(j + 1) * npix];
+            let mut rhs = 0.0;
+            for i in 0..npix {
+                rhs += col_j[i] * w_res[i];
+                w_col[i] = inv_var[i] * col_j[i];
+            }
+            jtr[j] = rhs;
+            for k in j..npar {
+                let col_k = &jac[k * npix..(k + 1) * npix];
+                let mut dot = 0.0;
+                for i in 0..npix {
+                    dot += w_col[i] * col_k[i];
+                }
+                jtj[j][k] = dot;
+                jtj[k][j] = dot;
             }
         }
         last_jtj = jtj.clone();
@@ -1069,19 +1195,23 @@ pub fn fit_galfit_2d_lm(
                     cand[j] += delta[j];
                 }
                 clamp_params(&mut cand, width, height, two_comp);
-                let cand_spec = params_to_spec(
-                    &cand,
-                    initial.mag_zeropoint,
-                    initial.psf_fwhm_px,
-                    two_comp,
+                let cand_spec = params_to_spec(&cand, zp, initial.psf_fwhm_px, two_comp);
+                render_components(
+                    &cand_spec,
+                    &mut raw_buf,
+                    &mut tmp_buf,
+                    &mut cand_sersic_psf,
+                    &mut cand_disk_psf,
+                    &mut cand_model,
                 );
-                let cand_model = render_galfit_model(&cand_spec, width, height);
                 let cand_chi2 = eval_chi2(&cand_model);
                 if cand_chi2 < cur_chi2 {
                     let rel_improv = (cur_chi2 - cand_chi2) / cur_chi2.max(1e-12);
                     params = cand;
                     cur_spec = cand_spec;
-                    cur_model = cand_model;
+                    std::mem::swap(&mut cur_sersic_psf, &mut cand_sersic_psf);
+                    std::mem::swap(&mut cur_disk_psf, &mut cand_disk_psf);
+                    std::mem::swap(&mut cur_model, &mut cand_model);
                     cur_chi2 = cand_chi2;
                     lambda = (lambda * 0.35).max(1e-7);
                     accepted = true;
@@ -2544,5 +2674,88 @@ mod tests {
             (disk.x0 - fit.sersic.x0).abs() > 3.0,
             "disk center must remain independent of sersic center"
         );
+    }
+
+    #[test]
+    fn galfit_component_linearity_and_analytic_derivatives_parity() {
+        let w = 48;
+        let h = 48;
+        let npix = w * h;
+        let spec = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 23.5,
+                y0: 24.2,
+                m_tot: 15.2,
+                r_e: 4.8,
+                n: 2.4,
+                q: 0.78,
+                pa_deg: 22.0,
+            },
+            exp_disk: Some(ExpDiskComponent {
+                x0: 25.1,
+                y0: 23.0,
+                m_tot: 14.9,
+                r_s: 7.2,
+                q: 0.62,
+                pa_deg: -18.0,
+            }),
+            sky_level: 1.75,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.3,
+        };
+
+        // 1. Verify PSF linearity: PSF(sersic) + PSF(disk) + sky == render_galfit_model <= 1e-12
+        let full = render_galfit_model(&spec, w, h);
+        let kernel = build_gaussian_psf_1d(spec.psf_fwhm_px);
+        let mut raw = vec![0.0; npix];
+        let mut tmp = vec![0.0; npix];
+        let mut sersic_psf = vec![0.0; npix];
+        let mut disk_psf = vec![0.0; npix];
+        add_sersic_component(&mut raw, w, h, &spec.sersic, spec.mag_zeropoint);
+        convolve_gaussian_psf_into(&raw, w, h, &kernel, &mut tmp, &mut sersic_psf);
+        raw.fill(0.0);
+        add_exp_disk_component(&mut raw, w, h, spec.exp_disk.as_ref().unwrap(), spec.mag_zeropoint);
+        convolve_gaussian_psf_into(&raw, w, h, &kernel, &mut tmp, &mut disk_psf);
+        for i in 0..npix {
+            let sum = sersic_psf[i] + disk_psf[i] + spec.sky_level;
+            assert!(
+                (sum - full[i]).abs() <= 1e-12 * full[i].abs().max(1.0),
+                "PSF linearity mismatch at {i}: sum={sum}, full={}",
+                full[i]
+            );
+        }
+
+        // 2. Verify analytic d/d(m_tot) for sersic & disk against central finite differences
+        let eps = 1e-5;
+        let mut s_plus = spec.clone();
+        s_plus.sersic.m_tot += eps;
+        let mut s_minus = spec.clone();
+        s_minus.sersic.m_tot -= eps;
+        let m_plus = render_galfit_model(&s_plus, w, h);
+        let m_minus = render_galfit_model(&s_minus, w, h);
+        let d_mag = -0.4 * LN_10;
+        for i in 0..npix {
+            let fd = (m_plus[i] - m_minus[i]) / (2.0 * eps);
+            let analytic = d_mag * sersic_psf[i];
+            assert!(
+                (analytic - fd).abs() <= 1e-7 * fd.abs().max(1e-6),
+                "sersic m_tot derivative mismatch at {i}: analytic={analytic}, fd={fd}"
+            );
+        }
+
+        let mut d_plus = spec.clone();
+        d_plus.exp_disk.as_mut().unwrap().m_tot += eps;
+        let mut d_minus = spec.clone();
+        d_minus.exp_disk.as_mut().unwrap().m_tot -= eps;
+        let dm_plus = render_galfit_model(&d_plus, w, h);
+        let dm_minus = render_galfit_model(&d_minus, w, h);
+        for i in 0..npix {
+            let fd = (dm_plus[i] - dm_minus[i]) / (2.0 * eps);
+            let analytic = d_mag * disk_psf[i];
+            assert!(
+                (analytic - fd).abs() <= 1e-7 * fd.abs().max(1e-6),
+                "disk m_tot derivative mismatch at {i}: analytic={analytic}, fd={fd}"
+            );
+        }
     }
 }
