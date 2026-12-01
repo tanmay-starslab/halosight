@@ -7,6 +7,7 @@ const SKIP_TITLE_TAGS = new Set(['IFRAME', 'SCRIPT', 'STYLE', 'LINK', 'HTML', 'H
 const VIEWPORT_MARGIN = 10;
 const ANCHOR_GAP = 8;
 const TOOLTIP_ELEMENT_ID = 'cgs-unified-tooltip';
+const AUTO_ARIA_LABEL_ATTR = 'data-cgs-auto-aria-label';
 
 export interface ParsedTooltipPayload {
   title: string;
@@ -53,7 +54,10 @@ function shouldPromoteTitle(el: Element): boolean {
 /**
  * Promote a native `title` attribute to `data-cgs-title` and strip `title` from the DOM node
  * so the browser NEVER spawns a second native OS tooltip behind our styled tooltip.
- * Preserves screen-reader accessibility by copying the label to `aria-label` when absent.
+ * Preserves screen-reader accessibility by synthesizing `aria-label` only when the control
+ * has no visible text (preserving WCAG 2.5.3 Label in Name) and no explicit ARIA label,
+ * tagging synthesized labels with `data-cgs-auto-aria-label="1"` so dynamic `.title`
+ * updates or clears stay synchronized.
  */
 export function promoteNativeTitle(el: Element): string | null {
   if (!shouldPromoteTitle(el)) return null;
@@ -62,16 +66,32 @@ export function promoteNativeTitle(el: Element): string | null {
 
   if (raw === null) return null;
   const trimmed = raw.trim();
+  const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === '1';
+  const hasVisibleText = (el.textContent ?? '').trim().length > 0;
+
   if (trimmed.length > 0) {
     el.setAttribute('data-cgs-title', trimmed);
-    if (!el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby')) {
+    if (hasVisibleText) {
+      if (isAutoAria) {
+        el.removeAttribute('aria-label');
+        el.removeAttribute(AUTO_ARIA_LABEL_ATTR);
+      }
+    } else if (
+      isAutoAria ||
+      (!el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby'))
+    ) {
       el.setAttribute('aria-label', trimmed);
+      el.setAttribute(AUTO_ARIA_LABEL_ATTR, '1');
     }
     return trimmed;
   }
 
   el.removeAttribute('data-cgs-title');
   el.removeAttribute('data-native-title');
+  if (isAutoAria) {
+    el.removeAttribute('aria-label');
+    el.removeAttribute(AUTO_ARIA_LABEL_ATTR);
+  }
   return null;
 }
 
@@ -247,6 +267,7 @@ export class UnifiedTooltipController {
   private physicsEl: HTMLElement | null = null;
 
   private activeAnchor: Element | null = null;
+  private describedAnchor: Element | null = null;
   private prevDescribedBy: string | null = null;
   private visible = false;
   private showTimer: ReturnType<typeof setTimeout> | null = null;
@@ -355,7 +376,12 @@ export class UnifiedTooltipController {
       this.observer = new MutationObserver((records) => {
         for (let i = 0; i < records.length; i++) {
           const rec = records[i];
-          if (rec.type === 'attributes' && rec.attributeName === 'title' && isElementLike(rec.target)) {
+          if (
+            rec.type === 'attributes' &&
+            rec.attributeName === 'title' &&
+            isElementLike(rec.target) &&
+            rec.target.hasAttribute('title')
+          ) {
             promoteNativeTitle(rec.target);
             if (this.visible && this.activeAnchor === rec.target) {
               this.renderForAnchor(this.activeAnchor);
@@ -417,6 +443,7 @@ export class UnifiedTooltipController {
 
   private linkDescribedBy(anchor: Element): void {
     this.unlinkDescribedBy();
+    this.describedAnchor = anchor;
     this.prevDescribedBy = anchor.getAttribute('aria-describedby');
     const tokens = (this.prevDescribedBy ?? '')
       .split(/\s+/)
@@ -426,12 +453,13 @@ export class UnifiedTooltipController {
   }
 
   private unlinkDescribedBy(): void {
-    if (!this.activeAnchor) return;
+    if (!this.describedAnchor) return;
     if (this.prevDescribedBy === null) {
-      this.activeAnchor.removeAttribute('aria-describedby');
+      this.describedAnchor.removeAttribute('aria-describedby');
     } else {
-      this.activeAnchor.setAttribute('aria-describedby', this.prevDescribedBy);
+      this.describedAnchor.setAttribute('aria-describedby', this.prevDescribedBy);
     }
+    this.describedAnchor = null;
     this.prevDescribedBy = null;
   }
 

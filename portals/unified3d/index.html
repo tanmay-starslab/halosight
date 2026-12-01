@@ -2406,6 +2406,7 @@ applyV3dSettingsDom();
 const V3D_TOOLTIP_SELECTOR =
   "[data-tooltip], [data-tip], [data-tip-title], [data-cgs-title], [data-native-title], [title]";
 const V3D_SKIP_TITLE_TAGS = new Set(["IFRAME", "SCRIPT", "STYLE", "LINK", "HTML", "HEAD", "BODY"]);
+const V3D_AUTO_ARIA_LABEL_ATTR = "data-cgs-auto-aria-label";
 
 document.querySelectorAll("[data-cgs-tooltip]").forEach((node) => node.remove());
 
@@ -2431,6 +2432,7 @@ const v3dTipBody = v3dTipEl.querySelector('[data-s="body"]');
 const v3dTipPhys = v3dTipEl.querySelector('[data-s="phys"]');
 
 let v3dTipAnchor = null;
+let v3dDescribedAnchor = null;
 let v3dTipPrevDescribedBy = null;
 let v3dTipTimer = null;
 let v3dTipVisible = false;
@@ -2443,14 +2445,29 @@ function stashV3dTitle(el) {
   const raw = el.getAttribute("title");
   el.removeAttribute("title");
   const trimmed = raw ? raw.trim() : "";
+  const isAutoAria = el.getAttribute(V3D_AUTO_ARIA_LABEL_ATTR) === "1";
+  const hasVisibleText = (el.textContent || "").trim().length > 0;
   if (trimmed) {
     el.setAttribute("data-cgs-title", trimmed);
-    if (!el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby")) {
+    if (hasVisibleText) {
+      if (isAutoAria) {
+        el.removeAttribute("aria-label");
+        el.removeAttribute(V3D_AUTO_ARIA_LABEL_ATTR);
+      }
+    } else if (
+      isAutoAria ||
+      (!el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby"))
+    ) {
       el.setAttribute("aria-label", trimmed);
+      el.setAttribute(V3D_AUTO_ARIA_LABEL_ATTR, "1");
     }
   } else {
     el.removeAttribute("data-cgs-title");
     el.removeAttribute("data-native-title");
+    if (isAutoAria) {
+      el.removeAttribute("aria-label");
+      el.removeAttribute(V3D_AUTO_ARIA_LABEL_ATTR);
+    }
   }
 }
 function stashV3dAncestors(el) {
@@ -2470,8 +2487,16 @@ stashV3dSubtree(document.body);
 
 const v3dTitleObserver = new MutationObserver((recs) => {
   for (const r of recs) {
-    if (r.type === "attributes" && r.attributeName === "title") {
+    if (
+      r.type === "attributes" &&
+      r.attributeName === "title" &&
+      r.target instanceof Element &&
+      r.target.hasAttribute("title")
+    ) {
       stashV3dTitle(r.target);
+      if (v3dTipVisible && v3dTipAnchor === r.target) {
+        showV3dTooltipFor(v3dTipAnchor);
+      }
     } else if (r.type === "childList") {
       r.addedNodes.forEach((n) => stashV3dSubtree(n));
     }
@@ -2484,13 +2509,25 @@ v3dTitleObserver.observe(document.body, {
   attributeFilter: ["title"],
 });
 
+function linkV3dDescribedBy(anchor) {
+  unlinkV3dDescribedBy();
+  v3dDescribedAnchor = anchor;
+  v3dTipPrevDescribedBy = anchor.getAttribute("aria-describedby");
+  const tokens = (v3dTipPrevDescribedBy || "")
+    .split(/\s+/)
+    .filter((t) => t.length > 0 && t !== v3dTipEl.id);
+  tokens.push(v3dTipEl.id);
+  anchor.setAttribute("aria-describedby", tokens.join(" "));
+}
+
 function unlinkV3dDescribedBy() {
-  if (!v3dTipAnchor) return;
+  if (!v3dDescribedAnchor) return;
   if (v3dTipPrevDescribedBy === null) {
-    v3dTipAnchor.removeAttribute("aria-describedby");
+    v3dDescribedAnchor.removeAttribute("aria-describedby");
   } else {
-    v3dTipAnchor.setAttribute("aria-describedby", v3dTipPrevDescribedBy);
+    v3dDescribedAnchor.setAttribute("aria-describedby", v3dTipPrevDescribedBy);
   }
+  v3dDescribedAnchor = null;
   v3dTipPrevDescribedBy = null;
 }
 
@@ -2569,13 +2606,15 @@ function showV3dTooltipFor(anchor) {
   v3dTipEl.classList.add("visible");
   v3dTipVisible = true;
 
-  unlinkV3dDescribedBy();
-  v3dTipPrevDescribedBy = anchor.getAttribute("aria-describedby");
-  const tokens = (v3dTipPrevDescribedBy || "")
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && t !== v3dTipEl.id);
-  tokens.push(v3dTipEl.id);
-  anchor.setAttribute("aria-describedby", tokens.join(" "));
+  linkV3dDescribedBy(anchor);
+}
+
+function findV3dTooltipAnchor(target) {
+  if (!(target instanceof Element)) return null;
+  const anchor = target.closest(V3D_TOOLTIP_SELECTOR);
+  if (!anchor || anchor.hasAttribute("data-tip-ignore")) return null;
+  if (V3D_SKIP_TITLE_TAGS.has(anchor.tagName.toUpperCase())) return null;
+  return anchor;
 }
 
 function scheduleV3dTooltip(anchor, delayMs) {
@@ -2595,10 +2634,8 @@ function scheduleV3dTooltip(anchor, delayMs) {
 document.addEventListener("pointerover", (e) => {
   if (e.pointerType === "touch") return;
   if (e.target instanceof Element) stashV3dAncestors(e.target);
-  const anchor = e.target instanceof Element
-    ? e.target.closest(V3D_TOOLTIP_SELECTOR)
-    : null;
-  if (!anchor || anchor.hasAttribute("data-tip-ignore")) return;
+  const anchor = findV3dTooltipAnchor(e.target);
+  if (!anchor) return;
   stashV3dAncestors(anchor);
   if (!v3dSettings.tooltipsEnabled) {
     hideV3dTooltip();
@@ -2619,10 +2656,8 @@ document.addEventListener("pointerdown", () => {
 document.addEventListener("click", hideV3dTooltip, true);
 document.addEventListener("focusin", (e) => {
   if (e.target instanceof Element) stashV3dAncestors(e.target);
-  const anchor = e.target instanceof Element
-    ? e.target.closest(V3D_TOOLTIP_SELECTOR)
-    : null;
-  if (!anchor || anchor.hasAttribute("data-tip-ignore")) return;
+  const anchor = findV3dTooltipAnchor(e.target);
+  if (!anchor) return;
   stashV3dAncestors(anchor);
   if (!v3dSettings.tooltipsEnabled) {
     hideV3dTooltip();

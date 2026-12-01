@@ -188,6 +188,31 @@ class MockWindow {
   }
 }
 
+class MockMutationObserver {
+  static instances: MockMutationObserver[] = [];
+  private cb: (records: unknown[]) => void;
+  disconnected = false;
+
+  constructor(cb: (records: unknown[]) => void) {
+    this.cb = cb;
+    MockMutationObserver.instances.push(this);
+  }
+
+  observe(): void {
+    this.disconnected = false;
+  }
+
+  disconnect(): void {
+    this.disconnected = true;
+  }
+
+  emit(records: unknown[]): void {
+    if (!this.disconnected) {
+      this.cb(records);
+    }
+  }
+}
+
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -195,6 +220,7 @@ function wait(ms: number): Promise<void> {
 describe('UnifiedTooltipController — single tooltip, zero native duplicates', () => {
   let prevDocument: unknown;
   let prevWindow: unknown;
+  let prevMutationObserver: unknown;
   let mockDoc: MockDocument;
   let mockWin: MockWindow;
   let controller: UnifiedTooltipController;
@@ -202,10 +228,13 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
   beforeEach(() => {
     prevDocument = (globalThis as Record<string, unknown>).document;
     prevWindow = (globalThis as Record<string, unknown>).window;
+    prevMutationObserver = (globalThis as Record<string, unknown>).MutationObserver;
+    MockMutationObserver.instances = [];
     mockDoc = new MockDocument();
     mockWin = new MockWindow();
     (globalThis as Record<string, unknown>).document = mockDoc;
     (globalThis as Record<string, unknown>).window = mockWin;
+    (globalThis as Record<string, unknown>).MutationObserver = MockMutationObserver;
     settingsStore.update({
       tooltipsEnabled: true,
       tooltipDelayMs: 120,
@@ -220,6 +249,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     controller.dispose();
     (globalThis as Record<string, unknown>).document = prevDocument;
     (globalThis as Record<string, unknown>).window = prevWindow;
+    (globalThis as Record<string, unknown>).MutationObserver = prevMutationObserver;
   });
 
   it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', async () => {
@@ -351,5 +381,184 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     outer.appendChild(span);
     promoteAncestorTitles(span as unknown as Element);
     assert.equal(outer.hasAttribute('title'), false);
+  });
+
+  it('preserves and restores pre-existing aria-describedby across show->hide and cancelled delay', async () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Zoom to Fit');
+    btn.setAttribute('aria-describedby', 'existing-help-id');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+
+    // 1. Hover then cancel before delay expires: pre-existing aria-describedby must NOT be wiped
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    mockDoc.dispatch('pointerout', { target: btn, relatedTarget: mockDoc.body });
+    assert.equal(controller.isVisible(), false);
+    assert.equal(
+      btn.getAttribute('aria-describedby'),
+      'existing-help-id',
+      'pre-existing aria-describedby must survive cancel-before-delay',
+    );
+
+    // 2. Hover and let delay expire: tooltip ID appended alongside existing token
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(btn.getAttribute('aria-describedby'), `existing-help-id ${tipEl.id}`);
+
+    // 3. Hide: original aria-describedby restored cleanly
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(controller.isVisible(), false);
+    assert.equal(btn.getAttribute('aria-describedby'), 'existing-help-id');
+  });
+
+  it('preserves WCAG 2.5.3 visible button text and keeps synthesized aria-label in sync on dynamic title updates', () => {
+    const textBtn = mockDoc.createElement('button');
+    textBtn.textContent = 'Full Screen';
+    textBtn.setAttribute('title', 'Toggle Full Screen (F)');
+    mockDoc.body.appendChild(textBtn);
+
+    const iconBtn = mockDoc.createElement('button');
+    iconBtn.textContent = '   ';
+    iconBtn.setAttribute('title', 'Enter Full Screen');
+    mockDoc.body.appendChild(iconBtn);
+
+    const authoredBtn = mockDoc.createElement('button');
+    authoredBtn.setAttribute('aria-label', 'Author Custom Label');
+    authoredBtn.setAttribute('title', 'Initial Hint');
+    mockDoc.body.appendChild(authoredBtn);
+
+    controller.install();
+
+    // Visible-text button: must NOT get aria-label synthesized
+    assert.equal(textBtn.getAttribute('data-cgs-title'), 'Toggle Full Screen (F)');
+    assert.equal(textBtn.hasAttribute('aria-label'), false);
+    assert.equal(textBtn.hasAttribute('data-cgs-auto-aria-label'), false);
+
+    // Icon-only button: gets synthesized aria-label tagged with data-cgs-auto-aria-label="1"
+    assert.equal(iconBtn.getAttribute('aria-label'), 'Enter Full Screen');
+    assert.equal(iconBtn.getAttribute('data-cgs-auto-aria-label'), '1');
+
+    // Dynamic update on icon-only button updates synthesized aria-label
+    iconBtn.setAttribute('title', 'Exit Full Screen');
+    promoteNativeTitle(iconBtn as unknown as Element);
+    assert.equal(iconBtn.getAttribute('data-cgs-title'), 'Exit Full Screen');
+    assert.equal(iconBtn.getAttribute('aria-label'), 'Exit Full Screen');
+    assert.equal(iconBtn.getAttribute('data-cgs-auto-aria-label'), '1');
+
+    // Clearing title on icon-only button removes synthesized aria-label and marker
+    iconBtn.setAttribute('title', '');
+    promoteNativeTitle(iconBtn as unknown as Element);
+    assert.equal(iconBtn.hasAttribute('data-cgs-title'), false);
+    assert.equal(iconBtn.hasAttribute('aria-label'), false);
+    assert.equal(iconBtn.hasAttribute('data-cgs-auto-aria-label'), false);
+
+    // Authored aria-label is never overwritten or removed on update or clear
+    authoredBtn.setAttribute('title', 'Updated Hint');
+    promoteNativeTitle(authoredBtn as unknown as Element);
+    assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Custom Label');
+    authoredBtn.setAttribute('title', '');
+    promoteNativeTitle(authoredBtn as unknown as Element);
+    assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Custom Label');
+  });
+
+  it('shows tooltip on focusin and hides/restores aria-describedby on focusout', async () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Keyboard Control');
+    btn.setAttribute('aria-describedby', 'kbd-hint');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+
+    mockDoc.dispatch('focusin', { target: btn });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(btn.getAttribute('aria-describedby'), `kbd-hint ${tipEl.id}`);
+
+    mockDoc.dispatch('focusout', { target: btn, relatedTarget: mockDoc.body });
+    assert.equal(controller.isVisible(), false);
+    assert.equal(btn.getAttribute('aria-describedby'), 'kbd-hint');
+  });
+
+  it('updates visible tooltip on dynamic title mutation and ignores self-removal record', async () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('title', 'Play Animation');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    assert.equal(MockMutationObserver.instances.length, 1);
+    const observer = MockMutationObserver.instances[0];
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    const titleSlot = tipEl.children[0].children[0];
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(titleSlot.textContent, 'Play Animation');
+
+    // Spy on getBoundingClientRect to verify self-removal does not cause redundant reflow/render
+    let measureCount = 0;
+    const origRect = btn.getBoundingClientRect.bind(btn);
+    btn.getBoundingClientRect = () => {
+      measureCount++;
+      return origRect();
+    };
+
+    // Simulate dynamic `.title = 'Pause Animation'` mutation followed by self-triggered removal record
+    btn.setAttribute('title', 'Pause Animation');
+    observer.emit([{ type: 'attributes', attributeName: 'title', target: btn }]);
+    assert.equal(btn.hasAttribute('title'), false);
+    assert.equal(titleSlot.textContent, 'Pause Animation');
+    assert.equal(btn.getAttribute('aria-label'), 'Pause Animation');
+    assert.equal(measureCount, 1);
+
+    // Self-triggered record after removeAttribute('title') must be ignored (no second reflow)
+    observer.emit([{ type: 'attributes', attributeName: 'title', target: btn }]);
+    assert.equal(measureCount, 1, 'self-triggered title removal must not cause a second render/reflow');
+
+    // Clearing `.title = ''` hides the tooltip and removes auto aria-label
+    btn.setAttribute('title', '');
+    observer.emit([{ type: 'attributes', attributeName: 'title', target: btn }]);
+    assert.equal(controller.isVisible(), false);
+    assert.equal(btn.hasAttribute('aria-label'), false);
+  });
+
+  it('switches cleanly between anchors while preserving each anchor aria-describedby', async () => {
+    const btnA = mockDoc.createElement('button');
+    btnA.setAttribute('data-tip-title', 'Anchor A');
+    btnA.setAttribute('aria-describedby', 'desc-a');
+    mockDoc.body.appendChild(btnA);
+
+    const btnB = mockDoc.createElement('button');
+    btnB.setAttribute('data-tip-title', 'Anchor B');
+    btnB.setAttribute('aria-describedby', 'desc-b');
+    mockDoc.body.appendChild(btnB);
+
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    const titleSlot = tipEl.children[0].children[0];
+
+    // Show on A
+    mockDoc.dispatch('pointerover', { target: btnA, pointerType: 'mouse' });
+    await wait(150);
+    assert.equal(controller.isVisible(), true);
+    assert.equal(titleSlot.textContent, 'Anchor A');
+    assert.equal(btnA.getAttribute('aria-describedby'), `desc-a ${tipEl.id}`);
+    assert.equal(btnB.getAttribute('aria-describedby'), 'desc-b');
+
+    // Move directly to B while visible
+    mockDoc.dispatch('pointerover', { target: btnB, pointerType: 'mouse' });
+    assert.equal(controller.isVisible(), true);
+    assert.equal(titleSlot.textContent, 'Anchor B');
+    assert.equal(btnA.getAttribute('aria-describedby'), 'desc-a', 'Anchor A aria-describedby must be restored');
+    assert.equal(btnB.getAttribute('aria-describedby'), `desc-b ${tipEl.id}`);
+
+    // Leave B
+    mockDoc.dispatch('pointerout', { target: btnB, relatedTarget: mockDoc.body });
+    assert.equal(controller.isVisible(), false);
+    assert.equal(btnB.getAttribute('aria-describedby'), 'desc-b', 'Anchor B aria-describedby must be restored');
   });
 });
