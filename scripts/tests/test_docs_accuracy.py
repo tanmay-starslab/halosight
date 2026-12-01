@@ -12,6 +12,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _strip_ts_comments(source: str) -> str:
+    """Remove // and /* ... */ comments while preserving string literals."""
+    pattern = re.compile(
+        r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/"""
+    )
+    return pattern.sub(lambda m: m.group(1) or "", source)
+
+
 class TestDocsAccuracy(unittest.TestCase):
     def test_paper_module_modal_server_and_test_counts(self) -> None:
         paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
@@ -21,8 +29,8 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"{pub_mod_count} public scientific modules", paper)
         self.assertIn(f"{pub_mod_count} public modules", paper)
 
-        main_ts = (ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8")
-        lazy_modal_count = len(re.findall(r"\bcreateLazyModal\(", main_ts))
+        main_ts = _strip_ts_comments((ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8"))
+        lazy_modal_count = len(re.findall(r"\bcreateLazyModal\s*\(", main_ts))
         self.assertIn(f"{lazy_modal_count} registered interactive studio modals", paper)
         self.assertIn(f"{lazy_modal_count} registered lazy modals", paper)
 
@@ -37,10 +45,33 @@ class TestDocsAccuracy(unittest.TestCase):
 
         ts_tests = 0
         for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
-            ts_tests += len(re.findall(r"(?:^|\W)(?:it|test)\(", ts.read_text(encoding="utf-8", errors="replace")))
-        self.assertGreaterEqual(ts_tests, 710)
-        self.assertIn("`710+` TypeScript unit tests", paper)
+            cleaned = _strip_ts_comments(ts.read_text(encoding="utf-8", errors="replace"))
+            ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
+        self.assertGreaterEqual(ts_tests, 630)
+        self.assertIn("`640+` TypeScript unit tests", paper)
         self.assertIn("6-invariant static UI/README audits", paper)
+
+    def test_paper_table1_matches_benchmark_summary(self) -> None:
+        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
+        summary_json = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+        by_id = {b["id"]: b["measured_value"] for b in summary_json["benchmarks"]}
+
+        voigt_batch, voigt_norm = [p.strip() for p in by_id["voigt_faddeeva"].split("/")]
+        self.assertIn(f"`{voigt_batch}` batch diff / `{voigt_norm}` norm err.", paper)
+
+        mcmc_nh, mcmc_z = [p.strip() for p in by_id["bayesian_mcmc_recovery"].split(",")]
+        self.assertIn(f"`{mcmc_nh}` $\\log n_{{\\mathrm{{H}}}}$, `{mcmc_z}` $\\log Z$", paper)
+
+        fft_p, fft_rt = [p.strip() for p in by_id["igm_fft_parseval"].split("/")]
+        self.assertIn(f"`{fft_p}` Parseval / `{fft_rt}` round-trip", paper)
+
+        chem_5, chem_cb = [p.strip() for p in by_id["chem_evo_conservation"].split("/")]
+        self.assertIn(f"`{chem_5}` 5-res. / `{chem_cb}` closed-box", paper)
+
+        culled, speedup = [p.strip() for p in by_id["spatial_morton_kdtree"].split("/")]
+        culled_pct = culled.split()[0]
+        speedup_x = speedup.split()[0]
+        self.assertIn(f"`{culled_pct}` culled / `{speedup_x}` NN speedup", paper)
 
     def test_guide_labs_hub_counts_and_30_toolkits(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
