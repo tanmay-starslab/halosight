@@ -1665,8 +1665,8 @@ fn synthesize_mock_sps_with_stars_timed(
     let mut intr_maps = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
     let mut att_maps = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
 
-    // Cache star broadband fluxes and effective reference optical depth tau_ref = -ln(va_ref / vi)
-    // on a compact (age_bin, feh_bin) lookup table in parallel for fast projection.
+    // Cache star broadband intrinsic & attenuated fluxes on a compact (age_bin, feh_bin) lookup table
+    // in parallel for fast projection while preserving exact flux-space bilinear interpolation.
     let n_age_lut = 16usize;
     let n_feh_lut = 8usize;
     let dust_params = DustScreenParams {
@@ -1683,7 +1683,7 @@ fn synthesize_mock_sps_with_stars_timed(
             let age = 10.0_f64.powf(log_t);
             let feh = -2.0 + (iz as f64 / (n_feh_lut - 1) as f64) * 2.4;
             let mut intr = [0.0_f64; 3];
-            let mut tau_ref = [0.0_f64; 3];
+            let mut att = [0.0_f64; 3];
             for b in 0..3 {
                 let (li, lo) = star_filter_lnu_per_msun(
                     age,
@@ -1694,17 +1694,13 @@ fn synthesize_mock_sps_with_stars_timed(
                     req.include_nebular,
                 );
                 intr[b] = li;
-                tau_ref[b] = if li > 0.0 {
-                    -((lo / li).clamp(1e-6, 1.0)).ln()
-                } else {
-                    0.0
-                };
+                att[b] = lo;
             }
-            (intr, tau_ref)
+            (intr, att)
         })
         .collect();
     let lut_intr: Vec<[f64; 3]> = lut_entries.iter().map(|(li, _)| *li).collect();
-    let lut_tau_ref: Vec<[f64; 3]> = lut_entries.iter().map(|(_, tr)| *tr).collect();
+    let lut_att: Vec<[f64; 3]> = lut_entries.iter().map(|(_, lo)| *lo).collect();
 
     let sample_lut = |age: f64, feh: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
         let log_t = age.clamp(0.001, 13.5).log10();
@@ -1733,13 +1729,20 @@ fn synthesize_mock_sps_with_stars_timed(
                 + w01 * lut_intr[i01][b]
                 + w10 * lut_intr[i10][b]
                 + w11 * lut_intr[i11][b];
-            let tau_ref = w00 * lut_tau_ref[i00][b]
-                + w01 * lut_tau_ref[i01][b]
-                + w10 * lut_tau_ref[i10][b]
-                + w11 * lut_tau_ref[i11][b];
-            // Modulate local dust optical depth smoothly by tau_scale using exp(-tau_scale * tau_ref)
+            let va_ref = w00 * lut_att[i00][b]
+                + w01 * lut_att[i01][b]
+                + w10 * lut_att[i10][b]
+                + w11 * lut_att[i11][b];
+            // Modulate local dust optical depth smoothly by tau_scale in flux space
             let eff_trans = if vi > 0.0 {
-                (-tau_scale * tau_ref).exp()
+                let ratio = (va_ref / vi).clamp(1e-6, 1.0);
+                if tau_scale == 0.0 {
+                    1.0
+                } else if (tau_scale - 1.0).abs() <= 1e-12 {
+                    ratio
+                } else {
+                    (tau_scale * ratio.ln()).exp()
+                }
             } else {
                 1.0
             };
@@ -1765,8 +1768,8 @@ fn synthesize_mock_sps_with_stars_timed(
     }
 
     let n_stars = stars.len();
-    let n_threads = rayon::current_num_threads().max(1);
-    let chunk_size = (n_stars / (n_threads * 2).max(1)).max(1024);
+    let max_workers = rayon::current_num_threads().clamp(1, 8);
+    let chunk_size = n_stars.div_ceil(max_workers).max(1024);
     let chunk_starts: Vec<usize> = (0..n_stars).step_by(chunk_size).collect();
     let size_minus_1 = size as f64 - 1.0;
     let inv_fov_scale = size_minus_1 / fov_kpc;

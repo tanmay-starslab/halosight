@@ -244,7 +244,22 @@ impl SnapshotRef {
     }
 }
 
-static FALLBACK_DEMO_CACHE: OnceLock<RwLock<HashMap<String, Arc<GasSnapshot>>>> = OnceLock::new();
+static FALLBACK_DEMO_CACHE: OnceLock<RwLock<HashMap<&'static str, Arc<GasSnapshot>>>> =
+    OnceLock::new();
+
+fn canonical_fallback_preset(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("demo-icm" | "icm") => "demo-icm",
+        Some("demo-ism" | "ism") => "demo-ism",
+        Some("demo-igm" | "igm") => "demo-igm",
+        _ => "demo-cgm",
+    }
+}
 
 async fn resolve_snapshot_or_demo(
     state: &AppState,
@@ -259,15 +274,11 @@ async fn resolve_snapshot_or_demo(
             ));
         }
     }
-    let preset = fallback_preset
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("demo-cgm")
-        .to_string();
+    let preset = canonical_fallback_preset(fallback_preset);
 
     let cache = FALLBACK_DEMO_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = cache.read() {
-        if let Some(cached) = guard.get(&preset) {
+        if let Some(cached) = guard.get(preset) {
             return Ok((
                 SnapshotRef::Demo(Arc::clone(cached)),
                 format!("preset:{preset}"),
@@ -276,9 +287,8 @@ async fn resolve_snapshot_or_demo(
         }
     }
 
-    let preset_for_worker = preset.clone();
     let snap = tokio::task::spawn_blocking(move || {
-        GasSnapshot::load_preset(&preset_for_worker, Some(24_000))
+        GasSnapshot::load_preset(preset, Some(24_000))
             .or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)))
     })
     .await
@@ -286,7 +296,12 @@ async fn resolve_snapshot_or_demo(
     .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
     let arc_snap = Arc::new(snap);
     if let Ok(mut guard) = cache.write() {
-        guard.insert(preset.clone(), Arc::clone(&arc_snap));
+        let entry = guard.entry(preset).or_insert_with(|| Arc::clone(&arc_snap));
+        return Ok((
+            SnapshotRef::Demo(Arc::clone(entry)),
+            format!("preset:{preset}"),
+            true,
+        ));
     }
     Ok((SnapshotRef::Demo(arc_snap), format!("preset:{preset}"), true))
 }
@@ -574,5 +589,27 @@ mod tests {
             }
             _ => panic!("expected Demo variants"),
         }
+
+        // Arbitrary/unknown preset names must canonicalize to demo-cgm and reuse the same Arc
+        let (invalid1, src_inv1, _) = resolve_snapshot_or_demo(&state, Some("unknown-preset-a"))
+            .await
+            .unwrap();
+        let (invalid2, src_inv2, _) = resolve_snapshot_or_demo(&state, Some("unknown-preset-b"))
+            .await
+            .unwrap();
+        assert_eq!(src_inv1, "preset:demo-cgm");
+        assert_eq!(src_inv2, "preset:demo-cgm");
+        match (&first, &invalid1, &invalid2) {
+            (SnapshotRef::Demo(base), SnapshotRef::Demo(a), SnapshotRef::Demo(b)) => {
+                assert_eq!(Arc::as_ptr(base), Arc::as_ptr(a));
+                assert_eq!(Arc::as_ptr(base), Arc::as_ptr(b));
+            }
+            _ => panic!("expected Demo variants"),
+        }
+        let cache_len = FALLBACK_DEMO_CACHE
+            .get()
+            .and_then(|c| c.read().ok().map(|g| g.len()))
+            .unwrap_or(0);
+        assert!(cache_len <= 4, "cache must remain bounded to the 4 built-in presets");
     }
 }

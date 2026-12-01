@@ -1181,104 +1181,139 @@ fn deposit_snapshot_for_dust(
         bz_acc: Vec<f64>,
     }
 
-    let n_cells = snap.len();
-    let n_threads = rayon::current_num_threads().max(1);
-    let chunk_size = (n_cells / (n_threads * 2).max(1)).max(4096);
-    let chunk_starts: Vec<usize> = (0..n_cells).step_by(chunk_size).collect();
-    let b_alloc = if has_b { total } else { 0 };
-
-    let partials: Vec<DepositChunkAcc> = chunk_starts
-        .into_par_iter()
-        .map(|start| {
-            let end = (start + chunk_size).min(n_cells);
-            let mut w_sum = vec![0.0_f64; total];
-            let mut nh_acc = vec![0.0_f64; total];
-            let mut td_acc = vec![0.0_f64; total];
-            let mut bx_acc = vec![0.0_f64; b_alloc];
-            let mut by_acc = vec![0.0_f64; b_alloc];
-            let mut bz_acc = vec![0.0_f64; b_alloc];
-
-            for i in start..end {
-                let ux = (snap.x_kpc[i] as f64 - cx + half_kpc) * inv_span;
-                let uy = (snap.y_kpc[i] as f64 - cy + half_kpc) * inv_span;
-                let uz = (snap.z_kpc[i] as f64 - cz + half_kpc) * inv_span;
-                if !(0.0..1.0).contains(&ux)
-                    || !(0.0..1.0).contains(&uy)
-                    || !(0.0..1.0).contains(&uz)
-                {
-                    continue;
-                }
-                let ix = ((ux * nf) as usize).min(n - 1);
-                let iy = ((uy * nf) as usize).min(n - 1);
-                let iz = ((uz * nf) as usize).min(n - 1);
-                let idx = (iz * n + iy) * n + ix;
-
-                let nh = (snap.nh_cm3[i] as f64).max(1.0e-5);
-                let mass = snap
-                    .mass_msun
-                    .get(i)
-                    .copied()
-                    .map(|m| (m as f64).max(1.0e-6))
-                    .unwrap_or(1.0);
-                // Dust traces cold/warm gas: gently down-weight T > 1e5 K hot plasma
-                let t_gas = snap
-                    .temp_k
-                    .get(i)
-                    .copied()
-                    .map(|t| (t as f64).max(10.0))
-                    .unwrap_or(100.0);
-                let cold_factor = if t_gas < 3.0e4 {
-                    1.0
-                } else {
-                    (3.0e4 / t_gas).powf(0.8).max(0.02)
-                };
-                let dust_w = mass * cold_factor;
-                // Effective dust temperature coupled gently to gas phase around requested T_d
-                let td_cell = (req.t_dust_k
-                    * (0.85 + 0.15 * (t_gas / 100.0).clamp(0.2, 5.0).powf(0.15)))
-                .clamp(9.0, 75.0);
-
-                w_sum[idx] += dust_w;
-                nh_acc[idx] += dust_w * nh;
-                td_acc[idx] += dust_w * td_cell;
-                if has_b {
-                    bx_acc[idx] += dust_w * (snap.bx_ug[i] as f64);
-                    by_acc[idx] += dust_w * (snap.by_ug[i] as f64);
-                    bz_acc[idx] += dust_w * (snap.bz_ug[i] as f64);
-                }
+    impl DepositChunkAcc {
+        fn new(total: usize) -> Self {
+            Self {
+                w_sum: vec![0.0_f64; total],
+                nh_acc: vec![0.0_f64; total],
+                td_acc: vec![0.0_f64; total],
+                bx_acc: vec![0.0_f64; total],
+                by_acc: vec![0.0_f64; total],
+                bz_acc: vec![0.0_f64; total],
             }
-
-            DepositChunkAcc {
-                w_sum,
-                nh_acc,
-                td_acc,
-                bx_acc,
-                by_acc,
-                bz_acc,
-            }
-        })
-        .collect();
-
-    let mut w_sum = vec![0.0_f64; total];
-    let mut nh_acc = vec![0.0_f64; total];
-    let mut td_acc = vec![0.0_f64; total];
-    let mut bx_acc = vec![0.0_f64; b_alloc];
-    let mut by_acc = vec![0.0_f64; b_alloc];
-    let mut bz_acc = vec![0.0_f64; b_alloc];
-    for part in partials {
-        for idx in 0..total {
-            w_sum[idx] += part.w_sum[idx];
-            nh_acc[idx] += part.nh_acc[idx];
-            td_acc[idx] += part.td_acc[idx];
         }
-        if has_b {
+
+        fn merge(&mut self, other: &Self) {
+            let total = self.w_sum.len();
             for idx in 0..total {
-                bx_acc[idx] += part.bx_acc[idx];
-                by_acc[idx] += part.by_acc[idx];
-                bz_acc[idx] += part.bz_acc[idx];
+                self.w_sum[idx] += other.w_sum[idx];
+                self.nh_acc[idx] += other.nh_acc[idx];
+                self.td_acc[idx] += other.td_acc[idx];
+                self.bx_acc[idx] += other.bx_acc[idx];
+                self.by_acc[idx] += other.by_acc[idx];
+                self.bz_acc[idx] += other.bz_acc[idx];
             }
         }
     }
+
+    let alfven_mach = req.alfven_mach;
+    let t_dust_default = req.t_dust_k;
+    let deposit_range = |acc: &mut DepositChunkAcc, start: usize, end: usize| {
+        for i in start..end {
+            let ux = (snap.x_kpc[i] as f64 - cx + half_kpc) * inv_span;
+            let uy = (snap.y_kpc[i] as f64 - cy + half_kpc) * inv_span;
+            let uz = (snap.z_kpc[i] as f64 - cz + half_kpc) * inv_span;
+            if !(0.0..1.0).contains(&ux) || !(0.0..1.0).contains(&uy) || !(0.0..1.0).contains(&uz) {
+                continue;
+            }
+            let ix = ((ux * nf) as usize).min(n - 1);
+            let iy = ((uy * nf) as usize).min(n - 1);
+            let iz = ((uz * nf) as usize).min(n - 1);
+            let idx = (iz * n + iy) * n + ix;
+
+            let nh = (snap.nh_cm3[i] as f64).max(1.0e-5);
+            let mass = snap
+                .mass_msun
+                .get(i)
+                .copied()
+                .map(|m| (m as f64).max(1.0e-6))
+                .unwrap_or(1.0);
+            // Dust traces cold/warm gas: gently down-weight T > 1e5 K hot plasma
+            let t_gas = snap
+                .temp_k
+                .get(i)
+                .copied()
+                .map(|t| (t as f64).max(10.0))
+                .unwrap_or(100.0);
+            let cold_factor = if t_gas < 3.0e4 {
+                1.0
+            } else {
+                (3.0e4 / t_gas).powf(0.8).max(0.02)
+            };
+            let dust_w = mass * cold_factor;
+            // Effective dust temperature coupled gently to gas phase around requested T_d
+            let td_cell = (t_dust_default
+                * (0.85 + 0.15 * (t_gas / 100.0).clamp(0.2, 5.0).powf(0.15)))
+            .clamp(9.0, 75.0);
+
+            let (bx, by, bz) = if has_b {
+                (
+                    snap.bx_ug[i] as f64,
+                    snap.by_ug[i] as f64,
+                    snap.bz_ug[i] as f64,
+                )
+            } else {
+                // Self-consistent helical + turbulent Crutcher-scaled field fallback per particle
+                let rx = ux * 2.0 - 1.0;
+                let ry = uy * 2.0 - 1.0;
+                let rz = uz * 2.0 - 1.0;
+                let b_mag = crutcher12_b_max_ug(nh) * 0.45;
+                let (sin_phi, cos_phi) = ry.atan2(rx).sin_cos();
+                let t = turbulent_field_3d_with_phases(rx, ry, rz, &TURB_PHASES_5699);
+                let amp_t = b_mag * alfven_mach * 0.42;
+                (
+                    b_mag * sin_inc * (-sin_phi * 0.65 + 0.75) + amp_t * t[0],
+                    b_mag * sin_inc * (cos_phi * 0.65) + amp_t * t[1],
+                    b_mag * cos_inc * (0.7 + 0.3 * rz) + amp_t * t[2],
+                )
+            };
+
+            acc.w_sum[idx] += dust_w;
+            acc.nh_acc[idx] += dust_w * nh;
+            acc.td_acc[idx] += dust_w * td_cell;
+            acc.bx_acc[idx] += dust_w * bx;
+            acc.by_acc[idx] += dust_w * by;
+            acc.bz_acc[idx] += dust_w * bz;
+        }
+    };
+
+    let n_cells = snap.len();
+    let max_workers = rayon::current_num_threads().clamp(1, 8);
+    let reduced = if n_cells <= 4096 || max_workers <= 1 {
+        let mut acc = DepositChunkAcc::new(total);
+        deposit_range(&mut acc, 0, n_cells);
+        acc
+    } else {
+        // Partition into at most `max_workers` chunks and fold/reduce directly so peak accumulator
+        // memory stays strictly bounded instead of collecting dense grids per chunk.
+        let chunk_size = n_cells.div_ceil(max_workers).max(4096);
+        let chunk_starts: Vec<usize> = (0..n_cells).step_by(chunk_size).collect();
+        chunk_starts
+            .into_par_iter()
+            .fold(
+                || DepositChunkAcc::new(total),
+                |mut acc, start| {
+                    let end = (start + chunk_size).min(n_cells);
+                    deposit_range(&mut acc, start, end);
+                    acc
+                },
+            )
+            .reduce(
+                || DepositChunkAcc::new(total),
+                |mut a, b| {
+                    a.merge(&b);
+                    a
+                },
+            )
+    };
+    let DepositChunkAcc {
+        w_sum,
+        nh_acc,
+        td_acc,
+        bx_acc,
+        by_acc,
+        bz_acc,
+    } = reduced;
 
     let mut nh_cm3 = vec![0.0_f64; total];
     let mut td_k = vec![req.t_dust_k; total];
@@ -1287,8 +1322,6 @@ fn deposit_snapshot_for_dust(
     let mut bz_ug = vec![0.0_f64; total];
 
     let nn = n * n;
-    let alfven_mach = req.alfven_mach;
-    let t_dust_default = req.t_dust_k;
     nh_cm3
         .par_chunks_mut(nn)
         .zip(td_k.par_chunks_mut(nn))
@@ -1308,24 +1341,11 @@ fn deposit_snapshot_for_dust(
                     let idx = z_off + local;
                     if w_sum[idx] > 0.0 {
                         let inv = 1.0 / w_sum[idx];
-                        let nh_v = (nh_acc[idx] * inv).max(1.0e-4);
-                        nh_sl[local] = nh_v;
+                        nh_sl[local] = (nh_acc[idx] * inv).max(1.0e-4);
                         td_sl[local] = (td_acc[idx] * inv).clamp(8.0, 80.0);
-                        if has_b {
-                            bx_sl[local] = bx_acc[idx] * inv;
-                            by_sl[local] = by_acc[idx] * inv;
-                            bz_sl[local] = bz_acc[idx] * inv;
-                        } else {
-                            // Self-consistent helical + turbulent Crutcher-scaled fallback evaluated once per populated voxel
-                            let b_mag = crutcher12_b_max_ug(nh_v) * 0.45;
-                            let phi = ny.atan2(nx);
-                            let (sin_phi, cos_phi) = phi.sin_cos();
-                            let t = turbulent_field_3d_with_phases(nx, ny, nz, &TURB_PHASES_5699);
-                            let amp_t = b_mag * alfven_mach * 0.42;
-                            bx_sl[local] = b_mag * sin_inc * (-sin_phi * 0.65 + 0.75) + amp_t * t[0];
-                            by_sl[local] = b_mag * sin_inc * (cos_phi * 0.65) + amp_t * t[1];
-                            bz_sl[local] = b_mag * cos_inc * (0.7 + 0.3 * nz) + amp_t * t[2];
-                        }
+                        bx_sl[local] = bx_acc[idx] * inv;
+                        by_sl[local] = by_acc[idx] * inv;
+                        bz_sl[local] = bz_acc[idx] * inv;
                     } else {
                         let t = turbulent_field_3d_with_phases(nx, ny, nz, &TURB_PHASES_5677);
                         nh_sl[local] = 0.05;
@@ -2801,18 +2821,56 @@ mod tests {
             }
         }
 
-        // 3. Fallback B-field (!has_b) preserves exact nh_cm3 & td_k and produces valid finite voxel B-fields
+        // 3. Fallback B-field (!has_b) preserves exact per-particle fallback B-field deposition <= 1e-12
         snap.bx_ug.clear();
         snap.by_ug.clear();
         snap.bz_ug.clear();
         let grid_nob = deposit_snapshot_for_dust(&snap, n, &req);
         assert!(!grid_nob.used_true_bfield);
+
+        let inc = req.inclination_deg.to_radians();
+        let mut fb_bx_acc = vec![0.0_f64; total];
+        let mut fb_by_acc = vec![0.0_f64; total];
+        let mut fb_bz_acc = vec![0.0_f64; total];
+        for i in 0..snap.len() {
+            let ux = (snap.x_kpc[i] as f64 - cx + half_kpc) * inv_span;
+            let uy = (snap.y_kpc[i] as f64 - cy + half_kpc) * inv_span;
+            let uz = (snap.z_kpc[i] as f64 - cz + half_kpc) * inv_span;
+            if !(0.0..1.0).contains(&ux) || !(0.0..1.0).contains(&uy) || !(0.0..1.0).contains(&uz) {
+                continue;
+            }
+            let ix = ((ux * nf) as usize).min(n - 1);
+            let iy = ((uy * nf) as usize).min(n - 1);
+            let iz = ((uz * nf) as usize).min(n - 1);
+            let idx = (iz * n + iy) * n + ix;
+            let nh = (snap.nh_cm3[i] as f64).max(1.0e-5);
+            let mass = snap.mass_msun.get(i).copied().map(|m| (m as f64).max(1.0e-6)).unwrap_or(1.0);
+            let t_gas = snap.temp_k.get(i).copied().map(|t| (t as f64).max(10.0)).unwrap_or(100.0);
+            let cold_factor = if t_gas < 3.0e4 { 1.0 } else { (3.0e4 / t_gas).powf(0.8).max(0.02) };
+            let dust_w = mass * cold_factor;
+            let rx = ux * 2.0 - 1.0;
+            let ry = uy * 2.0 - 1.0;
+            let rz = uz * 2.0 - 1.0;
+            let b_mag = crutcher12_b_max_ug(nh) * 0.45;
+            let phi = ry.atan2(rx);
+            let t = turbulent_field_3d(rx, ry, rz, 5699);
+            let amp_t = b_mag * req.alfven_mach * 0.42;
+            fb_bx_acc[idx] += dust_w * (b_mag * inc.sin() * (-phi.sin() * 0.65 + 0.75) + amp_t * t[0]);
+            fb_by_acc[idx] += dust_w * (b_mag * inc.sin() * (phi.cos() * 0.65) + amp_t * t[1]);
+            fb_bz_acc[idx] += dust_w * (b_mag * inc.cos() * (0.7 + 0.3 * rz) + amp_t * t[2]);
+        }
         for idx in 0..total {
             assert!((grid_nob.nh_cm3[idx] - grid_b.nh_cm3[idx]).abs() <= 1e-12 * grid_b.nh_cm3[idx].abs().max(1.0));
             assert!((grid_nob.td_k[idx] - grid_b.td_k[idx]).abs() <= 1e-12 * grid_b.td_k[idx].abs().max(1.0));
-            assert!(grid_nob.bx_ug[idx].is_finite());
-            assert!(grid_nob.by_ug[idx].is_finite());
-            assert!(grid_nob.bz_ug[idx].is_finite());
+            if w_sum[idx] > 0.0 {
+                let inv = 1.0 / w_sum[idx];
+                let bx_ref = fb_bx_acc[idx] * inv;
+                let by_ref = fb_by_acc[idx] * inv;
+                let bz_ref = fb_bz_acc[idx] * inv;
+                assert!((grid_nob.bx_ug[idx] - bx_ref).abs() <= 1e-12 * bx_ref.abs().max(1.0));
+                assert!((grid_nob.by_ug[idx] - by_ref).abs() <= 1e-12 * by_ref.abs().max(1.0));
+                assert!((grid_nob.bz_ug[idx] - bz_ref).abs() <= 1e-12 * bz_ref.abs().max(1.0));
+            }
         }
     }
 }
