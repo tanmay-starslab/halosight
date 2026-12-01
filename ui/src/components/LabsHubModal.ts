@@ -57,6 +57,7 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenBagpipesToolkit'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -331,6 +332,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
+  },
+  {
+    id: 'bagpipes-toolkit',
+    actionKey: 'onOpenBagpipesToolkit',
+    title: 'Bagpipes Galaxy Studio',
+    description: 'Model spectro-photometric SEDs, SFHs, dust, and export run_bagpipes.py.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti'],
   },
   {
     id: 'time-series',

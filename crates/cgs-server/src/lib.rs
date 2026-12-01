@@ -1027,6 +1027,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
         )
+        // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
+        .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))
+        .route(
+            "/api/toolkits/bagpipes/status",
+            get(bagpipes_status_handler),
+        )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
@@ -1165,6 +1171,30 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// POST `/api/toolkits/bagpipes/run` — Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio.
+async fn bagpipes_run_handler(
+    axum::Json(req): axum::Json<cgs_core::BagpipesRunRequest>,
+) -> axum::Json<cgs_core::BagpipesRunResult> {
+    let result = tokio::task::spawn_blocking(move || cgs_core::run_bagpipes_studio(&req))
+        .await
+        .unwrap_or_else(|_| cgs_core::run_bagpipes_studio(&cgs_core::BagpipesRunRequest::default()));
+    axum::Json(result)
+}
+
+/// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
+async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
+        .await
+        .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
+            active_engine: "native_rust".to_string(),
+            external_available: false,
+            external_version: None,
+            python_executable: None,
+            note: "Native Rust engine active.".to_string(),
+        });
+    axum::Json(status)
 }
 
 #[cfg(test)]
