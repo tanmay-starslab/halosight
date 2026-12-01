@@ -557,7 +557,6 @@ export class EnzoGrackleToolkitModal {
               <select id="enzo-chem" data-param="primordialChemistry">
                 <option value="2">9-Species Primordial (H, He, H₂)</option>
                 <option value="1">6-Species Atomic (H, He)</option>
-                <option value="3">12-Species Primordial (+ D, HD)</option>
               </select>
             </div>
 

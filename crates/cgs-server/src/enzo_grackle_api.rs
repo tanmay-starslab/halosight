@@ -61,10 +61,44 @@ fn parse_opt_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, Str
     Ok(None)
 }
 
+const ALLOWED_REQUEST_FIELDS: &[&str] = &[
+    "preset",
+    "run_name",
+    "redshift",
+    "log10_z_solar",
+    "log10_nh_cm3",
+    "temperature_k",
+    "j21_lw",
+    "uv_background",
+    "primordial_chemistry",
+    "metal_cooling",
+    "box_size_mpc_h",
+    "root_grid_dim",
+    "max_amr_level",
+    "jeans_refinement_cells",
+    "overdensity_refine_factor",
+    "hubble_h",
+    "omega_m",
+    "omega_b",
+];
+
 fn parse_enzo_grackle_request(body: Value) -> Result<EnzoGrackleRequest, String> {
     let map = body
         .as_object()
         .ok_or_else(|| "Request body must be a JSON object.".to_string())?;
+
+    let mut unknown_keys: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ALLOWED_REQUEST_FIELDS.contains(k))
+        .collect();
+    if !unknown_keys.is_empty() {
+        unknown_keys.sort_unstable();
+        return Err(format!(
+            "Unknown request field(s): {}.",
+            unknown_keys.join(", ")
+        ));
+    }
 
     let mut req = match map.get("preset") {
         Some(Value::Null) | None => EnzoGrackleRequest {
@@ -291,6 +325,56 @@ mod tests {
             .unwrap();
         let bad_preset_resp = app.clone().oneshot(bad_preset_req).await.unwrap();
         assert_eq!(bad_preset_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Unknown / misspelled JSON key -> 400
+        let unknown_key_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/enzo-grackle/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset": "pop3_minihalo",
+                    "temperature_kk": 500.0
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let unknown_key_resp = app.clone().oneshot(unknown_key_req).await.unwrap();
+        assert_eq!(unknown_key_resp.status(), StatusCode::BAD_REQUEST);
+        let unknown_key_bytes = unknown_key_resp.into_body().collect().await.unwrap().to_bytes();
+        let unknown_key_val: serde_json::Value = serde_json::from_slice(&unknown_key_bytes).unwrap();
+        assert!(
+            unknown_key_val["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("temperature_kk"),
+            "Error message should identify the unknown key: {unknown_key_val}"
+        );
+
+        // Unsupported primordial_chemistry = 3 (12-species + D/HD) -> 400
+        let bad_chem_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/enzo-grackle/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset": "pop3_minihalo",
+                    "primordial_chemistry": 3
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let bad_chem_resp = app.clone().oneshot(bad_chem_req).await.unwrap();
+        assert_eq!(bad_chem_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_chem_bytes = bad_chem_resp.into_body().collect().await.unwrap().to_bytes();
+        let bad_chem_val: serde_json::Value = serde_json::from_slice(&bad_chem_bytes).unwrap();
+        assert!(
+            bad_chem_val["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("primordial_chemistry"),
+            "Error message should identify unsupported primordial_chemistry: {bad_chem_val}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

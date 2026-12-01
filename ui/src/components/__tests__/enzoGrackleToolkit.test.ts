@@ -36,6 +36,10 @@ describe('EnzoGrackleToolkitModal presets, formatting, WCAG 2.2 AA, and registra
       assert.ok(Number.isFinite(p.boxSizeMpcH) && p.boxSizeMpcH > 0);
       assert.ok(p.maxAmrLevel >= 0 && p.maxAmrLevel <= 24);
       assert.ok(p.jeansRefinementCells >= 4);
+      assert.ok(
+        p.primordialChemistry === 1 || p.primordialChemistry === 2,
+        `Preset ${id} must use supported primordialChemistry mode 1 or 2`,
+      );
     }
 
     assert.equal(resolveEnzoPresetId('pop3_minihalo'), 'pop3_minihalo');
@@ -75,6 +79,10 @@ describe('EnzoGrackleToolkitModal presets, formatting, WCAG 2.2 AA, and registra
     assert.match(modalSrc, /this\.statusAbort\?\.abort\(\)/);
     assert.match(modalSrc, /destroy\(\): void/);
     assert.match(modalSrc, /this\.params\.preset = null/);
+    assert.ok(
+      !modalSrc.includes('<option value="3">'),
+      'Chemistry selector must not offer unsupported primordial_chemistry=3 (12-species)',
+    );
     assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
     assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
   });

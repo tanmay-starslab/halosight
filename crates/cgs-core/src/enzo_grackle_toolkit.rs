@@ -274,7 +274,8 @@ pub struct EnzoGrackleRequest {
     pub j21_lw: f64,
     /// Enable Haardt & Madau (2012) metagalactic UV background.
     pub uv_background: bool,
-    /// Grackle `primordial_chemistry` network mode (`1` = 6-species H/He, `2` = 9-species + H2, `3` = 12-species + D).
+    /// Grackle `primordial_chemistry` network mode (`1` = 6-species H/He, `2` = 9-species + H2).
+    /// Mode `3` (12-species + D/HD) is unsupported in the native solver and rejected during validation.
     pub primordial_chemistry: u8,
     /// Enable Grackle Cloudy-tabulated metal-line cooling.
     pub metal_cooling: bool,
@@ -510,7 +511,20 @@ pub fn validate_request(req: &EnzoGrackleRequest) -> Result<(EnzoGrackleRequest,
     let omega_b = validate_finite(req.omega_b, "omega_b")?
         .clamp(0.01, (omega_m * 0.5).max(0.02));
 
-    let primordial_chemistry = req.primordial_chemistry.clamp(1, 3);
+    let primordial_chemistry = match req.primordial_chemistry {
+        1 | 2 => req.primordial_chemistry,
+        3 => {
+            return Err(
+                "Unsupported primordial_chemistry=3 (12-species + D/HD is not implemented in the native solver; supported modes are 1 = 6-species H/He and 2 = 9-species + H2)."
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "Invalid primordial_chemistry={other}. Supported modes are 1 (6-species H/He) and 2 (9-species + H2)."
+            ));
+        }
+    };
     let root_grid_dim = req.root_grid_dim.clamp(32, 1024);
     let max_amr_level = req.max_amr_level.min(24);
     let jeans_refinement_cells = req.jeans_refinement_cells.clamp(4, 64);
@@ -651,7 +665,9 @@ pub fn solve_primordial_9species(
 
         // Trace intermediary species H- and H2+
         let remaining_h = (x_h_neutral_pool - 2.0 * x_h2_clamped).max(0.0);
-        let x_hm_val = (k_hm * x_e_approx * remaining_h / k_det_eff).clamp(0.0, 1.0e-6 * remaining_h);
+        // Equilibrium x_H- = (k_Hm [cm^3 s^-1] * n_H [cm^-3] * x_e * x_HI) / k_det_eff [s^-1]
+        let x_hm_val =
+            (k_hm * nh * x_e_approx * remaining_h / k_det_eff).clamp(0.0, 1.0e-6 * remaining_h);
         let x_h2p_val = (1.0e-7 * x_h2_clamped * x_hii).clamp(0.0, 1.0e-7 * remaining_h);
 
         (x_h2_clamped, x_hm_val, x_h2p_val)
@@ -1168,7 +1184,7 @@ def main():
     temp_grid = np.logspace(1.0, 8.0, 96)
     fc = setup_fluid_container(
         chem,
-        density={nh_ref:.4e} * mass_hydrogen_cgs / 0.76,
+        density=np.full_like(temp_grid, {nh_ref:.4e} * mass_hydrogen_cgs / 0.76),
         temperature=temp_grid,
         metal_mass_fraction={z_solar:.4e} * chem.SolarMetalFractionByMass,
         converge=True,
@@ -1652,8 +1668,70 @@ mod tests {
         assert!(!res.run_grackle_py.contains("rm -rf"));
         assert!(res.enzo_param.contains("use_grackle"));
         assert!(res.run_grackle_py.contains("from pygrackle import chemistry_data"));
+        assert!(
+            res.run_grackle_py.contains("density=np.full_like(temp_grid,"),
+            "run_grackle.py must pass an array-shaped density matching temp_grid"
+        );
         assert!(res.bibtex.contains("Bryan2014ApJS..211...19B"));
         assert!(res.bibtex.contains("Smith2017MNRAS.466.2217S"));
+    }
+
+    #[test]
+    fn rejects_unsupported_primordial_chemistry_modes() {
+        for unsupported in [0_u8, 3_u8, 4_u8] {
+            let req = EnzoGrackleRequest {
+                preset: None,
+                primordial_chemistry: unsupported,
+                ..Default::default()
+            };
+            let err = match run_enzo_grackle_toolkit(&req) {
+                Err(err) => err,
+                Ok(_) => panic!("primordial_chemistry={unsupported} must be rejected"),
+            };
+            assert!(
+                err.contains("primordial_chemistry"),
+                "Expected primordial_chemistry error, got: {err}"
+            );
+        }
+
+        for supported in [1_u8, 2_u8] {
+            let req = EnzoGrackleRequest {
+                preset: None,
+                primordial_chemistry: supported,
+                ..Default::default()
+            };
+            let res = run_enzo_grackle_toolkit(&req).unwrap_or_else(|e| {
+                panic!("primordial_chemistry={supported} must succeed, got error: {e}")
+            });
+            assert_eq!(res.primordial_chemistry, supported);
+        }
+    }
+
+    #[test]
+    fn h_minus_fraction_is_dimensionally_consistent() {
+        // At T = 1000 K, J_21 = 0, n_H = 1..1e4 cm^-3, associative detachment (1.3e-9 * n_H)
+        // dominates H- destruction, so n_H cancels between production (k_hm * n_H * x_e * x_HI)
+        // and destruction (1.3e-9 * n_H), giving x_H- ~ (k_hm / 1.3e-9) * x_e * x_HI.
+        let t: f64 = 1000.0;
+        let k_hm = 1.4e-18 * t.powf(0.928) * (-t / 16200.0).exp();
+        let sp_low = solve_primordial_9species(t, 1.0, 20.0, 0.0, false, 2);
+        let sp_high = solve_primordial_9species(t, 1.0e4, 20.0, 0.0, false, 2);
+
+        let expected_high = (k_hm / 1.3e-9) * sp_high.x_e * sp_high.x_hi;
+        let rel_err = (sp_high.x_hm - expected_high).abs() / expected_high;
+        assert!(
+            rel_err < 0.05,
+            "x_hm at n_H=1e4 cm^-3 must match dimensionless equilibrium (got {:.3e}, expected {:.3e})",
+            sp_high.x_hm,
+            expected_high
+        );
+        // Without the missing * n_H factor, x_hm at n_H=1e4 was ~1e4x smaller than at n_H=1.
+        assert!(
+            sp_high.x_hm > 1.0e-12 && sp_low.x_hm > 1.0e-12,
+            "x_hm must remain physically scaled across density: low={:.3e}, high={:.3e}",
+            sp_low.x_hm,
+            sp_high.x_hm
+        );
     }
 
     #[test]
