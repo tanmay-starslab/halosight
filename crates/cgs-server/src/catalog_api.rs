@@ -20,9 +20,19 @@ use cgs_core::catalog::{
     JoinMode, JoinedCatalogStore, ScatterQueryRequest,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 const ALLOWED_CATALOG_EXTS: &[&str] = &["hdf5", "h5", "csv", "tsv", "tab"];
+const MAX_CATALOG_FILES: usize = 24;
+
+fn sanitized_file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_string()
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CatalogInspectRequest {
@@ -116,8 +126,12 @@ pub fn validate_catalog_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
 
-    let canonical = std::fs::canonicalize(&expanded)
-        .map_err(|e| format!("Catalog path '{}' not found: {e}", expanded.display()))?;
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
+        format!(
+            "Catalog path '{}' not found: {e}",
+            sanitized_file_label(&expanded)
+        )
+    })?;
 
     if canonical.is_file() {
         let ext = canonical
@@ -133,7 +147,7 @@ pub fn validate_catalog_path(raw: &str) -> Result<PathBuf, String> {
     } else if !canonical.is_dir() {
         return Err(format!(
             "Catalog path '{}' must be a readable file or directory",
-            canonical.display()
+            sanitized_file_label(&canonical)
         ));
     }
 
@@ -351,7 +365,12 @@ fn inspect_catalog_blocking(raw_path: &str) -> Result<serde_json::Value, String>
     let t0 = std::time::Instant::now();
     let mut entries = Vec::new();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&canonical)
-        .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?
+        .map_err(|e| {
+            format!(
+                "Cannot read directory '{}': {e}",
+                sanitized_file_label(&canonical)
+            )
+        })?
         .filter_map(|e| e.ok().map(|de| de.path()))
         .filter(|p| p.is_file() && (is_hdf5_path(p) || is_csv_path(p)))
         .collect();
@@ -421,8 +440,12 @@ fn load_single_hdf5_table(
     }
 
     let raw_val = run_catalog_bridge(&args, catalog_bridge_stdout_limit_bytes(Some(max_rows)))?;
-    let parsed: BridgeExtractPayload = serde_json::from_value(raw_val)
-        .map_err(|e| format!("Malformed extract response for '{}': {e}", path.display()))?;
+    let parsed: BridgeExtractPayload = serde_json::from_value(raw_val).map_err(|e| {
+        format!(
+            "Malformed extract response for '{}': {e}",
+            sanitized_file_label(path)
+        )
+    })?;
 
     let family = CatalogFamily::from_str_loose(&parsed.family);
     let columns: Vec<CatalogColumn> = parsed
@@ -469,14 +492,26 @@ fn load_catalog_tables_blocking(req: &CatalogLoadRequest) -> Result<Vec<CatalogT
     if req.paths.is_empty() {
         return Err("Provide at least one path in 'paths' or set 'demo_bundle': 'tng50-supp'".to_string());
     }
+    if req.paths.len() > MAX_CATALOG_FILES {
+        return Err(format!(
+            "Too many catalog paths: {} (maximum {MAX_CATALOG_FILES})",
+            req.paths.len()
+        ));
+    }
 
     let max_rows = req.max_rows.unwrap_or(100_000).clamp(10, 500_000);
     let mut expanded_files: Vec<PathBuf> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
     for raw in &req.paths {
         let canonical = validate_catalog_path(raw)?;
         if canonical.is_dir() {
             let mut children: Vec<PathBuf> = std::fs::read_dir(&canonical)
-                .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?
+                .map_err(|e| {
+                    format!(
+                        "Cannot read directory '{}': {e}",
+                        sanitized_file_label(&canonical)
+                    )
+                })?
                 .filter_map(|e| e.ok().map(|de| de.path()))
                 .filter(|p| p.is_file() && (is_hdf5_path(p) || is_csv_path(p)))
                 .collect();
@@ -484,11 +519,19 @@ fn load_catalog_tables_blocking(req: &CatalogLoadRequest) -> Result<Vec<CatalogT
             if children.is_empty() {
                 return Err(format!(
                     "No .hdf5, .h5, .csv, or .tsv catalog files found in '{}'",
-                    canonical.display()
+                    sanitized_file_label(&canonical)
                 ));
             }
-            expanded_files.extend(children.into_iter().take(24));
-        } else {
+            for child in children {
+                if expanded_files.len() >= MAX_CATALOG_FILES {
+                    break;
+                }
+                let child_canonical = std::fs::canonicalize(&child).unwrap_or(child);
+                if seen_files.insert(child_canonical.clone()) {
+                    expanded_files.push(child_canonical);
+                }
+            }
+        } else if expanded_files.len() < MAX_CATALOG_FILES && seen_files.insert(canonical.clone()) {
             expanded_files.push(canonical);
         }
     }
@@ -940,6 +983,39 @@ mod tests {
         assert_eq!(
             catalog_bridge_stdout_limit_bytes(Some(usize::MAX)),
             MAX_CATALOG_BRIDGE_STDOUT_BYTES
+        );
+    }
+
+    #[test]
+    fn catalog_path_redaction_and_paths_cap() {
+        // 1. Missing path under '~/' must not leak expanded $HOME directory
+        let err = validate_catalog_path("~/definitely_nonexistent_w57_catalog.csv")
+            .expect_err("nonexistent catalog path should fail");
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() && home != "/" {
+                assert!(
+                    !err.contains(&home),
+                    "error message must not leak $HOME ({home}): {err}"
+                );
+            }
+        }
+        assert!(err.contains("definitely_nonexistent_w57_catalog.csv"));
+
+        // 2. req.paths.len() > MAX_CATALOG_FILES is rejected immediately
+        let req = CatalogLoadRequest {
+            paths: (0..25).map(|i| format!("/tmp/cat_{i}.csv")).collect(),
+            snapshot: None,
+            group: None,
+            join_mode: JoinMode::Inner,
+            append: false,
+            demo_bundle: None,
+            max_rows: None,
+        };
+        let cap_err = load_catalog_tables_blocking(&req)
+            .expect_err("more than MAX_CATALOG_FILES paths must be rejected");
+        assert!(
+            cap_err.contains("Too many catalog paths"),
+            "expected path count cap error, got: {cap_err}"
         );
     }
 }
