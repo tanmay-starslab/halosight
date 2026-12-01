@@ -4809,6 +4809,11 @@ function bootstrap(): void {
     }
     if (spawnedPopout && workspaceRouter.getPeerCount() > 0) {
       try {
+        window.opener?.focus?.();
+      } catch {
+        // ignore cross-window focus errors
+      }
+      try {
         window.close();
       } catch {
         // fallback to in-place main window mode below

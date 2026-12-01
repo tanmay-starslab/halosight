@@ -73,6 +73,15 @@ it('unified top header embeds workspace switcher and provides clean pop-out comp
   assert.ok(header.includes('new WorkspaceBar('), 'TopHeader must mount WorkspaceBar inline');
   assert.ok(css.includes('grid-template-rows: 40px 1fr auto;'), 'studio-shell must use a single 40px header row');
   assert.ok(css.includes("[data-popout='true'] .studio-shell"), 'studio.css must hide parent chrome in pop-out mode');
+  const popoutIdx = css.lastIndexOf("[data-popout='true'] .studio-shell");
+  assert.ok(
+    popoutIdx > css.lastIndexOf("[data-ui-mode='explorer']"),
+    'pop-out .studio-shell override must come after explorer-mode rule in studio.css',
+  );
+  assert.ok(
+    popoutIdx > css.lastIndexOf("[data-density='compact']"),
+    'pop-out .studio-shell override must come after compact-density rule in studio.css',
+  );
   assert.ok(wsBar.includes('class PopoutToolbar'), 'WorkspaceBar must export PopoutToolbar');
   assert.ok(wsBar.includes('Return to Main Window'), 'PopoutToolbar must include 1-click Return to Main Window');
   assert.ok(wsBar.includes('height: 24px;'), 'Workspace tabs must meet WCAG 2.2 >= 24px target height');

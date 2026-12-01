@@ -234,16 +234,6 @@ button {
   background: var(--bg-canvas);
 }
 
-[data-popout='true'] .studio-shell {
-  grid-template-rows: 36px minmax(0, 1fr);
-}
-
-[data-popout='true'] .top-header,
-[data-popout='true'] .scale-rail,
-[data-popout='true'] .status-bar {
-  display: none !important;
-}
-
 .studio-body {
   display: flex;
   min-height: 0;
@@ -12909,7 +12899,7 @@ input[type='range'].studio-range:focus-visible {
 }
 
 /* ===== Wave 38C: Global Settings Attributes (Perf Footer, Density, Reduced Motion, Math) ===== */
-[data-perf-footer='false'] .studio-shell {
+[data-perf-footer='false']:not([data-popout='true']) .studio-shell {
   grid-template-rows: 40px 1fr;
 }
 
@@ -12917,11 +12907,11 @@ input[type='range'].studio-range:focus-visible {
   display: none !important;
 }
 
-[data-density='compact'] .studio-shell {
+[data-density='compact']:not([data-popout='true']) .studio-shell {
   grid-template-rows: 36px 1fr 26px;
 }
 
-[data-density='compact'][data-perf-footer='false'] .studio-shell {
+[data-density='compact'][data-perf-footer='false']:not([data-popout='true']) .studio-shell {
   grid-template-rows: 36px 1fr;
 }
 
@@ -18863,7 +18853,7 @@ html[data-font-scale='120'] {
 }
 
 /* Full-Bleed Explorer Mode Shell */
-[data-ui-mode='explorer'] .studio-shell {
+[data-ui-mode='explorer']:not([data-popout='true']) .studio-shell {
   grid-template-rows: 40px minmax(0, 1fr);
 }
 
@@ -36552,4 +36542,16 @@ html[data-font-scale='120'] {
   min-height: 0;
   overflow-y: auto !important;
   overscroll-behavior: contain;
+}
+
+/* ===== Pop-Out Companion Window Shell Override ===== */
+/* Placed last with !important so density, perf-footer, and explorer-mode shell rules never re-introduce a 26px bottom strip or 4px top gap. */
+[data-popout='true'] .studio-shell {
+  grid-template-rows: 36px minmax(0, 1fr) !important;
+}
+
+[data-popout='true'] .top-header,
+[data-popout='true'] .scale-rail,
+[data-popout='true'] .status-bar {
+  display: none !important;
 }

@@ -1182,7 +1182,9 @@ export class TopHeader {
 
   private sync(state: StudioState): void {
     for (const [mode, btn] of this.layoutBtns) {
-      btn.classList.toggle('active', state.layoutMode === mode);
+      const active = state.layoutMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
     }
 
     for (const [mode, btn] of this.uiModeBtns) {
