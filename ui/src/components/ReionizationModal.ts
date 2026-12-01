@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
+import { safeFixed, safeSignedFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -982,51 +983,49 @@ export class ReionizationModal {
   private renderKpis(): void {
     const d = this.data;
     if (!d) return;
-    const planckSign = d.tau_e_planck_sigma >= 0 ? '+' : '−';
     const planckTone = Math.abs(d.tau_e_planck_sigma) <= 1.2 ? 'reion-kpi-good' : 'reion-kpi-warn';
-    const t21Sign = d.t21_min_mk < 0 ? '−' : '+';
 
     this.kpiStripEl.innerHTML = `
       <div class="reion-kpi reion-kpi-accent">
         <span class="reion-kpi-label">Midpoint <i>z</i><sub>50</sub></span>
-        <span class="reion-kpi-val mono">${d.z_50.toFixed(2)}</span>
-        <span class="reion-kpi-sub">Δ<i>z</i> = ${d.delta_z_25_75.toFixed(2)} | <i>z</i><sub>end</sub> = ${d.z_end_99.toFixed(2)}</span>
+        <span class="reion-kpi-val mono">${safeFixed(d.z_50, 2)}</span>
+        <span class="reion-kpi-sub">Δ<i>z</i> = ${safeFixed(d.delta_z_25_75, 2)} | <i>z</i><sub>end</sub> = ${safeFixed(d.z_end_99, 2)}</span>
       </div>
       <div class="reion-kpi ${planckTone}">
         <span class="reion-kpi-label">CMB <i>τ</i><sub>e</sub> (Planck18)</span>
-        <span class="reion-kpi-val mono">${d.tau_e.toFixed(4)}</span>
-        <span class="reion-kpi-sub">${planckSign}${Math.abs(d.tau_e_planck_sigma).toFixed(2)}σ vs 0.054 ± 0.007</span>
+        <span class="reion-kpi-val mono">${safeFixed(d.tau_e, 4)}</span>
+        <span class="reion-kpi-sub">${safeSignedFixed(d.tau_e_planck_sigma, 2)}σ vs 0.054 ± 0.007</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">Neutral <i>x</i><sub>HI</sub>(<i>z</i> = 6)</span>
-        <span class="reion-kpi-val mono">${d.x_hi_at_z6.toFixed(3)}</span>
-        <span class="reion-kpi-sub"><i>z</i>=8: ${d.x_hi_at_z8.toFixed(2)} | <i>z</i>=10: ${d.x_hi_at_z10.toFixed(2)}</span>
+        <span class="reion-kpi-val mono">${safeFixed(d.x_hi_at_z6, 3)}</span>
+        <span class="reion-kpi-sub"><i>z</i>=8: ${safeFixed(d.x_hi_at_z8, 2)} | <i>z</i>=10: ${safeFixed(d.x_hi_at_z10, 2)}</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">UV Density (<i>z</i> = 12)</span>
-        <span class="reion-kpi-val mono">${d.log10_rho_uv_z12.toFixed(2)}</span>
-        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub> | +${Math.max(0, d.bright_z12_boost_dex).toFixed(2)} dex bursty</span>
+        <span class="reion-kpi-val mono">${safeFixed(d.log10_rho_uv_z12, 2)}</span>
+        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub> | +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex bursty</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">21 cm Trough <i>δT</i><sub>b,min</sub></span>
-        <span class="reion-kpi-val mono">${t21Sign}${Math.abs(d.t21_min_mk).toFixed(1)} mK</span>
-        <span class="reion-kpi-sub"><i>ν</i> = ${d.nu_min_mhz.toFixed(0)} MHz (<i>z</i> = ${d.z_min_21cm.toFixed(1)})</span>
+        <span class="reion-kpi-val mono">${safeSignedFixed(d.t21_min_mk, 1)} mK</span>
+        <span class="reion-kpi-sub"><i>ν</i> = ${safeFixed(d.nu_min_mhz, 0)} MHz (<i>z</i> = ${safeFixed(d.z_min_21cm, 1)})</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">Obs. Scorecard <i>χ</i><sup>2</sup></span>
-        <span class="reion-kpi-val mono">${d.chi2_total.toFixed(1)}</span>
-        <span class="reion-kpi-sub"><i>x</i><sub>HI</sub> ${d.chi2_xhi.toFixed(1)} | UVLF ${d.chi2_uvlf_z12.toFixed(1)}</span>
+        <span class="reion-kpi-val mono">${safeFixed(d.chi2_total, 1)}</span>
+        <span class="reion-kpi-sub"><i>x</i><sub>HI</sub> ${safeFixed(d.chi2_xhi, 1)} | UVLF ${safeFixed(d.chi2_uvlf_z12, 1)}</span>
       </div>
     `;
 
     const badgeXhi = this.el.querySelector('[data-slot="badge-xhi"]');
-    if (badgeXhi) badgeXhi.innerHTML = `<i>z</i><sub>50</sub> = ${d.z_50.toFixed(2)} | Δ<i>z</i> = ${d.delta_z_25_75.toFixed(2)}`;
+    if (badgeXhi) badgeXhi.innerHTML = `<i>z</i><sub>50</sub> = ${safeFixed(d.z_50, 2)} | Δ<i>z</i> = ${safeFixed(d.delta_z_25_75, 2)}`;
     const badgeTau = this.el.querySelector('[data-slot="badge-tau"]');
-    if (badgeTau) badgeTau.innerHTML = `<i>τ</i><sub>e</sub> = ${d.tau_e.toFixed(4)} (${planckSign}${Math.abs(d.tau_e_planck_sigma).toFixed(2)}σ)`;
+    if (badgeTau) badgeTau.innerHTML = `<i>τ</i><sub>e</sub> = ${safeFixed(d.tau_e, 4)} (${safeSignedFixed(d.tau_e_planck_sigma, 2)}σ)`;
     const badgeUvlf = this.el.querySelector('[data-slot="badge-uvlf"]');
-    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${d.sigma_uv.toFixed(2)} mag | +${Math.max(0, d.bright_z12_boost_dex).toFixed(2)} dex`;
+    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${safeFixed(d.sigma_uv, 2)} mag | +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex`;
     const badge21 = this.el.querySelector('[data-slot="badge-21cm"]');
-    if (badge21) badge21.innerHTML = `${t21Sign}${Math.abs(d.t21_min_mk).toFixed(1)} mK @ ${d.nu_min_mhz.toFixed(0)} MHz`;
+    if (badge21) badge21.innerHTML = `${safeSignedFixed(d.t21_min_mk, 1)} mK @ ${safeFixed(d.nu_min_mhz, 0)} MHz`;
   }
 
   private renderTables(): void {
