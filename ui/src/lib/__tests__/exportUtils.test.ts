@@ -92,6 +92,10 @@ describe('exportUtils — Python & shell script escaping', () => {
       'hello \\"\\"\\"world\\"\\"\\" next\\"',
     );
     assert.equal(
+      sanitizePythonDocstring('trailing """'),
+      'trailing \\"\\"\\"',
+    );
+    assert.equal(
       escapeShellSingleQuoted("foo'bar'baz"),
       "foo'\\''bar'\\''baz",
     );
