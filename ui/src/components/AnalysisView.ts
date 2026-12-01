@@ -4366,6 +4366,8 @@ export class AnalysisView {
       this.losRayMetaEl.dataset.tip = bLabel;
     } else {
       this.losRayMetaEl.textContent = '';
+      delete this.losRayMetaEl.dataset.tipTitle;
+      delete this.losRayMetaEl.dataset.tip;
     }
 
     if (this.analysisMode === 'los' && this.countPillEl) {

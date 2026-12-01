@@ -35,13 +35,17 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
     const spectraSrc = uiSrc('components/SpectraPane.ts');
     const shiftCIdx = spectraSrc.indexOf("(e.key === 'C' || e.key === 'c')");
     assert.ok(shiftCIdx > 0, 'Shift+C handler should exist in SpectraPane');
-    const block = spectraSrc.slice(shiftCIdx, shiftCIdx + 1200);
+    const block = spectraSrc.slice(shiftCIdx, shiftCIdx + 1800);
 
     assert.ok(block.includes('.modal-backdrop.open'), 'Shift+C must check open modal backdrops');
     assert.ok(block.includes('[role="dialog"]'), 'Shift+C must check open dialog elements');
     assert.ok(
-      block.includes('this.el.getClientRects().length > 0'),
-      'Shift+C must verify SpectraPane is visibly mounted before toggling controls bar',
+      block.includes("closest('[aria-hidden=\"true\"]')"),
+      'Shift+C must ignore dialogs nested inside closed aria-hidden backdrops (e.g. ShortcutsModal)',
+    );
+    assert.ok(
+      block.includes('getClientRects().length > 0'),
+      'Shift+C must verify element visibility via getClientRects() before toggling controls bar',
     );
     assert.ok(
       block.includes('!inEditable && !modalOpen && isVisible'),

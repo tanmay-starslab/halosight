@@ -3009,19 +3009,27 @@ export class SpectraPane {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
+      const isVisibleElement = (el: HTMLElement): boolean => {
+        if (!el.isConnected || el.hidden) return false;
+        if (el.closest('[hidden]')) return false;
+        if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
+          return false;
+        }
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        return el.getClientRects().length > 0;
+      };
+      const hasOpenModalBackdrop = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open',
+        ),
+      ).some(isVisibleElement);
+      const hasOpenAriaModal = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
+      ).some(isVisibleElement);
       const modalOpen =
-        Boolean(document.querySelector('.modal-backdrop.open')) ||
-        Boolean(
-          document.querySelector(
-            '[role="dialog"][aria-modal="true"]:not([hidden]):not([aria-hidden="true"])',
-          ),
-        ) ||
-        Boolean(target?.closest('[role="dialog"]'));
-      const isVisible =
-        this.el.isConnected &&
-        !this.el.hidden &&
-        !this.el.closest('[hidden]') &&
-        this.el.getClientRects().length > 0;
+        hasOpenModalBackdrop || hasOpenAriaModal || Boolean(target?.closest('[role="dialog"]'));
+      const isVisible = isVisibleElement(this.el);
       if (!inEditable && !modalOpen && isVisible) {
         e.preventDefault();
         this.toggleControlsBar();
