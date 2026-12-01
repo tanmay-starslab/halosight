@@ -7,6 +7,7 @@ import { MlPhaseSpaceModal } from '../MlPhaseSpaceModal';
 import { ProjectBundleModal } from '../ProjectBundleModal';
 import { VoInteropModal } from '../VoInteropModal';
 import { AgnSmbhModal } from '../AgnSmbhModal';
+import { TransientsModal } from '../TransientsModal';
 
 const UI_SRC = resolve(process.cwd(), 'src');
 
@@ -216,7 +217,7 @@ describe('Science modals race cancellation, AbortController & dispose cleanup', 
         }),
       );
       const res = await p1;
-      assert.equal(res, null, 'Stale validation must return null');
+      assert.deepEqual(res, { status: 'aborted' }, 'Stale validation must return aborted status');
       assert.equal(
         (modal.draftBundle as { title: string }).title,
         'User Edited Title',
@@ -224,6 +225,136 @@ describe('Science modals race cancellation, AbortController & dispose cleanup', 
       );
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('does not fall back to stale latestReport when ProjectBundleModal export/save validation is aborted', async () => {
+    const origFetch = globalThis.fetch;
+    const req = deferred<Response>();
+
+    globalThis.fetch = (async () => req.promise) as typeof fetch;
+
+    try {
+      let notifyCount = 0;
+      let statusCount = 0;
+      const modal = Object.create(ProjectBundleModal.prototype) as Record<string, unknown>;
+      modal.openFlag = true;
+      modal.draftAbortCtrl = null;
+      modal.draftGeneration = 0;
+      modal.latestReport = {
+        valid: true,
+        errors: [],
+        warnings: [],
+        computed_fingerprint: 'stale123456',
+        short_fnv1a: 'stale',
+        fingerprint_status: 'ok',
+        tamper_detected: false,
+        deep_link_query: '?stale=1',
+        reproducibility: { methods_text: '', bibtex: '', markdown: '' },
+        normalized: { schema_version: '1.0', title: 'Stale Validated Bundle', author: 'A', notes: '', fingerprint: 'stale123456' },
+      };
+      modal.draftBundle = { schema_version: '1.0', title: 'Edited Draft', author: 'A', notes: '', fingerprint: '' };
+      modal.recentProjects = [];
+      modal.opts = {
+        onNotify: () => {
+          notifyCount += 1;
+        },
+      };
+      modal.renderValidationState = () => {};
+      modal.renderLiveSummary = () => {};
+      modal.renderRecentProjects = () => {};
+      modal.setStatus = () => {
+        statusCount += 1;
+      };
+
+      const savePromise = (modal.saveCurrentToLocalLibrary as () => Promise<void>)();
+      // Abort by closing / invalidating while validation is in flight
+      modal.openFlag = false;
+      (modal.invalidateDraftRequests as () => number)();
+      req.reject(new DOMException('Aborted', 'AbortError'));
+      await savePromise;
+
+      assert.equal(
+        (modal.recentProjects as unknown[]).length,
+        0,
+        'Aborted saveCurrentToLocalLibrary must not save stale latestReport',
+      );
+      assert.equal(notifyCount, 0, 'Aborted saveCurrentToLocalLibrary must not notify success');
+      assert.equal(statusCount, 0, 'Aborted saveCurrentToLocalLibrary must not set ok status');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('marks cached science modals dirty when closing aborts an in-flight refresh and recomputes on reopen', () => {
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    const origRaf = globalThis.requestAnimationFrame;
+    (globalThis as Record<string, unknown>).window = { clearTimeout: () => {} };
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      let refreshCalls = 0;
+      const ctrl = new AbortController();
+      const modal = Object.create(TransientsModal.prototype) as Record<string, unknown>;
+      modal.openFlag = true;
+      modal.activeTab = 'lightcurves';
+      modal.loading = true;
+      modal.fetchTimer = null;
+      modal.abortCtrl = ctrl;
+      modal.reqSeq = 1;
+      modal.needsRefresh = false;
+      // Cached results from previous parameters already exist
+      modal.lcData = { elapsed_ms: 1 };
+      modal.snrData = { elapsed_ms: 1 };
+      modal.benchmarks = { entries: [] };
+      modal.opts = {};
+      modal.el = {
+        classList: { add: () => {}, remove: () => {} },
+        setAttribute: () => {},
+      };
+      modal.syncTabButtons = () => {};
+      modal.redrawActiveTab = () => {};
+      modal.refreshAll = async () => {
+        refreshCalls += 1;
+      };
+
+      (modal.close as (opts?: { silent?: boolean }) => void)({ silent: true });
+      assert.equal(ctrl.signal.aborted, true, 'close() must abort in-flight refresh');
+      assert.equal(modal.loading, false, 'close() must clear loading flag when aborting');
+      assert.equal(modal.needsRefresh, true, 'close() must mark modal dirty when aborting an in-flight refresh');
+
+      (modal.open as () => void)();
+      assert.equal(refreshCalls, 1, 'reopen must recompute when previous refresh was aborted even if cached data exists');
+      assert.equal(modal.needsRefresh, false, 'reopen must clear needsRefresh flag');
+
+      // Closing when idle (no in-flight refresh) must NOT mark dirty
+      (modal.close as (opts?: { silent?: boolean }) => void)({ silent: true });
+      assert.equal(modal.needsRefresh, false, 'close() with no pending refresh must not force unnecessary recompute');
+      (modal.open as () => void)();
+      assert.equal(refreshCalls, 1, 'reopen when clean must reuse cached data');
+    } finally {
+      (globalThis as Record<string, unknown>).window = origWindow;
+      globalThis.requestAnimationFrame = origRaf;
+    }
+
+    // Structural check: all 8 cache-based science modals track dirty state on cancel
+    const cachedModals = [
+      'components/CmbSpectraModal.ts',
+      'components/CosmoEvolutionModal.ts',
+      'components/ExoplanetSpecModal.ts',
+      'components/GwSmbhModal.ts',
+      'components/MlPhaseSpaceModal.ts',
+      'components/ReionizationModal.ts',
+      'components/TransientsModal.ts',
+      'components/XrismSzModal.ts',
+    ];
+    for (const file of cachedModals) {
+      const src = readUi(file);
+      assert.match(src, /needs(?:Cluster)?Refresh/, `${file} must track dirty state when aborting a refresh on close`);
+      assert.match(src, /cancelPendingRequests\(true\)/, `${file} close/dispose must mark pending refreshes dirty`);
     }
   });
 

@@ -374,6 +374,7 @@ export class CosmoEvolutionModal {
   private abortCtrl: AbortController | null = null;
   private scanAbortCtrl: AbortController | null = null;
   private scanReqSeq = 0;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -402,7 +403,8 @@ export class CosmoEvolutionModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data) {
+    if (this.needsRefresh || !this.data) {
+      this.needsRefresh = false;
       void this.refreshAll();
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
@@ -413,7 +415,7 @@ export class CosmoEvolutionModal {
     if (!this.openFlag) return;
     this.stopPlayback();
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -423,14 +425,15 @@ export class CosmoEvolutionModal {
   dispose(): void {
     this.stopPlayback();
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -441,6 +444,9 @@ export class CosmoEvolutionModal {
     this.scanAbortCtrl?.abort();
     this.scanAbortCtrl = null;
     this.scanReqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -1065,6 +1071,7 @@ export class CosmoEvolutionModal {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating…';
     try {
@@ -1096,6 +1103,8 @@ export class CosmoEvolutionModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Cosmological Assembly API Error', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -1134,6 +1143,8 @@ export class CosmoEvolutionModal {
           <td colspan="7" class="cosmo-evo-empty-cell cosmo-evo-err-cell">${escapeHtml(String(err))}</td>
         </tr>
       `;
+    } finally {
+      if (this.scanAbortCtrl === ctrl) this.scanAbortCtrl = null;
     }
   }
 

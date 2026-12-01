@@ -396,6 +396,7 @@ export class ReionizationModal {
   private thermalCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -424,8 +425,9 @@ export class ReionizationModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -434,7 +436,7 @@ export class ReionizationModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -443,14 +445,15 @@ export class ReionizationModal {
 
   dispose(): void {
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -458,6 +461,9 @@ export class ReionizationModal {
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -950,6 +956,7 @@ export class ReionizationModal {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving ODE...';
     try {
@@ -987,6 +994,8 @@ export class ReionizationModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Reionization solver error', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

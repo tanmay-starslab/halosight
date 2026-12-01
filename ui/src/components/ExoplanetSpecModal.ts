@@ -445,6 +445,7 @@ export class ExoplanetSpecModal {
   private snCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -473,8 +474,9 @@ export class ExoplanetSpecModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -483,7 +485,7 @@ export class ExoplanetSpecModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -492,14 +494,15 @@ export class ExoplanetSpecModal {
 
   dispose(): void {
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -507,6 +510,9 @@ export class ExoplanetSpecModal {
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -1043,6 +1049,7 @@ export class ExoplanetSpecModal {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Running RT…';
     try {
@@ -1088,6 +1095,8 @@ export class ExoplanetSpecModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

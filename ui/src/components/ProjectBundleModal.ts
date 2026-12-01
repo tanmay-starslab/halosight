@@ -944,6 +944,7 @@ export class ProjectBundleModal {
     this.openFlag = true;
     this.activeTab = initialTab;
     this.invalidateDraftRequests();
+    this.latestReport = null;
     this.draftBundle = this.opts.captureCurrentBundle();
     this.recentProjects = readRecentProjects();
     this.statusBannerEl.hidden = true;
@@ -1201,6 +1202,7 @@ export class ProjectBundleModal {
 
     const syncMeta = () => {
       this.invalidateDraftRequests();
+      this.latestReport = null;
       this.draftBundle.title = this.titleInput.value.trim() || 'Untitled HaloSight Project';
       this.draftBundle.author = this.authorInput.value.trim();
       this.draftBundle.notes = this.notesInput.value.trim();
@@ -1377,7 +1379,9 @@ export class ProjectBundleModal {
     }
   }
 
-  private async validateDraftWithServer(announce = false): Promise<ProjectValidationReport | null> {
+  private async validateDraftWithServer(
+    announce = false,
+  ): Promise<{ status: 'ok'; report: ProjectValidationReport } | { status: 'aborted' } | { status: 'error' }> {
     const gen = this.invalidateDraftRequests();
     const ctrl = new AbortController();
     this.draftAbortCtrl = ctrl;
@@ -1389,12 +1393,12 @@ export class ProjectBundleModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.draftBundle),
       });
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return null;
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const report = (await resp.json()) as ProjectValidationReport;
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return null;
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
       this.latestReport = report;
       this.draftBundle = report.normalized;
       this.renderLiveSummary();
@@ -1410,19 +1414,25 @@ export class ProjectBundleModal {
           this.setStatus('error', `Validation issues: ${report.errors.join(' | ')}`);
         }
       }
-      return report;
+      return { status: 'ok', report };
     } catch (err) {
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return null;
+      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
       if (announce) {
         const msg = err instanceof Error ? err.message : String(err);
         this.setStatus('warn', `Server validation offline (${msg}); local deep-link preview remains active.`);
       }
-      return null;
+      return { status: 'error' };
+    } finally {
+      if (this.draftAbortCtrl === ctrl) {
+        this.draftAbortCtrl = null;
+      }
     }
   }
 
   private async downloadCurrentBundle(): Promise<void> {
-    const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
+    const res = await this.validateDraftWithServer(false);
+    if (res.status === 'aborted' || !this.openFlag) return;
+    const report = res.status === 'ok' ? res.report : this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
     const slug = buildProjectSlug(bundle.title, 'halosight-project');
     triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(bundle, null, 2)}\n`, 'application/json');
@@ -1434,7 +1444,9 @@ export class ProjectBundleModal {
   }
 
   private async saveCurrentToLocalLibrary(): Promise<void> {
-    const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
+    const res = await this.validateDraftWithServer(false);
+    if (res.status === 'aborted' || !this.openFlag) return;
+    const report = res.status === 'ok' ? res.report : this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
     const shortFnv1a = report?.short_fnv1a ?? 'local';
     const deepLinkQuery = report?.deep_link_query ?? buildLocalFallbackQuery(bundle);
@@ -1580,6 +1592,7 @@ export class ProjectBundleModal {
         if (!tpl) return;
         uisfx.play('select');
         this.invalidateDraftRequests();
+        this.latestReport = null;
         this.draftBundle = structuredClone(tpl.bundle);
         this.syncDraftInputs();
         this.renderLiveSummary();
@@ -1645,6 +1658,7 @@ export class ProjectBundleModal {
         if (!rec) return;
         uisfx.play('select');
         this.invalidateDraftRequests();
+        this.latestReport = null;
         this.draftBundle = structuredClone(rec.bundle);
         this.syncDraftInputs();
         this.renderLiveSummary();

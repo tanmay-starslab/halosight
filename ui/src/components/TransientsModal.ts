@@ -421,6 +421,7 @@ export class TransientsModal {
   private snrMomentumCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -449,8 +450,9 @@ export class TransientsModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.lcData || !this.snrData || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.lcData || !this.snrData || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -459,7 +461,7 @@ export class TransientsModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -468,14 +470,15 @@ export class TransientsModal {
 
   dispose(): void {
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -483,6 +486,10 @@ export class TransientsModal {
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq += 1;
+    if (hadPending) {
+      this.loading = false;
+      if (markDirty) this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -1037,6 +1044,7 @@ export class TransientsModal {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.statusEl.textContent = 'Computing...';
@@ -1093,6 +1101,8 @@ export class TransientsModal {
       this.loading = false;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Transients Studio computation failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 

@@ -396,6 +396,7 @@ export class GwSmbhModal {
 
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -424,8 +425,9 @@ export class GwSmbhModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -434,7 +436,7 @@ export class GwSmbhModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -443,14 +445,15 @@ export class GwSmbhModal {
 
   dispose(): void {
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null || this.benchAbortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -460,6 +463,10 @@ export class GwSmbhModal {
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
     this.reqSeq += 1;
+    if (hadPending) {
+      this.loading = false;
+      if (markDirty) this.needsRefresh = true;
+    }
   }
 
   private renderShell(): void {
@@ -916,6 +923,8 @@ export class GwSmbhModal {
     } catch (err) {
       if (ctrl.signal.aborted) return;
       throw err;
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
@@ -923,6 +932,7 @@ export class GwSmbhModal {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.loading = true;
     this.setStatus('Computing...');
@@ -950,6 +960,8 @@ export class GwSmbhModal {
       this.loading = false;
       this.setStatus('Offline');
       this.opts.onNotify?.('GW SMBH API Unavailable', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
