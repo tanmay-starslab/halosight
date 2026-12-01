@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type MhdSourceId = 'demo_turbulent_dynamo' | 'demo_icm_cluster' | 'demo_burn_slab' | 'active';
 export type MhdSliceAxis = 'z' | 'y' | 'x';
 export type MhdOverlayId = 'b_mag' | 'plasma_beta' | 'alfven_mach' | 'current_density';
@@ -264,6 +265,7 @@ function formatSci(val: number): string {
 }
 
 export class MhdTopologyModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: MhdTopologyModalOptions;
 
@@ -617,6 +619,7 @@ export class MhdTopologyModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -633,6 +636,7 @@ export class MhdTopologyModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1814,5 +1818,16 @@ export class MhdTopologyModal {
       URL.revokeObjectURL(url);
       this.opts.onNotify?.('Downloaded ApJ LaTeX table', a.download);
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type GwSmbhTabId = 'strain' | 'hardening' | 'sgwb' | 'recoil';
 export type GwPresetId = 'lisa_golden' | 'nanograv_pta' | 'jwst_seed' | 'tng50_merger' | 'gw150914';
 
@@ -356,6 +357,7 @@ function fmtGyr(gyr: number): string {
 }
 
 export class GwSmbhModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: GwSmbhTabId = 'strain';
@@ -419,6 +421,7 @@ export class GwSmbhModal {
   }
 
   open(tab?: GwSmbhTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -435,6 +438,7 @@ export class GwSmbhModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -446,6 +450,8 @@ export class GwSmbhModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();

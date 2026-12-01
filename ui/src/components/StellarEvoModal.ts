@@ -5,6 +5,7 @@ import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type StellarEvoTabId = 'cmd' | 'tracks' | 'seismo' | 'benchmarks';
 export type GaiaClusterPresetId = 'm67' | 'pleiades' | 'hyades' | '47_tuc' | 'ngc6791';
 export type SeismicTargetId = 'solar' | 'subgiant' | 'rgb' | 'red_clump';
@@ -374,6 +375,7 @@ const CLUSTER_DEFAULTS: Record<GaiaClusterPresetId, ClusterPresetDefaults> = {
 };
 
 export class StellarEvoModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: StellarEvoTabId = 'cmd';
@@ -433,6 +435,7 @@ export class StellarEvoModal {
   }
 
   open(tab?: StellarEvoTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -449,6 +452,7 @@ export class StellarEvoModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -461,6 +465,8 @@ export class StellarEvoModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2543,4 +2549,5 @@ export class StellarEvoModal {
       ctx.fillText(lbl, lx + 20, y);
     });
   }
+
 }

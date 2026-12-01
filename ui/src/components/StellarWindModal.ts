@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type StellarWindTabId = 'parker' | 'magnetopause' | 'photoevap' | 'benchmarks';
 export type StellarWindPresetId =
   | 'earth_sun_1au'
@@ -366,6 +367,7 @@ const PRESET_SLIDER_DEFAULTS: Record<StellarWindPresetId, PresetSliderDefaults> 
 };
 
 export class StellarWindModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: StellarWindTabId = 'parker';
@@ -424,6 +426,7 @@ export class StellarWindModal {
   }
 
   open(tab?: StellarWindTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -440,6 +443,7 @@ export class StellarWindModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -452,6 +456,8 @@ export class StellarWindModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2354,4 +2360,5 @@ export class StellarWindModal {
     ctx.strokeStyle = t.border;
     ctx.strokeRect(pad.l, pad.t, pw, ph);
   }
+
 }

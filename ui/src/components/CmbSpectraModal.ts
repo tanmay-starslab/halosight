@@ -4,6 +4,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -363,6 +364,7 @@ function fmtSciShort(val: number): string {
 }
 
 export class CmbSpectraModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: CmbTabId = 'tt';
@@ -417,6 +419,7 @@ export class CmbSpectraModal {
   }
 
   open(tab?: CmbTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -433,6 +436,7 @@ export class CmbSpectraModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -444,6 +448,8 @@ export class CmbSpectraModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
@@ -2412,4 +2418,5 @@ export class CmbSpectraModal {
       x += 26 + ctx.measureText(label).width;
     }
   }
+
 }

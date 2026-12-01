@@ -21,6 +21,7 @@ import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
 import type { AdaptiveLodBrick3D, AdaptiveLodViewportState } from './Viewport3D';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export interface AdaptiveLodModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onSyncViewportLod?: (state: AdaptiveLodViewportState) => void;
@@ -707,6 +708,7 @@ function ensureStyles(): void {
 }
 
 export class AdaptiveLodModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private requestSeq = 0;
@@ -1102,6 +1104,7 @@ export class AdaptiveLodModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
@@ -1109,6 +1112,7 @@ export class AdaptiveLodModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1682,6 +1686,14 @@ export class AdaptiveLodModal {
 
   dispose(): void {
     this.unsubStore();
+    this.el.remove();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.unsubStore?.();
     this.el.remove();
   }
 }

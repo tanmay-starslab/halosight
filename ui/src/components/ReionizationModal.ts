@@ -5,6 +5,7 @@ import { safeFixed, safeSignedFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ReionizationTabId = 'history' | 'uvlf' | 'signal21' | 'benchmarks';
 export type ReionizationPresetId =
   | 'fiducial_jwst_planck'
@@ -355,6 +356,7 @@ function formatProbeHtml(raw: string): string {
 }
 
 export class ReionizationModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: ReionizationTabId = 'history';
@@ -419,6 +421,7 @@ export class ReionizationModal {
   }
 
   open(tab?: ReionizationTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -435,6 +438,7 @@ export class ReionizationModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -446,6 +450,8 @@ export class ReionizationModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
@@ -2403,4 +2409,5 @@ export class ReionizationModal {
       });
     });
   }
+
 }

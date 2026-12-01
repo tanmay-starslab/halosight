@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type LssBaoTabId = 'pk' | 'rsd' | 'bao' | 'hmf';
 export type LssPresetId =
   | 'planck18_tng300'
@@ -420,6 +421,7 @@ const PRESET_LOCAL_DEFAULTS: Record<
 };
 
 export class LssBaoModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: LssBaoTabId = 'pk';
@@ -488,6 +490,7 @@ export class LssBaoModal {
   }
 
   open(tab?: LssBaoTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -504,6 +507,7 @@ export class LssBaoModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -516,6 +520,8 @@ export class LssBaoModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2884,4 +2890,5 @@ export class LssBaoModal {
     ctx.restore();
     ctx.fillText(`Active Survey Bias b₁`, lx + 30, yRow3 + 3);
   }
+
 }

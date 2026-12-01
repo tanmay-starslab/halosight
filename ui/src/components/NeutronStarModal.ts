@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
 
@@ -364,6 +365,7 @@ interface PulsarHitTarget {
 }
 
 export class NeutronStarModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: NeutronStarTabId = 'tov';
@@ -429,6 +431,7 @@ export class NeutronStarModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -442,6 +445,7 @@ export class NeutronStarModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests();
@@ -454,6 +458,8 @@ export class NeutronStarModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2725,4 +2731,5 @@ export class NeutronStarModal {
       ctx.fillText(item.label, legX + 23, yy);
     });
   }
+
 }

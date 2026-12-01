@@ -4,6 +4,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type PdrTabId = 'depth' | 'sled' | 'diagnostics' | 'benchmarks';
 export type PdrPresetId =
   | 'orion_bar_pdr'
@@ -451,6 +452,7 @@ const PRESET_DEFAULTS: Record<
 };
 
 export class PdrAstrochemModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: PdrTabId = 'depth';
@@ -514,6 +516,7 @@ export class PdrAstrochemModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -527,6 +530,7 @@ export class PdrAstrochemModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests();
@@ -539,6 +543,8 @@ export class PdrAstrochemModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2334,4 +2340,5 @@ export class PdrAstrochemModal {
       </div>
     `;
   }
+
 }

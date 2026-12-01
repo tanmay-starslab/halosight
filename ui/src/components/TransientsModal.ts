@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type TransientsTabId = 'lightcurves' | 'kilonova' | 'tde' | 'snr';
 export type TransientKindId = 'sn_ia' | 'sn_iip' | 'sn_ibc' | 'kilonova' | 'tde';
 
@@ -365,6 +366,7 @@ function fmtSci(v: number, digits = 2): string {
 }
 
 export class TransientsModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: TransientsTabId = 'lightcurves';
@@ -444,6 +446,7 @@ export class TransientsModal {
   }
 
   open(tab?: TransientsTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -460,6 +463,7 @@ export class TransientsModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -471,6 +475,8 @@ export class TransientsModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
@@ -2702,4 +2708,5 @@ export class TransientsModal {
     });
     ctx.restore();
   }
+
 }

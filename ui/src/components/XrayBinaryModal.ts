@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
   | 'cygnus_x1'
@@ -290,6 +291,7 @@ function fmtSci(v: number, digits = 2): string {
 }
 
 export class XrayBinaryModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: XrayBinaryTabId = 'feka';
@@ -356,6 +358,7 @@ export class XrayBinaryModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -369,6 +372,7 @@ export class XrayBinaryModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests();
@@ -381,6 +385,8 @@ export class XrayBinaryModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2353,4 +2359,5 @@ export class XrayBinaryModal {
     });
     ctx.restore();
   }
+
 }

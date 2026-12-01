@@ -5,6 +5,7 @@ import { safeExp, safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ProtoDiskTabId = 'continuum' | 'kinematics' | 'snowlines' | 'drift';
 export type ProtoDiskPresetId = 'hl_tau' | 'as_209' | 'hd_163296' | 'tw_hya' | 'elias_24';
 export type AlmaBandId = 'band6' | 'band7';
@@ -367,6 +368,7 @@ const PRESET_LOCAL_DEFAULTS: Record<
 };
 
 export class ProtoDiskModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: ProtoDiskTabId = 'continuum';
@@ -434,6 +436,7 @@ export class ProtoDiskModal {
   }
 
   open(tab?: ProtoDiskTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -450,6 +453,7 @@ export class ProtoDiskModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -462,6 +466,8 @@ export class ProtoDiskModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2524,4 +2530,5 @@ export class ProtoDiskModal {
       lx += adv + 20;
     }
   }
+
 }

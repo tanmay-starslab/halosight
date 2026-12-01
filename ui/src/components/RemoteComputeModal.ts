@@ -3,6 +3,7 @@ import { queuedJobLabel, validateRemoteResources } from '../lib/remoteQueue';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type SchedulerKind = 'auto' | 'direct' | 'slurm' | 'pbs' | 'lsf';
 export type ConnectionStateKind = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -205,6 +206,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
 }
 
 export class RemoteComputeModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
@@ -275,6 +277,7 @@ export class RemoteComputeModal {
   constructor(opts: RemoteComputeModalOptions = {}) {
     this.opts = opts;
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop rcm-backdrop';
     this.el.id = 'remote-compute-modal';
     this.render();
@@ -288,6 +291,8 @@ export class RemoteComputeModal {
   }
 
   open(): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -296,6 +301,8 @@ export class RemoteComputeModal {
   }
 
   close(options: { silent?: boolean } = {}): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -304,6 +311,8 @@ export class RemoteComputeModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.el.remove();
   }

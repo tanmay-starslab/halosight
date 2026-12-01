@@ -5,6 +5,7 @@ import { safeLog10Fixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type BlazarTabId = 'sed' | 'neutrino' | 'sequence' | 'catalog';
 export type BlazarPresetId =
   | 'txs0506_056'
@@ -370,6 +371,7 @@ function fmtEnergyTev(tev: number): string {
 }
 
 export class BlazarNeutrinoModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: BlazarTabId = 'sed';
@@ -439,6 +441,7 @@ export class BlazarNeutrinoModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -452,6 +455,7 @@ export class BlazarNeutrinoModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests();
@@ -464,6 +468,8 @@ export class BlazarNeutrinoModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2518,4 +2524,5 @@ export class BlazarNeutrinoModal {
       </div>
     `;
   }
+
 }

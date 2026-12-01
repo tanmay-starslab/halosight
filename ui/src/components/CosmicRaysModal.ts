@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -697,6 +698,7 @@ function getPlotTheme(): PlotTheme {
 }
 
 export class CosmicRaysModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: CrTabId = 'support';
@@ -747,6 +749,8 @@ export class CosmicRaysModal {
   }
 
   open(initialTab?: CrTabId): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialTab) this.activeTab = initialTab;
     this.openState = true;
     this.el.classList.add('open');
@@ -760,6 +764,7 @@ export class CosmicRaysModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.cancelPendingRequests();
@@ -772,6 +777,8 @@ export class CosmicRaysModal {
 
   destroy(): void {
     this.openState = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -2242,4 +2249,5 @@ export class CosmicRaysModal {
       th,
     );
   }
+
 }
