@@ -43,6 +43,8 @@ pub const MAX_TASKS: usize = 500;
 pub const MAX_ARTIFACTS: usize = 500;
 pub const MAX_AUTOMATIONS: usize = 200;
 pub const MAX_AUTOMATION_RUN_HISTORY: usize = 20;
+pub const MAX_AGENT_STEPS: usize = 5;
+pub const MAX_AGENT_GOAL_CHARS: usize = 2000;
 pub const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SKILL_BYTES: usize = 256 * 1024;
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -4253,6 +4255,1594 @@ pub async fn automations_run_handler(
 }
 
 // ============================================================================
+// Multi-Step Autonomous Scientific Agent Loop (`POST /api/ai/agent/plan-and-run`)
+// ============================================================================
+
+const MAX_AGENT_OBSERVATION_CHARS: usize = 3500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunMode {
+    Llm,
+    OfflinePlanner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatus {
+    Completed,
+    AwaitingConfirmation,
+    Blocked,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPlannedStep {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default)]
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStepOutcome {
+    pub step: usize,
+    pub tool: String,
+    pub status: String,
+    pub rationale: String,
+    pub summary: String,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_name: Option<String>,
+    pub output: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentPlanAndRunRequest {
+    pub goal: String,
+    #[serde(default, alias = "policy")]
+    pub tool_policy: ToolExecutionPolicy,
+    #[serde(
+        default,
+        alias = "allowed_tools",
+        alias = "aiToolAllowlist",
+        alias = "ai_tool_allowlist"
+    )]
+    pub tool_allowlist: Option<ToolAllowlistInput>,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub register_artifact: bool,
+    #[serde(default)]
+    pub artifact_name: Option<String>,
+    // Optional BYO-LLM configuration
+    #[serde(default)]
+    pub provider: Option<AiProvider>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, alias = "endpoint_url")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub use_server_env: bool,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentPlanAndRunResponse {
+    pub ok: bool,
+    pub mode: AgentRunMode,
+    pub status: AgentRunStatus,
+    pub goal: String,
+    pub policy: ToolExecutionPolicy,
+    pub max_steps: usize,
+    pub steps_executed: usize,
+    pub latency_ms: u64,
+    pub synthesis: String,
+    pub task: AiTask,
+    pub steps: Vec<AgentStepOutcome>,
+    pub artifacts: Vec<AiArtifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<AiArtifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_confirmation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_step: Option<AgentPlannedStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum LlmTurnDecision {
+    ToolCall(AgentPlannedStep),
+    Final(String),
+}
+
+fn default_model_for_provider(provider: AiProvider) -> &'static str {
+    match provider {
+        AiProvider::Anthropic => "claude-sonnet-4-5",
+        AiProvider::Openai => "gpt-4.1",
+        AiProvider::Gemini => "gemini-2.5-pro",
+        AiProvider::Openrouter => "anthropic/claude-sonnet-4",
+        AiProvider::Ollama => "qwen2.5:14b",
+        AiProvider::OpenaiCompatible => "local-model",
+    }
+}
+
+fn parse_impact_kpc_from_goal(goal: &str) -> f64 {
+    let lower = goal.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+        if let Some(num_str) = clean.strip_suffix("kpc") {
+            if let Ok(v) = num_str.parse::<f64>() {
+                if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                    return v;
+                }
+            }
+        }
+        if clean == "kpc" && idx > 0 {
+            let prev = tokens[idx - 1]
+                .trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if let Ok(v) = prev.parse::<f64>() {
+                if v.is_finite() && (0.0..=5000.0).contains(&v) {
+                    return v;
+                }
+            }
+        }
+    }
+    50.0
+}
+
+fn detect_survey_id_from_goal(goal_lower: &str) -> &'static str {
+    if goal_lower.contains("cubs") {
+        "cubs"
+    } else if goal_lower.contains("casbah") {
+        "casbah"
+    } else {
+        "cos_halos"
+    }
+}
+
+fn detect_ion_from_goal(goal_lower: &str) -> &'static str {
+    if goal_lower.contains("o vi") || goal_lower.contains("ovi") || goal_lower.contains("o_vi") {
+        "O VI"
+    } else if goal_lower.contains("mg ii") || goal_lower.contains("mgii") {
+        "Mg II"
+    } else if goal_lower.contains("c iv") || goal_lower.contains("civ") {
+        "C IV"
+    } else if goal_lower.contains("si iii") || goal_lower.contains("siiii") {
+        "Si III"
+    } else {
+        "H I"
+    }
+}
+
+/// Deterministic offline scientific workflow planner: maps a natural-language astronomy
+/// goal into a concrete, bounded multi-step tool chain (`<= max_steps`).
+pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<AgentPlannedStep> {
+    let cap = max_steps.clamp(1, MAX_AGENT_STEPS);
+    let lower = goal.to_ascii_lowercase();
+    let impact_kpc = parse_impact_kpc_from_goal(goal);
+    let survey_id = detect_survey_id_from_goal(&lower);
+    let ion = detect_ion_from_goal(&lower);
+
+    let mut steps: Vec<AgentPlannedStep> = Vec::new();
+
+    let wants_salsa = lower.contains("salsa")
+        || lower.contains("tng")
+        || lower.contains("illustris")
+        || lower.contains("catalog");
+    let wants_raycast = lower.contains("raycast")
+        || lower.contains("sightline")
+        || lower.contains("ray ")
+        || lower.contains("impact")
+        || lower.contains("column density")
+        || lower.contains("spectrum")
+        || lower.contains("spectra");
+    let wants_voigt = lower.contains("voigt")
+        || lower.contains("fit")
+        || lower.contains("doppler")
+        || lower.contains("component")
+        || lower.contains("chi");
+    let wants_crossmatch = lower.contains("crossmatch")
+        || lower.contains("cross-match")
+        || lower.contains("cos-halos")
+        || lower.contains("cos_halos")
+        || lower.contains("cubs")
+        || lower.contains("casbah")
+        || lower.contains("observation")
+        || lower.contains("ks test")
+        || lower.contains("compare");
+    let wants_survey = lower.contains("survey")
+        || lower.contains("census")
+        || lower.contains("covering fraction")
+        || lower.contains("cddf")
+        || lower.contains("multi-sightline");
+    let wants_citations = lower.contains("bibtex")
+        || lower.contains("citation")
+        || lower.contains("cite")
+        || lower.contains("provenance")
+        || lower.contains("methods")
+        || lower.contains("export");
+    let wants_save_artifact = lower.contains("save artifact")
+        || lower.contains("store artifact")
+        || lower.contains("write report")
+        || lower.contains("save report");
+
+    if wants_salsa {
+        steps.push(AgentPlannedStep {
+            tool: "tng_spectra_catalog".into(),
+            arguments: json!({}),
+            rationale: "Inspect available IllustrisTNG SALSA synthetic spectra catalog".into(),
+        });
+    }
+
+    if wants_raycast {
+        steps.push(AgentPlannedStep {
+            tool: "raycast".into(),
+            arguments: json!({
+                "impact_kpc": impact_kpc,
+                "azimuth_deg": 0.0,
+                "inclination_deg": 0.0,
+                "snr": 30.0
+            }),
+            rationale: format!("Cast physical CGM sightline at b = {impact_kpc:.1} kpc"),
+        });
+    }
+
+    if wants_voigt {
+        steps.push(AgentPlannedStep {
+            tool: "voigt_fit".into(),
+            arguments: json!({
+                "preset": "hi_lya",
+                "max_iterations": 40
+            }),
+            rationale: format!("Fit multi-component Voigt profile for {ion} absorption"),
+        });
+    }
+
+    if wants_survey {
+        steps.push(AgentPlannedStep {
+            tool: "survey_catalog".into(),
+            arguments: json!({
+                "num_rays": 8,
+                "b_min_kpc": 15.0,
+                "b_max_kpc": 180.0,
+                "seed": 42
+            }),
+            rationale: "Run multi-sightline absorber catalog survey across radial impact parameters"
+                .into(),
+        });
+    }
+
+    if wants_crossmatch {
+        steps.push(AgentPlannedStep {
+            tool: "obs_crossmatch".into(),
+            arguments: json!({
+                "survey_id": survey_id,
+                "ion": ion,
+                "sim_x": [25.0, 50.0, 85.0, 125.0, 175.0],
+                "sim_y": [14.7, 14.3, 13.9, 13.5, 13.1]
+            }),
+            rationale: format!("Cross-match simulated {ion} profile against {survey_id} survey"),
+        });
+    }
+
+    if wants_citations {
+        let fmt = if lower.contains("methods") {
+            "methods"
+        } else if lower.contains("markdown") {
+            "markdown"
+        } else {
+            "bibtex"
+        };
+        steps.push(AgentPlannedStep {
+            tool: "export_citations".into(),
+            arguments: json!({ "format": fmt }),
+            rationale: format!("Export reproducible provenance citations ({fmt})"),
+        });
+    }
+
+    if wants_save_artifact {
+        steps.push(AgentPlannedStep {
+            tool: "save_artifact".into(),
+            arguments: json!({
+                "name": "agent_goal_notes.md",
+                "format": "markdown",
+                "summary": format!("Saved scientific notes for goal: {}", goal.trim()),
+                "content": format!("# HaloSight Agent Notes\n\nGoal: {}\n", goal.trim()),
+            }),
+            rationale: "Persist summary notes as a versioned workspace artifact".into(),
+        });
+    }
+
+    // Default multi-step CGM analysis workflow when goal is open-ended.
+    if steps.is_empty() {
+        steps.push(AgentPlannedStep {
+            tool: "raycast".into(),
+            arguments: json!({
+                "impact_kpc": impact_kpc,
+                "azimuth_deg": 0.0,
+                "inclination_deg": 0.0,
+                "snr": 30.0
+            }),
+            rationale: format!("Cast baseline CGM sightline at b = {impact_kpc:.1} kpc"),
+        });
+        steps.push(AgentPlannedStep {
+            tool: "voigt_fit".into(),
+            arguments: json!({
+                "preset": "hi_lya",
+                "max_iterations": 40
+            }),
+            rationale: "Fit Voigt profile to extract column density and Doppler b".into(),
+        });
+        steps.push(AgentPlannedStep {
+            tool: "obs_crossmatch".into(),
+            arguments: json!({
+                "survey_id": survey_id,
+                "ion": ion,
+                "sim_x": [25.0, 50.0, 85.0, 125.0, 175.0],
+                "sim_y": [14.7, 14.3, 13.9, 13.5, 13.1]
+            }),
+            rationale: format!("Cross-match radial profile against {survey_id} observations"),
+        });
+    }
+
+    steps.truncate(cap);
+    steps
+}
+
+fn summarize_tool_output(tool: &str, result: &Value) -> String {
+    match tool {
+        "raycast" => {
+            let n_lines = result
+                .get("spectra")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .or_else(|| {
+                    result
+                        .get("lines")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                })
+                .unwrap_or(0);
+            let col_n = result
+                .get("column_densities")
+                .and_then(Value::as_object)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if n_lines > 0 || col_n > 0 {
+                format!("Synthesized {n_lines} line spectra and {col_n} ion column densities")
+            } else {
+                "Sightline raycast completed".into()
+            }
+        }
+        "voigt_fit" => {
+            let n_comp = result
+                .get("components")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let chi2 = result
+                .get("reduced_chi2")
+                .or_else(|| result.get("chi2_reduced"))
+                .and_then(Value::as_f64);
+            match chi2 {
+                Some(c) if c.is_finite() => {
+                    format!("Fitted {n_comp} Voigt component(s), reduced chi2 = {c:.3}")
+                }
+                _ => format!("Fitted {n_comp} Voigt component(s)"),
+            }
+        }
+        "obs_crossmatch" => {
+            let survey = result
+                .get("survey_name")
+                .or_else(|| result.get("survey_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("survey");
+            let ks_p = result
+                .get("ks_p_value")
+                .or_else(|| result.get("p_value"))
+                .and_then(Value::as_f64);
+            match ks_p {
+                Some(p) if p.is_finite() => {
+                    format!("Cross-matched against {survey} (KS p = {p:.3})")
+                }
+                _ => format!("Cross-matched radial profile against {survey}"),
+            }
+        }
+        "tng_spectra_catalog" => {
+            let sims = result
+                .get("simulations")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("Loaded TNG SALSA catalog ({sims} simulation entries)")
+        }
+        "survey_catalog" => {
+            let rays = result
+                .get("num_rays")
+                .or_else(|| result.get("n_rays"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!("Completed absorber catalog survey ({rays} sightlines)")
+        }
+        "export_citations" => {
+            let fmt = result
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("bibtex");
+            let chars = result
+                .get("content")
+                .or_else(|| result.get("citation"))
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0);
+            format!("Exported {fmt} citation card ({chars} chars)")
+        }
+        "save_artifact" => {
+            let name = result
+                .get("artifact")
+                .and_then(|a| a.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("artifact");
+            format!("Saved versioned workspace artifact '{name}'")
+        }
+        "list_artifacts" => {
+            let count = result.get("count").and_then(Value::as_u64).unwrap_or(0);
+            format!("Listed {count} workspace artifact(s)")
+        }
+        _ => format!("Executed {tool}"),
+    }
+}
+
+fn build_offline_synthesis(goal: &str, steps: &[AgentStepOutcome]) -> String {
+    let mut lines = vec![
+        "# Autonomous Science Run Summary".to_string(),
+        String::new(),
+        format!("Goal: {}", goal.trim()),
+        format!("Executed {} scientific tool step(s).", steps.len()),
+        String::new(),
+        "## Step Results".into(),
+    ];
+    for st in steps {
+        lines.push(format!(
+            "- Step {} ({}): {} [{} ms]",
+            st.step, st.tool, st.summary, st.latency_ms
+        ));
+    }
+    lines.join("\n")
+}
+
+fn build_agent_system_prompt(allowlist: Option<&ToolAllowlistInput>) -> String {
+    let manifest = build_tools_manifest();
+    let executable_tools: Vec<&AiToolSpec> = manifest
+        .tools
+        .iter()
+        .filter(|t| t.executable)
+        .filter(|t| allowlist.is_none_or(|al| al.is_allowed(&t.name)))
+        .collect();
+
+    let tool_lines: Vec<String> = executable_tools
+        .iter()
+        .map(|t| {
+            format!(
+                "- {} (read_only={}, requires_confirmation={}): {} | schema={}",
+                t.name, t.read_only, t.requires_confirmation, t.description, t.input_schema
+            )
+        })
+        .collect();
+
+    format!(
+        "You are HaloSight's autonomous astrophysics research agent.\n\
+         You may call up to {MAX_AGENT_STEPS} scientific tools sequentially to satisfy the user's goal.\n\
+         Available executable tools:\n{}\n\n\
+         Respond with ONLY a single JSON object (no surrounding prose):\n\
+         1. To invoke a tool:\n\
+            {{\"action\":\"tool_call\",\"tool\":\"<tool_name>\",\"arguments\":{{...}},\"rationale\":\"<short reason>\"}}\n\
+         2. When ready to conclude with a quantitative scientific synthesis:\n\
+            {{\"action\":\"final\",\"synthesis\":\"<concise markdown synthesis citing observed values>\"}}",
+        tool_lines.join("\n")
+    )
+}
+
+fn extract_json_object_from_text(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    // Try fenced ```json ... ``` or ``` ... ``` block.
+    if let Some(start_fence) = trimmed.find("```") {
+        let after_fence = &trimmed[start_fence + 3..];
+        let after_lang = after_fence
+            .find('\n')
+            .map(|i| &after_fence[i + 1..])
+            .unwrap_or(after_fence);
+        if let Some(end_fence) = after_lang.find("```") {
+            let inner = after_lang[..end_fence].trim();
+            if let Ok(v) = serde_json::from_str::<Value>(inner) {
+                if v.is_object() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    // Try outermost `{ ... }` span.
+    let first = trimmed.find('{')?;
+    let last = trimmed.rfind('}')?;
+    if last > first {
+        if let Ok(v) = serde_json::from_str::<Value>(&trimmed[first..=last]) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_llm_turn_decision(content: &str) -> LlmTurnDecision {
+    if let Some(obj) = extract_json_object_from_text(content) {
+        let action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if action.eq_ignore_ascii_case("final") {
+            let synth = obj
+                .get("synthesis")
+                .or_else(|| obj.get("answer"))
+                .or_else(|| obj.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or(content)
+                .trim()
+                .to_string();
+            return LlmTurnDecision::Final(synth);
+        }
+        if let Some(tool) = obj
+            .get("tool")
+            .or_else(|| obj.get("tool_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let arguments = obj
+                .get("arguments")
+                .or_else(|| obj.get("args"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let rationale = obj
+                .get("rationale")
+                .or_else(|| obj.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("LLM planned scientific tool call")
+                .trim()
+                .to_string();
+            return LlmTurnDecision::ToolCall(AgentPlannedStep {
+                tool: tool.to_string(),
+                arguments,
+                rationale,
+            });
+        }
+    }
+    LlmTurnDecision::Final(content.trim().to_string())
+}
+
+fn compact_observation_for_llm(step: usize, tool: &str, status: StatusCode, output: &Value) -> String {
+    let serialized = serde_json::to_string(output).unwrap_or_else(|_| "{}".into());
+    let clipped = if serialized.len() > MAX_AGENT_OBSERVATION_CHARS {
+        let mut end = MAX_AGENT_OBSERVATION_CHARS;
+        while end > 0 && !serialized.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...(truncated)", &serialized[..end])
+    } else {
+        serialized
+    };
+    format!(
+        "Observation from step {step} ({tool}, HTTP {}): {clipped}",
+        status.as_u16()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn invoke_llm_completion(
+    state: &AppState,
+    provider: AiProvider,
+    model: &str,
+    endpoint_url: Option<&str>,
+    api_key: Option<&str>,
+    system_prompt: &str,
+    messages: &[ProxyMessage],
+    temperature: f64,
+    max_tokens: u32,
+) -> Result<String, (StatusCode, String)> {
+    let url = resolve_and_validate_proxy_url(
+        provider,
+        model,
+        endpoint_url,
+        state.ai_workspace.inner.allow_loopback_for_all,
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+    let mut builder = state
+        .ai_workspace
+        .inner
+        .proxy_client
+        .post(url)
+        .timeout(state.ai_workspace.inner.proxy_timeout);
+
+    let payload = match provider {
+        AiProvider::Anthropic => {
+            if let Some(key) = api_key {
+                builder = builder.header("x-api-key", key);
+            }
+            builder = builder.header("anthropic-version", "2023-06-01");
+            let msgs: Vec<Value> = messages
+                .iter()
+                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .collect();
+            json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "system": system_prompt,
+                "messages": msgs,
+            })
+        }
+        AiProvider::Openai
+        | AiProvider::Openrouter
+        | AiProvider::Ollama
+        | AiProvider::OpenaiCompatible => {
+            if let Some(key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+            let mut msgs: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+            msgs.push(json!({ "role": "system", "content": system_prompt }));
+            for m in messages {
+                msgs.push(json!({ "role": m.role, "content": m.content }));
+            }
+            json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "messages": msgs,
+            })
+        }
+        AiProvider::Gemini => {
+            if let Some(key) = api_key {
+                builder = builder.header("x-goog-api-key", key);
+            }
+            let contents: Vec<Value> = messages
+                .iter()
+                .map(|m| {
+                    let role = if m.role == "assistant" { "model" } else { "user" };
+                    json!({ "role": role, "parts": [{ "text": m.content }] })
+                })
+                .collect();
+            json!({
+                "contents": contents,
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                "generationConfig": {
+                    "temperature": temperature,
+                    "maxOutputTokens": max_tokens,
+                }
+            })
+        }
+    };
+
+    let mut upstream = builder
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await
+        .map_err(|err| {
+            let status = if err.is_timeout() {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            tracing::warn!(
+                provider = ?provider,
+                timeout = err.is_timeout(),
+                "ai_workspace agent LLM request failed"
+            );
+            (
+                status,
+                if err.is_timeout() {
+                    "Upstream AI provider timed out".into()
+                } else {
+                    "Failed to reach upstream AI provider".into()
+                },
+            )
+        })?;
+
+    let upstream_status = upstream.status();
+    let max_bytes = state.ai_workspace.inner.proxy_max_bytes;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream response exceeded 8 MiB limit".into(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let status = if err.is_timeout() {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                return Err((status, "Upstream AI provider stream interrupted".into()));
+            }
+        }
+    }
+
+    if !upstream_status.is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Upstream provider returned HTTP {}", upstream_status.as_u16()),
+        ));
+    }
+
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "Upstream provider returned invalid JSON".into(),
+        )
+    })?;
+    let (content, _) = extract_provider_content(provider, &parsed);
+    Ok(content)
+}
+
+/// `POST /api/ai/agent/plan-and-run` — multi-step autonomous scientific agent loop.
+///
+/// Runs either a live BYO-LLM multi-step tool-calling loop (up to `MAX_AGENT_STEPS = 5`)
+/// or a deterministic offline scientific workflow planner fallback when no LLM credentials
+/// are configured. Enforces `tool_allowlist`, `tool_policy` / `confirmed` gating,
+/// `cancel_flag`, task trace persistence, and versioned artifact registration.
+pub async fn agent_plan_and_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AgentPlanAndRunRequest>,
+) -> Response {
+    let goal = req.goal.trim().to_string();
+    if goal.is_empty() || goal.len() > MAX_AGENT_GOAL_CHARS {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("Goal must be 1 to {MAX_AGENT_GOAL_CHARS} characters"),
+        );
+    }
+
+    let max_steps = req.max_steps.unwrap_or(MAX_AGENT_STEPS).clamp(1, MAX_AGENT_STEPS);
+    let ts_start = now_ms();
+    let started = Instant::now();
+
+    // Determine whether we have live BYO-LLM credentials or should use the deterministic
+    // offline scientific workflow planner fallback.
+    let req_api_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let live_llm_config: Option<(AiProvider, String, Option<String>, Option<String>)> =
+        if let Some(provider) = req.provider {
+            let resolved_key = if req_api_key.is_some() {
+                req_api_key.clone()
+            } else if req.use_server_env {
+                env_var_name_for_provider(provider)
+                    .and_then(|var| state.ai_workspace.read_env_secret(var))
+            } else {
+                None
+            };
+            let is_local = matches!(provider, AiProvider::Ollama | AiProvider::OpenaiCompatible);
+            let loopback_test_mode =
+                state.ai_workspace.inner.allow_loopback_for_all && req.base_url.is_some();
+            if resolved_key.is_some() || is_local || loopback_test_mode {
+                let model = req
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| default_model_for_provider(provider))
+                    .to_string();
+                let endpoint = req
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                Some((provider, model, endpoint, resolved_key))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let mode = if live_llm_config.is_some() {
+        AgentRunMode::Llm
+    } else {
+        AgentRunMode::OfflinePlanner
+    };
+
+    // Create a new tracked task or attach to an existing task_id (respecting pre-cancelled tasks).
+    let (task_id, cancel_flag): (String, Arc<AtomicBool>) = if let Some(existing_id) = req
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing_flag = state
+            .ai_workspace
+            .inner
+            .cancel_flags
+            .read()
+            .ok()
+            .and_then(|flags| flags.get(existing_id).cloned());
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        let Some(task) = guard.iter_mut().find(|t| t.id == existing_id) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("Unknown task_id: {existing_id}"),
+            );
+        };
+        let already_cancelled = existing_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+            || task.status == AiTaskStatus::Cancelled;
+        if already_cancelled {
+            task.status = AiTaskStatus::Cancelled;
+            task.updated_at_ms = ts_start;
+            let cancelled_task = task.clone();
+            return (
+                StatusCode::CONFLICT,
+                Json(AgentPlanAndRunResponse {
+                    ok: false,
+                    mode,
+                    status: AgentRunStatus::Cancelled,
+                    goal,
+                    policy: req.tool_policy,
+                    max_steps,
+                    steps_executed: 0,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    synthesis: String::new(),
+                    task: cancelled_task,
+                    steps: Vec::new(),
+                    artifacts: Vec::new(),
+                    artifact: None,
+                    requires_confirmation: None,
+                    pending_step: None,
+                    blocked_tool: None,
+                    cancelled: Some(true),
+                    error: Some(format!("Task '{existing_id}' has been cancelled")),
+                }),
+            )
+                .into_response();
+        }
+        task.status = AiTaskStatus::Running;
+        task.updated_at_ms = ts_start;
+        let flag = existing_flag.unwrap_or_else(|| {
+            let f = Arc::new(AtomicBool::new(false));
+            if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+                flags.insert(existing_id.to_string(), f.clone());
+            }
+            f
+        });
+        (existing_id.to_string(), flag)
+    } else {
+        let new_id = state.ai_workspace.alloc_id("task");
+        let short_goal: String = goal.chars().take(72).collect();
+        let initial_task = AiTask {
+            id: new_id.clone(),
+            title: format!("Agent: {short_goal}"),
+            status: AiTaskStatus::Running,
+            progress: 10,
+            skill_id: None,
+            automation_id: None,
+            summary: format!("Planning autonomous science workflow ({max_steps} max steps)"),
+            tool_trace: Vec::new(),
+            created_at_ms: ts_start,
+            updated_at_ms: ts_start,
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+            flags.insert(new_id.clone(), flag.clone());
+        }
+        if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+            if guard.len() >= MAX_TASKS {
+                let removed = guard.remove(0);
+                if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+                    flags.remove(&removed.id);
+                }
+            }
+            guard.push(initial_task);
+        }
+        (new_id, flag)
+    };
+
+    let is_cancelled = || -> bool {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        state
+            .ai_workspace
+            .inner
+            .tasks
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|t| t.id == task_id)
+                    .map(|t| t.status == AiTaskStatus::Cancelled)
+            })
+            .unwrap_or(false)
+    };
+
+    let mut step_outcomes: Vec<AgentStepOutcome> = Vec::new();
+    let mut collected_artifacts: Vec<AiArtifact> = Vec::new();
+    let mut final_synthesis: Option<String> = None;
+
+    // Shared step guard + execution closure helper logic executed inline per step.
+    if let Some((provider, model, endpoint, api_key)) = live_llm_config {
+        let system_prompt = build_agent_system_prompt(req.tool_allowlist.as_ref());
+        let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
+        let max_tokens = req.max_tokens.unwrap_or(1024).clamp(128, 4096);
+        let mut messages = vec![ProxyMessage {
+            role: "user".into(),
+            content: goal.clone(),
+        }];
+
+        for step_idx in 1..=max_steps {
+            if is_cancelled() {
+                let task = finalize_agent_task(
+                    &state,
+                    &task_id,
+                    AiTaskStatus::Cancelled,
+                    step_outcomes.len(),
+                    max_steps,
+                    "Agent run cancelled by user".into(),
+                    Some(ToolCallTrace {
+                        tool: "agent".into(),
+                        status: "cancelled".into(),
+                        summary: format!("Cancelled before step {step_idx}"),
+                        timestamp_ms: now_ms(),
+                    }),
+                );
+                return (
+                    StatusCode::CONFLICT,
+                    Json(AgentPlanAndRunResponse {
+                        ok: false,
+                        mode,
+                        status: AgentRunStatus::Cancelled,
+                        goal,
+                        policy: req.tool_policy,
+                        max_steps,
+                        steps_executed: step_outcomes.len(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        synthesis: String::new(),
+                        task,
+                        steps: step_outcomes,
+                        artifacts: collected_artifacts,
+                        artifact: None,
+                        requires_confirmation: None,
+                        pending_step: None,
+                        blocked_tool: None,
+                        cancelled: Some(true),
+                        error: Some("Agent run cancelled by user".into()),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let llm_reply = match invoke_llm_completion(
+                &state,
+                provider,
+                &model,
+                endpoint.as_deref(),
+                api_key.as_deref(),
+                &system_prompt,
+                &messages,
+                temperature,
+                max_tokens,
+            )
+            .await
+            {
+                Ok(text) => text,
+                Err((err_status, err_msg)) => {
+                    let task = finalize_agent_task(
+                        &state,
+                        &task_id,
+                        AiTaskStatus::Failed,
+                        step_outcomes.len(),
+                        max_steps,
+                        err_msg.clone(),
+                        Some(ToolCallTrace {
+                            tool: "llm".into(),
+                            status: "failed".into(),
+                            summary: err_msg.clone(),
+                            timestamp_ms: now_ms(),
+                        }),
+                    );
+                    return (
+                        err_status,
+                        Json(AgentPlanAndRunResponse {
+                            ok: false,
+                            mode,
+                            status: AgentRunStatus::Failed,
+                            goal,
+                            policy: req.tool_policy,
+                            max_steps,
+                            steps_executed: step_outcomes.len(),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            synthesis: String::new(),
+                            task,
+                            steps: step_outcomes,
+                            artifacts: collected_artifacts,
+                            artifact: None,
+                            requires_confirmation: None,
+                            pending_step: None,
+                            blocked_tool: None,
+                            cancelled: None,
+                            error: Some(err_msg),
+                        }),
+                    )
+                        .into_response();
+                }
+            };
+
+            messages.push(ProxyMessage {
+                role: "assistant".into(),
+                content: llm_reply.clone(),
+            });
+
+            match parse_llm_turn_decision(&llm_reply) {
+                LlmTurnDecision::Final(synth) => {
+                    final_synthesis = Some(synth);
+                    break;
+                }
+                LlmTurnDecision::ToolCall(planned) => {
+                    let Some(meta) = resolve_automation_tool(&planned.tool) else {
+                        let obs = format!(
+                            "Observation from step {step_idx}: Tool '{}' is not executable. Choose one of the allowed executable tools or return final synthesis.",
+                            planned.tool
+                        );
+                        messages.push(ProxyMessage {
+                            role: "user".into(),
+                            content: obs,
+                        });
+                        continue;
+                    };
+
+                    if let Some(ref allowlist) = req.tool_allowlist {
+                        if !allowlist.is_allowed(&planned.tool) && !allowlist.is_allowed(meta.name) {
+                            let err_msg = format!(
+                                "Tool '{}' is blocked by the active tool allowlist",
+                                meta.name
+                            );
+                            let task = finalize_agent_task(
+                                &state,
+                                &task_id,
+                                AiTaskStatus::Failed,
+                                step_outcomes.len(),
+                                max_steps,
+                                err_msg.clone(),
+                                Some(ToolCallTrace {
+                                    tool: meta.name.into(),
+                                    status: "blocked".into(),
+                                    summary: err_msg.clone(),
+                                    timestamp_ms: now_ms(),
+                                }),
+                            );
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(AgentPlanAndRunResponse {
+                                    ok: false,
+                                    mode,
+                                    status: AgentRunStatus::Blocked,
+                                    goal,
+                                    policy: req.tool_policy,
+                                    max_steps,
+                                    steps_executed: step_outcomes.len(),
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    synthesis: String::new(),
+                                    task,
+                                    steps: step_outcomes,
+                                    artifacts: collected_artifacts,
+                                    artifact: None,
+                                    requires_confirmation: None,
+                                    pending_step: Some(planned),
+                                    blocked_tool: Some(meta.name.into()),
+                                    cancelled: None,
+                                    error: Some(err_msg),
+                                }),
+                            )
+                                .into_response();
+                        }
+                    }
+
+                    let needs_confirm = match req.tool_policy {
+                        ToolExecutionPolicy::Ask => true,
+                        ToolExecutionPolicy::AutoReadonly => {
+                            !meta.read_only || meta.requires_confirmation
+                        }
+                        ToolExecutionPolicy::FullAuto => false,
+                    };
+                    if needs_confirm && !req.confirmed {
+                        let err_msg = format!(
+                            "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass confirmed: true)",
+                            meta.name, req.tool_policy
+                        );
+                        let task = finalize_agent_task(
+                            &state,
+                            &task_id,
+                            AiTaskStatus::Queued,
+                            step_outcomes.len(),
+                            max_steps,
+                            err_msg.clone(),
+                            Some(ToolCallTrace {
+                                tool: meta.name.into(),
+                                status: "awaiting_confirmation".into(),
+                                summary: err_msg.clone(),
+                                timestamp_ms: now_ms(),
+                            }),
+                        );
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(AgentPlanAndRunResponse {
+                                ok: false,
+                                mode,
+                                status: AgentRunStatus::AwaitingConfirmation,
+                                goal,
+                                policy: req.tool_policy,
+                                max_steps,
+                                steps_executed: step_outcomes.len(),
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                synthesis: String::new(),
+                                task,
+                                steps: step_outcomes,
+                                artifacts: collected_artifacts,
+                                artifact: None,
+                                requires_confirmation: Some(true),
+                                pending_step: Some(AgentPlannedStep {
+                                    tool: meta.name.into(),
+                                    arguments: planned.arguments,
+                                    rationale: planned.rationale,
+                                }),
+                                blocked_tool: None,
+                                cancelled: None,
+                                error: Some(err_msg),
+                            }),
+                        )
+                            .into_response();
+                    }
+
+                    let step_started = Instant::now();
+                    let (step_status, step_val, step_art) =
+                        execute_scientific_tool(&state, meta.name, &planned.arguments, &task_id)
+                            .await;
+                    let step_latency_ms = step_started.elapsed().as_millis() as u64;
+                    let ok_step = step_status.is_success();
+                    let summary = if ok_step {
+                        summarize_tool_output(meta.name, &step_val)
+                    } else {
+                        step_val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Tool call failed")
+                            .to_string()
+                    };
+
+                    let (art_id, art_name) = if let Some(art) = step_art {
+                        let pair = (Some(art.id.clone()), Some(art.name.clone()));
+                        collected_artifacts.push(art);
+                        pair
+                    } else {
+                        (None, None)
+                    };
+
+                    record_agent_step_trace(
+                        &state,
+                        &task_id,
+                        step_idx,
+                        max_steps,
+                        meta.name,
+                        if ok_step { "completed" } else { "failed" },
+                        &summary,
+                    );
+
+                    step_outcomes.push(AgentStepOutcome {
+                        step: step_idx,
+                        tool: meta.name.into(),
+                        status: if ok_step { "completed" } else { "failed" }.into(),
+                        rationale: planned.rationale,
+                        summary,
+                        latency_ms: step_latency_ms,
+                        artifact_id: art_id,
+                        artifact_name: art_name,
+                        output: step_val.clone(),
+                    });
+
+                    messages.push(ProxyMessage {
+                        role: "user".into(),
+                        content: compact_observation_for_llm(
+                            step_idx,
+                            meta.name,
+                            step_status,
+                            &step_val,
+                        ),
+                    });
+                }
+            }
+        }
+    } else {
+        // Deterministic offline scientific workflow planner fallback.
+        let planned_steps = plan_offline_scientific_workflow(&goal, max_steps);
+        let total_planned = planned_steps.len().max(1);
+
+        for (idx, planned) in planned_steps.into_iter().enumerate() {
+            let step_idx = idx + 1;
+            if is_cancelled() {
+                let task = finalize_agent_task(
+                    &state,
+                    &task_id,
+                    AiTaskStatus::Cancelled,
+                    step_outcomes.len(),
+                    total_planned,
+                    "Agent run cancelled by user".into(),
+                    Some(ToolCallTrace {
+                        tool: "agent".into(),
+                        status: "cancelled".into(),
+                        summary: format!("Cancelled before step {step_idx}"),
+                        timestamp_ms: now_ms(),
+                    }),
+                );
+                return (
+                    StatusCode::CONFLICT,
+                    Json(AgentPlanAndRunResponse {
+                        ok: false,
+                        mode,
+                        status: AgentRunStatus::Cancelled,
+                        goal,
+                        policy: req.tool_policy,
+                        max_steps,
+                        steps_executed: step_outcomes.len(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        synthesis: String::new(),
+                        task,
+                        steps: step_outcomes,
+                        artifacts: collected_artifacts,
+                        artifact: None,
+                        requires_confirmation: None,
+                        pending_step: None,
+                        blocked_tool: None,
+                        cancelled: Some(true),
+                        error: Some("Agent run cancelled by user".into()),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let Some(meta) = resolve_automation_tool(&planned.tool) else {
+                continue;
+            };
+
+            if let Some(ref allowlist) = req.tool_allowlist {
+                if !allowlist.is_allowed(&planned.tool) && !allowlist.is_allowed(meta.name) {
+                    let err_msg = format!(
+                        "Tool '{}' is blocked by the active tool allowlist",
+                        meta.name
+                    );
+                    let task = finalize_agent_task(
+                        &state,
+                        &task_id,
+                        AiTaskStatus::Failed,
+                        step_outcomes.len(),
+                        total_planned,
+                        err_msg.clone(),
+                        Some(ToolCallTrace {
+                            tool: meta.name.into(),
+                            status: "blocked".into(),
+                            summary: err_msg.clone(),
+                            timestamp_ms: now_ms(),
+                        }),
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(AgentPlanAndRunResponse {
+                            ok: false,
+                            mode,
+                            status: AgentRunStatus::Blocked,
+                            goal,
+                            policy: req.tool_policy,
+                            max_steps,
+                            steps_executed: step_outcomes.len(),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            synthesis: String::new(),
+                            task,
+                            steps: step_outcomes,
+                            artifacts: collected_artifacts,
+                            artifact: None,
+                            requires_confirmation: None,
+                            pending_step: Some(planned),
+                            blocked_tool: Some(meta.name.into()),
+                            cancelled: None,
+                            error: Some(err_msg),
+                        }),
+                    )
+                        .into_response();
+                }
+            }
+
+            let needs_confirm = match req.tool_policy {
+                ToolExecutionPolicy::Ask => true,
+                ToolExecutionPolicy::AutoReadonly => !meta.read_only || meta.requires_confirmation,
+                ToolExecutionPolicy::FullAuto => false,
+            };
+            if needs_confirm && !req.confirmed {
+                let err_msg = format!(
+                    "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass confirmed: true)",
+                    meta.name, req.tool_policy
+                );
+                let task = finalize_agent_task(
+                    &state,
+                    &task_id,
+                    AiTaskStatus::Queued,
+                    step_outcomes.len(),
+                    total_planned,
+                    err_msg.clone(),
+                    Some(ToolCallTrace {
+                        tool: meta.name.into(),
+                        status: "awaiting_confirmation".into(),
+                        summary: err_msg.clone(),
+                        timestamp_ms: now_ms(),
+                    }),
+                );
+                return (
+                    StatusCode::CONFLICT,
+                    Json(AgentPlanAndRunResponse {
+                        ok: false,
+                        mode,
+                        status: AgentRunStatus::AwaitingConfirmation,
+                        goal,
+                        policy: req.tool_policy,
+                        max_steps,
+                        steps_executed: step_outcomes.len(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        synthesis: String::new(),
+                        task,
+                        steps: step_outcomes,
+                        artifacts: collected_artifacts,
+                        artifact: None,
+                        requires_confirmation: Some(true),
+                        pending_step: Some(AgentPlannedStep {
+                            tool: meta.name.into(),
+                            arguments: planned.arguments,
+                            rationale: planned.rationale,
+                        }),
+                        blocked_tool: None,
+                        cancelled: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+
+            let step_started = Instant::now();
+            let (step_status, step_val, step_art) =
+                execute_scientific_tool(&state, meta.name, &planned.arguments, &task_id).await;
+            let step_latency_ms = step_started.elapsed().as_millis() as u64;
+            let ok_step = step_status.is_success();
+            let summary = if ok_step {
+                summarize_tool_output(meta.name, &step_val)
+            } else {
+                step_val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool call failed")
+                    .to_string()
+            };
+
+            let (art_id, art_name) = if let Some(art) = step_art {
+                let pair = (Some(art.id.clone()), Some(art.name.clone()));
+                collected_artifacts.push(art);
+                pair
+            } else {
+                (None, None)
+            };
+
+            record_agent_step_trace(
+                &state,
+                &task_id,
+                step_idx,
+                total_planned,
+                meta.name,
+                if ok_step { "completed" } else { "failed" },
+                &summary,
+            );
+
+            step_outcomes.push(AgentStepOutcome {
+                step: step_idx,
+                tool: meta.name.into(),
+                status: if ok_step { "completed" } else { "failed" }.into(),
+                rationale: planned.rationale,
+                summary,
+                latency_ms: step_latency_ms,
+                artifact_id: art_id,
+                artifact_name: art_name,
+                output: step_val,
+            });
+        }
+    }
+
+    let synthesis = final_synthesis
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| build_offline_synthesis(&goal, &step_outcomes));
+
+    let synthesis_artifact = if req.register_artifact {
+        let art_name = req
+            .artifact_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agent_science_report.md");
+        store_artifact_internal(
+            &state,
+            art_name,
+            "markdown",
+            Some(task_id.clone()),
+            format!("Autonomous run report ({} steps)", step_outcomes.len()),
+            synthesis.clone(),
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    if let Some(ref art) = synthesis_artifact {
+        collected_artifacts.push(art.clone());
+    }
+
+    let final_task = finalize_agent_task(
+        &state,
+        &task_id,
+        AiTaskStatus::Completed,
+        step_outcomes.len(),
+        step_outcomes.len().max(1),
+        format!(
+            "Completed {} step(s) in {} ms",
+            step_outcomes.len(),
+            started.elapsed().as_millis()
+        ),
+        Some(ToolCallTrace {
+            tool: "synthesis".into(),
+            status: "completed".into(),
+            summary: format!("Synthesized scientific report across {} step(s)", step_outcomes.len()),
+            timestamp_ms: now_ms(),
+        }),
+    );
+
+    Json(AgentPlanAndRunResponse {
+        ok: true,
+        mode,
+        status: AgentRunStatus::Completed,
+        goal,
+        policy: req.tool_policy,
+        max_steps,
+        steps_executed: step_outcomes.len(),
+        latency_ms: started.elapsed().as_millis() as u64,
+        synthesis,
+        task: final_task,
+        steps: step_outcomes,
+        artifacts: collected_artifacts,
+        artifact: synthesis_artifact,
+        requires_confirmation: None,
+        pending_step: None,
+        blocked_tool: None,
+        cancelled: None,
+        error: None,
+    })
+    .into_response()
+}
+
+fn record_agent_step_trace(
+    state: &AppState,
+    task_id: &str,
+    step_idx: usize,
+    total_steps: usize,
+    tool: &str,
+    status: &str,
+    summary: &str,
+) {
+    let ts = now_ms();
+    if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            if task.status != AiTaskStatus::Cancelled {
+                task.progress = (((step_idx * 85) / total_steps.max(1)) + 10).min(95) as u8;
+                task.updated_at_ms = ts;
+                task.tool_trace.push(ToolCallTrace {
+                    tool: tool.to_string(),
+                    status: status.to_string(),
+                    summary: format!("Step {step_idx}: {summary}"),
+                    timestamp_ms: ts,
+                });
+            }
+        }
+    }
+}
+
+fn finalize_agent_task(
+    state: &AppState,
+    task_id: &str,
+    status: AiTaskStatus,
+    steps_done: usize,
+    total_steps: usize,
+    summary: String,
+    final_trace: Option<ToolCallTrace>,
+) -> AiTask {
+    let ts = now_ms();
+    if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            task.status = status;
+            task.progress = if status == AiTaskStatus::Completed {
+                100
+            } else {
+                (((steps_done * 85) / total_steps.max(1)) + 10).min(95) as u8
+            };
+            task.summary = summary.clone();
+            task.updated_at_ms = ts;
+            if let Some(tr) = final_trace {
+                task.tool_trace.push(tr);
+            }
+            return task.clone();
+        }
+    }
+    AiTask {
+        id: task_id.to_string(),
+        title: "Agent Run".into(),
+        status,
+        progress: if status == AiTaskStatus::Completed {
+            100
+        } else {
+            0
+        },
+        skill_id: None,
+        automation_id: None,
+        summary,
+        tool_trace: Vec::new(),
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    }
+}
+
+// ============================================================================
 // Offline Unit & Integration Tests
 // ============================================================================
 
@@ -6797,5 +8387,374 @@ mod tests {
         let history = auto["run_history"].as_array().unwrap();
         assert_eq!(history.len(), MAX_AUTOMATION_RUN_HISTORY);
         assert_eq!(history.last().unwrap()["run_id"], last_run_id);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_offline_multistep_executes_chain_and_registers_artifact() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-offline")));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 75 kpc, fit Voigt profile, crossmatch against COS-Halos, and export BibTeX citations",
+                            "tool_policy": "auto_readonly"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["mode"], "offline_planner");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["steps_executed"], 4);
+
+        let step_tools: Vec<&str> = body["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["tool"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            step_tools,
+            vec!["raycast", "voigt_fit", "obs_crossmatch", "export_citations"]
+        );
+        assert!(body["synthesis"].as_str().unwrap().contains("Step 1 (raycast)"));
+        assert_eq!(body["task"]["status"], "completed");
+        assert_eq!(body["task"]["progress"], 100);
+        assert!(body["task"]["tool_trace"].as_array().unwrap().len() >= 4);
+
+        let artifact_id = body["artifact"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["artifact"]["version"], 1);
+        assert!(!body["artifacts"].as_array().unwrap().is_empty());
+
+        // Artifact is persisted in /api/ai/artifacts
+        let art_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ai/artifacts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let art_body = read_json(art_resp).await;
+        assert!(art_body["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == artifact_id));
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_pauses_for_confirmation_on_ask_and_write_tools() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-confirm")));
+
+        // 1. Under `ask` policy without confirmed=true, pauses before step 1 with 409
+        let ask_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "tool_policy": "ask",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask_resp.status(), StatusCode::CONFLICT);
+        let ask_body = read_json(ask_resp).await;
+        assert_eq!(ask_body["ok"], false);
+        assert_eq!(ask_body["status"], "awaiting_confirmation");
+        assert_eq!(ask_body["requires_confirmation"], true);
+        assert_eq!(ask_body["steps_executed"], 0);
+        assert_eq!(ask_body["pending_step"]["tool"], "raycast");
+
+        // 2. Under `auto_readonly`, read-only step 1 executes, then pauses before write tool `save_artifact`
+        let write_pause = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 60 kpc and save report",
+                            "tool_policy": "auto_readonly",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_pause.status(), StatusCode::CONFLICT);
+        let pause_body = read_json(write_pause).await;
+        assert_eq!(pause_body["status"], "awaiting_confirmation");
+        assert_eq!(pause_body["requires_confirmation"], true);
+        assert_eq!(pause_body["steps_executed"], 1);
+        assert_eq!(pause_body["steps"][0]["tool"], "raycast");
+        assert_eq!(pause_body["pending_step"]["tool"], "save_artifact");
+
+        // 3. Re-running with confirmed=true completes both steps and registers artifacts
+        let write_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 60 kpc and save report",
+                            "tool_policy": "auto_readonly",
+                            "confirmed": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_ok.status(), StatusCode::OK);
+        let ok_body = read_json(write_ok).await;
+        assert_eq!(ok_body["ok"], true);
+        assert_eq!(ok_body["status"], "completed");
+        assert_eq!(ok_body["steps_executed"], 2);
+        assert!(ok_body["artifacts"].as_array().unwrap().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_blocks_disallowed_tools_via_allowlist() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-allow")));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 40 kpc and fit Voigt profile",
+                            "tool_policy": "auto_readonly",
+                            "tool_allowlist": {
+                                "raycast": true,
+                                "voigt_fit": false,
+                                "survey": true,
+                                "export": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], "blocked");
+        assert_eq!(body["blocked_tool"], "voigt_fit");
+        assert_eq!(body["steps_executed"], 1);
+        assert_eq!(body["steps"][0]["tool"], "raycast");
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_respects_cancelled_task_and_flag() {
+        let ws = AiWorkspaceState::new(temp_skills_dir("agent-cancel"));
+        let app = test_app_with_workspace(ws.clone());
+
+        // 1. Create and cancel task via /api/ai/tasks/{id}/cancel
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Agent cancel test" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let task_id = read_json(create_resp).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/ai/tasks/{task_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline and export BibTeX",
+                            "task_id": task_id
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], "cancelled");
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["steps_executed"], 0);
+
+        // 2. Flip cancel_flag directly on a second task
+        let create_resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Agent flag cancel test" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let task_id2 = read_json(create_resp2).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if let Ok(flags) = ws.inner.cancel_flags.read() {
+            if let Some(flag) = flags.get(&task_id2) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Inspect SALSA catalog",
+                            "task_id": task_id2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
+        let body2 = read_json(resp2).await;
+        assert_eq!(body2["status"], "cancelled");
+        assert_eq!(body2["cancelled"], true);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_live_llm_loop_executes_tool_calls_and_synthesizes() {
+        let turn_counter = Arc::new(AtomicU64::new(0));
+        let counter_clone = turn_counter.clone();
+
+        let mock_llm = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Json<Value>| {
+                let c = counter_clone.clone();
+                async move {
+                    let turn = c.fetch_add(1, Ordering::SeqCst);
+                    let content = match turn {
+                        0 => r#"{"action":"tool_call","tool":"raycast","arguments":{"impact_kpc":45.0,"snr":25.0},"rationale":"Cast sightline at 45 kpc"}"#,
+                        1 => r#"{"action":"tool_call","tool":"voigt_fit","arguments":{"preset":"hi_lya","max_iterations":30},"rationale":"Fit H I Ly-alpha Voigt profile"}"#,
+                        _ => r#"{"action":"final","synthesis":"Measured CGM sightline at 45 kpc and completed Voigt profile fit."}"#,
+                    };
+                    Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("agent-llm"),
+            Duration::from_secs(10),
+            MAX_PROXY_RESPONSE_BYTES,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Measure CGM sightline at 45 kpc and fit Voigt profile",
+                            "tool_policy": "auto_readonly",
+                            "provider": "openai_compatible",
+                            "model": "mock-astro-agent",
+                            "base_url": format!("http://{addr}/v1/chat/completions")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["mode"], "llm");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["steps_executed"], 2);
+        assert_eq!(body["steps"][0]["tool"], "raycast");
+        assert_eq!(body["steps"][1]["tool"], "voigt_fit");
+        assert!(body["synthesis"]
+            .as_str()
+            .unwrap()
+            .contains("Measured CGM sightline at 45 kpc"));
+        assert!(body["artifact"]["id"].is_string());
+        assert_eq!(turn_counter.load(Ordering::SeqCst), 3);
     }
 }

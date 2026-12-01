@@ -129,6 +129,134 @@ export interface AiAutomation {
   run_history?: AutomationRunRecord[];
 }
 
+export interface AgentPlannedStep {
+  tool: string;
+  arguments?: Record<string, unknown>;
+  rationale?: string;
+}
+
+export interface AgentStepOutcome {
+  step: number;
+  tool: string;
+  status: string;
+  rationale: string;
+  summary: string;
+  latency_ms: number;
+  artifact_id?: string | null;
+  artifact_name?: string | null;
+  output?: unknown;
+}
+
+export interface AgentPlanAndRunResult {
+  ok: boolean;
+  mode: 'llm' | 'offline_planner';
+  status: 'completed' | 'awaiting_confirmation' | 'blocked' | 'cancelled' | 'failed';
+  goal: string;
+  policy: 'ask' | 'auto_readonly' | 'full_auto';
+  max_steps: number;
+  steps_executed: number;
+  latency_ms: number;
+  synthesis: string;
+  task?: AiTask;
+  steps: AgentStepOutcome[];
+  artifacts: AiArtifact[];
+  artifact?: AiArtifact | null;
+  requires_confirmation?: boolean;
+  pending_step?: AgentPlannedStep;
+  blocked_tool?: string;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface AgentPlanAndRunInput {
+  goal: string;
+  policy?: 'ask' | 'auto_readonly' | 'full_auto';
+  confirmed?: boolean;
+  maxSteps?: number;
+  allowlist?: Record<AiToolId, boolean>;
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  formApiKey?: string;
+  sessionApiKey?: string;
+  settingsProvider?: string;
+  useServerEnv?: boolean;
+}
+
+export interface AgentPlanAndRunPayload {
+  goal: string;
+  tool_policy: 'ask' | 'auto_readonly' | 'full_auto';
+  confirmed: boolean;
+  max_steps: number;
+  tool_allowlist?: Record<AiToolId, boolean>;
+  provider?: string;
+  model?: string;
+  base_url?: string;
+  api_key?: string;
+  use_server_env?: boolean;
+}
+
+/**
+ * Build the JSON payload for `POST /api/ai/agent/plan-and-run`, attaching
+ * BYO-LLM configuration only when active credentials or local endpoints are selected.
+ */
+export function buildAgentPlanAndRunPayload(
+  input: AgentPlanAndRunInput,
+): AgentPlanAndRunPayload {
+  const maxSteps = Math.max(1, Math.min(5, Math.round(input.maxSteps ?? 5)));
+  const payload: AgentPlanAndRunPayload = {
+    goal: input.goal.trim(),
+    tool_policy: input.policy ?? 'auto_readonly',
+    confirmed: Boolean(input.confirmed),
+    max_steps: maxSteps,
+  };
+  if (input.allowlist) {
+    payload.tool_allowlist = { ...input.allowlist };
+  }
+  const provider = input.provider?.trim();
+  if (provider) {
+    const trimmedFormKey = input.formApiKey?.trim() ?? '';
+    const matchingSessionKey =
+      !input.settingsProvider || input.settingsProvider === provider
+        ? input.sessionApiKey?.trim() ?? ''
+        : '';
+    const supportsEnv = ENV_KEY_PROVIDERS.has(provider);
+    const resolvedKey = trimmedFormKey || matchingSessionKey || undefined;
+    const useEnv = !resolvedKey && Boolean(input.useServerEnv) && supportsEnv;
+    const isLocal = provider === 'ollama' || provider === 'openai_compatible';
+    if (resolvedKey || useEnv || isLocal) {
+      payload.provider = provider;
+      if (input.model?.trim()) {
+        payload.model = input.model.trim();
+      }
+      if (input.baseUrl?.trim()) {
+        payload.base_url = input.baseUrl.trim();
+      }
+      if (resolvedKey) {
+        payload.api_key = resolvedKey;
+      } else if (useEnv) {
+        payload.use_server_env = true;
+      }
+    }
+  }
+  return payload;
+}
+
+/**
+ * Format a compact step-by-step trace chain such as:
+ * `Step 1: raycast -> Step 2: voigt_fit -> Step 3: obs_crossmatch -> Synthesis`
+ */
+export function formatAgentStepChain(
+  steps: ReadonlyArray<Pick<AgentStepOutcome, 'step' | 'tool'>>,
+  includeSynthesis: boolean,
+): string {
+  const parts = steps.map((s) => `Step ${s.step}: ${s.tool}`);
+  if (includeSynthesis) {
+    parts.push('Synthesis');
+  }
+  return parts.join(' -> ');
+}
+
 export interface AgentDashboardModalOptions {
   apiBase?: string;
   fetchImpl?: typeof fetch;
@@ -557,6 +685,15 @@ export class AgentDashboardModal {
   private runningAutomationId: string | null = null;
   private pendingConfirmAutomationId: string | null = null;
 
+  // Multi-step Autonomous Goal Runner state
+  private agentGoal =
+    'Cast a sightline at 75 kpc, fit Voigt profile, and crossmatch against COS-Halos';
+  private agentPolicy: 'ask' | 'auto_readonly' | 'full_auto' = 'auto_readonly';
+  private agentMaxSteps = 5;
+  private agentBusy = false;
+  private agentResult: AgentPlanAndRunResult | null = null;
+  private agentError = '';
+
   private dialogEl!: HTMLDivElement;
   private navListEl!: HTMLDivElement;
   private headerTitleEl!: HTMLHeadingElement;
@@ -955,7 +1092,241 @@ export class AgentDashboardModal {
     }
   }
 
+  private renderGoalRunnerCard(): void {
+    const card = document.createElement('section');
+    card.className = 'agent-ws-form-card agent-ws-goal-runner';
+    card.setAttribute('data-agent-goal-runner', '');
+    card.setAttribute('aria-label', 'Autonomous Goal Runner');
+
+    const res = this.agentResult;
+    const modeLabel =
+      res?.mode === 'llm' ? 'Live LLM' : res ? 'Offline Planner' : '';
+    const chainText = res
+      ? formatAgentStepChain(res.steps, res.status === 'completed' && Boolean(res.synthesis))
+      : '';
+
+    const stepsHtml = res
+      ? res.steps
+          .map(
+            (st) => `
+              <div class="agent-ws-trace-row" data-agent-step="${st.step}">
+                <span class="agent-ws-badge">Step ${st.step}</span>
+                <code class="agent-ws-code">${escapeHtml(st.tool)}</code>
+                <span class="agent-ws-pill is-${escapeHtml(st.status)}">${escapeHtml(st.status)}</span>
+                <span class="agent-ws-muted">${escapeHtml(st.summary)} (${st.latency_ms} ms)</span>
+                ${
+                  st.artifact_id
+                    ? `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeHtml(st.artifact_id)}">${escapeHtml(st.artifact_name ?? st.artifact_id)}</button>`
+                    : ''
+                }
+              </div>
+            `,
+          )
+          .join('')
+      : '';
+
+    const artifactLinksHtml =
+      res && res.artifacts.length > 0
+        ? `
+          <div class="agent-ws-goal-artifacts" data-agent-artifact-links>
+            <span class="agent-ws-muted">Artifacts</span>
+            ${res.artifacts
+              .map(
+                (art) =>
+                  `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeHtml(art.id)}">${escapeHtml(art.name)} v${art.version}</button>`,
+              )
+              .join('')}
+          </div>
+        `
+        : '';
+
+    const confirmBannerHtml =
+      res?.requires_confirmation && res.pending_step
+        ? `
+          <div class="agent-ws-goal-confirm" role="alert">
+            <span>Confirmation required before running <code class="agent-ws-code">${escapeHtml(res.pending_step.tool)}</code> under policy <code class="agent-ws-code">${escapeHtml(res.policy)}</code>.</span>
+            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-agent-confirm-run ${this.agentBusy ? 'disabled' : ''}>Confirm and Run</button>
+          </div>
+        `
+        : '';
+
+    card.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>Autonomous Goal Runner</h4>
+        ${
+          res
+            ? `<div class="agent-ws-card-title-row">
+                <span class="agent-ws-badge">${escapeHtml(modeLabel)}</span>
+                <span class="agent-ws-pill is-${escapeHtml(res.status === 'completed' ? 'completed' : res.status === 'awaiting_confirmation' ? 'queued' : 'failed')}">${escapeHtml(res.status)}</span>
+                <span class="agent-ws-muted">${res.latency_ms} ms</span>
+              </div>`
+            : ''
+        }
+      </div>
+      <form class="agent-ws-goal-form" data-agent-goal-form>
+        <div class="agent-ws-form-row">
+          <label class="agent-ws-field agent-ws-grow">
+            <span>Goal</span>
+            <input
+              type="text"
+              name="goal"
+              required
+              maxlength="2000"
+              value="${escapeHtml(this.agentGoal)}"
+              placeholder="Cast a sightline at 75 kpc, fit Voigt profile, crossmatch COS-Halos"
+            />
+          </label>
+          <label class="agent-ws-field">
+            <span>Policy</span>
+            <select name="tool_policy">
+              <option value="auto_readonly"${this.agentPolicy === 'auto_readonly' ? ' selected' : ''}>Auto Read-Only</option>
+              <option value="ask"${this.agentPolicy === 'ask' ? ' selected' : ''}>Ask Always</option>
+              <option value="full_auto"${this.agentPolicy === 'full_auto' ? ' selected' : ''}>Full Auto</option>
+            </select>
+          </label>
+          <label class="agent-ws-field">
+            <span>Max Steps</span>
+            <select name="max_steps">
+              ${[1, 2, 3, 4, 5]
+                .map(
+                  (n) =>
+                    `<option value="${n}"${this.agentMaxSteps === n ? ' selected' : ''}>${n}</option>`,
+                )
+                .join('')}
+            </select>
+          </label>
+          <div class="agent-ws-form-actions">
+            <button type="submit" class="agent-ws-btn agent-ws-btn-primary" data-agent-run-btn ${this.agentBusy ? 'disabled' : ''}>${this.agentBusy ? 'Running...' : 'Run Goal'}</button>
+          </div>
+        </div>
+      </form>
+      ${this.agentError ? `<div class="agent-ws-goal-error" role="alert">${escapeHtml(this.agentError)}</div>` : ''}
+      ${chainText ? `<div class="agent-ws-goal-chain" data-agent-step-chain>${escapeHtml(chainText)}</div>` : ''}
+      ${confirmBannerHtml}
+      ${stepsHtml ? `<div class="agent-ws-trace">${stepsHtml}</div>` : ''}
+      ${res?.synthesis ? `<pre class="agent-ws-pre" data-agent-synthesis>${escapeHtml(res.synthesis)}</pre>` : ''}
+      ${artifactLinksHtml}
+    `;
+
+    const goalForm = card.querySelector<HTMLFormElement>('[data-agent-goal-form]');
+    goalForm?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(goalForm);
+      this.agentGoal = String(fd.get('goal') ?? '').trim();
+      const policyVal = String(fd.get('tool_policy') ?? 'auto_readonly');
+      if (policyVal === 'ask' || policyVal === 'auto_readonly' || policyVal === 'full_auto') {
+        this.agentPolicy = policyVal;
+      }
+      const maxStepsVal = Number(fd.get('max_steps') ?? 5);
+      if (Number.isFinite(maxStepsVal)) {
+        this.agentMaxSteps = Math.max(1, Math.min(5, Math.round(maxStepsVal)));
+      }
+      if (!this.agentGoal) return;
+      await this.runAutonomousGoal(false);
+    });
+
+    card.querySelector<HTMLButtonElement>('[data-agent-confirm-run]')?.addEventListener('click', () => {
+      void this.runAutonomousGoal(true);
+    });
+
+    card.querySelectorAll<HTMLButtonElement>('[data-open-artifact]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const artId = btn.getAttribute('data-open-artifact');
+        if (artId) {
+          this.openArtifactById(artId);
+        }
+      });
+    });
+
+    this.bodyEl.append(card);
+  }
+
+  private openArtifactById(artifactId: string): void {
+    this.expandedArtifactId = artifactId;
+    this.activeTab = 'artifacts';
+    this.renderNav();
+    this.renderBody();
+  }
+
+  private async runAutonomousGoal(confirmed: boolean): Promise<void> {
+    if (this.agentBusy || !this.agentGoal.trim()) return;
+    this.agentBusy = true;
+    this.agentError = '';
+    this.renderBody();
+
+    try {
+      const settings = settingsStore.get();
+      const payload = buildAgentPlanAndRunPayload({
+        goal: this.agentGoal,
+        policy: this.agentPolicy,
+        confirmed,
+        maxSteps: this.agentMaxSteps,
+        allowlist: this.toolAllowlist,
+        provider: this.provider,
+        model: this.model,
+        baseUrl: this.endpointUrl,
+        formApiKey: this.sessionApiKey,
+        sessionApiKey: getAiSessionApiKey() ?? '',
+        settingsProvider: settings.aiProvider,
+        useServerEnv: this.useServerEnv,
+      });
+
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/agent/plan-and-run'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+
+      if (data && typeof data.status === 'string') {
+        this.agentResult = {
+          ok: Boolean(data.ok),
+          mode: data.mode === 'llm' ? 'llm' : 'offline_planner',
+          status: data.status,
+          goal: data.goal ?? this.agentGoal,
+          policy: data.policy ?? this.agentPolicy,
+          max_steps: data.max_steps ?? this.agentMaxSteps,
+          steps_executed: data.steps_executed ?? 0,
+          latency_ms: data.latency_ms ?? 0,
+          synthesis: data.synthesis ?? '',
+          task: data.task,
+          steps: Array.isArray(data.steps) ? data.steps : [],
+          artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
+          artifact: data.artifact ?? null,
+          requires_confirmation: data.requires_confirmation,
+          pending_step: data.pending_step,
+          blocked_tool: data.blocked_tool,
+          cancelled: data.cancelled,
+          error: data.error,
+        };
+        if (!data.ok && !data.requires_confirmation && data.error) {
+          this.agentError = data.error;
+        }
+        if (data.ok) {
+          this.onNotify?.(
+            'Autonomous Goal Completed',
+            `${this.agentResult.steps_executed} step(s) executed`,
+          );
+        }
+      } else {
+        this.agentError =
+          (data as { error?: string })?.error ?? `Goal runner failed (HTTP ${res.status})`;
+      }
+
+      await this.refreshAll();
+    } catch {
+      this.agentError = 'Failed to reach /api/ai/agent/plan-and-run';
+    } finally {
+      this.agentBusy = false;
+      if (this.openState) {
+        this.renderBody();
+      }
+    }
+  }
+
   private renderTasksPane(): void {
+    this.renderGoalRunnerCard();
+
     const allowedTools = AI_TOOL_ORDER.filter((t) => isAiToolAllowed(t, this.toolAllowlist));
     const hasAllowedTools = allowedTools.length > 0;
     const toolOptionsHtml = AI_TOOL_ORDER.map((toolId) => {

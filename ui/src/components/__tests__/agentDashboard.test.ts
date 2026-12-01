@@ -8,10 +8,12 @@ import {
   EXECUTABLE_TOOL_PRESETS,
   TRIGGER_LABELS,
   agentDashboardTabId,
+  buildAgentPlanAndRunPayload,
   buildAiProxyRequestPayload,
   buildAutomationRunRequestPayload,
   buildMcpBridgeConfig,
   filterAgentManifest,
+  formatAgentStepChain,
   formatAutomationLastRun,
   formatByteSize,
   hasDetectedEnvKeyForProvider,
@@ -454,5 +456,62 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
       'must preserve automation execution error banner across refreshAll()',
     );
     assert.ok(code.includes('/api/ai/automations/'), 'must call POST /api/ai/automations/{id}/run');
+  });
+
+  it('wires Autonomous Goal Runner payload builder, step chain formatter, and Artifact jump links', () => {
+    const allowlist = { ...getDefaultAiToolAllowlist(), export: false };
+
+    // Cloud provider without API key or server env omits provider so backend uses offline planner
+    const offlinePayload = buildAgentPlanAndRunPayload({
+      goal: '  Cast a sightline at 75 kpc and fit Voigt profile  ',
+      policy: 'auto_readonly',
+      confirmed: false,
+      maxSteps: 9,
+      allowlist,
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-5',
+      useServerEnv: false,
+    });
+    assert.equal(offlinePayload.goal, 'Cast a sightline at 75 kpc and fit Voigt profile');
+    assert.equal(offlinePayload.max_steps, 5);
+    assert.equal(offlinePayload.tool_policy, 'auto_readonly');
+    assert.equal(offlinePayload.confirmed, false);
+    assert.equal(offlinePayload.provider, undefined);
+    assert.equal(offlinePayload.tool_allowlist?.export, false);
+
+    // Local provider or explicit API key attaches BYO-LLM config
+    const livePayload = buildAgentPlanAndRunPayload({
+      goal: 'Crossmatch O VI against COS-Halos',
+      policy: 'full_auto',
+      confirmed: true,
+      maxSteps: 3,
+      provider: 'openai',
+      model: 'gpt-4.1',
+      formApiKey: 'sk-test-1234',
+    });
+    assert.equal(livePayload.provider, 'openai');
+    assert.equal(livePayload.model, 'gpt-4.1');
+    assert.equal(livePayload.api_key, 'sk-test-1234');
+    assert.equal(livePayload.max_steps, 3);
+
+    // Step chain formatting uses ASCII arrows (zero middle dots)
+    assert.equal(
+      formatAgentStepChain(
+        [
+          { step: 1, tool: 'raycast' },
+          { step: 2, tool: 'voigt_fit' },
+          { step: 3, tool: 'obs_crossmatch' },
+        ],
+        true,
+      ),
+      'Step 1: raycast -> Step 2: voigt_fit -> Step 3: obs_crossmatch -> Synthesis',
+    );
+
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(code.includes('data-agent-goal-runner'), 'must render Autonomous Goal Runner section');
+    assert.ok(code.includes('/api/ai/agent/plan-and-run'), 'must call POST /api/ai/agent/plan-and-run');
+    assert.ok(code.includes('data-agent-step-chain'), 'must render step-by-step chain trace');
+    assert.ok(code.includes('data-agent-confirm-run'), 'must render confirmation button when paused');
+    assert.ok(code.includes('data-open-artifact='), 'must expose 1-click Artifact links');
   });
 });
