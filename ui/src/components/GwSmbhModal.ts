@@ -358,7 +358,6 @@ function fmtGyr(gyr: number): string {
 
 export class GwSmbhModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: GwSmbhTabId = 'strain';
@@ -422,13 +421,13 @@ export class GwSmbhModal {
   }
 
   open(tab?: GwSmbhTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
     if (this.needsRefresh || !this.data || !this.benchmarks) {
       this.needsRefresh = false;
@@ -439,11 +438,11 @@ export class GwSmbhModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -459,6 +458,34 @@ export class GwSmbhModal {
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
+  }
+
+  destroy(): void {
+    this.dispose();
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const mainEl = this.el.querySelector('.gw-main');
+    if (!mainEl) return;
+    let lastW = 0;
+    let rafId = 0;
+    this.resizeObserver = new ResizeObserver((entries) => {
+      const wNow = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (!this.openFlag || wNow === lastW) return;
+      lastW = wNow;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        this.redrawActiveTab();
+      });
+    });
+    this.resizeObserver.observe(mainEl);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private cancelPendingRequests(markDirty = false): void {
@@ -831,23 +858,6 @@ export class GwSmbhModal {
     bindToggle('sgwb', (c) => (this.showSgwbLine = c));
     bindToggle('lisa4yr', (c) => (this.showLisa4Yr = c));
     bindToggle('markers', (c) => (this.showFreqMarkers = c));
-
-    if (typeof ResizeObserver !== 'undefined') {
-      let lastW = 0;
-      let rafId = 0;
-      this.resizeObserver = new ResizeObserver((entries) => {
-        const wNow = Math.round(entries[0]?.contentRect.width ?? 0);
-        if (!this.openFlag || wNow === lastW) return;
-        lastW = wNow;
-        if (rafId) cancelAnimationFrame(rafId);
-        rafId = requestAnimationFrame(() => {
-          rafId = 0;
-          this.redrawActiveTab();
-        });
-      });
-      const mainEl = this.el.querySelector('.gw-main');
-      if (mainEl) this._roTargetEl = mainEl;
-    }
   }
 
   private syncSlidersFromState(): void {
@@ -2165,16 +2175,6 @@ export class GwSmbhModal {
     drawMathText(ctx, 'UV/Optical Disk', padL + 10, padT + 15, { size: 9.8, weight: 600, color: th.violet, align: 'left' });
     drawMathText(ctx, 'X-Ray (2-10 keV)', padL + 112, padT + 15, { size: 9.8, weight: 600, color: th.cyan, align: 'left' });
     drawMathText(ctx, 'Radio Afterglow', padL + 220, padT + 15, { size: 9.8, weight: 600, color: th.orange, align: 'left' });
-  }
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.el.remove();
   }
 }
 

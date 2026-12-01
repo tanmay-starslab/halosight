@@ -662,12 +662,30 @@ pub fn dust_opacity_cgs(nu_hz: f64) -> f64 {
 /// and $p_{\rm eff} \equiv p_0$ when $\alpha_p = 0$.
 #[inline]
 pub fn rat_alignment_efficiency(p0: f64, nh_col_cm2: f64, n_rat_cm2: f64, alpha_p: f64) -> f64 {
-    if alpha_p <= 1.0e-12 {
-        return p0.clamp(0.0, 1.0);
+    let p0_c = if p0.is_finite() {
+        p0.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !alpha_p.is_finite() || alpha_p <= 1.0e-12 {
+        return p0_c;
     }
-    let ratio = (nh_col_cm2.max(1.0) / n_rat_cm2.max(1.0)).max(0.0);
+    let nh = if nh_col_cm2.is_finite() {
+        nh_col_cm2.max(1.0)
+    } else {
+        1.0
+    };
+    let n_rat = if n_rat_cm2.is_finite() {
+        n_rat_cm2.max(1.0)
+    } else {
+        1.0
+    };
+    let ratio = (nh / n_rat).max(0.0);
     let factor = (1.0 + ratio * ratio).powf(-0.5 * alpha_p);
-    (p0 * factor).clamp(0.0, p0.clamp(0.0, 1.0))
+    if !factor.is_finite() {
+        return 0.0;
+    }
+    (p0_c * factor).clamp(0.0, p0_c)
 }
 
 /// Crutcher et al. (2010, 2012) Zeeman upper-envelope magnetic field strength $B_{\max}(n_H)$ [$\mu\mathrm{G}$]:
@@ -2601,5 +2619,23 @@ mod tests {
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(bib.contains("SkalidisTassis2021"));
         assert!(bib.contains("Crutcher2012"));
+    }
+
+    #[test]
+    fn test_rat_alignment_efficiency_handles_nan_inputs_without_panic() {
+        assert_eq!(rat_alignment_efficiency(f64::NAN, 1.0e22, 1.0e21, 0.5), 0.0);
+        assert_eq!(rat_alignment_efficiency(f64::NAN, 1.0e22, 1.0e21, 0.0), 0.0);
+        assert_eq!(
+            rat_alignment_efficiency(0.15, 1.0e22, 1.0e21, f64::NAN),
+            0.15
+        );
+        assert_eq!(
+            rat_alignment_efficiency(0.15, f64::NAN, 1.0e21, 0.5),
+            0.15 * (1.0_f64 + (1.0 / 1.0e21_f64).powi(2)).powf(-0.25)
+        );
+        // Normal valid case matches analytic formula
+        let got = rat_alignment_efficiency(0.20, 1.0e22, 1.0e21, 0.6);
+        let expected = 0.20 * (1.0_f64 + 100.0).powf(-0.3);
+        assert!((got - expected).abs() < 1e-12);
     }
 }

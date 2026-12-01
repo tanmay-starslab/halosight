@@ -344,6 +344,7 @@ export class PhoebeToolkitModal {
     this.callbacks = callbacks;
     this.el = document.createElement('div');
     this.el.className = 'modal-overlay phoebe-toolkit-overlay';
+    this.el.hidden = true;
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-labelledby', 'phoebe-modal-title');
@@ -365,6 +366,7 @@ export class PhoebeToolkitModal {
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
+    this.overlay.hidden = false;
     this.overlay.classList.add('open');
     this.overlay.setAttribute('aria-hidden', 'false');
     if (opts.popout) {
@@ -390,6 +392,7 @@ export class PhoebeToolkitModal {
     this.clearPendingTimersAndRequests();
     this.detachKeyHandler();
     if (this.overlay) {
+      this.overlay.hidden = true;
       this.overlay.classList.remove('open');
       this.overlay.setAttribute('aria-hidden', 'true');
     }
@@ -707,8 +710,18 @@ export class PhoebeToolkitModal {
     // Export buttons
     this.overlay.querySelector('#phoebe-copy-script')?.addEventListener('click', () => {
       if (!this.lastResult) return;
-      void navigator.clipboard?.writeText(this.lastResult.run_phoebe_py);
-      this.callbacks.onNotify?.('Copied run_phoebe.py to clipboard');
+      const write = navigator.clipboard?.writeText(this.lastResult.run_phoebe_py);
+      if (write) {
+        void write
+          .then(() => {
+            this.callbacks.onNotify?.('Copied run_phoebe.py to clipboard');
+          })
+          .catch(() => {
+            this.callbacks.onNotify?.('Clipboard permission denied', 'Copy manually from the script pane');
+          });
+      } else {
+        this.callbacks.onNotify?.('Clipboard unavailable', 'Copy manually from the script pane');
+      }
     });
 
     this.overlay.querySelector('#phoebe-download-script')?.addEventListener('click', () => {
@@ -724,8 +737,18 @@ export class PhoebeToolkitModal {
 
     this.overlay.querySelector('#phoebe-copy-bibtex')?.addEventListener('click', () => {
       if (!this.lastResult) return;
-      void navigator.clipboard?.writeText(this.lastResult.bibtex);
-      this.callbacks.onNotify?.('Copied PHOEBE BibTeX citations');
+      const write = navigator.clipboard?.writeText(this.lastResult.bibtex);
+      if (write) {
+        void write
+          .then(() => {
+            this.callbacks.onNotify?.('Copied PHOEBE BibTeX citations');
+          })
+          .catch(() => {
+            this.callbacks.onNotify?.('Clipboard permission denied', 'Copy manually from the BibTeX pane');
+          });
+      } else {
+        this.callbacks.onNotify?.('Clipboard unavailable', 'Copy manually from the BibTeX pane');
+      }
     });
   }
 

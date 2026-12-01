@@ -1156,6 +1156,7 @@ export class ScaleLadderModal {
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
+  private openerEl: HTMLElement | null = null;
   private currentLogPc = 5.2; // Starts on Rung 6: Circumgalactic Medium (CGM) Halos
   private targetLogPc = 5.2;
   private displayMode: UiMode = 'research';
@@ -1195,6 +1196,10 @@ export class ScaleLadderModal {
   }
 
   open(initialRungId?: string): void {
+    const wasOpen = this.openFlag;
+    if (!wasOpen) {
+      this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openFlag = true;
     this.displayMode = store.get().uiMode;
@@ -1207,6 +1212,9 @@ export class ScaleLadderModal {
     }
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (!wasOpen) {
+      this.el.querySelector<HTMLElement>('.sl-card')?.focus({ preventScroll: true });
+    }
     uisfx.play('popover-open');
     this.syncModeButtons();
     this.syncScrubberAndReadout();
@@ -1222,6 +1230,11 @@ export class ScaleLadderModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.stopAnimationLoop();
     if (!opts?.silent) uisfx.play('popover-close');
+    const opener = this.openerEl;
+    this.openerEl = null;
+    if (opener && document.contains(opener)) {
+      opener.focus();
+    }
     this.opts.onClose?.();
   }
 

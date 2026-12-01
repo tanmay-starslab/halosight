@@ -368,8 +368,6 @@ const PRESET_SLIDER_DEFAULTS: Record<StellarWindPresetId, PresetSliderDefaults> 
 
 export class StellarWindModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
-  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: StellarWindTabId = 'parker';
@@ -405,6 +403,9 @@ export class StellarWindModal {
   private scoreCanvas!: HTMLCanvasElement;
 
   private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: StellarWindModalOptions = {}) {
     this.el = document.createElement('div');
@@ -413,7 +414,7 @@ export class StellarWindModal {
     this.renderShell();
     this.bindEvents();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -425,15 +426,16 @@ export class StellarWindModal {
   }
 
   open(tab?: StellarWindTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
-    if (!this.data) {
+    if (this.needsRefresh || !this.data) {
+      this.needsRefresh = false;
       void this.refreshAll();
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
@@ -441,14 +443,58 @@ export class StellarWindModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.cancelPendingRequests(true);
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.cancelPendingRequests(true);
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const card = this.el.querySelector('.swind-card');
+    if (!card) return;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openFlag) this.redrawActiveTab();
+    });
+    this.resizeObserver.observe(card);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private renderShell(): void {
@@ -834,14 +880,6 @@ export class StellarWindModal {
       this.epsXuv = v;
       return v.toFixed(2);
     });
-
-    const card = this.el.querySelector('.swind-card');
-    if (card && typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) this.redrawActiveTab();
-      });
-      this._roTargetEl = card;
-    }
   }
 
   private syncTabButtons(): void {
@@ -882,19 +920,23 @@ export class StellarWindModal {
   }
 
   private async refreshAll(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Solving...';
     try {
       const resp = await fetch(`${API_BASE}/api/stellar-wind/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const result = (await resp.json()) as StellarWindResult;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = result;
       this.statusEl.textContent = `${result.spectral_type} | ${result.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
@@ -902,9 +944,11 @@ export class StellarWindModal {
       this.updateBadges();
       requestAnimationFrame(() => this.redrawActiveTab());
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Stellar wind solver failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -2317,14 +2361,4 @@ export class StellarWindModal {
     ctx.strokeRect(pad.l, pad.t, pw, ph);
   }
 
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
-    this.el.remove();
-  }
 }

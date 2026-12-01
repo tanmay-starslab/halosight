@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   PHOEBE_PRESETS,
+  PhoebeToolkitModal,
   formatFiniteKpi,
   resolvePhoebePresetId,
 } from '../PhoebeToolkitModal';
@@ -84,5 +85,133 @@ describe('PhoebeToolkitModal (Dual-Engine Eclipsing Binary Studio)', () => {
     assert.ok(main.includes("'phoebeToolkit'"));
     assert.ok(main.includes("case 'phoebe':"));
     assert.ok(!main.includes('const dlToolkit ='), 'must not duplicate ?toolkit= handling');
+  });
+
+  it('defines base .modal-overlay fixed positioning, .open, and [hidden] rules in studio.css', () => {
+    const css = readSrc('styles/studio.css');
+    assert.match(
+      css,
+      /\.modal-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*z-index:\s*1200;[^}]*display:\s*none;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/s,
+    );
+    assert.match(css, /\.modal-overlay\.open\s*\{\s*display:\s*flex;\s*\}/);
+    assert.match(css, /\.modal-overlay\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+
+    for (const file of [
+      'components/AthenaToolkitModal.ts',
+      'components/MesaToolkitModal.ts',
+      'components/ProspectorToolkitModal.ts',
+      'components/RadexToolkitModal.ts',
+    ]) {
+      const src = readSrc(file);
+      assert.ok(src.includes("this.el.classList.add('open')"), `${file} must add .open on open()`);
+      assert.ok(src.includes("this.el.classList.remove('open')"), `${file} must remove .open on close()`);
+    }
+  });
+
+  it('toggles el.hidden and .open class in PhoebeToolkitModal constructor, open(), and close()', () => {
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevFetch = (globalThis as Record<string, unknown>).fetch;
+    const prevHTMLElement = (globalThis as Record<string, unknown>).HTMLElement;
+
+    const classes = new Set<string>();
+    const attrs = new Map<string, string>();
+    const overlayEl = {
+      className: '',
+      hidden: false,
+      innerHTML: '',
+      classList: {
+        add(c: string) {
+          classes.add(c);
+        },
+        remove(c: string) {
+          classes.delete(c);
+        },
+        contains(c: string) {
+          return classes.has(c);
+        },
+      },
+      setAttribute(name: string, val: string) {
+        attrs.set(name, val);
+      },
+      getAttribute(name: string) {
+        return attrs.get(name) ?? null;
+      },
+      hasAttribute(name: string) {
+        return attrs.has(name);
+      },
+      addEventListener() {},
+      remove() {},
+      focus() {},
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+
+    const fakeDoc = {
+      activeElement: null,
+      body: { appendChild() {} },
+      contains() {
+        return false;
+      },
+      createElement() {
+        return overlayEl;
+      },
+    };
+    const fakeWin = {
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout,
+      clearTimeout,
+    };
+
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+    (globalThis as Record<string, unknown>).window = fakeWin;
+    (globalThis as Record<string, unknown>).fetch = () => new Promise(() => {});
+    (globalThis as Record<string, unknown>).HTMLElement = class {};
+
+    try {
+      const modal = new PhoebeToolkitModal();
+      assert.equal(modal.el.hidden, true, 'constructor must initialize el.hidden = true');
+      assert.equal(attrs.get('aria-hidden'), 'true');
+
+      modal.open();
+      assert.equal(modal.el.hidden, false, 'open() must clear el.hidden');
+      assert.equal(classes.has('open'), true, 'open() must add .open class');
+      assert.equal(attrs.get('aria-hidden'), 'false');
+
+      modal.close();
+      assert.equal(modal.el.hidden, true, 'close() must restore el.hidden = true');
+      assert.equal(classes.has('open'), false, 'close() must remove .open class');
+      assert.equal(attrs.get('aria-hidden'), 'true');
+
+      modal.destroy();
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).fetch = prevFetch;
+      (globalThis as Record<string, unknown>).HTMLElement = prevHTMLElement;
+    }
+  });
+
+  it('guards navigator.clipboard.writeText calls with .catch() across dual-engine toolkits', () => {
+    for (const file of [
+      'components/LenstronomyToolkitModal.ts',
+      'components/CambClassToolkitModal.ts',
+      'components/EmceeDynestyToolkitModal.ts',
+      'components/EnzoGrackleToolkitModal.ts',
+      'components/PhoebeToolkitModal.ts',
+      'components/GizmoFireToolkitModal.ts',
+    ]) {
+      const src = readSrc(file);
+      assert.ok(
+        !/void\s+navigator\.clipboard\?\.writeText\([^)]*\);/.test(src),
+        `${file} must not invoke unguarded void navigator.clipboard?.writeText(...)`,
+      );
+      assert.ok(src.includes('.catch('), `${file} must attach a .catch() handler for clipboard writes`);
+    }
   });
 });

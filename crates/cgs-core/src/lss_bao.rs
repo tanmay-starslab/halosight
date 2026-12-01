@@ -434,14 +434,17 @@ impl CosmologyParams {
         w0: f64,
         wa: f64,
     ) -> Self {
-        let h_c = h.clamp(0.50, 0.85);
-        let om_c = omega_m.clamp(0.15, 0.55);
-        let ob_c = omega_b.clamp(0.02, (om_c - 0.05).max(0.025));
-        let ok_c = omega_k.clamp(-0.15, 0.15);
-        let s8_c = sigma8.clamp(0.50, 1.15);
-        let ns_c = n_s.clamp(0.85, 1.10);
-        let w0_c = w0.clamp(-1.60, -0.35);
-        let wa_c = wa.clamp(-2.20, 1.50);
+        let clamp_finite = |v: f64, default: f64, lo: f64, hi: f64| -> f64 {
+            if v.is_finite() { v } else { default }.clamp(lo, hi)
+        };
+        let h_c = clamp_finite(h, 0.6736, 0.50, 0.85);
+        let om_c = clamp_finite(omega_m, 0.3153, 0.15, 0.55);
+        let ob_c = clamp_finite(omega_b, 0.0493, 0.02, (om_c - 0.05).max(0.025));
+        let ok_c = clamp_finite(omega_k, 0.0, -0.15, 0.15);
+        let s8_c = clamp_finite(sigma8, 0.8111, 0.50, 1.15);
+        let ns_c = clamp_finite(n_s, 0.9649, 0.85, 1.10);
+        let w0_c = clamp_finite(w0, -1.0, -1.60, -0.35);
+        let wa_c = clamp_finite(wa, 0.0, -2.20, 1.50);
 
         let omega_gamma_h2 = 2.469e-5 * (T_CMB_K / 2.725_f64).powi(4);
         let omega_r = (omega_gamma_h2 / (h_c * h_c)) * (1.0 + 0.2271 * N_EFF_STD);
@@ -1630,20 +1633,39 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
         .unwrap_or(BaryonModel::Tng300);
 
     let cosmo = CosmologyParams::new(
-        req.h.unwrap_or(spec.h),
-        req.omega_m.unwrap_or(spec.omega_m),
-        req.omega_b.unwrap_or(spec.omega_b),
-        req.omega_k.unwrap_or(spec.omega_k),
-        req.sigma8.unwrap_or(spec.sigma8),
-        req.n_s.unwrap_or(spec.n_s),
-        req.w0.unwrap_or(spec.w0),
-        req.wa.unwrap_or(spec.wa),
+        req.h.filter(|v| v.is_finite()).unwrap_or(spec.h),
+        req.omega_m
+            .filter(|v| v.is_finite())
+            .unwrap_or(spec.omega_m),
+        req.omega_b
+            .filter(|v| v.is_finite())
+            .unwrap_or(spec.omega_b),
+        req.omega_k
+            .filter(|v| v.is_finite())
+            .unwrap_or(spec.omega_k),
+        req.sigma8.filter(|v| v.is_finite()).unwrap_or(spec.sigma8),
+        req.n_s.filter(|v| v.is_finite()).unwrap_or(spec.n_s),
+        req.w0.filter(|v| v.is_finite()).unwrap_or(spec.w0),
+        req.wa.filter(|v| v.is_finite()).unwrap_or(spec.wa),
     );
-    let z = req.z.unwrap_or(spec.z).clamp(0.0, 3.0);
-    let bias_b1 = req.bias_b1.unwrap_or(spec.bias_b1).clamp(0.5, 4.0);
-    let sigma_v_kms = req.sigma_v_kms.unwrap_or(spec.sigma_v_kms).clamp(50.0, 900.0);
+    let z = req
+        .z
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.z)
+        .clamp(0.0, 3.0);
+    let bias_b1 = req
+        .bias_b1
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.bias_b1)
+        .clamp(0.5, 4.0);
+    let sigma_v_kms = req
+        .sigma_v_kms
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.sigma_v_kms)
+        .clamp(50.0, 900.0);
     let sigma_nl_bao_hmpc = req
         .sigma_nl_bao_hmpc
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.sigma_nl_bao_hmpc)
         .clamp(1.0, 14.0);
     let n_k = req.n_k.clamp(64, 240);
@@ -2344,5 +2366,43 @@ mod tests {
             assert!(tex.contains("\\begin{deluxetable*}") && !tex.contains("NaN"));
             assert!(bib.contains("@ARTICLE{Eisenstein1998") && bib.contains("@ARTICLE{DESI2024"));
         }
+    }
+
+    #[test]
+    fn test_nan_cosmology_and_lss_request_sanitized() {
+        let cosmo = CosmologyParams::new(
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        );
+        assert!(cosmo.h.is_finite() && cosmo.omega_m.is_finite() && cosmo.omega_b.is_finite());
+        assert!(cosmo.omega_de.is_finite() && cosmo.sigma8.is_finite());
+
+        let req = LssBaoRequest {
+            h: Some(f64::NAN),
+            omega_m: Some(f64::NAN),
+            omega_b: Some(f64::NAN),
+            omega_k: Some(f64::NAN),
+            sigma8: Some(f64::NAN),
+            n_s: Some(f64::NAN),
+            w0: Some(f64::NAN),
+            wa: Some(f64::NAN),
+            z: Some(f64::NAN),
+            bias_b1: Some(f64::NAN),
+            sigma_v_kms: Some(f64::NAN),
+            sigma_nl_bao_hmpc: Some(f64::NAN),
+            n_k: 64,
+            rsd_grid_size: 32,
+            ..Default::default()
+        };
+        let res = analyze_lss_bao(&req);
+        assert!(res.r_d_mpc.is_finite() && res.fsigma8_z.is_finite());
+        assert!(res.rsd_2d_pk.iter().all(|v| v.is_finite()));
+        assert!(res.hmf_curve.iter().all(|h| h.dn_dlog10m_z.is_finite()));
     }
 }

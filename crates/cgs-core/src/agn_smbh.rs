@@ -1964,6 +1964,7 @@ pub fn get_agn_benchmarks() -> AgnBenchmarksBundle {
 /// Extract SMBH and central hot-gas properties from an active loaded `GasSnapshot` if present.
 struct ExtractedSnapshotSmbh {
     label: String,
+    redshift: f64,
     log_m_bh: f64,
     log_m_star: f64,
     log_m_halo: f64,
@@ -1978,9 +1979,14 @@ struct ExtractedSnapshotSmbh {
 fn extract_snapshot_smbh(snap: &GasSnapshot) -> ExtractedSnapshotSmbh {
     let center = snap.effective_center_kpc();
     let rvir = snap.meta.rvir_kpc.max(40.0);
+    let redshift = if snap.meta.redshift.is_finite() {
+        snap.meta.redshift.clamp(0.0, 15.0)
+    } else {
+        0.0
+    };
 
-    // Estimate halo mass from virial radius (Planck18 rho_crit ~ 127 Msun/kpc^3)
-    let m200 = (4.0 / 3.0) * PI * 200.0 * 127.5 * rvir.powi(3);
+    // Estimate halo mass from virial radius using cosmological rho_crit(z) = rho_crit,0 * E^2(z)
+    let m200 = crate::galaxy_props::infer_m200c_from_rvir(rvir, redshift);
     let log_m_halo = m200.clamp(1.0e10, 5.0e15).log10();
 
     // Extract stellar mass & velocity dispersion from PartType4 if available
@@ -2095,6 +2101,7 @@ fn extract_snapshot_smbh(snap: &GasSnapshot) -> ExtractedSnapshotSmbh {
 
     ExtractedSnapshotSmbh {
         label: snap.meta.name.clone(),
+        redshift,
         log_m_bh,
         log_m_star,
         log_m_halo,
@@ -2128,6 +2135,7 @@ pub fn compute_agn_scaling_and_feedback(
     let from_active_snapshot = extracted.is_some();
     let (
         target_label,
+        halo_redshift,
         log_m_bh,
         log_m_star,
         log_m_halo,
@@ -2143,6 +2151,7 @@ pub fn compute_agn_scaling_and_feedback(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(ex.label),
+            ex.redshift,
             ex.log_m_bh,
             ex.log_m_star,
             ex.log_m_halo,
@@ -2159,6 +2168,7 @@ pub fn compute_agn_scaling_and_feedback(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Active AGN Model".to_string()),
+            0.0,
             req.log_m_bh.clamp(4.5, 11.0),
             req.log_m_star.clamp(7.5, 12.6),
             req.log_m_halo.clamp(10.0, 15.6),
@@ -2236,10 +2246,8 @@ pub fn compute_agn_scaling_and_feedback(
         / (ambient_ne_cm3 * lambda_cool_cgs).max(1.0e-35);
     let t_cool_gyr = (t_cool_s / (1.0e9 * YR_S)).clamp(1.0e-4, 500.0);
 
-    // Core cooling volume radius ~ 0.04 * R_200c
-    let r200_kpc = (m_halo_msun / ((4.0 / 3.0) * PI * 200.0 * 127.5))
-        .max(1.0)
-        .cbrt();
+    // Core cooling volume radius ~ 0.045 * R_200c (consistent with snapshot redshift)
+    let r200_kpc = crate::galaxy_props::infer_rvir_from_m200c(m_halo_msun, halo_redshift).max(1.0);
     let r_cool_cm = (0.045 * r200_kpc).clamp(2.5, 80.0) * KPC_CM;
     let v_core_cm3 = (4.0 / 3.0) * PI * r_cool_cm.powi(3);
     let l_cool_analytic = (ambient_ne_cm3 * ambient_ne_cm3 * lambda_cool_cgs * v_core_cm3)
@@ -2737,5 +2745,40 @@ mod tests {
         let tex = format_agn_apj_latex(Some(&sed), Some(&rev), Some(&sc));
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_snapshot_smbh_halo_mass_and_binding_energy_include_ez2_evolution() {
+        let base = GasSnapshot::generate_for_object("m31", None, None, Some(400.0), 64);
+        let make_snap = |redshift: f64| -> GasSnapshot {
+            let mut snap = base.clone();
+            snap.meta.name = format!("test_z{redshift}");
+            snap.meta.redshift = redshift;
+            snap.meta.rvir_kpc = 100.0;
+            snap
+        };
+
+        let req = AgnScalingRequest {
+            use_active_snapshot: true,
+            ..Default::default()
+        };
+        let res_z0 = compute_agn_scaling_and_feedback(Some(&make_snap(0.0)), &req);
+        let res_z2 = compute_agn_scaling_and_feedback(Some(&make_snap(2.0)), &req);
+
+        // Planck15 E^2(z) = Omega_m * (1+z)^3 + Omega_Lambda
+        let ez2_z2 = 0.3089 * 3.0_f64.powi(3) + 0.6911;
+        let m_ratio = 10.0_f64.powf(res_z2.log_m_halo - res_z0.log_m_halo);
+        assert!(
+            ((m_ratio - ez2_z2) / ez2_z2).abs() < 1e-4,
+            "M_200c(z=2)/M_200c(z=0) at fixed R_vir should equal E^2(2)={ez2_z2:.4}, got {m_ratio:.4}"
+        );
+
+        // At fixed R_200c = 100 kpc, E_bind ~ M_200c^2 / R_200c scales as E^4(z)
+        let ebind_ratio = res_z2.e_bind_gas_erg / res_z0.e_bind_gas_erg;
+        let ez4_z2 = ez2_z2 * ez2_z2;
+        assert!(
+            ((ebind_ratio - ez4_z2) / ez4_z2).abs() < 1e-4,
+            "E_bind(z=2)/E_bind(z=0) at fixed R_vir should equal E^4(2)={ez4_z2:.4}, got {ebind_ratio:.4}"
+        );
     }
 }

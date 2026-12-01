@@ -699,9 +699,6 @@ function getPlotTheme(): PlotTheme {
 
 export class CosmicRaysModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _unsubStore: (() => void) | null = null;
-  private resizeObserver: ResizeObserver | null = null;
-  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: CrTabId = 'support';
@@ -727,16 +724,20 @@ export class CosmicRaysModal {
   private canvasEl!: HTMLCanvasElement;
   private captionEl!: HTMLElement;
   private sidePaneEl!: HTMLElement;
+  private resizeObserver: ResizeObserver | null = null;
+  private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private unsubStore: (() => void) | null = null;
 
   constructor(private opts: CosmicRaysModalOptions = {}) {
     ensureCosmicRaysStyles();
     this.el = document.createElement('div');
-    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop cr-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
     this.renderShell();
     this.bindEvents();
 
-    this._unsubStore = store.subscribe((_state, changed) => {
+    this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && changed.has('theme')) {
         requestAnimationFrame(() => this.redrawCanvas());
       }
@@ -749,25 +750,70 @@ export class CosmicRaysModal {
 
   open(initialTab?: CrTabId): void {
     this.el.setAttribute('aria-hidden', 'false');
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
     (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialTab) this.activeTab = initialTab;
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
+    this.attachResizeObserver();
     this.syncTabButtons();
-    void this.loadBenchmarksIfNeeded().then(() => this.runCompute());
+    void this.loadBenchmarksIfNeeded().then(() => {
+      if (this.openState) return this.runCompute();
+    });
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.el.setAttribute('aria-hidden', 'true');
-    this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
+  }
+
+  destroy(): void {
+    this.openState = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
+    this.unsubStore?.();
+    this.unsubStore = null;
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.fetchSeq += 1;
+  }
+
+  private attachResizeObserver(): void {
+    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const parent = this.canvasEl?.parentElement;
+    if (!parent) return;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openState) this.redrawCanvas();
+    });
+    this.resizeObserver.observe(parent);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   private renderShell(): void {
@@ -1001,11 +1047,6 @@ export class CosmicRaysModal {
       this.sfrValEl.textContent = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
       this.scheduleCompute();
     });
-
-    this.resizeObserver = new ResizeObserver(() => {
-      if (this.openState) this.redrawCanvas();
-    });
-    this._roTargetEl = this.canvasEl.parentElement!;
   }
 
   private syncTabButtons(): void {
@@ -1044,10 +1085,14 @@ export class CosmicRaysModal {
 
   private async loadBenchmarksIfNeeded(): Promise<void> {
     if (this.presets.length > 0) return;
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
     try {
-      const res = await fetch(`${API_BASE}/api/cr/benchmarks`);
+      const res = await fetch(`${API_BASE}/api/cr/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) return;
       const data = (await res.json()) as { presets?: CrHaloPresetSpec[] };
+      if (ctrl.signal.aborted) return;
       if (Array.isArray(data.presets) && data.presets.length > 0) {
         this.presets = data.presets;
         this.presetSelectEl.innerHTML =
@@ -1057,16 +1102,22 @@ export class CosmicRaysModal {
       }
     } catch {
       // fallback options already present
+    } finally {
+      if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async runCompute(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.fetchSeq;
     this.statusPillEl.textContent = 'Solving BVP...';
     try {
       const resp = await fetch(`${API_BASE}/api/cr/transport`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           preset: this.presetId,
           transport_mode: this.transportMode,
@@ -1079,16 +1130,18 @@ export class CosmicRaysModal {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as CosmicRayTransportResult;
-      if (seq !== this.fetchSeq) return;
+      if (ctrl.signal.aborted || seq !== this.fetchSeq) return;
       this.result = data;
       this.latexCache = '';
       this.statusPillEl.textContent = `${data.summary.dominant_support_regime} | ${data.elapsed_ms.toFixed(1)} ms`;
       this.renderSidebar();
       this.redrawCanvas();
     } catch (err) {
-      if (seq !== this.fetchSeq) return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.fetchSeq) return;
       this.statusPillEl.textContent = 'Server Error';
       this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${String(err)}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -2197,14 +2250,4 @@ export class CosmicRaysModal {
     );
   }
 
-  destroy(): void {
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this._unsubStore?.();
-    this._unsubStore = null;
-    this.el.remove();
-  }
 }

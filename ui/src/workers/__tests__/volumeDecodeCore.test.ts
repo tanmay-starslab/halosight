@@ -261,4 +261,70 @@ describe('volumeDecodeCore', () => {
     const truncated = concatBuffers(header, new Uint8Array(12).buffer);
     assert.throws(() => decodeVolumeBufferCore(truncated), /Invalid u8 volume buffer length/);
   });
+
+  it('validates levelCount, histogramBins, CGS3 cubic dimensions, and SVO paddedDim/truncation', () => {
+    const validF32 = new Float32Array(8).fill(1.0);
+
+    // Non-integer / NaN / out-of-bounds levelCount rejected
+    assert.throws(
+      () => decodeVolumeBufferCore(validF32.buffer, { levelCount: 1.5 }),
+      /Invalid levelCount/,
+    );
+    assert.throws(
+      () => decodeVolumeBufferCore(validF32.buffer, { levelCount: Number.NaN }),
+      /Invalid levelCount/,
+    );
+    assert.throws(
+      () => decodeVolumeBufferCore(validF32.buffer, { levelCount: 0 }),
+      /Invalid levelCount/,
+    );
+    assert.throws(
+      () => decodeVolumeBufferCore(validF32.buffer, { levelCount: 1000 }),
+      /Invalid levelCount/,
+    );
+
+    // Non-integer / NaN histogramBins floored or defaulted safely without RangeError
+    const resFloatBins = decodeVolumeBufferCore(validF32.buffer, { histogramBins: 12.7 });
+    assert.equal(resFloatBins.levels[0].histogram.length, 12);
+    const resNanBins = decodeVolumeBufferCore(validF32.buffer, { histogramBins: Number.NaN });
+    assert.equal(resNanBins.levels[0].histogram.length, 32);
+
+    // Non-cubic CGS3 header (dimX !== dimY or dimX !== dimZ) rejected
+    const badCgs3Header = buildCgs3Header({ dim: 2, dtype: 'u8', minVal: 0, maxVal: 1 });
+    new DataView(badCgs3Header).setUint32(12, 4, true); // dimY = 4 != dimX = 2
+    const badCgs3Buf = concatBuffers(badCgs3Header, new Uint8Array(64).buffer);
+    assert.throws(() => decodeVolumeBufferCore(badCgs3Buf), /non-cubic dimensions/);
+
+    // SVO brick: NaN, non-integer, < 2, or unbounded paddedDim rejected
+    const svoSrc = new Uint8Array(8).fill(100);
+    assert.throws(
+      () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: Number.NaN, minVal: 0, maxVal: 1 }),
+      /Invalid SVO brick paddedDim/,
+    );
+    assert.throws(
+      () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: 2.5, minVal: 0, maxVal: 1 }),
+      /Invalid SVO brick paddedDim/,
+    );
+    assert.throws(
+      () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: 1, minVal: 0, maxVal: 1 }),
+      /Invalid SVO brick paddedDim/,
+    );
+    assert.throws(
+      () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: 1024, minVal: 0, maxVal: 1 }),
+      /Invalid SVO brick paddedDim/,
+    );
+
+    // SVO brick: truncated buffer counts zero-padded voxels in histogram[0] and floors histogramBins
+    const shortSvo = new Uint8Array([255, 255, 255]); // 3 of 8 voxels for paddedDim=2
+    const decodedShort = decodeSvoBrickBufferCore(shortSvo.buffer, {
+      paddedDim: 2,
+      minVal: 0,
+      maxVal: 1,
+      histogramBins: 8.9,
+    });
+    assert.equal(decodedShort.histogram.length, 8);
+    assert.equal(decodedShort.histogram[0], 5); // 5 zero-padded voxels
+    assert.equal(decodedShort.histogram[7], 3); // 3 full voxels
+    assert.equal(sumUint32(decodedShort.histogram), 8);
+  });
 });

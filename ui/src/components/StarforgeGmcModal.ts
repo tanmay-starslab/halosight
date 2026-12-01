@@ -665,14 +665,6 @@ export class StarforgeGmcModal {
       if (!this.data) return;
       this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${this.data.column_map.mean_log10_nh2.toFixed(2)} cm^-2 | ${this.data.sinks.length} PartType5 sinks shown`);
     });
-
-    this.ro = new ResizeObserver(() => {
-      if (this.openState && this.data) {
-        this.redrawActiveCanvas();
-      }
-    });
-    const dialog = this.el.querySelector<HTMLElement>('[data-sfg-dialog]');
-    if (dialog) this.ro.observe(dialog);
   }
 
   setActiveTab(tab: StarforgeTabId): void {
@@ -702,6 +694,7 @@ export class StarforgeGmcModal {
       this.cmap = 'cividis';
       this.cmapSelectEl.value = 'cividis';
     }
+    this.attachResizeObserver();
     uisfx.play('popover-open');
     void this.fetchAnalysis();
   }
@@ -710,12 +703,10 @@ export class StarforgeGmcModal {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (this.abortCtrl) {
-      this.abortCtrl.abort();
-      this.abortCtrl = null;
-    }
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -725,11 +716,47 @@ export class StarforgeGmcModal {
   }
 
   destroy(): void {
+    this.openState = false;
+    this.cancelPendingRequests();
+    this.detachResizeObserver();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubStore?.();
-    this.ro?.disconnect();
+    this.unsubStore = null;
     this.el.remove();
+  }
+
+  dispose(): void {
+    this.destroy();
+  }
+
+  private cancelPendingRequests(): void {
+    if (this.sliderTimer !== null) {
+      window.clearTimeout(this.sliderTimer);
+      this.sliderTimer = null;
+    }
+    if (this.abortCtrl) {
+      this.abortCtrl.abort();
+      this.abortCtrl = null;
+    }
+    this.reqSeq += 1;
+  }
+
+  private attachResizeObserver(): void {
+    if (this.ro || typeof ResizeObserver === 'undefined') return;
+    const dialog = this.el.querySelector<HTMLElement>('[data-sfg-dialog]');
+    if (!dialog) return;
+    this.ro = new ResizeObserver(() => {
+      if (this.openState && this.data) {
+        this.redrawActiveCanvas();
+      }
+    });
+    this.ro.observe(dialog);
+  }
+
+  private detachResizeObserver(): void {
+    this.ro?.disconnect();
+    this.ro = null;
   }
 
   private async fetchAnalysis(): Promise<void> {
@@ -754,15 +781,17 @@ export class StarforgeGmcModal {
         throw new Error(`HTTP ${resp.status}`);
       }
       const payload = (await resp.json()) as StarforgeAnalyzeResponse;
-      if (seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = payload;
       this.statusEl.textContent = `${payload.elapsed_ms.toFixed(1)} ms`;
       this.renderDataPanels();
       requestAnimationFrame(() => this.redrawActiveCanvas());
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('STARFORGE GMC request failed', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
