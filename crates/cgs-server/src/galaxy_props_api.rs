@@ -22,7 +22,8 @@ use cgs_core::{
     snapshot::GasSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct GalaxyKinematicsApiRequest {
@@ -230,7 +231,7 @@ fn lookup_catalog_hih2(
 
 enum SnapshotRef {
     Loaded(Arc<LoadedSnapshot>),
-    Demo(Box<GasSnapshot>),
+    Demo(Arc<GasSnapshot>),
 }
 
 impl SnapshotRef {
@@ -242,6 +243,8 @@ impl SnapshotRef {
         }
     }
 }
+
+static FALLBACK_DEMO_CACHE: OnceLock<RwLock<HashMap<String, Arc<GasSnapshot>>>> = OnceLock::new();
 
 async fn resolve_snapshot_or_demo(
     state: &AppState,
@@ -261,6 +264,18 @@ async fn resolve_snapshot_or_demo(
         .filter(|s| !s.is_empty())
         .unwrap_or("demo-cgm")
         .to_string();
+
+    let cache = FALLBACK_DEMO_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(cached) = guard.get(&preset) {
+            return Ok((
+                SnapshotRef::Demo(Arc::clone(cached)),
+                format!("preset:{preset}"),
+                true,
+            ));
+        }
+    }
+
     let preset_for_worker = preset.clone();
     let snap = tokio::task::spawn_blocking(move || {
         GasSnapshot::load_preset(&preset_for_worker, Some(24_000))
@@ -269,7 +284,11 @@ async fn resolve_snapshot_or_demo(
     .await
     .map_err(|_| "Fallback preset loader task failed")?
     .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
-    Ok((SnapshotRef::Demo(Box::new(snap)), format!("preset:{preset}"), true))
+    let arc_snap = Arc::new(snap);
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(preset.clone(), Arc::clone(&arc_snap));
+    }
+    Ok((SnapshotRef::Demo(arc_snap), format!("preset:{preset}"), true))
 }
 
 /// `POST /api/analysis/galaxy-kinematics`
@@ -532,6 +551,27 @@ mod tests {
                 assert_eq!(arc.snapshot.x_kpc.as_ptr(), snap_ptr_orig);
             }
             SnapshotRef::Demo(_) => panic!("expected Loaded variant"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_snapshot_or_demo_caches_fallback_preset_arc() {
+        let state = AppState::new("ui/dist", std::env::temp_dir().join("cgs-w55-55b-test-cache"));
+        let (first, source1, is_demo1) = resolve_snapshot_or_demo(&state, Some("demo-cgm"))
+            .await
+            .unwrap();
+        let (second, source2, is_demo2) = resolve_snapshot_or_demo(&state, Some("demo-cgm"))
+            .await
+            .unwrap();
+        assert!(is_demo1 && is_demo2);
+        assert_eq!(source1, "preset:demo-cgm");
+        assert_eq!(source2, "preset:demo-cgm");
+        match (&first, &second) {
+            (SnapshotRef::Demo(a), SnapshotRef::Demo(b)) => {
+                assert_eq!(Arc::as_ptr(a), Arc::as_ptr(b));
+                assert_eq!(a.x_kpc.as_ptr(), b.x_kpc.as_ptr());
+            }
+            _ => panic!("expected Demo variants"),
         }
     }
 }

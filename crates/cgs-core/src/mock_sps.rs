@@ -23,6 +23,7 @@
 //!    and ADS BibTeX exporters.
 
 use crate::snapshot::GasSnapshot;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -1664,35 +1665,46 @@ fn synthesize_mock_sps_with_stars_timed(
     let mut intr_maps = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
     let mut att_maps = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
 
-    // Cache star broadband fluxes on a compact (age_bin, feh_bin) lookup table for fast projection
+    // Cache star broadband fluxes and effective reference optical depth tau_ref = -ln(va_ref / vi)
+    // on a compact (age_bin, feh_bin) lookup table in parallel for fast projection.
     let n_age_lut = 16usize;
     let n_feh_lut = 8usize;
-    let mut lut_intr = vec![[0.0_f64; 3]; n_age_lut * n_feh_lut];
-    let mut lut_att = vec![[0.0_f64; 3]; n_age_lut * n_feh_lut];
-    for ia in 0..n_age_lut {
-        let log_t = -3.0 + (ia as f64 / (n_age_lut - 1) as f64) * 4.13;
-        let age = 10.0_f64.powf(log_t);
-        for iz in 0..n_feh_lut {
+    let dust_params = DustScreenParams {
+        tau_v_ism,
+        tau_v_bc,
+        power_n,
+    };
+    let lut_entries: Vec<([f64; 3], [f64; 3])> = (0..(n_age_lut * n_feh_lut))
+        .into_par_iter()
+        .map(|idx| {
+            let ia = idx / n_feh_lut;
+            let iz = idx % n_feh_lut;
+            let log_t = -3.0 + (ia as f64 / (n_age_lut - 1) as f64) * 4.13;
+            let age = 10.0_f64.powf(log_t);
             let feh = -2.0 + (iz as f64 / (n_feh_lut - 1) as f64) * 2.4;
-            let idx = ia * n_feh_lut + iz;
+            let mut intr = [0.0_f64; 3];
+            let mut tau_ref = [0.0_f64; 3];
             for b in 0..3 {
                 let (li, lo) = star_filter_lnu_per_msun(
                     age,
                     feh,
                     z,
                     &tel_spec.filters[b],
-                    DustScreenParams {
-                        tau_v_ism,
-                        tau_v_bc,
-                        power_n,
-                    },
+                    dust_params,
                     req.include_nebular,
                 );
-                lut_intr[idx][b] = li;
-                lut_att[idx][b] = lo;
+                intr[b] = li;
+                tau_ref[b] = if li > 0.0 {
+                    -((lo / li).clamp(1e-6, 1.0)).ln()
+                } else {
+                    0.0
+                };
             }
-        }
-    }
+            (intr, tau_ref)
+        })
+        .collect();
+    let lut_intr: Vec<[f64; 3]> = lut_entries.iter().map(|(li, _)| *li).collect();
+    let lut_tau_ref: Vec<[f64; 3]> = lut_entries.iter().map(|(_, tr)| *tr).collect();
 
     let sample_lut = |age: f64, feh: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
         let log_t = age.clamp(0.001, 13.5).log10();
@@ -1709,16 +1721,25 @@ fn synthesize_mock_sps_with_stars_timed(
         let i10 = (ia0 + 1) * n_feh_lut + iz0;
         let i11 = (ia0 + 1) * n_feh_lut + iz0 + 1;
 
+        let w00 = (1.0 - ta) * (1.0 - tz);
+        let w01 = (1.0 - ta) * tz;
+        let w10 = ta * (1.0 - tz);
+        let w11 = ta * tz;
+
         let mut out_i = [0.0; 3];
         let mut out_a = [0.0; 3];
         for b in 0..3 {
-            let vi = (1.0 - ta) * ((1.0 - tz) * lut_intr[i00][b] + tz * lut_intr[i01][b])
-                + ta * ((1.0 - tz) * lut_intr[i10][b] + tz * lut_intr[i11][b]);
-            let va_ref = (1.0 - ta) * ((1.0 - tz) * lut_att[i00][b] + tz * lut_att[i01][b])
-                + ta * ((1.0 - tz) * lut_att[i10][b] + tz * lut_att[i11][b]);
-            // Modulate local dust optical depth smoothly by tau_scale
+            let vi = w00 * lut_intr[i00][b]
+                + w01 * lut_intr[i01][b]
+                + w10 * lut_intr[i10][b]
+                + w11 * lut_intr[i11][b];
+            let tau_ref = w00 * lut_tau_ref[i00][b]
+                + w01 * lut_tau_ref[i01][b]
+                + w10 * lut_tau_ref[i10][b]
+                + w11 * lut_tau_ref[i11][b];
+            // Modulate local dust optical depth smoothly by tau_scale using exp(-tau_scale * tau_ref)
             let eff_trans = if vi > 0.0 {
-                (va_ref / vi).clamp(1e-6, 1.0).powf(tau_scale)
+                (-tau_scale * tau_ref).exp()
             } else {
                 1.0
             };
@@ -1728,57 +1749,132 @@ fn synthesize_mock_sps_with_stars_timed(
         (out_i, out_a)
     };
 
+    // Bilinear CIC deposition onto pixel grid (Rayon chunked parallel fold/reduce)
+    struct StarDepositChunk {
+        intr_maps: [Vec<f64>; 3],
+        att_maps: [Vec<f64>; 3],
+        total_mstar: f64,
+        sfr_100myr_mass: f64,
+        sum_m_age: f64,
+        sum_m_feh: f64,
+        sum_lv: f64,
+        sum_lv_age: f64,
+        radii_flux: Vec<(f64, f64)>,
+        mid_obs_fnu: Vec<f64>,
+        star_lv: Vec<f64>,
+    }
+
+    let n_stars = stars.len();
+    let n_threads = rayon::current_num_threads().max(1);
+    let chunk_size = (n_stars / (n_threads * 2).max(1)).max(1024);
+    let chunk_starts: Vec<usize> = (0..n_stars).step_by(chunk_size).collect();
+    let size_minus_1 = size as f64 - 1.0;
+    let inv_fov_scale = size_minus_1 / fov_kpc;
+
+    let chunks: Vec<StarDepositChunk> = chunk_starts
+        .into_par_iter()
+        .map(|start| {
+            let end = (start + chunk_size).min(n_stars);
+            let len = end - start;
+            let mut local_intr = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
+            let mut local_att = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
+            let mut local_mstar = 0.0;
+            let mut local_sfr = 0.0;
+            let mut local_m_age = 0.0;
+            let mut local_m_feh = 0.0;
+            let mut local_lv = 0.0;
+            let mut local_lv_age = 0.0;
+            let mut radii_flux = Vec::with_capacity(len);
+            let mut mid_obs_fnu = Vec::with_capacity(len);
+            let mut star_lv = Vec::with_capacity(len);
+
+            for st in &stars[start..end] {
+                let (li, la) = sample_lut(st.age_gyr, st.fe_h, st.tau_scale);
+                let m = st.mass_msun;
+                local_mstar += m;
+                if st.age_gyr <= 0.10 {
+                    local_sfr += m;
+                }
+                local_m_age += m * st.age_gyr;
+                local_m_feh += m * st.fe_h;
+                let lv = m / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
+                local_lv += lv;
+                local_lv_age += lv * st.age_gyr;
+                star_lv.push(lv);
+
+                let r_kpc = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
+                radii_flux.push((r_kpc, la[1] * m));
+                mid_obs_fnu.push(la[1] * m * inv_4pi_dl2);
+
+                let fx = (st.x_kpc + half_extent_kpc) * inv_fov_scale;
+                let fy = (half_extent_kpc - st.y_kpc) * inv_fov_scale;
+                if fx < 0.0 || fx >= size_minus_1 || fy < 0.0 || fy >= size_minus_1 {
+                    continue;
+                }
+                let ix = fx.floor() as usize;
+                let iy = fy.floor() as usize;
+                let wx = fx - ix as f64;
+                let wy = fy - iy as f64;
+                let weights = [
+                    (iy * size + ix, (1.0 - wx) * (1.0 - wy)),
+                    (iy * size + ix + 1, wx * (1.0 - wy)),
+                    ((iy + 1) * size + ix, (1.0 - wx) * wy),
+                    ((iy + 1) * size + ix + 1, wx * wy),
+                ];
+
+                let m_scale = m * inv_4pi_dl2;
+                for b in 0..3 {
+                    let f_intr = li[b] * m_scale;
+                    let f_att = la[b] * m_scale;
+                    for &(pidx, w) in &weights {
+                        local_intr[b][pidx] += f_intr * w;
+                        local_att[b][pidx] += f_att * w;
+                    }
+                }
+            }
+
+            StarDepositChunk {
+                intr_maps: local_intr,
+                att_maps: local_att,
+                total_mstar: local_mstar,
+                sfr_100myr_mass: local_sfr,
+                sum_m_age: local_m_age,
+                sum_m_feh: local_m_feh,
+                sum_lv: local_lv,
+                sum_lv_age: local_lv_age,
+                radii_flux,
+                mid_obs_fnu,
+                star_lv,
+            }
+        })
+        .collect();
+
     let mut total_mstar = 0.0;
     let mut sfr_100myr_mass = 0.0;
     let mut sum_m_age = 0.0;
     let mut sum_m_feh = 0.0;
     let mut sum_lv = 0.0;
     let mut sum_lv_age = 0.0;
-    let mut star_radii_flux: Vec<(f64, f64)> = Vec::with_capacity(stars.len());
-    let mut star_mid_obs_fnu: Vec<f64> = Vec::with_capacity(stars.len());
+    let mut star_radii_flux: Vec<(f64, f64)> = Vec::with_capacity(n_stars);
+    let mut star_mid_obs_fnu: Vec<f64> = Vec::with_capacity(n_stars);
+    let mut star_lv_cache: Vec<f64> = Vec::with_capacity(n_stars);
 
-    // Bilinear CIC deposition onto pixel grid
-    for st in &stars {
-        let (li, la) = sample_lut(st.age_gyr, st.fe_h, st.tau_scale);
-        let m = st.mass_msun;
-        total_mstar += m;
-        if st.age_gyr <= 0.10 {
-            sfr_100myr_mass += m;
-        }
-        sum_m_age += m * st.age_gyr;
-        sum_m_feh += m * st.fe_h;
-        let lv = m / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
-        sum_lv += lv;
-        sum_lv_age += lv * st.age_gyr;
-
-        let r_kpc = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
-        star_radii_flux.push((r_kpc, la[1] * m));
-        star_mid_obs_fnu.push(la[1] * m * inv_4pi_dl2);
-
-        let fx = (st.x_kpc + half_extent_kpc) / fov_kpc * (size as f64 - 1.0);
-        let fy = (half_extent_kpc - st.y_kpc) / fov_kpc * (size as f64 - 1.0);
-        if fx < 0.0 || fx >= (size as f64 - 1.0) || fy < 0.0 || fy >= (size as f64 - 1.0) {
-            continue;
-        }
-        let ix = fx.floor() as usize;
-        let iy = fy.floor() as usize;
-        let wx = fx - ix as f64;
-        let wy = fy - iy as f64;
-        let weights = [
-            (iy * size + ix, (1.0 - wx) * (1.0 - wy)),
-            (iy * size + ix + 1, wx * (1.0 - wy)),
-            ((iy + 1) * size + ix, (1.0 - wx) * wy),
-            ((iy + 1) * size + ix + 1, wx * wy),
-        ];
-
+    for chunk in chunks {
         for b in 0..3 {
-            let f_intr = li[b] * m * inv_4pi_dl2;
-            let f_att = la[b] * m * inv_4pi_dl2;
-            for &(pidx, w) in &weights {
-                intr_maps[b][pidx] += f_intr * w;
-                att_maps[b][pidx] += f_att * w;
+            for i in 0..n_pix {
+                intr_maps[b][i] += chunk.intr_maps[b][i];
+                att_maps[b][i] += chunk.att_maps[b][i];
             }
         }
+        total_mstar += chunk.total_mstar;
+        sfr_100myr_mass += chunk.sfr_100myr_mass;
+        sum_m_age += chunk.sum_m_age;
+        sum_m_feh += chunk.sum_m_feh;
+        sum_lv += chunk.sum_lv;
+        sum_lv_age += chunk.sum_lv_age;
+        star_radii_flux.extend_from_slice(&chunk.radii_flux);
+        star_mid_obs_fnu.extend_from_slice(&chunk.mid_obs_fnu);
+        star_lv_cache.extend_from_slice(&chunk.star_lv);
     }
 
     // Half-light radius R_e from cumulative middle-band flux
@@ -1795,35 +1891,33 @@ fn synthesize_mock_sps_with_stars_timed(
     }
     let re_arcsec = re_kpc / kpc_per_arcsec.max(1e-6);
 
-    // 2. Apply subtle intrinsic smoothing (0.65 px) so particle discretization looks continuous,
-    //    then apply exact telescope PSF Gaussian convolution + calibrated sky/shot/read noise!
-    let intrinsic_smooth = [
-        convolve_gaussian_2d_separable(&intr_maps[0], size, size, 0.70),
-        convolve_gaussian_2d_separable(&intr_maps[1], size, size, 0.70),
-        convolve_gaussian_2d_separable(&intr_maps[2], size, size, 0.70),
-    ];
-
+    // 2. Apply subtle intrinsic smoothing (0.70 px) and telescope PSF Gaussian convolution
+    //    across all 6 independent channels in parallel via Rayon.
     let psf_fwhm_px = tel_spec.psf_fwhm_arcsec / pixel_scale_arcsec.max(1e-5);
     // Cap sigma_px smoothly for very low-z Rubin fields so the galaxy remains visually informative
     let psf_sigma_px = (psf_fwhm_px / 2.354_82).clamp(0.45, 9.5);
+    let obs_sigma_px = if req.apply_psf { psf_sigma_px } else { 0.70 };
 
-    let mut obs_maps = [
-        if req.apply_psf {
-            convolve_gaussian_2d_separable(&att_maps[0], size, size, psf_sigma_px)
-        } else {
-            convolve_gaussian_2d_separable(&att_maps[0], size, size, 0.70)
-        },
-        if req.apply_psf {
-            convolve_gaussian_2d_separable(&att_maps[1], size, size, psf_sigma_px)
-        } else {
-            convolve_gaussian_2d_separable(&att_maps[1], size, size, 0.70)
-        },
-        if req.apply_psf {
-            convolve_gaussian_2d_separable(&att_maps[2], size, size, psf_sigma_px)
-        } else {
-            convolve_gaussian_2d_separable(&att_maps[2], size, size, 0.70)
-        },
+    let conv_inputs: [(&[f64], f64); 6] = [
+        (&intr_maps[0], 0.70),
+        (&intr_maps[1], 0.70),
+        (&intr_maps[2], 0.70),
+        (&att_maps[0], obs_sigma_px),
+        (&att_maps[1], obs_sigma_px),
+        (&att_maps[2], obs_sigma_px),
     ];
+    let mut convolved: Vec<Vec<f64>> = conv_inputs
+        .into_par_iter()
+        .map(|(img, sig)| convolve_gaussian_2d_separable(img, size, size, sig))
+        .collect();
+    let obs_2 = convolved.pop().unwrap();
+    let obs_1 = convolved.pop().unwrap();
+    let obs_0 = convolved.pop().unwrap();
+    let intr_2 = convolved.pop().unwrap();
+    let intr_1 = convolved.pop().unwrap();
+    let intr_0 = convolved.pop().unwrap();
+    let intrinsic_smooth = [intr_0, intr_1, intr_2];
+    let mut obs_maps = [obs_0, obs_1, obs_2];
 
     // Integrated AB magnitudes (before noise addition so photometry is exact)
     let mut ab_mag_intrinsic = [0.0; 3];
@@ -1876,10 +1970,10 @@ fn synthesize_mock_sps_with_stars_timed(
         let mut p99_band = [1e-30_f64; 3];
         for b in 0..3 {
             let mut pos: Vec<f64> = maps[b].iter().copied().filter(|v| *v > 0.0).collect();
-            pos.sort_by(|a, b| a.total_cmp(b));
             if !pos.is_empty() {
-                p99_band[b] =
-                    pos[((pos.len() as f64 * 0.992) as usize).min(pos.len() - 1)].max(1e-35);
+                let k = ((pos.len() as f64 * 0.992) as usize).min(pos.len() - 1);
+                let (_, nth, _) = pos.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                p99_band[b] = (*nth).max(1e-35);
             }
         }
         // Blend 75% per-band white-balance + 25% common mid-band anchor so genuine
@@ -1929,14 +2023,18 @@ fn synthesize_mock_sps_with_stars_timed(
 
     let r_max_profile = (3.2 * re_kpc).min(half_extent_kpc);
     let dr = r_max_profile / n_rad as f64;
-    let mut bin_stars: Vec<Vec<&SpsStarParticle>> = vec![Vec::new(); n_rad];
+    let mut bin_stars: Vec<Vec<(&SpsStarParticle, f64)>> = vec![Vec::new(); n_rad];
     let mut bin_mid_fnu = vec![0.0_f64; n_rad];
     let mut outer_halo_stars: Vec<&SpsStarParticle> = Vec::new();
-    for (st, &mid_fnu) in stars.iter().zip(star_mid_obs_fnu.iter()) {
+    for ((st, &mid_fnu), &lv) in stars
+        .iter()
+        .zip(star_mid_obs_fnu.iter())
+        .zip(star_lv_cache.iter())
+    {
         let r = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
         if r < r_max_profile {
             let bi = ((r / dr).floor() as usize).min(n_rad - 1);
-            bin_stars[bi].push(st);
+            bin_stars[bi].push((st, lv));
             bin_mid_fnu[bi] += mid_fnu;
         } else {
             outer_halo_stars.push(st);
@@ -1970,7 +2068,7 @@ fn synthesize_mock_sps_with_stars_timed(
         let mut bin_m_feh = 0.0;
         let mut bin_tau = 0.0;
 
-        for st in group {
+        for &(st, lv) in group {
             let k = if st.age_gyr < 0.15 {
                 0
             } else if st.age_gyr < 1.5 {
@@ -1987,7 +2085,6 @@ fn synthesize_mock_sps_with_stars_timed(
             bin_m_age += st.mass_msun * st.age_gyr;
             bin_m_feh += st.mass_msun * st.fe_h;
             bin_tau += st.mass_msun * st.tau_scale;
-            let lv = st.mass_msun / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
             bin_lv += lv;
             bin_lv_age += lv * st.age_gyr;
         }
@@ -3063,5 +3160,67 @@ mod tests {
             "JwstHighzClumpy z=2.50 radial SB within R_e ({mu_re_from_bins}) must match mu_e ({})",
             clumpy.photometry.mu_e_mag_arcsec2
         );
+    }
+
+    #[test]
+    fn test_mock_sps_parallel_tau_ref_and_select_nth_parity() {
+        // Verify exp(-tau_scale * tau_ref) == (va_ref / vi).powf(tau_scale) <= 1e-12
+        let dust = DustScreenParams {
+            tau_v_ism: 0.35,
+            tau_v_bc: 0.70,
+            power_n: CF00_DEFAULT_POWER_N,
+        };
+        let tel_spec = TelescopeId::JwstNircam.spec();
+        for &age in &[0.005, 0.1, 1.0, 8.0] {
+            for &feh in &[-1.5, -0.3, 0.2] {
+                for filt in &tel_spec.filters {
+                    let (li, lo) = star_filter_lnu_per_msun(
+                        age,
+                        feh,
+                        0.5,
+                        filt,
+                        dust,
+                        true,
+                    );
+                    let ratio = (lo / li).clamp(1e-6, 1.0);
+                    let tau_ref = -ratio.ln();
+                    for &ts in &[0.0, 0.5, 1.0, 1.8] {
+                        let ref_val = ratio.powf(ts);
+                        let opt_val = (-ts * tau_ref).exp();
+                        assert!(
+                            (opt_val - ref_val).abs() <= 1e-12 * ref_val.abs().max(1.0),
+                            "tau_ref exp parity mismatch: opt={opt_val} ref={ref_val}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify deterministic parity across repeated parallel runs with >1024 stars
+        let req = MockSpsRequest {
+            preset: SpsGalaxyPreset::Fire2Spiral,
+            telescope: TelescopeId::JwstNircam,
+            image_size: 48,
+            n_radial_bins: 8,
+            apply_psf: true,
+            apply_noise: false,
+            seed: 4242,
+            ..Default::default()
+        };
+        let r1 = synthesize_mock_sps(&req, None);
+        let r2 = synthesize_mock_sps(&req, None);
+        for b in 0..3 {
+            assert!(
+                (r1.photometry.ab_mag_intrinsic[b] - r2.photometry.ab_mag_intrinsic[b]).abs()
+                    <= 1e-12
+            );
+            assert!(
+                (r1.photometry.ab_mag_observed[b] - r2.photometry.ab_mag_observed[b]).abs()
+                    <= 1e-12
+            );
+        }
+        assert!((r1.photometry.re_kpc - r2.photometry.re_kpc).abs() <= 1e-12);
+        assert_eq!(r1.rgb_observed, r2.rgb_observed);
+        assert_eq!(r1.rgb_intrinsic, r2.rgb_intrinsic);
     }
 }

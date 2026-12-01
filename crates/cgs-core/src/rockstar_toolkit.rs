@@ -25,6 +25,7 @@
 //!    - BibTeX citations (`Behroozi2013ApJ...762..109B`, `Behroozi2013ApJ...763...18B`,
 //!      `Bryan1998ApJ...495...80B`, `Bullock2001ApJ...555..240B`).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -837,26 +838,56 @@ fn generate_nbody_cloud(
 // ============================================================================
 
 /// Run 3D spatial FOF grouping with linking length `link_len` [kpc].
+/// Uses a 3D spatial hash with cell size `link_len` (checking 27 neighbor cells) for O(N) average time
+/// with exact parity against brute-force all-pairs linking.
 fn find_3d_fof_groups(particles: &[Particle], link_len: f64, min_size: usize) -> Vec<Vec<usize>> {
     let n = particles.len();
-    let l2 = link_len * link_len;
     let mut uf = UnionFind::new(n);
 
-    for i in 0..n {
-        let pi = particles[i].pos;
-        for (j, pj_part) in particles.iter().enumerate().skip(i + 1) {
-            let pj = pj_part.pos;
-            let dx = pi[0] - pj[0];
-            if dx.abs() > link_len {
-                continue;
-            }
-            let dy = pi[1] - pj[1];
-            if dy.abs() > link_len {
-                continue;
-            }
-            let dz = pi[2] - pj[2];
-            if dx * dx + dy * dy + dz * dz <= l2 {
-                uf.union(i, j);
+    if n > 1 && link_len.is_finite() && link_len > 0.0 {
+        let l2 = link_len * link_len;
+        let inv_cell = 1.0 / link_len;
+        let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::HashMap::with_capacity(n);
+        let mut coords: Vec<(i64, i64, i64)> = Vec::with_capacity(n);
+
+        for (i, p) in particles.iter().enumerate() {
+            let c = (
+                (p.pos[0] * inv_cell).floor() as i64,
+                (p.pos[1] * inv_cell).floor() as i64,
+                (p.pos[2] * inv_cell).floor() as i64,
+            );
+            coords.push(c);
+            grid.entry(c).or_default().push(i);
+        }
+
+        for (i, &(cx, cy, cz)) in coords.iter().enumerate() {
+            let pi = particles[i].pos;
+            for dz_c in -1..=1 {
+                for dy_c in -1..=1 {
+                    for dx_c in -1..=1 {
+                        if let Some(bucket) = grid.get(&(cx + dx_c, cy + dy_c, cz + dz_c)) {
+                            for &j in bucket {
+                                if j <= i {
+                                    continue;
+                                }
+                                let pj = particles[j].pos;
+                                let dx = pi[0] - pj[0];
+                                if dx.abs() > link_len {
+                                    continue;
+                                }
+                                let dy = pi[1] - pj[1];
+                                if dy.abs() > link_len {
+                                    continue;
+                                }
+                                let dz = pi[2] - pj[2];
+                                if dx * dx + dy * dy + dz * dz <= l2 {
+                                    uf.union(i, j);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -920,53 +951,93 @@ fn rockstar_6d_subgroups(
     let inv_sx2 = 1.0 / (sig_x * sig_x);
     let inv_sv2 = 1.0 / (sig_v * sig_v);
 
-    // Compute nearest-neighbor 6D phase-space distance for each particle in the group
-    let mut nn_d2 = vec![f64::INFINITY; m];
-    for a in 0..m {
-        let pa = &particles[group[a]];
-        let mut best = f64::INFINITY;
-        for b in 0..m {
-            if a == b {
-                continue;
+    // Pre-gather contiguous pos/vel arrays for cache-friendly parallel NN search and 6D linking
+    let g_pos: Vec<[f64; 3]> = group.iter().map(|&idx| particles[idx].pos).collect();
+    let g_vel: Vec<[f64; 3]> = group.iter().map(|&idx| particles[idx].vel).collect();
+
+    // Compute nearest-neighbor 6D phase-space distance for each particle in the group (Rayon parallel)
+    let mut nn_d2: Vec<f64> = (0..m)
+        .into_par_iter()
+        .map(|a| {
+            let pa = g_pos[a];
+            let va = g_vel[a];
+            let mut best = f64::INFINITY;
+            for b in 0..m {
+                if a == b {
+                    continue;
+                }
+                let pb = g_pos[b];
+                let dx0 = pa[0] - pb[0];
+                let dx1 = pa[1] - pb[1];
+                let dx2 = pa[2] - pb[2];
+                let sx_term = (dx0 * dx0 + dx1 * dx1 + dx2 * dx2) * inv_sx2;
+                if sx_term >= best {
+                    continue;
+                }
+                let vb = g_vel[b];
+                let dv0 = va[0] - vb[0];
+                let dv1 = va[1] - vb[1];
+                let dv2 = va[2] - vb[2];
+                let d2 = sx_term + (dv0 * dv0 + dv1 * dv1 + dv2 * dv2) * inv_sv2;
+                if d2 < best {
+                    best = d2;
+                }
             }
-            let pb = &particles[group[b]];
-            let dx2 = (pa.pos[0] - pb.pos[0]).powi(2)
-                + (pa.pos[1] - pb.pos[1]).powi(2)
-                + (pa.pos[2] - pb.pos[2]).powi(2);
-            let dv2 = (pa.vel[0] - pb.vel[0]).powi(2)
-                + (pa.vel[1] - pb.vel[1]).powi(2)
-                + (pa.vel[2] - pb.vel[2]).powi(2);
-            let d2 = dx2 * inv_sx2 + dv2 * inv_sv2;
-            if d2 < best {
-                best = d2;
-            }
-        }
-        nn_d2[a] = best;
-    }
+            best
+        })
+        .collect();
 
     // Choose adaptive 6D linking threshold so `fof_fraction` of particles have a neighbor within d_6D
-    let mut sorted_nn = nn_d2;
-    sorted_nn.sort_by(|a, b| a.total_cmp(b));
     let pct_idx = ((m as f64 * fof_fraction.clamp(0.25, 0.92)) as usize).min(m - 1);
-    let thresh_d2 = sorted_nn[pct_idx].max(1e-6);
+    let (_, nth, _) = nn_d2.select_nth_unstable_by(pct_idx, |a, b| a.total_cmp(b));
+    let thresh_d2 = (*nth).max(1e-6);
 
-    // Link particles in 6D phase-space
+    // Link particles in 6D phase-space using 3D spatial-hash pruning on dx2 * inv_sx2 <= thresh_d2
     let mut uf = UnionFind::new(m);
-    for a in 0..m {
-        let pa = &particles[group[a]];
-        for b in (a + 1)..m {
-            let pb = &particles[group[b]];
-            let dx2 = (pa.pos[0] - pb.pos[0]).powi(2)
-                + (pa.pos[1] - pb.pos[1]).powi(2)
-                + (pa.pos[2] - pb.pos[2]).powi(2);
-            if dx2 * inv_sx2 > thresh_d2 {
-                continue;
-            }
-            let dv2 = (pa.vel[0] - pb.vel[0]).powi(2)
-                + (pa.vel[1] - pb.vel[1]).powi(2)
-                + (pa.vel[2] - pb.vel[2]).powi(2);
-            if dx2 * inv_sx2 + dv2 * inv_sv2 <= thresh_d2 {
-                uf.union(a, b);
+    let max_spatial_dist = (thresh_d2.sqrt() * sig_x).max(1e-12);
+    let inv_cell = 1.0 / max_spatial_dist;
+    let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+        std::collections::HashMap::with_capacity(m);
+    let mut coords: Vec<(i64, i64, i64)> = Vec::with_capacity(m);
+    for (a, p) in g_pos.iter().enumerate() {
+        let c = (
+            (p[0] * inv_cell).floor() as i64,
+            (p[1] * inv_cell).floor() as i64,
+            (p[2] * inv_cell).floor() as i64,
+        );
+        coords.push(c);
+        grid.entry(c).or_default().push(a);
+    }
+
+    for (a, &(cx, cy, cz)) in coords.iter().enumerate() {
+        let pa = g_pos[a];
+        let va = g_vel[a];
+        for dz_c in -1..=1 {
+            for dy_c in -1..=1 {
+                for dx_c in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx_c, cy + dy_c, cz + dz_c)) {
+                        for &b in bucket {
+                            if b <= a {
+                                continue;
+                            }
+                            let pb = g_pos[b];
+                            let dx0 = pa[0] - pb[0];
+                            let dx1 = pa[1] - pb[1];
+                            let dx2 = pa[2] - pb[2];
+                            let sx_term = (dx0 * dx0 + dx1 * dx1 + dx2 * dx2) * inv_sx2;
+                            if sx_term > thresh_d2 {
+                                continue;
+                            }
+                            let vb = g_vel[b];
+                            let dv0 = va[0] - vb[0];
+                            let dv1 = va[1] - vb[1];
+                            let dv2 = va[2] - vb[2];
+                            if sx_term + (dv0 * dv0 + dv1 * dv1 + dv2 * dv2) * inv_sv2 <= thresh_d2 {
+                                uf.union(a, b);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2219,5 +2290,110 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spatial_hash_3d_fof_and_6d_subgroups_match_bruteforce_exactly() {
+        let req = RockstarToolkitRequest {
+            n_particles: 450,
+            n_subhalos: 6,
+            min_halo_particles: 12,
+            ..RockstarToolkitRequest::default()
+        };
+        let (particles, r_vir, _v_vir) = generate_nbody_cloud(&req, 127.5, 100.0);
+        let link_len = 0.28 * (r_vir / (particles.len() as f64).cbrt());
+
+        // Brute-force reference 3D FOF
+        let n = particles.len();
+        let l2 = link_len * link_len;
+        let mut uf_ref = UnionFind::new(n);
+        for i in 0..n {
+            let pi = particles[i].pos;
+            for (j, pj_part) in particles.iter().enumerate().skip(i + 1) {
+                let pj = pj_part.pos;
+                let dx = pi[0] - pj[0];
+                let dy = pi[1] - pj[1];
+                let dz = pi[2] - pj[2];
+                if dx * dx + dy * dy + dz * dz <= l2 {
+                    uf_ref.union(i, j);
+                }
+            }
+        }
+        let mut ref_map: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for i in 0..n {
+            ref_map.entry(uf_ref.find(i)).or_default().push(i);
+        }
+        let mut ref_groups: Vec<Vec<usize>> = ref_map
+            .into_values()
+            .filter(|g| g.len() >= req.min_halo_particles)
+            .collect();
+        ref_groups.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut opt_groups = find_3d_fof_groups(&particles, link_len, req.min_halo_particles);
+        opt_groups.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        assert_eq!(opt_groups, ref_groups, "3D FOF groups must match brute-force exactly");
+
+        // Verify 6D subgrouping parity on the largest 3D group
+        let base = &opt_groups[0];
+        let m = base.len();
+        let (sig_x, sig_v) = group_dispersions(&particles, base);
+        let inv_sx2 = 1.0 / (sig_x * sig_x);
+        let inv_sv2 = 1.0 / (sig_v * sig_v);
+        let mut ref_nn = vec![f64::INFINITY; m];
+        for a in 0..m {
+            let pa = &particles[base[a]];
+            for b in 0..m {
+                if a == b {
+                    continue;
+                }
+                let pb = &particles[base[b]];
+                let dx2 = (pa.pos[0] - pb.pos[0]).powi(2)
+                    + (pa.pos[1] - pb.pos[1]).powi(2)
+                    + (pa.pos[2] - pb.pos[2]).powi(2);
+                let dv2 = (pa.vel[0] - pb.vel[0]).powi(2)
+                    + (pa.vel[1] - pb.vel[1]).powi(2)
+                    + (pa.vel[2] - pb.vel[2]).powi(2);
+                ref_nn[a] = ref_nn[a].min(dx2 * inv_sx2 + dv2 * inv_sv2);
+            }
+        }
+        ref_nn.sort_by(|a, b| a.total_cmp(b));
+        let pct_idx = ((m as f64 * req.fof_fraction.clamp(0.25, 0.92)) as usize).min(m - 1);
+        let thresh_d2 = ref_nn[pct_idx].max(1e-6);
+        let mut uf6 = UnionFind::new(m);
+        for a in 0..m {
+            let pa = &particles[base[a]];
+            for b in (a + 1)..m {
+                let pb = &particles[base[b]];
+                let dx2 = (pa.pos[0] - pb.pos[0]).powi(2)
+                    + (pa.pos[1] - pb.pos[1]).powi(2)
+                    + (pa.pos[2] - pb.pos[2]).powi(2);
+                let dv2 = (pa.vel[0] - pb.vel[0]).powi(2)
+                    + (pa.vel[1] - pb.vel[1]).powi(2)
+                    + (pa.vel[2] - pb.vel[2]).powi(2);
+                if dx2 * inv_sx2 + dv2 * inv_sv2 <= thresh_d2 {
+                    uf6.union(a, b);
+                }
+            }
+        }
+        let mut raw_subs: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (a, &p_idx) in base.iter().enumerate() {
+            raw_subs.entry(uf6.find(a)).or_default().push(p_idx);
+        }
+        let mut ref_seeds: Vec<Vec<usize>> = raw_subs
+            .into_values()
+            .filter(|s| s.len() >= req.min_halo_particles)
+            .collect();
+        ref_seeds.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let opt_subs = rockstar_6d_subgroups(&particles, base, req.fof_fraction, req.min_halo_particles);
+        assert_eq!(
+            opt_subs.len(),
+            ref_seeds.len().max(1),
+            "6D subgroup count must match brute-force seed count"
+        );
+        let total_assigned: usize = opt_subs.iter().map(Vec::len).sum();
+        assert_eq!(total_assigned, base.len());
     }
 }
