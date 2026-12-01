@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import { snrPerPixel } from '../lib/kinematics';
@@ -1963,14 +1964,10 @@ export class VoigtLabModal {
         ),
       ].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `voigt_fit_${(this.spectrum?.line_id ?? 'spectrum').toLowerCase()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const filename = `voigt_fit_${(this.spectrum?.line_id ?? 'spectrum').toLowerCase()}.csv`;
+    triggerBlobDownload(blob, filename);
     uisfx.play('select');
-    this.opts.onNotify?.('Exported Voigt fit CSV', a.download);
+    this.opts.onNotify?.('Exported Voigt fit CSV', filename);
   }
 
   private velToX(v: number, g: CanvasGeometry): number {

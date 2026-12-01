@@ -2069,7 +2069,7 @@ export class Observatory2DInspector {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_${this.opts.scopeId}_regions.reg`;
+      a.download = `halosight_${this.opts.scopeId}_regions.reg`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -2777,7 +2777,7 @@ export class Observatory2DInspector {
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '')
         .slice(0, 28) || 'map';
-      const filename = `cgs_${slug}_2d.fits`;
+      const filename = `halosight_${slug}_2d.fits`;
       const url = URL.createObjectURL(new Blob([blob], { type: 'application/fits' }));
       const a = document.createElement('a');
       a.href = url;

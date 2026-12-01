@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -522,12 +523,7 @@ export class CamelsSuiteModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const payload = (await resp.json()) as { filename: string; content: string };
       const blob = new Blob([payload.content], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = payload.filename;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, payload.filename);
       this.opts.onNotify?.('Exported CAMELS table', payload.filename);
     } catch (err) {
       this.opts.onNotify?.('CAMELS export failed', String(err));

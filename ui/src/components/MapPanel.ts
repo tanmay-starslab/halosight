@@ -413,7 +413,7 @@ export class MapPanel {
       const url = URL.createObjectURL(await res.blob());
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_map_${this.state.field}_${this.state.method}.fits`;
+      a.download = `halosight_map_${this.state.field}_${this.state.method}.fits`;
       document.body.appendChild(a);
       a.click();
       a.remove();

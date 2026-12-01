@@ -1027,7 +1027,7 @@ export class LensingPhaseSpaceModal {
         ?.addEventListener('click', () => {
           if (!this.lensingData) return;
           downloadTextFile(
-            `cgs_lensing_${this.lensingData.preset}_deltasigma.csv`,
+            `halosight_lensing_${this.lensingData.preset}_deltasigma.csv`,
             this.lensingData.csv,
             'text/csv;charset=utf-8',
           );
@@ -1091,7 +1091,7 @@ export class LensingPhaseSpaceModal {
       this.subbarEl.querySelector('[data-export="ps-csv"]')?.addEventListener('click', () => {
         if (!this.phaseData) return;
         downloadTextFile(
-          `cgs_phase_space_${this.phaseData.preset}_rhee17.csv`,
+          `halosight_phase_space_${this.phaseData.preset}_rhee17.csv`,
           this.phaseData.csv,
           'text/csv;charset=utf-8',
         );
@@ -1172,7 +1172,7 @@ export class LensingPhaseSpaceModal {
         throw new Error(`HTTP ${resp.status}`);
       }
       const blob = await resp.blob();
-      const fname = `cgs_lensing_${this.lensingData.preset}_${this.mapLayer}.fits`;
+      const fname = `halosight_lensing_${this.lensingData.preset}_${this.mapLayer}.fits`;
       downloadBlobFile(fname, blob);
       this.opts.onNotify?.('Downloaded 2D FITS/WCS Map', fname);
     } catch (e) {

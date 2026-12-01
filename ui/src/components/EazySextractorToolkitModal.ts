@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -1139,12 +1140,7 @@ export class EazySextractorToolkitModal {
     const dlBtn = this.bodyEl.querySelector('#ezs-dl-btn') as HTMLButtonElement;
     dlBtn.addEventListener('click', () => {
       const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = activeMeta.filename;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, activeMeta.filename);
       this.onNotify?.(`Downloaded ${activeMeta.filename}`);
     });
   }

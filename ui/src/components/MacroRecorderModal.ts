@@ -869,7 +869,7 @@ export class MacroRecorderModal {
   private batchFormat: 'python' | 'ipynb' = 'python';
   private batchSweepParam = 'subhalo_id';
   private batchTargetsRaw = '472, 1280, 488530, 512041';
-  private batchOutputCsv = 'cgs_batch_summary.csv';
+  private batchOutputCsv = 'halosight_batch_summary.csv';
 
   private compiledPython: CompiledPythonResponse | null = null;
   private compiledNotebook: CompiledNotebookResponse | null = null;
@@ -1396,7 +1396,7 @@ export class MacroRecorderModal {
             pipeline: payload,
             sweep_param: this.batchSweepParam,
             targets: safeTargets,
-            output_csv: this.batchOutputCsv || 'cgs_batch_summary.csv',
+            output_csv: this.batchOutputCsv || 'halosight_batch_summary.csv',
           }),
         }),
       ]);
@@ -1543,7 +1543,7 @@ export class MacroRecorderModal {
       const applyBatch = () => {
         if (paramSel) this.batchSweepParam = paramSel.value;
         if (targetsInp) this.batchTargetsRaw = targetsInp.value;
-        if (csvInp) this.batchOutputCsv = csvInp.value.trim() || 'cgs_batch_summary.csv';
+        if (csvInp) this.batchOutputCsv = csvInp.value.trim() || 'halosight_batch_summary.csv';
         void this.refreshCompilation();
       };
 

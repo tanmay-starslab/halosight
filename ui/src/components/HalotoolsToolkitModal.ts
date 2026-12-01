@@ -1,4 +1,6 @@
 import { API_BASE } from '../api/client';
+import { downloadTextFile } from '../lib/exportUtils';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -1296,24 +1298,17 @@ export class HalotoolsToolkitModal {
   }
 
   private copyText(text: string, label: string): void {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (ok) {
         this.opts.onNotify?.(`Copied ${label}`);
-      });
-    }
+      } else {
+        this.opts.onNotify?.(`Clipboard unavailable — unable to copy ${label}`);
+      }
+    });
   }
 
   private downloadText(content: string, filename: string, mime: string): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    downloadTextFile(content, filename, mime);
     this.opts.onNotify?.(`Downloaded ${filename}`);
   }
 }

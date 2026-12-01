@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { escapeHtml } from '../utils/mathFormat';
@@ -672,12 +673,7 @@ export class EmceeDynestyToolkitModal {
     this.dialog.querySelector('[data-action="download-script"]')?.addEventListener('click', () => {
       if (!this.lastResponse) return;
       const blob = new Blob([this.lastResponse.python_script], { type: 'text/x-python' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'run_emcee_dynesty.py';
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, 'run_emcee_dynesty.py');
     });
 
     this.dialog.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {

@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -723,12 +724,7 @@ export class OutflowsLabModal {
     this.el.querySelector('[data-of-csv]')?.addEventListener('click', () => {
       if (!this.data?.csv) return;
       const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `cgs_outflows_${this.source}_${this.dtbIon.toLowerCase()}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `halosight_outflows_${this.source}_${this.dtbIon.toLowerCase()}.csv`);
       uisfx.play('select');
       this.opts.onNotify?.('Exported Outflows CSV', `${this.data.source_label}`);
     });

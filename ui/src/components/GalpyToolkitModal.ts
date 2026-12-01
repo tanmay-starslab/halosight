@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -1361,14 +1362,7 @@ export class GalpyToolkitModal {
   private downloadPythonScript(): void {
     if (!this.result) return;
     const blob = new Blob([this.result.run_galpy_gala_py], { type: 'text/x-python' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'run_galpy_gala.py';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, 'run_galpy_gala.py');
     this.opts.onNotify?.('Exported run_galpy_gala.py', 'Reproducible gala + galpy script saved');
   }
 

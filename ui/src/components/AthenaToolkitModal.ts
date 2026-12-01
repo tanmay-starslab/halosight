@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
@@ -739,12 +740,7 @@ export class AthenaToolkitModal {
         const text = kind === 'athinput' ? this.result.athinput : this.result.pluto_ini;
         const filename = kind === 'athinput' ? `athinput.${this.config.preset}` : 'pluto.ini';
         const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-        const href = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = href;
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(href);
+        triggerBlobDownload(blob, filename);
       }
     });
 

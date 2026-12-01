@@ -2069,7 +2069,7 @@ export class MergerHistoryModal {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cgs_history_${h.meta.sim_name.toLowerCase()}_sub${h.meta.subhalo_id}.csv`;
+    a.download = `halosight_history_${h.meta.sim_name.toLowerCase()}_sub${h.meta.subhalo_id}.csv`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -2119,7 +2119,7 @@ export class MergerHistoryModal {
 
     const a = document.createElement('a');
     a.href = canvas.toDataURL('image/png');
-    a.download = `cgs_merger_tree_${h.meta.sim_name.toLowerCase()}_sub${h.meta.subhalo_id}.png`;
+    a.download = `halosight_merger_tree_${h.meta.sim_name.toLowerCase()}_sub${h.meta.subhalo_id}.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();

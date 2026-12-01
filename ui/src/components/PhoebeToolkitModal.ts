@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { escapeHtml } from '../utils/mathFormat';
 
@@ -727,12 +728,7 @@ export class PhoebeToolkitModal {
     this.overlay.querySelector('#phoebe-download-script')?.addEventListener('click', () => {
       if (!this.lastResult) return;
       const blob = new Blob([this.lastResult.run_phoebe_py], { type: 'text/x-python' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'run_phoebe.py';
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, 'run_phoebe.py');
     });
 
     this.overlay.querySelector('#phoebe-copy-bibtex')?.addEventListener('click', () => {

@@ -1366,18 +1366,18 @@ export class FrbTomographyModal {
       const data = (await resp.json()) as FrbExportResponse;
       this.bibtexCache = data.bibtex;
       if (kind === 'csv') {
-        downloadTextFile('cgs_frb_tomography_catalog.csv', data.csv, 'text/csv;charset=utf-8');
+        downloadTextFile('halosight_frb_tomography_catalog.csv', data.csv, 'text/csv;charset=utf-8');
         this.opts.onNotify?.('Exported FRB catalog CSV', `${data.count} localized FRB sightlines`);
       } else if (kind === 'latex') {
-        downloadTextFile('cgs_frb_tomography_apj.tex', data.latex, 'application/x-tex;charset=utf-8');
+        downloadTextFile('halosight_frb_tomography_apj.tex', data.latex, 'application/x-tex;charset=utf-8');
         this.opts.onNotify?.('Exported ApJ LaTeX table', `${data.count} rows (deluxetable*)`);
       } else {
         if (navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(this.bibtexCache);
           this.opts.onNotify?.('Copied FRB BibTeX citations', 'Macquart+20, FLIMFLAM DR1, Connor+25');
         } else {
-          downloadTextFile('cgs_frb_tomography.bib', this.bibtexCache);
-          this.opts.onNotify?.('Downloaded FRB BibTeX file', 'cgs_frb_tomography.bib');
+          downloadTextFile('halosight_frb_tomography.bib', this.bibtexCache);
+          this.opts.onNotify?.('Downloaded FRB BibTeX file', 'halosight_frb_tomography.bib');
         }
       }
     } catch (err) {
