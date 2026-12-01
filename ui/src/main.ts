@@ -979,6 +979,7 @@ function bootstrap(): void {
   let openHabitabilityEbm = (): void => {};
   let openStellarEvo = (): void => {};
   let openStellarWind = (): void => {};
+  let openEazySextractor = (): void => {};
   let openCosmoEvolution = (): void => {};
   let openGalacticDynamics = (): void => {};
   let openOutflowsLab = (): void => {};
@@ -1635,6 +1636,12 @@ function bootstrap(): void {
     'stellarWind',
     () => import('./components/StellarWindModal'),
     (m) => new m.StellarWindModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const eazySextractorToolkitModal = createLazyModal(
+    'eazySextractorToolkit',
+    () => import('./components/EazySextractorToolkitModal'),
+    (m) => new m.EazySextractorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cosmoEvolutionModal = createLazyModal(
@@ -2547,6 +2554,14 @@ function bootstrap(): void {
       case 'tridentyt':
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
+        return true;
+      case 'eazy-sextractor':
+      case 'eazy':
+      case 'sextractor':
+      case 'eazy-sep':
+      case 'eazy-sextractor-toolkit':
+      case 'eazysextractor':
+        openEazySextractor();
         return true;
       case 'pyneb-toolkit':
       case 'pyneb':
@@ -3770,6 +3785,10 @@ function bootstrap(): void {
     void stellarWindModal.open();
   };
 
+  openEazySextractor = () => {
+    void eazySextractorToolkitModal.open();
+  };
+
   openCosmoEvolution = () => {
     void cosmoEvolutionModal.open();
   };
@@ -4706,6 +4725,7 @@ function bootstrap(): void {
     onOpenSkirtToolkit: () => openSkirtToolkit(),
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenStellarWind: () => openStellarWind(),
+    onOpenEazySextractor: () => openEazySextractor(),
     onOpenPynebToolkit: () => openPynebToolkit(),
     onOpenXrismSz: () => openXrismSz(),
     onOpenGwSmbh: () => openGwSmbh(),

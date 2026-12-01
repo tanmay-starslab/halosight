@@ -6201,6 +6201,87 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_axum_eazy_sextractor_toolkit_run() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-eazy-sep");
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "eazy": {
+                "preset": "jwst_highz_dropout",
+                "z_min": 0.0,
+                "z_max": 15.0,
+                "z_step": 0.05,
+                "sys_err": 0.03,
+                "apply_prior": false
+            },
+            "sextractor": {
+                "width": 96,
+                "height": 96,
+                "detect_thresh": 2.5,
+                "min_area": 5,
+                "back_size": 24,
+                "back_filtersize": 3,
+                "deblend_mincont": 0.005,
+                "sky_rms": 1.0,
+                "noise_seed": 42
+            }
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/eazy-sextractor/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        let z_peak = body["eazy"]["z_peak"].as_f64().unwrap();
+        let odds = body["eazy"]["odds"].as_f64().unwrap();
+        assert!(
+            (z_peak - 8.5).abs() / (1.0 + 8.5) < 0.04,
+            "expected z_peak near 8.5 (|dz|/(1+z) < 0.04), got {z_peak}"
+        );
+        assert!(odds > 0.5 && odds <= 1.0001, "unexpected odds {odds}");
+        assert!(body["eazy"]["pz_curve"].as_array().unwrap().len() >= 100);
+
+        let n_detected = body["sextractor"]["n_detected"].as_u64().unwrap();
+        assert!(n_detected >= 5, "expected >= 5 detected sources, got {n_detected}");
+        assert!(body["exports"]["zphot_param"].as_str().unwrap().contains("FILTERS_RES"));
+        assert!(body["exports"]["default_sex"].as_str().unwrap().contains("DETECT_THRESH"));
+        assert!(body["exports"]["run_sep_py"].as_str().unwrap().contains("sep.Background"));
+        assert!(body["exports"]["bibtex"].as_str().unwrap().contains("Brammer2008"));
+        assert_eq!(body["engine"]["active_engine"].as_str().unwrap(), "native_rust");
+        assert!(body["engine"]["probe"]["native_rust_ready"].as_bool().unwrap());
+
+        // Dual-Engine probe endpoint
+        let app2 = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-eazy-sep"));
+        let probe_resp = app2
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/eazy-sextractor/engines")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_resp.status(), StatusCode::OK);
+        let probe_bytes = probe_resp.into_body().collect().await.unwrap().to_bytes();
+        let probe_body: serde_json::Value = serde_json::from_slice(&probe_bytes).unwrap();
+        assert_eq!(probe_body["native_rust_ready"].as_bool(), Some(true));
+        assert!(probe_body["eazy_cli"]["name"].is_string());
+        assert!(probe_body["sextractor_cli"]["name"].is_string());
+        assert!(probe_body["sep_python"]["name"].is_string());
+    }
+
+    #[tokio::test]
     async fn test_bagpipes_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes");
         let app = build_router(state);

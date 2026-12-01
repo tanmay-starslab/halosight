@@ -79,7 +79,7 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all flagship toolkits and extended built-in toolkits with complete metadata and citations', () => {
-    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale', 'xspec', 'skirt'];
+    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'eazy-sextractor', 'pyneb', 'cigale', 'xspec', 'skirt'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
@@ -175,6 +175,10 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
     assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');
+    assert.equal(filterToolkitSpecs('kron photo-z').map((s) => s.id).join(','), 'eazy-sextractor');
+    assert.equal(normalizeToolkitId('eazy'), 'eazy-sextractor');
+    assert.equal(normalizeToolkitId('sextractor'), 'eazy-sextractor');
+    assert.equal(normalizeToolkitId('sep'), 'eazy-sextractor');
     assert.equal(filterToolkitSpecs('bagpipes carnall').map((s) => s.id).join(','), 'bagpipes');
     assert.equal(filterToolkitSpecs('xspec sherpa').map((s) => s.id).join(','), 'xspec');
     assert.equal(filterToolkitSpecs('pcigale radio').map((s) => s.id).join(','), 'cigale');

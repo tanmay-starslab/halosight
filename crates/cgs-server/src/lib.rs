@@ -1121,6 +1121,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
+        // EAZY Photo-z & SExtractor/SEP Source Extraction Studio
+        .route(
+            "/api/toolkits/eazy-sextractor/run",
+            post(eazy_sextractor_run_handler),
+        )
+        .route(
+            "/api/toolkits/eazy-sextractor/engines",
+            get(eazy_sextractor_engines_handler),
+        )
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
@@ -1296,6 +1305,45 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// Handler for `POST /api/toolkits/eazy-sextractor/run`.
+async fn eazy_sextractor_run_handler(
+    axum::Json(req): axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>,
+) -> Result<
+    axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorResponse>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let resp = tokio::task::spawn_blocking(move || {
+        cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit(&req)
+    })
+    .await
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("EAZY/SExtractor task failed: {e}") })),
+        )
+    })?;
+    Ok(axum::Json(resp))
+}
+
+/// Handler for `GET /api/toolkits/eazy-sextractor/engines`.
+async fn eazy_sextractor_engines_handler(
+) -> Result<
+    axum::Json<cgs_core::eazy_sextractor_toolkit::ExternalEngineProbe>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let probe = tokio::task::spawn_blocking(
+        cgs_core::eazy_sextractor_toolkit::detect_external_engines,
+    )
+    .await
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Engine probe failed: {e}") })),
+        )
+    })?;
+    Ok(axum::Json(probe))
 }
 
 /// POST `/api/toolkits/bagpipes/run` — Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio.

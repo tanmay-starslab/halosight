@@ -47,6 +47,7 @@ pub mod derived_cache;
 pub mod diagnostics;
 pub mod dm_halos;
 pub mod dust_pol;
+pub mod eazy_sextractor_toolkit;
 pub mod emissivity;
 pub mod environment;
 pub mod exoplanet_spec;

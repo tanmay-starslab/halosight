@@ -78,6 +78,7 @@ export type LabHubActionKey =
   | 'onOpenSkirtToolkit'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
+  | 'onOpenEazySextractor'
   | 'onOpenPynebToolkit'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
@@ -534,6 +535,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'shockwave',
     keywords: ['stellar wind', 'bubble', 'weaver', 'feedback', 'shock'],
+  },
+  {
+    id: 'eazy-sextractor',
+    actionKey: 'onOpenEazySextractor',
+    title: 'EAZY Photo-z & SExtractor/SEP',
+    description: 'Estimate NNLS p(z) posteriors and extract 2D Kron photometry.',
+    category: 'galaxy-ism',
+    icon: 'search',
+    keywords: ['eazy', 'photo-z', 'sextractor', 'sep', 'kron', 'deblend', 'photometry', 'catalog'],
   },
   {
     id: 'pyneb-toolkit',

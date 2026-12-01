@@ -32,6 +32,7 @@ export type FlagshipToolkitId =
   | 'galfit'
   | 'vpfit'
   | 'ppxf'
+  | 'eazy-sextractor'
   | 'pyneb'
   | 'cigale'
   | 'xspec'
@@ -217,6 +218,31 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['kinematics', 'losvd', 'dispersion', 'ifu', 'muse', 'stellar', 'emission'],
   },
   {
+    id: 'eazy-sextractor',
+    name: 'EAZY + SExtractor',
+    domain: 'sed-sps',
+    domainLabel: 'Photo-z & Source Extraction',
+    summary: 'NNLS photometric redshifts with IGM attenuation and 2D Kron aperture source extraction.',
+    citation: 'Brammer et al. (2008), ApJ, 686, 1503; Bertin & Arnouts (1996), A&AS, 117, 393',
+    bibtex: `@article{Brammer2008Eazy,
+  author  = {Brammer, Gabriel B. and van Dokkum, Pieter G. and Coppi, Paolo},
+  title   = {EAZY: A Fast, Public Photometric Redshift Code},
+  journal = {ApJ},
+  year    = {2008},
+  volume  = {686},
+  number  = {2},
+  pages   = {1503--1513},
+  doi     = {10.1086/591786}
+}`,
+    nativeEngineLabel: 'Instant Rust EAZY + SEP Engine',
+    externalCodeName: 'EAZY + SExtractor / SEP',
+    installCmd: 'pip install eazy sep',
+    canonicalDeckFilename: 'zphot.param',
+    supportsPopout: true,
+    deepLinkLabId: 'eazy-sextractor',
+    keywords: ['eazy', 'photo-z', 'sextractor', 'sep', 'kron', 'photometry', 'segmap', 'jwst'],
+  },
+  {
     id: 'pyneb',
     name: 'PyNeb',
     domain: 'photoionization',
@@ -359,6 +385,12 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  eazy: 'eazy-sextractor',
+  sextractor: 'eazy-sextractor',
+  sep: 'eazy-sextractor',
+  'eazy-sep': 'eazy-sextractor',
+  'eazy-sextractor-toolkit': 'eazy-sextractor',
+  eazysextractor: 'eazy-sextractor',
   'bagpipes-toolkit': 'bagpipes',
   'pyneb-toolkit': 'pyneb',
   pyneb_toolkit: 'pyneb',
@@ -586,6 +618,22 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'eazy-sextractor':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `FILTERS_RES          FILTER.RES.latest`,
+        `TEMPLATES_FILE       templates/tweak_fsps_QSF_12_v3.param`,
+        `CATALOG_FILE         photometry_${targetStem}.cat`,
+        `MAIN_OUTPUT_FILE     photz_${targetStem}`,
+        `SYS_ERR              0.0300`,
+        `APPLY_IGM            Y`,
+        `Z_MIN                0.000`,
+        `Z_MAX                15.000`,
+        `Z_STEP               0.0500`,
+        `# SExtractor / SEP source extraction input: ${fitsFile}`,
       ].join('\n');
 
     case 'bagpipes':
