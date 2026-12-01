@@ -35436,8 +35436,8 @@ html[data-font-scale='120'] {
   padding: 16px;
 }
 
-.modal-backdrop > [role='dialog']:not(.is-fullscreen):not(:fullscreen):not(.agent-ws-dialog),
-.modal-backdrop > [class$='-card']:not(.is-fullscreen):not(:fullscreen),
+.modal-backdrop > [role='dialog']:not(.is-fullscreen):not(:fullscreen):not(.agent-ws-dialog):not(.sim-modal-card),
+.modal-backdrop > [class$='-card']:not(.is-fullscreen):not(:fullscreen):not(.sim-modal-card),
 .modal-backdrop > .diskism-dialog,
 .modal-backdrop > .labs-hub-window,
 .arch-backdrop > .arch-card,
@@ -35447,6 +35447,15 @@ html[data-font-scale='120'] {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.modal-backdrop > .sim-modal-card {
+  max-height: calc(100vh - 32px) !important;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modal-backdrop > .agent-ws-dialog {
