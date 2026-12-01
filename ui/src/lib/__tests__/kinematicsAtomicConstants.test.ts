@@ -64,15 +64,15 @@ describe('Physical constants & atomic data alignment (Rust <-> TypeScript)', () 
     assert.equal(mwById.MW_SiII_1193?.fOsc, 0.575);
   });
 
-  it('aligns FALLBACK_SALSA_IONS O VIII to stronger Lya1 (OVIII_18b) and Morton (2003) C IV / Si IV', () => {
+  it('aligns FALLBACK_SALSA_IONS O VIII to stronger Lya1 (OVIII_18b) and preserves TEMET C IV / Si IV wavelengths', () => {
     const oviii = FALLBACK_SALSA_IONS.find((i) => i.key === 'OVIII');
     assert.equal(oviii?.primary_line, 'OVIII_18b');
     assert.equal(oviii?.primary_lambda_a, 18.9671);
 
     const civ = FALLBACK_SALSA_IONS.find((i) => i.key === 'CIV');
-    assert.equal(civ?.primary_lambda_a, 1548.204);
+    assert.equal(civ?.primary_lambda_a, 1548.195);
 
     const siiv = FALLBACK_SALSA_IONS.find((i) => i.key === 'SiIV');
-    assert.equal(siiv?.primary_lambda_a, 1393.7602);
+    assert.equal(siiv?.primary_lambda_a, 1393.755);
   });
 });

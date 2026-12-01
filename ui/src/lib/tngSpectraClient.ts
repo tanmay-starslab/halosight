@@ -495,7 +495,7 @@ export const FALLBACK_SALSA_IONS: SalsaIonSpec[] = [
   { key: 'CI', label: 'C I', primary_line: 'CI_1656', primary_lambda_a: 1656.9283, cgs_ion: null, band: 'UV' },
   { key: 'CII', label: 'C II', primary_line: 'CII_1334', primary_lambda_a: 1334.532, cgs_ion: 'CII', band: 'UV' },
   { key: 'CIII', label: 'C III', primary_line: 'CIII_977', primary_lambda_a: 977.0201, cgs_ion: 'CIII', band: 'UV' },
-  { key: 'CIV', label: 'C IV', primary_line: 'CIV_1548', primary_lambda_a: 1548.204, cgs_ion: 'CIV', band: 'UV' },
+  { key: 'CIV', label: 'C IV', primary_line: 'CIV_1548', primary_lambda_a: 1548.195, cgs_ion: 'CIV', band: 'UV' },
   { key: 'CaII', label: 'Ca II', primary_line: 'CaII_3934', primary_lambda_a: 3934.777, cgs_ion: null, band: 'Optical' },
   { key: 'FeI', label: 'Fe I', primary_line: 'FeI_2484', primary_lambda_a: 2484.0209, cgs_ion: null, band: 'UV' },
   { key: 'FeII', label: 'Fe II', primary_line: 'FeII_2600', primary_lambda_a: 2600.1729, cgs_ion: 'FeII', band: 'UV' },
@@ -512,7 +512,7 @@ export const FALLBACK_SALSA_IONS: SalsaIonSpec[] = [
   { key: 'OVIII', label: 'O VIII', primary_line: 'OVIII_18b', primary_lambda_a: 18.9671, cgs_ion: 'OVIII', band: 'X-ray' },
   { key: 'SiII', label: 'Si II', primary_line: 'SiII_1260', primary_lambda_a: 1260.4221, cgs_ion: 'SiII', band: 'UV' },
   { key: 'SiIII', label: 'Si III', primary_line: 'SiIII_1206', primary_lambda_a: 1206.5, cgs_ion: 'SiIII', band: 'UV' },
-  { key: 'SiIV', label: 'Si IV', primary_line: 'SiIV_1393', primary_lambda_a: 1393.7602, cgs_ion: 'SiIV', band: 'UV' },
+  { key: 'SiIV', label: 'Si IV', primary_line: 'SiIV_1393', primary_lambda_a: 1393.755, cgs_ion: 'SiIV', band: 'UV' },
 ];
 
 export const FALLBACK_SALSA_CONFIGS: SalsaSightlineConfigSpec[] = [
