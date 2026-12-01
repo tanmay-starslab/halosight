@@ -1219,7 +1219,7 @@ export class LenstronomyToolkitModal {
 
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillText(`Ray-Traced Lensed Sersic Image (FOV +/-${fov.toFixed(1)}")`, px, py - 10);
+    ctx.fillText(`Ray-Traced Lensed Sersic Image (FOV \u00b1${fov.toFixed(1)}")`, px, py - 10);
 
     ctx.fillStyle = muted;
     ctx.font = `11px ${UI_SANS}`;
@@ -1344,11 +1344,11 @@ export class LenstronomyToolkitModal {
 
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillText('Time-Delay Cosmography: Delta t vs H0', px, py - 10);
+    ctx.fillText('Time-Delay Cosmography: \u0394t vs H\u2080', px, py - 10);
 
     ctx.fillStyle = muted;
     ctx.font = `10px ${UI_SANS}`;
-    ctx.fillText('H0 [km/s/Mpc]', px + pw / 2 - 34, py + ph + 22);
+    ctx.fillText('H\u2080 [km s\u207b\u00b9 Mpc\u207b\u00b9]', px + pw / 2 - 34, py + ph + 22);
     ctx.fillText(`${maxDt.toFixed(0)} d`, x0 + 6, py + 10);
     ctx.fillText('0 d', x0 + 18, py + ph);
   }

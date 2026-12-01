@@ -1259,7 +1259,7 @@ export class GizmoFireToolkitModal {
       panelH,
       'Bursty Star Formation History (SFR10 vs SFR100)',
       'Lookback Time (Gyr)',
-      'log10 SFR',
+      'log\u2081\u2080 SFR',
     );
     const maxT = Math.max(...data.map((d) => d.lookback_gyr), 0.1);
     const logs = data.flatMap((d) => [
@@ -1296,9 +1296,9 @@ export class GizmoFireToolkitModal {
       y2,
       panelW,
       panelH,
-      'Feedback Loading Factors (eta_M, eta_E, eta_Z)',
+      'Feedback Loading Factors (\u03b7_M, \u03b7_E, \u03b7_Z)',
       'Lookback Time (Gyr)',
-      'log10 Loading',
+      'log\u2081\u2080 Loading',
     );
     const lVals = data.flatMap((d) => [
       Math.log10(Math.max(d.eta_m, 1e-3)),
@@ -1337,7 +1337,7 @@ export class GizmoFireToolkitModal {
       panelH,
       'Multiphase CGM Radial Outflow Velocity vs NFW Escape Velocity',
       'r / Rvir',
-      'Velocity (km/s)',
+      'Velocity (km s\u207b\u00b9)',
     );
     const maxV = Math.max(
       ...prof.flatMap((p) => [p.v_out_hot_kms, p.v_esc_kms]),
@@ -1389,8 +1389,8 @@ export class GizmoFireToolkitModal {
       panelW,
       panelH,
       'Kennicutt-Schmidt Feedback Equilibrium (FIRE-2 vs KS98)',
-      'log10 Sigma_gas',
-      'log10 Sigma_SFR',
+      'log\u2081\u2080 \u03a3_gas',
+      'log\u2081\u2080 \u03a3_SFR',
     );
 
     const minX = 0.0;

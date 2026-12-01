@@ -932,19 +932,19 @@ export class MesaToolkitModal {
     const { summary, markers, inlist_project, run_mesa_sh, bibtex } = this.result;
 
     if (this.kpiStripEl) {
-      const kpis: Array<{ label: string; value: string }> = [
-        { label: 'ZAMS Type', value: `${summary.spectral_type_zams} ([Fe/H] ${formatMesaFinite(summary.feh_dex, 2)})` },
-        { label: 'MS Lifetime', value: formatMesaLifetime(summary.ms_lifetime_myr) },
-        { label: 'Peak log L/L\u2609', value: formatMesaFinite(summary.peak_log_l, 2) },
-        { label: 'Final Mass', value: formatMesaFinite(summary.final_mass_msun, 2, ' M\u2609') },
-        { label: 'Max Conv Core', value: formatMesaFinite(summary.max_conv_core_frac * 100, 1, '%') },
-        { label: 'Peak log T_c', value: formatMesaFinite(summary.max_log_tc_k, 2, ' K') },
+      const kpis: Array<{ labelHtml: string; value: string }> = [
+        { labelHtml: 'ZAMS Type', value: `${summary.spectral_type_zams} ([Fe/H] ${formatMesaFinite(summary.feh_dex, 2)})` },
+        { labelHtml: 'MS Lifetime', value: formatMesaLifetime(summary.ms_lifetime_myr) },
+        { labelHtml: 'Peak log<sub>10</sub> L/L<sub>\u2609</sub>', value: formatMesaFinite(summary.peak_log_l, 2) },
+        { labelHtml: 'Final Mass', value: formatMesaFinite(summary.final_mass_msun, 2, ' M\u2609') },
+        { labelHtml: 'Max Conv Core', value: formatMesaFinite(summary.max_conv_core_frac * 100, 1, '%') },
+        { labelHtml: 'Peak log<sub>10</sub> T<sub>c</sub>', value: formatMesaFinite(summary.max_log_tc_k, 2, ' K') },
       ];
       this.kpiStripEl.innerHTML = kpis
         .map(
           (k) => `
           <div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.22));background:var(--surface-elevated,rgba(15,23,42,0.35));">
-            <div style="font-size:0.7rem;opacity:0.72;margin-bottom:2px;">${escapeHtml(k.label)}</div>
+            <div style="font-size:0.7rem;opacity:0.72;margin-bottom:2px;">${k.labelHtml}</div>
             <div style="font-size:0.86rem;font-weight:650;font-family:${UI_MONO};">${escapeHtml(k.value)}</div>
           </div>`,
         )
@@ -1132,11 +1132,11 @@ export class MesaToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Hertzsprung-Russell Diagram', pad.l + pw / 2, 18);
-    ctx.fillText('log10(Teff / K)  [hotter left]', pad.l + pw / 2, h - 8);
+    ctx.fillText('log\u2081\u2080(T_eff / K)  [hotter left]', pad.l + pw / 2, h - 8);
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log10(L / Lsun)', 0, 0);
+    ctx.fillText('log\u2081\u2080(L / L\u2609)', 0, 0);
     ctx.restore();
   }
 
@@ -1251,7 +1251,7 @@ export class MesaToolkitModal {
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('Mass Coordinate m (Msun)', 0, 0);
+    ctx.fillText('Mass Coordinate m (M\u2609)', 0, 0);
     ctx.restore();
   }
 
@@ -1347,11 +1347,11 @@ export class MesaToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Central Temperature vs Central Density Track', pad.l + pw / 2, 18);
-    ctx.fillText('log10(rhoc / [g cm-3])', pad.l + pw / 2, h - 8);
+    ctx.fillText('log\u2081\u2080(\u03c1_c / g cm\u207b\u00b3)', pad.l + pw / 2, h - 8);
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log10(Tc / K)', 0, 0);
+    ctx.fillText('log\u2081\u2080(T_c / K)', 0, 0);
     ctx.restore();
   }
 }

@@ -954,7 +954,7 @@ export class ArepoSublinkToolkitModal {
     ctx.fillText('AREPO Moving-Mesh Voronoi Distribution (Mass, Volume, Cell Radius)', pad.left, 16);
     ctx.fillStyle = muted;
     ctx.font = '10px Inter, system-ui, sans-serif';
-    ctx.fillText('log10(nH / cm⁻³)', pad.left + pw * 0.42, pad.top + ph + 30);
+    ctx.fillText('log\u2081\u2080(n_H / cm\u207b\u00b3)', pad.left + pw * 0.42, pad.top + ph + 30);
     ctx.fillStyle = '#38bdf8';
     ctx.fillText('Mass Fraction', pad.left + 8, pad.top + 14);
     ctx.fillStyle = '#a78bfa';
@@ -1026,13 +1026,13 @@ export class ArepoSublinkToolkitModal {
     ctx.font = '10px Inter, system-ui, sans-serif';
     ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
     ctx.fillStyle = '#f59e0b';
-    ctx.fillText('E_therm', pad.left + 8, pad.top + 14);
+    ctx.fillText('Thermal E', pad.left + 8, pad.top + 14);
     ctx.fillStyle = '#ef4444';
-    ctx.fillText('E_kin (Wind)', pad.left + 64, pad.top + 14);
+    ctx.fillText('Kinetic Wind E', pad.left + 72, pad.top + 14);
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('E_bind (dashed)', pad.left + 144, pad.top + 14);
+    ctx.fillText('Binding E (dashed)', pad.left + 162, pad.top + 14);
     ctx.fillStyle = '#22d3ee';
-    ctx.fillText('f_gas', pad.left + 240, pad.top + 14);
+    ctx.fillText('Gas Fraction', pad.left + 272, pad.top + 14);
   }
 
   private drawMergerPlot(
@@ -1108,11 +1108,11 @@ export class ArepoSublinkToolkitModal {
     ctx.font = '10px Inter, system-ui, sans-serif';
     ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
     ctx.fillStyle = '#64748b';
-    ctx.fillText('M200c', pad.left + 8, pad.top + 14);
+    ctx.fillText('M\u2082\u2080\u2080c', pad.left + 8, pad.top + 14);
     ctx.fillStyle = '#38bdf8';
     ctx.fillText('M* (MPB)', pad.left + 58, pad.top + 14);
     ctx.fillStyle = '#f472b6';
-    ctx.fillText('f_exsitu (0 to 1)', pad.left + 124, pad.top + 14);
+    ctx.fillText('Ex-situ Fraction (0 to 1)', pad.left + 124, pad.top + 14);
   }
 
   private downloadTextFile(filename: string, content: string | undefined): void {
