@@ -1387,8 +1387,11 @@ export class LssBaoModal {
               residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
             }
           }
+          const zAttr =
+            typeof pt.z_eff === 'number' && Number.isFinite(pt.z_eff) ? ` data-desi-z="${pt.z_eff.toFixed(3)}"` : '';
+          const rowCls = `${zAttr ? 'lss-row-click ' : ''}${near ? 'lss-row-highlight' : ''}`.trim();
           return `
-          <tr class="lss-row-click ${near ? 'lss-row-highlight' : ''}" data-desi-z="${safeFixed(pt.z_eff, 3, '')}">
+          <tr class="${rowCls}"${zAttr}>
             <td><strong>${escapeHtml(pt.tracer)}</strong></td>
             <td class="mono">${safeFixed(pt.z_eff, 3)}</td>
             <td class="mono">${fmtBaoVal(pt.dm_over_rd, pt.dm_over_rd_err)}</td>
@@ -1404,7 +1407,9 @@ export class LssBaoModal {
 
       this.desiTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-desi-z]').forEach((row) => {
         row.addEventListener('click', () => {
-          const zNext = Number(row.dataset.desiZ);
+          const rawZ = row.dataset.desiZ?.trim();
+          if (!rawZ) return;
+          const zNext = Number(rawZ);
           if (Number.isFinite(zNext)) {
             this.z = zNext;
             this.syncControlsFromState();
