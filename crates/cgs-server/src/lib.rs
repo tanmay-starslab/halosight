@@ -49,6 +49,7 @@ pub mod pdr_astrochem_api;
 pub mod perf_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1044,6 +1045,36 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/bagpipes/status",
             get(bagpipes_status_handler),
         )
+        // PyNeb Nebular Diagnostics & Ionic Abundance Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/pyneb/status",
+            get(pyneb_toolkit_api::pyneb_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/pyneb/run",
+            post(pyneb_toolkit_api::pyneb_toolkit_run_handler),
+        )
+        // Scientific Toolkits
+        .route("/api/toolkits/ppxf/run", post(ppxf_toolkit_run_handler))
+        .route(
+            "/api/toolkits/ppxf/status",
+            get(ppxf_toolkit_status_handler),
+        )
+        // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
+        .route("/api/toolkits/prospector/run", post(prospector_run_handler))
+        .route(
+            "/api/toolkits/prospector/bridge",
+            get(prospector_bridge_handler),
+        )
+        // SKIRT / RADMC-3D 3D Dust Radiative Transfer Studio
+        .route("/api/toolkits/skirt/run", post(skirt_toolkit_run_handler))
+        .route(
+            "/api/toolkits/skirt/engines",
+            get(skirt_toolkit_engines_handler),
+        )
+        // VPFIT / VoigtFit Multi-Component Absorber Studio
+        .route("/api/toolkits/vpfit/run", post(vpfit_toolkit_run_handler))
+        .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
         // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
         .route(
             "/api/toolkits/trident-yt/status",
@@ -1084,6 +1115,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
+        // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
+        .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
+        .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // XSPEC / Sherpa X-Ray Spectral Fitting Studio (Dual-Engine)
+        .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
+        .route("/api/toolkits/xspec/status", get(xspec_toolkit_status_handler))
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
@@ -1194,6 +1231,43 @@ async fn auth_token_middleware(
         .into_response()
 }
 
+/// `GET /api/toolkits/ppxf/status` — Dual-Engine bridge status reporting the native Rust
+/// VarPro-LM engine and whether the optional local Python `ppxf` package is installed.
+pub async fn ppxf_toolkit_status_handler() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(cgs_core::ppxf_toolkit::detect_external_ppxf).await {
+        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("pPXF status probe failed: {join_err}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/toolkits/ppxf/run` — Run pPXF full-spectrum stellar kinematics & gas fitting
+/// (Cappellari 2017, 2023) on a preset or custom galaxy spectrum.
+pub async fn ppxf_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::ppxf_toolkit::PpxfFitRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || cgs_core::ppxf_toolkit::run_ppxf_fit(&req)).await {
+        Ok(Ok(result)) => (axum::http::StatusCode::OK, axum::Json(result)).into_response(),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("pPXF task failed: {join_err}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
 /// WebSocket telemetry, updater check, loopback/Tauri CORS pinning (plus optional
 /// `CGS_CORS_ORIGINS` env overrides), and static `ui/dist` frontend serving.
@@ -1242,6 +1316,245 @@ async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus>
     axum::Json(status)
 }
 
+/// Run the Prospector Dual-Engine SED Studio (Johnson et al. 2021).
+///
+/// Accepts a JSON payload matching [`cgs_core::ProspectorRunRequest`]. If `preset` is
+/// supplied, preset defaults are seeded first and any explicitly supplied JSON keys override them.
+async fn prospector_run_handler(
+    axum::Json(raw_payload): axum::Json<serde_json::Value>,
+) -> Result<
+    axum::Json<cgs_core::ProspectorRunResponse>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+        serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
+            .unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::to_value(cgs_core::ProspectorRunRequest::default())
+            .unwrap_or_else(|_| serde_json::json!({}))
+    };
+
+    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+        for (k, v) in override_map {
+            if !v.is_null() {
+                base_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    let req: cgs_core::ProspectorRunRequest = serde_json::from_value(base).map_err(|err| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": format!("Invalid Prospector request: {err}") })),
+        )
+    })?;
+
+    let resp = tokio::task::spawn_blocking(move || cgs_core::run_prospector_studio(&req))
+        .await
+        .map_err(|err| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("Prospector task failed: {err}") })),
+            )
+        })?;
+
+    Ok(axum::Json(resp))
+}
+
+/// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.
+async fn prospector_bridge_handler() -> Result<
+    axum::Json<cgs_core::ProspectorBridgeStatus>,
+    (axum::http::StatusCode, axum::Json<serde_json::Value>),
+> {
+    let status = tokio::task::spawn_blocking(cgs_core::detect_prospector_bridge)
+        .await
+        .map_err(|err| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
+            )
+        })?;
+    Ok(axum::Json(status))
+}
+
+async fn xspec_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::xspec_toolkit::XspecToolkitRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req)).await
+    {
+        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("XSPEC worker failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn xspec_toolkit_status_handler() -> axum::Json<cgs_core::xspec_toolkit::XspecBridgeStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::xspec_toolkit::detect_external_xspec_bridge)
+        .await
+        .unwrap_or_else(|_| cgs_core::xspec_toolkit::XspecBridgeStatus {
+            native_engine: "cgs-core::xspec_toolkit".to_string(),
+            native_available: true,
+            xspec_available: false,
+            sherpa_available: false,
+            sherpa_version: None,
+            active_mode: "native_rust".to_string(),
+            export_formats: vec![
+                "xspec_fit.xcm".to_string(),
+                "run_sherpa.py".to_string(),
+                "xspec_sherpa_refs.bib".to_string(),
+            ],
+        });
+    axum::Json(status)
+}
+
+const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+> = std::sync::OnceLock::new();
+
+async fn vpfit_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::VpfitRequest>,
+) -> impl axum::response::IntoResponse {
+    match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req)).await {
+        Ok(Ok(res)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": "VPFIT evaluation task failed" })),
+        ),
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Probe `PATH` for a matching executable and return only its command basename
+/// (never exposing raw host filesystem paths over the HTTP API).
+fn find_executable_in_path(names: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some((*name).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: false,
+            executable_path: None,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode: "native_rust".to_string(),
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
+    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+
+    let vpfit_available = vpfit_cmd.is_some();
+    let voigtfit_available = voigtfit_cmd.is_some();
+    let recommended_mode = if vpfit_available || voigtfit_available {
+        "dual_engine_bridge"
+    } else {
+        "native_rust"
+    }
+    .to_string();
+
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: vpfit_available,
+            executable_path: vpfit_cmd,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: voigtfit_available,
+            executable_path: voigtfit_cmd,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode,
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+    let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+            return (axum::http::StatusCode::OK, axum::Json(status.clone()));
+        }
+    }
+    let status = match tokio::time::timeout(
+        VPFIT_BRIDGE_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+    )
+    .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_vpfit_bridge_status(),
+    };
+    *guard = Some((std::time::Instant::now(), status.clone()));
+    (axum::http::StatusCode::OK, axum::Json(status))
+}
+
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
 async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
@@ -1255,6 +1568,291 @@ async fn cloudy_toolkit_status_handler(
     axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
 }
 
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct CigaleToolkitApiRequest {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub log10_mstar_msun: Option<f64>,
+    #[serde(default)]
+    pub sfr_msun_yr: Option<f64>,
+    #[serde(default)]
+    pub age_gyr: Option<f64>,
+    #[serde(default)]
+    pub tau_main_gyr: Option<f64>,
+    #[serde(default)]
+    pub metallicity: Option<f64>,
+    #[serde(default)]
+    pub av_mag: Option<f64>,
+    #[serde(default)]
+    pub uv_bump_amplitude: Option<f64>,
+    #[serde(default)]
+    pub powerlaw_slope: Option<f64>,
+    #[serde(default)]
+    pub dust_model: Option<String>,
+    #[serde(default)]
+    pub q_pah: Option<f64>,
+    #[serde(default)]
+    pub u_min: Option<f64>,
+    #[serde(default)]
+    pub gamma_dust: Option<f64>,
+    #[serde(default)]
+    pub alpha_dale: Option<f64>,
+    #[serde(default)]
+    pub agn_model: Option<String>,
+    #[serde(default)]
+    pub frac_agn: Option<f64>,
+    #[serde(default)]
+    pub viewing_angle_deg: Option<f64>,
+    #[serde(default)]
+    pub tau_97: Option<f64>,
+    #[serde(default)]
+    pub q_ir: Option<f64>,
+    #[serde(default)]
+    pub alpha_sync: Option<f64>,
+    #[serde(default)]
+    pub r_agn_radio: Option<f64>,
+    #[serde(default)]
+    pub num_points: Option<usize>,
+}
+
+/// `POST /api/toolkits/cigale/run` — Run the CIGALE UV-to-Radio Energy-Balance SED engine.
+pub async fn cigale_toolkit_run_handler(
+    axum::Json(payload): axum::Json<CigaleToolkitApiRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use cgs_core::cigale_toolkit::{
+        run_cigale_sed, CigaleAgnModel, CigaleDustModel, CigalePreset,
+    };
+
+    let preset = match payload.preset.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match CigalePreset::from_name(raw) {
+            Some(p) => p,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Unsupported CIGALE preset '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        _ => CigalePreset::StarFormingSpiral,
+    };
+
+    let mut req = preset.default_request();
+    if let Some(raw) = payload.dust_model.as_deref().filter(|s| !s.trim().is_empty()) {
+        match CigaleDustModel::from_name(raw) {
+            Some(m) => req.dust_model = m,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Unsupported CIGALE dust_model '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if let Some(raw) = payload.agn_model.as_deref().filter(|s| !s.trim().is_empty()) {
+        match CigaleAgnModel::from_name(raw) {
+            Some(m) => req.agn_model = m,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Unsupported CIGALE agn_model '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Some(v) = payload.redshift.filter(|v| v.is_finite()) {
+        req.redshift = v;
+    }
+    if let Some(v) = payload.log10_mstar_msun.filter(|v| v.is_finite()) {
+        req.log10_mstar_msun = v;
+    }
+    if let Some(v) = payload.sfr_msun_yr.filter(|v| v.is_finite()) {
+        req.sfr_msun_yr = v;
+    }
+    if let Some(v) = payload.age_gyr.filter(|v| v.is_finite()) {
+        req.age_gyr = v;
+    }
+    if let Some(v) = payload.tau_main_gyr.filter(|v| v.is_finite()) {
+        req.tau_main_gyr = v;
+    }
+    if let Some(v) = payload.metallicity.filter(|v| v.is_finite()) {
+        req.metallicity = v;
+    }
+    if let Some(v) = payload.av_mag.filter(|v| v.is_finite()) {
+        req.av_mag = v;
+    }
+    if let Some(v) = payload.uv_bump_amplitude.filter(|v| v.is_finite()) {
+        req.uv_bump_amplitude = v;
+    }
+    if let Some(v) = payload.powerlaw_slope.filter(|v| v.is_finite()) {
+        req.powerlaw_slope = v;
+    }
+    if let Some(v) = payload.q_pah.filter(|v| v.is_finite()) {
+        req.q_pah = v;
+    }
+    if let Some(v) = payload.u_min.filter(|v| v.is_finite()) {
+        req.u_min = v;
+    }
+    if let Some(v) = payload.gamma_dust.filter(|v| v.is_finite()) {
+        req.gamma_dust = v;
+    }
+    if let Some(v) = payload.alpha_dale.filter(|v| v.is_finite()) {
+        req.alpha_dale = v;
+    }
+    if let Some(v) = payload.frac_agn.filter(|v| v.is_finite()) {
+        req.frac_agn = v;
+    }
+    if let Some(v) = payload.viewing_angle_deg.filter(|v| v.is_finite()) {
+        req.viewing_angle_deg = v;
+    }
+    if let Some(v) = payload.tau_97.filter(|v| v.is_finite()) {
+        req.tau_97 = v;
+    }
+    if let Some(v) = payload.q_ir.filter(|v| v.is_finite()) {
+        req.q_ir = v;
+    }
+    if let Some(v) = payload.alpha_sync.filter(|v| v.is_finite()) {
+        req.alpha_sync = v;
+    }
+    if let Some(v) = payload.r_agn_radio.filter(|v| v.is_finite()) {
+        req.r_agn_radio = v;
+    }
+    if let Some(n) = payload.num_points {
+        req.num_points = n;
+    }
+
+    let result = run_cigale_sed(&req);
+    (axum::http::StatusCode::OK, axum::Json(result)).into_response()
+}
+
+/// Dual-engine status payload for the CIGALE toolkit (native Rust + optional local `pcigale` CLI).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CigaleEngineStatus {
+    pub toolkit: String,
+    pub native_engine: String,
+    pub native_available: bool,
+    pub external_engine: String,
+    pub external_available: bool,
+    pub external_binary: Option<String>,
+    pub external_version: Option<String>,
+    pub export_format: String,
+    pub mode: String,
+}
+
+async fn detect_local_pcigale() -> CigaleEngineStatus {
+    let mut external_available = false;
+    let mut external_version: Option<String> = None;
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let mut checked = 0usize;
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("pcigale");
+            if !candidate.is_file() {
+                continue;
+            }
+            checked += 1;
+            if checked > 16 {
+                break;
+            }
+            let mut cmd = tokio::process::Command::new(&candidate);
+            cmd.arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            let probed = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                cmd.output(),
+            )
+            .await;
+
+            if let Ok(Ok(output)) = probed {
+                if output.status.success() {
+                    external_available = true;
+                    let combined = if !output.stdout.is_empty() {
+                        String::from_utf8_lossy(&output.stdout).into_owned()
+                    } else {
+                        String::from_utf8_lossy(&output.stderr).into_owned()
+                    };
+                    if let Some(line) = combined
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                    {
+                        let bounded: String = line.chars().take(120).collect();
+                        external_version = Some(bounded);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    CigaleEngineStatus {
+        toolkit: "cigale".to_string(),
+        native_engine: "cgs-core::cigale_toolkit".to_string(),
+        native_available: true,
+        external_engine: "pcigale".to_string(),
+        external_available,
+        // Never leak raw host filesystem paths in API responses.
+        external_binary: if external_available {
+            Some("pcigale".to_string())
+        } else {
+            None
+        },
+        external_version,
+        export_format: "pcigale.ini".to_string(),
+        mode: "dual_engine".to_string(),
+    }
+}
+
+/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (native Rust + optional local `pcigale`).
+pub async fn cigale_toolkit_status_handler() -> axum::Json<CigaleEngineStatus> {
+    static CACHED_STATUS: tokio::sync::OnceCell<CigaleEngineStatus> =
+        tokio::sync::OnceCell::const_new();
+    let status = CACHED_STATUS
+        .get_or_init(detect_local_pcigale)
+        .await
+        .clone();
+    axum::Json(status)
+}
+
+
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+/// `POST /api/toolkits/skirt/run` — Run SKIRT / RADMC-3D 3D Dust Radiative Transfer preview
+/// and generate `halosight.ski`, `radmc3d.inp`, `run_radmc3d.py`, and BibTeX exports.
+async fn skirt_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::skirt_toolkit::SkirtToolkitRequest>,
+) -> axum::Json<cgs_core::skirt_toolkit::SkirtToolkitResponse> {
+    let resp = tokio::task::spawn_blocking(move || cgs_core::skirt_toolkit::run_skirt_toolkit(&req))
+        .await
+        .expect("skirt toolkit worker panicked");
+    axum::Json(resp)
+}
+
+/// `GET /api/toolkits/skirt/engines` — Report Dual-Engine availability for native Rust preview
+/// and optional local `skirt` / `radmc3d` binaries on `PATH`.
+async fn skirt_toolkit_engines_handler(
+) -> axum::Json<cgs_core::skirt_toolkit::SkirtExternalEngineStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::skirt_toolkit::detect_local_rt_engines)
+        .await
+        .expect("skirt engine probe panicked");
+    axum::Json(status)
+}

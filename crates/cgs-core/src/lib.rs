@@ -33,6 +33,7 @@ pub mod blind_finder;
 pub mod camels_suite;
 pub mod catalog;
 pub mod chem_evo;
+pub mod cigale_toolkit;
 pub mod clipmap;
 pub mod cloudy_toolkit;
 pub mod cmb_spectra;
@@ -81,10 +82,13 @@ pub mod outflows;
 pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
+pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
 pub mod projections;
+pub mod prospector_toolkit;
 pub mod proto_disk;
+pub mod pyneb_toolkit;
 pub mod radio;
 pub mod raycast;
 pub mod regions;
@@ -93,6 +97,7 @@ pub mod roi;
 pub mod sed_fitter;
 pub mod selection;
 pub mod shocks;
+pub mod skirt_toolkit;
 pub mod snapshot;
 pub mod starforge_gmc;
 pub mod stellar_evo;
@@ -111,9 +116,11 @@ pub mod voigt;
 pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
+pub mod vpfit_toolkit;
 pub mod xray;
 pub mod xray_binary;
 pub mod xrism_sz;
+pub mod xspec_toolkit;
 
 pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
 pub use adaptive_svo::{
@@ -199,6 +206,11 @@ pub use chem_evo::{
     resolve_chem_params, AlphaKneeSummary, ChemBenchmarksBundle, ChemEvoPreset, ChemEvoRequest,
     ChemEvoResult, ChemEvoStep, ChemPresetInfo, JwstNoGalaxyPoint, MetalBudgetResult,
     Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
+};
+pub use cigale_toolkit::{
+    generate_pcigale_ini, luminosity_distance_mpc as cigale_luminosity_distance_mpc,
+    run_cigale_sed, CigaleAgnModel, CigaleBandFlux, CigaleDustModel, CigaleEnergySummary,
+    CigalePreset, CigaleRequest, CigaleResponse, CigaleSedPoint, CIGALE_BIBTEX,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use cmb_spectra::{
@@ -701,6 +713,14 @@ pub use reionization::{
     ReionizationResult, UvlfCurvePoint, UvlfModelKind, UvlfObsPoint, UvlfRedshiftSlice,
     XhiObsConstraint, PLANCK18_TAU_E, PLANCK18_TAU_E_ERR,
 };
+pub use prospector_toolkit::{
+    compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
+    prospector_age_of_universe_gyr, prospector_luminosity_distance_mpc, run_prospector_studio,
+    ObservedPhotometryPoint, ProspectorBridgeStatus, ProspectorDerivedProperties,
+    ProspectorPhotometryBand, ProspectorPosteriorParam, ProspectorRunRequest,
+    ProspectorRunResponse, ProspectorSedPoint, ProspectorSfhBin, ProspectorSfhModel,
+    PROSPECTOR_BIBTEX,
+};
 pub use proto_disk::{
     convolve_gaussian_2d, dust_radial_drift_ms, format_proto_disk_apj_latex,
     format_proto_disk_bibtex, format_proto_disk_csv, get_proto_disk_benchmarks,
@@ -902,6 +922,20 @@ pub use volume::{
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
+};
+pub use skirt_toolkit::{
+    builtin_skirt_presets, detect_local_rt_engines, run_skirt_toolkit, SkirtExternalEngineStatus,
+    SkirtInclinationPoint, SkirtPresetSpec, SkirtSedPoint, SkirtToolkitRequest,
+    SkirtToolkitResponse, SKIRT_RADMC3D_BIBTEX,
+};
+pub use vpfit_toolkit::{
+    builtin_vpfit_presets, evaluate_vpfit_studio, format_voigtfit_py, format_vpfit_f26,
+    lookup_vpfit_ion, recover_thermal_turbulent, supported_vpfit_ions, synthesize_ion_flux,
+    thermal_turbulent_b_kms, vpfit_bibtex, VpfitBridgeStatus, VpfitComponentInput,
+    VpfitExternalToolStatus, VpfitIonSpec, VpfitIonSpectrumResult, VpfitObservedIon,
+    VpfitPresetSpec, VpfitRequest, VpfitResolvedComponent, VpfitResult, VpfitTieGroup,
+    VpfitTransitionSpec, MAX_VPFIT_COMPONENTS, MAX_VPFIT_IONS, MAX_VPFIT_OBSERVED_PIXELS,
+    MAX_VPFIT_TIE_GROUPS,
 };
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
