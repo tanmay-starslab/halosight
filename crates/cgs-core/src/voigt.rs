@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 const KPC_TO_CM: f64 = 3.085677581491367e21;
 const C_KMS: f64 = 299_792.458;
 const K_B_ERG: f64 = 1.380649e-16;
-const AMU_G: f64 = 1.66053906660e-24;
+pub const AMU_G: f64 = 1.66053906660e-24;
 /// Classical absorption prefactor sqrt(pi) e^2 / (m_e c) [cm^2 s^-1]; the single definition
 /// shared by synthesis, fitting, kinematics and the line finder.
 pub const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_585_06;

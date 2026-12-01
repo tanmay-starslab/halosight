@@ -39,7 +39,7 @@ pub const KELVIN_PER_EV: f64 = 11_604.518_121_550_082;
 pub const DEFAULT_GAMMA: f64 = 5.0 / 3.0;
 pub const DEFAULT_XH: f64 = 0.76;
 pub const DEFAULT_MU_IONIZED: f64 = 4.0 / (3.0 + 5.0 * DEFAULT_XH);
-pub const DEFAULT_SOLAR_Z: f64 = 0.0127;
+pub const DEFAULT_SOLAR_Z: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 
 const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 const RAMSES_BIN_MAGIC: &[u8; 8] = b"CGSRAM01";

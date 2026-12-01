@@ -410,24 +410,10 @@ pub struct CigaleResponse {
     pub bibtex: String,
 }
 
-/// Flat Lambda-CDM luminosity distance in Mpc (H0 = 70, Om = 0.3, OL = 0.7).
+/// Flat Lambda-CDM luminosity distance in Mpc under canonical Planck 2018 cosmology
+/// (H0 = 67.4 km/s/Mpc, Om = 0.315, OL = 0.685).
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
-    let z = z.max(1.0e-5);
-    let h0 = 70.0;
-    let om = 0.3;
-    let ol = 0.7;
-    let c_kms = 299_792.458;
-    let steps = 256usize;
-    let dz = z / steps as f64;
-    let mut dc = 0.0;
-    for i in 0..steps {
-        let z0 = i as f64 * dz;
-        let z1 = (i + 1) as f64 * dz;
-        let e0 = (om * (1.0 + z0).powi(3) + ol).sqrt();
-        let e1 = (om * (1.0 + z1).powi(3) + ol).sqrt();
-        dc += 0.5 * (1.0 / e0 + 1.0 / e1) * dz;
-    }
-    (1.0 + z) * (c_kms / h0) * dc
+    crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
 /// Normalized Planck function B_nu(T) in arbitrary units (peak ~ 1) to avoid overflow/underflow.
