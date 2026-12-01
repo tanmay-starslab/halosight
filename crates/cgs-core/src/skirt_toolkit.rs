@@ -14,6 +14,7 @@
 //!   re-emission ($L_{\mathrm{IR}} = L_{\mathrm{abs}}$).
 //! - 2D mock optical continuum, ALMA sub-mm dust continuum, and line-of-sight $\tau_V$ maps.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -686,92 +687,135 @@ fn synthesize_2d_maps(
     let r_d_dust = 1.25 * r_d_kpc;
     let r_bulge = 0.22 * r_d_kpc;
 
-    let n_los = 28usize;
+    const N_LOS: usize = 28;
     let los_half = 3.2 * r_d_kpc;
-    let ds = (2.0 * los_half) / n_los as f64;
+    let ds = (2.0 * los_half) / N_LOS as f64;
 
     // Dust normalization so central face-on integral equals tau_v_face_on:
     // integral_{-inf}^{inf} exp(-|z|/z_d) dz = 2 z_d.
-    let kappa_rho_d0 = tau_v_face_on / (2.0 * z_d_kpc.max(0.05));
+    let z_d_eff = z_d_kpc.max(0.05);
+    let kappa_rho_d0 = tau_v_face_on / (2.0 * z_d_eff);
+    let kappa_rho_d0_ds = kappa_rho_d0 * ds;
+    let k_opt_eff = k_opt * (1.0 - 0.55 * albedo_opt);
+
+    let inv_r_d = 1.0 / r_d_kpc;
+    let inv_r_d_dust = 1.0 / r_d_dust;
+    let inv_z_d = 1.0 / z_d_eff;
+    let inv_2z_star = 1.0 / (2.0 * z_star_kpc.max(0.08));
+    let inv_r_bulge = 1.0 / r_bulge;
+    let inv_1p2_r_d = 1.0 / (1.2 * r_d_kpc);
+    let r_d_06 = 0.6 * r_d_kpc;
+    let r_d_05 = 0.5 * r_d_kpc;
+    let inv_b_ref = 1.0 / planck_nu_rel(alma_rest_um, t_dust_k).max(1e-30);
+    let inv_n = 1.0 / n as f64;
+
+    let mut los_sc = [(0.0_f64, 0.0_f64); N_LOS];
+    for (step, slot) in los_sc.iter_mut().enumerate() {
+        let s = los_half - (step as f64 + 0.5) * ds;
+        *slot = (s * sin_i, s * cos_i);
+    }
 
     let mut raw_opt = vec![0.0_f64; n * n];
     let mut raw_alma = vec![0.0_f64; n * n];
     let mut tau_v_map = vec![0.0_f64; n * n];
 
+    let row_stats: Vec<(f64, f64, f64)> = raw_opt
+        .par_chunks_mut(n)
+        .zip(raw_alma.par_chunks_mut(n))
+        .zip(tau_v_map.par_chunks_mut(n))
+        .enumerate()
+        .map(|(py, ((opt_row, alma_row), tau_row))| {
+            let y_sky = ((py as f64 + 0.5) * inv_n - 0.5) * fov_kpc;
+            let y_cos_i = y_sky * cos_i;
+            let y_sin_i = y_sky * sin_i;
+            let mut row_sum_opt = 0.0_f64;
+            let mut row_sum_alma = 0.0_f64;
+            let mut row_max_tau = 0.0_f64;
+
+            for px in 0..n {
+                let x_sky = ((px as f64 + 0.5) * inv_n - 0.5) * fov_kpc;
+                let xg = x_sky;
+                let xg2 = xg * xg;
+
+                // March from observer (s = +los_half) back into galaxy (s = -los_half)
+                // so foreground dust attenuates background stars accurately!
+                let mut tau_v_cum = 0.0_f64;
+                let mut tau_opt_cum = 0.0_f64;
+                let mut i_opt_acc = 0.0_f64;
+                let mut i_alma_acc = 0.0_f64;
+
+                for &(s_sin_i, s_cos_i) in &los_sc {
+                    // Transform sky (x_sky, y_sky, s) to galaxy frame (xg, yg, zg):
+                    // Inclination tilts galaxy around x-axis.
+                    let yg = y_cos_i - s_sin_i;
+                    let zg = y_sin_i + s_cos_i;
+
+                    let r_cyl2 = xg2 + yg * yg;
+                    let r_cyl = r_cyl2.sqrt();
+                    let r_sph = (r_cyl2 + zg * zg).sqrt();
+                    let phi = yg.atan2(xg);
+
+                    // Subtle 2-arm logarithmic spiral density wave modulation.
+                    let spiral_phase = 2.0 * phi - 3.6 * (r_cyl * inv_r_d + 0.25).ln();
+                    let spiral_stars =
+                        1.0 + 0.22 * spiral_phase.cos() * (r_cyl / (r_cyl + r_d_06));
+                    let spiral_dust =
+                        1.0 + 0.35 * (spiral_phase + 0.35).cos() * (r_cyl / (r_cyl + r_d_05));
+
+                    // Stellar volume emissivity (exponential disk + Hernquist bulge).
+                    let sech_arg = (zg * inv_2z_star).clamp(-20.0, 20.0);
+                    let sech_c = sech_arg.cosh();
+                    let sech2 = 1.0 / (sech_c * sech_c);
+                    let j_disk = (-r_cyl * inv_r_d).exp() * sech2 * spiral_stars;
+                    let bulge_den = 1.0 + r_sph * inv_r_bulge;
+                    let j_bulge = 1.6 / (bulge_den * bulge_den * bulge_den);
+                    let j_star = j_disk + j_bulge;
+
+                    // Dust opacity density (thinner, slightly wider exponential disk).
+                    let d_tau_v = kappa_rho_d0_ds
+                        * (-(r_cyl * inv_r_d_dust + zg.abs() * inv_z_d)).exp()
+                        * spiral_dust;
+                    let d_tau_opt = d_tau_v * k_opt_eff;
+
+                    // Mid-step attenuation of this voxel's stellar emission.
+                    let att = (-(tau_opt_cum + 0.5 * d_tau_opt)).exp();
+                    i_opt_acc += j_star * att * ds;
+
+                    // Sub-mm thermal dust continuum emissivity (~ rho_dust * kappa_alma * B_nu(T_local)).
+                    // Mild radial dust temperature gradient (warmer in center), evaluated at the
+                    // rest-frame ALMA wavelength so warm-core vs outer-disk contrast tracks band selection.
+                    let t_local = t_dust_k * (1.0 + 0.22 * (-r_cyl * inv_1p2_r_d).exp());
+                    let b_rel = planck_nu_rel(alma_rest_um, t_local) * inv_b_ref;
+                    let d_tau_alma = d_tau_v * k_alma;
+                    i_alma_acc += d_tau_alma * b_rel * (-0.5 * d_tau_alma).exp();
+
+                    tau_v_cum += d_tau_v;
+                    tau_opt_cum += d_tau_opt;
+                }
+
+                opt_row[px] = i_opt_acc;
+                alma_row[px] = i_alma_acc;
+                tau_row[px] = tau_v_cum;
+
+                row_sum_opt += i_opt_acc;
+                row_sum_alma += i_alma_acc;
+                if tau_v_cum > row_max_tau {
+                    row_max_tau = tau_v_cum;
+                }
+            }
+
+            (row_sum_opt, row_sum_alma, row_max_tau)
+        })
+        .collect();
+
     let mut sum_opt = 0.0;
     let mut sum_alma = 0.0;
     let mut max_tau = 0.0_f64;
-
-    for py in 0..n {
-        let y_sky = ((py as f64 + 0.5) / n as f64 - 0.5) * fov_kpc;
-        for px in 0..n {
-            let x_sky = ((px as f64 + 0.5) / n as f64 - 0.5) * fov_kpc;
-
-            // March from observer (s = +los_half) back into galaxy (s = -los_half)
-            // so foreground dust attenuates background stars accurately!
-            let mut tau_v_cum = 0.0_f64;
-            let mut tau_opt_cum = 0.0_f64;
-            let mut i_opt_acc = 0.0_f64;
-            let mut i_alma_acc = 0.0_f64;
-
-            for step in 0..n_los {
-                let s = los_half - (step as f64 + 0.5) * ds;
-                // Transform sky (x_sky, y_sky, s) to galaxy frame (xg, yg, zg):
-                // Inclination tilts galaxy around x-axis.
-                let xg = x_sky;
-                let yg = y_sky * cos_i - s * sin_i;
-                let zg = y_sky * sin_i + s * cos_i;
-
-                let r_cyl = (xg * xg + yg * yg).sqrt();
-                let r_sph = (r_cyl * r_cyl + zg * zg).sqrt();
-                let phi = yg.atan2(xg);
-
-                // Subtle 2-arm logarithmic spiral density wave modulation.
-                let spiral_phase = 2.0 * phi - 3.6 * (r_cyl / r_d_kpc + 0.25).ln();
-                let spiral_stars = 1.0 + 0.22 * spiral_phase.cos() * (r_cyl / (r_cyl + 0.6 * r_d_kpc));
-                let spiral_dust = 1.0 + 0.35 * (spiral_phase + 0.35).cos() * (r_cyl / (r_cyl + 0.5 * r_d_kpc));
-
-                // Stellar volume emissivity (exponential disk + Hernquist bulge).
-                let sech_arg = (zg / (2.0 * z_star_kpc.max(0.08))).clamp(-20.0, 20.0);
-                let sech2 = 1.0 / sech_arg.cosh().powi(2);
-                let j_disk = (-r_cyl / r_d_kpc).exp() * sech2 * spiral_stars;
-                let j_bulge = 1.6 / (1.0 + r_sph / r_bulge).powi(3);
-                let j_star = j_disk + j_bulge;
-
-                // Dust opacity density (thinner, slightly wider exponential disk).
-                let d_tau_v =
-                    kappa_rho_d0 * (-r_cyl / r_d_dust).exp() * (-zg.abs() / z_d_kpc.max(0.05)).exp()
-                        * spiral_dust
-                        * ds;
-                let d_tau_opt = d_tau_v * k_opt * (1.0 - 0.55 * albedo_opt);
-
-                // Mid-step attenuation of this voxel's stellar emission.
-                let att = (-(tau_opt_cum + 0.5 * d_tau_opt)).exp();
-                i_opt_acc += j_star * att * ds;
-
-                // Sub-mm thermal dust continuum emissivity (~ rho_dust * kappa_alma * B_nu(T_local)).
-                // Mild radial dust temperature gradient (warmer in center), evaluated at the
-                // rest-frame ALMA wavelength so warm-core vs outer-disk contrast tracks band selection.
-                let t_local = t_dust_k * (1.0 + 0.22 * (-r_cyl / (1.2 * r_d_kpc)).exp());
-                let b_rel = planck_nu_rel(alma_rest_um, t_local)
-                    / planck_nu_rel(alma_rest_um, t_dust_k).max(1e-30);
-                let d_tau_alma = d_tau_v * k_alma;
-                i_alma_acc += d_tau_alma * b_rel * (-0.5 * d_tau_alma).exp();
-
-                tau_v_cum += d_tau_v;
-                tau_opt_cum += d_tau_opt;
-            }
-
-            let idx = py * n + px;
-            raw_opt[idx] = i_opt_acc;
-            raw_alma[idx] = i_alma_acc;
-            tau_v_map[idx] = tau_v_cum;
-
-            sum_opt += i_opt_acc;
-            sum_alma += i_alma_acc;
-            if tau_v_cum > max_tau {
-                max_tau = tau_v_cum;
-            }
+    for (r_opt, r_alma, r_tau) in row_stats {
+        sum_opt += r_opt;
+        sum_alma += r_alma;
+        if r_tau > max_tau {
+            max_tau = r_tau;
         }
     }
 
@@ -1762,5 +1806,131 @@ mod tests {
             "Expected cold-dust IR peak in [90, 200] um, got {:.1} um",
             peak_pt.wavelength_um
         );
+    }
+
+    #[test]
+    fn test_synthesize_2d_maps_parallel_parity_within_1e12() {
+        let n = 16usize;
+        let fov_kpc = 24.0;
+        let inclination_deg = 58.0;
+        let r_d_kpc = 3.5;
+        let z_d_kpc = 0.25;
+        let z_star_kpc = 0.45;
+        let tau_v_face_on = 1.4;
+        let k_opt = 1.0;
+        let albedo_opt = 0.52;
+        let k_alma = 0.0025;
+        let l_opt_lsun = 2.0e10;
+        let alma_flux_mjy = 3.2;
+        let alma_rest_um = 650.0;
+        let t_dust_k = 24.0;
+
+        let (opt_fast, opt_max_fast, alma_fast, alma_max_fast, tau_fast, tau_max_fast) =
+            synthesize_2d_maps(
+                n,
+                fov_kpc,
+                inclination_deg,
+                r_d_kpc,
+                z_d_kpc,
+                z_star_kpc,
+                tau_v_face_on,
+                k_opt,
+                albedo_opt,
+                k_alma,
+                l_opt_lsun,
+                alma_flux_mjy,
+                alma_rest_um,
+                t_dust_k,
+            );
+
+        // Direct serial reference matching the original triple loop.
+        let inc = inclination_deg.clamp(0.0, 90.0).to_radians();
+        let cos_i = inc.cos();
+        let sin_i = inc.sin();
+        let r_d_dust = 1.25 * r_d_kpc;
+        let r_bulge = 0.22 * r_d_kpc;
+        let n_los = 28usize;
+        let los_half = 3.2 * r_d_kpc;
+        let ds = (2.0 * los_half) / n_los as f64;
+        let kappa_rho_d0 = tau_v_face_on / (2.0 * z_d_kpc.max(0.05));
+        let mut raw_opt = vec![0.0_f64; n * n];
+        let mut raw_alma = vec![0.0_f64; n * n];
+        let mut tau_ref = vec![0.0_f64; n * n];
+        let mut sum_opt = 0.0;
+        let mut sum_alma = 0.0;
+        let mut max_tau = 0.0_f64;
+
+        for py in 0..n {
+            let y_sky = ((py as f64 + 0.5) / n as f64 - 0.5) * fov_kpc;
+            for px in 0..n {
+                let x_sky = ((px as f64 + 0.5) / n as f64 - 0.5) * fov_kpc;
+                let mut tau_v_cum = 0.0_f64;
+                let mut tau_opt_cum = 0.0_f64;
+                let mut i_opt_acc = 0.0_f64;
+                let mut i_alma_acc = 0.0_f64;
+                for step in 0..n_los {
+                    let s = los_half - (step as f64 + 0.5) * ds;
+                    let xg = x_sky;
+                    let yg = y_sky * cos_i - s * sin_i;
+                    let zg = y_sky * sin_i + s * cos_i;
+                    let r_cyl = (xg * xg + yg * yg).sqrt();
+                    let r_sph = (r_cyl * r_cyl + zg * zg).sqrt();
+                    let phi = yg.atan2(xg);
+                    let spiral_phase = 2.0 * phi - 3.6 * (r_cyl / r_d_kpc + 0.25).ln();
+                    let spiral_stars =
+                        1.0 + 0.22 * spiral_phase.cos() * (r_cyl / (r_cyl + 0.6 * r_d_kpc));
+                    let spiral_dust =
+                        1.0 + 0.35 * (spiral_phase + 0.35).cos() * (r_cyl / (r_cyl + 0.5 * r_d_kpc));
+                    let sech_arg = (zg / (2.0 * z_star_kpc.max(0.08))).clamp(-20.0, 20.0);
+                    let sech2 = 1.0 / sech_arg.cosh().powi(2);
+                    let j_star = (-r_cyl / r_d_kpc).exp() * sech2 * spiral_stars
+                        + 1.6 / (1.0 + r_sph / r_bulge).powi(3);
+                    let d_tau_v = kappa_rho_d0
+                        * (-r_cyl / r_d_dust).exp()
+                        * (-zg.abs() / z_d_kpc.max(0.05)).exp()
+                        * spiral_dust
+                        * ds;
+                    let d_tau_opt = d_tau_v * k_opt * (1.0 - 0.55 * albedo_opt);
+                    i_opt_acc += j_star * (-(tau_opt_cum + 0.5 * d_tau_opt)).exp() * ds;
+                    let t_local = t_dust_k * (1.0 + 0.22 * (-r_cyl / (1.2 * r_d_kpc)).exp());
+                    let b_rel = planck_nu_rel(alma_rest_um, t_local)
+                        / planck_nu_rel(alma_rest_um, t_dust_k).max(1e-30);
+                    let d_tau_alma = d_tau_v * k_alma;
+                    i_alma_acc += d_tau_alma * b_rel * (-0.5 * d_tau_alma).exp();
+                    tau_v_cum += d_tau_v;
+                    tau_opt_cum += d_tau_opt;
+                }
+                let idx = py * n + px;
+                raw_opt[idx] = i_opt_acc;
+                raw_alma[idx] = i_alma_acc;
+                tau_ref[idx] = tau_v_cum;
+                sum_opt += i_opt_acc;
+                sum_alma += i_alma_acc;
+                if tau_v_cum > max_tau {
+                    max_tau = tau_v_cum;
+                }
+            }
+        }
+
+        let pixel_kpc = fov_kpc / n as f64;
+        let pixel_area_kpc2 = (pixel_kpc * pixel_kpc).max(1e-6);
+        let opt_scale = (l_opt_lsun / 1e9).max(0.1) / (sum_opt * pixel_area_kpc2) * 18.0;
+        let alma_scale = (alma_flux_mjy.max(0.05) * 4.5) / sum_alma;
+        let opt_ref: Vec<f64> = raw_opt.iter().map(|&v| v * opt_scale).collect();
+        let alma_ref: Vec<f64> = raw_alma.iter().map(|&v| v * alma_scale).collect();
+        let opt_max_ref = opt_ref.iter().copied().fold(0.0_f64, f64::max);
+        let alma_max_ref = alma_ref.iter().copied().fold(0.0_f64, f64::max);
+
+        for idx in 0..(n * n) {
+            let err_opt = (opt_fast[idx] - opt_ref[idx]).abs() / opt_ref[idx].abs().max(1e-30);
+            let err_alma = (alma_fast[idx] - alma_ref[idx]).abs() / alma_ref[idx].abs().max(1e-30);
+            let err_tau = (tau_fast[idx] - tau_ref[idx]).abs() / tau_ref[idx].abs().max(1e-30);
+            assert!(err_opt <= 1e-12, "opt mismatch at {idx}: rel_err={err_opt}");
+            assert!(err_alma <= 1e-12, "alma mismatch at {idx}: rel_err={err_alma}");
+            assert!(err_tau <= 1e-12, "tau mismatch at {idx}: rel_err={err_tau}");
+        }
+        assert!((opt_max_fast - opt_max_ref).abs() / opt_max_ref.max(1e-30) <= 1e-12);
+        assert!((alma_max_fast - alma_max_ref).abs() / alma_max_ref.max(1e-30) <= 1e-12);
+        assert!((tau_max_fast - max_tau).abs() / max_tau.max(1e-30) <= 1e-12);
     }
 }
