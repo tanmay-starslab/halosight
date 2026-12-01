@@ -1,5 +1,10 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import {
+  isValidImageDataDimensions,
+  observeElementResize,
+  prepareHiDpiCanvas,
+} from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
@@ -514,6 +519,7 @@ export class GalfitToolkitModal {
   private exportTab: ExportTab = 'feedme';
   private lastResult: GalfitToolkitResponse | null = null;
   private bridgeChecked = false;
+  private resizeObserver: ResizeObserver | null = null;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
       ev.preventDefault();
@@ -526,6 +532,15 @@ export class GalfitToolkitModal {
     ensureGalfitStyles();
     this.el = this.buildDom();
     this.bindEvents();
+    this.resizeObserver = observeElementResize(
+      this.el.querySelector('.gf-main') ?? this.el,
+      () => {
+        if (this.isOpenFlag && this.lastResult) {
+          this.renderTriptych();
+          this.renderGiniM20();
+        }
+      },
+    );
   }
 
   public isOpen(): boolean {
@@ -598,6 +613,8 @@ export class GalfitToolkitModal {
   public destroy(): void {
     this.close({ silent: true });
     window.removeEventListener('keydown', this.handleKeyDown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.fitAbortController?.abort();
     this.fitAbortController = null;
     this.statusAbortController?.abort();
@@ -956,17 +973,20 @@ export class GalfitToolkitModal {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-gf-triptych]');
     if (!r || !canvas) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const cssW = Math.max(480, canvas.clientWidth || 720);
-    const cssH = Math.max(220, canvas.clientHeight || 250);
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const setup = prepareHiDpiCanvas(canvas, {
+      minSize: 16,
+      minW: 480,
+      minH: 220,
+      fallbackW: 720,
+      fallbackH: 250,
+    });
+    if (!setup) return;
+    const { ctx, w: cssW, h: cssH } = setup;
 
-    ctx.scale(dpr, dpr);
     ctx.fillStyle = '#080b10';
     ctx.fillRect(0, 0, cssW, cssH);
+
+    if (!isValidImageDataDimensions(r.width, r.height)) return;
 
     const pad = 12;
     const topLabelH = 22;
@@ -1059,15 +1079,16 @@ export class GalfitToolkitModal {
     if (!r || !canvas) return;
 
     const isLight = store.get().theme === 'light';
-    const dpr = window.devicePixelRatio || 1;
-    const cssW = Math.max(300, canvas.clientWidth || 420);
-    const cssH = Math.max(190, canvas.clientHeight || 215);
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const setup = prepareHiDpiCanvas(canvas, {
+      minSize: 16,
+      minW: 300,
+      minH: 190,
+      fallbackW: 420,
+      fallbackH: 215,
+    });
+    if (!setup) return;
+    const { ctx, w: cssW, h: cssH } = setup;
 
-    ctx.scale(dpr, dpr);
     ctx.fillStyle = isLight ? '#f5f7fa' : '#080b10';
     ctx.fillRect(0, 0, cssW, cssH);
 

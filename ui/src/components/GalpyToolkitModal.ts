@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -518,6 +519,7 @@ export class GalpyToolkitModal {
   };
 
   private previouslyFocused: HTMLElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(opts: GalpyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -525,6 +527,12 @@ export class GalpyToolkitModal {
     this.backdrop = document.createElement('div');
     this.el = this.backdrop;
     this.mount();
+    this.resizeObserver = observeElementResize(
+      this.q('#galpy-stage') ?? this.backdrop,
+      () => {
+        if (this.isOpen && this.result) this.redrawActiveCanvases();
+      },
+    );
   }
 
   public getIsOpen(): boolean {
@@ -570,6 +578,8 @@ export class GalpyToolkitModal {
   public destroy(): void {
     this.close({ silent: true });
     document.removeEventListener('keydown', this.onKeyDown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.backdrop.remove();
   }
 
@@ -1054,12 +1064,24 @@ export class GalpyToolkitModal {
     }
   }
 
+  private redrawActiveCanvases(): void {
+    if (!this.result) return;
+    if (this.activeTab === 'orbit') {
+      this.drawOrbitXY();
+      this.drawOrbitRZ();
+    } else if (this.activeTab === 'rotcurve') {
+      this.drawRotationCurve();
+    } else if (this.activeTab === 'conservation') {
+      this.drawConservation();
+    }
+  }
+
   private drawOrbitXY(): void {
     const canvas = this.q<HTMLCanvasElement>('#galpy-canvas-xy');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, w, h);
 
@@ -1156,9 +1178,9 @@ export class GalpyToolkitModal {
   private drawOrbitRZ(): void {
     const canvas = this.q<HTMLCanvasElement>('#galpy-canvas-rz');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, w, h);
 
@@ -1222,9 +1244,9 @@ export class GalpyToolkitModal {
   private drawRotationCurve(): void {
     const canvas = this.q<HTMLCanvasElement>('#galpy-canvas-vc');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, w, h);
 
@@ -1308,9 +1330,9 @@ export class GalpyToolkitModal {
   private drawConservation(): void {
     const canvas = this.q<HTMLCanvasElement>('#galpy-canvas-ej');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, w, h);
 

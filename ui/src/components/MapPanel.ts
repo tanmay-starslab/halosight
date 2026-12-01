@@ -102,7 +102,7 @@ export class MapPanel {
   private data: FieldMapResponse | null = null;
   private error: string | null = null;
   private abort: AbortController | null = null;
-  private resizeObserver: ResizeObserver;
+  private resizeObserver: ResizeObserver | null = null;
   private image: HTMLCanvasElement | null = null;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
@@ -114,8 +114,10 @@ export class MapPanel {
     this.el = document.createElement('div');
     this.el.className = 'map-panel-root';
     this.render();
-    this.resizeObserver = new ResizeObserver(() => this.isVisible && this.resize());
-    this.resizeObserver.observe(this.canvas);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.isVisible && this.resize());
+      this.resizeObserver.observe(this.canvas);
+    }
   }
 
   private render(): void {
@@ -397,7 +399,8 @@ export class MapPanel {
   }
 
   destroy(): void {
-    this.resizeObserver.disconnect();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.abort?.abort();
     this.abort = null;
   }

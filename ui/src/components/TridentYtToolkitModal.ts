@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -625,6 +626,7 @@ export class TridentYtToolkitModal {
   private statusAbortController: AbortController | null = null;
   private statusRequestGen = 0;
   private unsubscribeTheme: (() => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown: (ev: KeyboardEvent) => void;
 
@@ -661,6 +663,11 @@ export class TridentYtToolkitModal {
     });
 
     this.render();
+    this.resizeObserver = observeElementResize(this.el, () => {
+      if (this.isOpen() && this.result && this.activeTab === 'preview') {
+        this.drawCanvases();
+      }
+    });
   }
 
   public isOpen(): boolean {
@@ -705,6 +712,8 @@ export class TridentYtToolkitModal {
     this.loading = false;
     this.unsubscribeTheme?.();
     this.unsubscribeTheme = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.onKeyDown);
     }
@@ -1248,10 +1257,9 @@ export class TridentYtToolkitModal {
   ): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="spectrum"]');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const padL = 46;
     const padR = 16;
     const padT = 14;
@@ -1335,10 +1343,9 @@ export class TridentYtToolkitModal {
   ): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="ray"]');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const padL = 42;
     const padR = 42;
     const padT = 14;
@@ -1404,10 +1411,9 @@ export class TridentYtToolkitModal {
   private drawMapCanvas(bg: string, text: string, accent: string): void {
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="map"]');
     if (!canvas || !this.result) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const { width: w, height: h } = canvas;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 

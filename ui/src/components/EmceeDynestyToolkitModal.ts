@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
@@ -300,6 +301,7 @@ export class EmceeDynestyToolkitModal {
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private resizeHandler: (() => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private unbindTablist: (() => void) | null = null;
 
   constructor(opts: EmceeDynestyToolkitModalOptions = {}) {
@@ -317,6 +319,10 @@ export class EmceeDynestyToolkitModal {
 
     if (!this.dialog) {
       this.mount();
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = observeElementResize(this.dialog, () => {
+        if (this.isOpen && this.lastResponse) this.renderActiveCanvas();
+      });
     }
     if (!this.dialog) return;
 
@@ -355,6 +361,8 @@ export class EmceeDynestyToolkitModal {
   public destroy(): void {
     this.cancelPendingWork();
     this.detachGlobalListeners();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (this.unbindTablist) {
       this.unbindTablist();
       this.unbindTablist = null;
@@ -918,12 +926,9 @@ export class EmceeDynestyToolkitModal {
 
   private drawCornerPlot(resp: EmceeDynestyResponse): void {
     const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="corner"]');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0d1117';
     ctx.fillRect(0, 0, w, h);
@@ -1062,12 +1067,9 @@ export class EmceeDynestyToolkitModal {
 
   private drawModelFit(resp: EmceeDynestyResponse): void {
     const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="fit"]');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0d1117';
     ctx.fillRect(0, 0, w, h);
@@ -1178,12 +1180,9 @@ export class EmceeDynestyToolkitModal {
 
   private drawDiagnostics(resp: EmceeDynestyResponse): void {
     const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="diagnostics"]');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0d1117';
     ctx.fillRect(0, 0, w, h);
