@@ -6360,3 +6360,77 @@ use std::io::Read;
         assert_eq!(parsed_bridge.toolkit_id, "prospector");
         assert!(!parsed_bridge.active_mode.is_empty());
     }
+
+    #[tokio::test]
+    async fn test_cloudy_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cloudy/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "Axum CLOUDY Studio Test",
+                            "sed": "hm12",
+                            "redshift": 0.2,
+                            "log_nh": -3.0,
+                            "log_z_sun": -0.5,
+                            "log_t_eval": 4.3,
+                            "stop_column_density": 19.0,
+                            "include_cmb": true,
+                            "cosmic_rays": true,
+                            "grains": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(j["ions_at_eval"].as_array().unwrap().len(), 10);
+        assert_eq!(j["ion_curves"].as_array().unwrap().len(), 10);
+        assert!(j["cooling_curve"].as_array().unwrap().len() >= 25);
+        let deck = j["cloudy_in_deck"].as_str().unwrap();
+        assert!(deck.contains("table HM12 redshift 0.200"));
+        assert!(deck.contains("hden -3.000"));
+        assert!(deck.contains("stop column density 19.00"));
+        assert!(deck.contains("cosmic rays background"));
+        assert!(j["run_cloudy_sh"].as_str().unwrap().contains("halosight_cloudy"));
+        assert!(j["bibtex"].as_str().unwrap().contains("Chatzikos2023RMxAA..59..327C"));
+        assert!(j["external_bridge"]["engine_mode"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cloudy_toolkit_status_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy-status");
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/cloudy/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(j["available"].is_boolean());
+        assert!(!j["engine_mode"].as_str().unwrap().is_empty());
+        assert!(!j["install_hint"].as_str().unwrap().is_empty());
+    }

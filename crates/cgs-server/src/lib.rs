@@ -67,6 +67,7 @@ pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
+pub mod trident_yt_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
@@ -880,6 +881,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/cloudy/emissivities",
             get(routes_spectra::cloudy_emissivities_handler),
         )
+        .route("/api/toolkits/cloudy/run", post(cloudy_toolkit_run_handler))
+        .route("/api/toolkits/cloudy/status", get(cloudy_toolkit_status_handler))
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
         .route(
@@ -1040,6 +1043,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/prospector/bridge",
             get(prospector_bridge_handler),
+        )
+        // External Astronomy Toolkits: yt / Trident / SALSA Multi-Code Studio
+        .route(
+            "/api/toolkits/trident-yt/status",
+            get(trident_yt_api::trident_yt_status_handler),
+        )
+        .route(
+            "/api/toolkits/trident-yt/run",
+            post(trident_yt_api::trident_yt_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
@@ -1265,6 +1277,19 @@ async fn prospector_bridge_handler() -> Result<
             )
         })?;
     Ok(axum::Json(status))
+}
+
+/// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
+async fn cloudy_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitResponse> {
+    axum::Json(cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req))
+}
+
+/// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
+async fn cloudy_toolkit_status_handler(
+) -> axum::Json<cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus> {
+    axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
 }
 
 #[cfg(test)]
