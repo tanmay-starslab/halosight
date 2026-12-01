@@ -2504,7 +2504,7 @@ pub struct ThermalDecompResult {
 ///
 /// $$b_1^2 = \frac{c_T T}{m_1} + b_{\mathrm{nt}}^2, \qquad b_2^2 = \frac{c_T T}{m_2} + b_{\mathrm{nt}}^2$$
 ///
-/// with $c_T = 2 k_B / m_p = 0.01650378\,\mathrm{km^2\,s^{-2}\,K^{-1}}$.
+/// with $c_T = 2 k_B / m_u = 0.016628925\,\mathrm{km^2\,s^{-2}\,K^{-1}}$.
 ///
 /// If `mass_light_amu > mass_heavy_amu`, the two species are automatically ordered so that
 /// $m_1 < m_2$. Degenerate masses, non-positive inputs, or $b_{\mathrm{heavy}} \ge b_{\mathrm{light}}$

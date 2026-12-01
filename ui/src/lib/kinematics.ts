@@ -735,8 +735,8 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 // Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition (T & b_nt)
 // ============================================================================
 
-/** Exact physical constant 2 k_B / m_p in km^2 s^-2 K^-1 (matching cgs-core). */
-export const TWO_KB_OVER_MP_KMS2_PER_K = 0.01650378;
+/** Exact physical constant 2 k_B / m_u in km^2 s^-2 K^-1 (matching cgs-core). */
+export const TWO_KB_OVER_MP_KMS2_PER_K = 0.016628925;
 
 /** Exact atomic masses [amu] for all 16 studio ions and standard UV/EUV/X-ray species. */
 export const ION_ATOMIC_MASS_AMU: Readonly<Record<string, number>> = {
