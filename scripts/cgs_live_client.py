@@ -35,6 +35,7 @@ import hashlib
 import html
 import http.client
 import json
+import math
 import os
 import socket
 import ssl
@@ -46,6 +47,16 @@ from typing import Any, Iterable, Sequence
 
 SDK_VERSION = "2.0.0"
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_WS_HANDSHAKE_HEADER_BYTES = 64 * 1024  # 64 KiB
+MAX_WS_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024  # 64 MiB
+
+
+def _validate_no_crlf(value: str, field_name: str) -> str:
+    """Reject CR/LF characters to prevent HTTP/WebSocket header or request-line injection."""
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"Invalid {field_name}: CR/LF characters are not allowed")
+    return value
 
 
 class LiveRpcError(RuntimeError):
@@ -188,6 +199,7 @@ class _MinimalWebSocket:
         token: str | None = None,
         timeout: float = 10.0,
     ) -> None:
+        _validate_no_crlf(url, "url")
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("ws", "wss"):
             raise ValueError(f"Expected ws:// or wss:// URL, got {url!r}")
@@ -197,13 +209,16 @@ class _MinimalWebSocket:
         path = parsed.path or "/ws/live"
         if parsed.query:
             path = f"{path}?{parsed.query}"
-        self.path = path
-        self.token = token
+        self.path = _validate_no_crlf(path, "path")
+        self.token = _validate_no_crlf(token, "token") if token is not None else None
         self.timeout = timeout
         self._sock: socket.socket | None = None
         self._buf = bytearray()
 
     def connect(self) -> None:
+        _validate_no_crlf(self.path, "path")
+        if self.token is not None:
+            _validate_no_crlf(self.token, "token")
         raw_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         if self.scheme == "wss":
             ctx = ssl.create_default_context()
@@ -231,12 +246,22 @@ class _MinimalWebSocket:
         self._sock.sendall(handshake)
 
         while b"\r\n\r\n" not in self._buf:
+            if len(self._buf) > MAX_WS_HANDSHAKE_HEADER_BYTES:
+                self.close()
+                raise ValueError(
+                    f"WebSocket handshake headers exceed {MAX_WS_HANDSHAKE_HEADER_BYTES} bytes"
+                )
             chunk = self._sock.recv(4096)
             if not chunk:
                 raise ConnectionError("WebSocket handshake closed before response headers")
             self._buf.extend(chunk)
 
         sep = self._buf.index(b"\r\n\r\n")
+        if sep > MAX_WS_HANDSHAKE_HEADER_BYTES:
+            self.close()
+            raise ValueError(
+                f"WebSocket handshake headers exceed {MAX_WS_HANDSHAKE_HEADER_BYTES} bytes"
+            )
         header_block = bytes(self._buf[:sep]).decode("latin-1")
         del self._buf[: sep + 4]
 
@@ -295,6 +320,7 @@ class _MinimalWebSocket:
 
     def recv_text(self) -> str:
         fragments: list[bytes] = []
+        total_bytes = 0
         while True:
             b1, b2 = self._read_exact(2)
             fin = bool(b1 & 0x80)
@@ -305,6 +331,11 @@ class _MinimalWebSocket:
                 length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > MAX_WS_FRAME_PAYLOAD_BYTES:
+                self.close()
+                raise ValueError(
+                    f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_PAYLOAD_BYTES} bytes"
+                )
             mask = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length > 0 else b""
             if masked:
@@ -319,6 +350,12 @@ class _MinimalWebSocket:
             if opcode == 0xA:  # Pong
                 continue
             if opcode in (0x1, 0x2, 0x0):
+                total_bytes += len(payload)
+                if total_bytes > MAX_WS_FRAME_PAYLOAD_BYTES:
+                    self.close()
+                    raise ValueError(
+                        f"WebSocket message payload exceeds {MAX_WS_FRAME_PAYLOAD_BYTES} bytes"
+                    )
                 fragments.append(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8")
@@ -370,7 +407,7 @@ class CosmicGasLiveClient:
         token: str | None = None,
         timeout: float = 30.0,
     ) -> None:
-        raw_url = url.strip() or "http://127.0.0.1:8790"
+        raw_url = _validate_no_crlf(url, "url").strip() or "http://127.0.0.1:8790"
         if "://" not in raw_url:
             raw_url = f"http://{raw_url}"
         parsed = urllib.parse.urlparse(raw_url)
@@ -386,10 +423,16 @@ class CosmicGasLiveClient:
         ws_path = parsed.path if (scheme in ("ws", "wss") and parsed.path) else "/ws/live"
         if parsed.query and scheme in ("ws", "wss"):
             ws_path = f"{ws_path}?{parsed.query}"
+        _validate_no_crlf(ws_path, "path")
 
         self.base_url = f"{self._http_scheme}://{self._host}:{self._port}"
         self.url = f"{ws_scheme}://{self._host}:{self._port}{ws_path}"
-        self.token = token if token is not None else os.environ.get("CGS_LIVE_TOKEN") or None
+        resolved_token = (
+            token
+            if token is not None
+            else (os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None)
+        )
+        self.token = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
         self.timeout = timeout
         self._ws: _MinimalWebSocket | None = None
         self._next_id = 1
@@ -526,6 +569,7 @@ class CosmicGasLiveClient:
         inclination_deg: float | None = None,
         sightline_id: str | None = None,
         cast_now: bool = False,
+        length_kpc: float = 400.0,
     ) -> CgsResult:
         """Update the active sightline geometry via `/ws/live` (and optionally cast via REST)."""
         params = _clean_payload(
@@ -541,6 +585,7 @@ class CosmicGasLiveClient:
                 impact_b_kpc=impact_b_kpc if impact_b_kpc is not None else 50.0,
                 azimuth_deg=azimuth_deg if azimuth_deg is not None else 0.0,
                 inclination_deg=inclination_deg if inclination_deg is not None else 45.0,
+                length_kpc=length_kpc,
             )
         return self.rpc("set_sightline", params)
 
@@ -586,6 +631,9 @@ class CosmicGasLiveClient:
         extra_headers: dict[str, str] | None = None,
         title: str | None = None,
     ) -> CgsResult:
+        _validate_no_crlf(path, "path")
+        if self.token is not None:
+            _validate_no_crlf(self.token, "token")
         conn_cls = (
             http.client.HTTPSConnection
             if self._http_scheme == "https"
@@ -604,7 +652,11 @@ class CosmicGasLiveClient:
                 body = json.dumps(payload).encode("utf-8")
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
-            raw = resp.read()
+            raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                raise ValueError(
+                    f"{method} {path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+                )
             if resp.status >= 400:
                 raise RuntimeError(
                     f"{method} {path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
@@ -646,17 +698,60 @@ class CosmicGasLiveClient:
     def cast_ray(
         self,
         *,
-        impact_b_kpc: float = 50.0,
+        origin_kpc: Sequence[float] | None = None,
+        direction: Sequence[float] | None = None,
+        length_kpc: float = 400.0,
+        step_kpc: float | None = None,
+        num_samples: int | None = None,
+        redshift: float | None = None,
+        hubble_flow: bool | None = None,
+        impact_b_kpc: float | None = None,
         azimuth_deg: float = 0.0,
         inclination_deg: float = 45.0,
         **kwargs: Any,
     ) -> CgsResult:
-        payload = {
-            "impact_b_kpc": float(impact_b_kpc),
-            "azimuth_deg": float(azimuth_deg),
-            "inclination_deg": float(inclination_deg),
-            **kwargs,
+        """Cast a 3D sightline via `POST /api/ray/cast` using `RayCastApiRequest` schema."""
+        length = float(length_kpc)
+        if origin_kpc is None and direction is None:
+            b = float(impact_b_kpc if impact_b_kpc is not None else 50.0)
+            az = math.radians(float(azimuth_deg))
+            inc = math.radians(float(inclination_deg))
+            # Match crates/cgs-server/src/ai_workspace.rs canonical sightline semantics:
+            # rotate the observer frame around the y-axis by inclination_deg (keeping
+            # direction in the x-z plane) and rotate the sky-plane impact vector by azimuth_deg.
+            dx = math.sin(inc)
+            dy = 0.0
+            dz = math.cos(inc)
+            ux = math.cos(az) * math.cos(inc)
+            uy = math.sin(az)
+            uz = -math.cos(az) * math.sin(inc)
+            origin_vec = [
+                b * ux - 0.5 * length * dx,
+                b * uy - 0.5 * length * dy,
+                b * uz - 0.5 * length * dz,
+            ]
+            dir_vec = [dx, dy, dz]
+        else:
+            origin_vec = [float(v) for v in (origin_kpc if origin_kpc is not None else (-0.5 * length, 50.0, 0.0))]
+            dir_vec = [float(v) for v in (direction if direction is not None else (1.0, 0.0, 0.0))]
+            if len(origin_vec) != 3 or len(dir_vec) != 3:
+                raise ValueError("origin_kpc and direction must each have 3 elements")
+
+        ray: dict[str, Any] = {
+            "origin_kpc": origin_vec,
+            "direction": dir_vec,
+            "length_kpc": length,
         }
+        if step_kpc is not None:
+            ray["step_kpc"] = float(step_kpc)
+        if num_samples is not None:
+            ray["num_samples"] = int(num_samples)
+        if redshift is not None:
+            ray["redshift"] = float(redshift)
+        if hubble_flow is not None:
+            ray["hubble_flow"] = bool(hubble_flow)
+
+        payload: dict[str, Any] = {"ray": ray, **kwargs}
         return self._http_json("POST", "/api/ray/cast", payload, title="Sightline Ray Cast")
 
     def spectrum(self, payload: dict[str, Any] | None = None) -> CgsResult:
@@ -1238,7 +1333,7 @@ def main() -> int:
     parser.add_argument(
         "--token",
         default=None,
-        help="Optional CGS_LIVE_TOKEN bearer secret (defaults to CGS_LIVE_TOKEN env var).",
+        help="Optional bearer secret (defaults to CGS_AUTH_TOKEN or CGS_LIVE_TOKEN env var).",
     )
     parser.add_argument(
         "--self-test",

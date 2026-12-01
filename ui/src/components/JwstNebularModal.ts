@@ -565,6 +565,9 @@ export class JwstNebularModal {
   private redshiftInput: HTMLInputElement;
   private fluxInputs: Record<string, HTMLInputElement> = {};
   private unsubscribeTheme: (() => void) | null = null;
+  private analyzeAbort: AbortController | null = null;
+  private runGeneration = 0;
+  private previousFocus: HTMLElement | null = null;
 
   constructor(opts: JwstNebularModalOptions = {}) {
     ensureStyles();
@@ -574,10 +577,11 @@ export class JwstNebularModal {
     this.el.className = 'jwst-neb-overlay';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'JWST NIRSpec / MIRI Emission-Line Diagnostics Lab');
 
     this.el.innerHTML = `
-      <div class="jwst-neb-dialog">
+      <div class="jwst-neb-dialog" tabindex="-1">
         <div class="jwst-neb-header">
           <div class="jwst-neb-title-wrap">
             ${iconSvg('explainer', 18)}
@@ -762,11 +766,19 @@ export class JwstNebularModal {
   }
 
   async open(): Promise<void> {
+    if (!this.openState) {
+      this.previousFocus =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    const dialog = this.el.querySelector<HTMLElement>('.jwst-neb-dialog');
+    dialog?.focus();
     if (this.presets.length === 0) {
       await this.loadPresets();
     }
+    if (!this.openState) return;
     if (!this.result) {
       await this.runAnalysis((this.presetSelect.value as JwstPresetId) || 'jades_gs_z7');
     } else {
@@ -775,8 +787,17 @@ export class JwstNebularModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.runGeneration += 1;
+    this.analyzeAbort?.abort();
+    this.analyzeAbort = null;
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    const prev = this.previousFocus;
+    this.previousFocus = null;
+    if (prev && prev.isConnected) {
+      prev.focus();
+    }
     if (!opts?.silent) uisfx.play('popover-close');
   }
 
@@ -785,7 +806,13 @@ export class JwstNebularModal {
   }
 
   dispose(): void {
+    this.runGeneration += 1;
+    this.analyzeAbort?.abort();
+    this.analyzeAbort = null;
+    this.previousFocus = null;
+    this.openState = false;
     this.unsubscribeTheme?.();
+    this.unsubscribeTheme = null;
     this.el.remove();
   }
 
@@ -807,6 +834,10 @@ export class JwstNebularModal {
   }
 
   private async runAnalysis(presetOverride?: JwstPresetId): Promise<void> {
+    const gen = ++this.runGeneration;
+    this.analyzeAbort?.abort();
+    this.analyzeAbort = null;
+
     this.showError(null);
     this.clearValidationMarks();
     const rawZ = this.redshiftInput.value.trim();
@@ -845,13 +876,18 @@ export class JwstNebularModal {
       };
     }
 
+    const controller = new AbortController();
+    this.analyzeAbort = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/jwst-nebular/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
+      if (gen !== this.runGeneration || !this.openState) return;
       const json = await resp.json();
+      if (gen !== this.runGeneration || !this.openState) return;
       if (!resp.ok) {
         throw new Error(json.error ?? `HTTP ${resp.status}`);
       }
@@ -859,7 +895,18 @@ export class JwstNebularModal {
       this.renderCards();
       this.renderCanvas();
     } catch (err) {
+      if (
+        gen !== this.runGeneration ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.showError(String(err));
+    } finally {
+      if (this.analyzeAbort === controller) {
+        this.analyzeAbort = null;
+      }
     }
   }
 

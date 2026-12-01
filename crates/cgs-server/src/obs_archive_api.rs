@@ -726,6 +726,22 @@ fn read_fits_scalar_f64(bytes: &[u8], code: char) -> Option<f64> {
     }
 }
 
+/// Convert a FITS `CUNIT1` or `TUNIT{col}` wavelength unit string to a multiplicative scale
+/// factor into Angstroms (`1e-10 m`). Defaults to `1.0` when unspecified or already Angstroms.
+fn wavelength_unit_scale_to_angstrom(unit: Option<&str>) -> f64 {
+    let Some(raw) = unit else {
+        return 1.0;
+    };
+    let u = raw.trim().to_ascii_lowercase();
+    match u.as_str() {
+        "m" | "meter" | "meters" | "metre" | "metres" => 1.0e10,
+        "um" | "µm" | "μm" | "micron" | "microns" | "micrometer" | "micrometers"
+        | "micrometre" | "micrometres" => 1.0e4,
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => 10.0,
+        _ => 1.0,
+    }
+}
+
 /// Pure-Rust parser for 1D FITS spectra (both 1D primary IMAGE HDUs with WCS CRVAL1/CDELT1
 /// and BINTABLE extensions such as SDSS spec / HST COS x1d / UVES / HIRES tables).
 fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> {
@@ -744,12 +760,12 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
             let block = &data[header_end..header_end + FITS_BLOCK_BYTES];
             header_end += FITS_BLOCK_BYTES;
             for chunk in block.as_chunks::<FITS_CARD_BYTES>().0 {
-                let card = String::from_utf8_lossy(chunk);
-                let key = card[..8].trim().to_string();
+                let key = String::from_utf8_lossy(&chunk[..8]).trim().to_string();
                 if key == "END" {
                     found_end = true;
                     break;
                 }
+                let card = String::from_utf8_lossy(chunk);
                 if let Some(val) = parse_fits_card_value(&card) {
                     cards.push((key, val));
                 }
@@ -800,6 +816,7 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
             let crpix1 = get_f64("CRPIX1").unwrap_or(1.0);
             let bscale = get_f64("BSCALE").unwrap_or(1.0);
             let bzero = get_f64("BZERO").unwrap_or(0.0);
+            let wave_scale = wavelength_unit_scale_to_angstrom(get_str("CUNIT1"));
             let is_log = get_i64("DC-FLAG").unwrap_or(0) == 1
                 || get_str("CTYPE1")
                     .map(|s| s.to_ascii_uppercase().contains("LOG"))
@@ -819,7 +836,7 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                 for i in 0..n {
                     if let Some(raw_v) = read_fits_scalar_f64(&payload[i * bpp..(i + 1) * bpp], c) {
                         let coord = crval1 + ((i as f64 + 1.0) - crpix1) * cdelt1;
-                        let w = if is_log { 10.0_f64.powf(coord) } else { coord };
+                        let w = (if is_log { 10.0_f64.powf(coord) } else { coord }) * wave_scale;
                         let f = raw_v * bscale + bzero;
                         if w.is_finite() && f.is_finite() {
                             wave.push(w);
@@ -842,13 +859,14 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
         if xtension == "BINTABLE" && naxis == 2 && naxis1 > 0 && naxis2 > 0 {
             let tfields = get_i64("TFIELDS").unwrap_or(0).max(0) as usize;
             let mut col_offset = 0usize;
-            let mut cols: Vec<(String, usize, usize, char)> = Vec::new();
+            let mut cols: Vec<(String, usize, usize, char, Option<String>)> = Vec::new();
             let mut layout_valid = true;
             for col_idx in 1..=tfields {
                 let name = get_str(&format!("TTYPE{col_idx}"))
                     .unwrap_or("")
                     .to_ascii_uppercase();
                 let form = get_str(&format!("TFORM{col_idx}")).unwrap_or("");
+                let unit = get_str(&format!("TUNIT{col_idx}")).map(|s| s.to_string());
                 let Some((repeat, code)) = parse_fits_tform(form) else {
                     layout_valid = false;
                     break;
@@ -857,7 +875,7 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                     layout_valid = false;
                     break;
                 };
-                cols.push((name, col_offset, repeat, code));
+                cols.push((name, col_offset, repeat, code, unit));
                 col_offset = col_offset.saturating_add(byte_width);
             }
             if !layout_valid {
@@ -868,7 +886,7 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
 
             let find_col = |candidates: &[&str]| {
                 cols.iter()
-                    .find(|(name, _, _, code)| {
+                    .find(|(name, _, _, code, _)| {
                         matches!(code, 'E' | 'D' | 'I' | 'J' | 'K' | 'B')
                             && candidates.iter().any(|c| name == c)
                     })
@@ -879,49 +897,69 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
             let flux_col = find_col(&["FLUX", "NORMFLUX", "FLUX_NORM", "FLAM", "SPEC"]);
             let err_col = find_col(&["ERROR", "FLUX_ERR", "ERR", "SIGMA", "IVAR"]);
 
-            if let (Some((w_name, w_off, w_rep, w_code)), Some((_, f_off, f_rep, f_code))) =
-                (wave_col, flux_col)
+            if let (
+                Some((w_name, w_off, w_rep, w_code, w_unit)),
+                Some((_, f_off, f_rep, f_code, _)),
+            ) = (wave_col, flux_col)
             {
                 let is_loglam = w_name == "LOGLAM";
+                let wave_scale = wavelength_unit_scale_to_angstrom(w_unit.as_deref());
                 let w_sz = fits_type_size(w_code).unwrap_or(4);
                 let f_sz = fits_type_size(f_code).unwrap_or(4);
                 let mut wave = Vec::new();
                 let mut flux = Vec::new();
                 let mut err_vec = err_col.as_ref().map(|_| Vec::new());
 
-                if naxis2 == 1 && w_rep > 4 && f_rep == w_rep {
-                    // Vector-in-single-row layout (e.g. HST/COS x1d)
-                    let n = w_rep.min(MAX_SPECTRUM_PIXELS);
-                    for i in 0..n {
-                        let ws = w_off + i * w_sz;
-                        let fs = f_off + i * f_sz;
-                        if ws + w_sz > payload.len() || fs + f_sz > payload.len() {
+                if w_rep > 1 && f_rep == w_rep {
+                    // Vector-per-row layout (single-row or multi-row e.g. HST/COS x1d FUVA+FUVB)
+                    for row in 0..naxis2 {
+                        if wave.len() >= MAX_SPECTRUM_PIXELS {
                             break;
                         }
-                        if let (Some(wv), Some(fv)) = (
-                            read_fits_scalar_f64(&payload[ws..ws + w_sz], w_code),
-                            read_fits_scalar_f64(&payload[fs..fs + f_sz], f_code),
-                        ) {
-                            let w = if is_loglam { 10.0_f64.powf(wv) } else { wv };
-                            if w.is_finite() && fv.is_finite() {
-                                wave.push(w);
-                                flux.push(fv);
-                                if let (Some((e_name, e_off, e_rep, e_code)), Some(ev)) =
-                                    (&err_col, &mut err_vec)
-                                {
-                                    if *e_rep == w_rep {
-                                        let e_sz = fits_type_size(*e_code).unwrap_or(4);
-                                        let es = e_off + i * e_sz;
-                                        let e_val = if es + e_sz <= payload.len() {
-                                            read_fits_scalar_f64(&payload[es..es + e_sz], *e_code)
+                        let base = row * naxis1;
+                        if base >= payload.len() {
+                            break;
+                        }
+                        for i in 0..w_rep {
+                            if wave.len() >= MAX_SPECTRUM_PIXELS {
+                                break;
+                            }
+                            let ws = base + w_off + i * w_sz;
+                            let fs = base + f_off + i * f_sz;
+                            if ws + w_sz > payload.len() || fs + f_sz > payload.len() {
+                                break;
+                            }
+                            if let (Some(wv), Some(fv)) = (
+                                read_fits_scalar_f64(&payload[ws..ws + w_sz], w_code),
+                                read_fits_scalar_f64(&payload[fs..fs + f_sz], f_code),
+                            ) {
+                                let w =
+                                    (if is_loglam { 10.0_f64.powf(wv) } else { wv }) * wave_scale;
+                                if w.is_finite() && fv.is_finite() {
+                                    wave.push(w);
+                                    flux.push(fv);
+                                    if let (
+                                        Some((e_name, e_off, e_rep, e_code, _)),
+                                        Some(ev),
+                                    ) = (&err_col, &mut err_vec)
+                                    {
+                                        if *e_rep == w_rep {
+                                            let e_sz = fits_type_size(*e_code).unwrap_or(4);
+                                            let es = base + e_off + i * e_sz;
+                                            let e_val = if es + e_sz <= payload.len() {
+                                                read_fits_scalar_f64(
+                                                    &payload[es..es + e_sz],
+                                                    *e_code,
+                                                )
                                                 .map(|raw_e| {
                                                     convert_err_or_ivar(raw_e, e_name == "IVAR")
                                                 })
                                                 .unwrap_or(MASKED_FLUX_ERR)
-                                        } else {
-                                            MASKED_FLUX_ERR
-                                        };
-                                        ev.push(e_val);
+                                            } else {
+                                                MASKED_FLUX_ERR
+                                            };
+                                            ev.push(e_val);
+                                        }
                                     }
                                 }
                             }
@@ -941,12 +979,14 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                             read_fits_scalar_f64(&payload[ws..ws + w_sz], w_code),
                             read_fits_scalar_f64(&payload[fs..fs + f_sz], f_code),
                         ) {
-                            let w = if is_loglam { 10.0_f64.powf(wv) } else { wv };
+                            let w = (if is_loglam { 10.0_f64.powf(wv) } else { wv }) * wave_scale;
                             if w.is_finite() && fv.is_finite() {
                                 wave.push(w);
                                 flux.push(fv);
-                                if let (Some((e_name, e_off, e_rep, e_code)), Some(ev)) =
-                                    (&err_col, &mut err_vec)
+                                if let (
+                                    Some((e_name, e_off, e_rep, e_code, _)),
+                                    Some(ev),
+                                ) = (&err_col, &mut err_vec)
                                 {
                                     if *e_rep == 1 {
                                         let e_sz = fits_type_size(*e_code).unwrap_or(4);
@@ -1466,7 +1506,7 @@ fn synthesize_curated_benchmark_spectrum(
 
 /// `GET /api/obs-archive/catalog`
 pub async fn obs_archive_catalog_handler(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
 ) -> Json<ObsArchiveCatalogResponse> {
     Json(ObsArchiveCatalogResponse {
         targets: curated_obs_archive_targets(),
@@ -1475,7 +1515,7 @@ pub async fn obs_archive_catalog_handler(
             .map(|h| (*h).to_string())
             .collect(),
         max_fetch_bytes: MAX_OBS_FETCH_BYTES,
-        cache_dir: obs_archive_cache_dir(&state).display().to_string(),
+        cache_dir: "cache://obs-archive".to_string(),
     })
 }
 
@@ -1586,99 +1626,127 @@ pub async fn obs_archive_fetch_handler(
             }
         };
         match fetch_with_policy(client, validated_url.clone(), MAX_OBS_FETCH_BYTES, validate_obs_archive_url).await {
-            Ok(bytes) => match parse_spectrum_bytes(&bytes) {
-                Ok(parsed) => {
-                    let format_detected = parsed.format.to_string();
-                    let (target_id, name, survey, archive, instrument, resolution_r, ra_deg, dec_deg, z_qso, featured_line, band, citation, bibcode) =
-                        match &curated {
-                            Some(t) => (
-                                t.id.clone(),
-                                t.name.clone(),
-                                t.survey.clone(),
-                                t.archive.clone(),
-                                t.instrument.clone(),
-                                t.resolution_r,
-                                Some(t.ra_deg),
-                                Some(t.dec_deg),
-                                Some(t.z_qso),
-                                t.featured_line.clone(),
-                                t.band.clone(),
-                                t.citation.clone(),
-                                t.bibcode.clone(),
-                            ),
-                            None => (
-                                format!("custom_{}", &cache_key[..10]),
-                                validated_url
-                                    .path_segments()
-                                    .and_then(|mut s| s.next_back())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Observed Spectrum")
-                                    .to_string(),
-                                "Custom Archive URL".into(),
-                                validated_url.host_str().unwrap_or("archive").to_string(),
-                                "Public Archive".into(),
-                                18_000.0,
-                                None,
-                                None,
-                                None,
-                                format!("{:.1} A", rest_wavelength_a),
-                                if rest_wavelength_a < 3000.0 {
-                                    "UV".into()
-                                } else {
-                                    "Optical".into()
-                                },
-                                format!("Fetched from {}", validated_url.host_str().unwrap_or("archive")),
-                                String::new(),
-                            ),
-                        };
+            Ok(bytes) => {
+                let (
+                    target_id,
+                    name,
+                    survey,
+                    archive,
+                    instrument,
+                    resolution_r,
+                    ra_deg,
+                    dec_deg,
+                    z_qso,
+                    featured_line,
+                    band,
+                    citation,
+                    bibcode,
+                ) = match &curated {
+                    Some(t) => (
+                        t.id.clone(),
+                        t.name.clone(),
+                        t.survey.clone(),
+                        t.archive.clone(),
+                        t.instrument.clone(),
+                        t.resolution_r,
+                        Some(t.ra_deg),
+                        Some(t.dec_deg),
+                        Some(t.z_qso),
+                        t.featured_line.clone(),
+                        t.band.clone(),
+                        t.citation.clone(),
+                        t.bibcode.clone(),
+                    ),
+                    None => (
+                        format!("custom_{}", &cache_key[..10]),
+                        validated_url
+                            .path_segments()
+                            .and_then(|mut s| s.next_back())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Observed Spectrum")
+                            .to_string(),
+                        "Custom Archive URL".into(),
+                        validated_url.host_str().unwrap_or("archive").to_string(),
+                        "Public Archive".into(),
+                        18_000.0,
+                        None,
+                        None,
+                        None,
+                        format!("{:.1} A", rest_wavelength_a),
+                        if rest_wavelength_a < 3000.0 {
+                            "UV".into()
+                        } else {
+                            "Optical".into()
+                        },
+                        format!(
+                            "Fetched from {}",
+                            validated_url.host_str().unwrap_or("archive")
+                        ),
+                        String::new(),
+                    ),
+                };
 
+                let spec_id = format!("obs_{target_id}");
+                let spec_label = format!("{name} ({featured_line})");
+                let parse_result = tokio::task::spawn_blocking(move || {
+                    let parsed = parse_spectrum_bytes(&bytes)?;
+                    let format_detected = parsed.format.to_string();
                     let spectrum = build_native_spectrum(
                         parsed,
-                        format!("obs_{target_id}"),
-                        format!("{name} ({featured_line})"),
+                        spec_id,
+                        spec_label,
                         band,
                         rest_wavelength_a,
                         z_abs,
                         vel_window_kms,
                     );
-                    let response = ObsArchiveFetchResponse {
-                        target_id,
-                        name,
-                        survey,
-                        archive,
-                        instrument,
-                        resolution_r,
-                        ra_deg,
-                        dec_deg,
-                        z_qso,
-                        z_abs,
-                        featured_line,
-                        rest_wavelength_a,
-                        source_mode: "live_archive".into(),
-                        cache_hit: false,
-                        cache_key: cache_key.clone(),
-                        format_detected,
-                        notice: None,
-                        citation,
-                        bibcode,
-                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        spectrum,
-                    };
-                    let dir_write = cache_dir.clone();
-                    let key_write = cache_key.clone();
-                    let resp_write = response.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        write_cached_obs(&dir_write, &key_write, &resp_write);
-                    })
-                    .await;
-                    return (StatusCode::OK, Json(response)).into_response();
+                    Ok::<_, String>((format_detected, spectrum))
+                })
+                .await
+                .map_err(|e| format!("Spectrum parse worker panicked: {e}"))
+                .and_then(|r| r);
+
+                match parse_result {
+                    Ok((format_detected, spectrum)) => {
+                        let response = ObsArchiveFetchResponse {
+                            target_id,
+                            name,
+                            survey,
+                            archive,
+                            instrument,
+                            resolution_r,
+                            ra_deg,
+                            dec_deg,
+                            z_qso,
+                            z_abs,
+                            featured_line,
+                            rest_wavelength_a,
+                            source_mode: "live_archive".into(),
+                            cache_hit: false,
+                            cache_key: cache_key.clone(),
+                            format_detected,
+                            notice: None,
+                            citation,
+                            bibcode,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            spectrum,
+                        };
+                        let dir_write = cache_dir.clone();
+                        let key_write = cache_key.clone();
+                        let resp_write = response.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            write_cached_obs(&dir_write, &key_write, &resp_write);
+                        })
+                        .await;
+                        return (StatusCode::OK, Json(response)).into_response();
+                    }
+                    Err(parse_err) => {
+                        fallback_notice = Some(format!(
+                            "Upstream payload could not be parsed as 1D spectrum ({parse_err}); served offline curated spectrum."
+                        ));
+                    }
                 }
-                Err(parse_err) => {
-                    fallback_notice = Some(format!(
-                        "Upstream payload could not be parsed as 1D spectrum ({parse_err}); served offline curated spectrum."
-                    ));
-                }
-            },
+            }
             Err(FetchError::TooLarge) => {
                 return (
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -1832,6 +1900,14 @@ mod tests {
         let targets = json["targets"].as_array().unwrap();
         assert!(targets.len() >= 8);
         assert_eq!(json["max_fetch_bytes"].as_u64(), Some(16 * 1024 * 1024));
+        assert_eq!(json["cache_dir"].as_str(), Some("cache://obs-archive"));
+        assert!(
+            !json["cache_dir"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&dir.display().to_string()),
+            "raw host cache_dir path must be redacted"
+        );
 
         let surveys: Vec<&str> = targets
             .iter()
@@ -2225,5 +2301,132 @@ wavelength,flux,ivar
         let c1 = obs_archive_http_client().expect("shared HTTP client should initialize");
         let c2 = obs_archive_http_client().expect("shared HTTP client should be reused");
         assert!(std::ptr::eq(c1, c2), "obs_archive_http_client must reuse OnceLock instance");
+    }
+
+    #[test]
+    fn fits_multirow_vector_bintable_tunit_and_non_utf8_card_safe() {
+        // Primary empty HDU with an injected non-UTF-8 card in the first 8 bytes (must not panic)
+        let mut primary = [b' '; FITS_BLOCK_BYTES];
+        for (i, card) in [
+            "SIMPLE  =                    T / Primary FITS",
+            "BITPIX  =                    8 / byte",
+            "NAXIS   =                    0 / no primary image",
+            "EXTEND  =                    T / extensions follow",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = card.as_bytes();
+            primary[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+        }
+        // Card 4: invalid UTF-8 bytes in keyword area [&chunk[..8]]
+        let bad_off = 4 * FITS_CARD_BYTES;
+        primary[bad_off..bad_off + 8].copy_from_slice(&[0xFF, 0xFE, b'X', 0x80, 0x81, b' ', b' ', b' ']);
+        primary[bad_off + 8..bad_off + 12].copy_from_slice(b"= 42");
+        let end_off = 5 * FITS_CARD_BYTES;
+        primary[end_off..end_off + 3].copy_from_slice(b"END");
+
+        // Multi-row vector BINTABLE (2 rows: FUVA + FUVB, 4 pixels each) with TUNIT1 = 'nm'
+        let n_pix = 4usize;
+        let naxis1 = n_pix * 4 * 3; // 4E WAVELENGTH + 4E FLUX + 4E ERROR = 48 bytes/row
+        let n_rows = 2usize;
+        let mut ext_hdr = [b' '; FITS_BLOCK_BYTES];
+        let ext_cards = [
+            "XTENSION= 'BINTABLE'           / HST/COS x1d style",
+            "BITPIX  =                    8 / binary data",
+            "NAXIS   =                    2 / 2D table",
+            &format!("NAXIS1  =                   {naxis1}"),
+            &format!("NAXIS2  =                    {n_rows}"),
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    3",
+            "TTYPE1  = 'WAVELENGTH'",
+            "TFORM1  = '4E      '",
+            "TUNIT1  = 'nm      '",
+            "TTYPE2  = 'FLUX    '",
+            "TFORM2  = '4E      '",
+            "TTYPE3  = 'ERROR   '",
+            "TFORM3  = '4E      '",
+            "END",
+        ];
+        for (i, card) in ext_cards.iter().enumerate() {
+            let b = card.as_bytes();
+            ext_hdr[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+        }
+
+        // Row 0 (FUVA, in nm): 130.0..130.3 nm -> 1300..1303 A
+        // Row 1 (FUVB, in nm): 115.0..115.3 nm -> 1150..1153 A
+        let mut payload = vec![0u8; FITS_BLOCK_BYTES];
+        let rows_data: [([f32; 4], [f32; 4], [f32; 4]); 2] = [
+            ([130.0, 130.1, 130.2, 130.3], [1.0, 0.9, 0.8, 1.1], [0.05, 0.05, 0.05, 0.05]),
+            ([115.0, 115.1, 115.2, 115.3], [1.2, 1.1, 0.7, 1.0], [0.04, 0.04, 0.04, 0.04]),
+        ];
+        for (r, (waves, fluxes, errs)) in rows_data.iter().enumerate() {
+            let base = r * naxis1;
+            for i in 0..n_pix {
+                payload[base + i * 4..base + (i + 1) * 4].copy_from_slice(&waves[i].to_be_bytes());
+                payload[base + 16 + i * 4..base + 16 + (i + 1) * 4]
+                    .copy_from_slice(&fluxes[i].to_be_bytes());
+                payload[base + 32 + i * 4..base + 32 + (i + 1) * 4]
+                    .copy_from_slice(&errs[i].to_be_bytes());
+            }
+        }
+
+        let mut fits_bytes = Vec::with_capacity(FITS_BLOCK_BYTES * 3);
+        fits_bytes.extend_from_slice(&primary);
+        fits_bytes.extend_from_slice(&ext_hdr);
+        fits_bytes.extend_from_slice(&payload);
+
+        let parsed = parse_spectrum_bytes(&fits_bytes).expect("Multi-row vector BINTABLE should parse");
+        assert_eq!(parsed.wavelength_a.len(), 8);
+        assert!((parsed.wavelength_a[0] - 1300.0).abs() < 1e-3);
+        assert!((parsed.wavelength_a[4] - 1150.0).abs() < 1e-3);
+        assert_eq!(parsed.flux_err.as_ref().map(Vec::len), Some(8));
+    }
+
+    #[test]
+    fn fits_1d_image_converts_cunit1_to_angstroms() {
+        for (cunit, crval, cdelt, expected0, expected1) in [
+            ("m", 1.215e-7_f64, 1.0e-10_f64, 1215.0_f64, 1216.0_f64),
+            ("um", 0.1215_f64, 0.0001_f64, 1215.0_f64, 1216.0_f64),
+            ("micron", 0.1215_f64, 0.0001_f64, 1215.0_f64, 1216.0_f64),
+            ("nm", 121.5_f64, 0.1_f64, 1215.0_f64, 1216.0_f64),
+        ] {
+            let mut header = [b' '; FITS_BLOCK_BYTES];
+            let cards = [
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    1",
+                "NAXIS1  =                    4",
+                &format!("CRVAL1  = {crval:.12e}"),
+                &format!("CDELT1  = {cdelt:.12e}"),
+                "CRPIX1  =                  1.0",
+                &format!("CUNIT1  = '{cunit}'"),
+                "END",
+            ];
+            for (i, card) in cards.iter().enumerate() {
+                let b = card.as_bytes();
+                header[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+            }
+            let mut payload = vec![0u8; FITS_BLOCK_BYTES];
+            for (i, val) in [1.0f32, 0.9, 0.8, 1.0].iter().enumerate() {
+                payload[i * 4..(i + 1) * 4].copy_from_slice(&val.to_be_bytes());
+            }
+            let mut fits_bytes = Vec::with_capacity(FITS_BLOCK_BYTES * 2);
+            fits_bytes.extend_from_slice(&header);
+            fits_bytes.extend_from_slice(&payload);
+
+            let parsed = parse_spectrum_bytes(&fits_bytes).expect("1D FITS with CUNIT1 should parse");
+            assert!(
+                (parsed.wavelength_a[0] - expected0).abs() < 1e-4,
+                "CUNIT1={cunit}: got {}, expected {expected0}",
+                parsed.wavelength_a[0]
+            );
+            assert!(
+                (parsed.wavelength_a[1] - expected1).abs() < 1e-4,
+                "CUNIT1={cunit}: got {}, expected {expected1}",
+                parsed.wavelength_a[1]
+            );
+        }
     }
 }

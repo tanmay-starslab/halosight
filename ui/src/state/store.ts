@@ -437,6 +437,8 @@ export class StudioStore {
     if (typeof window === 'undefined') return `?mode=${encodeURIComponent(this.state.uiMode)}${hash}`;
     try {
       const url = new URL(window.location.href);
+      url.searchParams.delete('live_token');
+      url.searchParams.delete('code');
       url.searchParams.set('mode', this.state.uiMode);
       url.hash = hash;
       return url.toString();
@@ -446,6 +448,8 @@ export class StudioStore {
           ? `${window.location.origin}${window.location.pathname}`
           : window.location.href.split('#')[0].split('?')[0];
       const sp = new URLSearchParams(window.location.search);
+      sp.delete('live_token');
+      sp.delete('code');
       sp.set('mode', this.state.uiMode);
       return `${base}?${sp.toString()}${hash}`;
     }

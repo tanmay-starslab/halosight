@@ -332,3 +332,57 @@ describe('3D Controls drawer WAI-ARIA tablist/tabpanel & narrow-viewport preset 
     );
   });
 });
+
+describe('WCAG 2.2 AA modal focus trap expansion, responsive header breadcrumb & SpectraPane data-tip', () => {
+  it('expands getOpenModalBackdrops() to visible [role="dialog"][aria-modal="true"] and observes aria-hidden', () => {
+    const mainSrc = uiSrc('main.ts');
+    assert.ok(
+      mainSrc.includes("const OPEN_MODAL_DIALOG_SELECTOR = '[role=\"dialog\"][aria-modal=\"true\"]';"),
+      'main.ts must define OPEN_MODAL_DIALOG_SELECTOR for role=dialog aria-modal=true modals',
+    );
+    assert.ok(
+      mainSrc.includes('open.some((backdrop) => backdrop.contains(dialog))'),
+      'getOpenModalBackdrops() must deduplicate dialogs nested inside open backdrops',
+    );
+    assert.ok(
+      mainSrc.includes("el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden=\"true\"]')"),
+      'isElementVisible() must exclude aria-hidden="true" dialogs',
+    );
+    assert.ok(
+      mainSrc.includes("attributeFilter: ['class', 'hidden', 'style', 'aria-hidden']"),
+      'MutationObserver must observe aria-hidden mutations for modals like ArchiveCollectorModal',
+    );
+  });
+
+  it('keeps .header-breadcrumb auto-sized at <=1180px and keeps .crumb-kbd visible at <=720px', () => {
+    const css = uiSrc('styles/studio.css');
+    const narrowBreadcrumb = css.match(
+      /\/\* Compact MacBook Air[\s\S]*?@media\s*\(max-width:\s*1180px\)\s*\{[\s\S]*?\.header-breadcrumb\s*\{([^}]*)\}/,
+    );
+    assert.ok(narrowBreadcrumb, 'expected <=1180px .header-breadcrumb rule');
+    const decls = narrowBreadcrumb[1];
+    assert.ok(/width:\s*auto\s*;/.test(decls), `expected width: auto, got: ${decls}`);
+    assert.ok(/max-width:\s*none\s*;/.test(decls), `expected max-width: none, got: ${decls}`);
+    assert.ok(/flex:\s*0\s+0\s+auto\s*;/.test(decls), `expected flex: 0 0 auto, got: ${decls}`);
+    assert.ok(/padding:\s*0\s+4px\s*;/.test(decls), `expected padding: 0 4px, got: ${decls}`);
+
+    const compactSection = css.slice(css.indexOf('/* Compact MacBook Air'));
+    const mobileBlock = compactSection.match(/@media\s*\(max-width:\s*720px\)\s*\{([\s\S]*?)\.status-bar/);
+    assert.ok(mobileBlock, 'expected <=720px media query block');
+    assert.equal(
+      mobileBlock[1].includes('.crumb-kbd'),
+      false,
+      '.crumb-kbd must remain visible at <=720px so .header-breadcrumb never renders as an empty button',
+    );
+  });
+
+  it('updates SpectraPane dynamic tooltips via setAttribute("data-tip", ...) instead of .title =', () => {
+    const spectraSrc = uiSrc('components/SpectraPane.ts');
+    assert.equal(spectraSrc.includes('this.comparePinBtn.title ='), false);
+    assert.equal(spectraSrc.includes('this.compareClearBtn.title ='), false);
+    assert.equal(spectraSrc.includes('this.copyLatexBtn.title ='), false);
+    assert.ok(spectraSrc.includes("this.comparePinBtn.setAttribute(\n      'data-tip',"));
+    assert.ok(spectraSrc.includes("this.compareClearBtn.setAttribute(\n        'data-tip',"));
+    assert.ok(spectraSrc.includes("this.copyLatexBtn.setAttribute('data-tip', `Copy ${count}-ion LaTeX kinematics table`)"));
+  });
+});

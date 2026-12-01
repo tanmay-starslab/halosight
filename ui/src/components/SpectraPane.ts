@@ -2603,6 +2603,7 @@ export class SpectraPane {
   private lastLsfKey = '';
   private lastDetectLayout: DetectabilityLayout | null = null;
   private pendingFrame = 0;
+  private unsubStore: (() => void) | null = null;
   private onWindowMessageBound: (ev: MessageEvent) => void;
   private onSelectSightlineBound: (ev: Event) => void;
   private onStepSightlineBound: (ev: Event) => void;
@@ -2652,6 +2653,9 @@ export class SpectraPane {
       if (this.salsaInfoPopoverEl && !this.salsaInfoPopoverEl.hidden) {
         this.salsaInfoPopoverEl.hidden = true;
         this.salsaInfoBtn?.setAttribute('aria-expanded', 'false');
+      }
+      if (this.localSurveyMenuOpen) {
+        this.setLocalSurveyMenuOpen(false);
       }
     };
     this.onWindowKeyDownBound = (e: KeyboardEvent) => this.handleWindowKeyDown(e);
@@ -2712,7 +2716,7 @@ export class SpectraPane {
     window.addEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
     void this.castRay();
 
-    store.subscribe((state, changed) => {
+    this.unsubStore = store.subscribe((state, changed) => {
       this.syncControls(state);
       if (changed.has('uiMode')) {
         this.syncPhysicalIntuition(state.uiMode);
@@ -3363,11 +3367,23 @@ export class SpectraPane {
     if (this.subsetContribStripEl) this.subsetContribStripEl.hidden = false;
     this.subsetContribBadgeEl.hidden = false;
     this.subsetContribBadgeEl.style.borderColor = badgeCol;
-    this.subsetContribBadgeEl.innerHTML = `
-      <span class="spectra-subset-swatch" style="background:${badgeCol};" aria-hidden="true"></span>
-      <span>${labelTxt}</span>
-      <button type="button" class="spectra-subset-clear" data-subset-badge-clear aria-label="Clear brushed subset" title="Clear brushed subset (Esc)">×</button>
-    `;
+    const swatchEl = document.createElement('span');
+    swatchEl.className = 'spectra-subset-swatch';
+    swatchEl.style.backgroundColor = badgeCol;
+    swatchEl.setAttribute('aria-hidden', 'true');
+
+    const labelEl = document.createElement('span');
+    labelEl.textContent = labelTxt;
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'spectra-subset-clear';
+    clearBtn.setAttribute('data-subset-badge-clear', '');
+    clearBtn.setAttribute('aria-label', 'Clear brushed subset');
+    clearBtn.title = 'Clear brushed subset (Esc)';
+    clearBtn.textContent = '×';
+
+    this.subsetContribBadgeEl.replaceChildren(swatchEl, labelEl, clearBtn);
   }
 
   private findMatchingRefSpectrum(spec: IonSpectrum): IonSpectrum | null {
@@ -3390,9 +3406,12 @@ export class SpectraPane {
     this.comparePinBtn.hidden = !isSpectra;
     this.comparePinBtn.style.display = isSpectra ? 'inline-flex' : 'none';
     this.comparePinBtn.classList.toggle('active', isSameObj);
-    this.comparePinBtn.title = ref
-      ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
-      : 'Pin current galaxy & sightline as comparison reference';
+    this.comparePinBtn.setAttribute(
+      'data-tip',
+      ref
+        ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
+        : 'Pin current galaxy & sightline as comparison reference',
+    );
 
     const hasActiveCompare = Boolean(ref && isSpectra);
     this.spectraContextRowEl?.classList.toggle('has-compare-ref', hasActiveCompare);
@@ -3411,7 +3430,10 @@ export class SpectraPane {
       this.compareClearBtn.style.color = isLight ? '#0c4a6e' : '#e0f2fe';
       this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
       const rayPart = ref.rayLabel ? `, ${ref.rayLabel}` : '';
-      this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+      this.compareClearBtn.setAttribute(
+        'data-tip',
+        `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`,
+      );
 
       if (this.compareModesEl) {
         this.compareModesEl.hidden = false;
@@ -5586,7 +5608,7 @@ export class SpectraPane {
           : '';
 
       btn.innerHTML = `
-        <span class="sf-cell-id"><span class="sf-active-bar" aria-hidden="true"></span><span class="sf-id-text">${formatCompactRayId(row.id)}</span></span>
+        <span class="sf-cell-id"><span class="sf-active-bar" aria-hidden="true"></span><span class="sf-id-text">${escapeHtml(formatCompactRayId(row.id))}</span></span>
         <span class="sf-col-num">${formatFinderImpactB(row.bKpc)}</span>
         <span class="sf-col-num">${Math.round(row.phiDeg)}°</span>
         <span class="sf-col-num sf-cell-logn${strongClass}">${formatFinderLogN(row.logN)}</span>
@@ -6445,11 +6467,6 @@ export class SpectraPane {
         this.syncLocalSurveyUi(store.get());
         void this.castLocalSurvey(count);
       });
-    });
-    document.addEventListener('click', () => {
-      if (this.localSurveyMenuOpen) {
-        this.setLocalSurveyMenuOpen(false);
-      }
     });
     this.sightlineFinderPopover.addEventListener('click', (e) => e.stopPropagation());
     this.el.querySelector('[data-action="close-finder"]')?.addEventListener('click', (e) => {
@@ -7538,7 +7555,7 @@ export class SpectraPane {
 
     if (this.copyLatexBtn) {
       const count = this.spectra.length > 0 ? this.spectra.length : isLocal ? 16 : 12;
-      this.copyLatexBtn.title = `Copy ${count}-ion LaTeX kinematics table`;
+      this.copyLatexBtn.setAttribute('data-tip', `Copy ${count}-ion LaTeX kinematics table`);
     }
 
     if (this.sourceBadgeEl) {
@@ -9718,11 +9735,17 @@ export class SpectraPane {
   }
 
   destroy(): void {
+    this.unsubStore?.();
+    this.unsubStore = null;
     this.unsubComparison();
     this.unsubCompareMode();
     this.unsubObservatory();
     this.unsubShowExplanations();
     this.unsubSelection();
+    if (this.pendingFrame) {
+      cancelAnimationFrame(this.pendingFrame);
+      this.pendingFrame = 0;
+    }
     this.abortCtrl?.abort();
     this.cancelHoverHighlight();
     this.cancelPendingStackClick();

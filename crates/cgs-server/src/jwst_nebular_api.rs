@@ -16,7 +16,16 @@ pub async fn presets_handler() -> impl IntoResponse {
 /// doublet electron density `n_e`, direct `T_e`, strong-line metallicities, and CSV/LaTeX exports.
 pub async fn analyze_handler(Json(req): Json<JwstNebularRequest>) -> impl IntoResponse {
     match analyze_jwst_nebular(&req) {
-        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Ok(res) => match serde_json::to_value(res) {
+            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Failed to serialize JWST nebular analysis result: {err}")
+                })),
+            )
+                .into_response(),
+        },
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err })),

@@ -136,7 +136,6 @@ class SuiteTimeoutError(TimeoutError):
 
 def _linux_set_pdeathsig() -> None:
     """Ask the Linux kernel to SIGTERM child cgs-server if this parent dies (even on SIGKILL)."""
-    os.setsid()
     if sys.platform.startswith("linux"):
         try:
             libc = ctypes.CDLL("libc.so.6")
@@ -191,8 +190,10 @@ class ServerManager:
         env["CGS_PORTALS_DIR"] = str(self.portals_dir)
         if self.cache_dir is not None:
             env["CGS_CACHE_DIR"] = str(self.cache_dir)
-        # Ensure we don't accidentally preload an unrelated snapshot from caller env
+        # Ensure we don't accidentally preload an unrelated snapshot or leak auth tokens from caller env
         env.pop("CGS_SNAPSHOT", None)
+        env.pop("CGS_AUTH_TOKEN", None)
+        env.pop("CGS_LIVE_TOKEN", None)
 
         self.proc = subprocess.Popen(
             [str(self.binary)],
@@ -200,6 +201,7 @@ class ServerManager:
             env=env,
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
             preexec_fn=_linux_set_pdeathsig if os.name == "posix" else None,
         )
         atexit.register(self.stop)
@@ -236,7 +238,10 @@ class ServerManager:
         if proc is not None and proc.poll() is None:
             try:
                 pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
             except ProcessLookupError:
                 pass
             except Exception:  # noqa: BLE001
@@ -247,7 +252,10 @@ class ServerManager:
             except subprocess.TimeoutExpired:
                 try:
                     pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGKILL)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        proc.kill()
                 except ProcessLookupError:
                     pass
                 except Exception:  # noqa: BLE001

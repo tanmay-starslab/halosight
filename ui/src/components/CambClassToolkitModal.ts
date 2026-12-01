@@ -1,0 +1,1313 @@
+import { API_BASE } from '../api/client';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { escapeHtml } from '../utils/mathFormat';
+import { safeExp, safeFixed } from '../utils/safeFormat';
+import { iconSvg } from './IconSprite';
+
+export type CambClassPresetId =
+  | 'planck18_lcdm'
+  | 'desi_dr1_w0wa'
+  | 'massive_neutrinos_03ev'
+  | 'hubble_tension_sh0es'
+  | 'inflation_r003_bicep';
+
+export type BoltzmannCodeTarget = 'camb' | 'class';
+export type NonlinearModelId = 'linear' | 'halofit_takahashi' | 'hmcode2020';
+type TabId = 'cmb' | 'pk' | 'derived' | 'export';
+type CmbChannelId = 'tt' | 'te' | 'ee' | 'bb' | 'phiphi';
+
+interface CmbSpectrumSample {
+  ell: number;
+  d_tt_uk2: number;
+  d_te_uk2: number;
+  d_ee_uk2: number;
+  d_bb_uk2: number;
+  d_bb_tensor_uk2: number;
+  d_bb_lensing_uk2: number;
+  d_phiphi_1e7: number;
+}
+
+interface MatterPkSample {
+  k_h_mpc: number;
+  k_mpc: number;
+  p_lin_mpc3_h3: number;
+  p_nl_mpc3_h3: number;
+  p_massless_nu_mpc3_h3: number;
+  nu_suppression_ratio: number;
+  nl_boost_ratio: number;
+}
+
+interface CambClassDerivedParams {
+  h: number;
+  omega_b: number;
+  omega_c: number;
+  omega_nu: number;
+  omega_m: number;
+  omega_lambda: number;
+  omega_r: number;
+  f_nu: number;
+  a_s: number;
+  z_star: number;
+  z_drag: number;
+  r_s_star_mpc: number;
+  r_d_mpc: number;
+  theta_star_100: number;
+  da_star_mpc: number;
+  chi_star_mpc: number;
+  z_eq: number;
+  k_eq_mpc: number;
+  k_fs_h_mpc: number;
+  sigma_8_z0: number;
+  sigma_8_z: number;
+  s_8: number;
+  growth_factor_z: number;
+  growth_rate_f_z: number;
+  age_gyr: number;
+  h_z_kms_mpc: number;
+  ell_peak1: number;
+  d_tt_peak1_uk2: number;
+  max_nu_suppression_pct: number;
+}
+
+interface CambClassResponse {
+  preset_id: string;
+  preset_label: string;
+  code_target: BoltzmannCodeTarget;
+  nonlinear_model: NonlinearModelId;
+  derived: CambClassDerivedParams;
+  cmb: CmbSpectrumSample[];
+  matter_pk: MatterPkSample[];
+  run_camb_class_py: string;
+  params_ini: string;
+  bibtex: string;
+}
+
+interface CambClassEngineStatus {
+  toolkit: string;
+  native_engine: string;
+  native_available: boolean;
+  camb_available: boolean;
+  camb_version: string | null;
+  classy_available: boolean;
+  classy_version: string | null;
+  external_available: boolean;
+  mode: string;
+  message: string;
+}
+
+export interface CambClassToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export interface CambClassOpenOptions {
+  presetId?: string | null;
+}
+
+export interface CambClassParams {
+  preset: CambClassPresetId | null;
+  codeTarget: BoltzmannCodeTarget;
+  nonlinearModel: NonlinearModelId;
+  h0: number;
+  omegaBH2: number;
+  omegaCH2: number;
+  tauReio: number;
+  ln10As: number;
+  nS: number;
+  sumMnuEv: number;
+  nEff: number;
+  w0: number;
+  wa: number;
+  rTensor: number;
+  redshiftPk: number;
+  lMax: number;
+}
+
+export const CAMB_CLASS_PRESETS: Record<CambClassPresetId, CambClassParams> = {
+  planck18_lcdm: {
+    preset: 'planck18_lcdm',
+    codeTarget: 'camb',
+    nonlinearModel: 'halofit_takahashi',
+    h0: 67.36,
+    omegaBH2: 0.02237,
+    omegaCH2: 0.12,
+    tauReio: 0.0544,
+    ln10As: 3.044,
+    nS: 0.9649,
+    sumMnuEv: 0.06,
+    nEff: 3.044,
+    w0: -1.0,
+    wa: 0.0,
+    rTensor: 0.0,
+    redshiftPk: 0.0,
+    lMax: 2500,
+  },
+  desi_dr1_w0wa: {
+    preset: 'desi_dr1_w0wa',
+    codeTarget: 'class',
+    nonlinearModel: 'hmcode2020',
+    h0: 67.9,
+    omegaBH2: 0.02242,
+    omegaCH2: 0.1193,
+    tauReio: 0.0544,
+    ln10As: 3.044,
+    nS: 0.9649,
+    sumMnuEv: 0.06,
+    nEff: 3.044,
+    w0: -0.827,
+    wa: -0.75,
+    rTensor: 0.0,
+    redshiftPk: 0.5,
+    lMax: 2500,
+  },
+  massive_neutrinos_03ev: {
+    preset: 'massive_neutrinos_03ev',
+    codeTarget: 'camb',
+    nonlinearModel: 'halofit_takahashi',
+    h0: 66.2,
+    omegaBH2: 0.02237,
+    omegaCH2: 0.1175,
+    tauReio: 0.0544,
+    ln10As: 3.044,
+    nS: 0.9649,
+    sumMnuEv: 0.3,
+    nEff: 3.044,
+    w0: -1.0,
+    wa: 0.0,
+    rTensor: 0.0,
+    redshiftPk: 0.0,
+    lMax: 2500,
+  },
+  hubble_tension_sh0es: {
+    preset: 'hubble_tension_sh0es',
+    codeTarget: 'class',
+    nonlinearModel: 'halofit_takahashi',
+    h0: 73.04,
+    omegaBH2: 0.0226,
+    omegaCH2: 0.124,
+    tauReio: 0.0544,
+    ln10As: 3.044,
+    nS: 0.974,
+    sumMnuEv: 0.06,
+    nEff: 3.36,
+    w0: -1.0,
+    wa: 0.0,
+    rTensor: 0.0,
+    redshiftPk: 0.0,
+    lMax: 2500,
+  },
+  inflation_r003_bicep: {
+    preset: 'inflation_r003_bicep',
+    codeTarget: 'camb',
+    nonlinearModel: 'halofit_takahashi',
+    h0: 67.36,
+    omegaBH2: 0.02237,
+    omegaCH2: 0.12,
+    tauReio: 0.0544,
+    ln10As: 3.044,
+    nS: 0.9649,
+    sumMnuEv: 0.06,
+    nEff: 3.044,
+    w0: -1.0,
+    wa: 0.0,
+    rTensor: 0.03,
+    redshiftPk: 0.0,
+    lMax: 2500,
+  },
+};
+
+const PRESET_ALIAS_MAP: Record<string, CambClassPresetId> = {
+  planck18_lcdm: 'planck18_lcdm',
+  planck18: 'planck18_lcdm',
+  planck: 'planck18_lcdm',
+  lcdm: 'planck18_lcdm',
+  desi_dr1_w0wa: 'desi_dr1_w0wa',
+  desi: 'desi_dr1_w0wa',
+  w0wa: 'desi_dr1_w0wa',
+  massive_neutrinos_03ev: 'massive_neutrinos_03ev',
+  neutrinos: 'massive_neutrinos_03ev',
+  mnu_03: 'massive_neutrinos_03ev',
+  hubble_tension_sh0es: 'hubble_tension_sh0es',
+  sh0es: 'hubble_tension_sh0es',
+  inflation_r003_bicep: 'inflation_r003_bicep',
+  inflation: 'inflation_r003_bicep',
+  bicep: 'inflation_r003_bicep',
+};
+
+const STYLE_ID = 'camb-class-toolkit-modal-styles';
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+.camb-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: rgba(6, 10, 18, 0.72);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.camb-modal-backdrop.hidden { display: none; }
+.camb-modal-panel {
+  width: min(1160px, 96vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel, #0d1320);
+  color: var(--text-primary, #e7edf7);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+.camb-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+}
+.camb-modal-title-group { display: flex; flex-direction: column; gap: 3px; }
+.camb-modal-title { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; }
+.camb-modal-sub { font-size: 12px; color: var(--text-secondary, #9aa8be); }
+.camb-modal-actions { display: flex; align-items: center; gap: 10px; }
+.camb-status-pill {
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
+  background: rgba(56, 189, 248, 0.1);
+  color: var(--text-primary, #e7edf7);
+  white-space: nowrap;
+}
+.camb-close-btn {
+  background: transparent;
+  color: var(--text-primary, #e7edf7);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
+  border-radius: 8px;
+  width: 32px;
+  height: 32px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.camb-modal-body {
+  display: grid;
+  grid-template-columns: 310px 1fr;
+  min-height: 540px;
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  .camb-modal-body { grid-template-columns: 1fr; overflow-y: auto; }
+}
+.camb-sidebar {
+  padding: 14px 16px;
+  border-right: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.camb-field { display: flex; flex-direction: column; gap: 4px; }
+.camb-field-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-secondary, #9aa8be);
+}
+.camb-field-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-primary, #e7edf7); font-size: 12px; }
+.camb-select {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-input, #131b2c);
+  color: var(--text-primary, #e7edf7);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.28));
+  font-size: 12px;
+}
+.camb-range { width: 100%; accent-color: var(--accent, #38bdf8); cursor: pointer; }
+.camb-main {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 14px 18px;
+  gap: 12px;
+}
+.camb-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.camb-kpi-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  background: rgba(255, 255, 255, 0.02);
+}
+.camb-kpi-label { font-size: 11px; color: var(--text-secondary, #9aa8be); }
+.camb-kpi-value { font-size: 17px; font-weight: 650; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.camb-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  padding-bottom: 8px;
+}
+.camb-tab-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #9aa8be);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.camb-tab-btn.active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--text-primary, #e7edf7);
+}
+.camb-channel-bar { display: flex; gap: 6px; flex-wrap: wrap; }
+.camb-chip-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.26));
+  background: transparent;
+  color: var(--text-secondary, #9aa8be);
+  font-size: 11px;
+  cursor: pointer;
+}
+.camb-chip-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: #38bdf8;
+  color: var(--text-primary, #e7edf7);
+}
+.camb-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 360px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  background: rgba(7, 11, 20, 0.65);
+  overflow: hidden;
+}
+.camb-canvas { width: 100%; height: 100%; display: block; }
+.camb-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.camb-table th, .camb-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+  text-align: left;
+}
+.camb-table td:last-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.camb-export-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.camb-code-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  background: rgba(5, 8, 15, 0.72);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 340px;
+  overflow: auto;
+  white-space: pre;
+}
+.camb-error {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+  font-size: 12px;
+}
+.camb-modal-panel :focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+`;
+  document.head.appendChild(style);
+}
+
+export class CambClassToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly opts: CambClassToolkitModalOptions;
+  private root: HTMLDivElement | null = null;
+  private params: CambClassParams = { ...CAMB_CLASS_PRESETS.planck18_lcdm };
+  private activeCmbChannel: CmbChannelId = 'tt';
+  private activeExportKind: 'python' | 'ini' | 'bibtex' = 'python';
+  private lastResponse: CambClassResponse | null = null;
+  private isOpenState = false;
+  private previouslyFocused: HTMLElement | null = null;
+  private runAbortController: AbortController | null = null;
+  private statusAbortController: AbortController | null = null;
+  private runRequestGen = 0;
+  private statusRequestGen = 0;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private unbindTablist: (() => void) | null = null;
+  private boundKeydown: ((e: KeyboardEvent) => void) | null = null;
+
+  constructor(opts: CambClassToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'camb-modal-backdrop hidden';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-labelledby', 'camb-class-modal-title');
+  }
+
+  public isOpen(): boolean {
+    return this.isOpenState;
+  }
+
+  public open(openOpts?: CambClassOpenOptions): void {
+    ensureStyles();
+    if (!this.root) {
+      this.buildDom();
+    }
+    if (!this.root) return;
+
+    const rawPreset = openOpts?.presetId?.trim().toLowerCase().replace(/-/g, '_');
+    if (rawPreset && PRESET_ALIAS_MAP[rawPreset]) {
+      const pid = PRESET_ALIAS_MAP[rawPreset];
+      this.params = { ...CAMB_CLASS_PRESETS[pid] };
+      this.syncControlsFromParams();
+    }
+
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.root.classList.remove('hidden');
+    this.isOpenState = true;
+
+    const initialFocus = this.root.querySelector<HTMLElement>('#camb-preset-select, .camb-close-btn');
+    initialFocus?.focus();
+
+    void this.fetchStatus();
+    void this.runModel();
+  }
+
+  public close(): void {
+    if (!this.isOpenState) return;
+    this.isOpenState = false;
+    this.cancelPendingWork();
+    if (this.root) {
+      this.root.classList.add('hidden');
+    }
+    this.previouslyFocused?.focus();
+    this.previouslyFocused = null;
+    this.opts.onClose?.();
+  }
+
+  public destroy(): void {
+    this.cancelPendingWork();
+    if (this.unbindTablist) {
+      this.unbindTablist();
+      this.unbindTablist = null;
+    }
+    if (this.boundKeydown) {
+      document.removeEventListener('keydown', this.boundKeydown);
+      this.boundKeydown = null;
+    }
+    this.root?.remove();
+    this.root = null;
+    this.isOpenState = false;
+  }
+
+  private cancelPendingWork(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+      this.runAbortController = null;
+    }
+    if (this.statusAbortController) {
+      this.statusAbortController.abort();
+      this.statusAbortController = null;
+    }
+  }
+
+  private buildDom(): void {
+    const backdrop = this.el;
+
+    backdrop.innerHTML = `
+      <div class="camb-modal-panel">
+        <div class="camb-modal-header">
+          <div class="camb-modal-title-group">
+            <h2 id="camb-class-modal-title" class="camb-modal-title">CAMB / CLASS Boltzmann Cosmology Studio</h2>
+            <div class="camb-modal-sub">CMB TT/TE/EE/BB, lensing potential, and matter P(k, z) with massive neutrinos and w0-wa dark energy</div>
+          </div>
+          <div class="camb-modal-actions">
+            <span id="camb-status-pill" class="camb-status-pill">Native Rust Solver</span>
+            <button type="button" class="camb-close-btn" aria-label="Close CAMB / CLASS Studio">
+              ${iconSvg('close', 16)}
+            </button>
+          </div>
+        </div>
+        <div class="camb-modal-body">
+          <aside class="camb-sidebar" aria-label="Cosmological parameters">
+            <div class="camb-field">
+              <label class="camb-field-row" for="camb-preset-select"><span>Benchmark Preset</span></label>
+              <select id="camb-preset-select" class="camb-select">
+                <option value="planck18_lcdm">Planck 2018 LambdaCDM</option>
+                <option value="desi_dr1_w0wa">DESI DR1 w0-wa Dark Energy</option>
+                <option value="massive_neutrinos_03ev">Massive Neutrinos (0.30 eV)</option>
+                <option value="hubble_tension_sh0es">High-H0 / N_eff (SH0ES)</option>
+                <option value="inflation_r003_bicep">Inflationary B-Modes (r = 0.03)</option>
+                <option value="custom">Custom Parameters</option>
+              </select>
+            </div>
+            <div class="camb-field">
+              <label class="camb-field-row" for="camb-engine-select"><span>Primary Export Engine</span></label>
+              <select id="camb-engine-select" class="camb-select">
+                <option value="camb">CAMB (Lewis+00)</option>
+                <option value="class">CLASS (Blas+11)</option>
+              </select>
+            </div>
+            <div class="camb-field">
+              <label class="camb-field-row" for="camb-nl-select"><span>Nonlinear P(k) Model</span></label>
+              <select id="camb-nl-select" class="camb-select">
+                <option value="halofit_takahashi">Halofit (Takahashi+12)</option>
+                <option value="hmcode2020">HMcode-2020 (Mead+21)</option>
+                <option value="linear">Linear Theory Only</option>
+              </select>
+            </div>
+            ${this.sliderMarkup('h0', 'H0 (km/s/Mpc)', 55, 82, 0.1, this.params.h0)}
+            ${this.sliderMarkup('omegaBH2', 'Omega_b h2', 0.018, 0.028, 0.0001, this.params.omegaBH2)}
+            ${this.sliderMarkup('omegaCH2', 'Omega_c h2', 0.08, 0.16, 0.0005, this.params.omegaCH2)}
+            ${this.sliderMarkup('tauReio', 'Optical Depth tau', 0.02, 0.12, 0.001, this.params.tauReio)}
+            ${this.sliderMarkup('ln10As', 'ln(10^10 A_s)', 2.6, 3.5, 0.005, this.params.ln10As)}
+            ${this.sliderMarkup('nS', 'Spectral Index n_s', 0.88, 1.05, 0.001, this.params.nS)}
+            ${this.sliderMarkup('sumMnuEv', 'Sum m_nu (eV)', 0.0, 0.6, 0.01, this.params.sumMnuEv)}
+            ${this.sliderMarkup('nEff', 'N_eff', 2.2, 4.2, 0.02, this.params.nEff)}
+            ${this.sliderMarkup('w0', 'Dark Energy w0', -1.5, -0.5, 0.01, this.params.w0)}
+            ${this.sliderMarkup('wa', 'Dark Energy wa', -1.5, 1.0, 0.02, this.params.wa)}
+            ${this.sliderMarkup('rTensor', 'Tensor-to-Scalar r', 0.0, 0.1, 0.002, this.params.rTensor)}
+            ${this.sliderMarkup('redshiftPk', 'P(k) Redshift z', 0.0, 3.0, 0.05, this.params.redshiftPk)}
+          </aside>
+          <section class="camb-main">
+            <div id="camb-error-box" class="camb-error" style="display:none;" role="alert"></div>
+            <div class="camb-kpi-row" aria-label="Derived cosmological parameters">
+              <div class="camb-kpi-card">
+                <div class="camb-kpi-label">Sound Horizon r_d</div>
+                <div id="camb-kpi-rd" class="camb-kpi-value">--</div>
+              </div>
+              <div class="camb-kpi-card">
+                <div class="camb-kpi-label">100 theta_*</div>
+                <div id="camb-kpi-theta" class="camb-kpi-value">--</div>
+              </div>
+              <div class="camb-kpi-card">
+                <div class="camb-kpi-label">sigma_8 (z = 0)</div>
+                <div id="camb-kpi-sigma8" class="camb-kpi-value">--</div>
+              </div>
+              <div class="camb-kpi-card">
+                <div class="camb-kpi-label">S_8</div>
+                <div id="camb-kpi-s8" class="camb-kpi-value">--</div>
+              </div>
+            </div>
+
+            <div id="camb-tablist" class="camb-tabs" role="tablist" aria-label="Cosmology analysis views">
+              <button type="button" class="camb-tab-btn active" role="tab" aria-selected="true" tabindex="0" data-tab="cmb">CMB Spectra</button>
+              <button type="button" class="camb-tab-btn" role="tab" aria-selected="false" tabindex="-1" data-tab="pk">Matter P(k, z)</button>
+              <button type="button" class="camb-tab-btn" role="tab" aria-selected="false" tabindex="-1" data-tab="derived">Derived Parameters</button>
+              <button type="button" class="camb-tab-btn" role="tab" aria-selected="false" tabindex="-1" data-tab="export">Export Scripts</button>
+            </div>
+
+            <div id="camb-pane-cmb" role="tabpanel">
+              <div class="camb-channel-bar" style="margin-bottom:8px;">
+                <button type="button" class="camb-chip-btn active" data-cmb-ch="tt">TT</button>
+                <button type="button" class="camb-chip-btn" data-cmb-ch="te">TE</button>
+                <button type="button" class="camb-chip-btn" data-cmb-ch="ee">EE</button>
+                <button type="button" class="camb-chip-btn" data-cmb-ch="bb">BB (Tensor + Lensing)</button>
+                <button type="button" class="camb-chip-btn" data-cmb-ch="phiphi">Lensing phi-phi</button>
+              </div>
+              <div class="camb-canvas-wrap">
+                <canvas id="camb-cmb-canvas" class="camb-canvas"></canvas>
+              </div>
+            </div>
+
+            <div id="camb-pane-pk" role="tabpanel" style="display:none;">
+              <div class="camb-canvas-wrap">
+                <canvas id="camb-pk-canvas" class="camb-canvas"></canvas>
+              </div>
+            </div>
+
+            <div id="camb-pane-derived" role="tabpanel" style="display:none;">
+              <table class="camb-table">
+                <thead>
+                  <tr><th>Observable</th><th>Symbol</th><th>Value</th></tr>
+                </thead>
+                <tbody id="camb-derived-tbody"></tbody>
+              </table>
+            </div>
+
+            <div id="camb-pane-export" role="tabpanel" style="display:none;">
+              <div class="camb-export-toolbar" style="margin-bottom:8px;">
+                <button type="button" class="camb-chip-btn active" data-export-kind="python">run_camb_class.py</button>
+                <button type="button" class="camb-chip-btn" data-export-kind="ini">params.ini</button>
+                <button type="button" class="camb-chip-btn" data-export-kind="bibtex">BibTeX</button>
+                <button type="button" id="camb-copy-btn" class="camb-chip-btn">Copy</button>
+                <button type="button" id="camb-download-btn" class="camb-chip-btn">Download</button>
+              </div>
+              <pre id="camb-export-pre" class="camb-code-pre"></pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+    this.root = backdrop;
+    this.bindEvents();
+  }
+
+  private sliderMarkup(
+    key: string,
+    label: string,
+    min: number,
+    max: number,
+    step: number,
+    val: number,
+  ): string {
+    return `
+      <div class="camb-field">
+        <label class="camb-field-row" for="camb-slider-${key}">
+          <span>${escapeHtml(label)}</span>
+          <span id="camb-val-${key}" class="camb-field-val">${safeFixed(val, 4)}</span>
+        </label>
+        <input id="camb-slider-${key}" class="camb-range" type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-param="${key}" />
+      </div>
+    `;
+  }
+
+  private bindEvents(): void {
+    if (!this.root) return;
+
+    const closeBtn = this.root.querySelector<HTMLButtonElement>('.camb-close-btn');
+    closeBtn?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.root.addEventListener('click', (e) => {
+      if (e.target === this.root) {
+        this.close();
+      }
+    });
+
+    const presetSel = this.root.querySelector<HTMLSelectElement>('#camb-preset-select');
+    presetSel?.addEventListener('change', () => {
+      const val = presetSel.value;
+      if (val === 'custom') {
+        this.params.preset = null;
+      } else if (val in CAMB_CLASS_PRESETS) {
+        this.params = { ...CAMB_CLASS_PRESETS[val as CambClassPresetId] };
+        this.syncControlsFromParams();
+      }
+      this.scheduleRun(20);
+    });
+
+    const engineSel = this.root.querySelector<HTMLSelectElement>('#camb-engine-select');
+    engineSel?.addEventListener('change', () => {
+      this.params.codeTarget = engineSel.value === 'class' ? 'class' : 'camb';
+      this.scheduleRun(20);
+    });
+
+    const nlSel = this.root.querySelector<HTMLSelectElement>('#camb-nl-select');
+    nlSel?.addEventListener('change', () => {
+      const v = nlSel.value;
+      this.params.nonlinearModel =
+        v === 'linear' || v === 'hmcode2020' ? v : 'halofit_takahashi';
+      this.scheduleRun(20);
+    });
+
+    const sliders = this.root.querySelectorAll<HTMLInputElement>('input[data-param]');
+    sliders.forEach((slider) => {
+      slider.addEventListener('input', () => {
+        const key = slider.dataset.param as keyof CambClassParams;
+        const parsed = Number.parseFloat(slider.value);
+        if (!Number.isFinite(parsed)) return;
+        (this.params as unknown as Record<string, unknown>)[key] = parsed;
+        // Clear preset to null on manual parameter edit
+        this.params.preset = null;
+        if (presetSel) presetSel.value = 'custom';
+        const valEl = this.root?.querySelector<HTMLElement>(`#camb-val-${key}`);
+        if (valEl) valEl.textContent = safeFixed(parsed, 4);
+        this.scheduleRun(110);
+      });
+    });
+
+    // WCAG 2.2 AA roving tablist with ArrowLeft / ArrowRight / Home / End
+    const tablist = this.root.querySelector<HTMLElement>('#camb-tablist');
+    if (tablist) {
+      this.unbindTablist = bindRovingTablist(tablist, '.camb-tab-btn');
+      const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('.camb-tab-btn'));
+      tabs.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const tab = (btn.dataset.tab as TabId) ?? 'cmb';
+          this.setActiveTab(tab);
+        });
+      });
+    }
+
+    // CMB channel chips
+    const chBtns = this.root.querySelectorAll<HTMLButtonElement>('[data-cmb-ch]');
+    chBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeCmbChannel = (btn.dataset.cmbCh as CmbChannelId) ?? 'tt';
+        chBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        this.renderCmbCanvas();
+      });
+    });
+
+    // Export chips
+    const expBtns = this.root.querySelectorAll<HTMLButtonElement>('[data-export-kind]');
+    expBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.activeExportKind =
+          (btn.dataset.exportKind as 'python' | 'ini' | 'bibtex') ?? 'python';
+        expBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        this.renderExportPane();
+      });
+    });
+
+    this.root.querySelector('#camb-copy-btn')?.addEventListener('click', () => {
+      const content = this.currentExportText();
+      if (!content) return;
+      void navigator.clipboard?.writeText(content);
+      this.opts.onNotify?.('Copied to clipboard', this.currentExportFilename());
+    });
+
+    this.root.querySelector('#camb-download-btn')?.addEventListener('click', () => {
+      const content = this.currentExportText();
+      if (!content) return;
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = this.currentExportFilename();
+      a.click();
+      URL.revokeObjectURL(url);
+      this.opts.onNotify?.('Downloaded export', this.currentExportFilename());
+    });
+
+    // Keyboard Escape + Tab focus trap
+    this.boundKeydown = (e: KeyboardEvent) => {
+      if (!this.isOpenState || !this.root) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusable = Array.from(
+          this.root.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', this.boundKeydown);
+  }
+
+  private syncControlsFromParams(): void {
+    if (!this.root) return;
+    const presetSel = this.root.querySelector<HTMLSelectElement>('#camb-preset-select');
+    if (presetSel) presetSel.value = this.params.preset ?? 'custom';
+    const engineSel = this.root.querySelector<HTMLSelectElement>('#camb-engine-select');
+    if (engineSel) engineSel.value = this.params.codeTarget;
+    const nlSel = this.root.querySelector<HTMLSelectElement>('#camb-nl-select');
+    if (nlSel) nlSel.value = this.params.nonlinearModel;
+
+    const sliderKeys: (keyof CambClassParams)[] = [
+      'h0',
+      'omegaBH2',
+      'omegaCH2',
+      'tauReio',
+      'ln10As',
+      'nS',
+      'sumMnuEv',
+      'nEff',
+      'w0',
+      'wa',
+      'rTensor',
+      'redshiftPk',
+    ];
+    for (const key of sliderKeys) {
+      const val = Number(this.params[key]);
+      const input = this.root.querySelector<HTMLInputElement>(`#camb-slider-${key}`);
+      if (input) input.value = String(val);
+      const valEl = this.root.querySelector<HTMLElement>(`#camb-val-${key}`);
+      if (valEl) valEl.textContent = safeFixed(val, 4);
+    }
+  }
+
+  private setActiveTab(tab: TabId): void {
+    if (!this.root) return;
+    const tabs = Array.from(this.root.querySelectorAll<HTMLButtonElement>('#camb-tablist .camb-tab-btn'));
+    syncRovingTablistState(tabs, (t) => t.dataset.tab === tab);
+
+    const panes: Record<TabId, string> = {
+      cmb: '#camb-pane-cmb',
+      pk: '#camb-pane-pk',
+      derived: '#camb-pane-derived',
+      export: '#camb-pane-export',
+    };
+    (Object.keys(panes) as TabId[]).forEach((k) => {
+      const el = this.root?.querySelector<HTMLElement>(panes[k]);
+      if (el) el.style.display = k === tab ? 'block' : 'none';
+    });
+
+    if (tab === 'cmb') this.renderCmbCanvas();
+    if (tab === 'pk') this.renderPkCanvas();
+    if (tab === 'derived') this.renderDerivedTable();
+    if (tab === 'export') this.renderExportPane();
+  }
+
+  private scheduleRun(delayMs: number): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.runModel();
+    }, delayMs);
+  }
+
+  private async fetchStatus(): Promise<void> {
+    if (this.statusAbortController) {
+      this.statusAbortController.abort();
+    }
+    const ctrl = new AbortController();
+    this.statusAbortController = ctrl;
+    const gen = ++this.statusRequestGen;
+
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/camb-class/status`, {
+        signal: ctrl.signal,
+      });
+      if (!res.ok || gen !== this.statusRequestGen) return;
+      const data = (await res.json()) as CambClassEngineStatus;
+      if (gen !== this.statusRequestGen) return;
+      const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
+      if (pill) {
+        if (data.camb_available && data.classy_available) {
+          pill.textContent = `Native Rust + CAMB ${data.camb_version ?? ''} / CLASS ${data.classy_version ?? ''}`.trim();
+        } else if (data.camb_available) {
+          pill.textContent = `Native Rust + CAMB ${data.camb_version ?? ''}`.trim();
+        } else if (data.classy_available) {
+          pill.textContent = `Native Rust + CLASS ${data.classy_version ?? ''}`.trim();
+        } else {
+          pill.textContent = 'Native Rust Boltzmann Solver';
+        }
+      }
+    } catch {
+      // Ignore abort or transient offline status
+    }
+  }
+
+  private async runModel(): Promise<void> {
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+    }
+    const ctrl = new AbortController();
+    this.runAbortController = ctrl;
+    const gen = ++this.runRequestGen;
+
+    const payload = {
+      preset: this.params.preset,
+      code_target: this.params.codeTarget,
+      nonlinear_model: this.params.nonlinearModel,
+      h0: this.params.h0,
+      omega_b_h2: this.params.omegaBH2,
+      omega_c_h2: this.params.omegaCH2,
+      tau_reio: this.params.tauReio,
+      ln10_10_as: this.params.ln10As,
+      n_s: this.params.nS,
+      sum_mnu_ev: this.params.sumMnuEv,
+      n_eff: this.params.nEff,
+      w0: this.params.w0,
+      wa: this.params.wa,
+      r_tensor: this.params.rTensor,
+      redshift_pk: this.params.redshiftPk,
+      l_max: this.params.lMax,
+      num_k: 160,
+    };
+
+    try {
+      const res = await fetch(`${API_BASE}/api/toolkits/camb-class/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      if (gen !== this.runRequestGen) return;
+      if (!res.ok) {
+        const errObj = (await res.json().catch(() => ({}))) as { error?: string };
+        this.showError(errObj.error ?? `Solver request failed (HTTP ${res.status})`);
+        return;
+      }
+      const data = (await res.json()) as CambClassResponse;
+      if (gen !== this.runRequestGen) return;
+      this.lastResponse = data;
+      this.showError(null);
+      this.updateKpis();
+      this.renderCmbCanvas();
+      this.renderPkCanvas();
+      this.renderDerivedTable();
+      this.renderExportPane();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (gen !== this.runRequestGen) return;
+      this.showError('Unable to reach CAMB / CLASS Boltzmann API endpoint.');
+    }
+  }
+
+  private showError(message: string | null): void {
+    const box = this.root?.querySelector<HTMLElement>('#camb-error-box');
+    if (!box) return;
+    if (!message) {
+      box.style.display = 'none';
+      box.textContent = '';
+    } else {
+      box.style.display = 'block';
+      box.textContent = message;
+    }
+  }
+
+  private updateKpis(): void {
+    if (!this.root || !this.lastResponse) return;
+    const d = this.lastResponse.derived;
+    const set = (id: string, text: string) => {
+      const el = this.root?.querySelector<HTMLElement>(id);
+      if (el) el.textContent = text;
+    };
+    set('#camb-kpi-rd', `${safeFixed(d.r_d_mpc, 2)} Mpc`);
+    set('#camb-kpi-theta', safeFixed(d.theta_star_100, 4));
+    set('#camb-kpi-sigma8', safeFixed(d.sigma_8_z0, 4));
+    set('#camb-kpi-s8', safeFixed(d.s_8, 4));
+  }
+
+  private renderCmbCanvas(): void {
+    if (!this.root || !this.lastResponse) return;
+    const canvas = this.root.querySelector<HTMLCanvasElement>('#camb-cmb-canvas');
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(320, Math.floor(rect.width || 720));
+    const height = Math.max(240, Math.floor(rect.height || 360));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    ctx.clearRect(0, 0, width, height);
+    const pad = { left: 68, right: 24, top: 28, bottom: 42 };
+    const plotW = width - pad.left - pad.right;
+    const plotH = height - pad.top - pad.bottom;
+
+    const samples = this.lastResponse.cmb;
+    if (samples.length < 2) return;
+
+    const ch = this.activeCmbChannel;
+    const getVal = (s: CmbSpectrumSample): number => {
+      switch (ch) {
+        case 'tt':
+          return s.d_tt_uk2;
+        case 'te':
+          return s.d_te_uk2;
+        case 'ee':
+          return s.d_ee_uk2;
+        case 'bb':
+          return s.d_bb_uk2;
+        case 'phiphi':
+          return s.d_phiphi_1e7;
+      }
+    };
+
+    const useLogY = ch === 'bb' || ch === 'phiphi';
+    const xMin = Math.log10(2);
+    const xMax = Math.log10(Math.max(500, samples[samples.length - 1].ell));
+
+    const vals = samples.map(getVal).filter((v) => Number.isFinite(v));
+    let yMin = useLogY ? -5 : Math.min(0, ...vals);
+    let yMax = useLogY ? 1 : Math.max(1e-3, ...vals) * 1.12;
+    if (ch === 'te') {
+      const absMax = Math.max(10, ...vals.map((v) => Math.abs(v))) * 1.15;
+      yMin = -absMax;
+      yMax = absMax;
+    } else if (useLogY) {
+      const pos = vals.filter((v) => v > 1e-6);
+      const minLog = pos.length ? Math.floor(Math.log10(Math.min(...pos))) : -5;
+      const maxLog = pos.length ? Math.ceil(Math.log10(Math.max(...pos))) : 1;
+      yMin = Math.max(-6, minLog);
+      yMax = Math.max(yMin + 1, maxLog);
+    }
+
+    const toX = (ell: number) => pad.left + ((Math.log10(Math.max(2, ell)) - xMin) / (xMax - xMin)) * plotW;
+    const toY = (v: number) => {
+      const mapped = useLogY ? Math.log10(Math.max(1e-6, v)) : v;
+      return pad.top + plotH - ((mapped - yMin) / Math.max(1e-9, yMax - yMin)) * plotH;
+    };
+
+    // Grid and axes
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.top + (plotH * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+    ctx.beginPath();
+    ctx.moveTo(pad.left, pad.top);
+    ctx.lineTo(pad.left, pad.top + plotH);
+    ctx.lineTo(pad.left + plotW, pad.top + plotH);
+    ctx.stroke();
+
+    // Primary curve
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    samples.forEach((s, i) => {
+      const x = toX(s.ell);
+      const y = toY(getVal(s));
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // For BB, overlay primordial tensor vs lensing components
+    if (ch === 'bb') {
+      ctx.strokeStyle = '#f59e0b';
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      samples.forEach((s, i) => {
+        const x = toX(s.ell);
+        const y = toY(s.d_bb_lensing_uk2);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Labels (zero raw LaTeX)
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    for (const tick of [2, 10, 50, 200, 500, 1000, 2500]) {
+      if (tick > samples[samples.length - 1].ell) continue;
+      const x = toX(tick);
+      ctx.fillText(String(tick), x, pad.top + plotH + 16);
+    }
+    ctx.fillText('Multipole l (log scale)', pad.left + plotW / 2, height - 8);
+
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const yVal = yMax - ((yMax - yMin) * i) / 4;
+      const y = pad.top + (plotH * i) / 4 + 4;
+      const lbl = useLogY ? `1e${safeFixed(yVal, 1)}` : safeFixed(yVal, yMax < 10 ? 2 : 0);
+      ctx.fillText(lbl, pad.left - 8, y);
+    }
+
+    const titleMap: Record<CmbChannelId, string> = {
+      tt: 'CMB Temperature Spectrum D(l) TT (uK^2)',
+      te: 'CMB Cross-Spectrum D(l) TE (uK^2)',
+      ee: 'CMB E-Mode Polarization D(l) EE (uK^2)',
+      bb: 'CMB B-Mode Polarization D(l) BB (uK^2) - Total (blue) vs Lensing (amber)',
+      phiphi: 'CMB Lensing Potential 10^7 [L(L+1)]^2 C_L / 2pi',
+    };
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(titleMap[ch], pad.left + 4, 18);
+  }
+
+  private renderPkCanvas(): void {
+    if (!this.root || !this.lastResponse) return;
+    const canvas = this.root.querySelector<HTMLCanvasElement>('#camb-pk-canvas');
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(320, Math.floor(rect.width || 720));
+    const height = Math.max(240, Math.floor(rect.height || 360));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    ctx.clearRect(0, 0, width, height);
+    const pad = { left: 68, right: 24, top: 28, bottom: 42 };
+    const plotW = width - pad.left - pad.right;
+    const plotH = height - pad.top - pad.bottom;
+
+    const pts = this.lastResponse.matter_pk;
+    if (pts.length < 2) return;
+
+    const xMin = -4;
+    const xMax = 1;
+    const yMin = -1;
+    const yMax = 5;
+
+    const toX = (k: number) => pad.left + ((Math.log10(Math.max(1e-4, k)) - xMin) / (xMax - xMin)) * plotW;
+    const toY = (p: number) => pad.top + plotH - ((Math.log10(Math.max(1e-2, p)) - yMin) / (yMax - yMin)) * plotH;
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 6; i++) {
+      const y = pad.top + (plotH * i) / 6;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+    ctx.beginPath();
+    ctx.moveTo(pad.left, pad.top);
+    ctx.lineTo(pad.left, pad.top + plotH);
+    ctx.lineTo(pad.left + plotW, pad.top + plotH);
+    ctx.stroke();
+
+    // Massless-neutrino linear reference (dashed slate)
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.7)';
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = toX(p.k_h_mpc);
+      const y = toY(p.p_massless_nu_mpc3_h3);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Linear P(k, z)
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = toX(p.k_h_mpc);
+      const y = toY(p.p_lin_mpc3_h3);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Nonlinear P(k, z)
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const x = toX(p.k_h_mpc);
+      const y = toY(p.p_nl_mpc3_h3);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    for (const exp of [-4, -3, -2, -1, 0, 1]) {
+      const x = pad.left + ((exp - xMin) / (xMax - xMin)) * plotW;
+      ctx.fillText(`1e${exp}`, x, pad.top + plotH + 16);
+    }
+    ctx.fillText('Wavenumber k (h/Mpc)', pad.left + plotW / 2, height - 8);
+
+    ctx.textAlign = 'right';
+    for (let exp = yMin; exp <= yMax; exp++) {
+      const y = pad.top + plotH - ((exp - yMin) / (yMax - yMin)) * plotH + 4;
+      ctx.fillText(`1e${exp}`, pad.left - 8, y);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText(
+      `Matter Power Spectrum P(k, z=${safeFixed(this.params.redshiftPk, 2)}) - Nonlinear (orange), Linear (blue), Massless nu (dashed)`,
+      pad.left + 4,
+      18,
+    );
+  }
+
+  private renderDerivedTable(): void {
+    if (!this.root || !this.lastResponse) return;
+    const tbody = this.root.querySelector<HTMLElement>('#camb-derived-tbody');
+    if (!tbody) return;
+    const d = this.lastResponse.derived;
+    const rows: [string, string, string][] = [
+      ['BAO Drag-Epoch Sound Horizon', 'r_d', `${safeFixed(d.r_d_mpc, 3)} Mpc`],
+      ['Recombination Sound Horizon', 'r_s(z_*)', `${safeFixed(d.r_s_star_mpc, 3)} Mpc`],
+      ['Acoustic Angular Scale', '100 theta_*', safeFixed(d.theta_star_100, 5)],
+      ['Matter Fluctuation Amplitude (z=0)', 'sigma_8(0)', safeFixed(d.sigma_8_z0, 4)],
+      ['Matter Fluctuation Amplitude (z)', 'sigma_8(z)', safeFixed(d.sigma_8_z, 4)],
+      ['Structure Growth Parameter', 'S_8', safeFixed(d.s_8, 4)],
+      ['Total Matter Density', 'Omega_m', safeFixed(d.omega_m, 4)],
+      ['Dark Energy Density', 'Omega_DE', safeFixed(d.omega_lambda, 4)],
+      ['Neutrino Mass Fraction', 'f_nu', safeFixed(d.f_nu, 5)],
+      ['Max Neutrino P(k) Suppression', 'Delta P / P', `-${safeFixed(d.max_nu_suppression_pct, 2)} %`],
+      ['Matter-Radiation Equality', 'z_eq', safeFixed(d.z_eq, 1)],
+      ['Equality Wavenumber', 'k_eq', `${safeFixed(d.k_eq_mpc, 5)} /Mpc`],
+      ['Recombination Redshift', 'z_*', safeFixed(d.z_star, 2)],
+      ['Drag Epoch Redshift', 'z_d', safeFixed(d.z_drag, 2)],
+      ['Angular Diameter Distance to CMB', 'D_A(z_*)', `${safeFixed(d.da_star_mpc, 3)} Mpc`],
+      ['Cosmic Age', 't_0', `${safeFixed(d.age_gyr, 3)} Gyr`],
+      ['Linear Growth Rate', 'f(z)', safeFixed(d.growth_rate_f_z, 4)],
+      ['Primordial Scalar Amplitude', 'A_s', safeExp(d.a_s, 4)],
+      ['First Acoustic Peak Multipole', 'l_peak1', String(d.ell_peak1)],
+    ];
+    tbody.innerHTML = rows
+      .map(
+        ([name, sym, val]) =>
+          `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(sym)}</td><td>${escapeHtml(val)}</td></tr>`,
+      )
+      .join('');
+  }
+
+  private currentExportText(): string {
+    if (!this.lastResponse) return '';
+    if (this.activeExportKind === 'python') return this.lastResponse.run_camb_class_py;
+    if (this.activeExportKind === 'ini') return this.lastResponse.params_ini;
+    return this.lastResponse.bibtex;
+  }
+
+  private currentExportFilename(): string {
+    if (this.activeExportKind === 'python') return 'run_camb_class.py';
+    if (this.activeExportKind === 'ini') return 'params.ini';
+    return 'camb_class_citations.bib';
+  }
+
+  private renderExportPane(): void {
+    const pre = this.root?.querySelector<HTMLElement>('#camb-export-pre');
+    if (pre) {
+      pre.textContent = this.currentExportText();
+    }
+  }
+}

@@ -58,4 +58,19 @@ describe('spectralDecimation (CARTA min/max envelope)', () => {
     assert.equal(minF, 0.01);
     assert.equal(maxF, 12.8);
   });
+
+  it('decimateMinMaxPairs filters non-finite entries in the non-decimated early return', () => {
+    const pairs = [
+      { v: -100, f: 1.0 },
+      { v: Number.NaN, f: 0.8 },
+      { v: 0, f: Number.POSITIVE_INFINITY },
+      { v: 50, f: Number.NaN },
+      { v: 100, f: 0.4 },
+    ];
+    const out = decimateMinMaxPairs(pairs, 50);
+    assert.deepEqual(out, [
+      { v: -100, f: 1.0 },
+      { v: 100, f: 0.4 },
+    ]);
+  });
 });

@@ -648,22 +648,34 @@ fn resolve_params(req: &CosmoEvoRequest) -> ResolvedCosmoParams {
         preset: req.preset,
         log10_m_vir_z0: req
             .log10_m_vir_z0
+            .filter(|v| v.is_finite())
             .unwrap_or(spec.log10_m_vir_z0)
             .clamp(9.8, 15.0),
-        eta_m_norm: req.eta_m_norm.unwrap_or(spec.eta_m_norm).clamp(0.2, 12.0),
+        eta_m_norm: req
+            .eta_m_norm
+            .filter(|v| v.is_finite())
+            .unwrap_or(spec.eta_m_norm)
+            .clamp(0.2, 12.0),
         agn_feedback_strength: req
             .agn_feedback_strength
+            .filter(|v| v.is_finite())
             .unwrap_or(spec.agn_feedback_strength)
             .clamp(0.0, 3.5),
         agn_eject_strength: req
             .agn_eject_strength
+            .filter(|v| v.is_finite())
             .unwrap_or(spec.agn_eject_strength)
             .clamp(0.0, 3.0),
         log10_m_shock: req
             .log10_m_shock
+            .filter(|v| v.is_finite())
             .unwrap_or(spec.log10_m_shock)
             .clamp(11.2, 12.4),
-        burstiness: req.burstiness.unwrap_or(spec.burstiness).clamp(0.0, 1.0),
+        burstiness: req
+            .burstiness
+            .filter(|v| v.is_finite())
+            .unwrap_or(spec.burstiness)
+            .clamp(0.0, 1.0),
         spec,
     }
 }
@@ -1297,52 +1309,82 @@ fn match_snapshot_name(name: &str, is_dir: bool) -> Option<(u32, &'static str)> 
     None
 }
 
+const SANITIZED_SCAN_ERR: &str = "Invalid or inaccessible snapshot directory.";
+
 fn dir_hdf5_size_bytes_bounded(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut sum = 0u64;
     for entry in rd.take(128).flatten() {
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if meta.is_file() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.ends_with(".hdf5") || name.ends_with(".h5") {
-                sum = sum.saturating_add(meta.len());
-            }
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".hdf5") || name.ends_with(".h5") {
+            sum = sum.saturating_add(meta.len());
         }
     }
     sum
 }
 
 /// Safely scan a local directory (non-recursive 1-level, bounded file limit, rejecting `..`
-/// traversal) for ordered cosmological simulation snapshot sequences (`snapdir_NNN`,
+/// traversal and symlinks) for ordered cosmological simulation snapshot sequences (`snapdir_NNN`,
 /// `snap_*_NNN.hdf5`, `snapshot_NNN.hdf5`, `cutout_*.hdf5`).
+///
+/// All filesystem validation failures return a uniform sanitized error message without leaking
+/// host filesystem structure.
 pub fn scan_snapshot_sequence(dir_str: &str) -> Result<SnapshotScanResult, String> {
+    scan_snapshot_sequence_impl(dir_str, None)
+}
+
+/// Root-confined variant of [`scan_snapshot_sequence`] that additionally requires the canonicalized
+/// target directory to reside inside at least one of `allowed_roots`.
+pub fn scan_snapshot_sequence_under_roots<P: AsRef<Path>>(
+    dir_str: &str,
+    allowed_roots: &[P],
+) -> Result<SnapshotScanResult, String> {
+    let roots: Vec<&Path> = allowed_roots.iter().map(AsRef::as_ref).collect();
+    scan_snapshot_sequence_impl(dir_str, Some(&roots))
+}
+
+fn scan_snapshot_sequence_impl(
+    dir_str: &str,
+    allowed_roots: Option<&[&Path]>,
+) -> Result<SnapshotScanResult, String> {
     let trimmed = dir_str.trim();
-    if trimmed.is_empty() {
-        return Err("Directory path must not be empty".to_string());
-    }
-    if trimmed.contains('\0') {
-        return Err("Directory path contains invalid null byte".to_string());
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(SANITIZED_SCAN_ERR.to_string());
     }
 
     let path = Path::new(trimmed);
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
-            return Err("Path traversal ('..') is not permitted in snapshot scanner".to_string());
+            return Err(SANITIZED_SCAN_ERR.to_string());
         }
     }
-    if !path.exists() {
-        return Err(format!("Directory does not exist: {trimmed}"));
-    }
-    if !path.is_dir() {
-        return Err(format!("Path is not a directory: {trimmed}"));
+
+    // Use symlink_metadata so symlink targets cannot be followed or probed.
+    let meta = std::fs::symlink_metadata(path).map_err(|_| SANITIZED_SCAN_ERR.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SANITIZED_SCAN_ERR.to_string());
     }
 
-    let rd = std::fs::read_dir(path)
-        .map_err(|e| format!("Failed to read directory '{trimmed}': {e}"))?;
+    let canonical = std::fs::canonicalize(path).map_err(|_| SANITIZED_SCAN_ERR.to_string())?;
+    if let Some(roots) = allowed_roots {
+        let within_allowed_root = roots
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .any(|root| canonical.starts_with(&root));
+        if !within_allowed_root {
+            return Err(SANITIZED_SCAN_ERR.to_string());
+        }
+    }
+
+    let rd = std::fs::read_dir(&canonical).map_err(|_| SANITIZED_SCAN_ERR.to_string())?;
 
     let mut total_scanned = 0usize;
     let mut truncated = false;
@@ -1357,11 +1399,15 @@ pub fn scan_snapshot_sequence(dir_str: &str) -> Result<SnapshotScanResult, Strin
         let Ok(entry) = entry_res else {
             continue;
         };
-        let Ok(meta) = entry.metadata() else {
+        let entry_path = entry.path();
+        let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
             continue;
         };
-        let is_dir = meta.is_dir();
-        let is_file = meta.is_file();
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = entry_meta.is_dir();
+        let is_file = entry_meta.is_file();
         if !is_dir && !is_file {
             continue;
         }
@@ -1372,9 +1418,9 @@ pub fn scan_snapshot_sequence(dir_str: &str) -> Result<SnapshotScanResult, Strin
                 continue;
             }
             let bytes = if is_dir {
-                dir_hdf5_size_bytes_bounded(&entry.path())
+                dir_hdf5_size_bytes_bounded(&entry_path)
             } else {
-                meta.len()
+                entry_meta.len()
             };
             let size_mb = (bytes as f64) / (1024.0 * 1024.0);
             raw_matches.push((snap_num, fname, is_dir, size_mb, guess));
@@ -1852,5 +1898,88 @@ mod tests {
             assert!(bib.contains("@ARTICLE{Dekel2006"));
             assert!(bib.contains("@ARTICLE{Tumlinson2017"));
         }
+    }
+
+    #[test]
+    fn test_resolve_params_filters_non_finite_overrides() {
+        let spec = CosmoEvoPreset::Fire2M12iMw.spec();
+        let req = CosmoEvoRequest {
+            preset: CosmoEvoPreset::Fire2M12iMw,
+            log10_m_vir_z0: Some(f64::NAN),
+            eta_m_norm: Some(f64::INFINITY),
+            agn_feedback_strength: Some(f64::NEG_INFINITY),
+            agn_eject_strength: Some(f64::NAN),
+            log10_m_shock: Some(f64::INFINITY),
+            burstiness: Some(f64::NAN),
+        };
+        let p = resolve_params(&req);
+        assert!((p.log10_m_vir_z0 - spec.log10_m_vir_z0).abs() < 1e-12);
+        assert!((p.eta_m_norm - spec.eta_m_norm).abs() < 1e-12);
+        assert!((p.agn_feedback_strength - spec.agn_feedback_strength).abs() < 1e-12);
+        assert!((p.agn_eject_strength - spec.agn_eject_strength).abs() < 1e-12);
+        assert!((p.log10_m_shock - spec.log10_m_shock).abs() < 1e-12);
+        assert!((p.burstiness - spec.burstiness).abs() < 1e-12);
+
+        let res = analyze_cosmo_evolution(&req);
+        assert!(res.steps.iter().all(|s| s.m_vir_msun.is_finite() && s.sfr_msun_yr.is_finite()));
+    }
+
+    #[test]
+    fn test_scan_snapshot_sequence_blocks_symlinks_escapes_and_sanitizes_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "cgs-w46a-scan-sec-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("snap_m50n512_001.hdf5"), vec![0u8; 512]).unwrap();
+        std::fs::write(allowed.join("snap_m50n512_002.hdf5"), vec![0u8; 512]).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, base.join("link_to_outside")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("snap_m50n512_001.hdf5"),
+                allowed.join("snap_m50n512_001.hdf5"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, allowed.join("snapdir_009")).unwrap();
+
+            // Direct symlink target must be rejected with uniform sanitized error
+            let link_err = scan_snapshot_sequence(base.join("link_to_outside").to_str().unwrap())
+                .expect_err("symlink target dir must be rejected");
+            assert_eq!(link_err, SANITIZED_SCAN_ERR);
+
+            // Symlink entries inside a valid dir must be skipped (only real file matched)
+            let ok = scan_snapshot_sequence_under_roots(
+                allowed.to_str().unwrap(),
+                std::slice::from_ref(&allowed),
+            )
+            .expect("allowed dir should scan");
+            assert_eq!(ok.matched_count, 1);
+            assert_eq!(ok.entries[0].filename, "snap_m50n512_002.hdf5");
+        }
+
+        // Root confinement must reject outside directory with the exact same sanitized error
+        let outside_err = scan_snapshot_sequence_under_roots(
+            outside.to_str().unwrap(),
+            std::slice::from_ref(&allowed),
+        )
+        .expect_err("outside dir must be rejected");
+        let missing_err = scan_snapshot_sequence("/nonexistent_cgs_probe_dir_xyz")
+            .expect_err("missing dir must be rejected");
+        let file_err = scan_snapshot_sequence(
+            allowed.join("snap_m50n512_002.hdf5").to_str().unwrap(),
+        )
+        .expect_err("file path must be rejected");
+        assert_eq!(outside_err, SANITIZED_SCAN_ERR);
+        assert_eq!(missing_err, SANITIZED_SCAN_ERR);
+        assert_eq!(file_err, SANITIZED_SCAN_ERR);
+        assert!(!missing_err.contains("nonexistent_cgs_probe_dir_xyz"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

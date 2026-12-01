@@ -1,0 +1,1092 @@
+import { API_BASE } from '../api/client';
+import { escapeHtml } from '../utils/mathFormat';
+
+export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
+export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
+export type PhoebePresetId =
+  | 'detached_kepler'
+  | 'semi_detached_algol'
+  | 'contact_wuma'
+  | 'eccentric_eb';
+export type PhoebeTabId = 'lc_rv' | 'roche' | 'script' | 'bibtex';
+
+export interface PhoebeRunConfig {
+  preset?: string | null;
+  target_name: string;
+  morphology: PhoebeMorphology;
+  passband: PhoebePassband;
+  period_days: number;
+  m1_msun: number;
+  mass_ratio_q: number;
+  r1_rsun: number;
+  r2_rsun: number;
+  fillout_factor: number;
+  teff1_k: number;
+  teff2_k: number;
+  inclination_deg: number;
+  eccentricity: number;
+  omega_deg: number;
+  gamma_kms: number;
+  ld1_u1: number;
+  ld1_u2: number;
+  ld2_u1: number;
+  ld2_u2: number;
+  albedo1: number;
+  albedo2: number;
+  third_light: number;
+  include_ellipsoidal: boolean;
+  include_reflection: boolean;
+  include_beaming: boolean;
+  n_phases: number;
+  lc_noise_ppm: number;
+  rv_noise_kms: number;
+  seed: number;
+}
+
+interface PhoebeLightCurvePoint {
+  phase: number;
+  flux_norm: number;
+  flux_eclipse_only: number;
+  delta_ellipsoidal: number;
+  delta_reflection: number;
+  delta_beaming: number;
+  delta_mag: number;
+  obs_flux: number;
+  obs_err: number;
+  sky_sep_rsun: number;
+}
+
+interface PhoebeRvPoint {
+  phase: number;
+  rv1_kms: number;
+  rv2_kms: number;
+  obs_rv1_kms: number;
+  obs_rv2_kms: number;
+  rv_err_kms: number;
+}
+
+interface RocheContourPoint {
+  x: number;
+  y: number;
+}
+
+interface PhoebeRocheGeometry {
+  morphology: PhoebeMorphology;
+  x_l1: number;
+  x_l2: number;
+  omega_l1: number;
+  omega_l2: number;
+  omega1: number;
+  omega2: number;
+  r_lobe1_a: number;
+  r_lobe2_a: number;
+  r1_eff_rsun: number;
+  r2_eff_rsun: number;
+  r1_over_rl1: number;
+  r2_over_rl2: number;
+  fillout_factor: number;
+  primary_contour: RocheContourPoint[];
+  secondary_contour: RocheContourPoint[];
+  lobe1_contour: RocheContourPoint[];
+  lobe2_contour: RocheContourPoint[];
+}
+
+interface PhoebeDerivedMetrics {
+  semi_major_axis_rsun: number;
+  semi_major_axis_au: number;
+  m1_msun: number;
+  m2_msun: number;
+  total_mass_msun: number;
+  k1_kms: number;
+  k2_kms: number;
+  mass_function_msun: number;
+  m1_sin3i_msun: number;
+  m2_sin3i_msun: number;
+  l1_lsun: number;
+  l2_lsun: number;
+  flux_ratio_j: number;
+  primary_eclipse_depth: number;
+  secondary_eclipse_depth: number;
+  primary_eclipse_mag: number;
+  secondary_eclipse_mag: number;
+  secondary_eclipse_phase: number;
+  ellipsoidal_amp_ppm: number;
+  reflection_amp_ppm: number;
+  beaming_amp_ppm: number;
+  is_eclipsing: boolean;
+  is_total_eclipse: boolean;
+  lc_reduced_chi2: number;
+  rv_reduced_chi2: number;
+}
+
+interface PhoebeRunResponse {
+  toolkit_id: string;
+  engine_mode: string;
+  config: PhoebeRunConfig;
+  roche: PhoebeRocheGeometry;
+  derived: PhoebeDerivedMetrics;
+  light_curve: PhoebeLightCurvePoint[];
+  rv_curve: PhoebeRvPoint[];
+  run_phoebe_py: string;
+  bibtex: string;
+}
+
+interface PhoebeBridgeStatus {
+  toolkit_id: string;
+  native_engine: string;
+  native_available: boolean;
+  external_available: boolean;
+  phoebe_available: boolean;
+  phoebe_version: string | null;
+  scipy_available: boolean;
+  emcee_available: boolean;
+  install_command: string;
+  probe_cached: boolean;
+}
+
+export interface PhoebePresetSpec {
+  id: PhoebePresetId;
+  label: string;
+  config: PhoebeRunConfig;
+}
+
+export const PHOEBE_PRESETS: Record<PhoebePresetId, PhoebePresetSpec> = {
+  detached_kepler: {
+    id: 'detached_kepler',
+    label: 'Detached MS (Kepler)',
+    config: {
+      preset: 'detached_kepler',
+      target_name: 'Kepler_Detached_EB',
+      morphology: 'detached',
+      passband: 'kepler',
+      period_days: 4.2,
+      m1_msun: 1.35,
+      mass_ratio_q: 0.78,
+      r1_rsun: 1.45,
+      r2_rsun: 1.08,
+      fillout_factor: 0.0,
+      teff1_k: 6500,
+      teff2_k: 5650,
+      inclination_deg: 88.5,
+      eccentricity: 0.0,
+      omega_deg: 90.0,
+      gamma_kms: -8.5,
+      ld1_u1: 0.34,
+      ld1_u2: 0.28,
+      ld2_u1: 0.44,
+      ld2_u2: 0.23,
+      albedo1: 0.5,
+      albedo2: 0.5,
+      third_light: 0.0,
+      include_ellipsoidal: true,
+      include_reflection: true,
+      include_beaming: true,
+      n_phases: 201,
+      lc_noise_ppm: 1000,
+      rv_noise_kms: 1.5,
+      seed: 1010,
+    },
+  },
+  semi_detached_algol: {
+    id: 'semi_detached_algol',
+    label: 'Semi-Detached (Algol)',
+    config: {
+      preset: 'semi_detached_algol',
+      target_name: 'Algol_Beta_Per',
+      morphology: 'semi_detached',
+      passband: 'johnson_v',
+      period_days: 2.8673,
+      m1_msun: 3.17,
+      mass_ratio_q: 0.22,
+      r1_rsun: 2.73,
+      r2_rsun: 3.48,
+      fillout_factor: 0.0,
+      teff1_k: 13000,
+      teff2_k: 4500,
+      inclination_deg: 81.4,
+      eccentricity: 0.0,
+      omega_deg: 90.0,
+      gamma_kms: 4.0,
+      ld1_u1: 0.28,
+      ld1_u2: 0.24,
+      ld2_u1: 0.62,
+      ld2_u2: 0.16,
+      albedo1: 1.0,
+      albedo2: 0.5,
+      third_light: 0.06,
+      include_ellipsoidal: true,
+      include_reflection: true,
+      include_beaming: true,
+      n_phases: 201,
+      lc_noise_ppm: 1800,
+      rv_noise_kms: 2.5,
+      seed: 2024,
+    },
+  },
+  contact_wuma: {
+    id: 'contact_wuma',
+    label: 'Overcontact (W UMa)',
+    config: {
+      preset: 'contact_wuma',
+      target_name: 'W_UMa_Contact',
+      morphology: 'contact',
+      passband: 'tess',
+      period_days: 0.3336,
+      m1_msun: 1.19,
+      mass_ratio_q: 0.48,
+      r1_rsun: 1.08,
+      r2_rsun: 0.78,
+      fillout_factor: 0.25,
+      teff1_k: 6100,
+      teff2_k: 5950,
+      inclination_deg: 84.0,
+      eccentricity: 0.0,
+      omega_deg: 90.0,
+      gamma_kms: -12.0,
+      ld1_u1: 0.36,
+      ld1_u2: 0.26,
+      ld2_u1: 0.38,
+      ld2_u2: 0.25,
+      albedo1: 0.5,
+      albedo2: 0.5,
+      third_light: 0.0,
+      include_ellipsoidal: true,
+      include_reflection: true,
+      include_beaming: true,
+      n_phases: 201,
+      lc_noise_ppm: 2500,
+      rv_noise_kms: 4.0,
+      seed: 3030,
+    },
+  },
+  eccentric_eb: {
+    id: 'eccentric_eb',
+    label: 'Eccentric EB (DI Her)',
+    config: {
+      preset: 'eccentric_eb',
+      target_name: 'DI_Her_Eccentric',
+      morphology: 'detached',
+      passband: 'kepler',
+      period_days: 10.55,
+      m1_msun: 2.2,
+      mass_ratio_q: 0.85,
+      r1_rsun: 1.95,
+      r2_rsun: 1.7,
+      fillout_factor: 0.0,
+      teff1_k: 8800,
+      teff2_k: 7900,
+      inclination_deg: 88.8,
+      eccentricity: 0.38,
+      omega_deg: 35.0,
+      gamma_kms: 15.0,
+      ld1_u1: 0.25,
+      ld1_u2: 0.28,
+      ld2_u1: 0.29,
+      ld2_u2: 0.27,
+      albedo1: 1.0,
+      albedo2: 1.0,
+      third_light: 0.0,
+      include_ellipsoidal: true,
+      include_reflection: true,
+      include_beaming: true,
+      n_phases: 241,
+      lc_noise_ppm: 1200,
+      rv_noise_kms: 1.8,
+      seed: 4040,
+    },
+  },
+};
+
+export function formatFiniteKpi(val: number | null | undefined, digits = 2, suffix = ''): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 'N/A';
+  return `${val.toFixed(digits)}${suffix}`;
+}
+
+export function resolvePhoebePresetId(raw: string | null | undefined): PhoebePresetId | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  if (key in PHOEBE_PRESETS) return key as PhoebePresetId;
+  if (key === 'algol') return 'semi_detached_algol';
+  if (key === 'wuma') return 'contact_wuma';
+  if (key === 'eccentric') return 'eccentric_eb';
+  if (key === 'detached') return 'detached_kepler';
+  return null;
+}
+
+export interface PhoebeToolkitModalCallbacks {
+  onNotify?: (message: string, sub?: string) => void;
+}
+
+export interface PhoebeOpenOptions {
+  presetId?: string | null;
+  preset?: string | null;
+  popout?: boolean;
+}
+
+export class PhoebeToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly callbacks: PhoebeToolkitModalCallbacks;
+  private overlay: HTMLDivElement | null = null;
+  private activePreset: PhoebePresetId = 'detached_kepler';
+  private activeTab: PhoebeTabId = 'lc_rv';
+  private config: PhoebeRunConfig = { ...PHOEBE_PRESETS.detached_kepler.config };
+  private lastResult: PhoebeRunResponse | null = null;
+  private bridgeStatus: PhoebeBridgeStatus | null = null;
+  private runAbortController: AbortController | null = null;
+  private bridgeAbortController: AbortController | null = null;
+  private runRequestGen = 0;
+  private debounceTimer: number | null = null;
+  private isOpen = false;
+  private onKeyDownBound: ((e: KeyboardEvent) => void) | null = null;
+
+  constructor(callbacks: PhoebeToolkitModalCallbacks = {}) {
+    this.callbacks = callbacks;
+    this.el = document.createElement('div');
+    this.el.className = 'modal-overlay phoebe-toolkit-overlay';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-labelledby', 'phoebe-modal-title');
+    this.el.setAttribute('aria-hidden', 'true');
+  }
+
+  public open(opts: PhoebeOpenOptions = {}): void {
+    const requested = resolvePhoebePresetId(opts.presetId ?? opts.preset);
+    if (requested) {
+      this.activePreset = requested;
+      this.config = { ...PHOEBE_PRESETS[requested].config };
+    }
+
+    if (!this.overlay) {
+      this.buildDom();
+    }
+    if (!this.overlay) return;
+
+    this.isOpen = true;
+    this.overlay.classList.add('open');
+    this.overlay.setAttribute('aria-hidden', 'false');
+    if (opts.popout) {
+      this.overlay.classList.add('phoebe-popout-mode');
+    } else {
+      this.overlay.classList.remove('phoebe-popout-mode');
+    }
+
+    this.syncControlsFromConfig();
+    this.attachKeyHandler();
+    void this.fetchBridgeStatus();
+    void this.runModel();
+  }
+
+  public close(): void {
+    this.isOpen = false;
+    this.clearPendingTimersAndRequests();
+    this.detachKeyHandler();
+    if (this.overlay) {
+      this.overlay.classList.remove('open');
+      this.overlay.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  public destroy(): void {
+    this.close();
+    if (this.overlay) {
+      this.overlay.remove();
+      this.overlay = null;
+    }
+  }
+
+  private clearPendingTimersAndRequests(): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.bridgeAbortController?.abort();
+    this.bridgeAbortController = null;
+  }
+
+  private attachKeyHandler(): void {
+    if (this.onKeyDownBound) return;
+    this.onKeyDownBound = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && this.isOpen) {
+        this.close();
+      }
+    };
+    window.addEventListener('keydown', this.onKeyDownBound);
+  }
+
+  private detachKeyHandler(): void {
+    if (!this.onKeyDownBound) return;
+    window.removeEventListener('keydown', this.onKeyDownBound);
+    this.onKeyDownBound = null;
+  }
+
+  private scheduleRunModel(delayMs = 140): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = window.setTimeout(() => {
+      this.debounceTimer = null;
+      void this.runModel();
+    }, delayMs);
+  }
+
+  private buildDom(): void {
+    const overlay = this.el;
+
+    const presetButtons = (Object.values(PHOEBE_PRESETS) as PhoebePresetSpec[])
+      .map(
+        (p) =>
+          `<button type="button" class="phoebe-preset-btn" data-preset="${escapeHtml(p.id)}" aria-pressed="${
+            p.id === this.activePreset ? 'true' : 'false'
+          }">${escapeHtml(p.label)}</button>`,
+      )
+      .join('');
+
+    overlay.innerHTML = `
+      <div class="modal-card phoebe-modal-card" style="width:min(1180px,96vw);max-height:92vh;display:flex;flex-direction:column;overflow:hidden;">
+        <header class="modal-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border-subtle,rgba(255,255,255,0.12));">
+          <div>
+            <h2 id="phoebe-modal-title" style="margin:0;font-size:1.08rem;">PHOEBE Eclipsing Binary Studio</h2>
+            <p style="margin:2px 0 0;font-size:0.78rem;opacity:0.78;">Roche-potential binary geometry, quadratic limb-darkened light curves, and Keplerian RVs</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="phoebe-bridge-badge" aria-live="polite" style="font-size:0.74rem;padding:4px 8px;border-radius:999px;border:1px solid rgba(148,163,184,0.35);">Native Rust Engine</span>
+            <button type="button" id="phoebe-popout-btn" class="btn-secondary" aria-label="Open PHOEBE Studio in a new tab" style="font-size:0.76rem;padding:5px 10px;">Pop Out</button>
+            <button type="button" id="phoebe-close-btn" class="modal-close-btn" aria-label="Close PHOEBE Studio">&times;</button>
+          </div>
+        </header>
+
+        <div class="phoebe-preset-bar" role="group" aria-label="Binary system presets" style="display:flex;flex-wrap:wrap;gap:6px;padding:10px 18px;border-bottom:1px solid var(--border-subtle,rgba(255,255,255,0.08));">
+          ${presetButtons}
+        </div>
+
+        <div class="phoebe-body" style="display:grid;grid-template-columns:320px 1fr;gap:16px;padding:14px 18px;overflow:auto;flex:1;">
+          <aside class="phoebe-controls" aria-label="Binary parameters" style="display:flex;flex-direction:column;gap:10px;padding-right:6px;">
+            <div class="phoebe-field">
+              <label for="phoebe-morphology">Roche Morphology</label>
+              <select id="phoebe-morphology" style="width:100%;">
+                <option value="detached">Detached</option>
+                <option value="semi_detached">Semi-Detached (Algol)</option>
+                <option value="contact">Contact (W UMa)</option>
+              </select>
+            </div>
+            <div class="phoebe-field">
+              <label for="phoebe-passband">Photometric Passband</label>
+              <select id="phoebe-passband" style="width:100%;">
+                <option value="kepler">Kepler (640 nm)</option>
+                <option value="tess">TESS (786 nm)</option>
+                <option value="johnson_v">Johnson V (550 nm)</option>
+                <option value="johnson_b">Johnson B (445 nm)</option>
+                <option value="sloan_g">SDSS g (477 nm)</option>
+                <option value="sloan_r">SDSS r (623 nm)</option>
+              </select>
+            </div>
+
+            <div class="phoebe-slider-row">
+              <label for="phoebe-period">Period P (days) <span id="phoebe-period-val">4.20</span></label>
+              <input id="phoebe-period" type="range" min="0.25" max="25" step="0.05" value="4.20" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-m1">Primary Mass M<sub>1</sub> (M<sub>&#9737;</sub>) <span id="phoebe-m1-val">1.35</span></label>
+              <input id="phoebe-m1" type="range" min="0.3" max="12" step="0.05" value="1.35" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-q">Mass Ratio q = M<sub>2</sub>/M<sub>1</sub> <span id="phoebe-q-val">0.78</span></label>
+              <input id="phoebe-q" type="range" min="0.1" max="1.5" step="0.02" value="0.78" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-r1">Primary Radius R<sub>1</sub> (R<sub>&#9737;</sub>) <span id="phoebe-r1-val">1.45</span></label>
+              <input id="phoebe-r1" type="range" min="0.3" max="6.0" step="0.05" value="1.45" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-r2">Secondary Radius R<sub>2</sub> (R<sub>&#9737;</sub>) <span id="phoebe-r2-val">1.08</span></label>
+              <input id="phoebe-r2" type="range" min="0.25" max="6.0" step="0.05" value="1.08" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-fillout">Contact Fillout Factor f <span id="phoebe-fillout-val">0.25</span></label>
+              <input id="phoebe-fillout" type="range" min="0.05" max="0.90" step="0.05" value="0.25" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-t1">Primary T<sub>eff,1</sub> (K) <span id="phoebe-t1-val">6500</span></label>
+              <input id="phoebe-t1" type="range" min="3200" max="20000" step="100" value="6500" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-t2">Secondary T<sub>eff,2</sub> (K) <span id="phoebe-t2-val">5650</span></label>
+              <input id="phoebe-t2" type="range" min="3000" max="16000" step="100" value="5650" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-incl">Inclination i (deg) <span id="phoebe-incl-val">88.5</span></label>
+              <input id="phoebe-incl" type="range" min="45" max="90" step="0.1" value="88.5" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-ecc">Eccentricity e <span id="phoebe-ecc-val">0.00</span></label>
+              <input id="phoebe-ecc" type="range" min="0" max="0.7" step="0.01" value="0.00" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-omega">Periastron &omega; (deg) <span id="phoebe-omega-val">90</span></label>
+              <input id="phoebe-omega" type="range" min="0" max="355" step="5" value="90" />
+            </div>
+            <div class="phoebe-slider-row">
+              <label for="phoebe-l3">Third Light l<sub>3</sub> <span id="phoebe-l3-val">0.00</span></label>
+              <input id="phoebe-l3" type="range" min="0" max="0.6" step="0.02" value="0.00" />
+            </div>
+
+            <fieldset style="border:1px solid rgba(148,163,184,0.22);border-radius:8px;padding:8px 10px;">
+              <legend style="font-size:0.75rem;padding:0 4px;">Proximity Effects</legend>
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;margin-bottom:4px;">
+                <input id="phoebe-ellipsoidal" type="checkbox" checked /> Ellipsoidal tidal distortion
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;margin-bottom:4px;">
+                <input id="phoebe-reflection" type="checkbox" checked /> Irradiation and reflection
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;font-size:0.78rem;">
+                <input id="phoebe-beaming" type="checkbox" checked /> Relativistic Doppler beaming
+              </label>
+            </fieldset>
+          </aside>
+
+          <section style="display:flex;flex-direction:column;gap:12px;min-width:0;">
+            <div id="phoebe-kpi-grid" aria-live="polite" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;"></div>
+
+            <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;gap:6px;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:6px;">
+              <button type="button" role="tab" id="phoebe-tab-lc_rv" data-tab="lc_rv" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
+              <button type="button" role="tab" id="phoebe-tab-roche" data-tab="roche" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
+              <button type="button" role="tab" id="phoebe-tab-script" data-tab="script" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
+              <button type="button" role="tab" id="phoebe-tab-bibtex" data-tab="bibtex" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
+            </div>
+
+            <div id="phoebe-status-line" aria-live="polite" style="font-size:0.78rem;min-height:18px;opacity:0.82;"></div>
+
+            <div id="phoebe-panel-lc_rv" role="tabpanel" aria-labelledby="phoebe-tab-lc_rv">
+              <canvas id="phoebe-lc-rv-canvas" width="760" height="460" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+            </div>
+
+            <div id="phoebe-panel-roche" role="tabpanel" aria-labelledby="phoebe-tab-roche" hidden>
+              <canvas id="phoebe-roche-canvas" width="760" height="420" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+            </div>
+
+            <div id="phoebe-panel-script" role="tabpanel" aria-labelledby="phoebe-tab-script" hidden>
+              <div style="display:flex;gap:8px;margin-bottom:8px;">
+                <button type="button" id="phoebe-copy-script" class="btn-secondary">Copy Script</button>
+                <button type="button" id="phoebe-download-script" class="btn-secondary">Download run_phoebe.py</button>
+              </div>
+              <pre id="phoebe-script-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:#0b1120;border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
+            </div>
+
+            <div id="phoebe-panel-bibtex" role="tabpanel" aria-labelledby="phoebe-tab-bibtex" hidden>
+              <div style="display:flex;gap:8px;margin-bottom:8px;">
+                <button type="button" id="phoebe-copy-bibtex" class="btn-secondary">Copy BibTeX</button>
+              </div>
+              <pre id="phoebe-bibtex-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:#0b1120;border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(overlay);
+    this.overlay = overlay;
+    this.bindEvents();
+  }
+
+  private bindEvents(): void {
+    if (!this.overlay) return;
+
+    this.overlay.addEventListener('click', (e) => {
+      if (e.target === this.overlay) {
+        this.close();
+      }
+    });
+
+    this.overlay.querySelector('#phoebe-close-btn')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.overlay.querySelector('#phoebe-popout-btn')?.addEventListener('click', () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('toolkit', 'phoebe');
+      url.searchParams.set('preset', this.activePreset);
+      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+    });
+
+    // Presets
+    this.overlay.querySelectorAll<HTMLButtonElement>('.phoebe-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = resolvePhoebePresetId(btn.dataset.preset);
+        if (!pid) return;
+        this.activePreset = pid;
+        this.config = { ...PHOEBE_PRESETS[pid].config };
+        this.syncControlsFromConfig();
+        void this.runModel();
+      });
+    });
+
+    // Tabs
+    this.overlay.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        const tab = tabBtn.dataset.tab as PhoebeTabId | undefined;
+        if (!tab) return;
+        this.selectTab(tab);
+      });
+    });
+
+    // Select & checkbox controls
+    this.overlay.querySelector<HTMLSelectElement>('#phoebe-morphology')?.addEventListener('change', (e) => {
+      this.config.morphology = (e.target as HTMLSelectElement).value as PhoebeMorphology;
+      this.config.preset = null;
+      this.syncControlsFromConfig();
+      void this.runModel();
+    });
+    this.overlay.querySelector<HTMLSelectElement>('#phoebe-passband')?.addEventListener('change', (e) => {
+      this.config.passband = (e.target as HTMLSelectElement).value as PhoebePassband;
+      this.config.preset = null;
+      void this.runModel();
+    });
+
+    const checkboxes: Array<[string, 'include_ellipsoidal' | 'include_reflection' | 'include_beaming']> = [
+      ['#phoebe-ellipsoidal', 'include_ellipsoidal'],
+      ['#phoebe-reflection', 'include_reflection'],
+      ['#phoebe-beaming', 'include_beaming'],
+    ];
+    for (const [sel, key] of checkboxes) {
+      this.overlay.querySelector<HTMLInputElement>(sel)?.addEventListener('change', (e) => {
+        this.config[key] = (e.target as HTMLInputElement).checked;
+        this.config.preset = null;
+        void this.runModel();
+      });
+    }
+
+    // Debounced range sliders
+    const sliders: Array<{
+      id: string;
+      valId: string;
+      key: keyof PhoebeRunConfig;
+      digits: number;
+    }> = [
+      { id: '#phoebe-period', valId: '#phoebe-period-val', key: 'period_days', digits: 2 },
+      { id: '#phoebe-m1', valId: '#phoebe-m1-val', key: 'm1_msun', digits: 2 },
+      { id: '#phoebe-q', valId: '#phoebe-q-val', key: 'mass_ratio_q', digits: 2 },
+      { id: '#phoebe-r1', valId: '#phoebe-r1-val', key: 'r1_rsun', digits: 2 },
+      { id: '#phoebe-r2', valId: '#phoebe-r2-val', key: 'r2_rsun', digits: 2 },
+      { id: '#phoebe-fillout', valId: '#phoebe-fillout-val', key: 'fillout_factor', digits: 2 },
+      { id: '#phoebe-t1', valId: '#phoebe-t1-val', key: 'teff1_k', digits: 0 },
+      { id: '#phoebe-t2', valId: '#phoebe-t2-val', key: 'teff2_k', digits: 0 },
+      { id: '#phoebe-incl', valId: '#phoebe-incl-val', key: 'inclination_deg', digits: 1 },
+      { id: '#phoebe-ecc', valId: '#phoebe-ecc-val', key: 'eccentricity', digits: 2 },
+      { id: '#phoebe-omega', valId: '#phoebe-omega-val', key: 'omega_deg', digits: 0 },
+      { id: '#phoebe-l3', valId: '#phoebe-l3-val', key: 'third_light', digits: 2 },
+    ];
+
+    for (const s of sliders) {
+      const input = this.overlay.querySelector<HTMLInputElement>(s.id);
+      const valEl = this.overlay.querySelector<HTMLElement>(s.valId);
+      input?.addEventListener('input', () => {
+        const num = Number(input.value);
+        if (!Number.isFinite(num)) return;
+        (this.config as unknown as Record<string, unknown>)[s.key] = num;
+        this.config.preset = null;
+        if (valEl) valEl.textContent = num.toFixed(s.digits);
+        this.scheduleRunModel(140);
+      });
+    }
+
+    // Export buttons
+    this.overlay.querySelector('#phoebe-copy-script')?.addEventListener('click', () => {
+      if (!this.lastResult) return;
+      void navigator.clipboard?.writeText(this.lastResult.run_phoebe_py);
+      this.callbacks.onNotify?.('Copied run_phoebe.py to clipboard');
+    });
+
+    this.overlay.querySelector('#phoebe-download-script')?.addEventListener('click', () => {
+      if (!this.lastResult) return;
+      const blob = new Blob([this.lastResult.run_phoebe_py], { type: 'text/x-python' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'run_phoebe.py';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    this.overlay.querySelector('#phoebe-copy-bibtex')?.addEventListener('click', () => {
+      if (!this.lastResult) return;
+      void navigator.clipboard?.writeText(this.lastResult.bibtex);
+      this.callbacks.onNotify?.('Copied PHOEBE BibTeX citations');
+    });
+  }
+
+  private selectTab(tab: PhoebeTabId): void {
+    this.activeTab = tab;
+    if (!this.overlay) return;
+    const tabs: PhoebeTabId[] = ['lc_rv', 'roche', 'script', 'bibtex'];
+    for (const t of tabs) {
+      const btn = this.overlay.querySelector<HTMLButtonElement>(`#phoebe-tab-${t}`);
+      const panel = this.overlay.querySelector<HTMLElement>(`#phoebe-panel-${t}`);
+      const active = t === tab;
+      btn?.setAttribute('aria-selected', active ? 'true' : 'false');
+      if (panel) panel.hidden = !active;
+    }
+    if (this.lastResult) {
+      if (tab === 'lc_rv') this.drawLightCurveAndRv(this.lastResult);
+      if (tab === 'roche') this.drawRocheGeometry(this.lastResult);
+    }
+  }
+
+  private syncControlsFromConfig(): void {
+    if (!this.overlay) return;
+    const setVal = (sel: string, val: string) => {
+      const el = this.overlay?.querySelector<HTMLInputElement | HTMLSelectElement>(sel);
+      if (el) el.value = val;
+    };
+    const setTxt = (sel: string, txt: string) => {
+      const el = this.overlay?.querySelector<HTMLElement>(sel);
+      if (el) el.textContent = txt;
+    };
+
+    setVal('#phoebe-morphology', this.config.morphology);
+    setVal('#phoebe-passband', this.config.passband);
+    setVal('#phoebe-period', String(this.config.period_days));
+    setTxt('#phoebe-period-val', this.config.period_days.toFixed(2));
+    setVal('#phoebe-m1', String(this.config.m1_msun));
+    setTxt('#phoebe-m1-val', this.config.m1_msun.toFixed(2));
+    setVal('#phoebe-q', String(this.config.mass_ratio_q));
+    setTxt('#phoebe-q-val', this.config.mass_ratio_q.toFixed(2));
+    setVal('#phoebe-r1', String(this.config.r1_rsun));
+    setTxt('#phoebe-r1-val', this.config.r1_rsun.toFixed(2));
+    setVal('#phoebe-r2', String(this.config.r2_rsun));
+    setTxt('#phoebe-r2-val', this.config.r2_rsun.toFixed(2));
+    setVal('#phoebe-fillout', String(this.config.fillout_factor));
+    setTxt('#phoebe-fillout-val', this.config.fillout_factor.toFixed(2));
+    setVal('#phoebe-t1', String(this.config.teff1_k));
+    setTxt('#phoebe-t1-val', this.config.teff1_k.toFixed(0));
+    setVal('#phoebe-t2', String(this.config.teff2_k));
+    setTxt('#phoebe-t2-val', this.config.teff2_k.toFixed(0));
+    setVal('#phoebe-incl', String(this.config.inclination_deg));
+    setTxt('#phoebe-incl-val', this.config.inclination_deg.toFixed(1));
+    setVal('#phoebe-ecc', String(this.config.eccentricity));
+    setTxt('#phoebe-ecc-val', this.config.eccentricity.toFixed(2));
+    setVal('#phoebe-omega', String(this.config.omega_deg));
+    setTxt('#phoebe-omega-val', this.config.omega_deg.toFixed(0));
+    setVal('#phoebe-l3', String(this.config.third_light));
+    setTxt('#phoebe-l3-val', this.config.third_light.toFixed(2));
+
+    const setChk = (sel: string, v: boolean) => {
+      const el = this.overlay?.querySelector<HTMLInputElement>(sel);
+      if (el) el.checked = v;
+    };
+    setChk('#phoebe-ellipsoidal', this.config.include_ellipsoidal);
+    setChk('#phoebe-reflection', this.config.include_reflection);
+    setChk('#phoebe-beaming', this.config.include_beaming);
+
+    this.overlay.querySelectorAll<HTMLButtonElement>('.phoebe-preset-btn').forEach((btn) => {
+      btn.setAttribute('aria-pressed', btn.dataset.preset === this.activePreset ? 'true' : 'false');
+    });
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    this.bridgeAbortController?.abort();
+    const controller = new AbortController();
+    this.bridgeAbortController = controller;
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/phoebe/status`, {
+        signal: controller.signal,
+      });
+      if (!resp.ok) return;
+      const status = (await resp.json()) as PhoebeBridgeStatus;
+      this.bridgeStatus = status;
+      const badge = this.overlay?.querySelector<HTMLElement>('#phoebe-bridge-badge');
+      if (badge) {
+        if (status.phoebe_available) {
+          badge.textContent = `Native Rust + PHOEBE ${status.phoebe_version ?? 'local'}`;
+        } else {
+          badge.textContent = 'Native Rust Engine (Local PHOEBE Optional)';
+        }
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+    }
+  }
+
+  private async runModel(): Promise<void> {
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const reqGen = ++this.runRequestGen;
+
+    const statusLine = this.overlay?.querySelector<HTMLElement>('#phoebe-status-line');
+    if (statusLine) statusLine.textContent = 'Synthesizing light curve, radial velocities, and Roche geometry...';
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/phoebe/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.config),
+        signal: controller.signal,
+      });
+      if (reqGen !== this.runRequestGen) return;
+
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({ error: resp.statusText }));
+        if (statusLine) statusLine.textContent = `Error: ${errBody.error ?? resp.statusText}`;
+        return;
+      }
+
+      const data = (await resp.json()) as PhoebeRunResponse;
+      if (reqGen !== this.runRequestGen) return;
+
+      this.lastResult = data;
+      this.renderResults(data);
+      if (statusLine) {
+        const eclipseTag = data.derived.is_total_eclipse
+          ? 'Total/Annular Eclipse'
+          : data.derived.is_eclipsing
+            ? 'Partial Eclipse'
+            : 'Non-Eclipsing Ellipsoidal';
+        statusLine.textContent = `${data.config.target_name} | ${eclipseTag} | Bridge: ${
+          this.bridgeStatus?.phoebe_available ? 'PHOEBE detected' : 'Native Rust'
+        }`;
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return;
+      if (reqGen !== this.runRequestGen) return;
+      if (statusLine) statusLine.textContent = `Solver request failed: ${(err as Error)?.message ?? 'network error'}`;
+    }
+  }
+
+  private renderResults(data: PhoebeRunResponse): void {
+    if (!this.overlay) return;
+    const d = data.derived;
+    const kpiGrid = this.overlay.querySelector<HTMLElement>('#phoebe-kpi-grid');
+    if (kpiGrid) {
+      const kpis: Array<[string, string]> = [
+        ['Semi-Major Axis a', `${formatFiniteKpi(d.semi_major_axis_rsun, 2)} R\u2609`],
+        ['K\u2081 / K\u2082', `${formatFiniteKpi(d.k1_kms, 1)} / ${formatFiniteKpi(d.k2_kms, 1)} km/s`],
+        ['Primary Depth', `${formatFiniteKpi(d.primary_eclipse_depth * 100, 1)}% (${formatFiniteKpi(d.primary_eclipse_mag, 2)} mag)`],
+        ['Secondary Depth', `${formatFiniteKpi(d.secondary_eclipse_depth * 100, 1)}% (\u03c6=${formatFiniteKpi(d.secondary_eclipse_phase, 3)})`],
+        ['Mass Function f(M\u2082)', `${formatFiniteKpi(d.mass_function_msun, 3)} M\u2609`],
+        ['Ellipsoidal Amp', `${formatFiniteKpi(d.ellipsoidal_amp_ppm, 0)} ppm`],
+      ];
+      kpiGrid.innerHTML = kpis
+        .map(
+          ([label, value]) => `
+            <div style="padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.75);border:1px solid rgba(148,163,184,0.18);">
+              <div style="font-size:0.70rem;opacity:0.74;">${escapeHtml(label)}</div>
+              <div style="font-size:0.88rem;font-weight:600;margin-top:2px;">${escapeHtml(value)}</div>
+            </div>
+          `,
+        )
+        .join('');
+    }
+
+    const scriptPre = this.overlay.querySelector<HTMLElement>('#phoebe-script-pre');
+    if (scriptPre) scriptPre.textContent = data.run_phoebe_py;
+
+    const bibtexPre = this.overlay.querySelector<HTMLElement>('#phoebe-bibtex-pre');
+    if (bibtexPre) bibtexPre.textContent = data.bibtex;
+
+    if (this.activeTab === 'lc_rv') {
+      this.drawLightCurveAndRv(data);
+    } else if (this.activeTab === 'roche') {
+      this.drawRocheGeometry(data);
+    }
+  }
+
+  private drawLightCurveAndRv(data: PhoebeRunResponse): void {
+    const canvas = this.overlay?.querySelector<HTMLCanvasElement>('#phoebe-lc-rv-canvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 62;
+    const padR = 24;
+    const topH = 210;
+    const gap = 36;
+    const botY = 26 + topH + gap;
+    const botH = h - botY - 36;
+    const plotW = w - padL - padR;
+
+    const xOfPhase = (phase: number) => padL + ((phase + 0.5) / 1.0) * plotW;
+
+    // --- Top Panel: Normalized Light Curve ---
+    const fluxes = data.light_curve.map((p) => p.flux_norm);
+    const fMin = Math.max(0, Math.min(...fluxes) - 0.05);
+    const fMax = Math.max(...fluxes, 1.02) + 0.04;
+    const yOfFlux = (f: number) => 26 + topH - ((f - fMin) / Math.max(fMax - fMin, 1e-4)) * topH;
+
+    ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL, 26, plotW, topH);
+
+    // Mock observation scatter
+    ctx.fillStyle = 'rgba(148,163,184,0.42)';
+    for (let i = 0; i < data.light_curve.length; i += 2) {
+      const pt = data.light_curve[i];
+      ctx.beginPath();
+      ctx.arc(xOfPhase(pt.phase), yOfFlux(pt.obs_flux), 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Eclipse-only dashed curve
+    ctx.strokeStyle = 'rgba(250,204,21,0.55)';
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    data.light_curve.forEach((pt, idx) => {
+      const x = xOfPhase(pt.phase);
+      const y = yOfFlux(pt.flux_eclipse_only);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Full PHOEBE light curve
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    data.light_curve.forEach((pt, idx) => {
+      const x = xOfPhase(pt.phase);
+      const y = yOfFlux(pt.flux_norm);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '12px sans-serif';
+    ctx.fillText('Normalized Flux (Full Model vs Eclipse-Only)', padL + 8, 18);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px monospace';
+    ctx.fillText(fMax.toFixed(2), 14, 34);
+    ctx.fillText(fMin.toFixed(2), 14, 26 + topH);
+
+    // --- Bottom Panel: Radial Velocity Curves ---
+    const allRvs = data.rv_curve.flatMap((p) => [p.rv1_kms, p.rv2_kms]);
+    const rvMin = Math.min(...allRvs) - 15;
+    const rvMax = Math.max(...allRvs) + 15;
+    const yOfRv = (rv: number) => botY + botH - ((rv - rvMin) / Math.max(rvMax - rvMin, 1.0)) * botH;
+
+    ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+    ctx.strokeRect(padL, botY, plotW, botH);
+
+    // Systemic velocity line
+    const yGamma = yOfRv(data.config.gamma_kms);
+    ctx.strokeStyle = 'rgba(148,163,184,0.4)';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, yGamma);
+    ctx.lineTo(padL + plotW, yGamma);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Primary RV curve
+    ctx.strokeStyle = '#60a5fa';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    data.rv_curve.forEach((pt, idx) => {
+      const x = xOfPhase(pt.phase);
+      const y = yOfRv(pt.rv1_kms);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Secondary RV curve
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    data.rv_curve.forEach((pt, idx) => {
+      const x = xOfPhase(pt.phase);
+      const y = yOfRv(pt.rv2_kms);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '12px sans-serif';
+    ctx.fillText('Radial Velocity (km/s): Primary (blue) and Secondary (orange)', padL + 8, botY - 8);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px monospace';
+    ctx.fillText(`${rvMax.toFixed(0)}`, 14, botY + 10);
+    ctx.fillText(`${rvMin.toFixed(0)}`, 14, botY + botH);
+
+    // Phase axis ticks
+    for (const ph of [-0.5, -0.25, 0.0, 0.25, 0.5]) {
+      const x = xOfPhase(ph);
+      ctx.fillText(ph.toFixed(2), x - 14, h - 14);
+    }
+    ctx.fillText('Orbital Phase', padL + plotW / 2 - 36, h - 2);
+  }
+
+  private drawRocheGeometry(data: PhoebeRunResponse): void {
+    const canvas = this.overlay?.querySelector<HTMLCanvasElement>('#phoebe-roche-canvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, 0, w, h);
+
+    const roche = data.roche;
+    const scale = Math.min(w / 2.9, h / 1.9);
+    const cx = w * 0.42;
+    const cy = h * 0.52;
+    const px = (x: number) => cx + x * scale;
+    const py = (y: number) => cy - y * scale;
+
+    const drawLoop = (pts: RocheContourPoint[], stroke: string, fill?: string, dashed = false) => {
+      if (pts.length < 2) return;
+      ctx.save();
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(px(p.x), py(p.y));
+        else ctx.lineTo(px(p.x), py(p.y));
+      });
+      ctx.closePath();
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+      if (dashed) ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = dashed ? 1.3 : 2.0;
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    // Critical L1 Roche lobes
+    drawLoop(roche.lobe1_contour, 'rgba(148,163,184,0.5)', undefined, true);
+    drawLoop(roche.lobe2_contour, 'rgba(148,163,184,0.5)', undefined, true);
+
+    // Primary and secondary stellar equipotentials
+    drawLoop(roche.primary_contour, '#60a5fa', 'rgba(96,165,250,0.32)', false);
+    drawLoop(roche.secondary_contour, '#f97316', 'rgba(249,115,22,0.32)', false);
+
+    // Lagrange points L1 and L2
+    ctx.fillStyle = '#facc15';
+    ctx.beginPath();
+    ctx.arc(px(roche.x_l1), py(0), 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '11px monospace';
+    ctx.fillText(`L1 (${roche.x_l1.toFixed(3)}a)`, px(roche.x_l1) - 24, py(0) - 10);
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '12px sans-serif';
+    ctx.fillText(
+      `Equatorial Roche Cross-Section (${roche.morphology}) | R1/RL1=${roche.r1_over_rl1.toFixed(2)} | R2/RL2=${roche.r2_over_rl2.toFixed(2)}`,
+      18,
+      24,
+    );
+  }
+}

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">Cosmic Gas Studio System Architecture</title>
+  <title id="arch-title">HaloSight System Architecture</title>
   <desc id="arch-desc">Four-tier architecture showing Tauri and Browser UI, cgs-server Tokio and Axum HTTP/WebSocket layer, pure-Rust cgs-core astrophysical compute engine, and local HDF5/FITS/NPZ plus Hugging Face SSD cache storage.</desc>
   <defs>
     <marker id="arr-gold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -14,7 +14,7 @@
   <rect x="1" y="1" width="1118" height="428" rx="14" fill="#0e0e11" stroke="#2a2a30" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="26" y="32" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="1.4">SYSTEM ARCHITECTURE | COSMIC GAS STUDIO</text>
+  <text x="26" y="32" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="1.4">SYSTEM ARCHITECTURE | HALOSIGHT</text>
   <text x="1094" y="32" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" text-anchor="end">Pure Rust cgs-core + Tokio/Axum + WebGL2 / Tauri 2.0</text>
   <line x1="24" y1="44" x2="1096" y2="44" stroke="#2a2a30" stroke-width="1"/>
 

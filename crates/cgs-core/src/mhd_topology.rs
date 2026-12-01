@@ -1666,44 +1666,176 @@ fn fft_1d(buf: &mut [C64], inverse: bool) {
     }
 }
 
-/// Pure-Rust 3D forward FFT of a real `n^3` field (`n` power of 2).
-fn fft_3d_real(data: &[f64], n: usize) -> Vec<C64> {
-    let total = n * n * n;
-    let mut grid: Vec<C64> = data.iter().map(|&v| C64::new(v, 0.0)).collect();
+/// Parallel 3D forward FFT of a complex `n^3` grid (`n` power of 2), returning the result
+/// in Z-contiguous transposed layout `z_buf[(iy * n + ix) * n + iz]` so X, Y, and Z passes
+/// all execute in parallel across Rayon workers with zero lock contention.
+fn fft_3d_complex_to_zbuf(mut grid: Vec<C64>, n: usize) -> Vec<C64> {
+    let n2 = n * n;
+    let total = n * n2;
     debug_assert_eq!(grid.len(), total);
 
-    // X-axis FFTs (contiguous rows).
+    // 1. X-axis FFTs (contiguous rows, parallel).
     grid.par_chunks_mut(n).for_each(|row| fft_1d(row, false));
 
-    // Y-axis FFTs.
-    let mut line = vec![C64::default(); n];
-    for iz in 0..n {
-        let z_off = iz * n * n;
-        for ix in 0..n {
-            for iy in 0..n {
-                line[iy] = grid[z_off + iy * n + ix];
+    // 2. Y-axis FFTs (independent Z-slabs, parallel with per-worker line scratch).
+    grid.par_chunks_mut(n2)
+        .for_each_init(|| vec![C64::default(); n], |line, slab| {
+            for ix in 0..n {
+                for iy in 0..n {
+                    line[iy] = slab[iy * n + ix];
+                }
+                fft_1d(line, false);
+                for iy in 0..n {
+                    slab[iy * n + ix] = line[iy];
+                }
             }
-            fft_1d(&mut line, false);
-            for iy in 0..n {
-                grid[z_off + iy * n + ix] = line[iy];
+        });
+
+    // 3. Z-axis FFTs (parallel by iy slab, operating in-place on contiguous Z-lines).
+    let mut z_buf = vec![C64::default(); total];
+    z_buf
+        .par_chunks_mut(n2)
+        .enumerate()
+        .for_each(|(iy, y_slab)| {
+            for ix in 0..n {
+                let col = &mut y_slab[ix * n..(ix + 1) * n];
+                for (iz, dst) in col.iter_mut().enumerate() {
+                    *dst = grid[(iz * n + iy) * n + ix];
+                }
+                fft_1d(col, false);
             }
-        }
+        });
+
+    z_buf
+}
+
+/// Pure-Rust 3D forward FFT of a real `n^3` field (`n` power of 2), parallelized across X, Y, and Z.
+fn fft_3d_real(data: &[f64], n: usize) -> Vec<C64> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let n2 = n * n;
+    let total = n * n2;
+    let grid: Vec<C64> = data.par_iter().map(|&v| C64::new(v, 0.0)).collect();
+    debug_assert_eq!(grid.len(), total);
+
+    let z_buf = fft_3d_complex_to_zbuf(grid, n);
+
+    let mut out = vec![C64::default(); total];
+    out.par_chunks_mut(n2)
+        .enumerate()
+        .for_each(|(iz, z_slab)| {
+            for iy in 0..n {
+                let row_off = iy * n;
+                for ix in 0..n {
+                    z_slab[row_off + ix] = z_buf[(iy * n + ix) * n + iz];
+                }
+            }
+        });
+    out
+}
+
+/// Exact paired 3D forward FFT of two real `n^3` fields `(a, b)` via a single complex 3D FFT
+/// $c(\mathbf{r}) = a(\mathbf{r}) + i\,s\,b(\mathbf{r})$ and Hermitian-symmetry unpacking:
+/// $A(\mathbf{k}) = \frac{1}{2}(C(\mathbf{k}) + C^*(-\mathbf{k}))$,
+/// $B(\mathbf{k}) = -\frac{i}{2s}(C(\mathbf{k}) - C^*(-\mathbf{k}))$.
+/// Rescaling `b` by `s = max_abs(a) / max_abs(b)` prevents $O(\varepsilon |F(b)|)$ cancellation
+/// leakage between fields of disparate magnitudes, and all-zero fields short-circuit cleanly.
+fn fft_3d_real_pair(a: &[f64], b: &[f64], n: usize) -> (Vec<C64>, Vec<C64>) {
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let n2 = n * n;
+    let total = n * n2;
+    debug_assert_eq!(a.len(), total);
+    debug_assert_eq!(b.len(), total);
+    debug_assert!(n.is_power_of_two());
+
+    let ((max_a, nonfinite_a), (max_b, nonfinite_b)) = rayon::join(
+        || {
+            a.par_iter()
+                .fold(
+                    || (0.0_f64, false),
+                    |(m, nf), &v| {
+                        if v.is_finite() {
+                            (m.max(v.abs()), nf)
+                        } else {
+                            (m, true)
+                        }
+                    },
+                )
+                .reduce(|| (0.0_f64, false), |(m1, nf1), (m2, nf2)| (m1.max(m2), nf1 || nf2))
+        },
+        || {
+            b.par_iter()
+                .fold(
+                    || (0.0_f64, false),
+                    |(m, nf), &v| {
+                        if v.is_finite() {
+                            (m.max(v.abs()), nf)
+                        } else {
+                            (m, true)
+                        }
+                    },
+                )
+                .reduce(|| (0.0_f64, false), |(m1, nf1), (m2, nf2)| (m1.max(m2), nf1 || nf2))
+        },
+    );
+
+    // If either field has non-finite values, transform independently so NaN/Inf never cross-contaminates.
+    if nonfinite_a || nonfinite_b {
+        return rayon::join(|| fft_3d_real(a, n), || fft_3d_real(b, n));
     }
 
-    // Z-axis FFTs.
-    for iy in 0..n {
-        for ix in 0..n {
-            for iz in 0..n {
-                line[iz] = grid[(iz * n + iy) * n + ix];
-            }
-            fft_1d(&mut line, false);
-            for iz in 0..n {
-                grid[(iz * n + iy) * n + ix] = line[iz];
-            }
-        }
+    // Short-circuit when either (or both) fields are identically zero to avoid any FP leakage.
+    if max_a == 0.0 && max_b == 0.0 {
+        return (vec![C64::default(); total], vec![C64::default(); total]);
+    }
+    if max_a == 0.0 {
+        return (vec![C64::default(); total], fft_3d_real(b, n));
+    }
+    if max_b == 0.0 {
+        return (fft_3d_real(a, n), vec![C64::default(); total]);
     }
 
-    grid
+    let scale = max_a / max_b;
+    let half_inv_scale = 0.5 * (max_b / max_a);
+    if !scale.is_finite() || scale == 0.0 || !half_inv_scale.is_finite() || half_inv_scale == 0.0 {
+        return rayon::join(|| fft_3d_real(a, n), || fft_3d_real(b, n));
+    }
+
+    let grid: Vec<C64> = a
+        .par_iter()
+        .zip(b.par_iter())
+        .map(|(&ra, &rb)| C64::new(ra, rb * scale))
+        .collect();
+    let z_buf = fft_3d_complex_to_zbuf(grid, n);
+
+    let mask = n - 1;
+    let mut fa = vec![C64::default(); total];
+    let mut fb = vec![C64::default(); total];
+    fa.par_chunks_mut(n2)
+        .zip(fb.par_chunks_mut(n2))
+        .enumerate()
+        .for_each(|(iz, (fa_slab, fb_slab))| {
+            let mz = (n - iz) & mask;
+            for iy in 0..n {
+                let my = (n - iy) & mask;
+                let row_off = iy * n;
+                for ix in 0..n {
+                    let mx = (n - ix) & mask;
+                    let cp = z_buf[(iy * n + ix) * n + iz];
+                    let cm = z_buf[(my * n + mx) * n + mz];
+                    fa_slab[row_off + ix] =
+                        C64::new(0.5 * (cp.re + cm.re), 0.5 * (cp.im - cm.im));
+                    fb_slab[row_off + ix] = C64::new(
+                        half_inv_scale * (cp.im + cm.im),
+                        half_inv_scale * (cm.re - cp.re),
+                    );
+                }
+            }
+        });
+    (fa, fb)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1770,9 +1902,7 @@ pub fn helmholtz_hodge_fractions(
     vz: &[f64],
     n: usize,
 ) -> (f64, f64, f64, f64) {
-    let fvx = fft_3d_real(vx, n);
-    let fvy = fft_3d_real(vy, n);
-    let fvz = fft_3d_real(vz, n);
+    let ((fvx, fvy), fvz) = rayon::join(|| fft_3d_real_pair(vx, vy, n), || fft_3d_real(vz, n));
     let inv_n6 = 1.0 / ((n * n * n) as f64).powi(2);
 
     let mut e_sol = 0.0_f64;
@@ -1864,21 +1994,18 @@ pub fn compute_mhd_turbulence(cube: &MhdCube3D) -> TurbulenceResult {
     let box_kpc = 2.0 * cube.half_extent_kpc;
     let dk_phys = TAU / box_kpc;
 
-    // 3D FFTs for magnetic field (uG) and velocity field (km/s) in parallel.
-    let fft_fields: Vec<Vec<C64>> = [
-        &cube.bx_ug,
-        &cube.by_ug,
-        &cube.bz_ug,
-        &cube.vx_kms,
-        &cube.vy_kms,
-        &cube.vz_kms,
-    ]
-    .into_par_iter()
-    .map(|arr| fft_3d_real(arr, n))
-    .collect();
-
-    let (fbx, fby, fbz) = (&fft_fields[0], &fft_fields[1], &fft_fields[2]);
-    let (fvx, fvy, fvz) = (&fft_fields[3], &fft_fields[4], &fft_fields[5]);
+    // 3 paired complex 3D FFTs replace 6 separate real 3D FFTs for (Bx, By, Bz, Vx, Vy, Vz).
+    let ((fbx, fby), ((fbz, fvx), (fvy, fvz))) = rayon::join(
+        || fft_3d_real_pair(&cube.bx_ug, &cube.by_ug, n),
+        || {
+            rayon::join(
+                || fft_3d_real_pair(&cube.bz_ug, &cube.vx_kms, n),
+                || fft_3d_real_pair(&cube.vy_kms, &cube.vz_kms, n),
+            )
+        },
+    );
+    let (fbx, fby, fbz) = (&fbx, &fby, &fbz);
+    let (fvx, fvy, fvz) = (&fvx, &fvy, &fvz);
 
     let inv_n6 = 1.0 / ((total as f64) * (total as f64));
     let n_shells = n / 2;
@@ -3103,5 +3230,171 @@ mod tests {
         let latex = format_mhd_apj_latex(&res);
         assert!(latex.contains("\\begin{deluxetable}"));
         assert!(latex.contains("Brentjens"));
+    }
+
+    #[test]
+    fn test_fft_3d_real_pair_and_parallel_yz_equivalence() {
+        let n = 16usize;
+        let total = n * n * n;
+        let a: Vec<f64> = (0..total)
+            .map(|i| ((i as f64) * 0.37).sin() + 0.5 * ((i as f64) * 0.13).cos())
+            .collect();
+        let b: Vec<f64> = (0..total)
+            .map(|i| ((i as f64) * 0.29).cos() - 0.7 * ((i as f64) * 0.41).sin())
+            .collect();
+
+        // Sequential reference 3D real FFT (original single-threaded Y/Z passes)
+        let ref_fft = |data: &[f64]| -> Vec<C64> {
+            let mut grid: Vec<C64> = data.iter().map(|&v| C64::new(v, 0.0)).collect();
+            for row in grid.chunks_mut(n) {
+                fft_1d(row, false);
+            }
+            let mut line = vec![C64::default(); n];
+            for iz in 0..n {
+                let z_off = iz * n * n;
+                for ix in 0..n {
+                    for iy in 0..n {
+                        line[iy] = grid[z_off + iy * n + ix];
+                    }
+                    fft_1d(&mut line, false);
+                    for iy in 0..n {
+                        grid[z_off + iy * n + ix] = line[iy];
+                    }
+                }
+            }
+            for iy in 0..n {
+                for ix in 0..n {
+                    for iz in 0..n {
+                        line[iz] = grid[(iz * n + iy) * n + ix];
+                    }
+                    fft_1d(&mut line, false);
+                    for iz in 0..n {
+                        grid[(iz * n + iy) * n + ix] = line[iz];
+                    }
+                }
+            }
+            grid
+        };
+
+        let ref_a = ref_fft(&a);
+        let ref_b = ref_fft(&b);
+        let par_a = fft_3d_real(&a, n);
+        let (pair_a, pair_b) = fft_3d_real_pair(&a, &b, n);
+
+        let mut max_err_par = 0.0_f64;
+        let mut max_err_pair_a = 0.0_f64;
+        let mut max_err_pair_b = 0.0_f64;
+        for i in 0..total {
+            max_err_par = max_err_par.max(par_a[i].sub(ref_a[i]).norm());
+            max_err_pair_a = max_err_pair_a.max(pair_a[i].sub(ref_a[i]).norm());
+            max_err_pair_b = max_err_pair_b.max(pair_b[i].sub(ref_b[i]).norm());
+        }
+        assert!(
+            max_err_par < 1e-11,
+            "parallel fft_3d_real max_err={max_err_par:.3e}"
+        );
+        assert!(
+            max_err_pair_a < 1e-11,
+            "fft_3d_real_pair(A) max_err={max_err_pair_a:.3e}"
+        );
+        assert!(
+            max_err_pair_b < 1e-11,
+            "fft_3d_real_pair(B) max_err={max_err_pair_b:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_fft_3d_real_pair_disparate_scales_zero_and_empty() {
+        // 1. Guard n == 0 (must not underflow n - 1 or panic)
+        let (empty_a, empty_b) = fft_3d_real_pair(&[], &[], 0);
+        assert!(empty_a.is_empty());
+        assert!(empty_b.is_empty());
+        assert!(fft_3d_real(&[], 0).is_empty());
+
+        let n = 8usize;
+        let total = n * n * n;
+        let zeros = vec![0.0_f64; total];
+        let base_a: Vec<f64> = (0..total)
+            .map(|i| ((i as f64) * 0.31).sin() + 0.4 * ((i as f64) * 0.17).cos())
+            .collect();
+        let base_b: Vec<f64> = (0..total)
+            .map(|i| ((i as f64) * 0.23).cos() - 0.6 * ((i as f64) * 0.43).sin())
+            .collect();
+
+        // 2. Both-zero and one-zero short-circuits must yield exact 0.0 (zero leakage)
+        let (za, zb) = fft_3d_real_pair(&zeros, &zeros, n);
+        assert!(za.iter().all(|c| c.re == 0.0 && c.im == 0.0));
+        assert!(zb.iter().all(|c| c.re == 0.0 && c.im == 0.0));
+
+        let big_b: Vec<f64> = base_b.iter().map(|&v| v * 1.0e4).collect();
+        let ref_big_b = fft_3d_real(&big_b, n);
+        let (fa_zero, fb_big) = fft_3d_real_pair(&zeros, &big_b, n);
+        assert!(
+            fa_zero.iter().all(|c| c.re == 0.0 && c.im == 0.0),
+            "all-zero A leaked non-zero Fourier modes when paired with large B"
+        );
+        for i in 0..total {
+            assert_eq!(fb_big[i].re, ref_big_b[i].re);
+            assert_eq!(fb_big[i].im, ref_big_b[i].im);
+        }
+
+        let (fa_big, fb_zero) = fft_3d_real_pair(&big_b, &zeros, n);
+        assert!(
+            fb_zero.iter().all(|c| c.re == 0.0 && c.im == 0.0),
+            "all-zero B leaked non-zero Fourier modes when paired with large A"
+        );
+        for i in 0..total {
+            assert_eq!(fa_big[i].re, ref_big_b[i].re);
+            assert_eq!(fa_big[i].im, ref_big_b[i].im);
+        }
+
+        // 3. Disparate scales (15 orders of magnitude apart): scaled pairing preserves full precision
+        let tiny_a: Vec<f64> = base_a.iter().map(|&v| v * 1.0e-12).collect();
+        let huge_b: Vec<f64> = base_b.iter().map(|&v| v * 1.0e3).collect();
+        let ref_tiny_a = fft_3d_real(&tiny_a, n);
+        let ref_huge_b = fft_3d_real(&huge_b, n);
+        let (pair_tiny_a, pair_huge_b) = fft_3d_real_pair(&tiny_a, &huge_b, n);
+
+        let max_norm_a = ref_tiny_a.iter().map(|c| c.norm()).fold(0.0_f64, f64::max);
+        let max_norm_b = ref_huge_b.iter().map(|c| c.norm()).fold(0.0_f64, f64::max);
+        let mut max_rel_a = 0.0_f64;
+        let mut max_rel_b = 0.0_f64;
+        for i in 0..total {
+            max_rel_a = max_rel_a.max(pair_tiny_a[i].sub(ref_tiny_a[i]).norm() / max_norm_a);
+            max_rel_b = max_rel_b.max(pair_huge_b[i].sub(ref_huge_b[i]).norm() / max_norm_b);
+        }
+        assert!(
+            max_rel_a < 1.0e-12,
+            "disparate-scale A relative error too large: {max_rel_a:.3e}"
+        );
+        assert!(
+            max_rel_b < 1.0e-12,
+            "disparate-scale B relative error too large: {max_rel_b:.3e}"
+        );
+
+        // 4. Hydro-only cube (B = 0, |v| ~ 500 km/s) in compute_mhd_turbulence must have exact 0 magnetic power
+        let cube = MhdCube3D {
+            n,
+            half_extent_kpc: 50.0,
+            dx_kpc: 100.0 / (n as f64),
+            bx_ug: zeros.clone(),
+            by_ug: zeros.clone(),
+            bz_ug: zeros.clone(),
+            vx_kms: base_a.iter().map(|&v| v * 500.0).collect(),
+            vy_kms: base_b.iter().map(|&v| v * 500.0).collect(),
+            vz_kms: base_a.iter().map(|&v| -v * 250.0).collect(),
+            nh_cm3: vec![1.0e-3; total],
+            ne_cm3: vec![1.2e-3; total],
+            temp_k: vec![1.0e6; total],
+        };
+        let turb = compute_mhd_turbulence(&cube);
+        assert_eq!(
+            turb.total_eb_spectral, 0.0,
+            "hydro-only cube leaked spurious magnetic power into total_eb_spectral"
+        );
+        assert!(
+            turb.bins.iter().all(|b| b.e_b == 0.0),
+            "hydro-only cube leaked spurious magnetic power into eb_shell bins"
+        );
     }
 }

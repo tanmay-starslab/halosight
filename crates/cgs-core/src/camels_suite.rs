@@ -394,14 +394,19 @@ fn resolve_params(req: &CamelsAnalyzeRequest) -> CamelsParamsResolved {
     let r200c_mpc = (3.0 * m_halo / (4.0 * std::f64::consts::PI * 200.0 * rho_crit_z)).cbrt();
     let r200c_kpc = r200c_mpc * 1000.0;
 
-    // Self-similar virial pressure P_200c (Arnaud et al. 2010, keV cm^-3)
-    let h70 = CAMELS_H / 0.70;
-    let p200c_kev_cm3 = 1.65e-3
-        * e_z.powf(8.0 / 3.0)
-        * (m_halo / (3.0e14 / h70)).powf(2.0 / 3.0)
-        * h70
-        * h70
-        * (f_b_cosmic / (CAMELS_OMEGA_B / 0.30));
+    // Self-similar Delta = 200 thermal virial pressure (Battaglia et al. 2012, Eq. 10; Moser et al. 2022):
+    //   P_{200c} = G * M_{200c} * 200 * rho_c(z) * f_b / (2 * R_{200c})
+    // converted from CGS [erg cm^-3] to [keV cm^-3].
+    const G_CGS: f64 = 6.674_30e-8;
+    const M_SUN_G: f64 = 1.988_47e33;
+    const MPC_CM: f64 = 3.085_677_581_491_367e24;
+    const KEV_ERG: f64 = 1.602_176_634e-9;
+
+    let m_halo_g = m_halo * M_SUN_G;
+    let rho_crit_cgs = rho_crit_z * M_SUN_G / (MPC_CM * MPC_CM * MPC_CM);
+    let r200c_cm = r200c_mpc * MPC_CM;
+    let p200c_erg_cm3 = G_CGS * m_halo_g * 200.0 * rho_crit_cgs * f_b_cosmic / (2.0 * r200c_cm);
+    let p200c_kev_cm3 = p200c_erg_cm3 / KEV_ERG;
 
     CamelsParamsResolved {
         omega_m,
@@ -895,5 +900,55 @@ mod tests {
         assert!(tex.contains("SIMBA &"));
         assert!(tex.contains("Astrid &"));
         assert!(tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_p200c_matches_self_similar_delta200_virial_thermal_pressure() {
+        let req = CamelsAnalyzeRequest {
+            omega_m: 0.30,
+            log10_m_halo: 14.0,
+            z: 0.0,
+            ..Default::default()
+        };
+        let p = resolve_params(&req);
+
+        // Analytical self-similar Delta = 200 thermal virial pressure:
+        //   P_{200c} = G * M_{200c} * 200 * rho_c(z) * f_b / (2 * R_{200c}) / keV
+        let g_cgs = 6.674_30e-8_f64;
+        let m_sun_g = 1.988_47e33_f64;
+        let mpc_cm = 3.085_677_581_491_367e24_f64;
+        let kev_erg = 1.602_176_634e-9_f64;
+        let rho_c = RHO_CRIT0_H2_MSUN_MPC3 * CAMELS_H * CAMELS_H;
+        let m200 = 1.0e14_f64;
+        let r200_mpc = (3.0 * m200 / (4.0 * std::f64::consts::PI * 200.0 * rho_c)).cbrt();
+        let f_b = CAMELS_OMEGA_B / 0.30;
+        let expected = (g_cgs
+            * (m200 * m_sun_g)
+            * 200.0
+            * (rho_c * m_sun_g / mpc_cm.powi(3))
+            * f_b
+            / (2.0 * r200_mpc * mpc_cm))
+            / kev_erg;
+
+        let rel_err = (p.p200c_kev_cm3 - expected).abs() / expected;
+        assert!(
+            rel_err < 1.0e-12,
+            "p200c_kev_cm3={} != expected={} (rel_err={})",
+            p.p200c_kev_cm3,
+            expected,
+            rel_err
+        );
+
+        // Self-similar scaling check: M -> 10*M scales P_200c by 10^(2/3)
+        let p_10x = resolve_params(&CamelsAnalyzeRequest {
+            log10_m_halo: 13.0,
+            ..req.clone()
+        });
+        let ratio = p.p200c_kev_cm3 / p_10x.p200c_kev_cm3;
+        let expected_ratio = 10.0_f64.powf(2.0 / 3.0);
+        assert!(
+            (ratio - expected_ratio).abs() / expected_ratio < 1.0e-12,
+            "mass scaling ratio={ratio}, expected {expected_ratio}"
+        );
     }
 }
