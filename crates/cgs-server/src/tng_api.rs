@@ -1070,6 +1070,9 @@ pub struct TngApiConfig {
     /// Exponential backoff delays (in milliseconds) between transient retry attempts
     /// (default: `[1500, 3500]` -> up to 3 total attempts).
     pub retry_delays_ms: Vec<u64>,
+    /// Maximum allowed byte size for upstream TNG JSON metadata/search responses
+    /// (default: 8 MiB).
+    pub max_metadata_bytes: usize,
 }
 
 impl std::fmt::Debug for TngApiConfig {
@@ -1083,6 +1086,7 @@ impl std::fmt::Debug for TngApiConfig {
             .field("request_timeout", &self.request_timeout)
             .field("download_timeout", &self.download_timeout)
             .field("retry_delays_ms", &self.retry_delays_ms)
+            .field("max_metadata_bytes", &self.max_metadata_bytes)
             .finish()
     }
 }
@@ -1095,6 +1099,7 @@ impl Default for TngApiConfig {
             request_timeout: Duration::from_secs(45),
             download_timeout: Duration::from_secs(900),
             retry_delays_ms: vec![1500, 3500],
+            max_metadata_bytes: crate::bounded_http::MAX_UPSTREAM_METADATA_BYTES,
         }
     }
 }
@@ -2349,6 +2354,17 @@ async fn stream_response_atomic(
     max_bytes: u64,
     api_key: Option<&str>,
 ) -> Result<u64, UpstreamFailure> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes {
+            return Err(UpstreamFailure::UpstreamStatus(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Upstream TNG file Content-Length ({content_len} bytes) exceeds safety cap ({max_bytes} bytes)"
+                ),
+            ));
+        }
+    }
+
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             UpstreamFailure::UpstreamStatus(
@@ -3054,8 +3070,28 @@ pub async fn tng_verify_key_handler(
     };
 
     let status_u16 = resp.status().as_u16();
-    let bytes = match resp.bytes().await {
+    let bytes = match crate::bounded_http::read_bounded_bytes(
+        resp,
+        state.tng_api.max_metadata_bytes,
+    )
+    .await
+    {
         Ok(b) => b,
+        Err(e @ crate::bounded_http::BoundedReadError::TooLarge { .. }) => {
+            return (
+                StatusCode::OK,
+                Json(TngVerifyKeyResponse {
+                    valid: false,
+                    key_source: key_source.to_string(),
+                    simulation_count: 0,
+                    sample_simulations: Vec::new(),
+                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                    detail: format!("IllustrisTNG API verification response exceeded size limit: {e}"),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                }),
+            )
+                .into_response();
+        }
         Err(e) => {
             let clean = redact_secret(&e.to_string(), Some(&resolved_key));
             return (
@@ -3464,8 +3500,22 @@ pub async fn tng_search_handler(
         Err(fail) => return fail.into_response(),
     };
 
-    let bytes = match resp.bytes().await {
+    let bytes = match crate::bounded_http::read_bounded_bytes(
+        resp,
+        state.tng_api.max_metadata_bytes,
+    )
+    .await
+    {
         Ok(b) => b,
+        Err(e @ crate::bounded_http::BoundedReadError::TooLarge { .. }) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": format!("IllustrisTNG search response exceeded size limit: {e}")
+                })),
+            )
+                .into_response();
+        }
         Err(e) => {
             let clean = redact_secret(&e.to_string(), api_key.as_deref());
             return (
@@ -3884,13 +3934,25 @@ async fn fetch_single_cutout_inner(
     {
         Ok(r) => {
             meta_succeeded = true;
-            match r.bytes().await {
+            match crate::bounded_http::read_bounded_bytes(r, state.tng_api.max_metadata_bytes).await
+            {
                 Ok(b) => serde_json::from_slice::<Value>(&b)
                     .map(|v| parse_subhalo_meta(sim_info.name, snap, subhalo_id, &v))
                     .unwrap_or_else(|_| {
                         parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null)
                     }),
-                Err(_) => parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null),
+                Err(e) => {
+                    if e.is_too_large() {
+                        tracing::warn!(
+                            sim = sim_info.name,
+                            snap,
+                            subhalo_id,
+                            error = %e,
+                            "TNG subhalo metadata response exceeded size cap; falling back to defaults"
+                        );
+                    }
+                    parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null)
+                }
             }
         }
         Err(fail @ UpstreamFailure::AuthError { .. })
@@ -6773,6 +6835,194 @@ mod tests {
         assert!(d4.cached);
         assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 8);
 
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn tng_handlers_enforce_bounded_upstream_metadata_and_cutout_content_length() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicBool;
+
+        let oversize_flag = Arc::new(AtomicBool::new(false));
+        let oversize_for_root = oversize_flag.clone();
+        let oversize_for_search = oversize_flag.clone();
+
+        let mock_tng = axum::Router::new()
+            .route(
+                "/api/",
+                get(move || {
+                    let big = oversize_for_root.load(AtomicOrdering::SeqCst);
+                    async move {
+                        if big {
+                            serde_json::json!({
+                                "simulations": [{"name": "TNG50-1"}],
+                                "padding": "A".repeat(2048)
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({
+                                "simulations": [{"name": "TNG50-1"}]
+                            })
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/snapshots/99/subhalos/",
+                get(move || {
+                    let big = oversize_for_search.load(AtomicOrdering::SeqCst);
+                    async move {
+                        if big {
+                            serde_json::json!({
+                                "count": 1,
+                                "results": [{"id": 1, "pad": "B".repeat(2048)}]
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({
+                                "count": 1,
+                                "results": [{"id": 42, "mass_log_msun": 11.5}]
+                            })
+                            .to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/snapshots/99/subhalos/42/cutout.hdf5",
+                get(|| async { "C".repeat(2048) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_tng).await;
+        });
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cgs-tng-bounded-http-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let state = AppState::new(cache_dir.join("ui"), cache_dir.clone()).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some("test-tng-key".into()),
+                request_timeout: Duration::from_secs(5),
+                download_timeout: Duration::from_secs(5),
+                retry_delays_ms: vec![],
+                max_metadata_bytes: 512,
+            },
+        );
+        let app = crate::build_router(state);
+
+        // 1. Valid bounded verify-key and search succeed
+        let verify_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/verify-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_ok.status(), StatusCode::OK);
+        let verify_ok_json: Value =
+            serde_json::from_slice(&verify_ok.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(verify_ok_json["valid"], Value::Bool(true));
+
+        let search_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "limit": 5
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_ok.status(), StatusCode::OK);
+
+        // 2. Oversized verify-key and search are rejected with 502 Bad Gateway
+        oversize_flag.store(true, AtomicOrdering::SeqCst);
+
+        let verify_big = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/verify-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_big.status(), StatusCode::OK);
+        let verify_big_json: Value =
+            serde_json::from_slice(&verify_big.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(verify_big_json["valid"], Value::Bool(false));
+        assert_eq!(
+            verify_big_json["status_code"],
+            Value::from(StatusCode::BAD_GATEWAY.as_u16())
+        );
+
+        let search_big = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "limit": 5
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_big.status(), StatusCode::BAD_GATEWAY);
+
+        // 3. stream_response_atomic rejects oversized Content-Length upfront with 413
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!(
+                "http://{addr}/api/TNG50-1/snapshots/99/subhalos/42/cutout.hdf5"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let dest = cache_dir.join("cutout_should_not_exist.hdf5");
+        let err = stream_response_atomic(resp, &dest, 512, None)
+            .await
+            .expect_err("oversized cutout Content-Length must be rejected upfront");
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+        assert!(!dest.exists(), "rejected cutout must not create destination file");
+
+        mock_handle.abort();
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

@@ -616,6 +616,23 @@ async fn samp_xmlrpc_post(
     method: &str,
     params: &[XmlRpcValue],
 ) -> Result<XmlRpcValue, String> {
+    samp_xmlrpc_post_with_limit(
+        client,
+        hub_url,
+        method,
+        params,
+        crate::bounded_http::MAX_UPSTREAM_METADATA_BYTES,
+    )
+    .await
+}
+
+async fn samp_xmlrpc_post_with_limit(
+    client: &reqwest::Client,
+    hub_url: &str,
+    method: &str,
+    params: &[XmlRpcValue],
+    max_body_bytes: usize,
+) -> Result<XmlRpcValue, String> {
     validate_loopback_samp_url(hub_url)?;
     let body = build_xmlrpc_call(method, params);
     let resp = client
@@ -629,8 +646,7 @@ async fn samp_xmlrpc_post(
     if !resp.status().is_success() {
         return Err(format!("SAMP hub returned HTTP {}", resp.status()));
     }
-    let text = resp
-        .text()
+    let text = crate::bounded_http::read_bounded_text(resp, max_body_bytes)
         .await
         .map_err(|e| format!("Failed to read SAMP XML-RPC response: {e}"))?;
     parse_xmlrpc_response(&text)
@@ -1734,5 +1750,74 @@ mod tests {
         let _ = std::fs::remove_file(&lockfile_path);
         hub_handle.abort();
         target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn samp_xmlrpc_post_enforces_bounded_response_size() {
+        let valid_xml = r#"<?xml version="1.0"?><methodResponse><params><param><value><string>ok-hub</string></value></param></params></methodResponse>"#;
+        let big_xml = format!(
+            r#"<?xml version="1.0"?><methodResponse><params><param><value><string>{}</string></value></param></params></methodResponse>"#,
+            "Z".repeat(2048)
+        );
+        let app = axum::Router::new()
+            .route(
+                "/xmlrpc-ok",
+                axum::routing::post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+                        valid_xml,
+                    )
+                }),
+            )
+            .route(
+                "/xmlrpc-big",
+                axum::routing::post(move || {
+                    let body = big_xml.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+                            body,
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = test_state();
+
+        // 1. Valid bounded SAMP XML-RPC response succeeds
+        let ok_val = samp_xmlrpc_post_with_limit(
+            &state.samp_http_client,
+            &format!("http://127.0.0.1:{}/xmlrpc-ok", addr.port()),
+            "samp.hub.ping",
+            &[],
+            512,
+        )
+        .await
+        .expect("bounded SAMP XML-RPC response must succeed");
+        assert_eq!(ok_val.as_str(), Some("ok-hub"));
+
+        // 2. Oversized SAMP XML-RPC response is rejected
+        let err = samp_xmlrpc_post_with_limit(
+            &state.samp_http_client,
+            &format!("http://127.0.0.1:{}/xmlrpc-big", addr.port()),
+            "samp.hub.ping",
+            &[],
+            512,
+        )
+        .await
+        .expect_err("oversized SAMP XML-RPC response must be rejected");
+        assert!(
+            err.contains("exceeded byte limit"),
+            "expected bounded size rejection error, got: {err}"
+        );
+
+        handle.abort();
     }
 }

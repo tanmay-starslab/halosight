@@ -343,8 +343,15 @@ impl BrickDirectory {
             )));
         }
 
+        const MAX_BRICK_COUNT: usize = 16_000_000;
+
         let shard_count = reader.read_u32::<LittleEndian>()?;
         let brick_count = reader.read_u32::<LittleEndian>()? as usize;
+        if brick_count > MAX_BRICK_COUNT {
+            return Err(IoError::InvalidIndex(format!(
+                "brick_count {brick_count} exceeds maximum allowed ({MAX_BRICK_COUNT})"
+            )));
+        }
         let total_cells = reader.read_u64::<LittleEndian>()?;
 
         let mut domain_min = [0.0f32; 3];
@@ -356,7 +363,7 @@ impl BrickDirectory {
             *v = reader.read_f32::<LittleEndian>()?;
         }
 
-        let mut bricks = Vec::with_capacity(brick_count);
+        let mut bricks = Vec::with_capacity(brick_count.min(4096));
         for _ in 0..brick_count {
             let key = reader.read_u64::<LittleEndian>()?;
             let shard_idx = reader.read_u32::<LittleEndian>()?;
@@ -527,5 +534,31 @@ mod tests {
             dir.query_shards_for_sphere([10.0, 500.0, 500.0], 40.0, Some(1000.0));
         assert_eq!(periodic_shards, vec![0, 3]);
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn test_brick_directory_rejects_excessive_brick_count_and_truncation() {
+        let make_header = |brick_count: u32| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(CGS_IDX_MAGIC);
+            buf.write_u32::<LittleEndian>(CGS_IDX_VERSION).unwrap();
+            buf.write_u32::<LittleEndian>(1).unwrap(); // shard_count
+            buf.write_u32::<LittleEndian>(brick_count).unwrap();
+            buf.write_u64::<LittleEndian>(0).unwrap(); // total_cells
+            for _ in 0..6 {
+                buf.write_f32::<LittleEndian>(0.0).unwrap();
+            }
+            buf
+        };
+
+        // 1. brick_count > MAX_BRICK_COUNT (16_000_000) returns IoError::InvalidIndex
+        let too_many = make_header(16_000_001);
+        let err = BrickDirectory::from_bytes(&too_many).unwrap_err();
+        assert!(matches!(err, IoError::InvalidIndex(_)), "got {err:?}");
+
+        // 2. Large valid brick_count on truncated stream fails cleanly without huge preallocation
+        let truncated = make_header(1_000_000);
+        let err = BrickDirectory::from_bytes(&truncated).unwrap_err();
+        assert!(matches!(err, IoError::Io(_)), "got {err:?}");
     }
 }

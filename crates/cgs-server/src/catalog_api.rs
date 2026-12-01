@@ -160,26 +160,131 @@ fn is_csv_path(path: &Path) -> bool {
     )
 }
 
-fn run_catalog_bridge(args: &[String]) -> Result<serde_json::Value, String> {
+const CATALOG_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MIN_CATALOG_BRIDGE_STDOUT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB floor (inspect / small loads)
+const MAX_CATALOG_BRIDGE_STDOUT_BYTES: usize = 512 * 1024 * 1024; // 512 MiB hard ceiling (500k rows × wide catalogs)
+const EXTRACT_STDOUT_BYTES_PER_ROW: usize = 1024; // ~40-50 JSON float64 columns + row_ids per row
+const MAX_CATALOG_BRIDGE_STDERR_BYTES: usize = 256 * 1024; // 256 KiB
+
+fn catalog_bridge_stdout_limit_bytes(max_rows: Option<usize>) -> usize {
+    match max_rows {
+        Some(rows) => rows
+            .saturating_mul(EXTRACT_STDOUT_BYTES_PER_ROW)
+            .clamp(MIN_CATALOG_BRIDGE_STDOUT_BYTES, MAX_CATALOG_BRIDGE_STDOUT_BYTES),
+        None => MIN_CATALOG_BRIDGE_STDOUT_BYTES,
+    }
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if n > remaining {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
+}
+
+async fn run_command_bounded(
+    program: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<serde_json::Value, String> {
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to launch {program} tng_catalog_bridge.py: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Catalog bridge stdout pipe unavailable".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Catalog bridge stderr pipe unavailable".to_string())?;
+
+    let run_fut = async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_bounded_stream(stdout, max_stdout_bytes),
+            read_bounded_stream(stderr, max_stderr_bytes),
+            child.wait()
+        );
+        let (stdout_bytes, stdout_truncated) =
+            out_res.map_err(|e| format!("Failed reading catalog bridge stdout: {e}"))?;
+        let (stderr_bytes, _) =
+            err_res.map_err(|e| format!("Failed reading catalog bridge stderr: {e}"))?;
+        let status = status_res.map_err(|e| format!("Failed waiting for catalog bridge: {e}"))?;
+        Ok::<_, String>((status, stdout_bytes, stdout_truncated, stderr_bytes))
+    };
+
+    let (status, stdout_bytes, stdout_truncated, stderr_bytes) =
+        match tokio::time::timeout(timeout, run_fut).await {
+            Ok(inner) => inner?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(format!(
+                    "Catalog HDF5 bridge timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+        };
+
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!("Catalog HDF5 bridge error: {}", err.trim()));
+    }
+
+    if stdout_truncated {
+        return Err(format!(
+            "Catalog HDF5 bridge output exceeded maximum {} bytes",
+            max_stdout_bytes
+        ));
+    }
+
+    serde_json::from_slice(&stdout_bytes)
+        .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
+}
+
+fn run_catalog_bridge(args: &[String], max_stdout_bytes: usize) -> Result<serde_json::Value, String> {
     let bridge = locate_catalog_bridge_script().ok_or_else(|| {
         "Could not locate scripts/tng_catalog_bridge.py; set CGS_CATALOG_BRIDGE".to_string()
     })?;
     let python = resolve_python_executable();
-    let output = std::process::Command::new(&python)
-        .arg(&bridge)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("Failed to launch {python} tng_catalog_bridge.py: {e}"))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Catalog HDF5 bridge error: {}", err.trim()));
-    }
-
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push(bridge.to_string_lossy().into_owned());
+    full_args.extend_from_slice(args);
+    tokio::runtime::Handle::current().block_on(run_command_bounded(
+        &python,
+        &full_args,
+        CATALOG_BRIDGE_TIMEOUT,
+        max_stdout_bytes,
+        MAX_CATALOG_BRIDGE_STDERR_BYTES,
+    ))
 }
 
 fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
@@ -223,10 +328,13 @@ fn inspect_catalog_blocking(raw_path: &str) -> Result<serde_json::Value, String>
         if is_csv_path(&canonical) {
             return inspect_csv_file(&canonical);
         }
-        let mut val = run_catalog_bridge(&[
-            "--inspect".to_string(),
-            canonical.to_string_lossy().into_owned(),
-        ])?;
+        let mut val = run_catalog_bridge(
+            &[
+                "--inspect".to_string(),
+                canonical.to_string_lossy().into_owned(),
+            ],
+            catalog_bridge_stdout_limit_bytes(None),
+        )?;
         if let Some(fam_str) = val.get("family").and_then(|v| v.as_str()) {
             let fam = CatalogFamily::from_str_loose(fam_str);
             if let Some(obj) = val.as_object_mut() {
@@ -253,7 +361,11 @@ fn inspect_catalog_blocking(raw_path: &str) -> Result<serde_json::Value, String>
         let item = if is_csv_path(&p) {
             inspect_csv_file(&p)
         } else {
-            run_catalog_bridge(&["--inspect".to_string(), p.to_string_lossy().into_owned()]).map(
+            run_catalog_bridge(
+                &["--inspect".to_string(), p.to_string_lossy().into_owned()],
+                catalog_bridge_stdout_limit_bytes(None),
+            )
+            .map(
                 |mut v| {
                     if let Some(fam_str) = v.get("family").and_then(|x| x.as_str()) {
                         let fam = CatalogFamily::from_str_loose(fam_str);
@@ -308,7 +420,7 @@ fn load_single_hdf5_table(
         args.push(grp.to_string());
     }
 
-    let raw_val = run_catalog_bridge(&args)?;
+    let raw_val = run_catalog_bridge(&args, catalog_bridge_stdout_limit_bytes(Some(max_rows)))?;
     let parsed: BridgeExtractPayload = serde_json::from_value(raw_val)
         .map_err(|e| format!("Malformed extract response for '{}': {e}", path.display()))?;
 
@@ -727,5 +839,107 @@ mod tests {
             .unwrap();
         assert_eq!(clr_resp.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn catalog_bridge_enforces_timeout_and_kills_hung_subprocess() {
+        let start = std::time::Instant::now();
+        let args = vec![
+            "-I".to_string(),
+            "-c".to_string(),
+            "import time; time.sleep(10)".to_string(),
+        ];
+        let res = super::run_command_bounded(
+            "python3",
+            &args,
+            std::time::Duration::from_millis(150),
+            64 * 1024,
+            16 * 1024,
+        )
+        .await;
+        let err = res.expect_err("hung subprocess must time out");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error message, got: {err}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded timeout should abort hung subprocess promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_bridge_caps_stdout_and_stderr_output() {
+        let stdout_args = vec![
+            "-I".to_string(),
+            "-c".to_string(),
+            "print('a' * 20000)".to_string(),
+        ];
+        let stdout_err = super::run_command_bounded(
+            "python3",
+            &stdout_args,
+            std::time::Duration::from_secs(5),
+            1024,
+            1024,
+        )
+        .await
+        .expect_err("oversized stdout must be rejected");
+        assert!(
+            stdout_err.contains("exceeded maximum 1024 bytes"),
+            "expected stdout cap error, got: {stdout_err}"
+        );
+
+        let stderr_args = vec![
+            "-I".to_string(),
+            "-c".to_string(),
+            "import sys; sys.stderr.write('e' * 20000); sys.exit(1)".to_string(),
+        ];
+        let stderr_err = super::run_command_bounded(
+            "python3",
+            &stderr_args,
+            std::time::Duration::from_secs(5),
+            1024,
+            256,
+        )
+        .await
+        .expect_err("non-zero exit must return error");
+        assert!(
+            stderr_err.len() < 512,
+            "stderr error message should be capped by max_stderr_bytes, got len {}",
+            stderr_err.len()
+        );
+    }
+
+    #[test]
+    fn catalog_bridge_stdout_limit_scales_for_large_max_rows_and_stays_bounded() {
+        // Inspect and small loads keep the 32 MiB floor.
+        assert_eq!(
+            catalog_bridge_stdout_limit_bytes(None),
+            MIN_CATALOG_BRIDGE_STDOUT_BYTES
+        );
+        assert_eq!(
+            catalog_bridge_stdout_limit_bytes(Some(10)),
+            MIN_CATALOG_BRIDGE_STDOUT_BYTES
+        );
+
+        // Default 100k-row load accommodates ~20+ numeric JSON columns without truncation.
+        let default_100k = catalog_bridge_stdout_limit_bytes(Some(100_000));
+        assert!(
+            default_100k >= 96 * 1024 * 1024,
+            "100k-row stdout cap should comfortably exceed 96 MiB, got {default_100k}"
+        );
+
+        // Maximum 500k-row load accommodates wide catalogs (~40+ columns) without truncation.
+        let max_500k = catalog_bridge_stdout_limit_bytes(Some(500_000));
+        assert!(
+            (480 * 1024 * 1024..=MAX_CATALOG_BRIDGE_STDOUT_BYTES).contains(&max_500k),
+            "500k-row stdout cap should be between 480 MiB and 512 MiB, got {max_500k}"
+        );
+
+        // Extreme inputs saturate cleanly at the hard ceiling.
+        assert_eq!(
+            catalog_bridge_stdout_limit_bytes(Some(usize::MAX)),
+            MAX_CATALOG_BRIDGE_STDOUT_BYTES
+        );
     }
 }

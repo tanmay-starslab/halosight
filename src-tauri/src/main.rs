@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use cgs_core::GasSnapshot;
-use cgs_server::{default_cache_dir, serve, AppState};
+use cgs_server::{build_router, default_cache_dir, AppState};
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, RunEvent};
 
 fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let handle = app.handle();
@@ -144,6 +146,8 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
         if let Some(exe_dir) = exe_path.parent() {
             candidates.push(exe_dir.join("portals"));
             candidates.push(exe_dir.join("../Resources/portals"));
+            candidates.push(exe_dir.join("../lib/HaloSight/portals"));
+            candidates.push(exe_dir.join("../lib/halosight/portals"));
             candidates.push(exe_dir.join("../lib/cosmic-gas-studio/portals"));
         }
     }
@@ -153,7 +157,7 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
     let resolved = resolve_portals_dir_from_candidates(&candidates);
     if !has_complete_portals_bundle(&resolved) {
         eprintln!(
-            "Cosmic Gas Studio desktop warning: resolved portals_dir ({}) is missing offline story bundle portals/learn/how-a-spectrum-is-made/index.html",
+            "HaloSight desktop warning: resolved portals_dir ({}) is missing offline story bundle portals/learn/how-a-spectrum-is-made/index.html",
             resolved.display()
         );
     }
@@ -161,8 +165,12 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
 }
 
 fn main() {
-    tauri::Builder::default()
-        .setup(|app| {
+    let shutdown_tx_slot: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
+        Arc::new(Mutex::new(None));
+    let shutdown_tx_for_setup = Arc::clone(&shutdown_tx_slot);
+
+    let app = tauri::Builder::default()
+        .setup(move |app| {
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
@@ -176,30 +184,87 @@ fn main() {
             });
 
             let portals_dir = resolve_portals_dir(app);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            if let Ok(mut guard) = shutdown_tx_for_setup.lock() {
+                *guard = Some(shutdown_tx);
+            }
+
             // Launch embedded Rust cgs-server on 127.0.0.1:8790 in a background Tokio runtime.
             // Uses persistent writable user cache (~/.cache/cosmic-gas-studio) with OS temp fallback
             // so Hugging Face 256^3 cubes cache cleanly inside read-only macOS .app bundles.
             std::thread::spawn(move || {
-                let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+                let rt = match tokio::runtime::Runtime::new() {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("failed to create tokio runtime: {err}")));
+                        return;
+                    }
+                };
                 rt.block_on(async {
+                    let bind_addr = "127.0.0.1:8790";
+                    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+                        Ok(listener) => {
+                            let _ = ready_tx.send(Ok(()));
+                            listener
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err.to_string()));
+                            return;
+                        }
+                    };
+
                     let cache_dir = default_cache_dir();
                     let _ = std::fs::create_dir_all(&cache_dir);
-                    let ui_dir = std::env::temp_dir().join("cosmic-gas-studio-ui-unused");
+                    let ui_dir = std::env::temp_dir().join("halosight-ui-unused");
                     let state = AppState::new(ui_dir, cache_dir).with_portals_dir(portals_dir);
+                    state.notebook.set_bind_addr(bind_addr);
                     if let Some(demo) = GasSnapshot::load_preset("demo-cgm", Some(100_000)) {
                         state.load_snapshot_blocking(demo, "demo-cgm".into());
                     }
-                    if let Err(err) = serve("127.0.0.1:8790", state).await {
-                        eprintln!(
-                            "Cosmic Gas Studio embedded server note (127.0.0.1:8790): {err} (continuing if already running)"
-                        );
+
+                    let router = build_router(state);
+                    if let Err(err) = axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                    {
+                        eprintln!("HaloSight embedded server exited with error: {err}");
                     }
                 });
             });
+
+            match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "HaloSight embedded server could not bind 127.0.0.1:8790: {err} (continuing if an existing server is already running)"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "HaloSight embedded server startup readiness wait timed out: {err}"
+                    );
+                }
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Cosmic Gas Studio desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building HaloSight desktop application");
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Ok(mut guard) = shutdown_tx_slot.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

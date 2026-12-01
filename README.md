@@ -12,9 +12,9 @@
   Written in Rust (<code>cgs-core</code>, <code>cgs-server</code>, <code>cgs-cli</code>), TypeScript/WebGL2 (<code>ui/</code>), and Tauri 2.0.
 </p>
 
-![HaloSight Research Mode showing 3D volumetric TNG50-1 halo rendering, live 12-ion Voigt absorption spectra across quasar sightlines, and high-resolution Ion Zoom component decomposition](docs/media/halosight-hero.gif)
+![HaloSight real-time WebGL2 FIRE-2 m12f high-speed 3D orbit and zoom film showing volumetric gas, dark dust lanes, resolved stars, linked CGM sightline spectra, and Dual-Engine astronomy toolkits](docs/media/halosight-hero.gif)
 
-*HaloSight Research Mode on TNG50-1 Subhalo 488530: real-time 3D volumetric gas rendering linked to 12-ion FP64 Voigt absorption spectra, interactive quasar sightline stepping, and component-level Ion Zoom.*
+*HaloSight real-time WebGL2 science film on FIRE-2 `m12f`: high-speed 3D orbit and zoom through multiphase volumetric gas, dark dust lanes, and resolved stars, linked to live CGM sightline absorption spectra and Dual-Engine astronomy toolkits.*
 
 ---
 
@@ -98,8 +98,11 @@ make setup
 # 2. Launch the local workstation server on http://127.0.0.1:8790 (preloads demo-cgm)
 make dev
 
-# 3. Run full local verification (cargo clippy, cargo test, Vite TS build + tests)
+# 3. Run full local verification (cargo clippy, cargo test, tsc + Vite build)
 make check
+
+#    Run frontend unit tests separately:
+#    cd ui && npm test
 ```
 
 ### Headless CLI (`cgs`)
@@ -147,7 +150,7 @@ HaloSight separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-ti
 
 ## Measured Performance
 
-Release builds (`cargo build --release --workspace`) measured against `cgs-server` endpoints and local simulation cutouts (see [paper/benchmark_summary.md](paper/benchmark_summary.md) for the reproducible verification suite):
+Release builds (`cargo build --release --workspace`) measured against `cgs-server` endpoints and local simulation cutouts ([paper/paper.md](paper/paper.md) documents the workstation timing measurements, `make bench` reproduces local raycast and voxelizer timings, and [paper/benchmark_summary.md](paper/benchmark_summary.md) covers the 10 automated physics-accuracy verification benchmarks):
 
 | Operation | Dataset / Scope | Measured Result |
 | :--- | :--- | ---: |
