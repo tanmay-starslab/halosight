@@ -645,23 +645,25 @@ fn evaluate_forward_model(model: EmceeDynestyPreset, x: f64, theta: &[f64; 3]) -
     }
 }
 
-fn evaluate_null_model(model: EmceeDynestyPreset, x: f64, y_mean: f64) -> f64 {
+fn evaluate_null_model(model: EmceeDynestyPreset, x: f64, params: &[f64; 2]) -> f64 {
     match model {
-        EmceeDynestyPreset::ExoplanetRv => y_mean,
+        EmceeDynestyPreset::ExoplanetRv => params[0],
         EmceeDynestyPreset::GalaxyRotation => {
             let r_kpc = x.max(0.2);
             let r_d = 3.2;
             let y = r_kpc / r_d;
             let disk_shape = (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48;
-            135.0 * disk_shape
+            params[0] * disk_shape
         }
         EmceeDynestyPreset::SchechterLf => {
-            // Single power-law approximation without exponential cutoff.
-            -2.85 + 0.4 * (-0.25) * (-20.85 - x)
+            // Single power-law approximation without exponential cutoff:
+            // log10 Phi(M) = log10_phi0 + 0.4 * (alpha + 1) * (-20.85 - M)
+            params[0] + 0.4 * (params[1] + 1.0) * (-20.85 - x)
         }
         EmceeDynestyPreset::PowerlawSed => {
-            let lam_um = 10.0_f64.powf(x);
-            (1.2 * lam_um.powf(-0.85)).max(1e-12).log10()
+            // Pure power-law continuum without modified blackbody dust component:
+            // log10(1.2 * (10^x)^alpha_pl) = log10(1.2) + alpha_pl * x
+            1.2_f64.log10() + params[0] * x
         }
     }
 }
@@ -1005,6 +1007,336 @@ struct NestedOutput {
     iterations: usize,
     ess: f64,
     trace: Vec<NestedTracePoint>,
+    /// Total prior volume summed across all nested points (invariant: ~1.0).
+    #[cfg_attr(not(test), allow(dead_code))]
+    total_prior_volume: f64,
+    /// Log-sum-exp of all unnormalized log-weights (invariant: == log_z).
+    #[cfg_attr(not(test), allow(dead_code))]
+    total_log_weight: f64,
+}
+
+#[derive(Clone)]
+struct NestedPoint {
+    pos: [f64; 3],
+    ll: f64,
+    is_final: bool,
+}
+
+struct LiveSnapshot {
+    threshold_ll: f64,
+    live_pos: Vec<[f64; 3]>,
+    live_ll: Vec<f64>,
+}
+
+fn live_std_dev(live_pos: &[[f64; 3]], specs: &[ParamSpec; 3]) -> [f64; 3] {
+    let n = live_pos.len().max(1) as f64;
+    let mut mean = [0.0; 3];
+    for p in live_pos {
+        for d in 0..3 {
+            mean[d] += p[d];
+        }
+    }
+    for m in &mut mean {
+        *m /= n;
+    }
+    let mut std_dev = [0.0; 3];
+    for p in live_pos {
+        for d in 0..3 {
+            let diff = p[d] - mean[d];
+            std_dev[d] += diff * diff;
+        }
+    }
+    for d in 0..3 {
+        let prior_span = specs[d].prior_max - specs[d].prior_min;
+        std_dev[d] = (std_dev[d] / n)
+            .sqrt()
+            .clamp(1e-4 * prior_span, prior_span);
+    }
+    std_dev
+}
+
+#[allow(clippy::too_many_arguments)]
+fn constrained_random_walk(
+    model: EmceeDynestyPreset,
+    data: &[DataPoint],
+    specs: &[ParamSpec; 3],
+    start_pos: [f64; 3],
+    start_ll: f64,
+    ll_threshold: f64,
+    std_dev: &[f64; 3],
+    n_walk: usize,
+    rng: &mut Rng,
+) -> ([f64; 3], f64) {
+    let mut cur_p = start_pos;
+    let mut cur_ll = start_ll;
+    let mut scale = 0.65;
+    let mut walk_acc = 0usize;
+
+    for _ in 0..n_walk {
+        let mut cand = [0.0; 3];
+        for d in 0..3 {
+            cand[d] = cur_p[d] + scale * std_dev[d] * rng.normal();
+        }
+        if in_prior_bounds(&cand, specs) {
+            let cand_ll = log_likelihood(model, data, &cand);
+            if cand_ll > ll_threshold {
+                cur_p = cand;
+                cur_ll = cand_ll;
+                walk_acc += 1;
+            }
+        }
+        if walk_acc == 0 {
+            scale *= 0.85;
+        } else {
+            scale = (scale * 1.05).min(1.5);
+        }
+    }
+
+    (cur_p, cur_ll)
+}
+
+/// Run a single nested-sampling pass (either baseline or dynamic batch) from an initial
+/// live set, replacing the worst live point before checking the stopping criterion so
+/// no discarded point is ever double-counted in the final live set.
+#[allow(clippy::too_many_arguments)]
+fn run_nested_pass(
+    model: EmceeDynestyPreset,
+    data: &[DataPoint],
+    specs: &[ParamSpec; 3],
+    mut live_pos: Vec<[f64; 3]>,
+    mut live_ll: Vec<f64>,
+    max_iter: usize,
+    dlogz_tol: f64,
+    capture_snapshots: bool,
+    rng: &mut Rng,
+) -> (Vec<NestedPoint>, usize, Vec<LiveSnapshot>) {
+    let n_live = live_pos.len();
+    let mut points = Vec::with_capacity(max_iter + n_live);
+    let mut snapshots = Vec::new();
+    let snapshot_stride = (n_live / 4).max(4);
+
+    let mut pass_log_z = f64::NEG_INFINITY;
+    let mut pass_log_x = 0.0_f64;
+    let log_shrink = -1.0 / (n_live as f64);
+    let mut iterations = 0usize;
+
+    for iter in 0..max_iter {
+        iterations = iter + 1;
+
+        let mut worst_idx = 0usize;
+        let mut worst_ll = live_ll[0];
+        let mut best_ll = live_ll[0];
+        for (i, &ll) in live_ll.iter().enumerate().take(n_live).skip(1) {
+            if ll < worst_ll {
+                worst_ll = ll;
+                worst_idx = i;
+            }
+            if ll > best_ll {
+                best_ll = ll;
+            }
+        }
+
+        let log_x_next = pass_log_x + log_shrink;
+        let log_vol = pass_log_x + (1.0 - log_shrink.exp()).ln();
+        let log_wt = worst_ll + log_vol;
+        pass_log_z = log_sum_exp(pass_log_z, log_wt);
+        pass_log_x = log_x_next;
+
+        // Record the discarded worst live point as a dead point
+        points.push(NestedPoint {
+            pos: live_pos[worst_idx],
+            ll: worst_ll,
+            is_final: false,
+        });
+
+        // Always replace worst_idx before stopping so the final live set never
+        // double-counts the discarded point.
+        let std_dev = live_std_dev(&live_pos, specs);
+        let mut clone_idx = rng.usize_below(n_live);
+        if clone_idx == worst_idx {
+            clone_idx = (worst_idx + 1) % n_live;
+        }
+        let (new_p, new_ll) = constrained_random_walk(
+            model,
+            data,
+            specs,
+            live_pos[clone_idx],
+            live_ll[clone_idx],
+            worst_ll,
+            &std_dev,
+            14,
+            rng,
+        );
+        live_pos[worst_idx] = new_p;
+        live_ll[worst_idx] = new_ll;
+        if new_ll > best_ll {
+            best_ll = new_ll;
+        }
+
+        if capture_snapshots && iter % snapshot_stride == 0 {
+            snapshots.push(LiveSnapshot {
+                threshold_ll: worst_ll,
+                live_pos: live_pos.clone(),
+                live_ll: live_ll.clone(),
+            });
+        }
+
+        // Stopping criterion: remaining evidence contribution dlogz < dlogz_tol
+        let log_z_rem = best_ll + pass_log_x;
+        let dlogz_est = (log_sum_exp(pass_log_z, log_z_rem) - pass_log_z).max(0.0);
+        if iter > n_live && dlogz_est < dlogz_tol {
+            break;
+        }
+    }
+
+    // Append the n_live surviving final live points (none of which is a previously discarded point)
+    for i in 0..n_live {
+        points.push(NestedPoint {
+            pos: live_pos[i],
+            ll: live_ll[i],
+            is_final: true,
+        });
+    }
+
+    (points, iterations, snapshots)
+}
+
+/// Integrate a likelihood-sorted sequence of nested points (optionally combining a baseline run
+/// of `n_base` live points with a dynamic batch of `n_batch` live points active above `l_low`)
+/// following Higson et al. (2019) / Speagle (2020).
+///
+/// Guarantees:
+/// - Total prior volume sums identically to 1.0 (no double-counting).
+/// - `total_log_weight == log_z` identically (posterior weights and evidence are strictly consistent).
+fn integrate_nested_points(
+    mut points: Vec<NestedPoint>,
+    n_base: usize,
+    dynamic_batch: Option<(f64, usize)>,
+    iterations: usize,
+) -> NestedOutput {
+    points.sort_by(|a, b| {
+        a.ll.total_cmp(&b.ll)
+            .then_with(|| a.is_final.cmp(&b.is_final))
+    });
+
+    let mut dead_pos = Vec::with_capacity(points.len());
+    let mut dead_log_wt = Vec::with_capacity(points.len());
+    let mut eff_n_per_pt = Vec::with_capacity(points.len());
+    let mut raw_trace: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(points.len());
+
+    let mut n_active = n_base.max(1);
+    let mut n_eff_active = n_base.max(1);
+    let mut batch_entered = false;
+    let mut log_x = 0.0_f64;
+    let mut log_z = f64::NEG_INFINITY;
+    let mut h_info = 0.0_f64;
+    let mut total_prior_volume = 0.0_f64;
+
+    for pt in &points {
+        if let Some((l_low, n_batch)) = dynamic_batch {
+            if !batch_entered && pt.ll > l_low {
+                batch_entered = true;
+                n_active += n_batch;
+                n_eff_active += n_batch;
+            }
+        }
+
+        let active_f = (n_active.max(1)) as f64;
+        let log_vol = if !pt.is_final {
+            let log_shrink = -1.0 / active_f;
+            let lv = log_x + (1.0 - log_shrink.exp()).ln();
+            log_x += log_shrink;
+            lv
+        } else {
+            let lv = log_x - active_f.ln();
+            if n_active > 1 {
+                log_x += (((n_active - 1) as f64) / active_f).ln();
+            } else {
+                log_x = f64::NEG_INFINITY;
+            }
+            n_active = n_active.saturating_sub(1);
+            lv
+        };
+
+        if log_vol.is_finite() {
+            total_prior_volume += log_vol.exp();
+        }
+
+        let log_wt = pt.ll + log_vol;
+        let new_log_z = log_sum_exp(log_z, log_wt);
+        if new_log_z.is_finite() && log_wt.is_finite() {
+            let term_new = (log_wt - new_log_z).exp() * pt.ll;
+            let term_old = if log_z.is_finite() {
+                (log_z - new_log_z).exp() * (h_info + log_z)
+            } else {
+                0.0
+            };
+            h_info = (term_new + term_old - new_log_z).max(0.0);
+        }
+        log_z = new_log_z;
+
+        dead_pos.push(pt.pos);
+        dead_log_wt.push(log_wt);
+        eff_n_per_pt.push(n_eff_active as f64);
+
+        if !pt.is_final && log_x.is_finite() {
+            raw_trace.push((-log_x, pt.ll, log_z, log_wt));
+        }
+    }
+
+    let mut total_log_weight = f64::NEG_INFINITY;
+    for &lwt in &dead_log_wt {
+        total_log_weight = log_sum_exp(total_log_weight, lwt);
+    }
+
+    let weights: Vec<f64> = dead_log_wt
+        .iter()
+        .map(|&lwt| {
+            if lwt.is_finite() && total_log_weight.is_finite() {
+                (lwt - total_log_weight).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let sum_w_sq: f64 = weights.iter().map(|w| w * w).sum();
+    let ess = if sum_w_sq > 0.0 { 1.0 / sum_w_sq } else { 1.0 };
+
+    // Effective live-point count weighted by posterior mass (Skilling 2004; Higson+19)
+    let inv_n_eff: f64 = weights
+        .iter()
+        .zip(eff_n_per_pt.iter())
+        .map(|(&w, &n_eff)| w / n_eff.max(1.0))
+        .sum();
+    let log_z_err = (h_info.max(0.05) * inv_n_eff.max(1.0 / (n_base.max(1) as f64 * 4.0))).sqrt();
+
+    // Downsample nested trace to <= 96 points
+    let stride = (raw_trace.len() / 90).max(1);
+    let mut trace = Vec::new();
+    for (idx, &(neg_ln_x, ll, lz, lwt)) in raw_trace.iter().enumerate() {
+        if idx % stride == 0 || idx + 1 == raw_trace.len() {
+            trace.push(NestedTracePoint {
+                neg_ln_x,
+                log_l: ll,
+                log_z: lz,
+                weight: (lwt - total_log_weight).exp(),
+            });
+        }
+    }
+
+    NestedOutput {
+        samples: dead_pos,
+        weights,
+        log_z,
+        log_z_err,
+        information_h: h_info,
+        iterations,
+        ess,
+        trace,
+        total_prior_volume,
+        total_log_weight,
+    }
 }
 
 fn run_dynesty_sampler(
@@ -1031,252 +1363,354 @@ fn run_dynesty_sampler(
     }
 
     let max_iter = (n_live * 18).min(1600);
-    let mut dead_pos: Vec<[f64; 3]> = Vec::with_capacity(max_iter + n_live);
-    let mut dead_ll: Vec<f64> = Vec::with_capacity(max_iter + n_live);
-    let mut dead_log_wt: Vec<f64> = Vec::with_capacity(max_iter + n_live);
-    let mut raw_trace: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(max_iter);
+    let (base_points, base_iters, snapshots) = run_nested_pass(
+        model,
+        data,
+        specs,
+        live_pos,
+        live_ll,
+        max_iter,
+        dlogz_tol,
+        dynamic_nested,
+        &mut rng,
+    );
 
-    let mut log_z = f64::NEG_INFINITY;
-    let mut h_info = 0.0_f64;
-    let mut log_x = 0.0_f64;
-    let log_shrink = -1.0 / (n_live as f64);
+    let baseline = integrate_nested_points(base_points.clone(), n_live, None, base_iters);
+    if !dynamic_nested || snapshots.is_empty() {
+        return baseline;
+    }
 
-    let mut iterations = 0usize;
-
-    for iter in 0..max_iter {
-        iterations = iter + 1;
-
-        // Find worst (lowest likelihood) live point
-        let mut worst_idx = 0usize;
-        let mut worst_ll = live_ll[0];
-        let mut best_ll = live_ll[0];
-        for (i, &ll) in live_ll.iter().enumerate().take(n_live).skip(1) {
-            if ll < worst_ll {
-                worst_ll = ll;
-                worst_idx = i;
-            }
-            if ll > best_ll {
-                best_ll = ll;
-            }
-        }
-
-        // Prior volume slice width Delta X_i = X_{i-1} - X_i
-        let log_x_next = log_x + log_shrink;
-        let log_vol = log_x + (1.0 - log_shrink.exp()).ln();
-        let log_wt = worst_ll + log_vol;
-
-        let new_log_z = log_sum_exp(log_z, log_wt);
-        if new_log_z.is_finite() {
-            let term_new = (log_wt - new_log_z).exp() * worst_ll;
-            let term_old = if log_z.is_finite() {
-                (log_z - new_log_z).exp() * (h_info + log_z)
-            } else {
-                0.0
-            };
-            h_info = (term_new + term_old - new_log_z).max(0.0);
-        }
-        log_z = new_log_z;
-        log_x = log_x_next;
-
-        dead_pos.push(live_pos[worst_idx]);
-        dead_ll.push(worst_ll);
-        dead_log_wt.push(log_wt);
-        raw_trace.push((-log_x, worst_ll, log_z, log_wt));
-
-        // Stopping criterion: remaining evidence contribution dlogz < dlogz_tol
-        let log_z_rem = best_ll + log_x;
-        let dlogz_est = (log_sum_exp(log_z, log_z_rem) - log_z).max(0.0);
-        if iter > n_live && dlogz_est < dlogz_tol {
+    // Locate the lower likelihood bound L_low where cumulative posterior mass reaches 2%
+    // (Higson et al. 2019; Speagle 2020 dynamic batch targeting the posterior bulk).
+    let mut sorted_base = base_points.clone();
+    sorted_base.sort_by(|a, b| {
+        a.ll.total_cmp(&b.ll)
+            .then_with(|| a.is_final.cmp(&b.is_final))
+    });
+    let max_base_ll = sorted_base
+        .last()
+        .map_or(f64::NEG_INFINITY, |pt| pt.ll);
+    let mut cum_w = 0.0_f64;
+    let mut l_target = sorted_base.first().map_or(f64::NEG_INFINITY, |pt| pt.ll);
+    for (pt, &w) in sorted_base.iter().zip(baseline.weights.iter()) {
+        cum_w += w;
+        if cum_w >= 0.02 {
+            l_target = pt.ll;
             break;
         }
-
-        // Compute live-point bounding box / covariance scale for constrained random-walk replacement
-        let mut mean = [0.0; 3];
-        for p in &live_pos {
-            for d in 0..3 {
-                mean[d] += p[d];
-            }
-        }
-        for m in &mut mean {
-            *m /= n_live as f64;
-        }
-        let mut std_dev = [0.0; 3];
-        for p in &live_pos {
-            for d in 0..3 {
-                let diff = p[d] - mean[d];
-                std_dev[d] += diff * diff;
-            }
-        }
-        for d in 0..3 {
-            let prior_span = specs[d].prior_max - specs[d].prior_min;
-            std_dev[d] = (std_dev[d] / (n_live as f64))
-                .sqrt()
-                .clamp(1e-4 * prior_span, prior_span);
-        }
-
-        // Replace worst point by cloning a random surviving live point and performing
-        // constrained random-walk steps inside L(theta) > worst_ll
-        let mut clone_idx = rng.usize_below(n_live);
-        if clone_idx == worst_idx {
-            clone_idx = (worst_idx + 1) % n_live;
-        }
-        let mut cur_p = live_pos[clone_idx];
-        let mut cur_ll = live_ll[clone_idx];
-        let mut scale = 0.65;
-        let mut walk_acc = 0usize;
-        let n_walk = 14usize;
-
-        for _ in 0..n_walk {
-            let mut cand = [0.0; 3];
-            for d in 0..3 {
-                cand[d] = cur_p[d] + scale * std_dev[d] * rng.normal();
-            }
-            if in_prior_bounds(&cand, specs) {
-                let cand_ll = log_likelihood(model, data, &cand);
-                if cand_ll > worst_ll {
-                    cur_p = cand;
-                    cur_ll = cand_ll;
-                    walk_acc += 1;
-                }
-            }
-            // Adaptive step-size tuning
-            if walk_acc == 0 {
-                scale *= 0.85;
-            } else {
-                scale = (scale * 1.05).min(1.5);
-            }
-        }
-
-        live_pos[worst_idx] = cur_p;
-        live_ll[worst_idx] = cur_ll;
     }
 
-    // Add remaining live points at final prior volume X_final / n_live
-    let log_vol_final = log_x - (n_live as f64).ln();
-    for i in 0..n_live {
-        let log_wt = live_ll[i] + log_vol_final;
-        log_z = log_sum_exp(log_z, log_wt);
-        dead_pos.push(live_pos[i]);
-        dead_ll.push(live_ll[i]);
-        dead_log_wt.push(log_wt);
-    }
+    // Select the highest-threshold live-set snapshot with threshold_ll <= l_target
+    // whose surviving live points all satisfy ll > threshold_ll.
+    let chosen_snap = snapshots.iter().rev().find(|snap| {
+        snap.threshold_ll <= l_target
+            && snap.threshold_ll < max_base_ll
+            && snap.live_ll.iter().filter(|&&ll| ll > snap.threshold_ll).count() >= 2
+    });
 
-    // Optional dynamic nested refinement batch concentrated around the high-likelihood region
-    if dynamic_nested && !dead_pos.is_empty() {
-        let mut max_ll = f64::NEG_INFINITY;
-        let mut best_p = dead_pos[0];
-        for (p, &ll) in dead_pos.iter().zip(dead_ll.iter()) {
-            if ll > max_ll {
-                max_ll = ll;
-                best_p = *p;
-            }
-        }
-        // Estimate local posterior spread from top-weighted dead points
-        let mut w_sum = 0.0;
-        let mut mu = [0.0; 3];
-        for (p, &lwt) in dead_pos.iter().zip(dead_log_wt.iter()) {
-            let w = (lwt - log_z).exp();
-            w_sum += w;
-            for d in 0..3 {
-                mu[d] += w * p[d];
-            }
-        }
-        if w_sum > 0.0 {
-            for m in &mut mu {
-                *m /= w_sum;
-            }
-        } else {
-            mu = best_p;
-        }
-        let mut spread = [0.0; 3];
-        for (p, &lwt) in dead_pos.iter().zip(dead_log_wt.iter()) {
-            let w = (lwt - log_z).exp() / w_sum.max(1e-30);
-            for d in 0..3 {
-                let diff = p[d] - mu[d];
-                spread[d] += w * diff * diff;
-            }
-        }
-        for d in 0..3 {
-            let span = specs[d].prior_max - specs[d].prior_min;
-            spread[d] = spread[d].sqrt().clamp(1e-4 * span, 0.4 * span);
-        }
+    let Some(snap) = chosen_snap else {
+        return baseline;
+    };
 
-        // Dynamic batch adds posterior-focused samples with matched importance weights
-        let n_dyn = (n_live * 2).min(120);
-        let log_dyn_vol = log_x - (n_dyn as f64).ln();
-        for _ in 0..n_dyn {
-            let mut cand = [0.0; 3];
-            for d in 0..3 {
-                cand[d] = mu[d] + 1.25 * spread[d] * rng.normal();
-            }
-            if in_prior_bounds(&cand, specs) {
-                let ll = log_likelihood(model, data, &cand);
-                if ll > max_ll - 12.0 {
-                    let lwt = ll + log_dyn_vol;
-                    dead_pos.push(cand);
-                    dead_ll.push(ll);
-                    dead_log_wt.push(lwt);
-                }
-            }
-        }
-    }
-
-    // Normalize posterior weights
-    let mut total_lwt = f64::NEG_INFINITY;
-    for &lwt in &dead_log_wt {
-        total_lwt = log_sum_exp(total_lwt, lwt);
-    }
-    let weights: Vec<f64> = dead_log_wt
+    let l_low = snap.threshold_ll;
+    let valid_indices: Vec<usize> = snap
+        .live_ll
         .iter()
-        .map(|&lwt| (lwt - total_lwt).exp())
+        .enumerate()
+        .filter_map(|(i, &ll)| if ll > l_low { Some(i) } else { None })
         .collect();
-    let sum_w_sq: f64 = weights.iter().map(|w| w * w).sum();
-    let ess = if sum_w_sq > 0.0 { 1.0 / sum_w_sq } else { 1.0 };
-    let log_z_err = (h_info.max(0.05) / (n_live as f64)).sqrt();
-
-    // Downsample nested trace to <= 96 points
-    let stride = (raw_trace.len() / 90).max(1);
-    let mut trace = Vec::new();
-    for (idx, &(neg_ln_x, ll, lz, lwt)) in raw_trace.iter().enumerate() {
-        if idx % stride == 0 || idx + 1 == raw_trace.len() {
-            trace.push(NestedTracePoint {
-                neg_ln_x,
-                log_l: ll,
-                log_z: lz,
-                weight: (lwt - total_lwt).exp(),
-            });
-        }
+    if valid_indices.len() < 2 {
+        return baseline;
     }
 
-    NestedOutput {
-        samples: dead_pos,
-        weights,
+    // Spawn a prior-volume-consistent dynamic batch strictly inside {L > l_low}
+    let n_batch = (n_live / 2).clamp(16, 48);
+    let snap_std = live_std_dev(&snap.live_pos, specs);
+    let mut batch_live_pos = Vec::with_capacity(n_batch);
+    let mut batch_live_ll = Vec::with_capacity(n_batch);
+    for _ in 0..n_batch {
+        let src_idx = valid_indices[rng.usize_below(valid_indices.len())];
+        let (p, ll) = constrained_random_walk(
+            model,
+            data,
+            specs,
+            snap.live_pos[src_idx],
+            snap.live_ll[src_idx],
+            l_low,
+            &snap_std,
+            16,
+            &mut rng,
+        );
+        batch_live_pos.push(p);
+        batch_live_ll.push(ll);
+    }
+
+    let max_batch_iter = (n_batch * 14).min(700);
+    let (batch_points, batch_iters, _) = run_nested_pass(
+        model,
+        data,
+        specs,
+        batch_live_pos,
+        batch_live_ll,
+        max_batch_iter,
+        dlogz_tol,
+        false,
+        &mut rng,
+    );
+
+    let mut merged = Vec::with_capacity(base_points.len() + batch_points.len());
+    merged.extend(base_points);
+    merged.extend(batch_points);
+
+    integrate_nested_points(merged, n_live, Some((l_low, n_batch)), base_iters + batch_iters)
+}
+
+/// Prior-marginalized null-model evidence and goodness-of-fit summary.
+struct NullModelEvidence {
+    log_z: f64,
+    chi2_min: f64,
+    n_params: usize,
+    best_params: [f64; 2],
+}
+
+/// Exact prior-marginalized log-evidence $\ln Z_0 = \ln \int L_0(\theta) \pi_0(\theta)\,d\theta$
+/// for a 1D linear Gaussian null model $y(x) = \theta\,b(x) + c(x)$ with uniform prior on
+/// `[prior_min, prior_max]`.
+fn integrate_linear_1d_null<B, C>(
+    data: &[DataPoint],
+    basis_fn: B,
+    offset_fn: C,
+    prior_min: f64,
+    prior_max: f64,
+) -> NullModelEvidence
+where
+    B: Fn(f64) -> f64,
+    C: Fn(f64) -> f64,
+{
+    let mut a = 0.0_f64;
+    let mut b = 0.0_f64;
+    let mut c = 0.0_f64;
+    let mut k_norm = 0.0_f64;
+
+    for pt in data {
+        let inv_var = 1.0 / (pt.y_err * pt.y_err);
+        let bi = basis_fn(pt.x);
+        let ri = pt.y_obs - offset_fn(pt.x);
+        a += bi * bi * inv_var;
+        b += bi * ri * inv_var;
+        c += ri * ri * inv_var;
+        k_norm += -0.5 * (2.0 * PI * pt.y_err * pt.y_err).ln();
+    }
+
+    let span = (prior_max - prior_min).max(1e-12);
+    let log_prior = -span.ln();
+
+    if a <= 1e-15 {
+        let theta_mid = 0.5 * (prior_min + prior_max);
+        let chi2 = c.max(0.0);
+        return NullModelEvidence {
+            log_z: k_norm - 0.5 * chi2,
+            chi2_min: chi2,
+            n_params: 1,
+            best_params: [theta_mid, 0.0],
+        };
+    }
+
+    let theta_hat = b / a;
+    let sigma = (1.0 / a).sqrt();
+    let theta_opt = theta_hat.clamp(prior_min, prior_max);
+    let chi2_min = (a * theta_opt * theta_opt - 2.0 * b * theta_opt + c).max(0.0);
+
+    // Focus 256-point midpoint quadrature around the constrained optimum (±12 sigma)
+    // so narrow peaks are always resolved to < 1e-8 without losing tail mass.
+    let lo = prior_min.max(theta_opt - 12.0 * sigma);
+    let hi = prior_max.min(theta_opt + 12.0 * sigma);
+    let (lo, hi) = if hi - lo > 1e-15 {
+        (lo, hi)
+    } else {
+        (prior_min, prior_max)
+    };
+
+    const N_GRID: usize = 256;
+    let dx = (hi - lo) / (N_GRID as f64);
+    let log_dx_prior = dx.ln() + log_prior;
+
+    let mut log_z = f64::NEG_INFINITY;
+    for i in 0..N_GRID {
+        let t = lo + ((i as f64) + 0.5) * dx;
+        let chi2 = (a * t * t - 2.0 * b * t + c).max(0.0);
+        let ll = k_norm - 0.5 * chi2;
+        log_z = log_sum_exp(log_z, ll + log_dx_prior);
+    }
+
+    NullModelEvidence {
         log_z,
-        log_z_err,
-        information_h: h_info,
-        iterations,
-        ess,
-        trace,
+        chi2_min,
+        n_params: 1,
+        best_params: [theta_opt, 0.0],
     }
 }
 
-/// Compute null-model log-evidence $\ln Z_0$ and $\chi^2_0$ for Bayes factor comparison.
-fn compute_null_log_evidence(model: EmceeDynestyPreset, data: &[DataPoint]) -> (f64, f64) {
-    let y_mean = if data.is_empty() {
-        0.0
-    } else {
-        data.iter().map(|d| d.y_obs).sum::<f64>() / (data.len() as f64)
-    };
-    let mut ll = 0.0;
-    let mut chi2 = 0.0;
+/// Prior-marginalized 2D log-evidence for the Schechter single power-law null model:
+/// $\log_{10}\Phi(M) = \log_{10}\Phi_0 + 0.4 (\alpha + 1) (-20.85 - M)$
+/// with uniform priors matching the full Schechter model on `log10_phi0` and `alpha`.
+fn integrate_schechter_2d_null(
+    data: &[DataPoint],
+    p0_min: f64,
+    p0_max: f64,
+    alpha_min: f64,
+    alpha_max: f64,
+) -> NullModelEvidence {
+    let mut a00 = 0.0_f64;
+    let mut a01 = 0.0_f64;
+    let mut a11 = 0.0_f64;
+    let mut b0 = 0.0_f64;
+    let mut b1 = 0.0_f64;
+    let mut c_sum = 0.0_f64;
+    let mut k_norm = 0.0_f64;
+
     for pt in data {
-        let pred = evaluate_null_model(model, pt.x, y_mean);
-        let resid = pt.y_obs - pred;
         let inv_var = 1.0 / (pt.y_err * pt.y_err);
-        chi2 += resid * resid * inv_var;
-        ll += -0.5 * (resid * resid * inv_var + (2.0 * PI * pt.y_err * pt.y_err).ln());
+        let u = 0.4 * (-20.85 - pt.x);
+        a00 += inv_var;
+        a01 += u * inv_var;
+        a11 += u * u * inv_var;
+        b0 += pt.y_obs * inv_var;
+        b1 += u * pt.y_obs * inv_var;
+        c_sum += pt.y_obs * pt.y_obs * inv_var;
+        k_norm += -0.5 * (2.0 * PI * pt.y_err * pt.y_err).ln();
     }
-    (ll, chi2)
+
+    let span0 = (p0_max - p0_min).max(1e-12);
+    let span1 = (alpha_max - alpha_min).max(1e-12);
+    let log_prior = -span0.ln() - span1.ln();
+
+    // Marginal width in alpha from the 2x2 Fisher matrix
+    let det = a00 * a11 - a01 * a01;
+    let (alpha_opt_est, sigma_alpha) = if det > 1e-15 && a00 > 1e-15 {
+        let p1_hat = (a00 * b1 - a01 * b0) / det; // p1 = alpha + 1
+        let alpha_hat = (p1_hat - 1.0).clamp(alpha_min, alpha_max);
+        let s1 = (a00 / det).sqrt();
+        (alpha_hat, s1)
+    } else {
+        (0.5 * (alpha_min + alpha_max), span1)
+    };
+
+    let lo_a = alpha_min.max(alpha_opt_est - 12.0 * sigma_alpha);
+    let hi_a = alpha_max.min(alpha_opt_est + 12.0 * sigma_alpha);
+    let (lo_a, hi_a) = if hi_a - lo_a > 1e-12 {
+        (lo_a, hi_a)
+    } else {
+        (alpha_min, alpha_max)
+    };
+
+    const N_ALPHA: usize = 256;
+    const N_P0: usize = 128;
+    let d_alpha = (hi_a - lo_a) / (N_ALPHA as f64);
+    let sigma_p0 = if a00 > 1e-15 {
+        (1.0 / a00).sqrt()
+    } else {
+        span0
+    };
+
+    let mut log_z = f64::NEG_INFINITY;
+    let mut best_chi2 = f64::INFINITY;
+    let mut best_p0 = 0.5 * (p0_min + p0_max);
+    let mut best_alpha = alpha_opt_est;
+
+    for ia in 0..N_ALPHA {
+        let alpha = lo_a + ((ia as f64) + 0.5) * d_alpha;
+        let p1 = alpha + 1.0;
+        let b_cond = b0 - p1 * a01;
+        let c_cond = c_sum - 2.0 * p1 * b1 + p1 * p1 * a11;
+
+        let p0_hat = if a00 > 1e-15 {
+            (b_cond / a00).clamp(p0_min, p0_max)
+        } else {
+            0.5 * (p0_min + p0_max)
+        };
+        let chi2_opt = (a00 * p0_hat * p0_hat - 2.0 * b_cond * p0_hat + c_cond).max(0.0);
+        if chi2_opt < best_chi2 {
+            best_chi2 = chi2_opt;
+            best_p0 = p0_hat;
+            best_alpha = alpha;
+        }
+
+        let lo_0 = p0_min.max(p0_hat - 12.0 * sigma_p0);
+        let hi_0 = p0_max.min(p0_hat + 12.0 * sigma_p0);
+        let (lo_0, hi_0) = if hi_0 - lo_0 > 1e-12 {
+            (lo_0, hi_0)
+        } else {
+            (p0_min, p0_max)
+        };
+        let d_p0 = (hi_0 - lo_0) / (N_P0 as f64);
+        let log_cell_prior = d_alpha.ln() + d_p0.ln() + log_prior;
+
+        for ip in 0..N_P0 {
+            let p0 = lo_0 + ((ip as f64) + 0.5) * d_p0;
+            let chi2 = (a00 * p0 * p0 - 2.0 * b_cond * p0 + c_cond).max(0.0);
+            let ll = k_norm - 0.5 * chi2;
+            log_z = log_sum_exp(log_z, ll + log_cell_prior);
+        }
+    }
+
+    NullModelEvidence {
+        log_z,
+        chi2_min: if best_chi2.is_finite() { best_chi2 } else { 0.0 },
+        n_params: 2,
+        best_params: [best_p0, best_alpha],
+    }
+}
+
+/// Compute prior-marginalized null-model log-evidence $\ln Z_0$, minimum $\chi^2_0$,
+/// parameter count $k_0$, and constrained MLE parameters for Bayes factor and BIC comparison.
+fn compute_null_log_evidence(model: EmceeDynestyPreset, data: &[DataPoint]) -> NullModelEvidence {
+    let specs = model_param_specs(model);
+    match model {
+        EmceeDynestyPreset::ExoplanetRv => {
+            // Constant systemic RV: y(x) = v0, uniform prior v0 in [-K_max, +K_max]
+            let v_bound = specs[0].prior_max;
+            integrate_linear_1d_null(data, |_| 1.0, |_| 0.0, -v_bound, v_bound)
+        }
+        EmceeDynestyPreset::GalaxyRotation => {
+            // Baryonic disk only (no NFW dark-matter halo): y(x) = v_disk * disk_shape(x)
+            // with the same v_disk prior as the full model.
+            integrate_linear_1d_null(
+                data,
+                |x| {
+                    let r_kpc = x.max(0.2);
+                    let y = r_kpc / 3.2;
+                    (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48
+                },
+                |_| 0.0,
+                specs[2].prior_min,
+                specs[2].prior_max,
+            )
+        }
+        EmceeDynestyPreset::SchechterLf => {
+            // Single power-law LF without exponential cutoff: 2 free parameters
+            // (log10_phi0, alpha) with priors matching the full Schechter model.
+            integrate_schechter_2d_null(
+                data,
+                specs[0].prior_min,
+                specs[0].prior_max,
+                specs[2].prior_min,
+                specs[2].prior_max,
+            )
+        }
+        EmceeDynestyPreset::PowerlawSed => {
+            // Pure power-law continuum without modified blackbody dust:
+            // y(x) = log10(1.2) + alpha_pl * x, with the same alpha_pl prior as the full model.
+            let offset = 1.2_f64.log10();
+            integrate_linear_1d_null(
+                data,
+                |x| x,
+                |_| offset,
+                specs[0].prior_min,
+                specs[0].prior_max,
+            )
+        }
+    }
 }
 
 fn interpret_bayes_factor(delta_log_z: f64) -> &'static str {
@@ -1505,12 +1939,77 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn generate_python_script(req: &EmceeDynestyRequest, specs: &[ParamSpec; 3]) -> String {
+fn format_python_float_array(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(|v| format!("{v:.6}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn python_forward_model_source(model: EmceeDynestyPreset) -> &'static str {
+    match model {
+        EmceeDynestyPreset::ExoplanetRv => {
+            r#"def model_fn(x, theta):
+    k_amp, period, phase = theta
+    period = max(float(period), 0.2)
+    return k_amp * np.sin(2.0 * np.pi * x / period + phase)"#
+        }
+        EmceeDynestyPreset::GalaxyRotation => {
+            r#"def model_fn(x, theta):
+    r_kpc = np.maximum(x, 0.2)
+    m200 = 10.0 ** theta[0]
+    c200 = max(float(theta[1]), 1.0)
+    v_disk = max(float(theta[2]), 0.0)
+    g_const = 4.30091727003628e-6
+    rho_crit = 136.0
+    r200 = np.cbrt(3.0 * m200 / (4.0 * np.pi * 200.0 * rho_crit))
+    u = np.maximum(r_kpc / max(float(r200), 1.0), 1e-4)
+    cu = c200 * u
+    f_c = max(np.log(1.0 + c200) - c200 / (1.0 + c200), 1e-9)
+    f_cu = np.log(1.0 + cu) - cu / (1.0 + cu)
+    v_nfw_sq = np.maximum((g_const * m200 / r_kpc) * (f_cu / f_c), 0.0)
+    y = r_kpc / 3.2
+    disk_shape = (y / np.power(1.0 + 0.55 * y * y, 0.75)) * 1.48
+    v_disk_sq = (v_disk * disk_shape) ** 2
+    return np.sqrt(v_nfw_sq + v_disk_sq)"#
+        }
+        EmceeDynestyPreset::SchechterLf => {
+            r#"def model_fn(x, theta):
+    log_phi_star, m_star, alpha = theta
+    ln10 = np.log(10.0)
+    dm = 0.4 * (m_star - x)
+    l_ratio = 10.0 ** np.clip(dm, -6.0, 2.5)
+    return np.log10(0.4 * ln10) + log_phi_star + dm * (alpha + 1.0) - l_ratio / ln10"#
+        }
+        EmceeDynestyPreset::PowerlawSed => {
+            r#"def model_fn(x, theta):
+    alpha_pl, t_dust, log_a_dust = theta
+    t_dust = max(float(t_dust), 5.0)
+    lam_um = 10.0 ** x
+    pl = 1.2 * np.power(lam_um, alpha_pl)
+    exponent = np.clip(14387.76877 / (lam_um * t_dust), 1e-3, 180.0)
+    bb = np.power(100.0 / lam_um, 4.8) / np.maximum(np.exp(exponent) - 1.0, 1e-30)
+    dust_norm = (10.0 ** log_a_dust) * 0.85 * bb
+    return np.log10(np.maximum(pl + dust_norm, 1e-12))"#
+        }
+    }
+}
+
+fn generate_python_script(
+    req: &EmceeDynestyRequest,
+    specs: &[ParamSpec; 3],
+    data: &[DataPoint],
+) -> String {
     let model_id = sanitize_identifier(req.model.id(), "exoplanet_rv");
     let p0 = sanitize_identifier(specs[0].name, "p0");
     let p1 = sanitize_identifier(specs[1].name, "p1");
     let p2 = sanitize_identifier(specs[2].name, "p2");
     let burn_in_steps = ((req.n_steps as f64) * req.burn_in_frac).round() as usize;
+    let x_obs = format_python_float_array(&data.iter().map(|d| d.x).collect::<Vec<_>>());
+    let y_obs = format_python_float_array(&data.iter().map(|d| d.y_obs).collect::<Vec<_>>());
+    let y_err = format_python_float_array(&data.iter().map(|d| d.y_err).collect::<Vec<_>>());
+    let forward_model_src = python_forward_model_source(req.model);
 
     format!(
         r#"#!/usr/bin/env python3
@@ -1543,6 +2042,13 @@ STRETCH_A = {stretch_a:.3}
 N_LIVE = {n_live}
 DLOGZ_TOL = {dlogz_tol:.3}
 DYNAMIC_NESTED = {dynamic_flag}
+
+X_OBS = np.array([{x_obs}])
+Y_OBS = np.array([{y_obs}])
+Y_ERR = np.array([{y_err}])
+
+
+{forward_model_src}
 
 
 def prior_transform(u):
@@ -1590,6 +2096,10 @@ def run_inference(x_obs, y_obs, y_err, model_fn):
     res = dsampler.results
     print(f"dynesty log(Z) = {{res.logz[-1]:.3f}} +/- {{res.logzerr[-1]:.3f}}")
     return flat_samples, res
+
+
+if __name__ == "__main__":
+    run_inference(X_OBS, Y_OBS, Y_ERR, model_fn)
 "#,
         model_id = model_id,
         p0 = p0,
@@ -1612,6 +2122,10 @@ def run_inference(x_obs, y_obs, y_err, model_fn):
         n_live = req.n_live,
         dlogz_tol = req.dlogz_tol,
         dynamic_flag = if req.dynamic_nested { "True" } else { "False" },
+        x_obs = x_obs,
+        y_obs = y_obs,
+        y_err = y_err,
+        forward_model_src = forward_model_src,
     )
 }
 
@@ -1679,7 +2193,8 @@ pub fn run_emcee_dynesty_toolkit(
         req.seed,
     );
 
-    let (null_log_z, chi2_null) = compute_null_log_evidence(req.model, &data);
+    let null_ev = compute_null_log_evidence(req.model, &data);
+    let null_log_z = null_ev.log_z;
     let delta_log_z = nested.log_z - null_log_z;
 
     // Parameter posteriors and convergence diagnostics
@@ -1757,7 +2272,6 @@ pub fn run_emcee_dynesty_toolkit(
     // Posterior predictive band over 60 grid points
     let x_min = data.first().map_or(0.0, |d| d.x);
     let x_max = data.last().map_or(1.0, |d| d.x);
-    let y_mean = data.iter().map(|d| d.y_obs).sum::<f64>() / (data.len().max(1) as f64);
     let n_pred = 60usize;
     let sample_stride = (mcmc.samples.len() / 160).max(1);
     let sub_samples: Vec<[f64; 3]> = mcmc.samples.iter().step_by(sample_stride).copied().collect();
@@ -1778,7 +2292,7 @@ pub fn run_emcee_dynesty_toolkit(
             y_hi68: weighted_quantile(&vals, &sub_weights, 0.84),
             y_lo95: weighted_quantile(&vals, &sub_weights, 0.025),
             y_hi95: weighted_quantile(&vals, &sub_weights, 0.975),
-            y_null: evaluate_null_model(req.model, x, y_mean),
+            y_null: evaluate_null_model(req.model, x, &null_ev.best_params),
         });
     }
 
@@ -1793,7 +2307,7 @@ pub fn run_emcee_dynesty_toolkit(
     let reduced_chi2 = chi2_model / dof;
     let ln_n = (data.len().max(1) as f64).ln();
     let bic_model = chi2_model + 3.0 * ln_n;
-    let bic_null = chi2_null + 1.0 * ln_n;
+    let bic_null = null_ev.chi2_min + (null_ev.n_params as f64) * ln_n;
     let delta_bic = bic_null - bic_model;
 
     let summary = InferenceSummary {
@@ -1817,7 +2331,7 @@ pub fn run_emcee_dynesty_toolkit(
         delta_bic,
     };
 
-    let python_script = generate_python_script(&req, &specs);
+    let python_script = generate_python_script(&req, &specs, &data);
 
     Ok(EmceeDynestyResponse {
         preset_id: req.model.id().to_string(),
@@ -2128,15 +2642,176 @@ mod tests {
 
     #[test]
     fn python_script_and_bibtex_exporters_are_valid_and_sanitized() {
+        for preset in [
+            EmceeDynestyPreset::ExoplanetRv,
+            EmceeDynestyPreset::GalaxyRotation,
+            EmceeDynestyPreset::SchechterLf,
+            EmceeDynestyPreset::PowerlawSed,
+        ] {
+            let req = preset.default_request();
+            let resp = run_emcee_dynesty_toolkit(&req).expect("preset run succeeds");
+            assert!(resp.python_script.contains("import emcee"));
+            assert!(resp.python_script.contains("import dynesty"));
+            assert!(
+                resp.python_script
+                    .contains(&format!("MODEL_ID = \"{}\"", preset.id()))
+            );
+            assert!(resp.python_script.contains("X_OBS = np.array(["));
+            assert!(resp.python_script.contains("Y_OBS = np.array(["));
+            assert!(resp.python_script.contains("Y_ERR = np.array(["));
+            assert!(resp.python_script.contains("def model_fn(x, theta):"));
+            assert!(resp.python_script.contains("if __name__ == \"__main__\":"));
+            assert!(
+                resp.python_script
+                    .contains("run_inference(X_OBS, Y_OBS, Y_ERR, model_fn)")
+            );
+        }
         let req = EmceeDynestyPreset::GalaxyRotation.default_request();
         let resp = run_emcee_dynesty_toolkit(&req).expect("galaxy rotation run");
-        assert!(resp.python_script.contains("import emcee"));
-        assert!(resp.python_script.contains("import dynesty"));
-        assert!(resp.python_script.contains("MODEL_ID = \"galaxy_rotation\""));
         assert!(resp.bibtex.contains("ForemanMackey2013"));
         assert!(resp.bibtex.contains("Speagle2020"));
         assert_eq!(sanitize_identifier("foo; rm -rf /", "fallback"), "foorm-rf");
         assert_eq!(sanitize_identifier("!!!", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn dynamic_and_static_nested_preserve_prior_volume_and_weight_consistency() {
+        let specs = model_param_specs(EmceeDynestyPreset::ExoplanetRv);
+        let data = generate_synthetic_data(EmceeDynestyPreset::ExoplanetRv, 20, 1.0, 42);
+
+        for dynamic_nested in [false, true] {
+            let out = run_dynesty_sampler(
+                EmceeDynestyPreset::ExoplanetRv,
+                &data,
+                &specs,
+                48,
+                0.20,
+                dynamic_nested,
+                42,
+            );
+            assert!(
+                (out.total_prior_volume - 1.0).abs() < 1e-9,
+                "dynamic={dynamic_nested}: total prior volume {} != 1.0",
+                out.total_prior_volume
+            );
+            assert!(
+                (out.total_log_weight - out.log_z).abs() < 1e-9,
+                "dynamic={dynamic_nested}: total_log_weight {} != log_z {}",
+                out.total_log_weight,
+                out.log_z
+            );
+            let sum_w: f64 = out.weights.iter().sum();
+            assert!(
+                (sum_w - 1.0).abs() < 1e-9,
+                "dynamic={dynamic_nested}: weights sum {} != 1.0",
+                sum_w
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_iteration_replaces_worst_live_point_without_double_counting() {
+        let specs = model_param_specs(EmceeDynestyPreset::SchechterLf);
+        let data = generate_synthetic_data(EmceeDynestyPreset::SchechterLf, 18, 1.0, 77);
+        let n_live = 36usize;
+        let mut rng = Rng::from_seed(77 ^ 0x9f8e_7d6c_5b4a_3321);
+        let mut live_pos = Vec::with_capacity(n_live);
+        let mut live_ll = Vec::with_capacity(n_live);
+        for _ in 0..n_live {
+            let mut p = [0.0; 3];
+            for d in 0..3 {
+                p[d] =
+                    specs[d].prior_min + rng.uniform() * (specs[d].prior_max - specs[d].prior_min);
+            }
+            live_ll.push(log_likelihood(EmceeDynestyPreset::SchechterLf, &data, &p));
+            live_pos.push(p);
+        }
+
+        // Use a generous dlogz_tol so the early stopping break definitely triggers
+        let (points, iters, _) = run_nested_pass(
+            EmceeDynestyPreset::SchechterLf,
+            &data,
+            &specs,
+            live_pos,
+            live_ll,
+            n_live * 18,
+            0.50,
+            false,
+            &mut rng,
+        );
+        assert!(iters < n_live * 18, "expected early convergence break");
+        assert_eq!(points.len(), iters + n_live);
+
+        let last_dead = &points[iters - 1];
+        assert!(!last_dead.is_final);
+        for final_pt in &points[iters..] {
+            assert!(final_pt.is_final);
+            assert_ne!(
+                final_pt.pos, last_dead.pos,
+                "discarded stopping-iteration worst point was double-counted in final live set"
+            );
+        }
+    }
+
+    #[test]
+    fn null_model_evidence_is_prior_marginalized_and_aligns_bic_k() {
+        // Exact 1D Gaussian analytical check on constant-RV null model:
+        // y_i = 0, sigma_i = 10, N = 25 => v_hat = 0, sigma_v = 2.0, prior [-140, 140] (span = 280).
+        // Since +/- 70 sigma is inside [-140, 140], ln Z_0 = ll(0) + 0.5*ln(2*pi*4) - ln(280).
+        let data: Vec<DataPoint> = (0..25)
+            .map(|i| DataPoint {
+                x: i as f64 * 0.5,
+                y_obs: 0.0,
+                y_err: 10.0,
+                y_true: 0.0,
+            })
+            .collect();
+        let null_ev = compute_null_log_evidence(EmceeDynestyPreset::ExoplanetRv, &data);
+        let max_ll = -0.5 * 25.0 * (2.0 * PI * 100.0_f64).ln();
+        let expected_log_z = max_ll + 0.5 * (2.0 * PI * 4.0_f64).ln() - 280.0_f64.ln();
+        assert!(
+            (null_ev.log_z - expected_log_z).abs() < 1e-6,
+            "null_log_z {} != analytical {}",
+            null_ev.log_z,
+            expected_log_z
+        );
+        assert!(
+            null_ev.log_z < max_ll,
+            "prior-marginalized null_log_z must include negative Occam factor"
+        );
+        assert_eq!(null_ev.n_params, 1);
+
+        // Schechter single power-law null has 2 free parameters (log_phi0, alpha)
+        let schechter_data = generate_synthetic_data(EmceeDynestyPreset::SchechterLf, 20, 1.0, 256);
+        let schechter_null =
+            compute_null_log_evidence(EmceeDynestyPreset::SchechterLf, &schechter_data);
+        assert_eq!(schechter_null.n_params, 2);
+        let mut max_ll_schechter = 0.0;
+        for pt in &schechter_data {
+            let pred = evaluate_null_model(
+                EmceeDynestyPreset::SchechterLf,
+                pt.x,
+                &schechter_null.best_params,
+            );
+            let r = (pt.y_obs - pred) / pt.y_err;
+            max_ll_schechter += -0.5 * (r * r + (2.0 * PI * pt.y_err * pt.y_err).ln());
+        }
+        assert!(
+            schechter_null.log_z < max_ll_schechter,
+            "2D Schechter null_log_z {} must be strictly below point max_ll {}",
+            schechter_null.log_z,
+            max_ll_schechter
+        );
+
+        let resp = run_emcee_dynesty_toolkit(&EmceeDynestyPreset::SchechterLf.default_request())
+            .expect("schechter run succeeds");
+        let expected_bic_null = schechter_null.chi2_min + 2.0 * (20.0_f64).ln();
+        assert!(
+            (resp.summary.bic_null - expected_bic_null).abs() < 1e-6,
+            "bic_null {} != expected {}",
+            resp.summary.bic_null,
+            expected_bic_null
+        );
     }
 
     #[test]

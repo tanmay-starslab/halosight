@@ -84,5 +84,9 @@ describe('EmceeDynestyToolkitModal presets, formatting, and registration', () =>
     assert.match(mainSrc, /createLazyModal\(\s*'emceeDynestyToolkit'/);
     assert.match(mainSrc, /onOpenEmceeDynestyToolkit:\s*\(\)\s*=>\s*openEmceeDynestyToolkit\(\)/);
     assert.match(mainSrc, /case 'emcee-dynesty-toolkit':/);
+    assert.match(
+      mainSrc,
+      /case 'emcee-dynesty-toolkit':[\s\S]*?openEmceeDynestyToolkit\(\{\s*presetId:\s*presetId\s*\?\?\s*null\s*\}\)/,
+    );
   });
 });

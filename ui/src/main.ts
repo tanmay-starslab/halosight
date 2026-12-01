@@ -2509,7 +2509,7 @@ function bootstrap(): void {
       case 'emcee-dynesty-toolkit':
       case 'emcee':
       case 'dynesty':
-        openEmceeDynestyToolkit();
+        openEmceeDynestyToolkit({ presetId: presetId ?? null });
         return true;
       case 'neutron-star':
       case 'tov':
