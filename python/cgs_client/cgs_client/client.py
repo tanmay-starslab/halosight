@@ -1,4 +1,4 @@
-"""Zero-dependency stdlib-first Python SDK for Cosmic Gas Studio (`cgs-server`).
+"""Zero-dependency stdlib-first Python SDK for HaloSight (`cgs-server`).
 
 Communicates over HTTP/JSON (`urllib.request`) and RFC 6455 WebSocket (`/ws/live` JSON-RPC 2.0)
 using only the Python standard library, with optional `numpy` acceleration for 3D volume uploads
@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import array
 import base64
+import collections
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -27,16 +29,88 @@ except ImportError:  # pragma: no cover
     _np = None
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap on HTTP response / error reads
+MAX_WS_HANDSHAKE_BYTES = 64 * 1024  # 64 KiB cap on WebSocket upgrade response headers
+MAX_WS_FRAME_BYTES = 32 * 1024 * 1024  # 32 MiB cap on WebSocket frame / message payloads
+MAX_NOTIFICATIONS = 1000
+_TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_base_url(raw_url: str) -> str:
+    """Validate that a HaloSight URL uses http:// or https:// with a non-empty host."""
+    if not isinstance(raw_url, str):
+        raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected a string")
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"Invalid CGS_URL '{raw_url}': only http:// and https:// URLs with a host are allowed"
+        )
+    return cleaned.rstrip("/")
+
+
+def validate_toolkit_id(toolkit_id: str) -> str:
+    """Validate that `toolkit_id` is a safe slug (`[a-z0-9_-]+`) to prevent path traversal."""
+    if not isinstance(toolkit_id, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit_id):
+        raise ValueError(
+            f"Invalid toolkit_id {toolkit_id!r}: must match ^[a-z0-9_-]+$"
+        )
+    return toolkit_id
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin or scheme-changing redirects to prevent Bearer token leaks."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        orig = urllib.parse.urlsplit(req.full_url)
+        dest = urllib.parse.urlsplit(resolved)
+        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
+        dest_port = dest.port or (443 if dest.scheme.lower() == "https" else 80)
+        if dest.scheme.lower() not in ("http", "https") or (
+            dest.scheme.lower(),
+            (dest.hostname or "").lower(),
+            dest_port,
+        ) != (
+            orig.scheme.lower(),
+            (orig.hostname or "").lower(),
+            orig_port,
+        ):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked cross-origin redirect to {resolved}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class CgsError(RuntimeError):
-    """Raised when a Cosmic Gas Studio REST request fails."""
+    """Raised when a HaloSight REST request fails."""
 
     def __init__(self, status: int, message: str, payload: Any = None) -> None:
         super().__init__(f"CGS HTTP {status}: {message}")
         self.status = status
         self.message = message
         self.payload = payload
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Read at most `max_bytes` from an HTTP response stream."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise CgsError(0, f"HTTP response exceeded {max_bytes} byte limit")
+    return data
 
 
 class LiveRpcError(RuntimeError):
@@ -68,54 +142,85 @@ class _StdlibWebSocket:
         self._sock: socket.socket | None = None
         self._buf = bytearray()
 
+    def _close_sock_raw(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._sock = None
+
     def connect(self) -> None:
+        if any(ch in self.path for ch in ("\r", "\n")):
+            raise ValueError("WebSocket path must not contain CR or LF characters")
+        if self.token is not None and any(ch in self.token for ch in ("\r", "\n")):
+            raise ValueError("WebSocket token must not contain CR or LF characters")
+        if any(ch in self.host for ch in ("\r", "\n")):
+            raise ValueError("WebSocket host must not contain CR or LF characters")
+
+        self._buf.clear()
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        if self.scheme == "wss":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
-        sock.settimeout(self.timeout)
         self._sock = sock
+        try:
+            if self.scheme == "wss":
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+                self._sock = sock
+            sock.settimeout(self.timeout)
 
-        sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
-        expected_accept = base64.b64encode(
-            hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
-        ).decode("ascii")
+            sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            expected_accept = base64.b64encode(
+                hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
+            ).decode("ascii")
 
-        headers = [
-            f"GET {self.path} HTTP/1.1",
-            f"Host: {self.host}:{self.port}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {sec_key}",
-            "Sec-WebSocket-Version: 13",
-        ]
-        if self.token:
-            headers.append(f"Authorization: Bearer {self.token}")
-        self._sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
+            headers = [
+                f"GET {self.path} HTTP/1.1",
+                f"Host: {self.host}:{self.port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {sec_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            if self.token:
+                headers.append(f"Authorization: Bearer {self.token}")
+            self._sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
 
-        while b"\r\n\r\n" not in self._buf:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("WebSocket handshake closed before response headers")
-            self._buf.extend(chunk)
+            while b"\r\n\r\n" not in self._buf:
+                if len(self._buf) > MAX_WS_HANDSHAKE_BYTES:
+                    raise ConnectionError(
+                        f"WebSocket handshake headers exceeded {MAX_WS_HANDSHAKE_BYTES} byte limit"
+                    )
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket handshake closed before response headers")
+                self._buf.extend(chunk)
+                if b"\r\n\r\n" not in self._buf and len(self._buf) > MAX_WS_HANDSHAKE_BYTES:
+                    raise ConnectionError(
+                        f"WebSocket handshake headers exceeded {MAX_WS_HANDSHAKE_BYTES} byte limit"
+                    )
 
-        sep = self._buf.index(b"\r\n\r\n")
-        header_block = bytes(self._buf[:sep]).decode("latin-1")
-        del self._buf[: sep + 4]
-        lines = header_block.split("\r\n")
-        parts = (lines[0] if lines else "").split(" ", 2)
-        status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-        if status_code != 101:
-            self.close()
-            raise PermissionError(f"WebSocket upgrade rejected with HTTP {status_code}: {lines[0]}")
+            sep = self._buf.index(b"\r\n\r\n")
+            if sep > MAX_WS_HANDSHAKE_BYTES:
+                raise ConnectionError(
+                    f"WebSocket handshake headers exceeded {MAX_WS_HANDSHAKE_BYTES} byte limit"
+                )
+            header_block = bytes(self._buf[:sep]).decode("latin-1")
+            del self._buf[: sep + 4]
+            lines = header_block.split("\r\n")
+            parts = (lines[0] if lines else "").split(" ", 2)
+            status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if status_code != 101:
+                raise PermissionError(f"WebSocket upgrade rejected with HTTP {status_code}: {lines[0]}")
 
-        resp_headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
-        if resp_headers.get("sec-websocket-accept", "") != expected_accept:
-            self.close()
-            raise ConnectionError("Invalid Sec-WebSocket-Accept during WebSocket handshake")
+            resp_headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+            if resp_headers.get("sec-websocket-accept", "") != expected_accept:
+                raise ConnectionError("Invalid Sec-WebSocket-Accept during WebSocket handshake")
+        except Exception:
+            self._close_sock_raw()
+            raise
 
     def _read_exact(self, n: int) -> bytes:
         assert self._sock is not None
@@ -150,6 +255,7 @@ class _StdlibWebSocket:
 
     def recv_text(self) -> str:
         fragments: list[bytes] = []
+        total_bytes = 0
         while True:
             b1, b2 = self._read_exact(2)
             fin = bool(b1 & 0x80)
@@ -160,6 +266,11 @@ class _StdlibWebSocket:
                 length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > MAX_WS_FRAME_BYTES:
+                self._close_sock_raw()
+                raise ConnectionError(
+                    f"WebSocket frame payload length {length} exceeds {MAX_WS_FRAME_BYTES} byte limit"
+                )
             mask = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length > 0 else b""
             if masked:
@@ -174,6 +285,12 @@ class _StdlibWebSocket:
             if opcode == 0xA:
                 continue
             if opcode in (0x0, 0x1, 0x2):
+                total_bytes += len(payload)
+                if total_bytes > MAX_WS_FRAME_BYTES:
+                    self._close_sock_raw()
+                    raise ConnectionError(
+                        f"WebSocket message payload exceeded {MAX_WS_FRAME_BYTES} byte limit"
+                    )
                 fragments.append(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8")
@@ -239,21 +356,28 @@ def _decode_f32_le_b64(b64_str: str, shape: tuple[int, int] | None = None, as_nu
 
 
 class CgsClient:
-    """Zero-dependency Python client for Cosmic Gas Studio (`cgs-server`)."""
+    """Zero-dependency Python client for HaloSight (`cgs-server`)."""
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8795",
+        base_url: str | None = None,
         *,
         token: str | None = None,
         timeout: float = 30.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.token = token if token is not None else os.environ.get("CGS_LIVE_TOKEN") or None
+        raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
+        self.base_url = validate_base_url(raw_url)
+        if token is not None:
+            self.token: str | None = token or None
+        else:
+            self.token = os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None
         self.timeout = timeout
         self._ws: _StdlibWebSocket | None = None
         self._rpc_id = 1
-        self.notifications: list[dict[str, Any]] = []
+        self.notifications: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=MAX_NOTIFICATIONS
+        )
+        self._opener = urllib.request.build_opener(_SameOriginRedirectHandler)
 
     def close(self) -> None:
         if self._ws is not None:
@@ -296,18 +420,25 @@ class CgsClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
                 return json.loads(raw.decode("utf-8")) if raw else {}
         except urllib.error.HTTPError as exc:
-            raw_err = exc.read().decode("utf-8", errors="replace")
+            raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
+            raw_err = raw_bytes.decode("utf-8", errors="replace")
             try:
                 err_payload = json.loads(raw_err)
                 msg = str(err_payload.get("error", raw_err))
             except Exception:  # noqa: BLE001
                 err_payload = raw_err
-                msg = raw_err or exc.reason
+                msg = raw_err or str(exc.reason)
             raise CgsError(exc.code, msg, err_payload) from exc
+        except urllib.error.URLError as exc:
+            raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise CgsError(0, f"Invalid JSON response from HaloSight at {url}: {exc}") from exc
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
         if self._ws is None:
@@ -317,28 +448,36 @@ class CgsClient:
 
         req_id = self._rpc_id
         self._rpc_id += 1
-        self._ws.send_text(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": method,
-                    "params": params or {},
-                }
+        try:
+            self._ws.send_text(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": method,
+                        "params": params or {},
+                    }
+                )
             )
-        )
-        while True:
-            msg = json.loads(self._ws.recv_text())
-            if msg.get("id") == req_id:
-                if "error" in msg and msg["error"] is not None:
-                    err = msg["error"]
-                    raise LiveRpcError(
-                        int(err.get("code", -32000)),
-                        str(err.get("message", "Unknown JSON-RPC error")),
-                        err.get("data"),
-                    )
-                return msg.get("result")
-            self.notifications.append(msg)
+            while True:
+                msg = json.loads(self._ws.recv_text())
+                if not isinstance(msg, dict):
+                    raise ValueError("Expected JSON-RPC object frame")
+                if msg.get("id") == req_id:
+                    if "error" in msg and msg["error"] is not None:
+                        err = msg["error"]
+                        raise LiveRpcError(
+                            int(err.get("code", -32000)),
+                            str(err.get("message", "Unknown JSON-RPC error")),
+                            err.get("data"),
+                        )
+                    return msg.get("result")
+                self.notifications.append(msg)
+        except LiveRpcError:
+            raise
+        except Exception:
+            self.close()
+            raise
 
     # ── Core REST Methods ──────────────────────────────────────────────────
 
@@ -648,3 +787,142 @@ class CgsClient:
         if "weight_f32_b64" in res:
             out["weight"] = _decode_f32_le_b64(res["weight_f32_b64"], shape=shape, as_numpy=as_numpy)
         return out
+
+    # ── AI Workspace, CAMELS, Obs Archive, JWST Nebular & Toolkits ─────────
+
+    def agent_plan_and_run(
+        self,
+        goal: str,
+        *,
+        tool_policy: str | None = None,
+        tool_allowlist: Sequence[str] | None = None,
+        confirmed: bool = False,
+        confirmed_tool: str | None = None,
+        max_steps: int | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Plan and execute a multi-step scientific workflow (`POST /api/ai/agent/plan-and-run`)."""
+        body: dict[str, Any] = dict(extra) if extra else {}
+        body["goal"] = goal
+        body["confirmed"] = bool(confirmed)
+        if tool_policy is not None:
+            body["tool_policy"] = tool_policy
+        if tool_allowlist is not None:
+            body["tool_allowlist"] = list(tool_allowlist)
+        if confirmed_tool is not None:
+            body["confirmed_tool"] = confirmed_tool
+        if max_steps is not None:
+            body["max_steps"] = int(max_steps)
+        if provider is not None:
+            body["provider"] = provider
+        if model is not None:
+            body["model"] = model
+        if api_key is not None:
+            body["api_key"] = api_key
+        return self._request_json("POST", "/api/ai/agent/plan-and-run", body)
+
+    def ai_tools(self) -> dict[str, Any]:
+        """Fetch the MCP-compatible AI tool manifest (`GET /api/ai/tools`)."""
+        return self._request_json("GET", "/api/ai/tools")
+
+    def ai_execute(
+        self,
+        tool: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        policy: str | None = None,
+        confirmed: bool = False,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a registered HaloSight AI tool (`POST /api/ai/execute`)."""
+        body: dict[str, Any] = {
+            "tool": tool,
+            "arguments": dict(arguments) if arguments is not None else {},
+            "confirmed": bool(confirmed),
+        }
+        if policy is not None:
+            body["policy"] = policy
+        if task_id is not None:
+            body["task_id"] = task_id
+        return self._request_json("POST", "/api/ai/execute", body)
+
+    def ai_tasks(self) -> dict[str, Any]:
+        """List AI workspace tasks (`GET /api/ai/tasks`)."""
+        return self._request_json("GET", "/api/ai/tasks")
+
+    def cancel_ai_task(self, task_id: str) -> dict[str, Any]:
+        """Cancel a running AI workspace task (`POST /api/ai/tasks/{id}/cancel`)."""
+        if (
+            not isinstance(task_id, str)
+            or not task_id
+            or ".." in task_id
+            or not _TASK_ID_RE.fullmatch(task_id)
+        ):
+            raise ValueError(f"Invalid task_id {task_id!r}")
+        return self._request_json("POST", f"/api/ai/tasks/{urllib.parse.quote(task_id, safe='')}/cancel", {})
+
+    def camels_analyze(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run a CAMELS cosmological suite analysis (`POST /api/camels/analyze`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/camels/analyze", body)
+
+    def camels_export(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Export CAMELS suite analysis results (`POST /api/camels/export`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/camels/export", body)
+
+    def obs_archive_catalog(self) -> dict[str, Any]:
+        """List curated observational archive targets (`GET /api/obs-archive/catalog`)."""
+        return self._request_json("GET", "/api/obs-archive/catalog")
+
+    def obs_archive_fetch(
+        self,
+        *,
+        target_id: str | None = None,
+        url: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch an observational spectrum from allowlisted archives (`POST /api/obs-archive/fetch`)."""
+        body: dict[str, Any] = dict(extra) if extra else {}
+        if target_id is not None:
+            body["target_id"] = target_id
+        if url is not None:
+            body["url"] = url
+        return self._request_json("POST", "/api/obs-archive/fetch", body)
+
+    def jwst_nebular_analyze(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run JWST nebular line diagnostic analysis (`POST /api/jwst-nebular/analyze`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/jwst-nebular/analyze", body)
+
+    def toolkit_status(self, toolkit_id: str) -> dict[str, Any]:
+        """Query dual-engine toolkit availability and status (`GET /api/toolkits/{toolkit_id}/status`)."""
+        slug = validate_toolkit_id(toolkit_id)
+        return self._request_json("GET", f"/api/toolkits/{slug}/status")
+
+    def toolkit_run(
+        self,
+        toolkit_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
+        slug = validate_toolkit_id(toolkit_id)
+        return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})

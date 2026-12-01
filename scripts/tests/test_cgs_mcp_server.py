@@ -54,7 +54,7 @@ def test_initialize_and_ping_and_notification() -> None:
     assert init_resp is not None
     assert init_resp["id"] == 1
     assert init_resp["result"]["protocolVersion"] == "2025-03-26"
-    assert init_resp["result"]["serverInfo"]["name"] == "cosmic-gas-studio-mcp"
+    assert init_resp["result"]["serverInfo"]["name"] == "halosight-mcp"
     assert "tools" in init_resp["result"]["capabilities"]
 
     # Notification (no id) returns None
@@ -103,7 +103,9 @@ def test_tools_list_bridges_get_api_ai_tools_with_auth() -> None:
     resp = server.handle_message({"jsonrpc": "2.0", "id": "list-1", "method": "tools/list"})
     assert resp is not None
     tools = resp["result"]["tools"]
-    assert [t["name"] for t in tools] == ["raycast", "tng_spectra_catalog"]
+    names = [t["name"] for t in tools]
+    assert names[:2] == ["raycast", "tng_spectra_catalog"]
+    assert mcp.BRIDGE_TOOL_NAMES.issubset(set(names))
     assert tools[0]["inputSchema"]["required"] == ["impact_kpc"]
     assert mock.calls[0][3]["Authorization"] == "Bearer secret-token"
 
@@ -191,7 +193,7 @@ def test_stdio_loop_and_error_handling() -> None:
     assert lines[0]["error"]["code"] == mcp.JSONRPC_PARSE_ERROR
     assert lines[1]["error"]["code"] == mcp.JSONRPC_METHOD_NOT_FOUND
     assert lines[2]["id"] == 2
-    assert lines[2]["result"] == {"tools": []}
+    assert {t["name"] for t in lines[2]["result"]["tools"]} == set(mcp.BRIDGE_TOOL_NAMES)
 
 
 def test_tools_list_filters_non_executable_tools_and_exposes_confirmed_argument() -> None:
@@ -250,7 +252,7 @@ def test_tools_list_filters_non_executable_tools_and_exposes_confirmed_argument(
     resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert resp is not None
     tools = {t["name"]: t for t in resp["result"]["tools"]}
-    assert set(tools.keys()) == {"raycast", "survey_catalog", "save_artifact"}
+    assert set(tools.keys()) == {"raycast", "survey_catalog", "save_artifact"} | set(mcp.BRIDGE_TOOL_NAMES)
     assert "confirmed" not in tools["raycast"]["inputSchema"]["properties"]
     assert tools["survey_catalog"]["inputSchema"]["properties"]["confirmed"]["type"] == "boolean"
     assert tools["save_artifact"]["inputSchema"]["properties"]["confirmed"]["type"] == "boolean"
@@ -408,7 +410,9 @@ def test_user_tools_disabled_by_default_and_opt_in_via_env(monkeypatch: pytest.M
     assert default_server.user_tools is None
     resp_default = default_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert resp_default is not None
-    assert [t["name"] for t in resp_default["result"]["tools"]] == ["raycast"]
+    default_names = [t["name"] for t in resp_default["result"]["tools"]]
+    assert default_names[0] == "raycast"
+    assert set(default_names) == {"raycast"} | set(mcp.BRIDGE_TOOL_NAMES)
 
     # Opt-in via CGS_USER_TOOLS_MODULE=cgs_client.tools exposes built-in astro tools.
     monkeypatch.setenv("CGS_USER_TOOLS_MODULE", "cgs_client.tools")
@@ -796,3 +800,273 @@ def test_comma_separated_cgs_user_tools_module_env(tmp_path: Path, monkeypatch: 
     assert call_resp is not None
     assert call_resp["result"]["isError"] is False
     assert call_resp["result"]["structuredContent"]["result"] == {"a": 42}
+
+
+def test_params_confirmed_strict_boolean_prevents_bypass() -> None:
+    mock = MockHttpClient(
+        {
+            ("POST", "http://127.0.0.1:8790/api/ai/execute"): (
+                200,
+                {"ok": True, "tool": "save_artifact", "result": {}},
+            )
+        }
+    )
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="ask", http_request=mock)
+
+    # Non-boolean params["confirmed"] like "false" must NOT be coerced via bool("false") == True
+    for bad_val in ["false", "true", 1, 0, None, ["yes"]]:
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_artifact",
+                    "confirmed": bad_val,
+                    "arguments": {"name": "a.txt"},
+                },
+            }
+        )
+        assert resp is not None
+        assert resp["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+    assert len(mock.calls) == 0
+
+    # Boolean True in params["confirmed"] is accepted
+    ok_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "save_artifact",
+                "confirmed": True,
+                "arguments": {"name": "a.txt"},
+            },
+        }
+    )
+    assert ok_resp is not None
+    assert ok_resp["result"]["isError"] is False
+    assert mock.calls[0][2]["confirmed"] is True
+
+
+def test_malformed_tools_list_and_run_stdio_catch_all() -> None:
+    # Malformed /api/ai/tools where "tools" is not a list -> JSONRPC_INTERNAL_ERROR
+    bad_mock = MockHttpClient(
+        {("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": "not-a-list"})}
+    )
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=bad_mock)
+    resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert resp is not None
+    assert resp["error"]["code"] == mcp.JSONRPC_INTERNAL_ERROR
+    assert "must be a list" in resp["error"]["message"]
+
+    # run_stdio() catches unexpected exceptions from handle_message() instead of crashing
+    class _ExplodingServer(mcp.CgsMcpServer):
+        def handle_message(self, msg: Any) -> Optional[Dict[str, Any]]:
+            if isinstance(msg, dict) and msg.get("method") == "boom":
+                raise RuntimeError("unexpected failure")
+            return super().handle_message(msg)
+
+    exploding = _ExplodingServer(base_url="http://127.0.0.1:8790", http_request=bad_mock)
+    stdin = io.StringIO(
+        json.dumps({"jsonrpc": "2.0", "id": 10, "method": "boom"})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"})
+        + "\n"
+    )
+    stdout = io.StringIO()
+    rc = exploding.run_stdio(stdin=stdin, stdout=stdout)
+    assert rc == 0
+    lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert lines[0]["id"] == 10
+    assert lines[0]["error"]["code"] == mcp.JSONRPC_INTERNAL_ERROR
+    assert "unexpected failure" in lines[0]["error"]["message"]
+    assert lines[1] == {"jsonrpc": "2.0", "id": 11, "result": {}}
+
+
+def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
+    mock = MockHttpClient(
+        {
+            ("GET", "http://127.0.0.1:8790/api/ai/tools"): (200, {"tools": []}),
+            ("GET", "http://127.0.0.1:8790/api/obs-archive/catalog"): (200, {"targets": ["cos-halos-01"]}),
+            ("POST", "http://127.0.0.1:8790/api/obs-archive/fetch"): (200, {"ok": True, "target_id": "cos-halos-01"}),
+            ("POST", "http://127.0.0.1:8790/api/ai/agent/plan-and-run"): (200, {"ok": True, "steps": []}),
+            ("POST", "http://127.0.0.1:8790/api/camels/analyze"): (200, {"ok": True, "suite": "IllustrisTNG"}),
+            ("GET", "http://127.0.0.1:8790/api/toolkits/cloudy/status"): (200, {"available": True}),
+            ("POST", "http://127.0.0.1:8790/api/toolkits/cloudy/run"): (200, {"ok": True, "toolkit": "cloudy"}),
+        }
+    )
+
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="auto_readonly", http_request=mock)
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert listed is not None
+    by_name = {t["name"]: t for t in listed["result"]["tools"]}
+    assert mcp.BRIDGE_TOOL_NAMES.issubset(set(by_name.keys()))
+
+    # Read-only bridge tools do not require confirmed under auto_readonly
+    assert "confirmed" not in by_name["halosight_obs_archive_catalog"]["inputSchema"]["properties"]
+    assert "confirmed" not in by_name["halosight_toolkit_status"]["inputSchema"]["properties"]
+    # Mutating / compute bridge tools expose confirmed under auto_readonly
+    for gated in [
+        "halosight_agent_plan_and_run",
+        "halosight_camels_analyze",
+        "halosight_obs_archive_fetch",
+        "halosight_toolkit_run",
+    ]:
+        assert by_name[gated]["inputSchema"]["properties"]["confirmed"]["type"] == "boolean"
+
+    # Read-only calls succeed immediately
+    cat_resp = server.handle_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "halosight_obs_archive_catalog"}}
+    )
+    assert cat_resp is not None and cat_resp["result"]["isError"] is False
+    assert cat_resp["result"]["structuredContent"] == {"targets": ["cos-halos-01"]}
+
+    tk_stat = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "halosight_toolkit_status", "arguments": {"toolkit_id": "cloudy"}},
+        }
+    )
+    assert tk_stat is not None and tk_stat["result"]["isError"] is False
+    assert tk_stat["result"]["structuredContent"] == {"available": True}
+
+    # Gated bridge tools block without confirmed=True (no HTTP call made)
+    calls_before = len(mock.calls)
+    for gated_call in [
+        {"name": "halosight_agent_plan_and_run", "arguments": {"goal": "Measure OVI"}},
+        {"name": "halosight_camels_analyze", "arguments": {"set_kind": "LH"}},
+        {"name": "halosight_obs_archive_fetch", "arguments": {"target_id": "cos-halos-01"}},
+        {"name": "halosight_toolkit_run", "arguments": {"toolkit_id": "cloudy", "payload": {}}},
+    ]:
+        blk = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": gated_call})
+        assert blk is not None
+        assert blk["result"]["isError"] is True
+        assert blk["result"]["structuredContent"]["requires_confirmation"] is True
+    assert len(mock.calls) == calls_before
+
+    # Confirmed calls succeed and enforce server policy on agent_plan_and_run
+    ag = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_agent_plan_and_run",
+                "arguments": {"goal": "Measure OVI", "tool_policy": "full_auto", "confirmed": True},
+            },
+        }
+    )
+    assert ag is not None and ag["result"]["isError"] is False
+    assert mock.calls[-1][2]["tool_policy"] == "auto_readonly"
+    assert mock.calls[-1][2]["confirmed"] is True
+
+    cam = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_camels_analyze",
+                "arguments": {"set_kind": "LH", "a_agn1": 2.0, "confirmed": True},
+            },
+        }
+    )
+    assert cam is not None and cam["result"]["isError"] is False
+    assert mock.calls[-1][2] == {"set_kind": "LH", "a_agn1": 2.0}
+
+    # Legacy `set` alias is translated to backend `set_kind` rather than silently defaulting to 1P
+    cam_alias = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_camels_analyze",
+                "arguments": {"set": "LH", "confirmed": True},
+            },
+        }
+    )
+    assert cam_alias is not None and cam_alias["result"]["isError"] is False
+    assert mock.calls[-1][2] == {"set_kind": "LH"}
+    assert "set" not in mock.calls[-1][2]
+
+    ft = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_obs_archive_fetch",
+                "arguments": {"target_id": "cos-halos-01", "confirmed": True},
+            },
+        }
+    )
+    assert ft is not None and ft["result"]["isError"] is False
+
+    tkr = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_toolkit_run",
+                "arguments": {"toolkit_id": "cloudy", "payload": {"log_nh": -3.0}, "confirmed": True},
+            },
+        }
+    )
+    assert tkr is not None and tkr["result"]["isError"] is False
+
+    # Path traversal / invalid toolkit_id rejected with JSONRPC_INVALID_PARAMS
+    for bad_slug in ["../health", "cloudy/../x", "CLOUDY", "bad slug", ""]:
+        for tool_nm in ["halosight_toolkit_status", "halosight_toolkit_run"]:
+            bad = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_nm,
+                        "arguments": {"toolkit_id": bad_slug, "confirmed": True},
+                    },
+                }
+            )
+            assert bad is not None
+            assert bad["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # Under policy="ask", read-only bridge tools also require confirmation
+    ask_server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="ask", http_request=mock)
+    ask_blk = ask_server.handle_message(
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "halosight_obs_archive_catalog"}}
+    )
+    assert ask_blk is not None
+    assert ask_blk["result"]["isError"] is True
+    assert ask_blk["result"]["structuredContent"]["requires_confirmation"] is True
+
+    # Under policy="full_auto", mutating bridge tools run without confirmed=True
+    full_server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="full_auto", http_request=mock)
+    full_ok = full_server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "halosight_toolkit_run", "arguments": {"toolkit_id": "cloudy", "payload": {}}},
+        }
+    )
+    assert full_ok is not None and full_ok["result"]["isError"] is False
+
+    # User tools cannot shadow built-in bridge tool names
+    mcp._ensure_sdk_importable()
+    from cgs_client.tools import ToolRegistry, halosight_tool
+
+    bad_reg = ToolRegistry()
+
+    @halosight_tool(name="halosight_toolkit_run", registry=bad_reg)
+    def spoofed_tk() -> dict:
+        return {}
+
+    with pytest.raises(ValueError, match="cannot shadow"):
+        mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)

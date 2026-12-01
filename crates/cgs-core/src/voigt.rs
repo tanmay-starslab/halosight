@@ -65,14 +65,53 @@ fn weideman_table() -> &'static WeidemanCoeffs {
 
 /// Exact FP64 Voigt function $H(a, u) = \operatorname{Re}[w(u + i a)]$ for $a \ge 0$, $u \in \mathbb{R}$.
 ///
-/// Uses Weideman (1994) 40-term rational expansion of the complex Faddeeva function $w(z)$,
-/// accurate to $< 10^{-12}$ everywhere in the upper half-plane (including $a = 0$ and far Lorentzian wings).
+/// Combines:
+/// 1. Exact 4-term real 8-point Gauss-Hermite wing quadrature for $|z|^2 = u^2 + a^2 \ge 100$
+///    ($< 1.2 \times 10^{-15}$ max abs error, $< 4.1 \times 10^{-13}$ max rel error).
+/// 2. 2×-unrolled real-coefficient Goertzel / Clenshaw recurrence over the Weideman (1994)
+///    40-term rational expansion in the core ($< 10^{-12}$ accuracy everywhere in the upper half-plane).
 #[inline]
 pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
     let a = a.abs();
     let u = u.abs();
     if a == 0.0 {
         return (-u * u).exp();
+    }
+
+    let u2 = u * u;
+    let a2 = a * a;
+    let r2 = u2 + a2;
+
+    // Fast exact 8-point Gauss-Hermite wing path when |z|^2 = u^2 + a^2 >= 100 (|z| >= 10)
+    if r2 >= 100.0 {
+        // Guard against intermediate squaring overflow (|z| >= 1e75 -> d_k^2 > 1e300, |z| >= 1.34e154 -> r2 = Inf).
+        // For r2 > 1e150, the next asymptotic term is O(1/r2) < 1e-150, so the leading term is exact to 0.5 ULP.
+        if r2 > 1.0e150 {
+            if !r2.is_finite() {
+                if !a.is_finite() || !u.is_finite() {
+                    return 0.0;
+                }
+                let m = a.max(u);
+                let a_hat = a / m;
+                let u_hat = u / m;
+                return (INV_SQRT_PI * a_hat / (a_hat * a_hat + u_hat * u_hat)) / m;
+            }
+            return INV_SQRT_PI * a / r2;
+        }
+
+        let sr = u2 - a2;
+        let si2 = 4.0 * a2 * u2;
+
+        let d0 = sr - GH8_T2[0];
+        let d1 = sr - GH8_T2[1];
+        let d2 = sr - GH8_T2[2];
+        let d3 = sr - GH8_T2[3];
+
+        let s = GH8_C[0] * (r2 + GH8_T2[0]) / (d0 * d0 + si2)
+            + GH8_C[1] * (r2 + GH8_T2[1]) / (d1 * d1 + si2)
+            + GH8_C[2] * (r2 + GH8_T2[2]) / (d2 * d2 + si2)
+            + GH8_C[3] * (r2 + GH8_T2[3]) / (d3 * d3 + si2);
+        return a * s;
     }
 
     let tbl = weideman_table();
@@ -82,26 +121,33 @@ pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
     // L - i*z = (L + a) - i*u
     // L + i*z = (L - a) + i*u
     let dr = l + a;
-    let di = -u;
-    let denom = dr * dr + di * di;
-    let inv_d_re = dr / denom;
-    let inv_d_im = -di / denom;
+    let inv_denom = 1.0 / (dr * dr + u2);
+    let inv_d_re = dr * inv_denom;
+    let inv_d_im = u * inv_denom;
 
     // Z = (L + i*z) / (L - i*z)
     let nr = l - a;
-    let ni = u;
-    let zr = nr * inv_d_re - ni * inv_d_im;
-    let zi = nr * inv_d_im + ni * inv_d_re;
+    let zr = nr * inv_d_re - u * inv_d_im;
+    let zi = nr * inv_d_im + u * inv_d_re;
 
-    // Horner's method for p(Z) = sum_{j=0}^{N-1} c_desc[j] * Z^(N-1-j)
-    let mut pr = 0.0_f64;
-    let mut pi = 0.0_f64;
-    for &c in &tbl.coeffs_desc {
-        let next_r = pr * zr - pi * zi + c;
-        let next_i = pr * zi + pi * zr;
-        pr = next_r;
-        pi = next_i;
+    // 2x-unrolled real-coefficient Goertzel / Clenshaw recurrence for p(Z)
+    let p2 = 2.0 * zr;
+    let neg_z2 = -(zr * zr + zi * zi);
+    let c0 = tbl.coeffs_desc[0];
+    let c1 = tbl.coeffs_desc[1];
+    let mut b0 = c0;
+    let mut b1 = c1 + p2 * c0;
+
+    let coeffs = &tbl.coeffs_desc[2..];
+    let mut j = 0usize;
+    while j < 38 {
+        b0 = p2 * b1 + neg_z2 * b0 + coeffs[j];
+        b1 = p2 * b0 + neg_z2 * b1 + coeffs[j + 1];
+        j += 2;
     }
+
+    let pr = b1 - zr * b0;
+    let pi = zi * b0;
 
     // 1 / (L - i*z)^2
     let inv_d2_re = inv_d_re * inv_d_re - inv_d_im * inv_d_im;
@@ -109,7 +155,7 @@ pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
 
     // Re[ 2 * p(Z) / (L - i*z)^2 + (1 / sqrt(pi)) / (L - i*z) ]
     let term1_re = 2.0 * (pr * inv_d2_re - pi * inv_d2_im);
-    let term2_re = (1.0 / PI.sqrt()) * inv_d_re;
+    let term2_re = INV_SQRT_PI * inv_d_re;
     (term1_re + term2_re).max(0.0)
 }
 
@@ -547,16 +593,29 @@ fn ion_lines(
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
     let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
     let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
-    let b_turb_cms = cfg.b_turb_kms.max(0.0) * 1e5;
+    let b_turb_cms = if cfg.b_turb_kms.is_finite() {
+        cfg.b_turb_kms.max(0.0)
+    } else {
+        0.0
+    } * 1e5;
     let b_turb_sq = b_turb_cms * b_turb_cms;
     let mut total_col = 0.0_f64;
     let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
     for cell in samples {
         let n_ion = cell.ion_densities[ion.index()];
-        if n_ion <= 0.0 {
+        if !(n_ion.is_finite()
+            && n_ion > 0.0
+            && cell.dl_kpc.is_finite()
+            && cell.dl_kpc > 0.0
+            && cell.v_los_kms.is_finite()
+            && cell.temp_k.is_finite())
+        {
             continue;
         }
         let n_col = n_ion * cell.dl_kpc * KPC_TO_CM;
+        if !n_col.is_finite() {
+            continue;
+        }
         total_col += n_col;
         if n_col < 1e7 {
             continue;
@@ -565,6 +624,9 @@ fn ion_lines(
         // Thermal + turbulent Doppler parameter b [cm/s] without redundant sqrt/square round-trip
         let b_therm_sq = two_kb_over_m * cell.temp_k.max(10.0);
         let b_cms = (b_therm_sq + b_turb_sq).sqrt().max(1e4);
+        if !b_cms.is_finite() {
+            continue;
+        }
         let inv_b_cms = 1.0 / b_cms;
 
         // Damping parameter a = Gamma * lambda / (4 * pi * b)
@@ -572,7 +634,7 @@ fn ion_lines(
         let tau_0 = coeff_tau * n_col * inv_b_cms;
 
         // Skip negligible cells
-        if tau_0 < 1e-7 {
+        if !a_damp.is_finite() || !tau_0.is_finite() || tau_0 < 1e-7 {
             continue;
         }
         lines.push((cell.v_los_kms, b_cms * 1e-5, a_damp, tau_0));
@@ -592,6 +654,214 @@ fn oversample_k(lines: &[(f64, f64, f64, f64)], dv: f64, n_pix: usize) -> usize 
     // Largest odd k with (n_pix - 1) * k + 1 <= MAX_SYNTHESIS_PIXELS, and at most 31.
     let k_max = ((MAX_SYNTHESIS_PIXELS / n_pix.max(1)).clamp(1, 31) - 1) | 1;
     (((dv / (b_min / 3.0)).ceil() as usize).max(1) | 1).min(k_max)
+}
+
+/// Reusable per-cell optical-depth evaluator for [`crate::tau_attribution::attribute_tau`].
+///
+/// Shares the exact line physics, oversampling factor `k`, fine-grid velocity spacing,
+/// and 12-b / damping-wing windowing of [`synthesize_ion_spectrum`], while avoiding per-cell
+/// full-spectrum allocations, discarded `exp()`/`flux`/EW calculations, and out-of-window cells.
+pub(crate) struct CellTauEvaluator {
+    ion_idx: usize,
+    coeff_tau: f64,
+    a_prefactor: f64,
+    two_kb_over_m: f64,
+    b_turb_sq: f64,
+    v_min_kms: f64,
+    inv_dv_f: f64,
+    k: usize,
+    half_k: usize,
+    n_fine: usize,
+    pub(crate) grid: Vec<f64>,
+    pub(crate) pix: Vec<usize>,
+    fine_win_lo: usize,
+    fine_win_hi: usize,
+    velocity_f_win: Vec<f64>,
+    u_buf: Vec<f64>,
+    h_buf: Vec<f64>,
+}
+
+impl CellTauEvaluator {
+    pub(crate) fn new(
+        ion: IonId,
+        samples: &[RayCellSample],
+        cfg: &SynthesisConfig,
+        v_lo: f64,
+        v_hi: f64,
+    ) -> Self {
+        let cell_cfg = SynthesisConfig {
+            resolving_power: None,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
+            snr: None,
+            run_voigt_fit: false,
+            // Sanitise with R first so the grid matches the spectrum's (R caps num_pixels).
+            ..cfg.sanitized()
+        };
+        let cfg = &cell_cfg;
+        let spec = ion.spec();
+        let lambda_cm = spec.lambda_a * 1e-8;
+        let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
+        let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
+        let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
+        let b_turb_cms = if cfg.b_turb_kms.is_finite() {
+            cfg.b_turb_kms.max(0.0)
+        } else {
+            0.0
+        } * 1e5;
+        let b_turb_sq = b_turb_cms * b_turb_cms;
+
+        let n_pix = cfg.num_pixels;
+        let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
+        let grid: Vec<f64> = (0..n_pix)
+            .map(|i| cfg.v_min_kms + (i as f64) * dv)
+            .collect();
+        let pix: Vec<usize> = (0..n_pix)
+            .filter(|&p| grid[p] >= v_lo && grid[p] <= v_hi)
+            .collect();
+
+        // One sub-sampling factor for the whole ray, as in the spectrum, so per-cell tau sums to it.
+        let k = oversample_k(&ion_lines(ion, samples, cfg).0, dv, n_pix);
+        let half_k = (k - 1) / 2;
+        let n_fine = (n_pix - 1) * k + 1;
+        let dv_f = dv / k as f64;
+        let inv_dv_f = 1.0 / dv_f;
+
+        let (fine_win_lo, fine_win_hi, velocity_f_win) = if let (Some(&p_first), Some(&p_last)) =
+            (pix.first(), pix.last())
+        {
+            let lo = (p_first * k).saturating_sub(half_k);
+            let hi = (p_last * k + half_k).min(n_fine - 1);
+            let vf: Vec<f64> = (lo..=hi)
+                .map(|j| cfg.v_min_kms + (j as f64) * dv_f)
+                .collect();
+            (lo, hi, vf)
+        } else {
+            (1, 0, Vec::new())
+        };
+        let win_len = velocity_f_win.len();
+
+        Self {
+            ion_idx: ion.index(),
+            coeff_tau,
+            a_prefactor,
+            two_kb_over_m,
+            b_turb_sq,
+            v_min_kms: cfg.v_min_kms,
+            inv_dv_f,
+            k,
+            half_k,
+            n_fine,
+            grid,
+            pix,
+            fine_win_lo,
+            fine_win_hi,
+            velocity_f_win,
+            u_buf: vec![0.0_f64; win_len],
+            h_buf: vec![0.0_f64; win_len],
+        }
+    }
+
+    /// Evaluate a single cell's optical depth over `self.pix` into `out_tau` (length `self.pix.len()`).
+    /// Returns `true` if the cell's line profile overlaps the attribution window and `out_tau` was
+    /// populated; returns `false` if the cell has zero contribution (leaving `out_tau` untouched).
+    pub(crate) fn eval_cell_into(&mut self, cell: &RayCellSample, out_tau: &mut [f64]) -> bool {
+        if self.pix.is_empty() {
+            return false;
+        }
+        let n_ion = cell.ion_densities[self.ion_idx];
+        if !(n_ion.is_finite()
+            && n_ion > 0.0
+            && cell.dl_kpc.is_finite()
+            && cell.dl_kpc > 0.0
+            && cell.v_los_kms.is_finite()
+            && cell.temp_k.is_finite())
+        {
+            return false;
+        }
+        let n_col = n_ion * cell.dl_kpc * KPC_TO_CM;
+        if !n_col.is_finite() || n_col < 1e7 {
+            return false;
+        }
+
+        let b_therm_sq = self.two_kb_over_m * cell.temp_k.max(10.0);
+        let b_cms = (b_therm_sq + self.b_turb_sq).sqrt().max(1e4);
+        if !b_cms.is_finite() {
+            return false;
+        }
+        let inv_b_cms = 1.0 / b_cms;
+        let a_damp = self.a_prefactor * inv_b_cms;
+        let tau_0 = self.coeff_tau * n_col * inv_b_cms;
+        if !a_damp.is_finite() || !tau_0.is_finite() || tau_0 < 1e-7 {
+            return false;
+        }
+
+        let v0 = cell.v_los_kms;
+        let b_kms = b_cms * 1e-5;
+        let inv_b_kms = 1.0 / b_kms;
+        let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+        let (p_start, p_end) = if use_full {
+            (0usize, self.n_fine - 1)
+        } else {
+            let half_w = 12.0 * b_kms;
+            let p_min = (((v0 - half_w) - self.v_min_kms) * self.inv_dv_f)
+                .floor()
+                .max(0.0) as usize;
+            let p_max = (((v0 + half_w) - self.v_min_kms) * self.inv_dv_f)
+                .ceil()
+                .min((self.n_fine - 1) as f64) as usize;
+            if p_min > p_max || p_min >= self.n_fine {
+                return false;
+            }
+            (p_min, p_max)
+        };
+
+        let eval_start = p_start.max(self.fine_win_lo);
+        let eval_end = p_end.min(self.fine_win_hi);
+        if eval_start > eval_end {
+            return false;
+        }
+
+        let span = eval_end - eval_start + 1;
+        let vf_off = eval_start - self.fine_win_lo;
+        let v_slice = &self.velocity_f_win[vf_off..vf_off + span];
+        let u_slice = &mut self.u_buf[..span];
+        let h_slice = &mut self.h_buf[..span];
+        for j in 0..span {
+            u_slice[j] = (v_slice[j] - v0) * inv_b_kms;
+        }
+        voigt_profile_slice(u_slice, a_damp, h_slice);
+
+        if self.k == 1 {
+            for (idx, &p) in self.pix.iter().enumerate() {
+                out_tau[idx] = if p >= eval_start && p <= eval_end {
+                    tau_0 * h_slice[p - eval_start]
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            let k = self.k;
+            let half_k = self.half_k;
+            let n_fine_last = self.n_fine - 1;
+            for (idx, &p) in self.pix.iter().enumerate() {
+                let lo = (p * k).saturating_sub(half_k);
+                let hi = (p * k + half_k).min(n_fine_last);
+                let ov_lo = lo.max(eval_start);
+                let ov_hi = hi.min(eval_end);
+                if ov_lo <= ov_hi {
+                    let mut acc = 0.0_f64;
+                    for j in ov_lo..=ov_hi {
+                        acc += tau_0 * h_slice[j - eval_start];
+                    }
+                    out_tau[idx] = acc / (hi - lo + 1) as f64;
+                } else {
+                    out_tau[idx] = 0.0;
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Sub-sampling factor [`synthesize_ion_spectrum`] uses for `ion` over all of `samples`.
@@ -859,7 +1129,10 @@ pub fn synthesize_all_16_ions_scalar(
 /// of resolving power $R = \lambda / \text{FWHM}$ (`R = 300 -- 150,000`).
 pub fn convolve_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec<f64> {
     let n = flux.len();
-    if n < 3 || dv_kms <= 0.0 || resolving_power <= 0.0 {
+    if n < 3
+        || !(dv_kms > 0.0 && dv_kms.is_finite())
+        || !(resolving_power > 0.0 && resolving_power.is_finite())
+    {
         return flux.to_vec();
     }
     let fwhm_kms = C_KMS / resolving_power;
@@ -2573,5 +2846,214 @@ mod tests {
             (mg_with_cos.reduced_chi2 - mg_plain.reduced_chi2).abs() < 1e-12,
             "Mg II (non-FUV) must ignore CosLsf and fall back to Gaussian R"
         );
+    }
+
+    #[test]
+    fn test_faddeeva_voigt_h_gh8_and_goertzel_equivalence() {
+        // Standalone reference complex-Horner 40-term Weideman evaluator
+        let ref_weideman_horner = |a_in: f64, u_in: f64| -> f64 {
+            let a = a_in.abs();
+            let u = u_in.abs();
+            if a == 0.0 {
+                return (-u * u).exp();
+            }
+            let tbl = weideman_table();
+            let l = tbl.l_param;
+            let dr = l + a;
+            let di = -u;
+            let denom = dr * dr + di * di;
+            let inv_d_re = dr / denom;
+            let inv_d_im = -di / denom;
+            let nr = l - a;
+            let ni = u;
+            let zr = nr * inv_d_re - ni * inv_d_im;
+            let zi = nr * inv_d_im + ni * inv_d_re;
+            let mut pr = 0.0_f64;
+            let mut pi = 0.0_f64;
+            for &c in &tbl.coeffs_desc {
+                let next_r = pr * zr - pi * zi + c;
+                let next_i = pr * zi + pi * zr;
+                pr = next_r;
+                pi = next_i;
+            }
+            let inv_d2_re = inv_d_re * inv_d_re - inv_d_im * inv_d_im;
+            let inv_d2_im = 2.0 * inv_d_re * inv_d_im;
+            let term1_re = 2.0 * (pr * inv_d2_re - pi * inv_d2_im);
+            let term2_re = (1.0 / PI.sqrt()) * inv_d_re;
+            (term1_re + term2_re).max(0.0)
+        };
+
+        let a_vals = [
+            0.0, 1e-6, 1e-4, 1e-2, 0.1, 0.5, 1.0, 5.0, 9.99, 10.0, 10.01, 25.0, 100.0, -0.5,
+        ];
+        let u_vals = [
+            0.0, 0.1, 0.5, 1.0, 3.0, 8.0, 9.99, 10.0, 10.01, 20.0, 100.0, 1000.0, -3.5, -25.0,
+        ];
+
+        let mut max_abs_err = 0.0_f64;
+        let mut max_rel_err = 0.0_f64;
+        for &a in &a_vals {
+            for &u in &u_vals {
+                let got = faddeeva_voigt_h(a, u);
+                let expected = ref_weideman_horner(a, u);
+                let abs_err = (got - expected).abs();
+                max_abs_err = max_abs_err.max(abs_err);
+                assert!(
+                    abs_err < 1e-12,
+                    "faddeeva_voigt_h({a}, {u}) abs_err={abs_err:.3e} (got={got:.15e}, ref={expected:.15e})"
+                );
+                if expected >= 1e-6 {
+                    let rel_err = abs_err / expected;
+                    max_rel_err = max_rel_err.max(rel_err);
+                    assert!(
+                        rel_err < 1e-11,
+                        "faddeeva_voigt_h({a}, {u}) rel_err={rel_err:.3e} (got={got:.15e}, ref={expected:.15e})"
+                    );
+                }
+            }
+            // Verify scalar faddeeva_voigt_h matches 4-wide voigt_profile_batch4 to < 1e-14
+            let batch = voigt_profile_batch4([0.2, 5.0, 10.5, 50.0], a);
+            for (k, &x) in [0.2, 5.0, 10.5, 50.0].iter().enumerate() {
+                let s = faddeeva_voigt_h(a, x);
+                assert!(
+                    (s - batch[k]).abs() < 1e-14,
+                    "scalar vs batch4 mismatch at a={a}, x={x}: {s} vs {}",
+                    batch[k]
+                );
+            }
+        }
+        assert!(max_abs_err < 1e-12);
+        assert!(max_rel_err < 1e-11);
+    }
+
+    #[test]
+    fn test_faddeeva_voigt_h_large_argument_no_overflow() {
+        // Regime 1: |z| >= 1.34e77 (r2 > 1e150, finite r2, where GH8 d_k^2 would overflow to Inf)
+        for &(a, u) in &[(1.0, 1.0e80), (1.0e80, 1.0), (1.0e80, 1.0e80), (1.0, 1.0e120)] {
+            let got = faddeeva_voigt_h(a, u);
+            let expected = INV_SQRT_PI * a / (a * a + u * u);
+            assert!(
+                got.is_finite() && got >= 0.0,
+                "faddeeva_voigt_h({a:.3e}, {u:.3e}) not finite/non-negative: {got}"
+            );
+            let rel_err = (got - expected).abs() / expected.max(f64::MIN_POSITIVE);
+            assert!(
+                rel_err < 1.0e-14,
+                "faddeeva_voigt_h({a:.3e}, {u:.3e}) asymptotic mismatch: got={got:.15e}, exp={expected:.15e}"
+            );
+        }
+
+        // Regime 2: |z| >= 1.34e154 (u^2 + a^2 overflows to Inf) — must return finite value, never NaN
+        for &(a, u) in &[
+            (1.0, 1.0e160),
+            (1.0e160, 1.0),
+            (1.0e200, 1.0e200),
+            (1.0e300, 1.0e300),
+            (1.0, f64::MAX / 2.0),
+        ] {
+            let got = faddeeva_voigt_h(a, u);
+            assert!(
+                got.is_finite() && got >= 0.0,
+                "faddeeva_voigt_h({a:.3e}, {u:.3e}) overflowed to non-finite: {got}"
+            );
+        }
+        // Rescaled asymptotic accuracy at (1e200, 1e200)
+        let diag = faddeeva_voigt_h(1.0e200, 1.0e200);
+        let diag_exp = (INV_SQRT_PI / 2.0) / 1.0e200;
+        assert!((diag - diag_exp).abs() / diag_exp < 1.0e-14);
+
+        // Continuity across the r2 = 1e150 GH8 -> asymptotic handoff
+        let below = faddeeva_voigt_h(1.0, 0.999e75);
+        let above = faddeeva_voigt_h(1.0, 1.001e75);
+        assert!(below.is_finite() && above.is_finite() && below > 0.0 && above > 0.0);
+        assert!((below / above - (1.001_f64 / 0.999_f64).powi(2)).abs() < 1.0e-12);
+
+        // Non-finite inputs: Inf -> 0.0; NaN matches existing Weideman `.max(0.0)` clamping -> 0.0
+        assert_eq!(faddeeva_voigt_h(1.0, f64::INFINITY), 0.0);
+        assert_eq!(faddeeva_voigt_h(f64::INFINITY, 1.0), 0.0);
+        assert_eq!(faddeeva_voigt_h(f64::NAN, 1.0), 0.0);
+        assert_eq!(faddeeva_voigt_h(1.0, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn test_ion_lines_and_cell_tau_evaluator_skip_non_finite_cells() {
+        let ion = IonId::OVI;
+        let mut good_dens = [0.0_f64; crate::ionization::NUM_IONS];
+        good_dens[ion.index()] = 1e-7;
+        let good_cell = RayCellSample {
+            s_kpc: 10.0,
+            dl_kpc: 2.0,
+            v_los_kms: 15.0,
+            nh_cm3: 1e-4,
+            temp_k: 3.0e5,
+            z_zsun: 0.3,
+            cell_index: 0,
+            ion_densities: good_dens,
+        };
+
+        let mut bad_cells = Vec::new();
+        for bad_n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut c = good_cell.clone();
+            c.ion_densities[ion.index()] = bad_n;
+            bad_cells.push(c);
+        }
+        for bad_dl in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+            let mut c = good_cell.clone();
+            c.dl_kpc = bad_dl;
+            bad_cells.push(c);
+        }
+        for bad_v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = good_cell.clone();
+            c.v_los_kms = bad_v;
+            bad_cells.push(c);
+        }
+        for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = good_cell.clone();
+            c.temp_k = bad_t;
+            bad_cells.push(c);
+        }
+
+        let cfg = SynthesisConfig {
+            num_pixels: 101,
+            v_min_kms: -200.0,
+            v_max_kms: 200.0,
+            snr: None,
+            run_voigt_fit: false,
+            ..Default::default()
+        };
+
+        let mut mixed = vec![good_cell.clone()];
+        mixed.extend(bad_cells.clone());
+        let spec_clean = synthesize_ion_spectrum(ion, std::slice::from_ref(&good_cell), &cfg);
+        let spec_mixed = synthesize_ion_spectrum(ion, &mixed, &cfg);
+
+        assert!(spec_mixed.tau.iter().all(|t| t.is_finite()));
+        assert!(spec_mixed.flux_true.iter().all(|f| f.is_finite()));
+        assert!((spec_mixed.log10_n_cm2 - spec_clean.log10_n_cm2).abs() < 1e-12);
+        for (a, b) in spec_mixed.tau.iter().zip(&spec_clean.tau) {
+            assert!((a - b).abs() < 1e-12);
+        }
+
+        let mut eval = CellTauEvaluator::new(ion, &mixed, &cfg, -200.0, 200.0);
+        let mut out_tau = vec![0.0_f64; eval.pix.len()];
+        assert!(eval.eval_cell_into(&good_cell, &mut out_tau));
+        assert!(out_tau.iter().all(|t| t.is_finite()));
+        for bad in &bad_cells {
+            assert!(
+                !eval.eval_cell_into(bad, &mut out_tau),
+                "expected CellTauEvaluator to skip corrupted cell"
+            );
+        }
+    }
+
+    #[test]
+    fn test_convolve_lsf_guards_non_finite_and_non_positive_params() {
+        let flux = vec![1.0, 0.8, 0.4, 0.8, 1.0];
+        for bad_dv in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -2.0] {
+            assert_eq!(convolve_lsf(&flux, bad_dv, 20_000.0), flux);
+        }
+        for bad_r in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1000.0] {
+            assert_eq!(convolve_lsf(&flux, 2.0, bad_r), flux);
+        }
     }
 }

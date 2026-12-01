@@ -714,7 +714,22 @@ impl UnitConversionSpec {
         match self.bfield_unit {
             BFieldUnit::MicroGauss => val,
             BFieldUnit::Gauss => val * 1.0e6,
-            BFieldUnit::CodeUnit => val,
+            BFieldUnit::CodeUnit => {
+                let rho_cgs = self.effective_unit_density_cgs();
+                let v_cms = self.effective_unit_velocity_cms();
+                let h_fac = if self.little_h_scaling {
+                    self.safe_h()
+                } else {
+                    1.0
+                };
+                let a_fac = if self.comoving_a_scaling {
+                    let a = self.safe_a();
+                    1.0 / (a * a)
+                } else {
+                    1.0
+                };
+                val * rho_cgs.sqrt() * v_cms * h_fac * a_fac * 1.0e6
+            }
         }
     }
 }
@@ -1760,7 +1775,7 @@ pub fn parse_tipsy_binary(
             sp.x_kpc.push(sx);
             sp.y_kpc.push(sy);
             sp.z_kpc.push(sz);
-            sp.hsml_kpc.push(eps.max(0.05));
+            sp.hsml_kpc.push(eps);
             let lum = (sm.max(1.0) * 0.45).max(1.0);
             sp.lum_g.push(lum);
             sp.lum_r.push(lum * 1.15);
@@ -1768,10 +1783,9 @@ pub fn parse_tipsy_binary(
             sp.vx_kms.push(svx);
             sp.vy_kms.push(svy);
             sp.vz_kms.push(svz);
-            sp.mass_msun.push(sm.max(1.0));
+            sp.mass_msun.push(sm);
             sp.age_gyr.push((13.8 - tform.clamp(0.0, 13.7)).max(0.1));
-            sp.metallicity_zsun
-                .push((smet as f64 / DEFAULT_SOLAR_Z) as f32);
+            sp.metallicity_zsun.push(smet);
         }
         Some(sp)
     } else {
@@ -2574,10 +2588,16 @@ pub fn parse_gadget_swift_json(
     let redshift = if comoving {
         if let Some(a) = cobj
             .get("ScaleFactor")
+            .or_else(|| cobj.get("Scale-factor"))
+            .or_else(|| hdr.get("Scale-factor"))
+            .or_else(|| hdr.get("ScaleFactor"))
             .or_else(|| hdr.get("Time"))
             .and_then(|v| v.as_f64())
+            .filter(|a| a.is_finite() && *a > 0.0)
         {
             units.scale_factor_a = a;
+        } else if let Some(z) = explicit_redshift.filter(|z| z.is_finite() && *z >= 0.0) {
+            units.scale_factor_a = 1.0 / (1.0 + z);
         }
         explicit_redshift
             .unwrap_or_else(|| (1.0 / units.scale_factor_a.max(1e-4) - 1.0).max(0.0))
@@ -3723,6 +3743,61 @@ pub fn convert_to_gas_snapshot(
         .unwrap_or(&raw.dataset_name)
         .to_string();
 
+    let stars = raw.stars.clone().map(|mut sp| {
+        if raw.detection.format == DatasetFormat::TipsyBinary {
+            let ns = sp.len();
+            for i in 0..ns {
+                let sx = units.length_to_kpc(sp.x_kpc[i] as f64);
+                let sy = units.length_to_kpc(sp.y_kpc[i] as f64);
+                let sz = units.length_to_kpc(sp.z_kpc[i] as f64);
+                sp.x_kpc[i] = if sx.is_finite() { sx as f32 } else { 0.0 };
+                sp.y_kpc[i] = if sy.is_finite() { sy as f32 } else { 0.0 };
+                sp.z_kpc[i] = if sz.is_finite() { sz as f32 } else { 0.0 };
+
+                let sh = units.length_to_kpc(sp.hsml_kpc[i] as f64);
+                sp.hsml_kpc[i] = if sh.is_finite() && sh > 0.0 {
+                    (sh as f32).max(0.05)
+                } else {
+                    0.05
+                };
+
+                let svx = units.velocity_to_kms(sp.vx_kms[i] as f64);
+                let svy = units.velocity_to_kms(sp.vy_kms[i] as f64);
+                let svz = units.velocity_to_kms(sp.vz_kms[i] as f64);
+                sp.vx_kms[i] = if svx.is_finite() { svx as f32 } else { 0.0 };
+                sp.vy_kms[i] = if svy.is_finite() { svy as f32 } else { 0.0 };
+                sp.vz_kms[i] = if svz.is_finite() { svz as f32 } else { 0.0 };
+
+                let sm = units.mass_to_msun(sp.mass_msun[i] as f64);
+                let m_phys = if sm.is_finite() && sm > 0.0 {
+                    (sm as f32).max(1.0)
+                } else {
+                    1.0
+                };
+                sp.mass_msun[i] = m_phys;
+                let lum = (m_phys * 0.45).max(1.0);
+                sp.lum_g[i] = lum;
+                sp.lum_r[i] = lum * 1.15;
+                sp.lum_i[i] = lum * 1.25;
+
+                let sz_raw = units.metallicity_to_zsun(sp.metallicity_zsun[i] as f64);
+                sp.metallicity_zsun[i] = if sz_raw.is_finite() && sz_raw >= 0.0 {
+                    sz_raw.clamp(1.0e-5, 20.0) as f32
+                } else {
+                    0.3
+                };
+            }
+        }
+        if center_shift[0].abs() + center_shift[1].abs() + center_shift[2].abs() > 0.0 {
+            for i in 0..sp.len() {
+                sp.x_kpc[i] -= center_shift[0] as f32;
+                sp.y_kpc[i] -= center_shift[1] as f32;
+                sp.z_kpc[i] -= center_shift[2] as f32;
+            }
+        }
+        sp
+    });
+
     let snapshot = GasSnapshot {
         meta: SnapshotMeta {
             name: dataset_name.clone(),
@@ -3756,7 +3831,7 @@ pub fn convert_to_gas_snapshot(
         ne_cm3,
         sfr_msun_yr,
         dust_msun: Vec::new(),
-        stars: raw.stars.clone(),
+        stars,
         black_holes: None,
     };
 
@@ -5256,5 +5331,148 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         assert_eq!(snap.temp_k[1], 3.0e4);
         assert_eq!(snap.temp_k[2], 1.5e4);
         assert_eq!(snap.temp_k[3], crate::snapshot::EEOS_TCOLD_K);
+    }
+
+    #[test]
+    fn test_bfield_code_unit_cgs_comoving_and_little_h() {
+        let mut units = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
+        units.bfield_unit = BFieldUnit::CodeUnit;
+        units.unit_length_cm = KPC_CM;
+        units.unit_mass_g = 1.0e10 * MSUN_G;
+        units.unit_velocity_cms = 1.0e5; // 1 km/s
+        units.unit_density_cgs = None;
+        units.hubble_h = 0.7;
+        units.scale_factor_a = 0.5;
+        units.comoving_a_scaling = true;
+        units.little_h_scaling = true;
+
+        let rho_cgs = (1.0e10 * MSUN_G) / (KPC_CM * KPC_CM * KPC_CM);
+        let expected_ug = 2.5 * rho_cgs.sqrt() * 1.0e5 * 0.7 / (0.5 * 0.5) * 1.0e6;
+        assert_rel_close(
+            units.bfield_to_ug(2.5),
+            expected_ug,
+            1e-12,
+            "BFieldUnit::CodeUnit comoving+h",
+        );
+
+        // Non-comoving, no little-h
+        units.comoving_a_scaling = false;
+        units.little_h_scaling = false;
+        let expected_phys = 2.5 * rho_cgs.sqrt() * 1.0e5 * 1.0e6;
+        assert_rel_close(
+            units.bfield_to_ug(2.5),
+            expected_phys,
+            1e-12,
+            "BFieldUnit::CodeUnit physical",
+        );
+    }
+
+    #[test]
+    fn test_swift_scale_factor_hyphen_and_redshift_fallback() {
+        // 1. Hyphenated SWIFT "Scale-factor" in Cosmology/Header
+        let payload_hyphen = serde_json::json!({
+            "Header": { "BoxSize": 10.0, "Scale-factor": 0.4 },
+            "Cosmology": { "Scale-factor": 0.4, "HubbleParam": 0.6777 },
+            "Units": {
+                "UnitLength_in_cm": MPC_CM,
+                "UnitMass_in_g": 1.0e10 * MSUN_G,
+                "UnitVelocity_in_cm_per_s": 1.0e5
+            },
+            "PartType0": {
+                "Coordinates": [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]],
+                "Densities": [1.0, 2.0],
+                "Temperatures": [1.0e4, 2.0e4]
+            }
+        })
+        .to_string();
+        let raw_h = parse_gadget_swift_json(&payload_hyphen, "swift_hyphen.json").unwrap();
+        assert_rel_close(raw_h.inferred_units.scale_factor_a, 0.4, 1e-12, "Scale-factor a");
+        assert_rel_close(raw_h.redshift, 1.5, 1e-12, "Scale-factor z");
+
+        // 2. Redshift-only fallback (no ScaleFactor, Scale-factor, or Time)
+        let payload_z = serde_json::json!({
+            "Header": { "BoxSize": 1000.0, "Redshift": 3.0, "ComovingIntegrationOn": 1 },
+            "PartType0": {
+                "Coordinates": [[10.0, 10.0, 10.0], [20.0, 20.0, 20.0]],
+                "Density": [1.0e-5, 2.0e-5],
+                "InternalEnergy": [500.0, 600.0]
+            }
+        })
+        .to_string();
+        let raw_z = parse_gadget_swift_json(&payload_z, "gadget_z_only.json").unwrap();
+        assert_rel_close(raw_z.inferred_units.scale_factor_a, 0.25, 1e-12, "Redshift fallback a=1/(1+z)");
+        assert_rel_close(raw_z.redshift, 3.0, 1e-12, "Redshift fallback z");
+    }
+
+    #[test]
+    fn test_tipsy_stars_unit_conversion_and_box_recentering() {
+        // Put gas and star in a [0, L] positive box in Mpc & 1e10 Msun units so both
+        // unit conversion AND center_shift recentering are exercised together.
+        let hdr = TipsyHeader {
+            time: 1.0,
+            nbodies: 3,
+            ndim: 3,
+            nsph: 2,
+            ndark: 0,
+            nstar: 1,
+            pad: 0,
+        };
+        let gas = vec![
+            TipsyGasParticle {
+                mass: 1.0e-5, // 1e5 Msun in 1e10 Msun units
+                pos: [0.10, 0.10, 0.10], // 100 kpc in Mpc units
+                vel: [10.0, 0.0, 0.0],
+                rho: 1.0e-26,
+                temp: 1.0e4,
+                hsmooth: 0.002,
+                metals: DEFAULT_SOLAR_Z as f32,
+                phi: 0.0,
+            },
+            TipsyGasParticle {
+                mass: 1.0e-5,
+                pos: [0.30, 0.30, 0.30], // 300 kpc -> centroid = 200 kpc
+                vel: [-10.0, 0.0, 0.0],
+                rho: 1.0e-26,
+                temp: 1.0e4,
+                hsmooth: 0.002,
+                metals: DEFAULT_SOLAR_Z as f32,
+                phi: 0.0,
+            },
+        ];
+        let stars = vec![TipsyStarParticle {
+            mass: 5.0e-6, // 5e4 Msun in 1e10 Msun units
+            pos: [0.22, 0.18, 0.20], // (220, 180, 200) kpc -> shifted to (+20, -20, 0) kpc
+            vel: [2.5e7, -1.0e7, 0.0], // cm/s -> (250, -100, 0) km/s
+            metals: (0.5 * DEFAULT_SOLAR_Z) as f32,
+            tform: 5.0,
+            eps: 0.001, // 1.0 kpc in Mpc units
+            phi: 0.0,
+        }];
+        let bin = write_tipsy_binary(&hdr, &gas, &[], &stars, true).unwrap();
+        let raw = parse_dataset_bytes(&bin, Some("box.tipsy")).unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+
+        let mut units = rep.suggested_units.clone();
+        units.length_unit = LengthUnit::Mpc;
+        units.mass_unit = MassUnit::Msun1e10;
+        units.velocity_unit = VelocityUnit::CmPerS;
+        units.metallicity_unit = MetallicityUnit::MassFraction;
+
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &units, None).unwrap();
+        // Gas centroid was (200, 200, 200) kpc, so gas is now at (-100,-100,-100) and (+100,+100,+100)
+        assert_rel_close(snap.x_kpc[0] as f64, -100.0, 1e-4, "gas0 recentered x");
+        assert_rel_close(snap.x_kpc[1] as f64, 100.0, 1e-4, "gas1 recentered x");
+
+        let sp = snap.stars.as_ref().expect("stars must be present");
+        assert_eq!(sp.len(), 1);
+        assert_rel_close(sp.x_kpc[0] as f64, 20.0, 1e-4, "star recentered x_kpc");
+        assert_rel_close(sp.y_kpc[0] as f64, -20.0, 1e-4, "star recentered y_kpc");
+        assert!((sp.z_kpc[0]).abs() < 1e-3, "star recentered z_kpc ~ 0, got {}", sp.z_kpc[0]);
+        assert_rel_close(sp.hsml_kpc[0] as f64, 1.0, 1e-4, "star hsml_kpc");
+        assert_rel_close(sp.mass_msun[0] as f64, 5.0e4, 1e-4, "star mass_msun");
+        assert_rel_close(sp.vx_kms[0] as f64, 250.0, 1e-4, "star vx_kms");
+        assert_rel_close(sp.vy_kms[0] as f64, -100.0, 1e-4, "star vy_kms");
+        assert_rel_close(sp.metallicity_zsun[0] as f64, 0.5, 1e-4, "star metallicity_zsun");
     }
 }

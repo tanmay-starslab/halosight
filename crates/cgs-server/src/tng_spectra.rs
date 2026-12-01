@@ -4113,6 +4113,7 @@ mod tests {
             request_timeout: Duration::from_secs(10),
             download_timeout: Duration::from_secs(30),
             retry_delays_ms: vec![],
+            ..TngApiConfig::default()
         };
         let state = AppState::new(PathBuf::from("nonexistent_ui"), cache_dir.clone())
             .with_tng_api_config(cfg);

@@ -136,7 +136,13 @@ pub fn column_statistics(
             counts[b as usize] += 1;
         }
     }
-    let dx_per_pixel = absorption_path_per_kpc(cfg.redshift) * cfg.depth_kpc.max(0.0);
+    let dx_per_pixel =
+        if cfg.redshift.is_finite() && cfg.depth_kpc.is_finite() && cfg.depth_kpc > 0.0 {
+            let dx = absorption_path_per_kpc(cfg.redshift) * cfg.depth_kpc;
+            if dx.is_finite() { dx } else { 0.0 }
+        } else {
+            0.0
+        };
     let path_total = n_pix as f64 * dx_per_pixel;
     let (mut cddf_log_n, mut cddf, mut cddf_count) = (Vec::new(), Vec::new(), Vec::new());
     if let (Some(first), Some(last)) = (
@@ -148,7 +154,7 @@ pub fn column_statistics(
             let hi = lo + 1.0 / CDDF_BINS_PER_DEX;
             let d_n = 10f64.powf(hi) - 10f64.powf(lo);
             cddf_log_n.push(lo + 0.5 / CDDF_BINS_PER_DEX);
-            cddf.push(if path_total > 0.0 {
+            cddf.push(if path_total.is_finite() && path_total > 0.0 {
                 c as f64 / (path_total * d_n)
             } else {
                 f64::NAN
@@ -159,24 +165,29 @@ pub fn column_statistics(
 
     // (2) + (3) radial profiles in R / R_vir.
     // shortcut: rvir <= 0 falls back to R in kpc rather than failing; callers pass a real R_vir.
-    let rvir = if cfg.rvir_kpc > 0.0 {
+    let rvir = if cfg.rvir_kpc.is_finite() && cfg.rvir_kpc > 0.0 {
         cfg.rvir_kpc
     } else {
         1.0
     };
+    let pix_kpc = if cfg.pix_kpc.is_finite() && cfg.pix_kpc > 0.0 {
+        cfg.pix_kpc
+    } else {
+        0.0
+    };
     let (half_w, half_h) = (width as f64 * 0.5, height as f64 * 0.5);
-    let r_max = if cfg.r_max_rvir > 0.0 {
+    let r_max = if cfg.r_max_rvir.is_finite() && cfg.r_max_rvir > 0.0 {
         cfg.r_max_rvir
     } else {
-        half_w.min(half_h) * cfg.pix_kpc / rvir
+        half_w.min(half_h) * pix_kpc / rvir
     };
     let nb = cfg.n_radial_bins.clamp(1, MAX_RADIAL_BINS);
     let dr = r_max / nb as f64;
     let mut bins: Vec<Vec<f64>> = vec![Vec::new(); nb];
-    if dr > 0.0 && dr.is_finite() {
+    if pix_kpc > 0.0 && dr > 0.0 && dr.is_finite() {
         for (p, &l) in log_n.iter().enumerate() {
-            let u = ((p % width) as f64 + 0.5 - half_w) * cfg.pix_kpc;
-            let v = ((p / width) as f64 + 0.5 - half_h) * cfg.pix_kpc;
+            let u = ((p % width) as f64 + 0.5 - half_w) * pix_kpc;
+            let v = ((p / width) as f64 + 0.5 - half_h) * pix_kpc;
             let b = (u.hypot(v) / rvir / dr) as usize;
             if b < nb {
                 bins[b].push(l);
@@ -371,5 +382,45 @@ mod tests {
         let s = column_statistics(&vals, 10, 10, &cfg(vec![12.0]));
         assert_eq!(s.cddf_count, vec![1]);
         assert_eq!(s.n_pixels, 100);
+    }
+
+    #[test]
+    fn non_finite_config_fields_produce_safe_bounded_stats() {
+        let vals = vec![1.0e14_f32; 64];
+
+        // Non-finite redshift or depth -> dx_per_pixel = 0, CDDF = NaN (not 0 from dividing by Inf)
+        for bad_z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = cfg(vec![13.5]);
+            c.redshift = bad_z;
+            let s = column_statistics(&vals, 8, 8, &c);
+            assert_eq!(s.dx_per_pixel, 0.0);
+            assert!(s.cddf.iter().all(|v| v.is_nan()));
+        }
+        for bad_depth in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+            let mut c = cfg(vec![13.5]);
+            c.depth_kpc = bad_depth;
+            let s = column_statistics(&vals, 8, 8, &c);
+            assert_eq!(s.dx_per_pixel, 0.0);
+            assert!(s.cddf.iter().all(|v| v.is_nan()));
+        }
+
+        // Non-finite or non-positive pix_kpc -> finite edges, no pixels binned
+        for bad_pix in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let mut c = cfg(vec![13.5]);
+            c.pix_kpc = bad_pix;
+            let s = column_statistics(&vals, 8, 8, &c);
+            assert!(s.r_rvir_edges.iter().all(|e| e.is_finite()));
+            assert!(s.pixels_per_bin.iter().all(|&n| n == 0));
+        }
+
+        // Non-finite rvir_kpc or r_max_rvir -> safe fallbacks with finite edges
+        for bad_r in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = cfg(vec![13.5]);
+            c.rvir_kpc = bad_r;
+            c.r_max_rvir = bad_r;
+            let s = column_statistics(&vals, 8, 8, &c);
+            assert!(s.r_rvir_edges.iter().all(|e| e.is_finite()));
+            assert_eq!(s.pixels_per_bin.iter().sum::<usize>(), 52); // inscribed circle of 8x8 grid
+        }
     }
 }

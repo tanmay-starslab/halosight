@@ -160,8 +160,10 @@ pub fn should_redact_env_key(key: &str) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TerminalStatusResponse {
     pub enabled: bool,
-    pub shell: String,
-    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub requires_auth: bool,
     pub loopback_bind: bool,
     pub max_output_bytes: usize,
@@ -200,10 +202,19 @@ pub async fn terminal_status_handler(State(state): State<AppState>) -> Response 
     let enabled = policy.is_ok();
     let disabled_reason = policy.err();
 
+    let (shell, cwd) = if enabled {
+        (
+            Some(resolve_shell()),
+            Some(state.terminal.default_cwd().to_string_lossy().to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
     let resp = TerminalStatusResponse {
         enabled,
-        shell: resolve_shell(),
-        cwd: state.terminal.default_cwd().to_string_lossy().to_string(),
+        shell,
+        cwd,
         requires_auth: state.auth_token.is_some(),
         loopback_bind,
         max_output_bytes: MAX_OUTPUT_BYTES,
@@ -555,11 +566,57 @@ mod tests {
         let body = read_json(resp).await;
         assert_eq!(body["enabled"], false);
         assert_eq!(body["requires_auth"], false);
-        assert!(body["shell"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(body["cwd"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            body.get("shell").is_none(),
+            "shell path must be omitted when terminal is disabled: {body}"
+        );
+        assert!(
+            body.get("cwd").is_none(),
+            "cwd path must be omitted when terminal is disabled: {body}"
+        );
         assert!(body["disabled_reason"]
             .as_str()
             .is_some_and(|s| s.contains("CGS_ENABLE_LOCAL_TERMINAL=1")));
+    }
+
+    #[tokio::test]
+    async fn terminal_status_omits_paths_when_non_loopback_and_includes_when_enabled() {
+        // Non-loopback bind forces disabled even when opted-in -> omit shell & cwd
+        let non_loopback = test_state().with_terminal_enabled(true);
+        non_loopback.notebook.set_bind_addr("0.0.0.0:8790");
+        let resp_disabled = build_router(non_loopback)
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_disabled.status(), StatusCode::OK);
+        let body_disabled = read_json(resp_disabled).await;
+        assert_eq!(body_disabled["enabled"], false);
+        assert!(body_disabled.get("shell").is_none());
+        assert!(body_disabled.get("cwd").is_none());
+
+        // Enabled on loopback -> shell & cwd are populated
+        let enabled_state = test_state().with_terminal_enabled(true);
+        let resp_enabled = build_router(enabled_state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_enabled.status(), StatusCode::OK);
+        let body_enabled = read_json(resp_enabled).await;
+        assert_eq!(body_enabled["enabled"], true);
+        assert!(body_enabled["shell"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(body_enabled["cwd"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
     #[tokio::test]

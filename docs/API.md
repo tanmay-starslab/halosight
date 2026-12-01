@@ -1,6 +1,6 @@
-# Cosmic Gas Studio — HTTP, WebSocket & CLI Reference
+# HaloSight — HTTP, WebSocket & CLI Reference
 
-`cgs-server` exposes a JSON + binary HTTP REST API and two WebSocket channels (`/ws/telemetry` and `/ws/live`), while `cgs-cli` (`cgs`) provides headless scripting and benchmarking directly against `cgs-core`.
+`cgs-server` exposes a JSON + binary HTTP REST API and two WebSocket channels (`/ws/telemetry` and `/ws/live`), while `cgs-cli` (`cgs`) provides headless scripting and benchmarking directly against `cgs-core`. This document covers the core endpoints; see [`crates/cgs-server/src/lib.rs`](../crates/cgs-server/src/lib.rs) for the complete server route table.
 
 Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--host` / `--port`).
 
@@ -63,6 +63,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
 | `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
 | `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
+| `/api/svo/benchmark` | `POST` | Deterministic Adaptive Spatial SVO micro-benchmark (octree build, Rayon-parallel brick voxelization, sparse VRAM compression, and multi-ray empty-space-skipping traversal vs. dense equivalence). |
 | `/api/tng/simulations` | `GET` | IllustrisTNG Web API simulation catalog &amp; 39-field search schema. |
 | `/api/tng/verify-key` | `POST` | Verify an IllustrisTNG API key with transient retry/backoff resilience. |
 | `/api/tng/search` | `POST` | Multi-category 39-field IllustrisTNG subhalo search builder (`M_200c`, `M_*`, `SFR`, `M_BH`, morphology, gas, environment). |
@@ -92,7 +93,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/vo/votable`, `/api/vo/votable/parse` | `POST` | IVOA VOTable 1.4 XML export &amp; round-trip parser with UCD1+ metadata (`cgs-core::vo_interop`). |
 | `/api/vo/samp/status`, `/api/vo/samp/broadcast` | `GET` / `POST` | IVOA SAMP 1.3 XML-RPC loopback hub discovery &amp; table/spectrum broadcast to TOPCAT, Aladin, and SAOImageDS9. |
 | `/api/vo/session/export`, `/api/vo/session/validate` | `POST` | Reproducible SHA-256 fingerprinted `.cgs.json` session bundles. |
-| `/api/vo/citations` | `POST` | Context-aware Auto-BibTeX generator covering Cosmic Gas Studio, active simulations, CLOUDY, and astrophysics methods. |
+| `/api/vo/citations` | `POST` | Context-aware Auto-BibTeX generator covering Cosmic Gas Studio (the software name currently emitted by `generate_citations`), active simulations, CLOUDY, and astrophysics methods. |
 
 ---
 
@@ -111,7 +112,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ## 5. Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live`)
 
-Drive an open Cosmic Gas Studio session from Python, Jupyter, or MCP agents using `scripts/cgs_live_client.py` (`CosmicGasLiveClient`).
+Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scripts/cgs_live_client.py` (`CosmicGasLiveClient`) or the zero-dependency `cgs_client` Python SDK (see [`python/cgs_client/README.md`](../python/cgs_client/README.md)).
 
 - **Authentication:** Loopback open by default; set `CGS_LIVE_TOKEN=<secret>` to require `Authorization: Bearer <secret>` or `?token=<secret>`.
 - **Concurrency:** Up to 16 simultaneous clients with `tokio::sync::broadcast` state fan-out.

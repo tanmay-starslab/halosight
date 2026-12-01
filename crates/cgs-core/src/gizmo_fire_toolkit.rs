@@ -1,0 +1,1449 @@
+//! GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (`cgs-core::gizmo_fire_toolkit`).
+//!
+//! Native Rust dual-engine scientific solver implementing calibrated FIRE-2 / GIZMO
+//! galaxy-formation and circumgalactic medium (CGM) feedback diagnostics:
+//!
+//! 1. **Bursty Star Formation History (SFH) & Feedback Loading** (Muratov et al. 2015;
+//!    Anglés-Alcázar et al. 2017; Hopkins et al. 2018; Pandya et al. 2021):
+//!    - Deterministic log-normal + dynamical-timescale bursty SFH synthesis ($\mathrm{SFR}_{10\,\mathrm{Myr}}$,
+//!      $\mathrm{SFR}_{100\,\mathrm{Myr}}$, burstiness $\sigma_{\log\mathrm{SFR}}$).
+//!    - Broken power-law mass loading $\eta_M(v_c, z)$, energy-conserving energy loading
+//!      $\eta_E \le 1$, and metal-conserving metal loading $\eta_Z \le 1$.
+//! 2. **Multiphase CGM Radial Outflow Velocity & Covering-Fraction Profiles** (Muratov et al. 2015;
+//!    Ji et al. 2020; Wetzel et al. 2023):
+//!    - Cool ($T < 10^{4.5}\,\mathrm{K}$), warm ($10^{4.5\text{--}5.5}\,\mathrm{K}$), and hot
+//!      ($T \ge 10^{5.5}\,\mathrm{K}$) radial outflow velocities relative to NFW $v_{\mathrm{esc}}(r)$.
+//!    - Monotonic radial covering-fraction profiles for H I, Mg II, C IV, and O VI, with optional
+//!      FIRE-2+CR cosmic-ray pressure support.
+//! 3. **Kennicutt-Schmidt / GMC Depletion-Time Diagnostics** (Kennicutt 1998; Orr et al. 2018):
+//!    - Feedback-regulated $\Sigma_{\mathrm{SFR}}(\Sigma_{\mathrm{gas}})$, molecular fraction
+//!      $f_{\mathrm{H}_2}$, gas depletion time $t_{\mathrm{dep}}$, GMC free-fall time $t_{\mathrm{ff}}$,
+//!      and star-formation efficiency per free-fall time $\epsilon_{\mathrm{ff}}$.
+//! 4. **Reproducible `gizmo_analysis` + `fire_studio` Python Script & BibTeX Exporters**:
+//!    - Strict `[A-Za-z0-9_-]` sanitization on all string identifiers to prevent script injection.
+//! 5. **Cached, Bounded-Timeout Local Bridge Detector**:
+//!    - 60 s TTL cache via `OnceLock`, strict <= 3 s subprocess timeout with kill+reap on timeout,
+//!      and zero host filesystem path leakage (booleans + sanitized version strings only).
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// Physical Constants (CGS & Astrophysical Units)
+// ============================================================================
+
+/// Gravitational constant in kpc (km/s)^2 / M_sun.
+pub const G_KPC_KMS2_MSUN: f64 = 4.3009172706e-6;
+/// Planck18 Hubble constant H0 in km/s/Mpc.
+pub const PLANCK18_H0: f64 = 67.4;
+/// Planck18 matter density parameter Omega_m0.
+pub const PLANCK18_OMEGA_M: f64 = 0.315;
+/// Planck18 dark energy density parameter Omega_L0.
+pub const PLANCK18_OMEGA_L: f64 = 0.685;
+/// Proton mass in grams.
+const M_PROTON_G: f64 = 1.67262192369e-24;
+/// Boltzmann constant in erg / K.
+const K_BOLTZMANN_CGS: f64 = 1.380649e-16;
+/// Seconds per year.
+const SEC_PER_YR: f64 = 3.15576e7;
+/// Core-collapse supernova energy in erg.
+pub const E_SN_ERG: f64 = 1.0e51;
+/// Stellar mass formed per core-collapse supernova in M_sun (Kroupa/Chabrier IMF).
+pub const M_STAR_PER_SN_MSUN: f64 = 100.0;
+/// FIRE-2 IMF-averaged net metal yield y_Z (Hopkins et al. 2018).
+pub const FIRE2_METAL_YIELD: f64 = 0.032;
+/// Solar metallicity mass fraction Z_sun (Asplund et al. 2009).
+pub const Z_SUN_MASS_FRAC: f64 = 0.0134;
+/// Fiducial stellar feedback momentum per unit stellar mass P*/m* in km/s (Orr et al. 2018).
+pub const FIDUCIAL_PSTAR_OVER_MSTAR_KMS: f64 = 3000.0;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, GizmoFireBridgeStatus)>>> =
+    OnceLock::new();
+
+// ============================================================================
+// Presets & Request / Response Types
+// ============================================================================
+
+/// Calibrated FIRE-2 / Latte / MassiveFIRE halo presets (Wetzel et al. 2023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GizmoFirePreset {
+    M12iLatteMw,
+    M12fBurstyZ2,
+    M11qDwarfStarburst,
+    M10qIsolatedDwarf,
+    M13a1MassiveGroup,
+}
+
+impl GizmoFirePreset {
+    pub fn id_str(self) -> &'static str {
+        match self {
+            Self::M12iLatteMw => "m12i_latte_mw",
+            Self::M12fBurstyZ2 => "m12f_bursty_z2",
+            Self::M11qDwarfStarburst => "m11q_dwarf_starburst",
+            Self::M10qIsolatedDwarf => "m10q_isolated_dwarf",
+            Self::M13a1MassiveGroup => "m13a1_massive_group",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "m12i_latte_mw" | "m12i" | "latte" | "mw" => Some(Self::M12iLatteMw),
+            "m12f_bursty_z2" | "m12f" | "bursty_z2" | "highz" => Some(Self::M12fBurstyZ2),
+            "m11q_dwarf_starburst" | "m11q" | "dwarf" => Some(Self::M11qDwarfStarburst),
+            "m10q_isolated_dwarf" | "m10q" | "ufd" => Some(Self::M10qIsolatedDwarf),
+            "m13a1_massive_group" | "m13a1" | "massive_group" | "group" => {
+                Some(Self::M13a1MassiveGroup)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn spec(self) -> GizmoFirePresetSpec {
+        match self {
+            Self::M12iLatteMw => GizmoFirePresetSpec {
+                id: "m12i_latte_mw",
+                label: "m12i Latte MW (z=0)",
+                halo_id: "m12i_res7100",
+                log_mvir_msun: 12.06,
+                log_mstar_msun: 10.80,
+                redshift: 0.0,
+                gas_fraction: 0.14,
+                metallicity_zsun: 1.00,
+                burstiness_dex: 0.22,
+                sigma_gas_msun_pc2: 22.0,
+                feedback_boost: 1.0,
+                cr_feedback: false,
+            },
+            Self::M12fBurstyZ2 => GizmoFirePresetSpec {
+                id: "m12f_bursty_z2",
+                label: "m12f High-z Bursty (z=2)",
+                halo_id: "m12f_res7100_z2",
+                log_mvir_msun: 11.40,
+                log_mstar_msun: 9.50,
+                redshift: 2.0,
+                gas_fraction: 0.48,
+                metallicity_zsun: 0.35,
+                burstiness_dex: 0.65,
+                sigma_gas_msun_pc2: 180.0,
+                feedback_boost: 1.0,
+                cr_feedback: false,
+            },
+            Self::M11qDwarfStarburst => GizmoFirePresetSpec {
+                id: "m11q_dwarf_starburst",
+                label: "m11q Bright Dwarf (z=0)",
+                halo_id: "m11q_res880",
+                log_mvir_msun: 11.15,
+                log_mstar_msun: 8.60,
+                redshift: 0.0,
+                gas_fraction: 0.55,
+                metallicity_zsun: 0.18,
+                burstiness_dex: 0.58,
+                sigma_gas_msun_pc2: 14.0,
+                feedback_boost: 1.0,
+                cr_feedback: false,
+            },
+            Self::M10qIsolatedDwarf => GizmoFirePresetSpec {
+                id: "m10q_isolated_dwarf",
+                label: "m10q Isolated Dwarf (z=0)",
+                halo_id: "m10q_res250",
+                log_mvir_msun: 9.90,
+                log_mstar_msun: 6.40,
+                redshift: 0.0,
+                gas_fraction: 0.35,
+                metallicity_zsun: 0.04,
+                burstiness_dex: 0.85,
+                sigma_gas_msun_pc2: 4.5,
+                feedback_boost: 1.0,
+                cr_feedback: false,
+            },
+            Self::M13a1MassiveGroup => GizmoFirePresetSpec {
+                id: "m13a1_massive_group",
+                label: "m13A1 MassiveFIRE (z=0.5)",
+                halo_id: "m13A1_res33000",
+                log_mvir_msun: 12.60,
+                log_mstar_msun: 11.20,
+                redshift: 0.5,
+                gas_fraction: 0.07,
+                metallicity_zsun: 1.40,
+                burstiness_dex: 0.15,
+                sigma_gas_msun_pc2: 35.0,
+                feedback_boost: 1.0,
+                cr_feedback: true,
+            },
+        }
+    }
+}
+
+/// Static specification of a calibrated FIRE-2 preset.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GizmoFirePresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub halo_id: &'static str,
+    pub log_mvir_msun: f64,
+    pub log_mstar_msun: f64,
+    pub redshift: f64,
+    pub gas_fraction: f64,
+    pub metallicity_zsun: f64,
+    pub burstiness_dex: f64,
+    pub sigma_gas_msun_pc2: f64,
+    pub feedback_boost: f64,
+    pub cr_feedback: bool,
+}
+
+/// User request for the GIZMO / FIRE-2 Feedback & Outflow Analysis Studio.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GizmoFireRequest {
+    pub preset: Option<String>,
+    pub halo_id: Option<String>,
+    pub log_mvir_msun: Option<f64>,
+    pub log_mstar_msun: Option<f64>,
+    pub redshift: Option<f64>,
+    pub gas_fraction: Option<f64>,
+    pub metallicity_zsun: Option<f64>,
+    pub burstiness_dex: Option<f64>,
+    pub sigma_gas_msun_pc2: Option<f64>,
+    pub feedback_boost: Option<f64>,
+    pub cr_feedback: Option<bool>,
+    pub sfh_window_gyr: Option<f64>,
+    pub n_sfh_bins: Option<usize>,
+    pub n_radial_bins: Option<usize>,
+    pub seed: Option<u64>,
+}
+
+/// Resolved, clamped, finite-guaranteed configuration echoed back to clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoFireResolvedConfig {
+    pub preset: String,
+    pub halo_id: String,
+    pub log_mvir_msun: f64,
+    pub log_mstar_msun: f64,
+    pub redshift: f64,
+    pub gas_fraction: f64,
+    pub metallicity_zsun: f64,
+    pub burstiness_dex: f64,
+    pub sigma_gas_msun_pc2: f64,
+    pub feedback_boost: f64,
+    pub cr_feedback: bool,
+    pub sfh_window_gyr: f64,
+    pub n_sfh_bins: usize,
+    pub n_radial_bins: usize,
+    pub seed: u64,
+}
+
+/// Single time bin in the bursty SFH & feedback loading timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoSfhPoint {
+    pub lookback_gyr: f64,
+    pub sfr_10myr_msun_yr: f64,
+    pub sfr_100myr_msun_yr: f64,
+    pub burst_ratio: f64,
+    pub eta_m: f64,
+    pub eta_e: f64,
+    pub eta_z: f64,
+    pub mdot_out_msun_yr: f64,
+    pub edot_out_erg_s: f64,
+}
+
+/// Single radial shell in the multiphase CGM outflow velocity & covering-fraction profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoRadialProfilePoint {
+    pub r_over_rvir: f64,
+    pub r_kpc: f64,
+    pub v_esc_kms: f64,
+    pub v_out_cool_kms: f64,
+    pub v_out_warm_kms: f64,
+    pub v_out_hot_kms: f64,
+    pub v_out_95_kms: f64,
+    pub f_cov_hi: f64,
+    pub f_cov_mgii: f64,
+    pub f_cov_civ: f64,
+    pub f_cov_ovi: f64,
+    pub mdot_shell_msun_yr: f64,
+}
+
+/// Single point on the Kennicutt-Schmidt / GMC depletion-time locus.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoKsPoint {
+    pub sigma_gas_msun_pc2: f64,
+    pub sigma_sfr_fire_msun_yr_kpc2: f64,
+    pub sigma_sfr_ks98_msun_yr_kpc2: f64,
+    pub t_dep_gyr: f64,
+    pub t_ff_myr: f64,
+    pub eps_ff: f64,
+    pub f_h2: f64,
+}
+
+/// Headline physical KPIs derived from the GIZMO / FIRE-2 model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoFireSummary {
+    pub r_vir_kpc: f64,
+    pub v_vir_kms: f64,
+    pub v_circ_kms: f64,
+    pub t_vir_k: f64,
+    pub mean_sfr_msun_yr: f64,
+    pub peak_sfr_msun_yr: f64,
+    pub burst_duty_cycle: f64,
+    pub measured_sigma_sfr_dex: f64,
+    pub stellar_mass_formed_msun: f64,
+    pub eta_m_025rvir: f64,
+    pub eta_e_025rvir: f64,
+    pub eta_z_025rvir: f64,
+    pub v_out_95_025rvir_kms: f64,
+    pub v_esc_025rvir_kms: f64,
+    pub f_cov_hi_05rvir: f64,
+    pub f_cov_ovi_05rvir: f64,
+    pub sigma_sfr_msun_yr_kpc2: f64,
+    pub t_dep_gyr: f64,
+    pub t_ff_myr: f64,
+    pub eps_ff: f64,
+    pub f_h2: f64,
+    pub feedback_regime: String,
+}
+
+/// Complete output payload returned by `POST /api/toolkits/gizmo-fire/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoFireResult {
+    pub toolkit_id: String,
+    pub engine_mode: String,
+    pub config: GizmoFireResolvedConfig,
+    pub summary: GizmoFireSummary,
+    pub sfh_timeline: Vec<GizmoSfhPoint>,
+    pub radial_profile: Vec<GizmoRadialProfilePoint>,
+    pub ks_track: Vec<GizmoKsPoint>,
+    pub run_gizmo_analysis_py: String,
+    pub run_fire_studio_py: String,
+    pub bibtex: String,
+}
+
+/// Read-only local bridge status (NO raw host filesystem paths exposed!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GizmoFireBridgeStatus {
+    pub toolkit_id: String,
+    pub native_engine: String,
+    pub native_available: bool,
+    pub python_available: bool,
+    pub python_version: Option<String>,
+    pub gizmo_analysis_available: bool,
+    pub gizmo_analysis_version: Option<String>,
+    pub fire_studio_available: bool,
+    pub fire_studio_version: Option<String>,
+    pub h5py_available: bool,
+    pub external_bridge_ready: bool,
+    pub install_command: String,
+}
+
+// ============================================================================
+// Validation & Sanitization Helpers
+// ============================================================================
+
+/// Strictly sanitize any user-supplied identifier for Python script export:
+/// keeps only `[A-Za-z0-9_-]`, capped at 64 characters.
+pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitize a version string reported by local Python metadata to `[A-Za-z0-9._+-]`.
+fn sanitize_version_string(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn require_finite(opt: Option<f64>, name: &str) -> Result<Option<f64>, String> {
+    if let Some(v) = opt {
+        if !v.is_finite() {
+            return Err(format!("Parameter '{name}' must be finite (got {v})"));
+        }
+    }
+    Ok(opt)
+}
+
+/// Deterministic splitmix64 PRNG for reproducible bursty SFH realizations.
+#[derive(Debug, Clone)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in (0, 1).
+    fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) / ((1u64 << 53) as f64)
+    }
+
+    /// Standard normal N(0, 1) via Box-Muller transform.
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+// ============================================================================
+// Core Physics Functions
+// ============================================================================
+
+/// Compute Bryan & Norman (1998) virial radius (kpc), virial velocity (km/s),
+/// circular velocity (km/s), and virial temperature (K) for a halo of mass M_vir at redshift z.
+pub fn compute_virial_properties(log_mvir_msun: f64, redshift: f64) -> (f64, f64, f64, f64) {
+    let m_vir = 10.0_f64.powf(log_mvir_msun);
+    let zp1 = 1.0 + redshift.max(0.0);
+    let e2 = PLANCK18_OMEGA_M * zp1.powi(3) + PLANCK18_OMEGA_L;
+    let hz_kms_kpc = (PLANCK18_H0 * e2.sqrt()) / 1000.0;
+    let omega_m_z = (PLANCK18_OMEGA_M * zp1.powi(3)) / e2;
+    let x = omega_m_z - 1.0;
+    let delta_vir = (18.0 * PI * PI + 82.0 * x - 39.0 * x * x).max(100.0);
+
+    // rho_crit in M_sun / kpc^3: 3 H^2 / (8 pi G)
+    let rho_crit = 3.0 * hz_kms_kpc * hz_kms_kpc / (8.0 * PI * G_KPC_KMS2_MSUN);
+    let r_vir_kpc = ((3.0 * m_vir) / (4.0 * PI * delta_vir * rho_crit))
+        .cbrt()
+        .max(1.0);
+    let v_vir_kms = (G_KPC_KMS2_MSUN * m_vir / r_vir_kpc).sqrt().max(5.0);
+    let v_circ_kms = 1.15 * v_vir_kms;
+    // T_vir = mu m_p v_vir^2 / (2 k_B), mu = 0.59 for fully ionized primordial+metal gas
+    let v_vir_cms = v_vir_kms * 1.0e5;
+    let t_vir_k = (0.59 * M_PROTON_G * v_vir_cms * v_vir_cms) / (2.0 * K_BOLTZMANN_CGS);
+    (r_vir_kpc, v_vir_kms, v_circ_kms, t_vir_k)
+}
+
+/// NFW escape velocity at radius r / R_vir (km/s) using Dutton & Maccio (2014) concentration.
+pub fn nfw_escape_velocity_kms(
+    r_over_rvir: f64,
+    v_vir_kms: f64,
+    log_mvir_msun: f64,
+    redshift: f64,
+) -> f64 {
+    let log_c = 0.905 - 0.101 * (log_mvir_msun - 12.0) - 0.35 * (1.0 + redshift).log10();
+    let c = 10.0_f64.powf(log_c).clamp(3.0, 20.0);
+    let x = (r_over_rvir.clamp(0.02, 2.0)) * c;
+    let g_c = (1.0 + c).ln() - c / (1.0 + c);
+    // |Phi(r)| / v_vir^2 = (c / g(c)) * ln(1 + x) / x
+    let phi_ratio = (c / g_c.max(1e-6)) * (1.0 + x).ln() / x.max(1e-6);
+    v_vir_kms * (2.0 * phi_ratio.max(0.1)).sqrt()
+}
+
+/// FIRE-2 feedback loading factors (eta_M, eta_E, eta_Z) at 0.25 R_vir
+/// (Muratov et al. 2015, 2017; Pandya et al. 2021).
+///
+/// Enforces physical conservation invariants:
+/// - `eta_M >= 0`
+/// - `0 < eta_E <= min(0.98, 0.98 * feedback_boost)` (cannot exceed injected SN energy)
+/// - `0 < eta_Z <= 1.0` (metal conservation)
+pub fn compute_fire2_loading_factors(
+    v_circ_kms: f64,
+    redshift: f64,
+    metallicity_zsun: f64,
+    feedback_boost: f64,
+    cr_feedback: bool,
+) -> (f64, f64, f64) {
+    let vc = v_circ_kms.max(15.0);
+    let zp1 = 1.0 + redshift.max(0.0);
+    let fb = feedback_boost.clamp(0.2, 4.0);
+
+    // Muratov+15 broken power-law mass loading at 0.25 R_vir:
+    // alpha = 3.2 for vc < 60 km/s, alpha = 1.0 for vc >= 60 km/s
+    let alpha = if vc < 60.0 { 3.2 } else { 1.0 };
+    let cr_mod = if cr_feedback { 1.18 } else { 1.0 };
+    let eta_m = (3.6 * (vc / 60.0).powf(-alpha) * zp1.powf(1.3) * fb * cr_mod).clamp(0.05, 120.0);
+
+    // Pandya+21 energy loading eta_E = Edot_out / Edot_SN, strictly bounded by energy conservation
+    let eta_e_raw = 0.14 * (vc / 100.0).powf(-0.55) * zp1.powf(0.35) * fb;
+    let eta_e_cap = (0.98 * fb).min(0.98);
+    let eta_e = eta_e_raw.clamp(0.005, eta_e_cap);
+
+    // Muratov+17 metal loading eta_Z = Mdot_Z,out / (y_Z * SFR), bounded <= 1.0
+    let z_ism = (metallicity_zsun * Z_SUN_MASS_FRAC).clamp(1e-4, 0.08);
+    let sn_enrichment_factor = 1.0 + 0.65 / (1.0 + 0.4 * eta_m);
+    let eta_z_raw = eta_m * sn_enrichment_factor * (z_ism / FIRE2_METAL_YIELD);
+    // Smooth saturation toward 1.0 so metal outflow never exceeds available metal budget
+    let eta_z = (eta_z_raw / (1.0 + eta_z_raw)).clamp(0.02, 0.995);
+
+    (eta_m, eta_e, eta_z)
+}
+
+/// Evaluate Kennicutt-Schmidt / FIRE-2 feedback-regulated star-formation surface density
+/// and GMC depletion-time diagnostics (Orr et al. 2018; Kennicutt 1998).
+pub fn evaluate_ks_point(
+    sigma_gas_msun_pc2: f64,
+    gas_fraction: f64,
+    metallicity_zsun: f64,
+    feedback_boost: f64,
+) -> GizmoKsPoint {
+    let sg = sigma_gas_msun_pc2.clamp(0.5, 5000.0);
+    let fg = gas_fraction.clamp(0.01, 0.95);
+    let z_rel = metallicity_zsun.clamp(0.01, 3.0);
+    let fb = feedback_boost.clamp(0.2, 4.0);
+
+    // Classic Kennicutt (1998) reference relation: Sigma_SFR = 2.5e-4 * Sigma_gas^1.4 [M_sun/yr/kpc^2]
+    let sigma_sfr_ks98 = 2.5e-4 * sg.powf(1.4);
+
+    // Molecular fraction f_H2 via KMT/BR06-like shielding transition
+    let sigma_crit = 12.0 / z_rel.powf(0.75);
+    let f_h2 = (1.0 / (1.0 + (sigma_crit / sg).powf(1.6))).clamp(0.01, 0.995);
+
+    // FIRE-2 feedback-regulated equilibrium (Orr et al. 2018):
+    // Sigma_SFR = (pi G / (2 P*/m*)) * (Sigma_gas^2 / f_g_eff) blended with KS98 at low Sigma_gas
+    // Units: G = 4.3009e-3 pc (km/s)^2 / M_sun; P*/m* = 3000 km/s * fb
+    // 1 km/s / pc = 1.0227e-6 yr^-1; * 1e6 pc^2/kpc^2 => ~1.0227 yr^-1 pc^2/kpc^2
+    let p_over_m = FIDUCIAL_PSTAR_OVER_MSTAR_KMS * fb;
+    let g_pc_kms2_msun = 4.3009172706e-3;
+    let dyn_prefactor = (PI * g_pc_kms2_msun / (2.0 * p_over_m)) * 1.0227;
+    let fg_eff = fg.clamp(0.08, 0.85);
+    let sigma_sfr_fb_eq = dyn_prefactor * (sg * sg) / fg_eff.powf(0.35);
+
+    // Smooth blend capturing molecular threshold at low Sigma_gas and feedback regulation at high Sigma_gas
+    let weight_hi = sg / (sg + 30.0);
+    let sigma_sfr_fire = ((1.0 - weight_hi) * sigma_sfr_ks98 * (0.45 + 0.75 * f_h2)
+        + weight_hi * sigma_sfr_fb_eq)
+        .max(1.0e-7);
+
+    // Exact unit conversion: t_dep [Gyr] = (Sigma_gas [M_sun/pc^2] * 1e6 [pc^2/kpc^2]) /
+    //                                      (Sigma_SFR [M_sun/yr/kpc^2] * 1e9 [yr/Gyr])
+    //                                    = 1e-3 * Sigma_gas / Sigma_SFR
+    let t_dep_gyr = (1.0e-3 * sg / sigma_sfr_fire).clamp(0.005, 100.0);
+
+    // GMC free-fall time t_ff [Myr] assuming scale height h ~ 120 pc * (Sigma_gas/20)^(-0.2)
+    let h_pc = (120.0 * (sg / 20.0).powf(-0.2)).clamp(25.0, 350.0);
+    let rho_msun_pc3 = (sg / (2.0 * h_pc)).max(1.0e-4);
+    // t_ff = sqrt(3 pi / (32 G rho)) in Myr (1 pc / (km/s) = 0.9778 Myr)
+    let t_ff_myr = ((3.0 * PI / (32.0 * g_pc_kms2_msun * rho_msun_pc3)).sqrt() * 0.9778)
+        .clamp(0.5, 120.0);
+
+    // Star-formation efficiency per free-fall time: eps_ff = t_ff / t_dep
+    let eps_ff = ((t_ff_myr / 1000.0) / t_dep_gyr).clamp(1.0e-4, 0.5);
+
+    GizmoKsPoint {
+        sigma_gas_msun_pc2: sg,
+        sigma_sfr_fire_msun_yr_kpc2: sigma_sfr_fire,
+        sigma_sfr_ks98_msun_yr_kpc2: sigma_sfr_ks98,
+        t_dep_gyr,
+        t_ff_myr,
+        eps_ff,
+        f_h2,
+    }
+}
+
+/// Compute SFR averaged over an exact centered 100 Myr (`0.10 Gyr`) window via
+/// time-weighted bin overlap on a uniform SFH grid of spacing `dt_gyr`.
+///
+/// On coarse grids where `dt_gyr >= 0.10 Gyr`, the 100 Myr window falls wholly
+/// within bin `bin_idx`, returning `raw_sfr[bin_idx]` without smearing across
+/// neighboring multi-hundred-Myr bins.
+fn compute_sfr_100myr_overlap(
+    raw_sfr: &[f64],
+    bin_idx: usize,
+    dt_gyr: f64,
+    sfh_window_gyr: f64,
+) -> f64 {
+    const HALF_WINDOW_GYR: f64 = 0.05; // 100 Myr full window
+    let n = raw_sfr.len();
+    if n == 0 || bin_idx >= n || !dt_gyr.is_finite() || dt_gyr <= 0.0 {
+        return 0.0;
+    }
+    let center_gyr = (bin_idx as f64 + 0.5) * dt_gyr;
+    let w_lo = (center_gyr - HALF_WINDOW_GYR).max(0.0);
+    let w_hi = (center_gyr + HALF_WINDOW_GYR).min(sfh_window_gyr);
+    let j_lo = ((w_lo / dt_gyr).floor().max(0.0) as usize).min(n - 1);
+    let j_hi = ((w_hi / dt_gyr).ceil().max(0.0) as usize).min(n);
+
+    let mut weighted_sum = 0.0_f64;
+    let mut weight_total = 0.0_f64;
+    for (j, &sfr_val) in raw_sfr.iter().enumerate().take(j_hi).skip(j_lo) {
+        let bin_lo = (j as f64) * dt_gyr;
+        let bin_hi = ((j + 1) as f64) * dt_gyr;
+        let overlap = (bin_hi.min(w_hi) - bin_lo.max(w_lo)).max(0.0);
+        if overlap > 0.0 {
+            weighted_sum += sfr_val * overlap;
+            weight_total += overlap;
+        }
+    }
+
+    if weight_total > 0.0 {
+        weighted_sum / weight_total
+    } else {
+        raw_sfr[bin_idx]
+    }
+}
+
+/// Run the full native Rust GIZMO / FIRE-2 Feedback & Outflow Analysis Studio.
+pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult, String> {
+    let preset_enum = match req.preset.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => GizmoFirePreset::from_id(raw)
+            .ok_or_else(|| format!("Unknown FIRE-2 preset '{raw}'"))?,
+        _ => GizmoFirePreset::M12iLatteMw,
+    };
+    let ps = preset_enum.spec();
+
+    // Strict NaN/Inf rejection before clamping
+    let log_mvir = require_finite(req.log_mvir_msun, "log_mvir_msun")?
+        .unwrap_or(ps.log_mvir_msun)
+        .clamp(8.5, 13.5);
+    let log_mstar = require_finite(req.log_mstar_msun, "log_mstar_msun")?
+        .unwrap_or(ps.log_mstar_msun)
+        .clamp(5.0, 12.0);
+    let redshift = require_finite(req.redshift, "redshift")?
+        .unwrap_or(ps.redshift)
+        .clamp(0.0, 6.0);
+    let gas_fraction = require_finite(req.gas_fraction, "gas_fraction")?
+        .unwrap_or(ps.gas_fraction)
+        .clamp(0.01, 0.90);
+    let metallicity_zsun = require_finite(req.metallicity_zsun, "metallicity_zsun")?
+        .unwrap_or(ps.metallicity_zsun)
+        .clamp(0.01, 3.0);
+    let burstiness_dex = require_finite(req.burstiness_dex, "burstiness_dex")?
+        .unwrap_or(ps.burstiness_dex)
+        .clamp(0.05, 1.20);
+    let sigma_gas = require_finite(req.sigma_gas_msun_pc2, "sigma_gas_msun_pc2")?
+        .unwrap_or(ps.sigma_gas_msun_pc2)
+        .clamp(1.0, 2000.0);
+    let feedback_boost = require_finite(req.feedback_boost, "feedback_boost")?
+        .unwrap_or(ps.feedback_boost)
+        .clamp(0.2, 4.0);
+    let sfh_window_gyr = require_finite(req.sfh_window_gyr, "sfh_window_gyr")?
+        .unwrap_or(2.0)
+        .clamp(0.2, 6.0);
+
+    let cr_feedback = req.cr_feedback.unwrap_or(ps.cr_feedback);
+    let n_sfh_bins = req.n_sfh_bins.unwrap_or(96).clamp(24, 240);
+    let n_radial_bins = req.n_radial_bins.unwrap_or(28).clamp(10, 64);
+    let seed = req.seed.unwrap_or(42);
+    let halo_id = sanitize_identifier(req.halo_id.as_deref().unwrap_or(ps.halo_id), ps.halo_id);
+
+    let config = GizmoFireResolvedConfig {
+        preset: ps.id.to_string(),
+        halo_id,
+        log_mvir_msun: log_mvir,
+        log_mstar_msun: log_mstar,
+        redshift,
+        gas_fraction,
+        metallicity_zsun,
+        burstiness_dex,
+        sigma_gas_msun_pc2: sigma_gas,
+        feedback_boost,
+        cr_feedback,
+        sfh_window_gyr,
+        n_sfh_bins,
+        n_radial_bins,
+        seed,
+    };
+
+    // 1. Virial properties & baseline loading factors
+    let (r_vir_kpc, v_vir_kms, v_circ_kms, t_vir_k) =
+        compute_virial_properties(log_mvir, redshift);
+    let (eta_m_025, eta_e_025, eta_z_025) = compute_fire2_loading_factors(
+        v_circ_kms,
+        redshift,
+        metallicity_zsun,
+        feedback_boost,
+        cr_feedback,
+    );
+
+    // 2. Kennicutt-Schmidt / GMC depletion-time diagnostics
+    let ks_operating = evaluate_ks_point(sigma_gas, gas_fraction, metallicity_zsun, feedback_boost);
+    let n_ks_pts = 32usize;
+    let mut ks_track = Vec::with_capacity(n_ks_pts);
+    for i in 0..n_ks_pts {
+        let frac = (i as f64) / ((n_ks_pts - 1) as f64);
+        let sg = 10.0_f64.powf(0.0 + frac * 3.30103); // 1 to ~2000 M_sun/pc^2
+        ks_track.push(evaluate_ks_point(
+            sg,
+            gas_fraction,
+            metallicity_zsun,
+            feedback_boost,
+        ));
+    }
+
+    // 3. Bursty SFH & instantaneous feedback loading timeline
+    // Baseline SFR from stellar mass + gas fraction + redshift main sequence
+    let m_star = 10.0_f64.powf(log_mstar);
+    let ssfr_base_yr_inv = (1.0e-10 * (1.0 + redshift).powf(2.1) * (gas_fraction / 0.15).powf(0.7))
+        .clamp(1.0e-12, 2.0e-8);
+    let sfr_baseline = (m_star * ssfr_base_yr_inv).clamp(1.0e-4, 500.0);
+
+    let mut rng = SplitMix64::new(seed);
+    let dt_gyr = sfh_window_gyr / (n_sfh_bins as f64);
+    let dt_yr = dt_gyr * 1.0e9;
+
+    // Ornstein-Uhlenbeck + quasi-periodic burst cycle in log10(SFR)
+    let tau_burst_gyr = (0.08 + 0.16 * (r_vir_kpc / 250.0)).clamp(0.05, 0.30);
+    let phi = (-dt_gyr / tau_burst_gyr).exp();
+    let sigma_innov = burstiness_dex * (1.0 - phi * phi).max(1e-6).sqrt();
+    let mut ou_state = 0.0_f64;
+
+    let mut raw_sfr10 = Vec::with_capacity(n_sfh_bins);
+    for i in 0..n_sfh_bins {
+        let lookback = (i as f64 + 0.5) * dt_gyr;
+        // Mild secular rise toward higher lookback time
+        let secular = 1.0 + 0.25 * (lookback / sfh_window_gyr) * (0.5 + redshift * 0.2);
+        let cycle = 0.35 * burstiness_dex * (2.0 * PI * lookback / (1.8 * tau_burst_gyr)).sin();
+        ou_state = phi * ou_state + sigma_innov * rng.next_normal();
+        // Keep bursts finite and physically bounded
+        let log_offset = (ou_state + cycle).clamp(-2.0, 2.0);
+        let sfr_val = (sfr_baseline * secular * 10.0_f64.powf(log_offset)).clamp(1.0e-5, 2000.0);
+        raw_sfr10.push(sfr_val);
+    }
+
+    // Exact time-weighted 100 Myr overlap average for SFR_100
+    let mut sfh_timeline = Vec::with_capacity(n_sfh_bins);
+    let mut total_mass_formed = 0.0_f64;
+    let mut sum_sfr = 0.0_f64;
+    let mut peak_sfr = 0.0_f64;
+    let mut burst_count = 0usize;
+    let mut log_sfr_vals = Vec::with_capacity(n_sfh_bins);
+
+    for i in 0..n_sfh_bins {
+        let lookback_gyr = (i as f64 + 0.5) * dt_gyr;
+        let sfr_100 = compute_sfr_100myr_overlap(&raw_sfr10, i, dt_gyr, sfh_window_gyr);
+        let sfr_10 = raw_sfr10[i];
+        let burst_ratio = (sfr_10 / sfr_100.max(1.0e-6)).clamp(0.05, 30.0);
+
+        // Instantaneous loading responds mildly to starburst intensity (bursts drive stronger winds)
+        let burst_mod = burst_ratio.powf(0.25).clamp(0.6, 2.2);
+        let eta_m = (eta_m_025 * burst_mod).clamp(0.05, 150.0);
+        let eta_e = (eta_e_025 * burst_ratio.powf(0.15)).clamp(0.005, (0.98 * feedback_boost).min(0.98));
+        let eta_z = (eta_z_025 * burst_ratio.powf(0.10)).clamp(0.02, 0.995);
+
+        let mdot_out = eta_m * sfr_10;
+        let edot_sn = (sfr_10 / M_STAR_PER_SN_MSUN) * (E_SN_ERG / SEC_PER_YR);
+        let edot_out = eta_e * edot_sn;
+
+        total_mass_formed += sfr_10 * dt_yr;
+        sum_sfr += sfr_10;
+        if sfr_10 > peak_sfr {
+            peak_sfr = sfr_10;
+        }
+        if burst_ratio >= 1.5 {
+            burst_count += 1;
+        }
+        log_sfr_vals.push(sfr_10.max(1e-6).log10());
+
+        sfh_timeline.push(GizmoSfhPoint {
+            lookback_gyr,
+            sfr_10myr_msun_yr: sfr_10,
+            sfr_100myr_msun_yr: sfr_100,
+            burst_ratio,
+            eta_m,
+            eta_e,
+            eta_z,
+            mdot_out_msun_yr: mdot_out,
+            edot_out_erg_s: edot_out,
+        });
+    }
+
+    let mean_sfr = sum_sfr / (n_sfh_bins as f64);
+    let burst_duty_cycle = (burst_count as f64) / (n_sfh_bins as f64);
+    let mean_log_sfr = log_sfr_vals.iter().sum::<f64>() / (n_sfh_bins as f64);
+    let var_log_sfr = log_sfr_vals
+        .iter()
+        .map(|v| (v - mean_log_sfr).powi(2))
+        .sum::<f64>()
+        / (n_sfh_bins as f64);
+    let measured_sigma_sfr_dex = var_log_sfr.sqrt();
+
+    // 4. Multiphase CGM radial outflow velocity & covering-fraction profiles (r/R_vir in [0.05, 1.20])
+    let mut radial_profile = Vec::with_capacity(n_radial_bins);
+    let v_95_anchor = (0.85 * v_circ_kms.powf(1.1) * feedback_boost.powf(0.35)).clamp(35.0, 1800.0);
+    let cr_cool_boost = if cr_feedback { 1.30 } else { 1.0 };
+    let cr_warm_boost = if cr_feedback { 1.15 } else { 1.0 };
+    let virial_shock_suppression = if log_mvir > 12.0 {
+        (1.0 / (1.0 + 1.8 * (log_mvir - 12.0))).clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+
+    for i in 0..n_radial_bins {
+        let frac = (i as f64) / ((n_radial_bins - 1) as f64);
+        let r_over_rvir = 0.05 + frac * 1.15;
+        let r_kpc = r_over_rvir * r_vir_kpc;
+        let v_esc = nfw_escape_velocity_kms(r_over_rvir, v_vir_kms, log_mvir, redshift);
+
+        // Radial deceleration of multiphase wind shells
+        let decel_hot = (0.25 / r_over_rvir.max(0.12)).powf(0.22).clamp(0.45, 1.25);
+        let decel_warm = (0.25 / r_over_rvir.max(0.12)).powf(0.38).clamp(0.30, 1.20);
+        let decel_cool = (0.25 / r_over_rvir.max(0.12)).powf(0.55).clamp(0.18, 1.15);
+
+        let v_out_hot = (1.15 * v_95_anchor * decel_hot).clamp(20.0, 2200.0);
+        let v_out_warm = (0.68 * v_95_anchor * decel_warm).clamp(15.0, v_out_hot * 0.92);
+        let v_out_cool = (0.38 * v_95_anchor * decel_cool * virial_shock_suppression)
+            .clamp(8.0, v_out_warm * 0.90);
+        let v_out_95 = v_out_hot.max(v_95_anchor * decel_hot);
+
+        // Monotonically declining covering fractions with r/R_vir (bounded strictly in [0, 1])
+        let hi_scale = 0.42 * (1.0 + 0.35 * gas_fraction) * cr_cool_boost * virial_shock_suppression;
+        let f_cov_hi = (0.96 * (-r_over_rvir / hi_scale.max(0.12)).exp()).clamp(0.01, 0.99);
+
+        let mgii_scale = 0.30 * (metallicity_zsun.powf(0.25)) * cr_cool_boost * virial_shock_suppression;
+        let f_cov_mgii = (0.88 * (-r_over_rvir / mgii_scale.max(0.10)).exp()).clamp(0.005, f_cov_hi);
+
+        let civ_scale = 0.55 * (metallicity_zsun.powf(0.20)) * cr_warm_boost;
+        let f_cov_civ = (0.86 * (-r_over_rvir / civ_scale.max(0.15)).exp()).clamp(0.01, 0.98);
+
+        // O VI peaks in L* halos (T_vir ~ 10^5.5 - 10^6 K) and declines smoothly with radius
+        let lstar_match = (-(log_mvir - 11.9).powi(2) / 1.4).exp();
+        let ovi_amp = (0.35 + 0.58 * lstar_match) * cr_warm_boost;
+        let f_cov_ovi = (ovi_amp * (-0.75 * r_over_rvir).exp()).clamp(0.01, 0.98);
+
+        // Radial mass outflow rate declines outside 0.25 R_vir due to recycling / halo fallback
+        let radial_fallback = if r_over_rvir <= 0.25 {
+            0.75 + r_over_rvir
+        } else {
+            (0.25 / r_over_rvir).powf(0.65)
+        };
+        let mdot_shell = (eta_m_025 * mean_sfr * radial_fallback).max(0.0);
+
+        radial_profile.push(GizmoRadialProfilePoint {
+            r_over_rvir,
+            r_kpc,
+            v_esc_kms: v_esc,
+            v_out_cool_kms: v_out_cool,
+            v_out_warm_kms: v_out_warm,
+            v_out_hot_kms: v_out_hot,
+            v_out_95_kms: v_out_95,
+            f_cov_hi,
+            f_cov_mgii,
+            f_cov_civ,
+            f_cov_ovi,
+            mdot_shell_msun_yr: mdot_shell,
+        });
+    }
+
+    // Interpolate / sample anchor values at 0.25 R_vir and 0.50 R_vir
+    let v_esc_025 = nfw_escape_velocity_kms(0.25, v_vir_kms, log_mvir, redshift);
+    let p_025 = radial_profile
+        .iter()
+        .min_by(|a, b| {
+            (a.r_over_rvir - 0.25)
+                .abs()
+                .total_cmp(&(b.r_over_rvir - 0.25).abs())
+        })
+        .unwrap();
+    let p_050 = radial_profile
+        .iter()
+        .min_by(|a, b| {
+            (a.r_over_rvir - 0.50)
+                .abs()
+                .total_cmp(&(b.r_over_rvir - 0.50).abs())
+        })
+        .unwrap();
+
+    let feedback_regime = if eta_m_025 >= 10.0 && burstiness_dex >= 0.45 {
+        "Bursty Ejective Superwind".to_string()
+    } else if cr_feedback && log_mvir >= 11.7 {
+        "CR-Supported Multiphase Fountain".to_string()
+    } else if log_mvir >= 12.2 && eta_m_025 < 2.0 {
+        "Hot-Halo Virial-Shock Suppressed".to_string()
+    } else {
+        "Settled Disk Fountain".to_string()
+    };
+
+    let summary = GizmoFireSummary {
+        r_vir_kpc,
+        v_vir_kms,
+        v_circ_kms,
+        t_vir_k,
+        mean_sfr_msun_yr: mean_sfr,
+        peak_sfr_msun_yr: peak_sfr,
+        burst_duty_cycle,
+        measured_sigma_sfr_dex,
+        stellar_mass_formed_msun: total_mass_formed,
+        eta_m_025rvir: eta_m_025,
+        eta_e_025rvir: eta_e_025,
+        eta_z_025rvir: eta_z_025,
+        v_out_95_025rvir_kms: p_025.v_out_95_kms,
+        v_esc_025rvir_kms: v_esc_025,
+        f_cov_hi_05rvir: p_050.f_cov_hi,
+        f_cov_ovi_05rvir: p_050.f_cov_ovi,
+        sigma_sfr_msun_yr_kpc2: ks_operating.sigma_sfr_fire_msun_yr_kpc2,
+        t_dep_gyr: ks_operating.t_dep_gyr,
+        t_ff_myr: ks_operating.t_ff_myr,
+        eps_ff: ks_operating.eps_ff,
+        f_h2: ks_operating.f_h2,
+        feedback_regime,
+    };
+
+    let run_gizmo_analysis_py = generate_gizmo_analysis_script(&config, &summary);
+    let run_fire_studio_py = generate_fire_studio_script(&config, &summary);
+    let bibtex = gizmo_fire_bibtex();
+
+    Ok(GizmoFireResult {
+        toolkit_id: "gizmo-fire".to_string(),
+        engine_mode: "native_rust".to_string(),
+        config,
+        summary,
+        sfh_timeline,
+        radial_profile,
+        ks_track,
+        run_gizmo_analysis_py,
+        run_fire_studio_py,
+        bibtex,
+    })
+}
+
+// ============================================================================
+// Reproducible Script & BibTeX Exporters
+// ============================================================================
+
+/// Generate a reproducible `gizmo_analysis` Python script (Wetzel et al. 2023)
+/// with strictly sanitized identifiers.
+pub fn generate_gizmo_analysis_script(
+    cfg: &GizmoFireResolvedConfig,
+    summary: &GizmoFireSummary,
+) -> String {
+    let halo = sanitize_identifier(&cfg.halo_id, "m12i_res7100");
+    let preset = sanitize_identifier(&cfg.preset, "m12i_latte_mw");
+    format!(
+        r#"#!/usr/bin/env python3
+"""
+HaloSight Dual-Engine Export: GIZMO / FIRE-2 Analysis (`gizmo_analysis`)
+Preset: {preset} | Halo: {halo} | z = {z:.3}
+Native Rust benchmark: R_vir = {rvir:.1} kpc, eta_M(0.25 R_vir) = {etam:.2}, t_dep = {tdep:.2} Gyr
+Requires: pip install gizmo_analysis utilities
+"""
+
+import numpy as np
+import gizmo_analysis as gizmo
+
+SIMULATION_DIR = "./{halo}"
+REDSHIFT_TARGET = {z:.4}
+SHELL_CENTER_RVIR = 0.25
+SHELL_HALF_WIDTH_RVIR = 0.05
+
+# 1. Load FIRE-2 GIZMO snapshot (gas + star particles)
+part = gizmo.io.Read.read_snapshots(
+    ["gas", "star"],
+    "redshift",
+    REDSHIFT_TARGET,
+    simulation_directory=SIMULATION_DIR,
+    assign_hosts=True,
+    assign_hosts_rotation=True,
+)
+
+# 2. Compute radial outflow loading (eta_M, eta_E, eta_Z) in 0.25 R_vir shell
+r_vir = {rvir:.2}  # kpc (replace with halo catalog R_200m if loaded)
+gas_r = part["gas"].prop("host.distance.total")
+gas_vr = part["gas"].prop("host.velocity.principal.spherical")[:, 0]
+gas_mass = part["gas"]["mass"]  # M_sun
+gas_z = part["gas"].prop("massfraction.metals")
+
+shell_mask = (
+    (gas_r >= (SHELL_CENTER_RVIR - SHELL_HALF_WIDTH_RVIR) * r_vir)
+    & (gas_r <= (SHELL_CENTER_RVIR + SHELL_HALF_WIDTH_RVIR) * r_vir)
+    & (gas_vr > 0.0)
+)
+dr_kpc = 2.0 * SHELL_HALF_WIDTH_RVIR * r_vir
+# Convert km/s / kpc -> yr^-1 (1.0227e-9 yr^-1)
+kms_per_kpc_to_yr_inv = 1.0227e-9
+mdot_out = np.sum(gas_mass[shell_mask] * gas_vr[shell_mask] / dr_kpc) * kms_per_kpc_to_yr_inv
+mdot_z_out = np.sum(gas_mass[shell_mask] * gas_z[shell_mask] * gas_vr[shell_mask] / dr_kpc) * kms_per_kpc_to_yr_inv
+
+# 3. 10 Myr & 100 Myr star formation rates from young star particles
+star_ages_gyr = part["star"].prop("age")
+star_mass = part["star"]["mass"]
+sfr_10myr = np.sum(star_mass[star_ages_gyr <= 0.01]) / 1.0e7
+sfr_100myr = np.sum(star_mass[star_ages_gyr <= 0.10]) / 1.0e8
+
+eta_m = mdot_out / max(sfr_10myr, 1.0e-6)
+eta_z = mdot_z_out / max(0.032 * sfr_10myr, 1.0e-6)
+
+print(f"Halo={halo} z={{REDSHIFT_TARGET:.3f}} SFR_10={{sfr_10myr:.3f}} Msun/yr SFR_100={{sfr_100myr:.3f}} Msun/yr")
+print(f"Mdot_out={{mdot_out:.3f}} Msun/yr | eta_M={{eta_m:.2f}} | eta_Z={{eta_z:.3f}}")
+"#,
+        preset = preset,
+        halo = halo,
+        z = cfg.redshift,
+        rvir = summary.r_vir_kpc,
+        etam = summary.eta_m_025rvir,
+        tdep = summary.t_dep_gyr,
+    )
+}
+
+/// Generate a reproducible `fire_studio` visualization script (Gurvich 2022)
+/// with strictly sanitized identifiers.
+pub fn generate_fire_studio_script(
+    cfg: &GizmoFireResolvedConfig,
+    summary: &GizmoFireSummary,
+) -> String {
+    let halo = sanitize_identifier(&cfg.halo_id, "m12i_res7100");
+    let frame_half_width = (0.35 * summary.r_vir_kpc).clamp(10.0, 150.0);
+    format!(
+        r#"#!/usr/bin/env python3
+"""
+HaloSight Dual-Engine Export: FIRE_studio Multiphase Gas & Star Rendering
+Halo: {halo} | z = {z:.3} | R_vir = {rvir:.1} kpc | CR Feedback: {cr}
+Requires: pip install fire_studio
+"""
+
+import os
+from fire_studio.studios.gas_studio import GasStudio
+from fire_studio.studios.star_studio import StarStudio
+
+SIMULATION_DIR = "./{halo}"
+OUTPUT_DIR = "./fire_studio_outputs_{halo}"
+SNAPNUM = 600 if {z:.3} < 0.05 else 172
+FRAME_HALF_WIDTH_KPC = {fhw:.1}
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# 1. Multiphase CGM gas temperature + radial outflow velocity projection
+gas_studio = GasStudio(
+    snapdir=SIMULATION_DIR,
+    snapnum=SNAPNUM,
+    sim_name="{halo}",
+    datadir=OUTPUT_DIR,
+    frame_half_width=FRAME_HALF_WIDTH_KPC,
+    frame_depth=FRAME_HALF_WIDTH_KPC,
+    quantity_name="Temperature",
+    weight_name="Masses",
+    min_den=-2.0,
+    max_den=1.5,
+    min_quan=4.0,
+    max_quan=6.8,
+)
+gas_studio.render(None)
+
+# 2. Mock-Hubble attenuated stellar light projection
+star_studio = StarStudio(
+    snapdir=SIMULATION_DIR,
+    snapnum=SNAPNUM,
+    sim_name="{halo}",
+    datadir=OUTPUT_DIR,
+    frame_half_width=FRAME_HALF_WIDTH_KPC * 0.4,
+    frame_depth=FRAME_HALF_WIDTH_KPC * 0.4,
+)
+star_studio.render(None)
+print(f"Rendered FIRE_studio frames for {halo} into {{OUTPUT_DIR}}")
+"#,
+        halo = halo,
+        z = cfg.redshift,
+        rvir = summary.r_vir_kpc,
+        cr = if cfg.cr_feedback { "True" } else { "False" },
+        fhw = frame_half_width,
+    )
+}
+
+/// Canonical BibTeX citations for GIZMO, FIRE-2, `gizmo_analysis`, and `fire_studio`.
+pub fn gizmo_fire_bibtex() -> String {
+    r#"@article{Hopkins2015GIZMO,
+  author  = {Hopkins, Philip F.},
+  title   = {A new class of accurate, mesh-free hydrodynamic simulation methods},
+  journal = {MNRAS},
+  year    = {2015},
+  volume  = {450},
+  number  = {1},
+  pages   = {53--110},
+  doi     = {10.1093/mnras/stv195}
+}
+
+@article{Hopkins2018FIRE2,
+  author  = {Hopkins, Philip F. and Wetzel, Andrew and Kere{\v{s}}, Du{\v{s}}an and Faucher-Gigu{\`e}re, Claude-Andr{\'e} and Quataert, Eliot and Boylan-Kolchin, Michael and Murray, Norman and Hayward, Christopher C. and Garrison-Kimmel, Shea and Hummels, Cameron and Feldmann, Robert and Torrey, Paul and Ma, Xiangcheng and Angl{\'e}s-Alc{\'a}zar, Daniel and Su, Kung-Yi and Orr, Matthew and Schmitz, Denise and Escala, Ivanna and Sanderson, Robyn and Grudi{\'c}, Michael Y. and Hafen, Zachary and Kim, Ji-Hoon and Fitts, Alex and Bullock, James S. and Wheeler, Coral and Chan, T. K. and Elbert, Oliver D. and Narayanan, Desika},
+  title   = {FIRE-2 simulations: physics versus numerics in galaxy formation},
+  journal = {MNRAS},
+  year    = {2018},
+  volume  = {480},
+  number  = {1},
+  pages   = {800--863},
+  doi     = {10.1093/mnras/sty1690}
+}
+
+@article{Wetzel2023FIRE2DR1,
+  author  = {Wetzel, Andrew and Hayward, Christopher C. and Sanderson, Robyn E. and Ma, Xiangcheng and Angl{\'e}s-Alc{\'a}zar, Daniel and Feldmann, Robert and Chan, T. K. and El-Badry, Kareem and Wheeler, Coral and Garrison-Kimmel, Shea and Nikakhtar, Farnik and Panithanpaisal, Nondh and Arora, Arpit and Gurvich, Alexander B. and Samuel, Jenna and Sameie, Omid and Pandya, Viraj and Hafen, Zachary and Hummels, Cameron and Loebman, Sarah and Boylan-Kolchin, Michael and Bullock, James S. and Faucher-Gigu{\`e}re, Claude-Andr{\'e} and Kere{\v{s}}, Du{\v{s}}an and Quataert, Eliot and Hopkins, Philip F.},
+  title   = {Public Data Release of the FIRE-2 Cosmological Zoom-in Simulations of Galaxy Formation},
+  journal = {ApJS},
+  year    = {2023},
+  volume  = {265},
+  number  = {2},
+  pages   = {44},
+  doi     = {10.3847/1538-4365/acb99a}
+}
+
+@article{Muratov2015FIREOutflows,
+  author  = {Muratov, Alexander L. and Kere{\v{s}}, Du{\v{s}}an and Faucher-Gigu{\`e}re, Claude-Andr{\'e} and Hopkins, Philip F. and Quataert, Eliot and Murray, Norman},
+  title   = {Gusty, gaseous flows of FIRE: galactic winds in cosmological simulations with explicit stellar feedback},
+  journal = {MNRAS},
+  year    = {2015},
+  volume  = {454},
+  number  = {3},
+  pages   = {2691--2713},
+  doi     = {10.1093/mnras/stv2126}
+}"#
+    .to_string()
+}
+
+// ============================================================================
+// Safe, Cached, Bounded-Timeout Local Bridge Probe (No Host Paths Exposed)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct PyBridgeProbeJson {
+    python_version: Option<String>,
+    gizmo_analysis: Option<String>,
+    fire_studio: Option<String>,
+    h5py: Option<String>,
+}
+
+fn native_only_bridge_status() -> GizmoFireBridgeStatus {
+    GizmoFireBridgeStatus {
+        toolkit_id: "gizmo-fire".to_string(),
+        native_engine: "cgs-core::gizmo_fire_toolkit (Rust)".to_string(),
+        native_available: true,
+        python_available: false,
+        python_version: None,
+        gizmo_analysis_available: false,
+        gizmo_analysis_version: None,
+        fire_studio_available: false,
+        fire_studio_version: None,
+        h5py_available: false,
+        external_bridge_ready: false,
+        install_command: "pip install gizmo_analysis fire_studio h5py".to_string(),
+    }
+}
+
+fn run_bounded_python_probe(timeout: Duration) -> Option<PyBridgeProbeJson> {
+    const PROBE_SCRIPT: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
+def pkg_ver(name):
+    if iu.find_spec(name) is None:
+        return None
+    try:
+        return md.version(name)
+    except Exception:
+        return "installed"
+print(json.dumps({
+    "python_version": platform.python_version(),
+    "gizmo_analysis": pkg_ver("gizmo_analysis"),
+    "fire_studio": pkg_ver("fire_studio"),
+    "h5py": pkg_ver("h5py"),
+}))"#;
+
+    let mut child = Command::new("python3")
+        .args(["-I", "-c", PROBE_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = child.stdout.take()?;
+                let mut buf = Vec::new();
+                stdout.read_to_end(&mut buf).ok()?;
+                return serde_json::from_slice::<PyBridgeProbeJson>(&buf).ok();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Detect local `gizmo_analysis` / `fire_studio` Python availability with a 60 s TTL cache
+/// and strict <= 3 s bounded subprocess timeout. Never exposes `sys.executable` or host paths.
+pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
+    let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_at, ref status)) = *guard {
+            if cached_at.elapsed() < STATUS_CACHE_TTL {
+                return status.clone();
+            }
+        }
+    }
+
+    let status = match run_bounded_python_probe(PROBE_TIMEOUT) {
+        Some(p) => {
+            let py_ver = sanitize_version_string(p.python_version);
+            let gizmo_ver = sanitize_version_string(p.gizmo_analysis);
+            let studio_ver = sanitize_version_string(p.fire_studio);
+            let h5py_avail = p.h5py.is_some();
+            let gizmo_avail = gizmo_ver.is_some();
+            let studio_avail = studio_ver.is_some();
+            GizmoFireBridgeStatus {
+                toolkit_id: "gizmo-fire".to_string(),
+                native_engine: "cgs-core::gizmo_fire_toolkit (Rust)".to_string(),
+                native_available: true,
+                python_available: py_ver.is_some(),
+                python_version: py_ver,
+                gizmo_analysis_available: gizmo_avail,
+                gizmo_analysis_version: gizmo_ver,
+                fire_studio_available: studio_avail,
+                fire_studio_version: studio_ver,
+                h5py_available: h5py_avail,
+                external_bridge_ready: gizmo_avail && studio_avail,
+                install_command: "pip install gizmo_analysis fire_studio h5py".to_string(),
+            }
+        }
+        None => native_only_bridge_status(),
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+// ============================================================================
+// Unit Tests (Physical Invariants, Conservation Laws, Limits, Sanitization)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_factors_obey_energy_and_metal_conservation_and_mass_scaling() {
+        let (eta_m_dwarf, eta_e_dwarf, eta_z_dwarf) =
+            compute_fire2_loading_factors(40.0, 0.0, 0.1, 1.0, false);
+        let (eta_m_mw, eta_e_mw, eta_z_mw) =
+            compute_fire2_loading_factors(220.0, 0.0, 1.0, 1.0, false);
+
+        // Muratov+15 scaling: low-mass dwarfs have much larger mass loading than MW halos
+        assert!(
+            eta_m_dwarf > 5.0 * eta_m_mw,
+            "dwarf eta_M ({eta_m_dwarf}) must greatly exceed MW eta_M ({eta_m_mw})"
+        );
+        // Energy conservation: eta_E strictly bounded in (0, 1]
+        assert!(eta_e_dwarf > 0.0 && eta_e_dwarf <= 1.0);
+        assert!(eta_e_mw > 0.0 && eta_e_mw <= 1.0);
+        // Metal conservation: eta_Z strictly bounded in (0, 1]
+        assert!(eta_z_dwarf > 0.0 && eta_z_dwarf <= 1.0);
+        assert!(eta_z_mw > 0.0 && eta_z_mw <= 1.0);
+    }
+
+    #[test]
+    fn sfh_timeline_conserves_stellar_mass_and_tracks_burstiness() {
+        let req_calm = GizmoFireRequest {
+            preset: Some("m12i_latte_mw".to_string()),
+            burstiness_dex: Some(0.15),
+            sfh_window_gyr: Some(2.0),
+            n_sfh_bins: Some(100),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let req_bursty = GizmoFireRequest {
+            preset: Some("m12f_bursty_z2".to_string()),
+            burstiness_dex: Some(0.75),
+            sfh_window_gyr: Some(2.0),
+            n_sfh_bins: Some(100),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let res_calm = run_gizmo_fire_toolkit(&req_calm).unwrap();
+        let res_bursty = run_gizmo_fire_toolkit(&req_bursty).unwrap();
+
+        // Exact discrete mass conservation: sum(SFR_10 * dt) == stellar_mass_formed_msun
+        let dt_yr = (res_calm.config.sfh_window_gyr / (res_calm.sfh_timeline.len() as f64)) * 1.0e9;
+        let integrated: f64 = res_calm
+            .sfh_timeline
+            .iter()
+            .map(|p| p.sfr_10myr_msun_yr * dt_yr)
+            .sum();
+        let rel_err = (integrated - res_calm.summary.stellar_mass_formed_msun).abs()
+            / res_calm.summary.stellar_mass_formed_msun.max(1.0);
+        assert!(rel_err < 1e-12, "stellar mass conservation failed: rel_err={rel_err}");
+
+        // Bursty preset has strictly higher measured scatter in log10(SFR)
+        assert!(
+            res_bursty.summary.measured_sigma_sfr_dex > res_calm.summary.measured_sigma_sfr_dex
+        );
+    }
+
+    #[test]
+    fn sfr_100myr_exact_time_weighted_overlap_across_fine_and_coarse_grids() {
+        // 1. Coarse grid: sfh_window_gyr = 6.0, n_sfh_bins = 24 => dt_gyr = 250 Myr (> 100 Myr).
+        // The centered 100 Myr window lies strictly inside each 250 Myr bin, so SFR_100 must
+        // equal SFR_10 with zero smearing across neighboring 250 Myr bins.
+        let coarse_req = GizmoFireRequest {
+            preset: Some("m12f_bursty_z2".to_string()),
+            sfh_window_gyr: Some(6.0),
+            n_sfh_bins: Some(24),
+            seed: Some(11),
+            ..Default::default()
+        };
+        let coarse_res = run_gizmo_fire_toolkit(&coarse_req).unwrap();
+        assert_eq!(coarse_res.sfh_timeline.len(), 24);
+        for pt in &coarse_res.sfh_timeline {
+            let rel = (pt.sfr_100myr_msun_yr - pt.sfr_10myr_msun_yr).abs()
+                / pt.sfr_10myr_msun_yr.max(1.0e-12);
+            assert!(
+                rel < 1e-12,
+                "coarse 250 Myr bin must not smear across neighbors: sfr10={} sfr100={}",
+                pt.sfr_10myr_msun_yr,
+                pt.sfr_100myr_msun_yr
+            );
+            assert!((pt.burst_ratio - 1.0).abs() < 1e-12);
+        }
+
+        // 2. Intermediate grid: dt = 80 Myr => 100 Myr centered window overlaps
+        //    10 Myr of bin (i-1), 80 Myr of bin i, and 10 Myr of bin (i+1).
+        let synthetic_mid = [10.0, 50.0, 20.0, 5.0];
+        let sfr_mid = compute_sfr_100myr_overlap(&synthetic_mid, 1, 0.08, 0.32);
+        let expected_mid = (10.0 * 0.01 + 50.0 * 0.08 + 20.0 * 0.01) / 0.10;
+        assert!(
+            (sfr_mid - expected_mid).abs() < 1e-12,
+            "expected {expected_mid}, got {sfr_mid}"
+        );
+
+        // 3. Fine grid: dt = 25 Myr => centered 100 Myr window around bin 2 (center 62.5 Myr)
+        //    spans [12.5, 112.5] Myr: 12.5 Myr of bin 0, 25 Myr each of bins 1..=3, 12.5 Myr of bin 4.
+        let synthetic_fine = [2.0, 4.0, 10.0, 6.0, 8.0, 100.0];
+        let sfr_fine = compute_sfr_100myr_overlap(&synthetic_fine, 2, 0.025, 0.15);
+        let expected_fine =
+            (2.0 * 0.0125 + 4.0 * 0.025 + 10.0 * 0.025 + 6.0 * 0.025 + 8.0 * 0.0125) / 0.10;
+        assert!(
+            (sfr_fine - expected_fine).abs() < 1e-12,
+            "expected {expected_fine}, got {sfr_fine}"
+        );
+
+        // 4. Boundary bin 0 (center 12.5 Myr): window clamped to [0, 62.5] Myr
+        //    => 25 Myr of bin 0, 25 Myr of bin 1, 12.5 Myr of bin 2.
+        let sfr_edge = compute_sfr_100myr_overlap(&synthetic_fine, 0, 0.025, 0.15);
+        let expected_edge = (2.0 * 0.025 + 4.0 * 0.025 + 10.0 * 0.0125) / 0.0625;
+        assert!(
+            (sfr_edge - expected_edge).abs() < 1e-12,
+            "expected {expected_edge}, got {sfr_edge}"
+        );
+    }
+
+    #[test]
+    fn multiphase_radial_profiles_have_ordered_velocities_and_monotonic_covering_fractions() {
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            preset: Some("m11q_dwarf_starburst".to_string()),
+            n_radial_bins: Some(32),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(res.radial_profile.len(), 32);
+        for p in &res.radial_profile {
+            assert!(p.v_out_hot_kms >= p.v_out_warm_kms);
+            assert!(p.v_out_warm_kms >= p.v_out_cool_kms);
+            assert!(p.f_cov_hi >= 0.0 && p.f_cov_hi <= 1.0);
+            assert!(p.f_cov_mgii >= 0.0 && p.f_cov_mgii <= p.f_cov_hi + 1e-12);
+            assert!(p.f_cov_civ >= 0.0 && p.f_cov_civ <= 1.0);
+            assert!(p.f_cov_ovi >= 0.0 && p.f_cov_ovi <= 1.0);
+        }
+        // Covering fractions decrease monotonically from inner CGM to outer CGM
+        for w in res.radial_profile.windows(2) {
+            assert!(w[0].f_cov_hi >= w[1].f_cov_hi);
+            assert!(w[0].f_cov_ovi >= w[1].f_cov_ovi);
+        }
+    }
+
+    #[test]
+    fn ks_depletion_time_exact_unit_conversion_and_high_density_limit() {
+        let low = evaluate_ks_point(5.0, 0.25, 0.5, 1.0);
+        let high = evaluate_ks_point(500.0, 0.25, 0.5, 1.0);
+
+        // Exact unit identity: t_dep [Gyr] == 1e-3 * Sigma_gas / Sigma_SFR
+        let expected_low = 1.0e-3 * low.sigma_gas_msun_pc2 / low.sigma_sfr_fire_msun_yr_kpc2;
+        assert!((low.t_dep_gyr - expected_low).abs() / expected_low < 1e-10);
+        // Starbursts at high Sigma_gas have shorter depletion times and higher molecular fractions
+        assert!(high.t_dep_gyr < low.t_dep_gyr);
+        assert!(high.f_h2 > low.f_h2);
+        assert!(high.eps_ff > 0.0 && high.eps_ff <= 0.5);
+    }
+
+    #[test]
+    fn rejects_nan_and_infinity_inputs_and_unknown_presets() {
+        let nan_req = GizmoFireRequest {
+            log_mvir_msun: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(run_gizmo_fire_toolkit(&nan_req).is_err());
+
+        let inf_req = GizmoFireRequest {
+            sigma_gas_msun_pc2: Some(f64::INFINITY),
+            ..Default::default()
+        };
+        assert!(run_gizmo_fire_toolkit(&inf_req).is_err());
+
+        let bad_preset = GizmoFireRequest {
+            preset: Some("nonexistent_halo".to_string()),
+            ..Default::default()
+        };
+        assert!(run_gizmo_fire_toolkit(&bad_preset).is_err());
+    }
+
+    #[test]
+    fn script_exporters_sanitize_identifiers_against_injection() {
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            halo_id: Some("m12i\"; import os; os.system('id') #".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(res
+            .config
+            .halo_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert!(!res.run_gizmo_analysis_py.contains("os.system"));
+        assert!(!res.run_fire_studio_py.contains("os.system"));
+        assert!(res.run_gizmo_analysis_py.contains("gizmo.io.Read.read_snapshots"));
+        assert!(res.run_fire_studio_py.contains("GasStudio("));
+        assert!(res.bibtex.contains("Hopkins2015GIZMO"));
+        assert!(res.bibtex.contains("Wetzel2023FIRE2DR1"));
+    }
+
+    #[test]
+    fn bridge_status_never_exposes_filesystem_paths() {
+        let status = detect_gizmo_fire_bridge();
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(status.native_available);
+        assert!(!json.contains("python_executable"));
+        assert!(!json.contains("/usr/"));
+        assert!(!json.contains("/bin/"));
+        assert!(!json.contains("/home/"));
+    }
+}

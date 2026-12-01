@@ -1,11 +1,11 @@
-# `cgs-client` — Zero-Dependency Python SDK for Cosmic Gas Studio
+# `cgs-client` — Zero-Dependency Python SDK for HaloSight
 
-A lightweight, stdlib-first Python SDK for driving a local or HPC **Cosmic Gas Studio (`cgs-server`)** instance from Jupyter notebooks, analysis scripts, and automated pipelines.
+A lightweight, stdlib-first Python SDK for driving a local or HPC **HaloSight (`cgs-server`)** instance from Jupyter notebooks, analysis scripts, and automated pipelines.
 
 ## Features
 - **Zero hard dependencies:** REST client over `urllib.request` and RFC 6455 `/ws/live` JSON-RPC 2.0 over stdlib `socket`/`ssl`.
-- **Optional NumPy integration:** Push arbitrary 3D NumPy arrays directly into CGS (`push_numpy_volume`) and retrieve live 2D projection frames as `numpy.ndarray` (`get_frame`).
-- **`yt` / `Trident` LightRay import:** Send any `.h5` LightRay straight into CGS's 16-ion exact Voigt synthesizer (`load_trident_lightray`).
+- **Optional NumPy integration:** Push arbitrary 3D NumPy arrays directly into HaloSight (`push_numpy_volume`) and retrieve live 2D projection frames as `numpy.ndarray` (`get_frame`).
+- **`yt` / `Trident` LightRay import:** Send any `.h5` LightRay straight into HaloSight's 16-ion exact Voigt synthesizer (`load_trident_lightray`).
 - **3D FITS IFU Moment Maps & Spaxels:** Load MUSE / KCWI / iMaNGA / ALMA / VLA FITS datacubes and query Moment-0/1/2 maps and 1D spaxel spectra (`load_ifu`, `ifu_moments`, `ifu_spaxel`).
 
 ## Quickstart
@@ -13,7 +13,7 @@ A lightweight, stdlib-first Python SDK for driving a local or HPC **Cosmic Gas S
 ```python
 from cgs_client import CgsClient
 
-with CgsClient("http://127.0.0.1:8795") as cgs:
+with CgsClient("http://127.0.0.1:8790") as cgs:
     print(cgs.health())
     ray = cgs.cast_ray(
         object_id="cgm-488530",

@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """
-Generate bespoke, museum-grade Cosmic Gas Studio app logo & native OS icons.
+Generate HaloSight native OS app icons (PNG, ICO, ICNS) for Tauri v2.
 
-Supersampled at 2048x2048 using numpy + Pillow and downsampled with LANCZOS
-for razor-sharp anti-aliased edges across all Tauri v2 icon targets:
+By default, derives all icon targets from the existing HaloSight Solar Sapphire
+master artwork (preferring `ui/public/halosight-logo-solar-sapphire.png`,
+`src-tauri/icons/icon.png`, or `ui/public/brand/halosight-solar-sapphire.png`)
+so running `make icons` never clobbers the HaloSight branding with legacy
+procedural artwork. Pass `--legacy-procedural` to force the legacy fallback
+renderer.
+
+Targets generated under `src-tauri/icons/`:
   - src-tauri/icons/icon.png        (1024x1024 RGBA)
   - src-tauri/icons/32x32.png       (32x32 RGBA)
   - src-tauri/icons/128x128.png     (128x128 RGBA)
@@ -14,6 +20,7 @@ for razor-sharp anti-aliased edges across all Tauri v2 icon targets:
 
 from __future__ import annotations
 
+import argparse
 import io
 import math
 import struct
@@ -24,6 +31,11 @@ from PIL import Image, ImageFilter
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICONS_DIR = REPO_ROOT / "src-tauri" / "icons"
+HALOSIGHT_SOURCE_CANDIDATES = (
+    REPO_ROOT / "ui" / "public" / "halosight-logo-solar-sapphire.png",
+    ICONS_DIR / "icon.png",
+    REPO_ROOT / "ui" / "public" / "brand" / "halosight-solar-sapphire.png",
+)
 
 SUPERSAMPLE = 2048
 
@@ -255,10 +267,50 @@ def verify_icns(path: Path) -> list[tuple[str, int]]:
     return found
 
 
+def resolve_master_icon(source: Path | None, legacy_procedural: bool) -> Image.Image:
+    """Load the existing HaloSight Solar Sapphire master artwork unless legacy rendering is requested."""
+    if legacy_procedural:
+        print(f"Rendering {SUPERSAMPLE}x{SUPERSAMPLE} legacy procedural master icon...")
+        return render_master_icon(SUPERSAMPLE)
+
+    candidates = [source] if source is not None else list(HALOSIGHT_SOURCE_CANDIDATES)
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            with Image.open(candidate) as img:
+                master = img.convert("RGBA").copy()
+            rel = candidate.relative_to(REPO_ROOT) if candidate.is_relative_to(REPO_ROOT) else candidate
+            print(f"Deriving HaloSight icons from existing artwork: {rel} ({master.size[0]}x{master.size[1]} RGBA)")
+            return master
+
+    if source is not None:
+        raise FileNotFoundError(f"Requested icon source not found: {source}")
+
+    print(
+        "Warning: No HaloSight Solar Sapphire source artwork found; "
+        f"falling back to {SUPERSAMPLE}x{SUPERSAMPLE} procedural renderer..."
+    )
+    return render_master_icon(SUPERSAMPLE)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Generate HaloSight Tauri v2 native OS icons from existing HaloSight artwork."
+    )
+    parser.add_argument(
+        "--source",
+        type=Path,
+        default=None,
+        help="Explicit RGBA/PNG source image path to derive icons from.",
+    )
+    parser.add_argument(
+        "--legacy-procedural",
+        action="store_true",
+        help="Force legacy procedural artwork renderer instead of existing HaloSight artwork.",
+    )
+    args = parser.parse_args()
+
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"Rendering {SUPERSAMPLE}x{SUPERSAMPLE} supersampled master icon...")
-    master = render_master_icon(SUPERSAMPLE)
+    master = resolve_master_icon(args.source, args.legacy_procedural)
 
     # 1. PNG targets
     png_targets = [

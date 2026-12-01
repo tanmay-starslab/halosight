@@ -17,10 +17,11 @@ use axum::{
 };
 use cgs_core::cosmo_evolution::{
     analyze_cosmo_evolution, format_cosmo_evo_apj_latex, format_cosmo_evo_bibtex,
-    format_cosmo_evo_csv, get_cosmo_evo_benchmarks, scan_snapshot_sequence, CosmoEvoPreset,
-    CosmoEvoRequest,
+    format_cosmo_evo_csv, get_cosmo_evo_benchmarks, scan_snapshot_sequence_under_roots,
+    CosmoEvoPreset, CosmoEvoRequest,
 };
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CosmoEvoApiRequest {
@@ -123,10 +124,29 @@ pub async fn cosmo_evo_benchmarks_handler() -> Response {
     }
 }
 
+fn allowed_snapshot_scan_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    roots.push(std::env::temp_dir());
+    for var in ["CGS_DATA_DIR", "HALOSIGHT_DATA_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    roots
+}
+
 /// `POST /api/cosmo-evo/scan-dir`
 pub async fn cosmo_evo_scan_dir_handler(Json(req): Json<CosmoEvoScanDirRequest>) -> Response {
     let dir = req.directory;
-    let res = tokio::task::spawn_blocking(move || scan_snapshot_sequence(&dir)).await;
+    let roots = allowed_snapshot_scan_roots();
+    let res =
+        tokio::task::spawn_blocking(move || scan_snapshot_sequence_under_roots(&dir, &roots)).await;
     match res {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(msg)) => (
