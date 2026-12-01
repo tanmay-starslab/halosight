@@ -992,11 +992,13 @@ export class ArchiveCollectorModal {
   private async bootstrapData(): Promise<void> {
     if (this.activeTab === 'spectra' && this.obsTargets.length === 0) {
       await this.refreshObsCatalog();
+      if (!this.openState) return;
     }
     if (this.providers.length === 0) {
       await this.refreshProviders();
+      if (!this.openState) return;
     }
-    if (!this.activeTable && this.activeTab !== 'spectra') {
+    if (!this.activeTable && this.activeTab !== 'spectra' && this.openState) {
       // Auto-load initial COS-Halos sample via offline mirror for immediate zero-wait inspection
       await this.runConeSearch({ forceOfflineOnInitial: true });
     }
@@ -1965,7 +1967,6 @@ export class ArchiveCollectorModal {
     this.bodyEl.querySelector<HTMLButtonElement>('[data-action="go-crossmatch"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.setTab('crossmatch');
-      void this.runCrossmatch();
     });
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-action="send-catalog"]').forEach((btn) => {
       btn.addEventListener('click', () => {
