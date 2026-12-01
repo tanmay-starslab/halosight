@@ -905,7 +905,7 @@ fn map_sim_code_label(label: &str) -> SimCodeKind {
 
 fn inspect_simulation_blocking(
     raw_path: &str,
-    cache_root: &Path,
+    cache_root: &std::path::Path,
 ) -> Result<SimulationInspectResponse, String> {
     let t0 = Instant::now();
     let trimmed = raw_path.trim();
