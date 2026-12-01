@@ -214,10 +214,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'athena',
+    name: 'Athena++ / PLUTO',
+    domain: 'dynamics',
+    domainLabel: 'Grid MHD Simulations',
+    summary: 'Conservative 1D/2D finite-volume HLL and HLLD MHD shock, blast, and shear-layer studio.',
+    citation: 'Stone et al. (2020), ApJS, 249, 4; Mignone et al. (2007), ApJS, 170, 228',
+    bibtex: `@article{Stone2020AthenaPP,
+  author  = {Stone, James M. and Tomida, Kengo and White, Christopher J. and Felker, Kyle G.},
+  title   = {The Athena++ Adaptive Mesh Refinement Framework: Design and Magnetohydrodynamic Solvers},
+  journal = {ApJS},
+  year    = {2020},
+  volume  = {249},
+  number  = {1},
+  pages   = {4},
+  doi     = {10.3847/1538-4365/ab929b}
+}`,
+    nativeEngineLabel: 'Instant Rust FV-MHD Solver',
+    externalCodeName: 'Athena++ / PLUTO',
+    installCmd: 'git clone https://github.com/PrincetonUniversity/athena.git',
+    canonicalDeckFilename: 'athinput.mhd',
+    supportsPopout: true,
+    deepLinkLabId: 'athena',
+    keywords: ['athena', 'athena++', 'pluto', 'mhd', 'hlld', 'hll', 'sod', 'brio-wu', 'sedov', 'kelvin-helmholtz'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +259,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'athena-toolkit': 'athena',
+  'athena-pluto': 'athena',
+  pluto: 'athena',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +475,24 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'athena':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | Reference: Stone+20, Mignone+07`,
+        `<job>`,
+        `problem_id = ${targetStem}`,
+        `<time>`,
+        `cfl_number = 0.400`,
+        `tlim       = 0.1000`,
+        `integrator = vl2`,
+        `<mesh>`,
+        `nx1        = 200`,
+        `x1min      = 0.000`,
+        `x1max      = 1.000`,
+        `<hydro>`,
+        `gamma      = 2.00000`,
       ].join('\n');
 
     default:

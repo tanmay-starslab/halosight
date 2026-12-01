@@ -2,6 +2,7 @@
 
 pub mod agn_smbh_api;
 pub mod ai_workspace;
+pub mod athena_toolkit_api;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
@@ -1043,6 +1044,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/ppxf/status",
             get(ppxf_toolkit_status_handler),
+        )
+        // Athena++ / PLUTO Grid MHD Simulation Studio (Stone+20, Mignone+07)
+        .route(
+            "/api/toolkits/athena/run",
+            post(athena_toolkit_api::athena_run_handler),
+        )
+        .route(
+            "/api/toolkits/athena/status",
+            get(athena_toolkit_api::athena_status_handler),
         )
         // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
         .route("/api/toolkits/prospector/run", post(prospector_run_handler))

@@ -25,6 +25,7 @@
 pub mod absorbers;
 pub mod adaptive_svo;
 pub mod agn_smbh;
+pub mod athena_toolkit;
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod blazar_neutrino;
@@ -691,6 +692,13 @@ pub use reionization::{
     ReionizationHistoryPoint, ReionizationPreset, ReionizationPresetSpec, ReionizationRequest,
     ReionizationResult, UvlfCurvePoint, UvlfModelKind, UvlfObsPoint, UvlfRedshiftSlice,
     XhiObsConstraint, PLANCK18_TAU_E, PLANCK18_TAU_E_ERR,
+};
+pub use athena_toolkit::{
+    detect_athena_pluto_bridge, generate_athinput, generate_pluto_ini, run_athena_studio,
+    sanitize_identifier as sanitize_athena_identifier, validate_and_clamp_request,
+    AthenaPlutoBridgeStatus, AthenaProblemPreset, AthenaRunRequest, AthenaRunResponse,
+    ConservationDiagnostics, Grid2DSnapshot, Profile1DSample, RiemannSolverKind, SlopeLimiterKind,
+    ATHENA_PLUTO_BIBTEX,
 };
 pub use prospector_toolkit::{
     compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
