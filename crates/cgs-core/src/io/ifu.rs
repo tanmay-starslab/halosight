@@ -414,12 +414,14 @@ impl IfuCube {
                             }
                             if val >= pix_thresh {
                                 sum_all[k] += val;
-                                let w_new = sum_w[k] + val;
-                                let delta = v_ch - mean_v[k];
-                                mean_v[k] += (val / w_new) * delta;
-                                let delta2 = v_ch - mean_v[k];
-                                m2_v[k] += val * delta * delta2;
-                                sum_w[k] = w_new;
+                                if val > 0.0 {
+                                    let w_new = sum_w[k] + val;
+                                    let delta = v_ch - mean_v[k];
+                                    mean_v[k] += (val / w_new) * delta;
+                                    let delta2 = v_ch - mean_v[k];
+                                    m2_v[k] += val * delta * delta2;
+                                    sum_w[k] = w_new;
+                                }
                             }
                         }
                     }
@@ -637,12 +639,14 @@ impl IfuCube {
                             }
                             if val >= pix_thresh {
                                 sum_all[k] += val;
-                                let w_new = sum_w[k] + val;
-                                let delta = v_ch - mean_v[k];
-                                mean_v[k] += (val / w_new) * delta;
-                                let delta2 = v_ch - mean_v[k];
-                                m2_v[k] += val * delta * delta2;
-                                sum_w[k] = w_new;
+                                if val > 0.0 {
+                                    let w_new = sum_w[k] + val;
+                                    let delta = v_ch - mean_v[k];
+                                    mean_v[k] += (val / w_new) * delta;
+                                    let delta2 = v_ch - mean_v[k];
+                                    m2_v[k] += val * delta * delta2;
+                                    sum_w[k] = w_new;
+                                }
                             }
                         }
                     }
@@ -1601,5 +1605,50 @@ mod tests {
             assert_eq!((mm.m2_min, mm.m2_max), finite_minmax_opt(&mm.m2));
             assert_eq!((mm.slice_min, mm.slice_max), finite_minmax_opt(&mm.channel_slice));
         }
+    }
+
+    #[test]
+    fn test_moments_zero_rms_with_leading_zero_channels_no_nan_poison() {
+        let (nx, ny, nz) = (2usize, 2usize, 8usize);
+        let stride_z = nx * ny;
+        let mut data = vec![0.0_f32; stride_z * nz];
+        // Leading channels are 0.0, followed by positive emission in channels 4..=6
+        for xy in 0..stride_z {
+            data[4 * stride_z + xy] = 2.0;
+            data[5 * stride_z + xy] = 4.0;
+            data[6 * stride_z + xy] = 2.0;
+        }
+        let cube = FitsCube3D {
+            data,
+            nx,
+            ny,
+            nz,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "VOPT".into()],
+            cunit: ["deg".into(), "deg".into(), "km/s".into()],
+            crval: [0.0, 0.0, 100.0],
+            cdelt: [-0.001, 0.001, 10.0],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy".into(),
+            object: "ZeroRmsCube".into(),
+            telescope: "UNIT".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            vmin: 0.0,
+            vmax: 4.0,
+            finite_count: stride_z * nz,
+        };
+        let mut ifu = IfuCube::from_fits_cube(cube, "ZeroRms".into(), "test".into());
+        ifu.rms_noise = 0.0; // forces pix_thresh == 0.0 with clip > 0.0
+
+        let (m0, m1, m2) = ifu.compute_moments_raw(0, nz - 1, 2.5);
+        let mm = ifu.compute_moments(0, nz - 1, 2.5, Some(5));
+        for xy in 0..stride_z {
+            assert!(m0[xy].is_finite() && (m0[xy] - 80.0).abs() < 1e-12);
+            assert!(m1[xy].is_finite() && (m1[xy] - 150.0).abs() < 1e-12);
+            assert!(m2[xy].is_finite() && (m2[xy] - 50.0_f64.sqrt()).abs() < 1e-12);
+            assert!(mm.m1[xy].is_some());
+            assert!(mm.m2[xy].is_some());
+        }
+        assert_eq!(mm.valid_spaxels, stride_z);
     }
 }

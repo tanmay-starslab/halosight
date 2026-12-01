@@ -1696,7 +1696,11 @@ fn inspect_batch_payload(
                 pos = data_end_padded;
 
                 csv_bytes += total_utf8 + num_rows.saturating_mul(2);
-                for r in 0..take_rows {
+                // Validate every row's UTF-8 offset monotonicity, bounds, and UTF-8 validity
+                // (matching `decode_batch_payload`) while only allocating JSON preview values
+                // for the first `take_rows` rows.
+                let whole_valid_utf8 = std::str::from_utf8(data_slice).is_ok();
+                for r in 0..num_rows {
                     let start = u32::from_le_bytes(off_raw[r * 4..r * 4 + 4].try_into().unwrap()) as usize;
                     let end = u32::from_le_bytes(
                         off_raw[(r + 1) * 4..(r + 1) * 4 + 4].try_into().unwrap(),
@@ -1707,10 +1711,31 @@ fn inspect_batch_payload(
                             field.name
                         )));
                     }
-                    let s = std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
-                        ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
-                    })?;
-                    sample_rows[base_idx + r].insert(field.name.clone(), serde_json::json!(s));
+                    let validated_str = if whole_valid_utf8 {
+                        if (start < total_utf8 && (data_slice[start] & 0xC0) == 0x80)
+                            || (end < total_utf8 && (data_slice[end] & 0xC0) == 0x80)
+                        {
+                            return Err(ColumnarIpcError::InvalidUtf8(format!(
+                                "column '{}': offset splits UTF-8 codepoint",
+                                field.name
+                            )));
+                        }
+                        if r < take_rows {
+                            Some(std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
+                                ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
+                            })?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let s = std::str::from_utf8(&data_slice[start..end]).map_err(|e| {
+                            ColumnarIpcError::InvalidUtf8(format!("column '{}': {e}", field.name))
+                        })?;
+                        if r < take_rows { Some(s) } else { None }
+                    };
+                    if let Some(s) = validated_str {
+                        sample_rows[base_idx + r].insert(field.name.clone(), serde_json::json!(s));
+                    }
                 }
             }
         }
@@ -2103,5 +2128,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_inspect_columnar_bytes_rejects_corrupt_utf8_beyond_preview_limit() {
+        let schema = ColumnarSchema {
+            fields: vec![ColumnarField {
+                name: "label".into(),
+                dtype: ColumnarDtype::Utf8,
+                unit: None,
+                nullable: false,
+            }],
+            metadata: BTreeMap::new(),
+        };
+        let batch = ColumnarBatch::new(vec![ColumnarArray::utf8_from_iter(
+            (0..8).map(|i| format!("row_{i:02}")),
+        )])
+        .unwrap();
+        let table = ColumnarTable {
+            schema,
+            batches: vec![batch],
+        };
+        let valid_bytes = encode_columnar_stream(&table).expect("encode");
+
+        // Locate the final offset (row 8 = 48u32) and corrupt it to exceed total_utf8 (48 -> 999)
+        // Row 7 is beyond sample_limit = 2.
+        let mut bad_offset_bytes = valid_bytes.clone();
+        let needle = 48u32.to_le_bytes();
+        let pos = bad_offset_bytes
+            .windows(4)
+            .rposition(|w| w == needle)
+            .expect("find final utf8 offset");
+        bad_offset_bytes[pos..pos + 4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(
+            decode_columnar_stream(&bad_offset_bytes).is_err(),
+            "decode must reject out-of-bounds trailing utf8 offset"
+        );
+        assert!(
+            inspect_columnar_bytes(&bad_offset_bytes, 2).is_err(),
+            "inspect must also reject out-of-bounds trailing utf8 offset beyond preview limit"
+        );
+
+        // Corrupt a UTF-8 byte in the last row ("row_07") beyond preview limit = 2
+        let mut bad_utf8_bytes = valid_bytes;
+        let row7_pos = bad_utf8_bytes
+            .windows(6)
+            .rposition(|w| w == b"row_07")
+            .expect("find row_07");
+        bad_utf8_bytes[row7_pos] = 0xFF;
+        assert!(
+            decode_columnar_stream(&bad_utf8_bytes).is_err(),
+            "decode must reject invalid trailing utf8 bytes"
+        );
+        assert!(
+            inspect_columnar_bytes(&bad_utf8_bytes, 2).is_err(),
+            "inspect must also reject invalid trailing utf8 bytes beyond preview limit"
+        );
     }
 }
