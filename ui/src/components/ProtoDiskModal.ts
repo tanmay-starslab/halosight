@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { safeExp, safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1070,39 +1071,39 @@ export class ProtoDiskModal {
     this.kpiStripEl.innerHTML = `
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">H<sub>2</sub>O / CO Snowlines</span>
-        <span class="pdisk-kpi-val mono">${h2o ? h2o.radius_au.toFixed(1) : '--'} / ${co ? co.radius_au.toFixed(0) : '--'} AU</span>
-        <span class="pdisk-kpi-sub">${formatMathHtml('$T_{\\rm 1AU}$')} = ${d.t_1au_k.toFixed(0)} K</span>
+        <span class="pdisk-kpi-val mono">${h2o ? safeFixed(h2o.radius_au, 1) : '—'} / ${co ? safeFixed(co.radius_au, 0) : '—'} AU</span>
+        <span class="pdisk-kpi-sub">${formatMathHtml('$T_{\\rm 1AU}$')} = ${safeFixed(d.t_1au_k, 0)} K</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Kanagawa+15 $\\Sigma_{\\rm gap}/\\Sigma_0$')}</span>
-        <span class="pdisk-kpi-val mono">${g0 ? g0.gap_depth_ratio.toFixed(3) : '--'}</span>
-        <span class="pdisk-kpi-sub">${g0 ? formatMathHtml(`$K$ = ${g0.kanagawa_k.toFixed(0)} | $r_p$ = ${g0.radius_au.toFixed(0)} AU`) : '--'}</span>
+        <span class="pdisk-kpi-val mono">${g0 ? safeFixed(g0.gap_depth_ratio, 3) : '—'}</span>
+        <span class="pdisk-kpi-sub">${g0 ? formatMathHtml(`$K$ = ${safeFixed(g0.kanagawa_k, 0)} | $r_p$ = ${safeFixed(g0.radius_au, 0)} AU`) : '—'}</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Pinte+18 CO Kink $\\delta v_{\\rm kink}$')}</span>
-        <span class="pdisk-kpi-val mono">${d.max_kink_dv_kms.toFixed(3)} km/s</span>
+        <span class="pdisk-kpi-val mono">${safeFixed(d.max_kink_dv_kms, 3)} km/s</span>
         <span class="pdisk-kpi-sub">${d.co_line_label.replace('12CO', '<sup>12</sup>CO')}</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Toomre Stability $Q_{\\rm min}$')}</span>
-        <span class="pdisk-kpi-val mono">${d.q_toomre_min.toFixed(2)}</span>
-        <span class="pdisk-kpi-sub">${qStatus} at ${d.q_toomre_min_r_au.toFixed(0)} AU</span>
+        <span class="pdisk-kpi-val mono">${safeFixed(d.q_toomre_min, 2)}</span>
+        <span class="pdisk-kpi-sub">${qStatus} at ${safeFixed(d.q_toomre_min_r_au, 0)} AU</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('ALMA Continuum Flux $F_\\nu$')}</span>
-        <span class="pdisk-kpi-val mono">${d.total_flux_mjy.toFixed(0)} mJy</span>
-        <span class="pdisk-kpi-sub">Peak ${d.peak_intensity_mjy_beam.toFixed(1)} mJy/bm | ${d.peak_tb_k.toFixed(0)} K</span>
+        <span class="pdisk-kpi-val mono">${safeFixed(d.total_flux_mjy, 0)} mJy</span>
+        <span class="pdisk-kpi-sub">Peak ${safeFixed(d.peak_intensity_mjy_beam, 1)} mJy/bm | ${safeFixed(d.peak_tb_k, 0)} K</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Ring Trap $\\mathrm{St}(1\\,\\mathrm{mm})$')}</span>
-        <span class="pdisk-kpi-val mono">${g0 ? g0.st_1mm_at_ring.toExponential(1) : '--'}</span>
-        <span class="pdisk-kpi-sub">Beam ${d.beam_fwhm_arcsec.toFixed(3)}" (${d.beam_fwhm_au.toFixed(1)} AU)</span>
+        <span class="pdisk-kpi-val mono">${g0 ? safeExp(g0.st_1mm_at_ring, 1) : '—'}</span>
+        <span class="pdisk-kpi-sub">Beam ${safeFixed(d.beam_fwhm_arcsec, 3)}" (${safeFixed(d.beam_fwhm_au, 1)} AU)</span>
       </div>
     `;
 
     const contBadge = this.el.querySelector('[data-slot="cont-badge"]');
     if (contBadge) {
-      contBadge.textContent = `${d.wavelength_mm.toFixed(2)} mm | FWHM ${d.beam_fwhm_arcsec.toFixed(3)}" (${d.beam_fwhm_au.toFixed(1)} AU)`;
+      contBadge.textContent = `${safeFixed(d.wavelength_mm, 2)} mm | FWHM ${safeFixed(d.beam_fwhm_arcsec, 3)}" (${safeFixed(d.beam_fwhm_au, 1)} AU)`;
     }
     const mom1Badge = this.el.querySelector('[data-slot="mom1-badge"]');
     if (mom1Badge) {

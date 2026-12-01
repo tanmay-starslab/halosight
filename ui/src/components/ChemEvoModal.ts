@@ -431,7 +431,7 @@ export class ChemEvoModal {
               data-ce-tab="alpha_fe"
               data-tip-title="[alpha/Fe] vs [Fe/H] Knee &amp; APOGEE DR17"
               data-tip="Track core-collapse alpha plateau to SN Ia iron enrichment knee overlaid on APOGEE DR17 high- and low-alpha sequences."
-              data-tip-physics="CCSN prompt O, Mg, Si  |  Maoz &amp; Mannucci (2012) t^-1.1 SN Ia DTD"
+              data-tip-physics="CCSN prompt O, Mg, Si  |  Maoz &amp; Mannucci (2012) t⁻¹˙¹ SN Ia DTD"
             >${formatMathHtml('$[\\alpha/\\mathrm{Fe}]$ & APOGEE')}</button>
             <button
               type="button"
@@ -469,8 +469,8 @@ export class ChemEvoModal {
             <label
               class="ce-slider-ctrl"
               data-tip-title="Star-Formation Efficiency"
-              data-tip="Gas-to-star conversion rate SFE = SFR / M_gas in Gyr^-1. Higher SFE shifts the SN Ia knee to higher [Fe/H]."
-              data-tip-physics="SFR(t) = epsilon_SF * M_gas(t)"
+              data-tip="Gas-to-star conversion rate SFE = SFR / M(gas) in Gyr⁻¹. Higher SFE shifts the SN Ia knee to higher [Fe/H]."
+              data-tip-physics="SFR(t) = ε(SF) × M(gas)(t)"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\epsilon_{\\rm SF}$')}</span>
               <input type="range" class="ce-slider" data-slot="ce-sfe-slider" min="0.05" max="4.0" step="0.05" value="0.42" />
@@ -491,8 +491,8 @@ export class ChemEvoModal {
             <label
               class="ce-slider-ctrl"
               data-tip-title="SN Ia Delay Time"
-              data-tip="Minimum delay time tau_Ia [Myr] for Maoz &amp; Mannucci (2012) t^-1.1 SN Ia iron enrichment onset."
-              data-tip-physics="DTD_Ia(dt) proportional to dt^-1.1 for dt >= tau_Ia"
+              data-tip="Minimum delay time τ(Ia) [Myr] for Maoz &amp; Mannucci (2012) t⁻¹˙¹ SN Ia iron enrichment onset."
+              data-tip-physics="DTD(Ia)(Δt) ∝ Δt⁻¹˙¹ for Δt ≥ τ(Ia)"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\tau_{\\rm Ia}$')}</span>
               <input type="range" class="ce-slider" data-slot="ce-tau-slider" min="30" max="250" step="5" value="80" />
@@ -974,7 +974,7 @@ export class ChemEvoModal {
         lbl: 'Missing / Ejected Metals',
         val: fmtPct(b.missing_metals_fraction),
         sub: `Outside disk: ${fmtPct(b.outside_galaxy_fraction)}`,
-        tip: 'Metals expelled past R_200c into the IGM compared against the Peeples+14 missing-metals budget.',
+        tip: 'Metals expelled past R₂₀₀c into the IGM compared against the Peeples+14 missing-metals budget.',
       },
       {
         lbl: '5-Reservoir Conservation',
@@ -1783,7 +1783,7 @@ export class ChemEvoModal {
       ctx.lineTo(padL + pw, gy);
       ctx.stroke();
       ctx.textAlign = 'right';
-      ctx.fillText(`10^${lp}`, padL - 8, gy + 4);
+      drawMathText(ctx, `10^{${lp}}`, padL - 8, gy + 4, { align: 'right', size: 10, color: pal.textMuted, family: 'ui-monospace, SFMono-Regular, Menlo, monospace' });
     }
 
     ctx.save();
@@ -1869,7 +1869,7 @@ export class ChemEvoModal {
       ctx,
       isCum
         ? 'Cumulative Mass Produced [M_⊙]'
-        : 'Enrichment Rate [M_⊙ Gyr^-1]',
+        : 'Enrichment Rate [M_⊙ Gyr^{-1}]',
       0,
       0,
       { align: 'center', color: pal.text, size: 11.5 },

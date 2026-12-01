@@ -913,15 +913,27 @@ pub fn render_stellar_composite(
 
             let px = (u + half) * inv_pix - 0.5;
             let py = (v + half) * inv_pix - 0.5;
-            let r_pix = (r_max * inv_pix).ceil() as i32;
+            let r_max_pix = r_max * inv_pix;
+            let r_pix = r_max_pix.ceil() as i32;
             let (cx, cy) = (px.round() as i32, py.round() as i32);
             let inv_r = pix / r_max;
+            let inv_r2 = inv_r * inv_r;
             let mut w_sum = 0.0;
             for oy in -r_pix..=r_pix {
                 let ddy = (cy + oy) as f64 - py;
-                for ox in -r_pix..=r_pix {
-                    let ddx = (cx + ox) as f64 - px;
-                    w_sum += m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
+                let ddy2 = (ddy * ddy) * inv_r2;
+                if ddy2 >= 1.0 {
+                    continue;
+                }
+                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
+                let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+                for ix in ix0..=ix1 {
+                    let ddx = ix as f64 - px;
+                    let q2 = ddy2 + (ddx * ddx) * inv_r2;
+                    if q2 < 1.0 {
+                        w_sum += m4_kernel_weight(q2.sqrt());
+                    }
                 }
             }
             if w_sum <= 1e-18 {
@@ -933,15 +945,34 @@ pub fn render_stellar_composite(
             let lg_n = lg.max(0.0) * norm;
             a.used += 1;
             let last = n as i32 - 1;
-            for iy in (cy - r_pix).max(0)..=(cy + r_pix).min(last) {
+            let y0 = (cy - r_pix).max(0);
+            let y1 = (cy + r_pix).min(last);
+            let x_min = (cx - r_pix).max(0);
+            let x_max = (cx + r_pix).min(last);
+            for iy in y0..=y1 {
                 let ddy = iy as f64 - py;
-                for ix in (cx - r_pix).max(0)..=(cx + r_pix).min(last) {
+                let ddy2 = (ddy * ddy) * inv_r2;
+                if ddy2 >= 1.0 {
+                    continue;
+                }
+                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                let ix0 = ((px - x_half).floor() as i32).max(x_min);
+                let ix1 = ((px + x_half).ceil() as i32).min(x_max);
+                if ix0 > ix1 {
+                    continue;
+                }
+                let row_off = iy as usize * n;
+                for ix in ix0..=ix1 {
                     let ddx = ix as f64 - px;
-                    let k = m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
+                    let q2 = ddy2 + (ddx * ddx) * inv_r2;
+                    if q2 >= 1.0 {
+                        continue;
+                    }
+                    let k = m4_kernel_weight(q2.sqrt());
                     if k <= 0.0 {
                         continue;
                     }
-                    let p = iy as usize * n + ix as usize;
+                    let p = row_off + ix as usize;
                     a.i[p] += li_n * k;
                     a.r[p] += lr_n * k;
                     a.g[p] += lg_n * k;

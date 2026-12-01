@@ -6,6 +6,7 @@ pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
 pub mod cache;
+pub mod camels_api;
 pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
@@ -27,6 +28,7 @@ pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
+pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -41,6 +43,7 @@ pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
+pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
 pub mod perf_api;
@@ -50,6 +53,7 @@ pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
 pub mod remote_ssh;
+pub mod sed_fitter_api;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
@@ -849,6 +853,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(ai_workspace::openrouter_pkce_exchange_handler),
         )
         .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
+        .route(
+            "/api/ai/agent/plan-and-run",
+            post(ai_workspace::agent_plan_and_run_handler),
+        )
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
@@ -1033,14 +1041,39 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/ppxf/status",
             get(ppxf_toolkit_status_handler),
         )
+        // Broadband SED Bayesian MCMC Fitter Lab
+        .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
+        .route(
+            "/api/sed-fitter/presets",
+            get(sed_fitter_api::sed_fitter_presets_handler),
+        )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
         .route("/api/hosted/catalog", get(routes_hosted::hosted_catalog_handler))
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
+        // Observational Spectrum Archive Fetcher (SSRF-safe allowlisted MAST/ESO/KOA/SDSS)
+        .route(
+            "/api/obs-archive/catalog",
+            get(obs_archive_api::obs_archive_catalog_handler),
+        )
+        .route(
+            "/api/obs-archive/fetch",
+            post(obs_archive_api::obs_archive_fetch_handler),
+        )
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
+        .route(
+            "/api/jwst-nebular/presets",
+            get(jwst_nebular_api::presets_handler),
+        )
+        .route(
+            "/api/jwst-nebular/analyze",
+            post(jwst_nebular_api::analyze_handler),
+        )
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
-        .route("/ws/live", get(live_rpc::ws_live_handler));
+        .route("/ws/live", get(live_rpc::ws_live_handler))
+        .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
+        .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)

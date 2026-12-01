@@ -254,6 +254,8 @@ export class PpxfToolkitModal {
   private unsubscribeTheme: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private styleInjected = false;
+  private fitAbortController: AbortController | null = null;
+  private fitRequestGen = 0;
 
   constructor(opts: PpxfToolkitModalOptions = {}) {
     this.opts = opts;
@@ -319,7 +321,17 @@ export class PpxfToolkitModal {
     }
   }
 
+  private cancelInFlightFit(): void {
+    this.fitRequestGen += 1;
+    if (this.fitAbortController) {
+      this.fitAbortController.abort();
+      this.fitAbortController = null;
+    }
+    this.loading = false;
+  }
+
   public close(opts?: { silent?: boolean }): void {
+    this.cancelInFlightFit();
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -329,6 +341,7 @@ export class PpxfToolkitModal {
   }
 
   public destroy(): void {
+    this.cancelInFlightFit();
     this.unsubscribeTheme?.();
     this.resizeObserver?.disconnect();
     this.el.remove();
@@ -867,6 +880,11 @@ export class PpxfToolkitModal {
   }
 
   private async runFit(): Promise<void> {
+    this.fitAbortController?.abort();
+    const controller = new AbortController();
+    this.fitAbortController = controller;
+    const reqGen = ++this.fitRequestGen;
+
     this.loading = true;
     this.errorMsg = null;
     this.updateStatus('Fitting...');
@@ -875,6 +893,7 @@ export class PpxfToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/ppxf/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           preset: this.preset,
           true_v_kms: this.trueV,
@@ -890,6 +909,9 @@ export class PpxfToolkitModal {
         }),
       });
       const payload = await resp.json();
+      if (reqGen !== this.fitRequestGen || controller.signal.aborted) {
+        return;
+      }
       if (!resp.ok) {
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
@@ -900,11 +922,23 @@ export class PpxfToolkitModal {
       this.renderKpis();
       this.renderTabBody();
     } catch (err) {
+      if (
+        reqGen !== this.fitRequestGen ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.updateStatus('Fit failed');
       this.renderTabBody();
     } finally {
-      this.loading = false;
+      if (reqGen === this.fitRequestGen) {
+        if (this.fitAbortController === controller) {
+          this.fitAbortController = null;
+        }
+        this.loading = false;
+      }
     }
   }
 

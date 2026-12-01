@@ -39,16 +39,22 @@ describe('PpxfToolkitModal presets, accessibility, and Dual-Engine invariants', 
     assert.doesNotMatch(src, /fillText\(\s*['"`][^'"`\n]*\$(?!\{)[^$\n]+\$/);
   });
 
-  it('wires Dual-Engine API endpoints and registers in LabsHubModal and main.ts', () => {
+  it('wires Dual-Engine API endpoints, pop-out registry parity, and AbortController stale-response guard', () => {
     const modalSrc = uiSrc('components/PpxfToolkitModal.ts');
     const hubSrc = uiSrc('components/LabsHubModal.ts');
     const mainSrc = uiSrc('main.ts');
+    const registrySrc = uiSrc('lib/toolkitRegistry.ts');
 
     assert.match(modalSrc, /\/api\/toolkits\/ppxf\/run/);
     assert.match(modalSrc, /\/api\/toolkits\/ppxf\/status/);
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /fitRequestGen/);
+    assert.match(modalSrc, /cancelInFlightFit\(\)/);
     assert.match(hubSrc, /id:\s*'ppxf-toolkit'/);
     assert.match(hubSrc, /actionKey:\s*'onOpenPpxfToolkit'/);
     assert.match(mainSrc, /createLazyModal\(\s*'ppxfToolkit'/);
-    assert.match(mainSrc, /dlToolkit === 'ppxf'/);
+    assert.match(mainSrc, /activateToolkitPopout\(/);
+    assert.doesNotMatch(mainSrc, /const dlToolkit\s*=/);
+    assert.match(registrySrc, /id:\s*'ppxf'[\s\S]*?deepLinkLabId:\s*'ppxf'/);
   });
 });

@@ -1159,21 +1159,20 @@ pub fn generate_run_ppxf_script(
 ) -> String {
     let gas_block = if fit_gas {
         format!(
-            r#"# Simultaneous nebular emission-line templates ([O II], H-beta, [O III], H-alpha, [N II], [S II])
-gas_templates, gas_names, line_wave = util.emission_lines(
-    ln_lam_temp, [lam_gal[0], lam_gal[-1]], fwhm_gal
-)
-templates = np.column_stack([stars_templates, gas_templates])
-n_stars = stars_templates.shape[1]
-n_gas = gas_templates.shape[1]
-component = [0] * n_stars + [1] * n_gas
-gas_component = np.array(component) > 0
-start = [
-    [{:.2}, {:.2}, {:.4}, {:.4}],   # Stellar [V, sigma, h3, h4]
-    [{:.2}, {:.2}],                 # Gas [V_gas, sigma_gas]
-]
-moments = [4, 2]
-"#,
+            "    # Simultaneous nebular emission-line templates ([O II], H-beta, [O III], H-alpha, [N II], [S II])\n\
+             \x20   gas_templates, gas_names, line_wave = util.emission_lines(\n\
+             \x20       ln_lam_temp, [lam_gal[0], lam_gal[-1]], fwhm_gal\n\
+             \x20   )\n\
+             \x20   templates = np.column_stack([stars_templates, gas_templates])\n\
+             \x20   n_stars = stars_templates.shape[1]\n\
+             \x20   n_gas = gas_templates.shape[1]\n\
+             \x20   component = [0] * n_stars + [1] * n_gas\n\
+             \x20   gas_component = np.array(component) > 0\n\
+             \x20   start = [\n\
+             \x20       [{:.2}, {:.2}, {:.4}, {:.4}],   # Stellar [V, sigma, h3, h4]\n\
+             \x20       [{:.2}, {:.2}],                 # Gas [V_gas, sigma_gas]\n\
+             \x20   ]\n\
+             \x20   moments = [4, 2]\n",
             stellar.v_kms,
             stellar.sigma_kms,
             stellar.h3,
@@ -1183,12 +1182,11 @@ moments = [4, 2]
         )
     } else {
         format!(
-            r#"templates = stars_templates
-component = [0] * stars_templates.shape[1]
-gas_component = None
-start = [{:.2}, {:.2}, {:.4}, {:.4}]  # Stellar [V, sigma, h3, h4]
-moments = 4
-"#,
+            "    templates = stars_templates\n\
+             \x20   component = [0] * stars_templates.shape[1]\n\
+             \x20   gas_component = None\n\
+             \x20   start = [{:.2}, {:.2}, {:.4}, {:.4}]  # Stellar [V, sigma, h3, h4]\n\
+             \x20   moments = 4\n",
             stellar.v_kms, stellar.sigma_kms, stellar.h3, stellar.h4,
         )
     };
@@ -1209,7 +1207,7 @@ import ppxf.ppxf_util as util
 def run_ppxf_fit(lam_gal, galaxy, noise, stars_templates, ln_lam_temp, fwhm_gal):
     """Run penalized pixel-fitting (pPXF) on a log-rebinned galaxy spectrum."""
     velscale = {velscale_kms:.2}  # km/s per velocity pixel
-    {gas_block}
+{gas_block}
     pp = ppxf(
         templates,
         galaxy,
@@ -1278,6 +1276,68 @@ pub fn format_ppxf_bibtex() -> String {
     .to_string()
 }
 
+type RebinnedSpectrum = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Rebin a strictly ascending positive-wavelength spectrum onto a uniform log-wavelength grid
+/// with constant velocity pixel spacing `velscale_kms` (preserving spectra already on that grid).
+fn rebin_custom_spectrum_to_log_grid(
+    wave: &[f64],
+    flux: &[f64],
+    err: &[f64],
+    velscale_kms: f64,
+) -> Result<RebinnedSpectrum, String> {
+    let expected_dln = velscale_kms / C_KMS;
+    let is_uniform_log = wave.windows(2).all(|w| {
+        let dln = (w[1] / w[0]).ln();
+        ((dln - expected_dln) / expected_dln).abs() <= 1e-4
+    });
+    if is_uniform_log {
+        return Ok((wave.to_vec(), flux.to_vec(), err.to_vec()));
+    }
+
+    let lam_min = wave[0];
+    let lam_max = wave[wave.len() - 1];
+    let ln_span = (lam_max / lam_min).ln();
+    if !ln_span.is_finite() || ln_span <= 0.0 {
+        return Err("Custom spectrum wavelength span must be positive".to_string());
+    }
+    let n_steps_f = (ln_span / expected_dln).floor();
+    if !n_steps_f.is_finite() || n_steps_f < 31.0 {
+        return Err(format!(
+            "Custom spectrum wavelength span is too narrow for velscale_kms={velscale_kms:.1} (requires at least 32 log-rebinned pixels)"
+        ));
+    }
+    let n_out = (n_steps_f as usize) + 1;
+    if n_out > MAX_SPECTRUM_PIXELS {
+        return Err(format!(
+            "Log-rebinned custom spectrum length ({n_out}) exceeds maximum allowed length of {MAX_SPECTRUM_PIXELS} pixels"
+        ));
+    }
+
+    let ln_min = lam_min.ln();
+    let mut out_wave = Vec::with_capacity(n_out);
+    let mut out_flux = Vec::with_capacity(n_out);
+    let mut out_err = Vec::with_capacity(n_out);
+
+    let mut j = 0usize;
+    let last_src = wave.len() - 1;
+    for i in 0..n_out {
+        let target_lam = (ln_min + i as f64 * expected_dln).exp().min(lam_max);
+        while j + 1 < last_src && wave[j + 1] < target_lam {
+            j += 1;
+        }
+        let denom = (wave[j + 1] - wave[j]).max(1e-12);
+        let t = ((target_lam - wave[j]) / denom).clamp(0.0, 1.0);
+        let f_interp = flux[j] * (1.0 - t) + flux[j + 1] * t;
+        let e_interp = (err[j] * (1.0 - t) + err[j + 1] * t).max(1e-9);
+        out_wave.push(target_lam);
+        out_flux.push(f_interp);
+        out_err.push(e_interp);
+    }
+
+    Ok((out_wave, out_flux, out_err))
+}
+
 /// Run the full pPXF stellar kinematics and simultaneous gas emission-line fit.
 pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
     let t0 = Instant::now();
@@ -1299,8 +1359,13 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
     let fit_moments_4 = req.fit_moments_4.unwrap_or(true);
 
     // Prepare spectrum (user-supplied or synthetic from preset + overrides)
-    let (wavelength_a, data_flux, flux_err, truth_opt) =
-        if let (Some(wave), Some(flux)) = (&req.wavelength_a, &req.flux) {
+    let (wavelength_a, data_flux, flux_err, truth_opt) = match (&req.wavelength_a, &req.flux) {
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "Custom spectrum requires both wavelength_a and flux arrays".to_string(),
+            );
+        }
+        (Some(wave), Some(flux)) => {
             if wave.len() < 32 || wave.len() != flux.len() {
                 return Err(
                     "Custom spectrum requires wavelength_a and flux of equal length >= 32"
@@ -1315,12 +1380,21 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
             if !flux.iter().all(|f| f.is_finite()) {
                 return Err("flux must contain only finite values".to_string());
             }
+            if !(wave[0].is_finite() && wave[0] > 0.0) {
+                return Err(
+                    "wavelength_a must be finite, strictly positive, and strictly ascending"
+                        .to_string(),
+                );
+            }
             for w in wave.windows(2) {
                 if !(w[0].is_finite() && w[1].is_finite() && w[1] > w[0]) {
-                    return Err("wavelength_a must be finite and strictly ascending".to_string());
+                    return Err(
+                        "wavelength_a must be finite, strictly positive, and strictly ascending"
+                            .to_string(),
+                    );
                 }
             }
-            let err = if let Some(fe) = &req.flux_err {
+            let err: Vec<f64> = if let Some(fe) = &req.flux_err {
                 if fe.len() != wave.len() {
                     return Err("flux_err length must match wavelength_a".to_string());
                 }
@@ -1333,8 +1407,11 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
                     .max(0.1);
                 vec![mean / 40.0; wave.len()]
             };
-            (wave.clone(), flux.clone(), err, None)
-        } else {
+            let (rebinned_wave, rebinned_flux, rebinned_err) =
+                rebin_custom_spectrum_to_log_grid(wave, flux, &err, velscale_kms)?;
+            (rebinned_wave, rebinned_flux, rebinned_err, None)
+        }
+        (None, None) => {
             let mut truth = preset.defaults();
             if let Some(v) = req.true_v_kms {
                 if v.is_finite() {
@@ -1385,7 +1462,8 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
             let seed = req.seed.unwrap_or(42);
             let (flux, err) = synthesize_ppxf_spectrum(&wave, velscale_kms, &truth, snr, seed);
             (wave, flux, err, Some(truth))
-        };
+        }
+    };
 
     let n = wavelength_a.len();
     let lam_min = wavelength_a[0];
@@ -1635,11 +1713,10 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
 
     let (v_fit, sig_fit, h3_fit, h4_fit, gv_fit, gs_fit) = unpack(&theta);
 
-    // Degrees of freedom and reduced chi^2
+    // Degrees of freedom and reduced chi^2 (p already includes mdegree multiplicative terms)
     let n_lin = stellar_templates.len()
         + if fit_gas { EMISSION_GROUPS.len() } else { 0 }
-        + if degree >= 0 { (degree + 1) as usize } else { 0 }
-        + mdegree;
+        + if degree >= 0 { (degree + 1) as usize } else { 0 };
     let dof = n.saturating_sub(p + n_lin).max(1);
     let reduced_chi2 = current.chi2 / dof as f64;
 
@@ -2050,5 +2127,193 @@ mod tests {
         assert_eq!(status.external_code, "ppxf");
         assert_eq!(status.install_cmd, "pip install ppxf");
         assert!(status.citation.contains("Cappellari"));
+    }
+
+    #[test]
+    fn test_incomplete_custom_spectrum_and_nonpositive_wavelength_rejected() {
+        let wave: Vec<f64> = (0..64).map(|i| 4000.0 + i as f64 * 10.0).collect();
+        let flux = vec![1.0; 64];
+
+        // Only wavelength_a provided -> must fail instead of falling back to preset
+        let err_wave_only = run_ppxf_fit(&PpxfFitRequest {
+            wavelength_a: Some(wave.clone()),
+            flux: None,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            err_wave_only.contains("both wavelength_a and flux"),
+            "unexpected err: {err_wave_only}"
+        );
+
+        // Only flux provided -> must fail instead of falling back to preset
+        let err_flux_only = run_ppxf_fit(&PpxfFitRequest {
+            wavelength_a: None,
+            flux: Some(flux.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            err_flux_only.contains("both wavelength_a and flux"),
+            "unexpected err: {err_flux_only}"
+        );
+
+        // Non-positive starting wavelength -> must fail before ln()
+        let zero_wave: Vec<f64> = (0..64).map(|i| i as f64 * 10.0).collect();
+        let err_zero = run_ppxf_fit(&PpxfFitRequest {
+            wavelength_a: Some(zero_wave),
+            flux: Some(flux.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            err_zero.contains("positive"),
+            "unexpected err for zero wavelength: {err_zero}"
+        );
+
+        let neg_wave: Vec<f64> = (0..64).map(|i| -50.0 + i as f64 * 10.0).collect();
+        let err_neg = run_ppxf_fit(&PpxfFitRequest {
+            wavelength_a: Some(neg_wave),
+            flux: Some(flux),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            err_neg.contains("positive"),
+            "unexpected err for negative wavelength: {err_neg}"
+        );
+    }
+
+    #[test]
+    fn test_custom_linear_spectrum_log_rebinning_recovers_kinematics() {
+        let velscale = 65.0;
+        let log_wave = build_log_wavelength_grid(DEFAULT_LAMBDA_MIN_A, DEFAULT_LAMBDA_MAX_A, velscale);
+        let mut truth = PpxfPreset::EarlyTypeElliptical.defaults();
+        truth.v_kms = 110.0;
+        truth.sigma_kms = 195.0;
+        truth.h3 = 0.02;
+        truth.h4 = -0.01;
+        let (log_flux, _) = synthesize_ppxf_spectrum(&log_wave, velscale, &truth, 0.0, 42);
+
+        // Resample onto a uniform LINEAR wavelength grid (~0.5 A/px, non-uniform in ln(lambda))
+        let n_lin = 6000usize;
+        let lam0 = log_wave[0];
+        let lam1 = log_wave[log_wave.len() - 1];
+        let lin_wave: Vec<f64> = (0..n_lin)
+            .map(|i| lam0 + (lam1 - lam0) * (i as f64) / ((n_lin - 1) as f64))
+            .collect();
+        let mut lin_flux = Vec::with_capacity(n_lin);
+        let mut j = 0usize;
+        for &lw in &lin_wave {
+            while j + 1 < log_wave.len() - 1 && log_wave[j + 1] < lw {
+                j += 1;
+            }
+            let t = ((lw - log_wave[j]) / (log_wave[j + 1] - log_wave[j])).clamp(0.0, 1.0);
+            lin_flux.push(log_flux[j] * (1.0 - t) + log_flux[j + 1] * t);
+        }
+
+        let res = run_ppxf_fit(&PpxfFitRequest {
+            wavelength_a: Some(lin_wave),
+            flux: Some(lin_flux),
+            velscale_kms: Some(velscale),
+            degree: Some(2),
+            mdegree: Some(2),
+            fit_gas: Some(false),
+            fit_moments_4: Some(true),
+            ..Default::default()
+        })
+        .expect("linearly sampled custom spectrum should log-rebin and fit");
+
+        // Output grid must be uniformly log-spaced at velscale
+        let expected_dln = velscale / C_KMS;
+        for w in res.wavelength_a.windows(2) {
+            let dln = (w[1] / w[0]).ln();
+            assert!(
+                ((dln - expected_dln) / expected_dln).abs() < 1e-3,
+                "rebinned grid not uniform in ln(lambda): dln={dln}, expected={expected_dln}"
+            );
+        }
+        assert!(
+            (res.stellar.v_kms - 110.0).abs() < 3.0,
+            "expected V ~ 110 km/s after log-rebinning, got {}",
+            res.stellar.v_kms
+        );
+        assert!(
+            (res.stellar.sigma_kms - 195.0).abs() < 5.0,
+            "expected sigma ~ 195 km/s after log-rebinning, got {}",
+            res.stellar.sigma_kms
+        );
+    }
+
+    #[test]
+    fn test_run_ppxf_script_indentation_valid_for_gas_and_stellar_only() {
+        for fit_gas in [true, false] {
+            let res = run_ppxf_fit(&PpxfFitRequest {
+                fit_gas: Some(fit_gas),
+                snr: Some(0.0),
+                ..Default::default()
+            })
+            .expect("fit succeeds");
+
+            let mut in_func = false;
+            let mut saw_return = false;
+            for line in res.run_ppxf_py.lines() {
+                if line.starts_with("def run_ppxf_fit(") {
+                    in_func = true;
+                    continue;
+                }
+                if in_func {
+                    if !line.trim().is_empty() {
+                        assert!(
+                            line.starts_with("    "),
+                            "Python IndentationError in run_ppxf_fit (fit_gas={fit_gas}): unindented line: {line:?}"
+                        );
+                    }
+                    if line.trim() == "return pp" {
+                        saw_return = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                saw_return,
+                "expected to find 'return pp' inside run_ppxf_fit (fit_gas={fit_gas})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dof_does_not_double_count_mdegree() {
+        let res_m0 = run_ppxf_fit(&PpxfFitRequest {
+            degree: Some(2),
+            mdegree: Some(0),
+            fit_gas: Some(true),
+            tie_gas_kinematics: Some(false),
+            fit_moments_4: Some(true),
+            snr: Some(0.0),
+            ..Default::default()
+        })
+        .expect("mdegree=0 fit");
+
+        let res_m3 = run_ppxf_fit(&PpxfFitRequest {
+            degree: Some(2),
+            mdegree: Some(3),
+            fit_gas: Some(true),
+            tie_gas_kinematics: Some(false),
+            fit_moments_4: Some(true),
+            snr: Some(0.0),
+            ..Default::default()
+        })
+        .expect("mdegree=3 fit");
+
+        assert_eq!(res_m0.n_pixels, res_m3.n_pixels);
+        // p_kin = 4 (stars) + 2 (gas) = 6; n_lin = 3 (SSP) + 6 (gas) + 3 (degree=2) = 12
+        assert_eq!(res_m0.dof, res_m0.n_pixels - (6 + 12));
+        assert_eq!(res_m3.dof, res_m3.n_pixels - (6 + 3 + 12));
+        assert_eq!(
+            res_m0.dof - res_m3.dof,
+            3,
+            "mdegree=3 should reduce dof by 3, not 6"
+        );
     }
 }
