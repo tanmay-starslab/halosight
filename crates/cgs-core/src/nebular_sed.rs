@@ -584,10 +584,10 @@ pub struct NebularBptResult {
     pub map_oii: Vec<f32>,
     pub map_oi: Vec<f32>,
     pub map_ebv: Vec<f32>,
-    pub map_log_oiii_hb: Vec<f32>,
-    pub map_log_nii_ha: Vec<f32>,
-    pub map_oh_true: Vec<f32>,
-    pub map_oh_o3n2: Vec<f32>,
+    pub map_log_oiii_hb: Vec<Option<f32>>,
+    pub map_log_nii_ha: Vec<Option<f32>>,
+    pub map_oh_true: Vec<Option<f32>>,
+    pub map_oh_o3n2: Vec<Option<f32>>,
     /// Class ID per spaxel: 0=NoEmission, 1=SF, 2=Composite, 3=Seyfert, 4=LINER, 5=Retired.
     pub map_bpt_class: Vec<u8>,
     pub spaxels: Vec<BptSpaxelPoint>,
@@ -836,6 +836,10 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     let [cx, cy, cz] = snap.effective_center_kpc();
 
     // Inspect SMBH / AGN state from PartType5 (if present) or override
+    let agn_override = req
+        .agn_eddington_override
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 10.0));
     let (bh_pos, agn_edd, bh_mass_msun) = if let Some(bhs) = &snap.black_holes {
         if !bhs.is_empty() {
             let mut best = 0usize;
@@ -846,8 +850,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
                     best = i;
                 }
             }
-            let edd = req
-                .agn_eddington_override
+            let edd = agn_override
                 .unwrap_or_else(|| (bhs.eddington_ratio[best] as f64).clamp(0.0, 1.0));
             (
                 [
@@ -859,10 +862,10 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
                 (bhs.mass_msun[best] as f64).max(1.0e6),
             )
         } else {
-            ([0.0, 0.0, 0.0], req.agn_eddington_override.unwrap_or(0.025), 2.5e7)
+            ([0.0, 0.0, 0.0], agn_override.unwrap_or(0.025), 2.5e7)
         }
     } else {
-        ([0.0, 0.0, 0.0], req.agn_eddington_override.unwrap_or(0.025), 2.5e7)
+        ([0.0, 0.0, 0.0], agn_override.unwrap_or(0.025), 2.5e7)
     };
 
     // AGN bolometric luminosity: L_Edd = 1.26e38 * (M_BH / Msun) erg/s
@@ -1220,10 +1223,10 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     let mut map_oii = vec![0.0_f32; n_pix];
     let mut map_oi = vec![0.0_f32; n_pix];
     let mut map_ebv = vec![0.0_f32; n_pix];
-    let mut map_log_oiii_hb = vec![f32::NAN; n_pix];
-    let mut map_log_nii_ha = vec![f32::NAN; n_pix];
-    let mut map_oh_true = vec![f32::NAN; n_pix];
-    let mut map_oh_o3n2 = vec![f32::NAN; n_pix];
+    let mut map_log_oiii_hb: Vec<Option<f32>> = vec![None; n_pix];
+    let mut map_log_nii_ha: Vec<Option<f32>> = vec![None; n_pix];
+    let mut map_oh_true: Vec<Option<f32>> = vec![None; n_pix];
+    let mut map_oh_o3n2: Vec<Option<f32>> = vec![None; n_pix];
     let mut map_bpt_class = vec![0u8; n_pix];
 
     let pixel_area_pc2 = (pixel_scale_kpc * 1000.0).powi(2);
@@ -1315,10 +1318,14 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
             let oh_n2 = metallicity_pp04_n2(log_nii_ha);
             let oh_o3n2 = metallicity_pp04_o3n2(log_oiii_hb, log_nii_ha);
 
-            map_log_oiii_hb[idx] = log_oiii_hb as f32;
-            map_log_nii_ha[idx] = log_nii_ha as f32;
-            map_oh_true[idx] = oh_true as f32;
-            map_oh_o3n2[idx] = oh_o3n2 as f32;
+            let v_oiii_hb = log_oiii_hb as f32;
+            let v_nii_ha = log_nii_ha as f32;
+            let v_oh_true = oh_true as f32;
+            let v_oh_o3n2 = oh_o3n2 as f32;
+            map_log_oiii_hb[idx] = v_oiii_hb.is_finite().then_some(v_oiii_hb);
+            map_log_nii_ha[idx] = v_nii_ha.is_finite().then_some(v_nii_ha);
+            map_oh_true[idx] = v_oh_true.is_finite().then_some(v_oh_true);
+            map_oh_o3n2[idx] = v_oh_o3n2.is_finite().then_some(v_oh_o3n2);
 
             let r_kpc = (x_kpc * x_kpc + y_kpc * y_kpc).sqrt();
             ha_radii_weights.push((r_kpc, ha_obs));
@@ -1528,16 +1535,21 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
 /// Planck blackbody specific intensity $B_\nu(T)$ [$\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$].
 #[inline]
 fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
-    let t = temp_k.max(2.725);
+    let t = if temp_k.is_finite() {
+        temp_k.max(2.725)
+    } else {
+        2.725
+    };
     let x = (H_PLANCK_CGS * nu_hz) / (K_BOLTZ_CGS * t);
-    if x > 500.0 {
+    if !x.is_finite() || x > 500.0 {
         return 0.0;
     }
     let denom = if x < 1e-4 {
         x + 0.5 * x * x
     } else {
         x.exp() - 1.0
-    };
+    }
+    .max(f64::MIN_POSITIVE);
     (2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_CGS * C_CGS)) / denom
 }
 
@@ -1905,11 +1917,15 @@ pub fn compute_broadband_sed(
 
     // Self-consistent dust temperature (scales gently with L_IR / M_dust per modified BB: L ~ M_d T^(4+beta))
     let beta = req.dust_beta.clamp(1.0, 2.5);
-    let t_dust_cold_k = req.dust_temp_cold_k.unwrap_or_else(|| {
-        let l_over_m = (l_abs_erg_s / L_SUN_CGS) / m_dust_eff.max(1.0e5); // Lsun / Msun
-        // Milky Way L_IR/M_dust ~ 200 Lsun/Msun -> T ~ 23 K; ULIRG ~ 5000 -> T ~ 39 K
-        (22.5 * (l_over_m / 180.0).clamp(0.15, 40.0).powf(1.0 / (4.0 + beta))).clamp(18.0, 52.0)
-    });
+    let t_dust_cold_k = req
+        .dust_temp_cold_k
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(10.0, 200.0))
+        .unwrap_or_else(|| {
+            let l_over_m = (l_abs_erg_s / L_SUN_CGS) / m_dust_eff.max(1.0e5); // Lsun / Msun
+            // Milky Way L_IR/M_dust ~ 200 Lsun/Msun -> T ~ 23 K; ULIRG ~ 5000 -> T ~ 39 K
+            (22.5 * (l_over_m / 180.0).clamp(0.15, 40.0).powf(1.0 / (4.0 + beta))).clamp(18.0, 52.0)
+        });
     let t_dust_warm_k = (t_dust_cold_k * 4.8).clamp(95.0, 220.0);
     let q_pah = req.pah_fraction.clamp(0.005, 0.12);
 
@@ -2156,7 +2172,7 @@ pub fn analyze_nebular_and_sed(
 
 /// Export any 2D nebular emission-line, Balmer $E(B-V)$, BPT-class, or metallicity map as FITS/WCS.
 pub fn export_nebular_map_fits(res: &NebularBptResult, layer: NebularFitsLayer) -> Vec<u8> {
-    let bpt_f32: Vec<f32>;
+    let tmp_f32: Vec<f32>;
     let data: &[f32] = match layer {
         NebularFitsLayer::Ha => &res.map_ha,
         NebularFitsLayer::Hb => &res.map_hb,
@@ -2167,11 +2183,17 @@ pub fn export_nebular_map_fits(res: &NebularBptResult, layer: NebularFitsLayer) 
         NebularFitsLayer::Oi => &res.map_oi,
         NebularFitsLayer::Ebv => &res.map_ebv,
         NebularFitsLayer::BptClass => {
-            bpt_f32 = res.map_bpt_class.iter().map(|&c| c as f32).collect();
-            &bpt_f32
+            tmp_f32 = res.map_bpt_class.iter().map(|&c| c as f32).collect();
+            &tmp_f32
         }
-        NebularFitsLayer::OhTrue => &res.map_oh_true,
-        NebularFitsLayer::OhO3n2 => &res.map_oh_o3n2,
+        NebularFitsLayer::OhTrue => {
+            tmp_f32 = res.map_oh_true.iter().map(|v| v.unwrap_or(f32::NAN)).collect();
+            &tmp_f32
+        }
+        NebularFitsLayer::OhO3n2 => {
+            tmp_f32 = res.map_oh_o3n2.iter().map(|v| v.unwrap_or(f32::NAN)).collect();
+            &tmp_f32
+        }
     };
 
     let meta = ImageFitsMeta {
@@ -2825,5 +2847,58 @@ mod tests {
             .abs()
                 <= 1e-12
         );
+    }
+
+    #[test]
+    fn test_nebular_bpt_json_roundtrip_and_no_nan_in_option_maps() {
+        let snap = GasSnapshot::generate_synthetic_cgm(1_000, 7701);
+        let req = NebularSedRequest {
+            size: 32,
+            ..Default::default()
+        };
+        let bpt = compute_nebular_bpt(&snap, &req);
+        assert!(bpt.map_log_oiii_hb.iter().any(Option::is_none));
+        for map in [
+            &bpt.map_log_oiii_hb,
+            &bpt.map_log_nii_ha,
+            &bpt.map_oh_true,
+            &bpt.map_oh_o3n2,
+        ] {
+            assert!(map.iter().flatten().all(|v| v.is_finite()));
+        }
+        let json = serde_json::to_string(&bpt).expect("serialize NebularBptResult");
+        let decoded: NebularBptResult =
+            serde_json::from_str(&json).expect("round-trip deserialize NebularBptResult");
+        assert_eq!(decoded.map_log_oiii_hb.len(), bpt.map_log_oiii_hb.len());
+    }
+
+    #[test]
+    fn test_broadband_sed_extreme_dust_temp_and_agn_override_remain_finite() {
+        assert!(planck_b_nu(3.0e12, 1.0e308).is_finite());
+        assert!(planck_b_nu(3.0e12, f64::NAN).is_finite());
+
+        let snap = GasSnapshot::generate_synthetic_cgm(800, 7702);
+        for (dust_t, agn_edd) in [
+            (Some(1.0e308), Some(1.0e308)),
+            (Some(f64::INFINITY), Some(f64::NAN)),
+            (Some(-50.0), Some(-5.0)),
+        ] {
+            let req = NebularSedRequest {
+                size: 32,
+                dust_temp_cold_k: dust_t,
+                agn_eddington_override: agn_edd,
+                ..Default::default()
+            };
+            let analysis = analyze_nebular_and_sed(&snap, &req);
+            assert!(analysis.bpt.agn_eddington_ratio.is_finite());
+            assert!(analysis.sed.l_ir_lsun.is_finite());
+            assert!(analysis.sed.energy_balance_rel_err.is_finite());
+            assert!(analysis.sed.nu_fnu_cold_dust_cgs.iter().all(|v| v.is_finite()));
+            assert!(analysis.sed.fnu_dust_mjy.iter().all(|v| v.is_finite()));
+            assert!(analysis.sed.nu_fnu_total_cgs.iter().all(|v| v.is_finite()));
+            let json = serde_json::to_string(&analysis).expect("serialize analysis");
+            let _: NebularSedAnalysisResult =
+                serde_json::from_str(&json).expect("round-trip deserialize analysis");
+        }
     }
 }

@@ -546,17 +546,24 @@ fn sample_u_parallel_zme02(x: f64, a: f64, rng: &mut SplitMix64) -> f64 {
     }
 }
 
-/// Distance to concentric sphere boundary (inner `r_in` or outer `r_out`) along ray `(r, k)`.
+/// Distance to concentric sphere boundary (inner `r_in` or outer `r_out`) along ray `(r, k)`
+/// using precomputed squared radii `(r_in_sq, r_out_sq)`.
 /// Returns `(dist, hit_outer)` where `hit_outer == true` means exiting to `shell + 1`,
 /// and `hit_outer == false` means entering `shell - 1`.
 #[inline]
-fn distance_to_shell_boundary(r: [f64; 3], k: [f64; 3], r_in: f64, r_out: f64) -> (f64, bool) {
+fn distance_to_shell_boundary(
+    r: [f64; 3],
+    k: [f64; 3],
+    r_in: f64,
+    r_in_sq: f64,
+    r_out_sq: f64,
+) -> (f64, bool) {
     let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
     let b = r[0] * k[0] + r[1] * k[1] + r[2] * k[2];
 
     // Check inner sphere intersection first if moving inward (b < 0) and r_in > 0
     if r_in > 0.0 && b < 0.0 {
-        let c_in = r2 - r_in * r_in;
+        let c_in = r2 - r_in_sq;
         if c_in > 0.0 {
             let disc_in = b * b - c_in;
             if disc_in > 0.0 {
@@ -569,7 +576,7 @@ fn distance_to_shell_boundary(r: [f64; 3], k: [f64; 3], r_in: f64, r_out: f64) -
     }
 
     // Outer sphere intersection (guaranteed when r <= r_out)
-    let c_out = r2 - r_out * r_out;
+    let c_out = r2 - r_out_sq;
     let disc_out = (b * b - c_out).max(0.0);
     let d_out = (-b + disc_out.sqrt()).max(1.0e-9);
     (d_out, true)
@@ -598,6 +605,52 @@ pub fn compute_core_skip_xcrit(a_tau0: f64, tau0: f64) -> f64 {
 // 4. Multi-Shell 3D Spherical MCRT Kernel (Rayon-Parallelized)
 // ============================================================================
 
+/// Precomputed shell-invariant geometric and thermodynamic constants hoisted outside
+/// `trace_single_photon` so the hot MCRT loop avoids per-step `sqrt`/division recomputation.
+#[derive(Debug, Clone, Copy)]
+struct PreparedShell {
+    r_in_kpc: f64,
+    r_out_kpc: f64,
+    r_in_sq: f64,
+    r_out_sq: f64,
+    v_th: f64,
+    inv_v_th: f64,
+    a_v: f64,
+    alpha_hi_coeff: f64,
+    alpha_dust_base: f64,
+    g_rec: f64,
+    v_radial_kms: f64,
+    max_substep: f64,
+}
+
+impl PreparedShell {
+    fn from_shell(sh: &RadialGasShell) -> Self {
+        let v_th = thermal_velocity_kms(sh.temp_k);
+        let a_v = voigt_damping_a(sh.temp_k);
+        let sigma0 = lya_sigma0_cm2(sh.temp_k);
+        let dr_kpc = (sh.r_out_kpc - sh.r_in_kpc).max(1.0e-5);
+        let max_substep = if sh.v_radial_kms.abs() > 1.0 {
+            (0.25 * dr_kpc).max(0.04 * sh.r_out_kpc)
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            r_in_kpc: sh.r_in_kpc,
+            r_out_kpc: sh.r_out_kpc,
+            r_in_sq: sh.r_in_kpc * sh.r_in_kpc,
+            r_out_sq: sh.r_out_kpc * sh.r_out_kpc,
+            v_th,
+            inv_v_th: 1.0 / v_th,
+            a_v,
+            alpha_hi_coeff: sh.n_hi_cm3 * sigma0 * KPC_TO_CM,
+            alpha_dust_base: sh.tau_dust / dr_kpc,
+            g_rec: recoil_param_g(sh.temp_k),
+            v_radial_kms: sh.v_radial_kms,
+            max_substep,
+        }
+    }
+}
+
 struct PhotonOutcome {
     escaped: bool,
     v_final_kms: f64,
@@ -610,11 +663,14 @@ struct PhotonOutcome {
 #[allow(clippy::too_many_arguments)]
 fn trace_single_photon(
     photon_id: usize,
-    shells: &[RadialGasShell],
+    shells: &[PreparedShell],
+    any_dust: bool,
     sigma_i_kms: f64,
     dust_albedo: f64,
     clump_covering: f64,
     x_crit_global: f64,
+    x_crit_sq: f64,
+    est_core_bounces: usize,
     record_traj: bool,
     rng: &mut SplitMix64,
 ) -> PhotonOutcome {
@@ -661,7 +717,7 @@ fn trace_single_photon(
             let r_in = shells[0].r_in_kpc;
             let b = r[0] * k[0] + r[1] * k[1] + r[2] * k[2];
             let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-            let disc = (b * b - (r2 - r_in * r_in)).max(0.0);
+            let disc = (b * b - (r2 - shells[0].r_in_sq)).max(0.0);
             let d_cav = (-b + disc.sqrt()).max(1.0e-9) + 1.0e-7 * r_in;
             r[0] += k[0] * d_cav;
             r[1] += k[1] * d_cav;
@@ -672,20 +728,15 @@ fn trace_single_photon(
         }
 
         let sh = &shells[shell_idx];
-        let v_th = thermal_velocity_kms(sh.temp_k);
-        let a_v = voigt_damping_a(sh.temp_k);
-        let sigma0 = lya_sigma0_cm2(sh.temp_k);
-        let dr_kpc = (sh.r_out_kpc - sh.r_in_kpc).max(1.0e-5);
-        let alpha_dust_kpc = (sh.tau_dust * clump_factor) / dr_kpc;
+        let v_th = sh.v_th;
+        let inv_v_th = sh.inv_v_th;
+        let a_v = sh.a_v;
+        let alpha_dust_kpc = sh.alpha_dust_base * clump_factor;
 
-        let (d_bound, hit_outer) = distance_to_shell_boundary(r, k, sh.r_in_kpc, sh.r_out_kpc);
+        let (d_bound, hit_outer) =
+            distance_to_shell_boundary(r, k, sh.r_in_kpc, sh.r_in_sq, sh.r_out_sq);
         // Sub-step curved chord through radial velocity field so Doppler shift stays accurate
-        let max_substep = if sh.v_radial_kms.abs() > 1.0 {
-            (0.25 * dr_kpc).max(0.04 * sh.r_out_kpc)
-        } else {
-            d_bound
-        };
-        let d_seg = d_bound.min(max_substep);
+        let d_seg = d_bound.min(sh.max_substep);
 
         // Evaluate fluid-frame frequency at segment midpoint
         let r_mid = [
@@ -699,10 +750,10 @@ fn trace_single_photon(
         let mu_r = (r_mid[0] * k[0] + r_mid[1] * k[1] + r_mid[2] * k[2]) / r_mid_norm;
         let v_proj_kms = sh.v_radial_kms * mu_r;
         // Lab frequency x_lab = -v_lab / v_th; fluid frequency x_fluid = x_lab - (k . v_bulk) / v_th
-        let x_fluid = -(v_lab_kms + v_proj_kms) / v_th;
+        let x_fluid = -(v_lab_kms + v_proj_kms) * inv_v_th;
         let h_val = faddeeva_voigt_h(a_v, x_fluid);
 
-        let alpha_hi_kpc = (sh.n_hi_cm3 * clump_factor) * sigma0 * h_val * KPC_TO_CM;
+        let alpha_hi_kpc = sh.alpha_hi_coeff * clump_factor * h_val;
         let alpha_tot_kpc = alpha_hi_kpc + alpha_dust_kpc;
         let d_tau = alpha_tot_kpc * d_seg;
 
@@ -803,11 +854,11 @@ fn trace_single_photon(
             // Dust scattering: fluid-frame frequency preserved, direction updated via HG
             let r_norm = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
             let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-            let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) / v_th;
+            let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th;
             let mu_hg = sample_hg_mu(rng, DUST_HG_G);
             k = scatter_direction(k, mu_hg, rng);
             let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-            let x_lab_new = x_fl + (sh.v_radial_kms * mu_out) / v_th;
+            let x_lab_new = x_fl + (sh.v_radial_kms * mu_out) * inv_v_th;
             v_lab_kms = -x_lab_new * v_th;
             n_scat_physical = n_scat_physical.saturating_add(1);
             tau_target = -next_u01(rng).ln();
@@ -817,7 +868,7 @@ fn trace_single_photon(
         // Exact resonant HI Ly-alpha scattering in local fluid rest frame
         let r_norm = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
         let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-        let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) / v_th;
+        let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th;
 
         let u_par = sample_u_parallel_zme02(x_fl, a_v, rng);
         let x_atom = x_fl - u_par;
@@ -825,12 +876,9 @@ fn trace_single_photon(
         // Perpendicular thermal velocity (with exact core-skipping kick when |x_fl| < x_crit)
         let (u_perp1, u_perp2, scat_weight) = if x_crit_global > 0.0 && x_fl.abs() < x_crit_global {
             // Core-skipping acceleration: draw perpendicular speed above x_crit
-            let u_p = (x_crit_global * x_crit_global - next_u01(rng).ln()).sqrt();
+            let u_p = (x_crit_sq - next_u01(rng).ln()).sqrt();
             let phi_p = TAU * next_u01(rng);
-            // Physical core bounces skipped ~ exp(x_crit^2) / (1 + x_crit^2)
-            let est_bounces = ((x_crit_global * x_crit_global).exp() / (1.0 + x_crit_global * x_crit_global))
-                .clamp(1.0, 2.5e4) as usize;
-            (u_p * phi_p.cos(), u_p * phi_p.sin(), est_bounces)
+            (u_p * phi_p.cos(), u_p * phi_p.sin(), est_core_bounces)
         } else {
             // Exact 2D thermal Maxwellian (variance = 1/2 per component in v_th units!)
             let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
@@ -843,13 +891,12 @@ fn trace_single_photon(
         let k_new = scatter_direction(k, mu_scat, rng);
 
         // New fluid-frame frequency including exact recoil
-        let g_rec = recoil_param_g(sh.temp_k);
         let u_dot_kprime = u_par * mu_scat + sin_scat * (u_perp1 * phi_scat.cos() + u_perp2 * phi_scat.sin());
-        let x_fl_new = x_fl - u_par + u_dot_kprime + g_rec * (mu_scat - 1.0);
+        let x_fl_new = x_fl - u_par + u_dot_kprime + sh.g_rec * (mu_scat - 1.0);
 
         k = k_new;
         let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-        let x_lab_new = x_fl_new + (sh.v_radial_kms * mu_out) / v_th;
+        let x_lab_new = x_fl_new + (sh.v_radial_kms * mu_out) * inv_v_th;
         v_lab_kms = -x_lab_new * v_th;
         n_scat_physical = n_scat_physical.saturating_add(scat_weight);
 
@@ -862,7 +909,6 @@ fn trace_single_photon(
 
     // Fallback if photon reached MAX_MC_STEPS_PER_PHOTON:
     // If tau_dust == 0, conservation requires every photon escapes eventually!
-    let any_dust = shells.iter().any(|s| s.tau_dust > 0.0);
     if !any_dust {
         let b_proj = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().min(r_outer);
         PhotonOutcome {
@@ -950,6 +996,10 @@ fn assemble_mcrt_result(
     let tau0_line_center = n_hi_total * sigma0;
     let a_tau0 = voigt_a * tau0_line_center;
     let x_crit = compute_core_skip_xcrit(a_tau0, tau0_line_center);
+    let x_crit_sq = x_crit * x_crit;
+    let est_core_bounces = (x_crit_sq.exp() / (1.0 + x_crit_sq)).clamp(1.0, 2.5e4) as usize;
+    let prepared_shells: Vec<PreparedShell> = shells.iter().map(PreparedShell::from_shell).collect();
+    let any_dust = shells.iter().any(|s| s.tau_dust > 0.0);
 
     // Parallel Monte Carlo photon transport via rayon
     let outcomes: Vec<PhotonOutcome> = (0..n_photons)
@@ -962,11 +1012,14 @@ fn assemble_mcrt_result(
             let mut rng = SplitMix64::new(photon_seed);
             trace_single_photon(
                 i,
-                &shells,
+                &prepared_shells,
+                any_dust,
                 sigma_i_kms,
                 dust_albedo,
                 clump_covering_factor,
                 x_crit,
+                x_crit_sq,
+                est_core_bounces,
                 i < 8,
                 &mut rng,
             )
@@ -2270,5 +2323,53 @@ mod tests {
             (got_sigma_floor - expected_sigma_floor).abs() / expected_sigma_floor < 1.0e-5,
             "lower-clamped tau_dust/N_HI must stay coupled: expected {expected_sigma_floor:.6e}, got {got_sigma_floor:.6e}"
         );
+    }
+
+    #[test]
+    fn lya_mcrt_batch8_prepared_shell_constants_parity() {
+        let sh = RadialGasShell {
+            r_in_kpc: 2.5,
+            r_out_kpc: 12.5,
+            n_hi_cm3: 0.08,
+            temp_k: 1.5e4,
+            v_radial_kms: 180.0,
+            tau_dust: 0.35,
+        };
+        let prep = PreparedShell::from_shell(&sh);
+        let v_th = thermal_velocity_kms(sh.temp_k);
+        let a_v = voigt_damping_a(sh.temp_k);
+        let sigma0 = lya_sigma0_cm2(sh.temp_k);
+        let dr = sh.r_out_kpc - sh.r_in_kpc;
+        let g_rec = recoil_param_g(sh.temp_k);
+
+        assert!((prep.v_th - v_th).abs() <= 1e-12 * v_th);
+        assert!((prep.inv_v_th - 1.0 / v_th).abs() <= 1e-12 / v_th);
+        assert!((prep.a_v - a_v).abs() <= 1e-12 * a_v);
+        assert!((prep.g_rec - g_rec).abs() <= 1e-12 * g_rec);
+        assert!((prep.alpha_hi_coeff - sh.n_hi_cm3 * sigma0 * KPC_TO_CM).abs() <= 1e-12 * prep.alpha_hi_coeff);
+        assert!((prep.alpha_dust_base - sh.tau_dust / dr).abs() <= 1e-12 * prep.alpha_dust_base);
+        assert!((prep.r_in_sq - sh.r_in_kpc * sh.r_in_kpc).abs() <= 1e-12);
+        assert!((prep.r_out_sq - sh.r_out_kpc * sh.r_out_kpc).abs() <= 1e-12);
+
+        // Verify distance_to_shell_boundary inward & outward hits
+        let (d_in, hit_out_in) = distance_to_shell_boundary(
+            [5.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            prep.r_in_kpc,
+            prep.r_in_sq,
+            prep.r_out_sq,
+        );
+        assert!(!hit_out_in);
+        assert!((d_in - 2.5).abs() <= 1e-12);
+
+        let (d_out, hit_out_out) = distance_to_shell_boundary(
+            [5.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            prep.r_in_kpc,
+            prep.r_in_sq,
+            prep.r_out_sq,
+        );
+        assert!(hit_out_out);
+        assert!((d_out - 7.5).abs() <= 1e-12);
     }
 }
