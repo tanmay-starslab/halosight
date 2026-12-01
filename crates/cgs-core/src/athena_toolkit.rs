@@ -1302,8 +1302,21 @@ fn glm_clean_div_b_2d(
             let idx_l = j * nx + im;
             let idx_b = jm * nx + i;
 
+            let me_old = 0.5
+                * (grid[idx].bx * grid[idx].bx
+                    + grid[idx].by * grid[idx].by
+                    + grid[idx].bz * grid[idx].bz);
             grid[idx].bx -= dtdx * (f_bx[idx] - f_bx[idx_l]);
             grid[idx].by -= dtdy * (f_by[idx] - f_by[idx_b]);
+            let me_new = 0.5
+                * (grid[idx].bx * grid[idx].bx
+                    + grid[idx].by * grid[idx].by
+                    + grid[idx].bz * grid[idx].bz);
+            // Extended GLM (Dedner et al. 2002 Eq. 38): update total energy by the
+            // magnetic-energy change so divergence cleaning preserves thermal pressure
+            // instead of spuriously heating/cooling gas or tripping the energy floor.
+            grid[idx].e += me_new - me_old;
+
             let psi_next = psi[idx]
                 - dtdx * (f_psi_x[idx] - f_psi_x[idx_l])
                 - dtdy * (f_psi_y[idx] - f_psi_y[idx_b]);
@@ -2236,8 +2249,9 @@ mod tests {
             .to_cons(gamma);
             nx * ny
         ];
-        // Inject a localized Bx bump with nonzero div(B)
+        // Inject a localized Bx bump with nonzero div(B) at consistent thermal pressure p = 1.0
         grid[8 * nx + 8].bx = 0.5;
+        grid[8 * nx + 8].e += 0.5 * 0.5 * 0.5;
         let mut psi = vec![0.0_f64; nx * ny];
         let measure_max_div_b = |g: &[Cons]| -> f64 {
             let mut m = 0.0_f64;
@@ -2266,9 +2280,56 @@ mod tests {
             div_b_final < 0.25 * div_b_init,
             "GLM cleaning should strongly damp div(B): init={div_b_init}, final={div_b_final}"
         );
+        // Extended GLM energy update must preserve thermal pressure in every cell
+        for (idx, &u) in grid.iter().enumerate() {
+            let p = Prim::from_cons(u, gamma).p;
+            assert!(
+                (p - 1.0).abs() < 1e-12,
+                "GLM cleaning corrupted thermal pressure at cell {idx}: p={p}"
+            );
+        }
+
+        // 1b. Low-beta plasma (p = 1e-3, B = 1.0): cleaning must not drive thermal pressure
+        //     negative or trip the internal-energy floor.
+        let mut low_beta = vec![
+            Prim {
+                rho: 1.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+                p: 1.0e-3,
+                bx: 1.0,
+                by: 0.0,
+                bz: 0.0,
+            }
+            .to_cons(gamma);
+            nx * ny
+        ];
+        low_beta[8 * nx + 8] = Prim {
+            rho: 1.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            p: 1.0e-3,
+            bx: 1.5,
+            by: 0.0,
+            bz: 0.0,
+        }
+        .to_cons(gamma);
+        let mut psi_lb = vec![0.0_f64; nx * ny];
+        for _ in 0..20 {
+            glm_clean_div_b_2d(&mut low_beta, &mut psi_lb, nx, ny, dx, dy, dt, ch, gamma);
+        }
+        for (idx, &u) in low_beta.iter().enumerate() {
+            let p = Prim::from_cons(u, gamma).p;
+            assert!(
+                (p - 1.0e-3).abs() < 1e-12,
+                "low-beta GLM cleaning corrupted thermal pressure at cell {idx}: p={p}"
+            );
+        }
 
         // 2. Magnetized 2D Kelvin-Helmholtz at max CFL (0.45) with MC limiter must stay
-        //    stable, finite, and strictly conservative under SSP-RK2 + GLM.
+        //    stable, finite, and mass-conservative under SSP-RK2 + Extended GLM.
         let mut req = AthenaRunRequest::from_preset(AthenaProblemPreset::KelvinHelmholtz);
         req.nx = 32;
         req.ny = 32;
@@ -2278,7 +2339,13 @@ mod tests {
         req.slope_limiter = SlopeLimiterKind::Mc;
         let resp = run_athena_studio(&req).expect("magnetized 2D KH should succeed");
         assert!(resp.diagnostics.mass_rel_error < 1e-10);
-        assert!(resp.diagnostics.energy_rel_error < 1e-10);
+        // Extended GLM dissipates the unphysical divergent magnetic energy (small non-conservative
+        // source -B . grad(psi)), keeping total energy drift tightly bounded while preserving thermal p.
+        assert!(
+            resp.diagnostics.energy_rel_error < 1e-3,
+            "magnetized 2D KH energy drift too large: {}",
+            resp.diagnostics.energy_rel_error
+        );
         assert!(resp.diagnostics.min_density > 0.0 && resp.diagnostics.peak_density.is_finite());
         assert!(resp.diagnostics.max_div_b.is_finite());
     }
