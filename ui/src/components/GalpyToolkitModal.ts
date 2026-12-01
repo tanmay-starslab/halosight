@@ -648,12 +648,12 @@ export class GalpyToolkitModal {
                 </div>
                 <div class="galpy-tk-field">
                   <label class="galpy-tk-label" for="galpy-t-total">Duration (Gyr)</label>
-                  <input id="galpy-t-total" class="galpy-tk-input" type="number" step="0.1" min="0.05" max="10" />
+                  <input id="galpy-t-total" class="galpy-tk-input" type="number" step="0.05" min="0.05" max="10" />
                 </div>
               </div>
               <div class="galpy-tk-field">
                 <label class="galpy-tk-label" for="galpy-n-steps">Integration Steps</label>
-                <input id="galpy-n-steps" class="galpy-tk-input" type="number" step="100" min="50" max="4000" />
+                <input id="galpy-n-steps" class="galpy-tk-input" type="number" step="50" min="50" max="4000" />
               </div>
             </div>
 
@@ -732,7 +732,7 @@ export class GalpyToolkitModal {
               <div class="galpy-tk-grid2">
                 <div class="galpy-tk-field">
                   <label class="galpy-tk-label" for="galpy-prog-mass">Progenitor M (M☉)</label>
-                  <input id="galpy-prog-mass" class="galpy-tk-input" type="number" step="5000" min="100" max="100000000000" />
+                  <input id="galpy-prog-mass" class="galpy-tk-input" type="number" step="100" min="100" max="100000000000" />
                 </div>
                 <div class="galpy-tk-field">
                   <label class="galpy-tk-label" for="galpy-stream-n">Particles (even)</label>
@@ -851,7 +851,9 @@ export class GalpyToolkitModal {
 
   private readInputsIntoRequest(): void {
     const num = (id: string, fallback: number): number => {
-      const v = Number(this.q<HTMLInputElement>(id)?.value);
+      const raw = this.q<HTMLInputElement>(id)?.value.trim();
+      if (!raw) return fallback;
+      const v = Number(raw);
       return Number.isFinite(v) ? v : fallback;
     };
     const chk = (id: string): boolean => Boolean(this.q<HTMLInputElement>(id)?.checked);

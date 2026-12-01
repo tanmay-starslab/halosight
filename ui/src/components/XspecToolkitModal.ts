@@ -630,7 +630,7 @@ export class XspecToolkitModal {
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-exp">Exposure (ks)</label>
-                  <input id="xspec-exp" type="number" min="1" max="2000" step="5" value="50" />
+                  <input id="xspec-exp" type="number" min="1" max="2000" step="1" value="50" />
                 </div>
               </div>
             </div>
@@ -640,35 +640,35 @@ export class XspecToolkitModal {
               <div class="xspec-param-grid">
                 <div class="xspec-field">
                   <label for="xspec-nh">N<sub>H</sub> (10<sup>22</sup> cm<sup>&minus;2</sup>)</label>
-                  <input id="xspec-nh" type="number" min="0" max="50" step="0.05" value="0.08" />
+                  <input id="xspec-nh" type="number" min="0" max="50" step="any" value="0.08" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-gamma">&Gamma; (PL index)</label>
-                  <input id="xspec-gamma" type="number" min="0.5" max="4.5" step="0.05" value="1.85" />
+                  <input id="xspec-gamma" type="number" min="0.5" max="4.5" step="any" value="1.85" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-plnorm">PL norm</label>
-                  <input id="xspec-plnorm" type="number" min="0" max="5" step="0.002" value="0.012" />
+                  <input id="xspec-plnorm" type="number" min="0" max="5" step="any" value="0.012" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-kt">kT (keV)</label>
-                  <input id="xspec-kt" type="number" min="0.1" max="20" step="0.1" value="0.85" />
+                  <input id="xspec-kt" type="number" min="0.1" max="20" step="any" value="0.85" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-z">Z (Z<sub>&odot;</sub>)</label>
-                  <input id="xspec-z" type="number" min="0" max="5" step="0.1" value="0.6" />
+                  <input id="xspec-z" type="number" min="0" max="5" step="any" value="0.6" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-apecnorm">APEC norm</label>
-                  <input id="xspec-apecnorm" type="number" min="0" max="5" step="0.002" value="0.004" />
+                  <input id="xspec-apecnorm" type="number" min="0" max="5" step="any" value="0.004" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-tin">T<sub>in</sub> (keV)</label>
-                  <input id="xspec-tin" type="number" min="0.08" max="5" step="0.05" value="0.25" />
+                  <input id="xspec-tin" type="number" min="0.08" max="5" step="any" value="0.25" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-disknorm">diskbb norm</label>
-                  <input id="xspec-disknorm" type="number" min="0" max="50" step="0.01" value="0" />
+                  <input id="xspec-disknorm" type="number" min="0" max="50" step="any" value="0" />
                 </div>
               </div>
               <div class="xspec-actions">
