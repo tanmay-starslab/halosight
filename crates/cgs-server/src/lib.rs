@@ -283,6 +283,9 @@ pub struct AppState {
     pub derived_cache: Arc<DerivedDiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
+    /// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches so upstream
+    /// responses cannot redirect to arbitrary third-party or internal hosts.
+    pub hosted_http_client: reqwest::Client,
     /// Dedicated loopback-only HTTP client (`no_proxy` + `redirect::Policy::none`) for SAMP XML-RPC
     /// calls so the SAMP lockfile `secret` and `samp.private-key` never leak off loopback.
     pub samp_http_client: reqwest::Client,
@@ -312,6 +315,7 @@ impl AppState {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let hosted_http_client = routes_hosted::build_hosted_http_client();
         let samp_http_client = vo_api::build_samp_loopback_client();
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
@@ -350,6 +354,7 @@ impl AppState {
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
+            hosted_http_client,
             samp_http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),

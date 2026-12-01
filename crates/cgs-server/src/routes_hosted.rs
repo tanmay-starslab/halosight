@@ -49,7 +49,7 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     }
 
     let resp = match state
-        .http_client
+        .hosted_http_client
         .get(&upstream_url)
         .timeout(Duration::from_secs(4))
         .send()
@@ -104,6 +104,71 @@ fn resolve_confined_hf_url<'a>(
     let (entry, rel, url) = state.registry.resolve_hf_url(proxy_path)?;
     let url = confined_upstream_url(&url, &entry.hf_base_url)?;
     Some((entry, rel, url))
+}
+
+const MAX_HOSTED_REDIRECTS: usize = 5;
+
+fn is_hf_hosted_domain(host: &str) -> bool {
+    host == "huggingface.co"
+        || host.ends_with(".huggingface.co")
+        || host == "hf.co"
+        || host.ends_with(".hf.co")
+}
+
+/// Allow only HTTPS standard-port redirects that stay on the same host, or move between
+/// trusted Hugging Face hosts (`huggingface.co`, `*.huggingface.co`, `hf.co`, `*.hf.co`)
+/// for LFS/Xet CDN downloads. Rejects arbitrary cross-host redirects, HTTP downgrades,
+/// custom ports, IP literals, and loopback/metadata endpoints.
+pub(crate) fn is_allowed_hosted_redirect(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    if previous.scheme() != "https" || next.scheme() != "https" || next.port().is_some() {
+        return false;
+    }
+    let Some(prev_host) = previous.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let Some(next_host) = next.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if next_host == "localhost"
+        || next_host.ends_with(".localhost")
+        || next_host.starts_with('[')
+        || next_host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    if next_host == prev_host {
+        return true;
+    }
+    is_hf_hosted_domain(&prev_host) && is_hf_hosted_domain(&next_host)
+}
+
+/// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches.
+/// Blocks arbitrary cross-host redirects while preserving HTTPS same-host and HF CDN redirects.
+pub(crate) fn build_hosted_http_client() -> reqwest::Client {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_HOSTED_REDIRECTS {
+            return attempt.error("hosted upstream redirect limit exceeded");
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.error("missing previous URL in hosted redirect");
+        };
+        if is_allowed_hosted_redirect(prev, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("hosted upstream cross-host redirect blocked")
+        }
+    });
+    reqwest::Client::builder()
+        .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+        .redirect(policy)
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("fallback hosted reqwest client")
+        })
 }
 
 /// Return `url` only if it lies under `base/` and is already in the URL parser's canonical form,
@@ -214,7 +279,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
     }
 
     // 3. Fetch from Hugging Face and store atomically in local disk cache
-    let resp = match state.http_client.get(&upstream_url).send().await {
+    let resp = match state.hosted_http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
             state.circuit_breaker.record_failure(&host);
@@ -472,7 +537,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     }
 
     // 3. Cache miss or stale revalidation: fetch from Hugging Face and persist atomically
-    let resp = match state.http_client.get(&upstream_url).send().await {
+    let resp = match state.hosted_http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
             state.circuit_breaker.record_failure(&host);
@@ -792,7 +857,7 @@ pub(crate) async fn portals_asset_handler(
                     return (StatusCode::OK, headers, stale).into_response();
                 }
             } else {
-                match state.http_client.get(&upstream_url).send().await {
+                match state.hosted_http_client.get(&upstream_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         match read_body_capped(resp).await {
                             Ok(bytes) => {
@@ -1362,9 +1427,9 @@ fn is_valid_sightline_id(sid: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn normalize_hosted_base_url(raw: &str) -> Option<String> {
+pub(crate) fn normalize_hosted_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n', '?', '#']) {
         return None;
     }
     let with_slash = if trimmed.ends_with('/') {
@@ -1372,14 +1437,14 @@ fn normalize_hosted_base_url(raw: &str) -> Option<String> {
     } else {
         format!("{trimmed}/")
     };
-    if let Some(suffix) = with_slash.strip_prefix(HF_ALLOWED_PREFIX) {
-        let path_part = suffix.split(['?', '#']).next().unwrap_or("");
-        safe_join_relative(std::path::Path::new("/"), path_part)?;
-        return Some(with_slash);
+    if let Some(confined) = confined_upstream_url(&with_slash, HF_ALLOWED_PREFIX) {
+        let suffix = &confined[HF_ALLOWED_PREFIX.len()..];
+        safe_join_relative(std::path::Path::new("/"), suffix)?;
+        return Some(confined);
     }
     if let Some(rest) = with_slash.strip_prefix("/portals/") {
         let portal = rest.split('/').next().unwrap_or("");
-        if matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+        if matches!(portal, "cgm" | "icm" | "igm" | "ism") && !rest.contains('%') {
             safe_join_relative(std::path::Path::new("/"), rest)?;
             return Some(with_slash);
         }
@@ -1387,14 +1452,17 @@ fn normalize_hosted_base_url(raw: &str) -> Option<String> {
     None
 }
 
-async fn fetch_hosted_asset_bytes(
+pub(crate) async fn fetch_hosted_asset_bytes(
     state: &AppState,
     base_url: &str,
     rel_path: &str,
 ) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
     let rel_clean = rel_path.trim_start_matches('/');
     if base_url.starts_with(HF_ALLOWED_PREFIX) {
-        let full_url = format!("{base_url}{rel_clean}");
+        let raw_full_url = format!("{base_url}{rel_clean}");
+        let full_url = confined_upstream_url(&raw_full_url, HF_ALLOWED_PREFIX)
+            .filter(|u| !u.contains(['\r', '\n', '\0']))
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid hosted upstream URL".to_string()))?;
         let suffix = &full_url[HF_ALLOWED_PREFIX.len()..];
         let path_part = suffix.split(['?', '#']).next().unwrap_or("");
         let hf_cache_root = state.cache.root().join("hf");
@@ -1427,7 +1495,7 @@ async fn fetch_hosted_asset_bytes(
             ));
         }
 
-        let resp = match state.http_client.get(&full_url).send().await {
+        let resp = match state.hosted_http_client.get(&full_url).send().await {
             Ok(r) => r,
             Err(e) => {
                 state.circuit_breaker.record_failure(&host);
@@ -1506,7 +1574,7 @@ async fn fetch_hosted_asset_bytes(
                     return Ok((stale, "STALE"));
                 }
             } else {
-                match state.http_client.get(&upstream_url).send().await {
+                match state.hosted_http_client.get(&upstream_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         match read_body_capped(resp).await {
                             Ok(bytes) => {
@@ -1856,5 +1924,142 @@ mod tests {
 
         let resp = reqwest::get(&one_shot(HEAD, BODY).await).await.unwrap();
         assert_eq!(read_body_limited(resp, 64).await.unwrap(), &b"hello world"[..]);
+    }
+
+    #[test]
+    fn normalize_hosted_base_url_rejects_encoded_traversal_and_off_prefix() {
+        assert_eq!(
+            normalize_hosted_base_url(
+                "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main"
+            ),
+            Some(
+                "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            normalize_hosted_base_url("/portals/cgm/data"),
+            Some("/portals/cgm/data/".to_string())
+        );
+
+        for bad in [
+            // Encoded and double-encoded traversal escapes
+            "https://huggingface.co/datasets/tanmay-starslab/%2e%2e/attacker/repo/resolve/main",
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/%2e%2e/%2e%2e/attacker/repo",
+            "https://huggingface.co/datasets/tanmay-starslab/%252e%252e/attacker/repo",
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/..\\..\\attacker",
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/../other-repo",
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas?foo=bar",
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas#frag",
+            // Off-prefix and wrong-scheme URLs
+            "https://huggingface.co/datasets/other-user/cgm-atlas/resolve/main",
+            "https://huggingface.co/datasets/tanmay-starslab-evil/cgm-atlas/resolve/main",
+            "http://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main",
+            "https://evil.example/datasets/tanmay-starslab/cgm-atlas/resolve/main",
+            "http://169.254.169.254/latest/meta-data/",
+            // Portal path traversal
+            "/portals/cgm/%2e%2e/secret",
+            "/portals/unknown/data",
+        ] {
+            assert_eq!(
+                normalize_hosted_base_url(bad),
+                None,
+                "expected normalize_hosted_base_url to reject {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_hosted_asset_bytes_rejects_encoded_traversal_and_off_prefix() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-hosted-ssrf-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = AppState::new(&tmp, &tmp);
+
+        // Encoded traversal in base_url
+        let err = fetch_hosted_asset_bytes(
+            &state,
+            "https://huggingface.co/datasets/tanmay-starslab/%2e%2e/attacker/repo/resolve/main/",
+            "catalog.json",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Encoded traversal in rel_path
+        let err = fetch_hosted_asset_bytes(
+            &state,
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/",
+            "%2e%2e/%2e%2e/%2e%2e/attacker/secret.json",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Off-prefix URL
+        let err = fetch_hosted_asset_bytes(
+            &state,
+            "https://evil.example/datasets/tanmay-starslab/cgm-atlas/",
+            "catalog.json",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hosted_redirect_policy_blocks_arbitrary_cross_host_and_downgrades() {
+        let hf = reqwest::Url::parse(
+            "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json",
+        )
+        .unwrap();
+        let hf_same = reqwest::Url::parse("https://huggingface.co/other/path").unwrap();
+        let hf_cdn = reqwest::Url::parse("https://cas-bridge.xethub.hf.co/blob/123").unwrap();
+        let hf_lfs = reqwest::Url::parse("https://cdn-lfs.huggingface.co/blob/123").unwrap();
+        assert!(is_allowed_hosted_redirect(&hf, &hf_same));
+        assert!(is_allowed_hosted_redirect(&hf, &hf_cdn));
+        assert!(is_allowed_hosted_redirect(&hf, &hf_lfs));
+
+        let portal = reqwest::Url::parse("https://galaxies.tanmaysingh.uk/data/catalog.json").unwrap();
+        let portal_same = reqwest::Url::parse("https://galaxies.tanmaysingh.uk/data/v2/catalog.json").unwrap();
+        assert!(is_allowed_hosted_redirect(&portal, &portal_same));
+        // Non-HF portal cannot redirect to HF or any other host
+        assert!(!is_allowed_hosted_redirect(&portal, &hf_cdn));
+
+        for blocked in [
+            "https://evil.example/pwn",
+            "https://huggingface.co.evil.example/pwn",
+            "http://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json",
+            "https://huggingface.co:8443/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/admin",
+            "https://[::1]/admin",
+            "https://localhost/admin",
+        ] {
+            let next = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                !is_allowed_hosted_redirect(&hf, &next),
+                "expected redirect to {blocked} to be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_http_client_refuses_cross_host_redirect() {
+        let url = one_shot(
+            "HTTP/1.1 302 Found\r\nLocation: https://evil.example/secret\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        )
+        .await;
+        let client = build_hosted_http_client();
+        let err = client.get(&url).send().await.unwrap_err();
+        assert!(
+            err.is_redirect(),
+            "expected redirect error from hosted_http_client, got: {err}"
+        );
     }
 }
