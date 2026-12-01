@@ -1226,9 +1226,10 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
     let d_l_mpc = req
         .distance_mpc
         .or(spec.distance_mpc)
-        .filter(|v| v.is_finite() && *v > 0.1)
-        .unwrap_or_else(|| transient_luminosity_distance_mpc(z));
-    let distance_modulus = 5.0 * (d_l_mpc * 1.0e6 / 10.0).log10();
+        .filter(|v| v.is_finite() && *v > 0.01)
+        .unwrap_or_else(|| transient_luminosity_distance_mpc(z))
+        .clamp(0.01, 1.0e6);
+    let distance_modulus = 5.0 * (d_l_mpc.log10() + 5.0);
 
     let m_ej = req
         .m_ej_msun
@@ -2603,5 +2604,30 @@ mod tests {
         let snr = compute_snr_feedback(&snr_req, None);
         assert!(snr.p_term_msun_kms.is_finite() && snr.r_sf_pc.is_finite());
         assert!(snr.evolution.iter().all(|p| p.radius_pc.is_finite()));
+    }
+
+    #[test]
+    fn extreme_distance_mpc_is_clamped_and_json_wire_safe() {
+        let req = TransientLightcurveRequest {
+            distance_mpc: Some(1.0e305),
+            ..Default::default()
+        };
+        let lc = compute_transient_lightcurve(&req);
+        assert!(lc.distance_mpc.is_finite() && lc.distance_mpc <= 1.0e6);
+        assert!(lc.distance_modulus.is_finite());
+        assert!(lc.peak_mag_g.is_finite());
+        assert!(lc.peak_mag_r.is_finite());
+        assert!(lc
+            .lightcurve
+            .iter()
+            .all(|p| p.mag_u.is_finite()
+                && p.mag_g.is_finite()
+                && p.mag_r.is_finite()
+                && p.mag_i.is_finite()
+                && p.mag_z.is_finite()
+                && p.mag_y.is_finite()));
+        let json = serde_json::to_string(&lc).expect("serialize TransientLightcurveResult");
+        let _: TransientLightcurveResult =
+            serde_json::from_str(&json).expect("round-trip deserialize TransientLightcurveResult");
     }
 }

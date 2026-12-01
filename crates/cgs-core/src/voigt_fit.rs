@@ -1038,6 +1038,15 @@ fn resolve_transition(
         .or_else(|| cat.map(|c| c.label.to_string()))
         .unwrap_or_else(|| line_id.clone());
 
+    const MAX_ABS_FLUX: f64 = 1.0e12;
+    if t.flux[..n]
+        .iter()
+        .any(|&f| f.is_finite() && f.abs() > MAX_ABS_FLUX)
+    {
+        return Err(
+            "Transition flux values exceed maximum supported magnitude (|flux| <= 1e12)".into(),
+        );
+    }
     let vel_kms: Vec<f64> = t.vel_kms[..n].to_vec();
     let flux: Vec<f64> = t.flux[..n]
         .iter()
@@ -1908,12 +1917,18 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     }
 
     // Final Jacobian & true covariance matrix Cov = (J^T W J)^-1 * max(1, chi2_red)
+    if !chi2.is_finite() {
+        return Err(
+            "Voigt fit chi2 overflowed to a non-finite value; check flux and flux_err scaling"
+                .into(),
+        );
+    }
     let dof = n_data.saturating_sub(n_params).max(1);
     let chi2_red = chi2 / (dof as f64);
     let aic = chi2 + 2.0 * (n_params as f64);
     let bic = chi2 + (n_params as f64) * ((n_data.max(1) as f64).ln());
 
-    let cov_scale = chi2_red.max(1.0);
+    let cov_scale = chi2_red.clamp(1.0, 1.0e12);
     let covariance: Vec<Vec<f64>> = if n_params > 0 {
         let jac = compute_jacobian(
             &comps,
@@ -1938,7 +1953,8 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         let mut inv = invert_matrix(&h_mat);
         for row in &mut inv {
             for val in row.iter_mut() {
-                *val *= cov_scale;
+                let scaled = *val * cov_scale;
+                *val = if scaled.is_finite() { scaled } else { 0.0 };
             }
         }
         inv
@@ -5516,5 +5532,63 @@ mod tests {
         data.resize(FITS_BLOCK_BYTES, 0);
         fits.extend_from_slice(&data);
         assert!(parse_fits_1d_spectrum(&fits, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn test_fit_voigt_lm_rejects_huge_flux_and_keeps_covariance_finite() {
+        let n = 40;
+        let vel: Vec<f64> = (0..n).map(|i| -100.0 + i as f64 * 5.0).collect();
+        let req_huge = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: vel.clone(),
+                flux: vec![1.0e160; n],
+                flux_err: vec![1.0e-4; n],
+                resolving_power: None,
+                lsf: None,
+            }],
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: 0.0,
+                log10_n_cm2: 14.0,
+                b_kms: 25.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            resolving_power: Some(18_000.0),
+            lsf: None,
+            max_iterations: Some(15),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: None,
+        };
+        assert!(
+            fit_voigt_lm(&req_huge).is_err(),
+            "extreme flux (1e160) must be rejected instead of overflowing chi2/covariance to Inf/NaN"
+        );
+
+        // Large but permitted flux (1e10) must still produce strictly finite stats & covariance
+        let mut req_large = req_huge;
+        req_large.transitions[0].flux = vec![1.0e10; n];
+        let res = fit_voigt_lm(&req_large).expect("bounded large flux should fit cleanly");
+        assert!(res.chi2.is_finite());
+        assert!(res.chi2_red.is_finite());
+        assert!(res.aic.is_finite());
+        assert!(res.bic.is_finite());
+        assert!(res
+            .covariance
+            .iter()
+            .flat_map(|row| row.iter())
+            .all(|v| v.is_finite()));
+        let json = serde_json::to_string(&res).expect("serialize VoigtLmResult");
+        let _: VoigtLmResult =
+            serde_json::from_str(&json).expect("round-trip deserialize VoigtLmResult");
     }
 }

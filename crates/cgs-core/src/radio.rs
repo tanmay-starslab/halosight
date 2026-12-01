@@ -710,12 +710,12 @@ pub fn compute_synchrotron_maps(
         2.2
     };
     let eta_cr = if req.eta_cr.is_finite() && req.eta_cr > 0.0 {
-        req.eta_cr
+        req.eta_cr.clamp(1.0e-4, 10.0)
     } else {
         0.10
     };
     let zeta_cr = if req.zeta_cr.is_finite() && req.zeta_cr > 0.0 {
-        req.zeta_cr
+        req.zeta_cr.clamp(1.0e-5, 1.0)
     } else {
         0.01
     };
@@ -732,10 +732,10 @@ pub fn compute_synchrotron_maps(
     };
 
     let half_ext = match req.half_extent_kpc {
-        Some(h) if h.is_finite() && h > 0.0 => h,
+        Some(h) if h.is_finite() && h > 0.0 => h.clamp(0.1, 1.0e5),
         _ => (snapshot.meta.rvir_kpc * 0.55)
             .max(snapshot.meta.box_size_kpc * 0.25)
-            .max(1.0),
+            .clamp(1.0, 1.0e5),
     };
     let pix_kpc = (2.0 * half_ext) / (size as f64);
     let inv_pix_kpc = 1.0 / pix_kpc;
@@ -2636,5 +2636,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn synchrotron_extreme_cr_and_half_extent_clamped_and_json_wire_safe() {
+        let snap = generate_demo_radio_disk(800);
+        let req = SynchrotronRequest {
+            size: 32,
+            eta_cr: 1.0e308,
+            zeta_cr: 1.0e308,
+            half_extent_kpc: Some(1.0e160),
+            ..Default::default()
+        };
+        let res = compute_synchrotron_maps(&snap, &req);
+        assert!(res.half_extent_kpc.is_finite() && res.half_extent_kpc <= 1.0e5);
+        assert!(res.peak_i_jy_beam.is_finite());
+        assert!(res.total_flux_jy.is_finite());
+        assert!(res.stokes_i_jy_beam.iter().all(|v| v.is_finite()));
+        assert!(res.stokes_q_jy_beam.iter().all(|v| v.is_finite()));
+        assert!(res.stokes_u_jy_beam.iter().all(|v| v.is_finite()));
+        assert!(res.polarized_p_jy_beam.iter().all(|v| v.is_finite()));
+        let json = serde_json::to_string(&res).expect("serialize SynchrotronMapResult");
+        let _: SynchrotronMapResult =
+            serde_json::from_str(&json).expect("round-trip deserialize SynchrotronMapResult");
     }
 }
