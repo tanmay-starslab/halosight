@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 270" width="1140" height="270" role="img" aria-labelledby="pipe-title pipe-desc">
-  <title id="pipe-title">Cosmic Gas Studio Radiative-Transfer Physics Pipeline</title>
+  <title id="pipe-title">HaloSight Radiative-Transfer Physics Pipeline</title>
   <desc id="pipe-desc">Six-stage pure-Rust pipeline from simulation snapshot or cutout through exact SALSA Voronoi bisector ray-stepping, 4D CLOUDY c17.03 ionization LUT, FP64 Weideman Voigt synthesis, LSF convolution and photon noise, to observational kinematics and Curve of Growth.</desc>
   <defs>
     <marker id="pipe-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
