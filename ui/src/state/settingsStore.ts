@@ -77,7 +77,61 @@ export type CosmologyPreset = 'planck18' | 'wmap9' | 'tng';
 export type CacheQuotaMb = 256 | 512 | 1024 | 2048 | 4096;
 
 export type AiProviderId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'ollama';
+export type AiFallbackProviderId = AiProviderId | 'none';
+export type AiReasoningEffort = 'low' | 'medium' | 'high';
+export type AiKeyStorageMode = 'session' | 'device';
 export type AiToolPolicy = 'ask' | 'read_only_auto' | 'full_auto';
+export type AiToolId =
+  | 'raycast'
+  | 'voigt_fit'
+  | 'tng_spectra'
+  | 'field_map'
+  | 'survey'
+  | 'export'
+  | 'slurm';
+
+export const AI_PROVIDER_ORDER: readonly AiProviderId[] = [
+  'anthropic',
+  'openai',
+  'gemini',
+  'openrouter',
+  'ollama',
+];
+
+export const AI_TOOL_ORDER: readonly AiToolId[] = [
+  'raycast',
+  'voigt_fit',
+  'tng_spectra',
+  'field_map',
+  'survey',
+  'export',
+  'slurm',
+];
+
+export interface AiToolMeta {
+  id: AiToolId;
+  label: string;
+  scope: 'read' | 'write' | 'hpc';
+  defaultEnabled: boolean;
+}
+
+export const AI_TOOL_CATALOG: readonly AiToolMeta[] = [
+  { id: 'raycast', label: 'raycast', scope: 'read', defaultEnabled: true },
+  { id: 'voigt_fit', label: 'voigt_fit', scope: 'read', defaultEnabled: true },
+  { id: 'tng_spectra', label: 'tng_spectra', scope: 'read', defaultEnabled: true },
+  { id: 'field_map', label: 'field_map', scope: 'read', defaultEnabled: true },
+  { id: 'survey', label: 'survey', scope: 'read', defaultEnabled: true },
+  { id: 'export', label: 'export', scope: 'write', defaultEnabled: true },
+  { id: 'slurm', label: 'slurm', scope: 'hpc', defaultEnabled: false },
+];
+
+export interface AiProviderProfile {
+  baseUrl: string;
+  modelId: string;
+  reasoningEffort: AiReasoningEffort;
+  temperature: number;
+  maxOutputTokens: number;
+}
 
 export interface StudioSettings {
   // Tooltips & Guidance
@@ -126,46 +180,91 @@ export interface StudioSettings {
   aiProvider: AiProviderId;
   aiBaseUrl: string;
   aiModelId: string;
+  aiProfiles: Record<AiProviderId, AiProviderProfile>;
   aiToolPolicy: AiToolPolicy;
+  aiToolAllowlist: Record<AiToolId, boolean>;
+  aiFallbackProvider: AiFallbackProviderId;
+  aiMaxToolSteps: number;
+  aiTokenBudget: number;
 }
 
 export interface AiProviderDefaults {
   label: string;
+  shortLabel: string;
   baseUrl: string;
   modelId: string;
+  modelPresets: readonly string[];
   requiresKey: boolean;
+  defaultReasoningEffort: AiReasoningEffort;
+  defaultTemperature: number;
+  defaultMaxOutputTokens: number;
 }
 
 export const AI_PROVIDER_DEFAULTS: Record<AiProviderId, AiProviderDefaults> = {
   anthropic: {
     label: 'Anthropic',
+    shortLabel: 'Anthropic',
     baseUrl: 'https://api.anthropic.com',
     modelId: 'claude-sonnet-4-20250514',
+    modelPresets: [
+      'claude-sonnet-4-20250514',
+      'claude-opus-4-20250514',
+      'claude-3-7-sonnet-20250219',
+      'claude-3-5-haiku-20241022',
+    ],
     requiresKey: true,
+    defaultReasoningEffort: 'medium',
+    defaultTemperature: 0.2,
+    defaultMaxOutputTokens: 4096,
   },
   openai: {
     label: 'OpenAI',
+    shortLabel: 'OpenAI',
     baseUrl: 'https://api.openai.com/v1',
     modelId: 'gpt-4.1',
+    modelPresets: ['gpt-4.1', 'gpt-4.1-mini', 'o4-mini', 'o3'],
     requiresKey: true,
+    defaultReasoningEffort: 'medium',
+    defaultTemperature: 0.2,
+    defaultMaxOutputTokens: 4096,
   },
   gemini: {
     label: 'Google Gemini',
+    shortLabel: 'Gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     modelId: 'gemini-2.5-pro',
+    modelPresets: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'],
     requiresKey: true,
+    defaultReasoningEffort: 'medium',
+    defaultTemperature: 0.2,
+    defaultMaxOutputTokens: 4096,
   },
   openrouter: {
     label: 'OpenRouter',
+    shortLabel: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
     modelId: 'anthropic/claude-sonnet-4',
+    modelPresets: [
+      'anthropic/claude-sonnet-4',
+      'openai/gpt-4.1',
+      'google/gemini-2.5-pro',
+      'deepseek/deepseek-r1',
+    ],
     requiresKey: true,
+    defaultReasoningEffort: 'medium',
+    defaultTemperature: 0.2,
+    defaultMaxOutputTokens: 4096,
   },
   ollama: {
-    label: 'Local Ollama',
+    label: 'Local Ollama / Custom',
+    shortLabel: 'Ollama',
     baseUrl: 'http://localhost:11434/v1',
     modelId: 'llama3.1:8b',
+    modelPresets: ['llama3.1:8b', 'qwen2.5:14b', 'deepseek-r1:14b', 'mistral-nemo:12b'],
     requiresKey: false,
+    defaultReasoningEffort: 'medium',
+    defaultTemperature: 0.2,
+    defaultMaxOutputTokens: 4096,
   },
 };
 
@@ -173,7 +272,15 @@ export interface AiProviderRuntimeConfig {
   provider: AiProviderId;
   baseUrl: string;
   modelId: string;
+  reasoningEffort: AiReasoningEffort;
+  temperature: number;
+  maxOutputTokens: number;
   toolPolicy: AiToolPolicy;
+  toolAllowlist: Record<AiToolId, boolean>;
+  fallbackProvider: AiFallbackProviderId;
+  fallbackChain: AiProviderId[];
+  maxToolSteps: number;
+  tokenBudget: number;
   hasSessionKey: boolean;
 }
 
@@ -191,10 +298,15 @@ export type SettingsListener = (
 export const SETTINGS_STORAGE_KEY = 'cgs_studio_settings_v1';
 const AI_SESSION_KEY_STORAGE = 'cgs_ai_session_api_key';
 const AI_SESSION_OPT_IN_STORAGE = 'cgs_ai_session_opt_in';
+const AI_PROVIDER_SESSION_KEY_PREFIX = 'cgs_ai_session_api_key_';
+const AI_PROVIDER_DEVICE_KEY_PREFIX = 'cgs_ai_device_api_key_';
+const AI_PROVIDER_KEY_MODE_PREFIX = 'cgs_ai_key_storage_mode_';
 
-// Ephemeral in-memory BYO-AI key. Never written to localStorage, exported JSON, or logs.
+// Ephemeral in-memory BYO-AI keys. Never written to SETTINGS_STORAGE_KEY, exported JSON, or logs.
 let memoryAiApiKey = '';
 let aiKeyHydrated = false;
+const memoryProviderKeys: Partial<Record<AiProviderId, string>> = {};
+const providerKeyHydrated = new Set<AiProviderId>();
 
 /**
  * Validate a BYO-AI API key: trims leading/trailing whitespace, then rejects
@@ -289,6 +401,129 @@ export function clearAiSessionApiKey(): void {
     sessionStorage.removeItem(AI_SESSION_KEY_STORAGE);
   } catch {
     // sessionStorage unavailable
+  }
+}
+
+export function getAiKeyStorageMode(provider: AiProviderId): AiKeyStorageMode {
+  try {
+    const raw = localStorage.getItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
+    if (raw === 'device') return 'device';
+  } catch {
+    // localStorage unavailable
+  }
+  return 'session';
+}
+
+function hydrateProviderKeyOnce(provider: AiProviderId): void {
+  if (providerKeyHydrated.has(provider)) return;
+  providerKeyHydrated.add(provider);
+  const mode = getAiKeyStorageMode(provider);
+  try {
+    const raw =
+      mode === 'device'
+        ? localStorage.getItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`)
+        : sessionStorage.getItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+    if (raw) {
+      const cleaned = sanitizeAiApiKey(raw);
+      if (cleaned) {
+        memoryProviderKeys[provider] = cleaned;
+      } else if (mode === 'device') {
+        localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+      } else {
+        sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+      }
+    }
+  } catch {
+    // storage unavailable
+  }
+}
+
+export function setAiKeyStorageMode(provider: AiProviderId, mode: AiKeyStorageMode): void {
+  hydrateProviderKeyOnce(provider);
+  const existing = memoryProviderKeys[provider] ?? '';
+  try {
+    if (mode === 'device') {
+      localStorage.setItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`, 'device');
+      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+      if (existing) {
+        localStorage.setItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`, existing);
+      }
+    } else {
+      localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
+      localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+      if (existing) {
+        sessionStorage.setItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`, existing);
+      }
+    }
+  } catch {
+    // storage unavailable
+  }
+}
+
+export function getAiProviderApiKey(provider: AiProviderId): string | undefined {
+  hydrateProviderKeyOnce(provider);
+  const key = memoryProviderKeys[provider];
+  if (key && key.length > 0) return key;
+  return undefined;
+}
+
+export function setAiProviderApiKey(
+  provider: AiProviderId,
+  raw: string,
+  mode?: AiKeyStorageMode,
+): boolean {
+  hydrateProviderKeyOnce(provider);
+  const cleaned = sanitizeAiApiKey(raw);
+  const effectiveMode = mode ?? getAiKeyStorageMode(provider);
+  if (cleaned) {
+    memoryProviderKeys[provider] = cleaned;
+  } else {
+    delete memoryProviderKeys[provider];
+  }
+  try {
+    if (effectiveMode === 'device') {
+      localStorage.setItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`, 'device');
+      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+      if (cleaned) {
+        localStorage.setItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`, cleaned);
+      } else {
+        localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+      }
+    } else {
+      localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
+      localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+      if (cleaned) {
+        sessionStorage.setItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`, cleaned);
+      } else {
+        sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+      }
+    }
+  } catch {
+    // storage unavailable
+  }
+  return cleaned.length > 0;
+}
+
+export function clearAiProviderApiKey(provider: AiProviderId): void {
+  delete memoryProviderKeys[provider];
+  providerKeyHydrated.add(provider);
+  try {
+    sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+    localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+  } catch {
+    // storage unavailable
+  }
+}
+
+export function clearAllAiProviderApiKeys(): void {
+  clearAiSessionApiKey();
+  for (const p of AI_PROVIDER_ORDER) {
+    clearAiProviderApiKey(p);
+    try {
+      localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${p}`);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -459,8 +694,180 @@ function isValidAiProvider(v: unknown): v is AiProviderId {
   );
 }
 
+function isValidAiFallbackProvider(v: unknown): v is AiFallbackProviderId {
+  return v === 'none' || isValidAiProvider(v);
+}
+
+function isValidAiReasoningEffort(v: unknown): v is AiReasoningEffort {
+  return v === 'low' || v === 'medium' || v === 'high';
+}
+
 function isValidAiToolPolicy(v: unknown): v is AiToolPolicy {
   return v === 'ask' || v === 'read_only_auto' || v === 'full_auto';
+}
+
+export function clampAiTemperature(v: unknown, fallback = 0.2): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.round(Math.max(0, Math.min(2, v)) * 100) / 100;
+}
+
+export function clampAiMaxOutputTokens(v: unknown, fallback = 4096): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(256, Math.min(32768, Math.round(v)));
+}
+
+export function clampAiMaxToolSteps(v: unknown, fallback = 12): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(1, Math.min(50, Math.round(v)));
+}
+
+export function clampAiTokenBudget(v: unknown, fallback = 32000): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(2048, Math.min(200000, Math.round(v)));
+}
+
+export function getDefaultAiProfiles(): Record<AiProviderId, AiProviderProfile> {
+  return {
+    anthropic: {
+      baseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
+      modelId: AI_PROVIDER_DEFAULTS.anthropic.modelId,
+      reasoningEffort: AI_PROVIDER_DEFAULTS.anthropic.defaultReasoningEffort,
+      temperature: AI_PROVIDER_DEFAULTS.anthropic.defaultTemperature,
+      maxOutputTokens: AI_PROVIDER_DEFAULTS.anthropic.defaultMaxOutputTokens,
+    },
+    openai: {
+      baseUrl: AI_PROVIDER_DEFAULTS.openai.baseUrl,
+      modelId: AI_PROVIDER_DEFAULTS.openai.modelId,
+      reasoningEffort: AI_PROVIDER_DEFAULTS.openai.defaultReasoningEffort,
+      temperature: AI_PROVIDER_DEFAULTS.openai.defaultTemperature,
+      maxOutputTokens: AI_PROVIDER_DEFAULTS.openai.defaultMaxOutputTokens,
+    },
+    gemini: {
+      baseUrl: AI_PROVIDER_DEFAULTS.gemini.baseUrl,
+      modelId: AI_PROVIDER_DEFAULTS.gemini.modelId,
+      reasoningEffort: AI_PROVIDER_DEFAULTS.gemini.defaultReasoningEffort,
+      temperature: AI_PROVIDER_DEFAULTS.gemini.defaultTemperature,
+      maxOutputTokens: AI_PROVIDER_DEFAULTS.gemini.defaultMaxOutputTokens,
+    },
+    openrouter: {
+      baseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
+      modelId: AI_PROVIDER_DEFAULTS.openrouter.modelId,
+      reasoningEffort: AI_PROVIDER_DEFAULTS.openrouter.defaultReasoningEffort,
+      temperature: AI_PROVIDER_DEFAULTS.openrouter.defaultTemperature,
+      maxOutputTokens: AI_PROVIDER_DEFAULTS.openrouter.defaultMaxOutputTokens,
+    },
+    ollama: {
+      baseUrl: AI_PROVIDER_DEFAULTS.ollama.baseUrl,
+      modelId: AI_PROVIDER_DEFAULTS.ollama.modelId,
+      reasoningEffort: AI_PROVIDER_DEFAULTS.ollama.defaultReasoningEffort,
+      temperature: AI_PROVIDER_DEFAULTS.ollama.defaultTemperature,
+      maxOutputTokens: AI_PROVIDER_DEFAULTS.ollama.defaultMaxOutputTokens,
+    },
+  };
+}
+
+export function getDefaultAiToolAllowlist(): Record<AiToolId, boolean> {
+  return {
+    raycast: true,
+    voigt_fit: true,
+    tng_spectra: true,
+    field_map: true,
+    survey: true,
+    export: true,
+    slurm: false,
+  };
+}
+
+export function sanitizeAiProviderProfile(
+  provider: AiProviderId,
+  raw: unknown,
+  base?: AiProviderProfile,
+): AiProviderProfile {
+  const def = base ?? getDefaultAiProfiles()[provider];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...def };
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    baseUrl: obj.baseUrl !== undefined ? sanitizeBaseUrl(obj.baseUrl, def.baseUrl) : def.baseUrl,
+    modelId: obj.modelId !== undefined ? sanitizeModelId(obj.modelId, def.modelId) : def.modelId,
+    reasoningEffort: isValidAiReasoningEffort(obj.reasoningEffort)
+      ? obj.reasoningEffort
+      : def.reasoningEffort,
+    temperature:
+      obj.temperature !== undefined
+        ? clampAiTemperature(obj.temperature, def.temperature)
+        : def.temperature,
+    maxOutputTokens:
+      obj.maxOutputTokens !== undefined
+        ? clampAiMaxOutputTokens(obj.maxOutputTokens, def.maxOutputTokens)
+        : def.maxOutputTokens,
+  };
+}
+
+export function sanitizeAiToolAllowlist(
+  raw: unknown,
+  base?: Record<AiToolId, boolean>,
+): Record<AiToolId, boolean> {
+  const out: Record<AiToolId, boolean> = { ...(base ?? getDefaultAiToolAllowlist()) };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const obj = raw as Record<string, unknown>;
+  for (const id of AI_TOOL_ORDER) {
+    if (typeof obj[id] === 'boolean') {
+      out[id] = obj[id] as boolean;
+    }
+  }
+  return out;
+}
+
+/** Check whether a tool ID is permitted by the active (or supplied) AI tool allowlist. Fail-closed for unknown tools. */
+export function isAiToolAllowed(
+  toolId: string,
+  allowlist?: Record<AiToolId, boolean>,
+): boolean {
+  const normalized = typeof toolId === 'string' ? toolId.trim().toLowerCase() : '';
+  if (!normalized) return false;
+  const list = allowlist ?? settingsStore.get().aiToolAllowlist;
+  if (Object.prototype.hasOwnProperty.call(list, normalized)) {
+    return Boolean(list[normalized as AiToolId]);
+  }
+  return false;
+}
+
+/** Return deduplicated tool IDs from `toolIds` that are blocked by the AI tool allowlist. */
+export function findBlockedAiTools(
+  toolIds: readonly string[],
+  allowlist?: Record<AiToolId, boolean>,
+): string[] {
+  const seen = new Set<string>();
+  const blocked: string[] = [];
+  for (const raw of toolIds) {
+    const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    if (!isAiToolAllowed(normalized, allowlist)) {
+      blocked.push(normalized);
+    }
+  }
+  return blocked;
+}
+
+/** Filter a list of tool specs to only those enabled in the AI tool allowlist. */
+export function filterAllowedAiTools<T extends { name: string }>(
+  tools: readonly T[],
+  allowlist?: Record<AiToolId, boolean>,
+): T[] {
+  return tools.filter((t) => isAiToolAllowed(t.name, allowlist));
+}
+
+export function resolveAiFallbackChain(
+  primary: AiProviderId,
+  fallback: AiFallbackProviderId,
+): AiProviderId[] {
+  if (fallback === 'none' || fallback === primary) {
+    return [primary];
+  }
+  return [primary, fallback];
 }
 
 export function sanitizeBaseUrl(v: unknown, fallback: string): string {
@@ -528,7 +935,12 @@ export function getDefaultSettings(): StudioSettings {
     aiProvider: 'anthropic',
     aiBaseUrl: AI_PROVIDER_DEFAULTS.anthropic.baseUrl,
     aiModelId: AI_PROVIDER_DEFAULTS.anthropic.modelId,
+    aiProfiles: getDefaultAiProfiles(),
     aiToolPolicy: 'ask',
+    aiToolAllowlist: getDefaultAiToolAllowlist(),
+    aiFallbackProvider: 'none',
+    aiMaxToolSteps: 12,
+    aiTokenBudget: 32000,
   };
 }
 
@@ -536,6 +948,8 @@ export function getDefaultSettings(): StudioSettings {
 export function sanitizeSettingsPatch(
   raw: Record<string, unknown>,
   currentProvider?: AiProviderId,
+  currentProfiles?: Record<AiProviderId, AiProviderProfile>,
+  currentAllowlist?: Record<AiToolId, boolean>,
 ): Partial<StudioSettings> {
   const out: Partial<StudioSettings> = {};
   if (typeof raw.tooltipsEnabled === 'boolean') out.tooltipsEnabled = raw.tooltipsEnabled;
@@ -599,9 +1013,73 @@ export function sanitizeSettingsPatch(
   if (raw.aiModelId !== undefined) {
     out.aiModelId = sanitizeModelId(raw.aiModelId, AI_PROVIDER_DEFAULTS[effectiveProvider].modelId);
   }
+  if (raw.aiProfiles && typeof raw.aiProfiles === 'object' && !Array.isArray(raw.aiProfiles)) {
+    const rawProfiles = raw.aiProfiles as Record<string, unknown>;
+    const defaults = getDefaultAiProfiles();
+    const baseProfiles = currentProfiles ?? defaults;
+    const profiles = {} as Record<AiProviderId, AiProviderProfile>;
+    for (const p of AI_PROVIDER_ORDER) {
+      profiles[p] = sanitizeAiProviderProfile(p, rawProfiles[p], baseProfiles[p] ?? defaults[p]);
+    }
+    out.aiProfiles = profiles;
+  }
   if (isValidAiToolPolicy(raw.aiToolPolicy)) out.aiToolPolicy = raw.aiToolPolicy;
+  if (
+    raw.aiToolAllowlist &&
+    typeof raw.aiToolAllowlist === 'object' &&
+    !Array.isArray(raw.aiToolAllowlist)
+  ) {
+    out.aiToolAllowlist = sanitizeAiToolAllowlist(raw.aiToolAllowlist, currentAllowlist);
+  }
+  if (isValidAiFallbackProvider(raw.aiFallbackProvider)) {
+    out.aiFallbackProvider =
+      raw.aiFallbackProvider === effectiveProvider ? 'none' : raw.aiFallbackProvider;
+  }
+  if (raw.aiMaxToolSteps !== undefined) {
+    out.aiMaxToolSteps = clampAiMaxToolSteps(raw.aiMaxToolSteps);
+  }
+  if (raw.aiTokenBudget !== undefined) {
+    out.aiTokenBudget = clampAiTokenBudget(raw.aiTokenBudget);
+  }
 
   return out;
+}
+
+function normalizeAiSettingsPatch(
+  sanitized: Partial<StudioSettings>,
+  base: Pick<StudioSettings, 'aiProvider' | 'aiProfiles' | 'aiFallbackProvider'>,
+): Partial<StudioSettings> {
+  const normalized: Partial<StudioSettings> = { ...sanitized };
+  const nextProvider = normalized.aiProvider ?? base.aiProvider;
+  const baseProfiles = normalized.aiProfiles ?? base.aiProfiles;
+  const mergedProfiles: Record<AiProviderId, AiProviderProfile> = {
+    anthropic: { ...baseProfiles.anthropic },
+    openai: { ...baseProfiles.openai },
+    gemini: { ...baseProfiles.gemini },
+    openrouter: { ...baseProfiles.openrouter },
+    ollama: { ...baseProfiles.ollama },
+  };
+
+  if (normalized.aiBaseUrl !== undefined) {
+    mergedProfiles[nextProvider].baseUrl = normalized.aiBaseUrl;
+    normalized.aiProfiles = mergedProfiles;
+  } else if (normalized.aiProvider !== undefined || normalized.aiProfiles !== undefined) {
+    normalized.aiBaseUrl = mergedProfiles[nextProvider].baseUrl;
+  }
+
+  if (normalized.aiModelId !== undefined) {
+    mergedProfiles[nextProvider].modelId = normalized.aiModelId;
+    normalized.aiProfiles = mergedProfiles;
+  } else if (normalized.aiProvider !== undefined || normalized.aiProfiles !== undefined) {
+    normalized.aiModelId = mergedProfiles[nextProvider].modelId;
+  }
+
+  const nextFallback = normalized.aiFallbackProvider ?? base.aiFallbackProvider;
+  if (nextFallback === nextProvider) {
+    normalized.aiFallbackProvider = 'none';
+  }
+
+  return normalized;
 }
 
 function readPersistedSettings(): Partial<StudioSettings> {
@@ -624,7 +1102,7 @@ export class SettingsStore {
 
   constructor() {
     const defaults = getDefaultSettings();
-    const persisted = readPersistedSettings();
+    const persisted = normalizeAiSettingsPatch(readPersistedSettings(), defaults);
     const liveStudio = store.get();
 
     const initialThemePref = persisted.themePreference ?? persisted.theme ?? liveStudio.theme;
@@ -715,9 +1193,38 @@ export class SettingsStore {
     const sanitized = sanitizeSettingsPatch(
       partial as Record<string, unknown>,
       this.state.aiProvider,
+      this.state.aiProfiles,
+      this.state.aiToolAllowlist,
     );
     if (Object.keys(sanitized).length === 0) return;
-    this.applyInternalPatch(sanitized);
+
+    this.applyInternalPatch(normalizeAiSettingsPatch(sanitized, this.state));
+  }
+
+  updateAiProviderProfile(
+    provider: AiProviderId,
+    partial: Partial<AiProviderProfile>,
+  ): void {
+    const curProfile = this.state.aiProfiles[provider];
+    const nextProfile = sanitizeAiProviderProfile(provider, partial, curProfile);
+    const nextProfiles: Record<AiProviderId, AiProviderProfile> = {
+      ...this.state.aiProfiles,
+      [provider]: nextProfile,
+    };
+    const patch: Partial<StudioSettings> = { aiProfiles: nextProfiles };
+    if (provider === this.state.aiProvider) {
+      patch.aiBaseUrl = nextProfile.baseUrl;
+      patch.aiModelId = nextProfile.modelId;
+    }
+    this.applyInternalPatch(patch);
+  }
+
+  setAiToolAllowed(toolId: AiToolId, allowed: boolean): void {
+    const nextAllowlist: Record<AiToolId, boolean> = {
+      ...this.state.aiToolAllowlist,
+      [toolId]: Boolean(allowed),
+    };
+    this.applyInternalPatch({ aiToolAllowlist: nextAllowlist });
   }
 
   reset(): void {
@@ -750,12 +1257,18 @@ export class SettingsStore {
         root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
           ? (root.settings as Record<string, unknown>)
           : root;
-      const sanitized = sanitizeSettingsPatch(candidate, this.state.aiProvider);
-      const keys = Object.keys(sanitized) as Array<keyof StudioSettings>;
-      if (keys.length === 0) {
+      const sanitized = sanitizeSettingsPatch(
+        candidate,
+        this.state.aiProvider,
+        this.state.aiProfiles,
+        this.state.aiToolAllowlist,
+      );
+      if (Object.keys(sanitized).length === 0) {
         return { ok: false, appliedKeys: [], error: 'No recognized settings found in JSON' };
       }
-      this.applyInternalPatch(sanitized);
+      const normalized = normalizeAiSettingsPatch(sanitized, this.state);
+      const keys = Object.keys(normalized) as Array<keyof StudioSettings>;
+      this.applyInternalPatch(normalized);
       return { ok: true, appliedKeys: keys };
     } catch (err) {
       return {
@@ -767,12 +1280,22 @@ export class SettingsStore {
   }
 
   getAiProviderConfig(): AiProviderRuntimeConfig {
+    const active = this.state.aiProvider;
+    const profile = this.state.aiProfiles[active] ?? getDefaultAiProfiles()[active];
     return {
-      provider: this.state.aiProvider,
-      baseUrl: this.state.aiBaseUrl,
-      modelId: this.state.aiModelId,
+      provider: active,
+      baseUrl: profile.baseUrl,
+      modelId: profile.modelId,
+      reasoningEffort: profile.reasoningEffort,
+      temperature: profile.temperature,
+      maxOutputTokens: profile.maxOutputTokens,
       toolPolicy: this.state.aiToolPolicy,
-      hasSessionKey: Boolean(getAiSessionApiKey()),
+      toolAllowlist: { ...this.state.aiToolAllowlist },
+      fallbackProvider: this.state.aiFallbackProvider,
+      fallbackChain: resolveAiFallbackChain(active, this.state.aiFallbackProvider),
+      maxToolSteps: this.state.aiMaxToolSteps,
+      tokenBudget: this.state.aiTokenBudget,
+      hasSessionKey: Boolean(getAiProviderApiKey(active) ?? getAiSessionApiKey()),
     };
   }
 
@@ -783,7 +1306,13 @@ export class SettingsStore {
     const changed = new Set<keyof StudioSettings>();
     for (const key of Object.keys(partial) as (keyof StudioSettings)[]) {
       const nextVal = partial[key];
-      if (nextVal !== undefined && this.state[key] !== nextVal) {
+      if (nextVal === undefined) continue;
+      const prevVal = this.state[key];
+      const isDiff =
+        typeof nextVal === 'object' && nextVal !== null
+          ? JSON.stringify(prevVal) !== JSON.stringify(nextVal)
+          : prevVal !== nextVal;
+      if (isDiff) {
         changed.add(key);
       }
     }
@@ -808,7 +1337,12 @@ export class SettingsStore {
           changed.has('aiProvider') ||
           changed.has('aiBaseUrl') ||
           changed.has('aiModelId') ||
-          changed.has('aiToolPolicy')
+          changed.has('aiProfiles') ||
+          changed.has('aiToolPolicy') ||
+          changed.has('aiToolAllowlist') ||
+          changed.has('aiFallbackProvider') ||
+          changed.has('aiMaxToolSteps') ||
+          changed.has('aiTokenBudget')
         ) {
           window.dispatchEvent(
             new CustomEvent('cgs:ai-config-changed', { detail: this.getAiProviderConfig() }),

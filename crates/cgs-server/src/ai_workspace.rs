@@ -54,6 +54,8 @@ const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/chat/completion
 const DEFAULT_GEMINI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const DEFAULT_OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+const MAX_PROXY_TEST_RESPONSE_BYTES: usize = 64 * 1024;
+const PROXY_TEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
 pub const OPENROUTER_AUTH_KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 
@@ -873,6 +875,43 @@ pub struct AiProxyResponse {
     pub usage: Option<Value>,
 }
 
+#[derive(Clone, Deserialize)]
+pub struct AiProxyTestRequest {
+    pub provider: AiProvider,
+    pub model: String,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub use_server_env: bool,
+}
+
+/// Privacy invariant: NEVER expose `api_key` in Debug logs.
+impl fmt::Debug for AiProxyTestRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiProxyTestRequest")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("use_server_env", &self.use_server_env)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiProxyTestResponse {
+    pub ok: bool,
+    pub status: String,
+    pub provider: AiProvider,
+    pub model: String,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub message: String,
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let lower = host.trim().to_ascii_lowercase();
     if lower == "localhost" {
@@ -971,6 +1010,42 @@ pub fn resolve_and_validate_proxy_url(
     }
 
     Ok(parsed)
+}
+
+/// Resolve and SSRF-validate a lightweight health-check endpoint for `POST /api/ai/proxy/test`.
+pub fn resolve_and_validate_proxy_test_url(
+    provider: AiProvider,
+    model: &str,
+    custom_endpoint: Option<&str>,
+    allow_loopback_for_all: bool,
+) -> Result<reqwest::Url, String> {
+    let default_probe = match provider {
+        AiProvider::Anthropic => "https://api.anthropic.com/v1/models",
+        AiProvider::Openai => "https://api.openai.com/v1/models",
+        AiProvider::Gemini => DEFAULT_GEMINI_BASE,
+        AiProvider::Openrouter => "https://openrouter.ai/api/v1/models",
+        AiProvider::Ollama | AiProvider::OpenaiCompatible => "http://127.0.0.1:11434/v1/models",
+    };
+
+    let candidate = match custom_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let trimmed = raw.trim_end_matches('/');
+            if trimmed.ends_with("/models") {
+                trimmed.to_string()
+            } else if trimmed.ends_with("/v1/messages") {
+                trimmed.replace("/v1/messages", "/v1/models")
+            } else if trimmed.ends_with("/chat/completions") {
+                trimmed.replace("/chat/completions", "/models")
+            } else if matches!(provider, AiProvider::Anthropic) && !trimmed.ends_with("/v1") {
+                format!("{trimmed}/v1/models")
+            } else {
+                format!("{trimmed}/models")
+            }
+        }
+        None => default_probe.to_string(),
+    };
+
+    resolve_and_validate_proxy_url(provider, model, Some(&candidate), allow_loopback_for_all)
 }
 
 fn extract_provider_content(provider: AiProvider, body: &Value) -> (String, Option<Value>) {
@@ -2281,6 +2356,180 @@ pub async fn proxy_post_handler(
         content,
         latency_ms,
         usage,
+    })
+    .into_response()
+}
+
+/// `POST /api/ai/proxy/test`
+/// Lightweight, non-billing provider connectivity probe with strict SSRF checks
+/// and zero API key logging or persistence.
+pub async fn proxy_test_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AiProxyTestRequest>,
+) -> Response {
+    let model = req.model.trim();
+    if model.is_empty() || model.len() > 128 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Model identifier must be 1 to 128 characters",
+        );
+    }
+
+    let url = match resolve_and_validate_proxy_test_url(
+        req.provider,
+        model,
+        req.endpoint_url.as_deref(),
+        state.ai_workspace.inner.allow_loopback_for_all,
+    ) {
+        Ok(u) => u,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let req_api_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let resolved_api_key: Option<String> = if req_api_key.is_some() {
+        req_api_key
+    } else if req.use_server_env {
+        match env_var_name_for_provider(req.provider) {
+            Some(var_name) => match state.ai_workspace.read_env_secret(var_name) {
+                Some(secret) => Some(secret),
+                None => {
+                    return Json(AiProxyTestResponse {
+                        ok: false,
+                        status: "missing_key".into(),
+                        provider: req.provider,
+                        model: model.to_string(),
+                        latency_ms: 0,
+                        http_status: None,
+                        message: "Server environment API key is not configured for this provider"
+                            .into(),
+                    })
+                    .into_response();
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let api_key = resolved_api_key.as_deref();
+
+    let requires_key = matches!(
+        req.provider,
+        AiProvider::Anthropic | AiProvider::Openai | AiProvider::Gemini | AiProvider::Openrouter
+    ) && !state.ai_workspace.inner.allow_loopback_for_all;
+    if requires_key && api_key.is_none() {
+        return Json(AiProxyTestResponse {
+            ok: false,
+            status: "missing_key".into(),
+            provider: req.provider,
+            model: model.to_string(),
+            latency_ms: 0,
+            http_status: None,
+            message: "API key required for cloud provider".into(),
+        })
+        .into_response();
+    }
+
+    let timeout = Duration::from_secs(PROXY_TEST_TIMEOUT_SECS)
+        .min(state.ai_workspace.inner.proxy_timeout);
+    let started = Instant::now();
+
+    let mut builder = state
+        .ai_workspace
+        .inner
+        .proxy_client
+        .get(url)
+        .timeout(timeout);
+
+    match req.provider {
+        AiProvider::Anthropic => {
+            if let Some(key) = api_key {
+                builder = builder.header("x-api-key", key);
+            }
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        AiProvider::Openai
+        | AiProvider::Openrouter
+        | AiProvider::Ollama
+        | AiProvider::OpenaiCompatible => {
+            if let Some(key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+        }
+        AiProvider::Gemini => {
+            if let Some(key) = api_key {
+                builder = builder.header("x-goog-api-key", key);
+            }
+        }
+    }
+
+    let mut upstream = match builder.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            tracing::warn!(
+                provider = ?req.provider,
+                timeout = err.is_timeout(),
+                "ai_workspace proxy_test upstream probe failed"
+            );
+            let (status, message) = if err.is_timeout() {
+                ("timeout", "Provider probe timed out")
+            } else {
+                ("unreachable", "Unable to reach provider endpoint")
+            };
+            return Json(AiProxyTestResponse {
+                ok: false,
+                status: status.into(),
+                provider: req.provider,
+                model: model.to_string(),
+                latency_ms,
+                http_status: None,
+                message: message.into(),
+            })
+            .into_response();
+        }
+    };
+
+    let code = upstream.status().as_u16();
+    let mut read_bytes = 0usize;
+    while let Ok(Some(chunk)) = upstream.chunk().await {
+        read_bytes = read_bytes.saturating_add(chunk.len());
+        if read_bytes >= MAX_PROXY_TEST_RESPONSE_BYTES {
+            break;
+        }
+    }
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let (ok, status, message) = if upstream.status().is_success() {
+        (true, "connected", format!("Connected (HTTP {code})"))
+    } else if code == 401 || code == 403 {
+        (
+            false,
+            "auth_error",
+            format!("Authentication rejected (HTTP {code})"),
+        )
+    } else {
+        (
+            false,
+            "http_error",
+            format!("Endpoint returned HTTP {code}"),
+        )
+    };
+
+    Json(AiProxyTestResponse {
+        ok,
+        status: status.into(),
+        provider: req.provider,
+        model: model.to_string(),
+        latency_ms,
+        http_status: Some(code),
+        message,
     })
     .into_response()
 }
@@ -3764,6 +4013,139 @@ mod tests {
 
         timeout_server.abort();
         reset_server.abort();
+    }
+
+    #[test]
+    fn openrouter_and_proxy_test_url_validation() {
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Openrouter,
+            "anthropic/claude-sonnet-4",
+            None,
+            false,
+        )
+        .is_ok());
+        assert!(resolve_and_validate_proxy_url(
+            AiProvider::Openrouter,
+            "anthropic/claude-sonnet-4",
+            Some("https://evil.example/api/v1/chat/completions"),
+            false,
+        )
+        .is_err());
+
+        let probe_anthropic = resolve_and_validate_proxy_test_url(
+            AiProvider::Anthropic,
+            "claude-sonnet-4-20250514",
+            Some("https://api.anthropic.com"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(probe_anthropic.as_str(), "https://api.anthropic.com/v1/models");
+
+        let probe_openrouter = resolve_and_validate_proxy_test_url(
+            AiProvider::Openrouter,
+            "anthropic/claude-sonnet-4",
+            Some("https://openrouter.ai/api/v1"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(probe_openrouter.as_str(), "https://openrouter.ai/api/v1/models");
+
+        assert!(resolve_and_validate_proxy_test_url(
+            AiProvider::Openai,
+            "gpt-4.1",
+            Some("https://user:pass@api.openai.com/v1"),
+            false,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_test_handler_handles_missing_key_ssrf_and_loopback_probe() {
+        let dir = temp_skills_dir("proxy-test");
+        let app = test_app_with_workspace(AiWorkspaceState::new(dir));
+
+        // 1. Missing key for cloud provider returns ok: false, status: "missing_key"
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "openrouter",
+                            "model": "anthropic/claude-sonnet-4",
+                            "endpoint_url": "https://openrouter.ai/api/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::OK);
+        let missing_json = read_json(missing_resp).await;
+        assert_eq!(missing_json["ok"], false);
+        assert_eq!(missing_json["status"], "missing_key");
+
+        // 2. SSRF host rejected with 400
+        let ssrf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "llama3.1:8b",
+                            "endpoint_url": "http://169.254.169.254/latest/meta-data"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Local loopback Ollama probe succeeds with 200 OK
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            let mock_router = axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(|| async { Json(json!({ "data": [{ "id": "llama3.1:8b" }] })) }),
+            );
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/proxy/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "ollama",
+                            "model": "llama3.1:8b",
+                            "endpoint_url": format!("http://{addr}/v1")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json = read_json(ok_resp).await;
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["status"], "connected");
+        assert_eq!(ok_json["http_status"], 200);
+        mock_server.abort();
     }
 
     #[tokio::test]

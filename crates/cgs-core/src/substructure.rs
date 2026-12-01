@@ -395,6 +395,8 @@ pub struct SatellitePlanePoint {
     pub proj_minor_kpc: f64,
     pub pole_lon_deg: f64,
     pub pole_lat_deg: f64,
+    #[serde(default)]
+    pub has_valid_pole: bool,
     pub is_corotating: bool,
     pub log10_mstar: f64,
     pub v_max_kms: f64,
@@ -1810,34 +1812,53 @@ pub fn compute_toi_plane(positions: &[[f64; 3]], reduced: bool) -> (f64, f64, f6
 }
 
 struct OrbitalPoleStats {
+    n_valid_poles: usize,
     mean_pole: [f64; 3],
     alignment_deg: f64,
     delta_std_deg: f64,
     f_corot: f64,
-    per_sat: Vec<([f64; 3], bool)>,
+    per_sat: Vec<(Option<[f64; 3]>, bool)>,
 }
 
 /// Compute orbital angular-momentum pole dispersion $\Delta_{\rm std}$ (deg), mean pole,
 /// and co-rotating fraction around the best-fit plane normal $\hat{\mathbf{n}}$.
+///
+/// Satellites with missing or purely radial velocities ($|\mathbf{r} \times \mathbf{v}| \le 10^{-9}$)
+/// have undefined orbital angular momentum and are excluded rather than assigned a fabricated pole.
+/// When fewer than 2 satellites have valid orbital poles, neutral/undefined pole statistics are returned.
 fn compute_orbital_pole_stats(
     positions: &[[f64; 3]],
     velocities: &[[f64; 3]],
     plane_normal: [f64; 3],
 ) -> OrbitalPoleStats {
-    let mut poles: Vec<[f64; 3]> = Vec::with_capacity(positions.len());
+    let mut raw_poles: Vec<Option<[f64; 3]>> = Vec::with_capacity(positions.len());
+    let mut n_valid_poles = 0usize;
     let mut sum_pole = [0.0_f64; 3];
     for (&r, &v) in positions.iter().zip(velocities.iter()) {
         let j = cross3(r, v);
         let j_mag = norm3(j);
-        let j_hat = if j_mag > 1e-9 {
-            [j[0] / j_mag, j[1] / j_mag, j[2] / j_mag]
+        if j_mag.is_finite() && j_mag > 1e-9 {
+            let j_hat = [j[0] / j_mag, j[1] / j_mag, j[2] / j_mag];
+            raw_poles.push(Some(j_hat));
+            n_valid_poles += 1;
+            sum_pole[0] += j_hat[0];
+            sum_pole[1] += j_hat[1];
+            sum_pole[2] += j_hat[2];
         } else {
-            plane_normal
+            raw_poles.push(None);
+        }
+    }
+
+    if n_valid_poles < 2 {
+        let per_sat = raw_poles.into_iter().map(|p| (p, false)).collect();
+        return OrbitalPoleStats {
+            n_valid_poles,
+            mean_pole: [0.0, 0.0, 0.0],
+            alignment_deg: 90.0,
+            delta_std_deg: 90.0,
+            f_corot: 0.0,
+            per_sat,
         };
-        poles.push(j_hat);
-        sum_pole[0] += j_hat[0];
-        sum_pole[1] += j_hat[1];
-        sum_pole[2] += j_hat[2];
     }
 
     let mean_pole = if norm3(sum_pole) > 1e-9 {
@@ -1853,23 +1874,28 @@ fn compute_orbital_pole_stats(
         plane_normal
     };
 
-    let n = poles.len().max(1) as f64;
+    let n = n_valid_poles as f64;
     let mut sum_ang_sq = 0.0_f64;
     let mut n_corot = 0usize;
-    let mut per_sat = Vec::with_capacity(poles.len());
-    for &p in &poles {
-        let ang = dot3(p, mean_pole).clamp(-1.0, 1.0).acos().to_degrees();
-        sum_ang_sq += ang * ang;
-        let corot = dot3(p, aligned_n) >= 0.0;
-        if corot {
-            n_corot += 1;
+    let mut per_sat = Vec::with_capacity(raw_poles.len());
+    for pole_opt in raw_poles {
+        if let Some(p) = pole_opt {
+            let ang = dot3(p, mean_pole).clamp(-1.0, 1.0).acos().to_degrees();
+            sum_ang_sq += ang * ang;
+            let corot = dot3(p, aligned_n) >= 0.0;
+            if corot {
+                n_corot += 1;
+            }
+            per_sat.push((Some(p), corot));
+        } else {
+            per_sat.push((None, false));
         }
-        per_sat.push((p, corot));
     }
     let delta_std = (sum_ang_sq / n).sqrt();
     let f_corot = (n_corot as f64) / n;
     let alignment_deg = dot3(mean_pole, aligned_n).clamp(-1.0, 1.0).acos().to_degrees();
     OrbitalPoleStats {
+        n_valid_poles,
         mean_pole,
         alignment_deg,
         delta_std_deg: delta_std,
@@ -1910,6 +1936,7 @@ pub fn compute_plane_of_satellites(
     let (c_over_a_reduced, b_over_a_reduced, _, _) = compute_toi_plane(&positions, true);
 
     let OrbitalPoleStats {
+        n_valid_poles,
         mean_pole,
         alignment_deg: pole_alignment_deg,
         delta_std_deg: pole_dispersion_deg,
@@ -1917,16 +1944,17 @@ pub fn compute_plane_of_satellites(
         per_sat: per_sat_poles,
     } = compute_orbital_pole_stats(&positions, &velocities, evecs[2]);
 
-    // Align eigenvector basis so normal points into mean_pole hemisphere
+    // Align eigenvector basis so normal points into mean_pole hemisphere when poles are defined
     let mut plane_normal = evecs[2];
     let mut inter_axis = evecs[1];
     let major_axis = evecs[0];
-    if dot3(mean_pole, plane_normal) < 0.0 {
+    if n_valid_poles >= 2 && dot3(mean_pole, plane_normal) < 0.0 {
         plane_normal = [-plane_normal[0], -plane_normal[1], -plane_normal[2]];
         inter_axis = [-inter_axis[0], -inter_axis[1], -inter_axis[2]];
     }
 
-    // Rayon-parallelized N_MC isotropic realizations (preserving exact radii r_i!)
+    // Rayon-parallelized N_MC isotropic realizations (preserving exact radii r_i,
+    // and matching the isotropic orbital-pole null sample size to `n_valid_poles`!)
     let mc_stats: Vec<(f64, f64)> = (0..n_mc)
         .into_par_iter()
         .map(|trial| {
@@ -1934,23 +1962,29 @@ pub fn compute_plane_of_satellites(
                 seed ^ (trial as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
             );
             let mut iso_pos = Vec::with_capacity(radii.len());
-            let mut sum_j = [0.0_f64; 3];
-            let mut poles_mc = Vec::with_capacity(radii.len());
             for &r in &radii {
                 let u = rng.unit_sphere();
                 iso_pos.push([u[0] * r, u[1] * r, u[2] * r]);
-                // Random isotropic unit orbital pole perpendicular to r (still isotropic on S^2!)
-                let j = rng.unit_sphere();
-                poles_mc.push(j);
-                sum_j[0] += j[0];
-                sum_j[1] += j[1];
-                sum_j[2] += j[2];
             }
             let (ca_mc, _, _, _) = compute_toi_plane(&iso_pos, false);
-            let mp = normalize3(sum_j);
-            let disp_mc = if poles_mc.is_empty() {
+            let disp_mc = if n_valid_poles < 2 {
                 90.0
             } else {
+                let mut sum_j = [0.0_f64; 3];
+                let mut poles_mc = Vec::with_capacity(n_valid_poles);
+                for _ in 0..n_valid_poles {
+                    // Random isotropic unit orbital pole on S^2
+                    let j = rng.unit_sphere();
+                    poles_mc.push(j);
+                    sum_j[0] += j[0];
+                    sum_j[1] += j[1];
+                    sum_j[2] += j[2];
+                }
+                let mp = if norm3(sum_j) > 1e-9 {
+                    normalize3(sum_j)
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
                 let s2: f64 = poles_mc
                     .iter()
                     .map(|&j| {
@@ -1958,7 +1992,7 @@ pub fn compute_plane_of_satellites(
                         a * a
                     })
                     .sum();
-                (s2 / (poles_mc.len() as f64)).sqrt()
+                (s2 / (n_valid_poles as f64)).sqrt()
             };
             (ca_mc, disp_mc)
         })
@@ -1966,13 +2000,17 @@ pub fn compute_plane_of_satellites(
 
     let mut ca_vals: Vec<f64> = mc_stats.iter().map(|&(ca, _)| ca).collect();
     let n_ca_le = ca_vals.iter().filter(|&&v| v <= c_over_a).count();
-    let n_pole_le = mc_stats
-        .iter()
-        .filter(|&&(_, disp)| disp <= pole_dispersion_deg)
-        .count();
 
     let p_value_ca = ((n_ca_le + 1) as f64) / ((n_mc + 1) as f64);
-    let p_value_poles = ((n_pole_le + 1) as f64) / ((n_mc + 1) as f64);
+    let p_value_poles = if n_valid_poles < 2 {
+        1.0
+    } else {
+        let n_pole_le = mc_stats
+            .iter()
+            .filter(|&&(_, disp)| disp <= pole_dispersion_deg)
+            .count();
+        ((n_pole_le + 1) as f64) / ((n_mc + 1) as f64)
+    };
 
     ca_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let quantile = |q: f64| -> f64 {
@@ -2007,9 +2045,15 @@ pub fn compute_plane_of_satellites(
     let satellites: Vec<SatellitePlanePoint> = selected
         .iter()
         .zip(per_sat_poles.iter())
-        .map(|(s, &(pole, corot))| {
-            let lon = pole[1].atan2(pole[0]).to_degrees();
-            let lat = pole[2].clamp(-1.0, 1.0).asin().to_degrees();
+        .map(|(s, &(pole_opt, corot))| {
+            let (has_valid_pole, lon, lat) = match pole_opt {
+                Some(pole) => (
+                    true,
+                    pole[1].atan2(pole[0]).to_degrees(),
+                    pole[2].clamp(-1.0, 1.0).asin().to_degrees(),
+                ),
+                None => (false, 0.0, 0.0),
+            };
             SatellitePlanePoint {
                 subhalo_id: s.id,
                 name: s.name.clone(),
@@ -2020,6 +2064,7 @@ pub fn compute_plane_of_satellites(
                 proj_minor_kpc: dot3(s.pos_kpc, plane_normal),
                 pole_lon_deg: lon,
                 pole_lat_deg: lat,
+                has_valid_pole,
                 is_corotating: corot,
                 log10_mstar: if s.m_star_msun > 0.0 {
                     s.m_star_msun.log10()
@@ -2536,5 +2581,168 @@ mod tests {
         assert!(csv.contains("v_max_kms,r_max_kpc"));
         let tex = format_substructure_apj_latex(&res_bary);
         assert!(tex.contains("\\begin{deluxetable*}"));
+    }
+
+    fn make_test_satellite(id: u32, pos: [f64; 3], vel: [f64; 3]) -> SubhaloRecord {
+        let r = norm3(pos);
+        SubhaloRecord {
+            id,
+            name: format!("TestSat-{id}"),
+            m_sub_msun: 1e9,
+            m_peak_msun: 2e9,
+            mu_ratio: 1e-3,
+            m_star_msun: 1e7,
+            m_v_mag: Some(-12.0),
+            v_max_kms: 24.0,
+            r_max_kpc: 2.0,
+            r_half_kpc: 0.4,
+            v_half_kms: 14.0,
+            pos_kpc: pos,
+            vel_kms: vel,
+            r_3d_kpc: r,
+            r_over_r200: r / 220.0,
+            is_luminous: true,
+            is_quenched: true,
+            is_massive_failure: false,
+            core_factor: 0.3,
+        }
+    }
+
+    #[test]
+    fn test_plane_of_satellites_position_only_and_radial_velocities_do_not_fabricate_poles() {
+        let n_sat = 16usize;
+
+        // 1. Position-only thin XY disk (all velocities zero => |r x v| == 0)
+        let pos_only: Vec<SubhaloRecord> = (0..n_sat)
+            .map(|i| {
+                let r = 45.0 + (i as f64) * 10.0;
+                let phi = (i as f64) * (2.0 * PI / (n_sat as f64));
+                let z = if i % 2 == 0 { 0.015 * r } else { -0.015 * r };
+                make_test_satellite(i as u32 + 1, [r * phi.cos(), r * phi.sin(), z], [0.0; 3])
+            })
+            .collect();
+
+        let res_pos = compute_plane_of_satellites(&pos_only, 500, 42);
+        assert!(
+            res_pos.c_over_a < 0.05 && res_pos.p_value_ca < 0.01,
+            "Spatial thin disk must still be detected: c/a={:.4}, p_ca={:.4}",
+            res_pos.c_over_a,
+            res_pos.p_value_ca
+        );
+        assert_eq!(res_pos.p_value_poles, 1.0);
+        assert_eq!(res_pos.f_corotating, 0.0);
+        assert_eq!(res_pos.pole_alignment_deg, 90.0);
+        assert_eq!(res_pos.pole_dispersion_deg, 90.0);
+        assert_eq!(res_pos.mean_orbital_pole, [0.0, 0.0, 0.0]);
+        assert!(res_pos.satellites.iter().all(|s| !s.is_corotating));
+        assert!(res_pos.satellites.iter().all(|s| !s.has_valid_pole));
+
+        // 2. Purely radial velocities (v parallel to r => |r x v| == 0)
+        let radial_only: Vec<SubhaloRecord> = pos_only
+            .iter()
+            .map(|s| {
+                let r_hat = normalize3(s.pos_kpc);
+                let vel = [r_hat[0] * 180.0, r_hat[1] * 180.0, r_hat[2] * 180.0];
+                make_test_satellite(s.id, s.pos_kpc, vel)
+            })
+            .collect();
+
+        let res_rad = compute_plane_of_satellites(&radial_only, 500, 42);
+        assert_eq!(res_rad.p_value_poles, 1.0);
+        assert_eq!(res_rad.f_corotating, 0.0);
+        assert_eq!(res_rad.pole_alignment_deg, 90.0);
+        assert_eq!(res_rad.pole_dispersion_deg, 90.0);
+        assert_eq!(res_rad.mean_orbital_pole, [0.0, 0.0, 0.0]);
+        assert!(res_rad.satellites.iter().all(|s| !s.is_corotating));
+        assert!(res_rad.satellites.iter().all(|s| !s.has_valid_pole));
+
+        // 3. Single valid orbital pole (k = 1 < 2 => coherence still undefined)
+        let mut single_vel = pos_only.clone();
+        single_vel[0].vel_kms = [0.0, 150.0, 0.0];
+        let res_one = compute_plane_of_satellites(&single_vel, 500, 42);
+        assert_eq!(res_one.p_value_poles, 1.0);
+        assert_eq!(res_one.f_corotating, 0.0);
+        assert_eq!(res_one.pole_alignment_deg, 90.0);
+        assert_eq!(res_one.pole_dispersion_deg, 90.0);
+        assert_eq!(res_one.mean_orbital_pole, [0.0, 0.0, 0.0]);
+        assert!(res_one.satellites.iter().all(|s| !s.is_corotating));
+        assert_eq!(
+            res_one.satellites.iter().filter(|s| s.has_valid_pole).count(),
+            1
+        );
+        assert!(res_one
+            .satellites
+            .iter()
+            .find(|s| s.subhalo_id == 1)
+            .unwrap()
+            .has_valid_pole);
+    }
+
+    #[test]
+    fn test_plane_of_satellites_partial_velocity_catalog_excludes_missing_poles() {
+        // 20 satellites in a flat XY disk (plane_normal = [0, 0, +/-1]).
+        // Only k = 4 satellites have valid velocities, with orbital poles in the XY plane
+        // (two along +x, two along +y), perpendicular to plane_normal:
+        //   mean_pole = [1/sqrt(2), 1/sqrt(2), 0], alignment_deg = 90 deg, delta_std = 45 deg.
+        // The remaining 16 satellites have missing velocities [0, 0, 0] and must NOT fabricate
+        // poles along plane_normal or inflate the MC null sample size from k = 4 to N = 20.
+        let mut subs = Vec::with_capacity(20);
+        subs.push(make_test_satellite(1, [0.0, 80.0, 0.0], [0.0, 0.0, 150.0])); // j_hat = +x
+        subs.push(make_test_satellite(2, [0.0, 110.0, 0.0], [0.0, 0.0, 150.0])); // j_hat = +x
+        subs.push(make_test_satellite(3, [-90.0, 0.0, 0.0], [0.0, 0.0, 150.0])); // j_hat = +y
+        subs.push(make_test_satellite(4, [-120.0, 0.0, 0.0], [0.0, 0.0, 150.0])); // j_hat = +y
+        for i in 4..20 {
+            let r = 50.0 + (i as f64) * 8.0;
+            let phi = (i as f64) * (2.0 * PI / 16.0);
+            subs.push(make_test_satellite(
+                i as u32 + 1,
+                [r * phi.cos(), r * phi.sin(), 0.0],
+                [0.0; 3],
+            ));
+        }
+
+        let res = compute_plane_of_satellites(&subs, 1000, 123);
+
+        // Mean pole must lie in the XY plane perpendicular to plane_normal (alignment ~ 90 deg)
+        assert!(
+            (res.pole_alignment_deg - 90.0).abs() < 1e-6,
+            "Expected pole_alignment_deg = 90.0 deg from k=4 valid poles, got {:.4}",
+            res.pole_alignment_deg
+        );
+        // Dispersion of two +x and two +y poles around [1/sqrt(2), 1/sqrt(2), 0] is exactly 45 deg
+        assert!(
+            (res.pole_dispersion_deg - 45.0).abs() < 1e-6,
+            "Expected pole_dispersion_deg = 45.0 deg, got {:.4}",
+            res.pole_dispersion_deg
+        );
+        // Against the k = 4 isotropic null, delta_std = 45 deg is NOT a >3-sigma detection
+        // (whereas an N = 20 isotropic null would falsely give p ~ 0.001).
+        assert!(
+            res.p_value_poles > 0.05,
+            "Expected non-significant p_value_poles (> 0.05) for k=4 null at 45 deg, got {:.4}",
+            res.p_value_poles
+        );
+        // Missing-velocity satellites must not be flagged as co-rotating or having valid poles,
+        // while real poles at (0 deg, 0 deg) (subhalo_id 1..=2) remain distinguishable via has_valid_pole.
+        for sat in &res.satellites {
+            if sat.subhalo_id <= 4 {
+                assert!(
+                    sat.has_valid_pole,
+                    "Satellite {} with valid velocity must have has_valid_pole = true",
+                    sat.subhalo_id
+                );
+            } else {
+                assert!(
+                    !sat.has_valid_pole,
+                    "Satellite {} without velocity must have has_valid_pole = false",
+                    sat.subhalo_id
+                );
+                assert!(
+                    !sat.is_corotating,
+                    "Satellite {} without velocity must have is_corotating = false",
+                    sat.subhalo_id
+                );
+            }
+        }
     }
 }
