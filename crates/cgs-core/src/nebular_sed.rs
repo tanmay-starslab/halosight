@@ -1994,7 +1994,12 @@ pub fn compute_broadband_sed(
     }
 
     // 5) Convolve with GALEX, SDSS, JWST NIRCam/MIRI, Herschel, and ALMA filter passbands
+    //    Return 0.0 outside the observed wavelength grid so bands blueward of the redshifted
+    //    Lyman limit (0.0912 * (1 + z) um) properly drop out instead of clamping to edge flux.
     let interp_fnu_mjy = |lam_o_um: f64| -> f64 {
+        if n_lam == 0 || lam_o_um < lambda_obs_um[0] || lam_o_um > lambda_obs_um[n_lam - 1] {
+            return 0.0;
+        }
         let pos = lambda_obs_um.partition_point(|&x| x < lam_o_um);
         if pos == 0 {
             return fnu_total_mjy[0];
@@ -2630,5 +2635,80 @@ mod tests {
         assert!(csv.contains("jwst_f444w") && csv.contains("alma_b6"));
         let tex = format_nebular_apj_latex(&full);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("Energy Balance"));
+    }
+
+    #[test]
+    fn test_broadband_sed_lyman_break_dropouts_z5_and_z10() {
+        let snap = generate_demo_nebular_disk(2_000);
+
+        // z = 5: redshifted Lyman limit is 0.0912 * 6 = 0.5472 um.
+        // GALEX FUV/NUV and SDSS u lie completely blueward of 0.5472 um and must drop out.
+        let req_z5 = NebularSedRequest {
+            size: 32,
+            redshift: 5.0,
+            ..Default::default()
+        };
+        let sed_z5 = compute_broadband_sed(&snap, &req_z5, None);
+        assert!(
+            sed_z5.fnu_total_mjy[0] > 0.0,
+            "Grid blue edge at Lyman limit should be non-zero to exercise dropout clamping"
+        );
+        for dropout_id in ["galex_fuv", "galex_nuv", "sdss_u"] {
+            let f = sed_z5.filters.iter().find(|f| f.id == dropout_id).unwrap();
+            assert_eq!(
+                f.flux_mjy, 0.0,
+                "z=5 dropout band {dropout_id} must have zero flux, got {}",
+                f.flux_mjy
+            );
+            assert_eq!(f.flux_jy, 0.0);
+            assert_eq!(f.snr_5sigma, 0.0);
+            assert_eq!(f.ab_mag, 99.0);
+        }
+        for detected_id in ["sdss_r", "sdss_i", "jwst_f115w", "jwst_f444w"] {
+            let f = sed_z5.filters.iter().find(|f| f.id == detected_id).unwrap();
+            assert!(
+                f.flux_mjy > 0.0 && f.ab_mag < 99.0,
+                "z=5 redder band {detected_id} should be detected, got flux={} mag={}",
+                f.flux_mjy,
+                f.ab_mag
+            );
+        }
+
+        // z = 10: redshifted Lyman limit is 0.0912 * 11 = 1.0032 um.
+        // GALEX FUV/NUV and SDSS u/g/r/i lie completely blueward of 1.0032 um and must drop out.
+        let req_z10 = NebularSedRequest {
+            size: 32,
+            redshift: 10.0,
+            ..Default::default()
+        };
+        let sed_z10 = compute_broadband_sed(&snap, &req_z10, None);
+        assert!(sed_z10.fnu_total_mjy[0] > 0.0);
+        for dropout_id in [
+            "galex_fuv",
+            "galex_nuv",
+            "sdss_u",
+            "sdss_g",
+            "sdss_r",
+            "sdss_i",
+        ] {
+            let f = sed_z10.filters.iter().find(|f| f.id == dropout_id).unwrap();
+            assert_eq!(
+                f.flux_mjy, 0.0,
+                "z=10 dropout band {dropout_id} must have zero flux, got {}",
+                f.flux_mjy
+            );
+            assert_eq!(f.flux_jy, 0.0);
+            assert_eq!(f.snr_5sigma, 0.0);
+            assert_eq!(f.ab_mag, 99.0);
+        }
+        for detected_id in ["jwst_f150w", "jwst_f200w", "jwst_f444w"] {
+            let f = sed_z10.filters.iter().find(|f| f.id == detected_id).unwrap();
+            assert!(
+                f.flux_mjy > 0.0 && f.ab_mag < 99.0,
+                "z=10 redder band {detected_id} should be detected, got flux={} mag={}",
+                f.flux_mjy,
+                f.ab_mag
+            );
+        }
     }
 }
