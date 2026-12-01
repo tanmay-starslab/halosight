@@ -121,6 +121,8 @@ describe('Toolkit canvas fillText and scientific HTML typography (Audit 23)', ()
     assert.match(src, /'Gas Fraction'/);
     assert.match(src, /'M\\u2082\\u2080\\u2080c'/);
     assert.match(src, /'Ex-situ Fraction \(0 to 1\)'/);
+    assert.equal(src.includes('pad.left + 272'), false, 'Legend x offset must wrap responsively on narrow canvases');
+    assert.match(src, /drawWrappedLegend\(/);
   });
 
   it('7. PynbodyToolkitModal uses Unicode canvas labels and HTML sub tags in controls/KPIs', () => {

@@ -955,12 +955,17 @@ export class ArepoSublinkToolkitModal {
     ctx.fillStyle = muted;
     ctx.font = '10px Inter, system-ui, sans-serif';
     ctx.fillText('log\u2081\u2080(n_H / cm\u207b\u00b3)', pad.left + pw * 0.42, pad.top + ph + 30);
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillText('Mass Fraction', pad.left + 8, pad.top + 14);
-    ctx.fillStyle = '#a78bfa';
-    ctx.fillText('Volume Fraction', pad.left + 96, pad.top + 14);
-    ctx.fillStyle = '#34d399';
-    ctx.fillText('Cell Radius (dashed)', pad.left + 196, pad.top + 14);
+    this.drawWrappedLegend(
+      ctx,
+      [
+        { label: 'Mass Fraction', color: '#38bdf8' },
+        { label: 'Volume Fraction', color: '#a78bfa' },
+        { label: 'Cell Radius (dashed)', color: '#34d399' },
+      ],
+      pad.left + 8,
+      pad.top + 14,
+      Math.max(pw - 12, 80),
+    );
   }
 
   private drawSmbhPlot(
@@ -1025,14 +1030,18 @@ export class ArepoSublinkToolkitModal {
     ctx.fillStyle = muted;
     ctx.font = '10px Inter, system-ui, sans-serif';
     ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
-    ctx.fillStyle = '#f59e0b';
-    ctx.fillText('Thermal E', pad.left + 8, pad.top + 14);
-    ctx.fillStyle = '#ef4444';
-    ctx.fillText('Kinetic Wind E', pad.left + 72, pad.top + 14);
-    ctx.fillStyle = '#94a3b8';
-    ctx.fillText('Binding E (dashed)', pad.left + 162, pad.top + 14);
-    ctx.fillStyle = '#22d3ee';
-    ctx.fillText('Gas Fraction', pad.left + 272, pad.top + 14);
+    this.drawWrappedLegend(
+      ctx,
+      [
+        { label: 'Thermal E', color: '#f59e0b' },
+        { label: 'Kinetic Wind E', color: '#ef4444' },
+        { label: 'Binding E (dashed)', color: '#94a3b8' },
+        { label: 'Gas Fraction', color: '#22d3ee' },
+      ],
+      pad.left + 8,
+      pad.top + 14,
+      Math.max(pw - 12, 80),
+    );
   }
 
   private drawMergerPlot(
@@ -1107,12 +1116,41 @@ export class ArepoSublinkToolkitModal {
     ctx.fillStyle = muted;
     ctx.font = '10px Inter, system-ui, sans-serif';
     ctx.fillText(`Redshift z (${zMax.toFixed(1)} to ${zMin.toFixed(1)})`, pad.left + pw * 0.38, pad.top + ph + 30);
-    ctx.fillStyle = '#64748b';
-    ctx.fillText('M\u2082\u2080\u2080c', pad.left + 8, pad.top + 14);
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillText('M* (MPB)', pad.left + 58, pad.top + 14);
-    ctx.fillStyle = '#f472b6';
-    ctx.fillText('Ex-situ Fraction (0 to 1)', pad.left + 124, pad.top + 14);
+    this.drawWrappedLegend(
+      ctx,
+      [
+        { label: 'M\u2082\u2080\u2080c', color: '#64748b' },
+        { label: 'M* (MPB)', color: '#38bdf8' },
+        { label: 'Ex-situ Fraction (0 to 1)', color: '#f472b6' },
+      ],
+      pad.left + 8,
+      pad.top + 14,
+      Math.max(pw - 12, 80),
+    );
+  }
+
+  private drawWrappedLegend(
+    ctx: CanvasRenderingContext2D,
+    items: Array<{ label: string; color: string }>,
+    startX: number,
+    startY: number,
+    maxWidth: number,
+  ): void {
+    const gap = 14;
+    const lineHeight = 14;
+    let x = startX;
+    let y = startY;
+    for (const item of items) {
+      const measured = ctx.measureText(item.label).width;
+      const itemWidth = Number.isFinite(measured) && measured > 0 ? measured : item.label.length * 6;
+      if (x > startX && x + itemWidth > startX + maxWidth) {
+        x = startX;
+        y += lineHeight;
+      }
+      ctx.fillStyle = item.color;
+      ctx.fillText(item.label, x, y);
+      x += itemWidth + gap;
+    }
   }
 
   private downloadTextFile(filename: string, content: string | undefined): void {
