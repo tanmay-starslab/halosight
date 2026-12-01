@@ -78,17 +78,18 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all 6 flagship toolkits with complete metadata and citations', () => {
-    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf'];
+    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf'];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, 6);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
     const registry = getToolkitRegistry();
-    assert.deepEqual(
-      registry.map((s) => s.id),
-      expectedIds,
-    );
+    const registryIds = registry.map((s) => s.id);
+    for (const id of expectedFlagshipIds) {
+      assert.ok(registryIds.includes(id), `Missing flagship toolkit "${id}" in registry`);
+    }
+    assert.ok(registryIds.includes('phoebe'), 'Missing phoebe toolkit in registry');
 
-    for (const id of expectedIds) {
+    for (const id of [...expectedFlagshipIds, 'phoebe']) {
       const spec = getToolkitById(id);
       assert.ok(spec, `Missing flagship toolkit "${id}"`);
       assert.ok(spec.name.trim().length > 0);
@@ -128,7 +129,8 @@ describe('ExternalToolkitSpec registry', () => {
   });
 
   it('supports clean extensibility up to 38 planned toolkits and rejects invalid IDs', () => {
-    for (let i = 7; i <= PLANNED_TOOLKIT_CAPACITY; i++) {
+    const initialCount = getToolkitRegistry().length;
+    for (let i = initialCount + 1; i <= PLANNED_TOOLKIT_CAPACITY; i++) {
       const extra: ExternalToolkitSpec = {
         id: `planned-toolkit-${i}`,
         name: `Planned Toolkit ${i}`,
@@ -162,7 +164,7 @@ describe('ExternalToolkitSpec registry', () => {
   });
 
   it('filters toolkits cleanly by multi-token search query and domain', () => {
-    assert.equal(filterToolkitSpecs('').length, 6);
+    assert.equal(filterToolkitSpecs('').length, getToolkitRegistry().length);
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
     assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');

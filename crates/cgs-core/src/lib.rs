@@ -80,6 +80,7 @@ pub mod outflows;
 pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
+pub mod phoebe_toolkit;
 pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
@@ -691,6 +692,14 @@ pub use reionization::{
     ReionizationHistoryPoint, ReionizationPreset, ReionizationPresetSpec, ReionizationRequest,
     ReionizationResult, UvlfCurvePoint, UvlfModelKind, UvlfObsPoint, UvlfRedshiftSlice,
     XhiObsConstraint, PLANCK18_TAU_E, PLANCK18_TAU_E_ERR,
+};
+pub use phoebe_toolkit::{
+    detect_phoebe_bridge, eggleton_roche_radius, generate_run_phoebe_py,
+    limb_darkened_obscured_fraction, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
+    sanitize_identifier as sanitize_phoebe_identifier, solve_kepler_equation, solve_x_l1,
+    solve_x_l2, BinaryMorphology, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
+    PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest, PhoebeRunResponse, PhoebeRvPoint,
+    RocheContourPoint,
 };
 pub use prospector_toolkit::{
     compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,

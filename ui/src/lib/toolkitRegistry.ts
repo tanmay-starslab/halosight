@@ -214,10 +214,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'phoebe',
+    name: 'PHOEBE',
+    domain: 'time-domain',
+    domainLabel: 'Eclipsing Binaries & RVs',
+    summary: 'Roche-potential eclipsing binary light curves, quadratic limb darkening, and Keplerian RVs.',
+    citation: 'Prsa et al. (2016), ApJS, 227, 29; Conroy et al. (2020), ApJS, 250, 34',
+    bibtex: `@article{Prsa2016PHOEBE,
+  author  = {Prsa, Andrej and Conroy, Kyle E. and Horvat, Martin and Pablo, Herbert and Kochoska, Angela and Bloemen, Steven and Giammarco, Joe and Hambleton, Kelly M. and Degroote, Pieter},
+  title   = {Physics of Eclipsing Binaries. II. Toward the Increased Model Fidelity},
+  journal = {ApJS},
+  year    = {2016},
+  volume  = {227},
+  number  = {2},
+  pages   = {29},
+  doi     = {10.3847/1538-4365/227/2/29}
+}`,
+    nativeEngineLabel: 'Instant Rust Roche & LC/RV Engine',
+    externalCodeName: 'PHOEBE 2',
+    installCmd: 'pip install phoebe',
+    canonicalDeckFilename: 'run_phoebe.py',
+    supportsPopout: true,
+    deepLinkLabId: 'phoebe',
+    keywords: ['phoebe', 'eclipsing binary', 'roche', 'light curve', 'radial velocity', 'algol', 'w uma'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -441,6 +472,21 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'phoebe':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import numpy as np`,
+        `import phoebe`,
+        `# Target: ${target} | Inclination: ${inc.toFixed(1)} deg`,
+        `b = phoebe.default_binary()`,
+        `b.set_value('period@binary', 4.20)`,
+        `b.set_value('q@binary', 0.78)`,
+        `b.set_value('incl@binary', ${inc.toFixed(1)})`,
+        `b.add_dataset('lc', compute_phases=np.linspace(-0.5, 0.5, 201), passband='Kepler:mean')`,
+        `b.add_dataset('rv', compute_phases=np.linspace(-0.5, 0.5, 201))`,
+        `b.run_compute(model=${JSON.stringify(`${targetStem}_model`)})`,
       ].join('\n');
 
     default:

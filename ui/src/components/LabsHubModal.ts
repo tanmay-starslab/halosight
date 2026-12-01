@@ -64,6 +64,7 @@ export type LabHubActionKey =
   | 'onOpenMockSps'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
+  | 'onOpenPhoebeToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -401,6 +402,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'phoebe-toolkit',
+    actionKey: 'onOpenPhoebeToolkit',
+    title: 'PHOEBE Eclipsing Binary Studio',
+    description: 'Roche-potential binary geometry, limb-darkened light curves, and Keplerian RVs.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['phoebe', 'eclipsing', 'binary', 'roche', 'light curve', 'rv', 'algol', 'w uma'],
   },
   {
     id: 'sed-fitter',
