@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(summary.ctype, vec!["X-KPC", "Y-KPC", "Z-KPC"]);
         assert_eq!(summary.cunit, vec!["kpc", "kpc", "kpc"]);
         assert_eq!(summary.layer, "nH");
-        assert_eq!(summary.origin, "Cosmic Gas Studio");
+        assert_eq!(summary.origin, "HaloSight");
     }
 
     #[tokio::test]
