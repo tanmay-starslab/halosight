@@ -341,7 +341,11 @@ impl IfuCube {
         }
         let c0 = ch_min.min(nspec.saturating_sub(1));
         let c1 = ch_max.min(nspec.saturating_sub(1)).max(c0);
-        let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
+        let dv = if self.spectral_axis.dv_kms.is_finite() {
+            self.spectral_axis.dv_kms.abs().max(1e-6)
+        } else {
+            1.0
+        };
         let clip_sigma = if sigma_clip.is_finite() && sigma_clip > 0.0 {
             sigma_clip
         } else {
@@ -442,8 +446,12 @@ impl IfuCube {
         let nspec = self.cube.nz;
         let c0 = ch_min.min(nspec.saturating_sub(1));
         let c1 = ch_max.min(nspec.saturating_sub(1)).max(c0);
-        let ch = channel.unwrap_or((c0 + c1) / 2).min(nspec.saturating_sub(1));
-        let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
+        let ch = channel.unwrap_or(c0 + (c1 - c0) / 2).min(nspec.saturating_sub(1));
+        let dv = if self.spectral_axis.dv_kms.is_finite() {
+            self.spectral_axis.dv_kms.abs().max(1e-6)
+        } else {
+            1.0
+        };
         let clip = if sigma_clip.is_finite() && sigma_clip > 0.0 {
             sigma_clip
         } else {
@@ -494,7 +502,8 @@ impl IfuCube {
 
         let to_opt = |v: f64| -> Option<f32> {
             if v.is_finite() {
-                Some(v as f32)
+                let f = v as f32;
+                if f.is_finite() { Some(f) } else { None }
             } else {
                 None
             }
@@ -589,9 +598,9 @@ impl IfuCube {
 
         let r = box_radius.min(8);
         let x0 = x.saturating_sub(r);
-        let x1 = (x + r).min(nx - 1);
+        let x1 = x.saturating_add(r).min(nx - 1);
         let y0 = y.saturating_sub(r);
-        let y1 = (y + r).min(ny - 1);
+        let y1 = y.saturating_add(r).min(ny - 1);
         let stride_z = nx * ny;
 
         let mut flux = vec![0.0_f64; nspec];
@@ -618,7 +627,11 @@ impl IfuCube {
             .unwrap_or(self.default_ch_max)
             .min(nspec.saturating_sub(1))
             .max(c0);
-        let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
+        let dv = if self.spectral_axis.dv_kms.is_finite() {
+            self.spectral_axis.dv_kms.abs().max(1e-6)
+        } else {
+            1.0
+        };
 
         let mut peak_flux = f64::NEG_INFINITY;
         let mut peak_idx = c0;
@@ -704,19 +717,27 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
     let cunit3 = cube.cunit[2].trim().to_string();
     let ctype_u = ctype3.to_ascii_uppercase();
     let cunit_l = cunit3.to_ascii_lowercase();
-    let crval3 = cube.crval[2];
-    let cdelt3 = cube.cdelt[2];
-    let crpix3 = cube.crpix[2];
+    let crval3 = if cube.crval[2].is_finite() { cube.crval[2] } else { 0.0 };
+    let cdelt3 = if cube.cdelt[2].is_finite() && cube.cdelt[2] != 0.0 {
+        cube.cdelt[2]
+    } else {
+        1.0
+    };
+    let crpix3 = if cube.crpix[2].is_finite() { cube.crpix[2] } else { 1.0 };
 
     let raw_coord = |ch: usize| -> f64 { crval3 + ((ch as f64) + 1.0 - crpix3) * cdelt3 };
 
-    let mut rest_wav_a = cube.rest_wav_m.map(|m| {
-        if m < 1e-2 {
-            m * 1e10 // meters -> Angstrom
-        } else {
-            m // already Angstrom in some non-standard FITS headers
-        }
-    });
+    let mut rest_wav_a = cube
+        .rest_wav_m
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .map(|m| {
+            if m < 1e-2 {
+                m * 1e10 // meters -> Angstrom
+            } else {
+                m // already Angstrom in some non-standard FITS headers
+            }
+        });
+    let safe_rest_freq_hz = cube.rest_freq_hz.filter(|f| f.is_finite() && *f > 0.0);
 
     if ctype_u.starts_with("VOPT")
         || ctype_u.starts_with("VRAD")
@@ -810,7 +831,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             _ => 1.0,
         };
         let freqs_hz: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * to_hz).collect();
-        let f_rest = cube.rest_freq_hz.unwrap_or_else(|| {
+        let f_rest = safe_rest_freq_hz.unwrap_or_else(|| {
             let mid = freqs_hz[nspec / 2];
             if mid.is_finite() && mid > 0.0 {
                 mid
@@ -876,7 +897,7 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     } else {
         (0..nz).collect()
     };
-    let step = ((stride_z * edge_channels.len()) / 4096).max(1);
+    let step = (stride_z.saturating_mul(edge_channels.len()) / 4096).max(1);
     let mut counter = 0usize;
     for &ch in &edge_channels {
         let off = ch * stride_z;
@@ -1181,5 +1202,58 @@ mod tests {
         let mm = short_axis_ifu.compute_moments(0, 3, 0.0, Some(3));
         assert!(mm.m0.is_empty() && mm.channel_slice.is_empty());
         assert!(short_axis_ifu.extract_spaxel(0, 0, 0, None, None).is_err());
+    }
+
+    #[test]
+    fn test_ifu_guards_non_finite_wcs_and_zero_rest_wavelength_or_freq() {
+        // WAVE axis with zero/NaN rest_wav_m and non-finite WCS must not produce NaN/Inf velocities
+        let wave_cube = FitsCube3D {
+            data: vec![2.0_f32; 4],
+            nx: 1,
+            ny: 1,
+            nz: 4,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "AWAV".into()],
+            cunit: ["deg".into(), "deg".into(), "Angstrom".into()],
+            crval: [0.0, 0.0, f64::NAN],
+            cdelt: [-0.001, 0.001, f64::INFINITY],
+            crpix: [1.0, 1.0, f64::NAN],
+            unit: "erg/s/cm2/A".into(),
+            object: "Bad-WCS-Wave".into(),
+            telescope: "UNIT".into(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(0.0),
+            vmin: 2.0,
+            vmax: 2.0,
+            finite_count: 4,
+        };
+        let axis_w = derive_spectral_axis(&wave_cube);
+        assert!(axis_w.dv_kms.is_finite());
+        assert!(axis_w.velocity_kms.iter().all(|v| v.is_finite()));
+
+        // FREQ axis with negative/zero rest_freq_hz must fall back safely without div-by-zero
+        let mut freq_cube = wave_cube.clone();
+        freq_cube.ctype[2] = "FREQ".into();
+        freq_cube.cunit[2] = "Hz".into();
+        freq_cube.crval[2] = 1.42e9;
+        freq_cube.cdelt[2] = 1.0e5;
+        freq_cube.crpix[2] = 1.0;
+        freq_cube.rest_freq_hz = Some(0.0);
+        let axis_f = derive_spectral_axis(&freq_cube);
+        assert!(axis_f.dv_kms.is_finite());
+        assert!(axis_f.velocity_kms.iter().all(|v| v.is_finite()));
+
+        // Moment-0 that overflows f32::MAX must map to None, never Some(f32::INFINITY)
+        let mut big_cube = freq_cube;
+        big_cube.data = vec![f32::MAX * 0.5; 4];
+        big_cube.ctype[2] = "VOPT".into();
+        big_cube.cunit[2] = "km/s".into();
+        big_cube.crval[2] = 0.0;
+        big_cube.cdelt[2] = 100.0;
+        let ifu = IfuCube::from_fits_cube(big_cube, "Big".into(), "test".into());
+        let mm = ifu.compute_moments(0, 3, 0.0, Some(0));
+        assert!(
+            mm.m0.iter().all(|opt| opt.is_none_or(|v| v.is_finite())),
+            "Moment-0 must never emit Some(f32::INFINITY)"
+        );
     }
 }
