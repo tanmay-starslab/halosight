@@ -1780,6 +1780,7 @@ fn extract_snapshot_igm_skewers(
     let v2c = velocity_to_comoving_k_factor(z);
     let velocity_length_kms = box_length_hmpc * v2c;
     let dv_kms = velocity_length_kms / (n_pixels as f64);
+    let dv_cm_s = dv_kms * 1e5;
     // Physical cross-section constant for Ly-alpha optical depth per unit column density
     let sigma0_lya = PI_E2_ME_C * F_OSC_LYA * LAMBDA_LYA_CM;
     let dl_cm = (box_length_hmpc / PLANCK18_LITTLE_H / (1.0 + z) / (n_pixels as f64)) * CM_PER_MPC;
@@ -1820,15 +1821,25 @@ fn extract_snapshot_igm_skewers(
                 let sigma_pix = (b_kms / (std::f64::consts::SQRT_2 * dv_kms)).clamp(0.6, 20.0);
                 let half_win = (3.5 * sigma_pix).ceil() as isize;
 
-                // Scaled neutral density to IGM pathlength
+                // Scaled neutral density to IGM pathlength.
+                // Velocity-integrated optical depth per cell is sigma0_lya * N_HI, so dividing by
+                // pixel width dv_cm_s gives the total pixel-summed optical depth (equivalent to
+                // sigma0_lya * n_hi_eff / H(z)). Distributing this over a unit-sum Gaussian kernel
+                // conserves sum(tau_v) * dv_cm_s = sigma0_lya * N_HI across all dv_kms and T.
                 let n_hi_eff = (nh / nh_median) * mean_nh_cm3(z) * xhi;
-                let tau_cell = (sigma0_lya * n_hi_eff * dl_cm / (b_kms * 1e5 * PI.sqrt())).clamp(1e-6, 40.0);
+                let tau_cell = (sigma0_lya * n_hi_eff * dl_cm / dv_cm_s).clamp(1e-6, 40.0);
+                let cell_scale = (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
+
+                let mut w_sum = 0.0_f64;
+                for dp in -half_win..=half_win {
+                    w_sum += (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp();
+                }
+                let inv_w_sum = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 };
 
                 for dp in -half_win..=half_win {
                     let p = (p_center + dp).rem_euclid(n_pixels as isize) as usize;
-                    let w = (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp()
-                        / (sigma_pix * (2.0 * PI).sqrt());
-                    let add = tau_cell * w * (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
+                    let w = (-0.5 * ((dp as f64) / sigma_pix).powi(2)).exp() * inv_w_sum;
+                    let add = tau_cell * w * cell_scale;
                     tau_hi[p] += add;
                     tau_heii[p] += 0.25 * eta_base * add;
                 }
@@ -3449,5 +3460,155 @@ mod tests {
         assert!(latex.contains("\\begin{deluxetable*}"));
         assert!(latex.contains("Ravoux2023"));
         assert!(latex.contains("Abdurashidova2023"));
+    }
+
+    fn make_uniform_igm_snapshot(
+        grid_side: usize,
+        n_z: usize,
+        z: f64,
+        temp_k: f32,
+        x_hi: f32,
+    ) -> GasSnapshot {
+        let n_cells = grid_side * grid_side * n_z;
+        let mut x_kpc = Vec::with_capacity(n_cells);
+        let mut y_kpc = Vec::with_capacity(n_cells);
+        let mut z_kpc = Vec::with_capacity(n_cells);
+        for iy in 0..grid_side {
+            for ix in 0..grid_side {
+                for iz in 0..n_z {
+                    x_kpc.push(((ix as f32) + 0.5) * 100.0);
+                    y_kpc.push(((iy as f32) + 0.5) * 100.0);
+                    z_kpc.push(((iz as f32) + 0.5) * (1000.0 / (n_z as f32)));
+                }
+            }
+        }
+        GasSnapshot {
+            meta: crate::snapshot::SnapshotMeta {
+                name: "test_uniform_igm".to_string(),
+                format: crate::snapshot::SimFormat::Synthetic,
+                num_cells: n_cells,
+                redshift: z,
+                box_size_kpc: 1000.0,
+                center_kpc: [200.0, 200.0, 500.0],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms: vec![0.0; n_cells],
+            vy_kms: vec![0.0; n_cells],
+            vz_kms: vec![0.0; n_cells],
+            nh_cm3: vec![1e-5; n_cells],
+            temp_k: vec![temp_k; n_cells],
+            metallicity_zsun: vec![1e-3; n_cells],
+            hsml_kpc: vec![10.0; n_cells],
+            mass_msun: vec![1e6; n_cells],
+            x_hi: vec![x_hi; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn test_snapshot_lya_tau_conservation_across_dv_and_temp() {
+        let z = 3.0_f64;
+        let box_length_hmpc = 20.0_f64;
+        let n_skewers = 16usize;
+        let grid_side = 4usize;
+        let n_z = 64usize;
+        let x_hi = 1e-5_f32;
+
+        let sigma0_lya = PI_E2_ME_C * F_OSC_LYA * LAMBDA_LYA_CM;
+        let l_proper_cm = (box_length_hmpc / PLANCK18_LITTLE_H / (1.0 + z)) * CM_PER_MPC;
+        let n_hi_skewer = mean_nh_cm3(z) * (x_hi as f64) * l_proper_cm;
+        let expected_int_tau_dv = sigma0_lya * n_hi_skewer;
+
+        let velocity_length_kms = box_length_hmpc * velocity_to_comoving_k_factor(z);
+
+        for &temp_k in &[5_000.0_f32, 10_000.0_f32, 40_000.0_f32, 100_000.0_f32] {
+            let snap = make_uniform_igm_snapshot(grid_side, n_z, z, temp_k, x_hi);
+            for &n_pixels in &[64usize, 128usize, 256usize] {
+                let dv_cm_s = (velocity_length_kms / (n_pixels as f64)) * 1e5;
+                let ensemble =
+                    extract_snapshot_igm_skewers(&snap, z, n_skewers, n_pixels, box_length_hmpc, 42);
+                assert_eq!(ensemble.tau_hi_skewers.len(), n_skewers);
+
+                for (s, skewer) in ensemble.tau_hi_skewers.iter().enumerate() {
+                    let measured_int_tau_dv: f64 =
+                        skewer.iter().map(|&t| t - 1e-4).sum::<f64>() * dv_cm_s;
+                    let rel_err =
+                        (measured_int_tau_dv - expected_int_tau_dv).abs() / expected_int_tau_dv;
+                    assert!(
+                        rel_err < 1e-6,
+                        "Ly-alpha optical depth conservation violated for T={temp_k} K, \
+                         n_pixels={n_pixels}, skewer={s}: measured={measured_int_tau_dv:.6e}, \
+                         expected={expected_int_tau_dv:.6e}, rel_err={rel_err:.3e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_snapshot_lya_doppler_peak_optical_depth() {
+        let z = 3.0_f64;
+        let box_length_hmpc = 20.0_f64;
+        let n_skewers = 16usize;
+        let grid_side = 4usize;
+        let n_pixels = 256usize;
+        let temp_k = 40_000.0_f32;
+        let x_hi_bg = 1e-6_f32;
+        let x_hi_abs = 2e-5_f32;
+
+        let mut snap = make_uniform_igm_snapshot(grid_side, n_pixels, z, temp_k, x_hi_bg);
+        let snap_bg = snap.clone();
+
+        // Boost a single absorber cell in the middle of each skewer
+        let mid_iz = n_pixels / 2;
+        for bucket in 0..(grid_side * grid_side) {
+            snap.x_hi[bucket * n_pixels + mid_iz] = x_hi_abs;
+        }
+
+        let ens_abs =
+            extract_snapshot_igm_skewers(&snap, z, n_skewers, n_pixels, box_length_hmpc, 7);
+        let ens_bg =
+            extract_snapshot_igm_skewers(&snap_bg, z, n_skewers, n_pixels, box_length_hmpc, 7);
+
+        let sigma0_lya = PI_E2_ME_C * F_OSC_LYA * LAMBDA_LYA_CM;
+        let dl_cm = (box_length_hmpc / PLANCK18_LITTLE_H / (1.0 + z) / (n_pixels as f64)) * CM_PER_MPC;
+        let dv_cm_s =
+            (box_length_hmpc * velocity_to_comoving_k_factor(z) / (n_pixels as f64)) * 1e5;
+        let delta_n_hi_col = mean_nh_cm3(z) * ((x_hi_abs - x_hi_bg) as f64) * dl_cm;
+        let expected_int = sigma0_lya * delta_n_hi_col;
+        let b_cm_s = (2.0 * K_BOLTZ_CGS * (temp_k as f64) / M_PROTON_G).sqrt();
+        let expected_peak = expected_int / (b_cm_s * PI.sqrt());
+
+        let diff: Vec<f64> = ens_abs.tau_hi_skewers[0]
+            .iter()
+            .zip(ens_bg.tau_hi_skewers[0].iter())
+            .map(|(&a, &b)| a - b)
+            .collect();
+        let measured_int: f64 = diff.iter().sum::<f64>() * dv_cm_s;
+        let measured_peak: f64 = diff.iter().copied().fold(0.0_f64, f64::max);
+
+        assert!(
+            ((measured_int - expected_int) / expected_int).abs() < 1e-6,
+            "Absorber integrated tau mismatch: measured={measured_int:.6e}, expected={expected_int:.6e}"
+        );
+        assert!(
+            ((measured_peak - expected_peak) / expected_peak).abs() < 0.02,
+            "Absorber peak Doppler tau mismatch: measured={measured_peak:.6e}, expected={expected_peak:.6e}"
+        );
     }
 }
