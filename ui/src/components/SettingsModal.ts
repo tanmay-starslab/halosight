@@ -7,10 +7,12 @@ import {
   type DetectedAiProviders,
 } from '../lib/aiAuth';
 import {
+  ACCENT_THEME_OPTIONS,
   AI_PROVIDER_DEFAULTS,
   AI_PROVIDER_ORDER,
   AI_TOOL_CATALOG,
   BRAND_LOGO_OPTIONS,
+  WORKSPACE_LAYOUT_PRESETS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
   getAiProviderApiKey,
@@ -18,6 +20,7 @@ import {
   setAiKeyStorageMode,
   setAiProviderApiKey,
   settingsStore,
+  type AccentThemeId,
   type AiFallbackProviderId,
   type AiKeyStorageMode,
   type AiProviderId,
@@ -42,6 +45,7 @@ import {
   type TooltipDelayMs,
   type UiDensityMode,
   type VelocityFrame,
+  type WorkspaceLayoutPreset,
 } from '../state/settingsStore';
 import { store } from '../state/store';
 import {
@@ -534,6 +538,53 @@ export class SettingsModal {
                   </div>
                 </div>
 
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="accent theme color palette sapphire solar emerald amethyst graphite contrast">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Accent Theme</div>
+                    <div class="settings-row-sub">WCAG AA accent palette synced across dark and light modes.</div>
+                  </div>
+                  <div class="settings-accent-grid" role="group" aria-label="Accent theme">
+                    ${ACCENT_THEME_OPTIONS.map(
+                      (opt) => `
+                        <button
+                          type="button"
+                          class="settings-accent-btn${opt.id === 'sapphire' ? ' active' : ''}"
+                          data-setting-seg="accentTheme"
+                          data-value="${opt.id}"
+                          aria-pressed="${opt.id === 'sapphire' ? 'true' : 'false'}"
+                        >
+                          <span
+                            class="settings-accent-swatch"
+                            style="--swatch-dark:${opt.swatchDark};--swatch-light:${opt.swatchLight}"
+                            aria-hidden="true"
+                          ></span>
+                          <span class="settings-accent-label">${escapeHtml(opt.label)}</span>
+                        </button>
+                      `,
+                    ).join('')}
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="workspace layout preset balanced spectra focus canvas focus compact split density">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Workspace Layout Preset</div>
+                    <div class="settings-row-sub">One-click pane split ratio and panel density.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Workspace layout preset">
+                    ${WORKSPACE_LAYOUT_PRESETS.map(
+                      (preset) => `
+                        <button
+                          type="button"
+                          class="segmented-btn${preset.id === 'balanced' ? ' active' : ''}"
+                          data-setting-seg="workspaceLayoutPreset"
+                          data-value="${preset.id}"
+                          aria-pressed="${preset.id === 'balanced' ? 'true' : 'false'}"
+                        >${escapeHtml(preset.label)}</button>
+                      `,
+                    ).join('')}
+                  </div>
+                </div>
+
                 <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="app logo brand icon halosight solar sapphire liquid crystal obsidian gloss chromatic glass favicon">
                   <div class="settings-row-text">
                     <div class="settings-row-title">App Logo</div>
@@ -787,6 +838,84 @@ export class SettingsModal {
                     class="settings-switch"
                     data-setting="tooltipShowPhysics"
                     aria-label="Show Physics Equations and Units in Tooltips"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="beginner explanations scientific intuition callouts progressive disclosure">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Beginner Explanations</div>
+                    <div class="settings-row-sub">Show progressive-disclosure scientific intuition callouts.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="true"
+                    class="settings-switch"
+                    data-setting="showBeginnerExplanations"
+                    aria-label="Show Beginner Scientific Explanations"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+              </div>
+
+              <div class="settings-group" data-slot="terminal-developer-group">
+                <div class="settings-group-heading">Terminal &amp; Developer</div>
+
+                <div class="settings-row" data-search-row data-search-keywords="terminal font size px monospace developer drawer">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>Terminal Font Size</span>
+                      <span class="settings-value-badge mono" data-slot="terminal-font-size-val">12 px</span>
+                    </div>
+                    <div class="settings-row-sub">Monospace font size inside the integrated terminal (11 to 16 px).</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="11"
+                      max="16"
+                      step="1"
+                      value="12"
+                      class="settings-range"
+                      data-setting-range="terminalFontSize"
+                      aria-label="Terminal Font Size in pixels"
+                    />
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="terminal height px drawer dimensions developer">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>Terminal Drawer Height</span>
+                      <span class="settings-value-badge mono" data-slot="terminal-height-val">360 px</span>
+                    </div>
+                    <div class="settings-row-sub">Height of the bottom terminal drawer (180 to 520 px).</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="180"
+                      max="520"
+                      step="10"
+                      value="360"
+                      class="settings-range"
+                      data-setting-range="terminalHeightPx"
+                      aria-label="Terminal Drawer Height in pixels"
+                    />
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="terminal auto save artifacts output developer">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Auto-Save Terminal Artifacts</div>
+                    <div class="settings-row-sub">Automatically save successful terminal command outputs as artifacts.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="settings-switch"
+                    data-setting="terminalAutoSaveArtifacts"
+                    aria-label="Auto-Save Terminal Artifacts"
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
               </div>
@@ -1496,6 +1625,12 @@ export class SettingsModal {
           case 'themePreference':
             settingsStore.update({ themePreference: val as ThemePreference });
             break;
+          case 'accentTheme':
+            settingsStore.update({ accentTheme: val as AccentThemeId });
+            break;
+          case 'workspaceLayoutPreset':
+            settingsStore.update({ workspaceLayoutPreset: val as WorkspaceLayoutPreset });
+            break;
           case 'brandLogo':
             settingsStore.update({ brandLogo: val as BrandLogoId });
             break;
@@ -1682,6 +1817,10 @@ export class SettingsModal {
         const key = input.dataset.settingRange;
         if (key === 'defaultSpectraSplitPct') {
           settingsStore.update({ defaultSpectraSplitPct: Number(input.value) });
+        } else if (key === 'terminalFontSize') {
+          settingsStore.update({ terminalFontSize: Number(input.value) });
+        } else if (key === 'terminalHeightPx') {
+          settingsStore.update({ terminalHeightPx: Number(input.value) });
         }
       });
     });
@@ -2161,11 +2300,13 @@ export class SettingsModal {
       'tooltipShowShortcuts',
       'tooltipShowPhysics',
       'tooltipShowDetails',
+      'showBeginnerExplanations',
       'colorblindSafe',
       'reducedMotion',
       'showPerfFooter',
       'soundEnabled',
       'powerSaveMode',
+      'terminalAutoSaveArtifacts',
     ];
     for (const key of boolKeys) {
       const btn = this.el.querySelector<HTMLButtonElement>(`[data-setting="${key}"]`);
@@ -2194,6 +2335,8 @@ export class SettingsModal {
 
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
     syncSeg('themePreference', settings.themePreference);
+    syncSeg('accentTheme', settings.accentTheme);
+    syncSeg('workspaceLayoutPreset', settings.workspaceLayoutPreset);
     syncSeg('brandLogo', settings.brandLogo);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
@@ -2212,13 +2355,27 @@ export class SettingsModal {
     syncSeg('aiProvider', settings.aiProvider);
     syncSeg('aiToolPolicy', settings.aiToolPolicy);
 
-    // Range slider
+    // Range sliders
     const splitRange = this.el.querySelector<HTMLInputElement>(
       '[data-setting-range="defaultSpectraSplitPct"]',
     );
     if (splitRange) splitRange.value = String(settings.defaultSpectraSplitPct);
     const splitVal = this.el.querySelector<HTMLElement>('[data-slot="spectra-split-val"]');
     if (splitVal) splitVal.textContent = `${settings.defaultSpectraSplitPct}%`;
+
+    const termFontRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="terminalFontSize"]',
+    );
+    if (termFontRange) termFontRange.value = String(settings.terminalFontSize);
+    const termFontVal = this.el.querySelector<HTMLElement>('[data-slot="terminal-font-size-val"]');
+    if (termFontVal) termFontVal.textContent = `${settings.terminalFontSize} px`;
+
+    const termHeightRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="terminalHeightPx"]',
+    );
+    if (termHeightRange) termHeightRange.value = String(settings.terminalHeightPx);
+    const termHeightVal = this.el.querySelector<HTMLElement>('[data-slot="terminal-height-val"]');
+    if (termHeightVal) termHeightVal.textContent = `${settings.terminalHeightPx} px`;
 
     // Select dropdown
     const instSel = this.el.querySelector<HTMLSelectElement>(
