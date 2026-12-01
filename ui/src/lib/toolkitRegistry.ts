@@ -112,7 +112,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'conda install -c conda-forge cloudy',
     canonicalDeckFilename: 'cloudy_model.in',
     supportsPopout: true,
-    deepLinkLabId: 'bayesian-lab',
+    deepLinkLabId: 'cloudy-toolkit',
     keywords: ['photoionization', 'ionization', 'metallicity', 'nebular', 'uvb', 'mcmc'],
   },
   {
@@ -137,8 +137,8 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'pip install trident yt',
     canonicalDeckFilename: 'trident_ray.py',
     supportsPopout: true,
-    deepLinkLabId: 'spectrum-explainer',
-    keywords: ['cgm', 'sightline', 'ray', 'yt', 'absorption', 'cos', 'synthetic'],
+    deepLinkLabId: 'trident-yt',
+    keywords: ['cgm', 'sightline', 'ray', 'yt', 'salsa', 'absorption', 'cos', 'synthetic'],
   },
   {
     id: 'galfit',
@@ -224,11 +224,18 @@ function seedFlagshipToolkits(): void {
 
 seedFlagshipToolkits();
 
+const TOOLKIT_ID_ALIASES: Record<string, string> = {
+  'trident-yt': 'trident',
+  tridentyt: 'trident',
+  'trident-yt-toolkit': 'trident',
+};
+
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
   if (!cleaned) return null;
-  return registryMap.has(cleaned) ? cleaned : null;
+  const canonical = TOOLKIT_ID_ALIASES[cleaned] ?? cleaned;
+  return registryMap.has(canonical) ? canonical : null;
 }
 
 export function getToolkitRegistry(): readonly ExternalToolkitSpec[] {
