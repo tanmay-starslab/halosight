@@ -1070,3 +1070,110 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
 
     with pytest.raises(ValueError, match="cannot shadow"):
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
+
+
+def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 30
+    for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
+        enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
+        assert len(enum_vals) == 30
+        assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
+
+    base = "http://127.0.0.1:8790"
+    routes = {
+        ("GET", f"{base}/api/ai/tools"): (200, {"tools": []}),
+        ("GET", f"{base}/api/toolkits/prospector/bridge"): (200, {"engine": "prospector"}),
+        ("GET", f"{base}/api/toolkits/vpfit/bridge"): (200, {"engine": "vpfit"}),
+        ("GET", f"{base}/api/toolkits/skirt/engines"): (200, {"engine": "skirt"}),
+        ("GET", f"{base}/api/toolkits/eazy-sextractor/engines"): (200, {"engine": "eazy-sextractor"}),
+        ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
+    }
+    mock = MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock)
+
+    for slug, expected_path in [
+        ("prospector", "/api/toolkits/prospector/bridge"),
+        ("vpfit", "/api/toolkits/vpfit/bridge"),
+        ("skirt", "/api/toolkits/skirt/engines"),
+        ("eazy-sextractor", "/api/toolkits/eazy-sextractor/engines"),
+        ("cloudy", "/api/toolkits/cloudy/status"),
+    ]:
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {"name": "halosight_toolkit_status", "arguments": {"toolkit_id": slug}},
+            }
+        )
+        assert resp is not None and resp["result"]["isError"] is False
+        assert resp["result"]["structuredContent"] == {"engine": slug}
+        assert mock.calls[-1][1].endswith(expected_path)
+
+
+def test_mcp_maps_jwst_camels_export_and_ai_tasks_tools() -> None:
+    base = "http://127.0.0.1:8790"
+    routes = {
+        ("GET", f"{base}/api/ai/tools"): (200, {"tools": []}),
+        ("POST", f"{base}/api/maps/render"): (200, {"field": "nH", "n_pix": 64}),
+        ("POST", f"{base}/api/maps/fits"): (200, {"ok": True, "size_bytes": 2880}),
+        ("POST", f"{base}/api/maps/panel-grid"): (200, {"panels": ["nH", "T"]}),
+        ("GET", f"{base}/api/jwst-nebular/presets"): (200, {"presets": ["ceers_z8"]}),
+        ("POST", f"{base}/api/jwst-nebular/analyze"): (200, {"ok": True, "preset": "ceers_z8"}),
+        ("POST", f"{base}/api/camels/export"): (200, {"ok": True, "format": "csv"}),
+        ("GET", f"{base}/api/ai/tasks"): (200, {"tasks": []}),
+        ("POST", f"{base}/api/ai/tasks/task-99/cancel"): (200, {"cancelled": True}),
+    }
+    mock = MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock)
+
+    # Read-only bridge tools execute without confirmed=True
+    for tool_name, args in [
+        ("halosight_maps_render", {"field": "nH", "n_pix": 64}),
+        ("halosight_maps_fits", {"field": "nH", "n_pix": 64}),
+        ("halosight_maps_panel_grid", {"panels": ["nH", "T"]}),
+        ("halosight_jwst_nebular_presets", {}),
+        ("halosight_ai_tasks", {}),
+    ]:
+        res = server.handle_message(
+            {"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+        )
+        assert res is not None and res["result"]["isError"] is False
+
+    # Mutating bridge tools require confirmation under auto_readonly
+    calls_before = len(mock.calls)
+    for tool_name, args in [
+        ("halosight_jwst_nebular_analyze", {"preset": "ceers_z8"}),
+        ("halosight_camels_export", {"format": "csv"}),
+        ("halosight_ai_task_cancel", {"task_id": "task-99"}),
+    ]:
+        blk = server.handle_message(
+            {"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+        )
+        assert blk is not None and blk["result"]["isError"] is True
+        assert blk["result"]["structuredContent"]["requires_confirmation"] is True
+    assert len(mock.calls) == calls_before
+
+    # Confirmed mutating calls succeed
+    for tool_name, args, expected_path in [
+        ("halosight_jwst_nebular_analyze", {"preset": "ceers_z8", "confirmed": True}, "/api/jwst-nebular/analyze"),
+        ("halosight_camels_export", {"format": "csv", "confirmed": True}, "/api/camels/export"),
+        ("halosight_ai_task_cancel", {"task_id": "task-99", "confirmed": True}, "/api/ai/tasks/task-99/cancel"),
+    ]:
+        ok = server.handle_message(
+            {"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+        )
+        assert ok is not None and ok["result"]["isError"] is False
+        assert mock.calls[-1][1].endswith(expected_path)
+
+    # Path traversal in task_id is rejected
+    for bad_id in ("../admin", "a/b", ""):
+        bad = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {"name": "halosight_ai_task_cancel", "arguments": {"task_id": bad_id, "confirmed": True}},
+            }
+        )
+        assert bad is not None and bad["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS

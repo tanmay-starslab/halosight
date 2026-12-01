@@ -429,3 +429,158 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
     for bad_task in ["../admin", "a/b", ""]:
         with pytest.raises(ValueError, match="Invalid task_id"):
             c.cancel_ai_task(bad_task)
+
+
+def test_toolkit_status_routes_all_30_toolkits_including_bridge_and_engines() -> None:
+    from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
+
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 30
+    assert TOOLKIT_STATUS_SUBPATH == {
+        "prospector": "bridge",
+        "vpfit": "bridge",
+        "skirt": "engines",
+        "eazy-sextractor": "engines",
+    }
+
+    c = CgsClient("http://127.0.0.1:8790")
+    seen_paths: list[str] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        assert method == "GET"
+        seen_paths.append(path)
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        for slug in CANONICAL_TOOLKIT_SLUGS:
+            c.toolkit_status(slug)
+
+    assert "/api/toolkits/prospector/bridge" in seen_paths
+    assert "/api/toolkits/vpfit/bridge" in seen_paths
+    assert "/api/toolkits/skirt/engines" in seen_paths
+    assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
+    assert "/api/toolkits/cloudy/status" in seen_paths
+    assert len(seen_paths) == 30
+
+
+def test_load_snapshot_demo_and_load_catalog_schemas() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"status": "ok"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        # Demo load without positional path forwards path_or_preset + max_cells
+        c.load_snapshot(demo="demo-cgm", max_cells=50_000)
+        c.load_snapshot("/data/snap.hdf5", max_cells=25_000)
+        # Catalog load wraps singular str into paths list and supports sequences / demo_bundle
+        c.load_catalog("/data/cat.hdf5", snapshot=99, max_rows=5000)
+        c.load_catalog(["/data/a.hdf5", "/data/b.hdf5"], append=True)
+        c.load_catalog(demo_bundle="tng50-supp")
+
+    assert calls[0] == ("POST", "/api/snapshot/open", {"path_or_preset": "demo-cgm", "max_cells": 50_000})
+    assert calls[1] == ("POST", "/api/simulation/open", {"path": "/data/snap.hdf5", "max_cells": 25_000})
+    assert calls[2] == ("POST", "/api/catalog/load", {"max_rows": 5000, "paths": ["/data/cat.hdf5"], "snapshot": 99})
+    assert calls[3] == ("POST", "/api/catalog/load", {"max_rows": 100_000, "paths": ["/data/a.h5".replace("a.h5", "a.hdf5"), "/data/b.hdf5"], "append": True})
+    assert calls[4] == ("POST", "/api/catalog/load", {"max_rows": 100_000, "demo_bundle": "tng50-supp"})
+
+    with pytest.raises(ValueError, match="requires either 'path' or 'demo'"):
+        c.load_snapshot()
+    with pytest.raises(ValueError, match="requires 'path'"):
+        c.load_catalog()
+
+
+def test_radial_profiles_list_objects_and_set_camera_schema_parity() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    rest_calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        rest_calls.append((method, path, body))
+        if path == "/api/catalogs":
+            return {
+                "atlases": [
+                    {"scale": "CGM", "slug": "cgm"},
+                    {"scale": "ICM", "slug": "icm"},
+                ],
+                "active_snapshot": None,
+                "demo_presets": [
+                    {"id": "demo-cgm", "scale": "CGM"},
+                    {"id": "demo-icm", "scale": "ICM"},
+                ],
+            }
+        return {"bins": []}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.radial_profiles(
+            n_bins=16,
+            scale="icm",
+            r_min_kpc=5.0,
+            r_max_kpc=1200.0,
+            r200c_kpc=1500.0,
+            r500c_kpc=1000.0,
+            m200c_msun=1e14,
+            mstar_msun=1e12,
+            engine_mode="rust",
+        )
+        objs = c.list_objects(scale="CGM")
+
+    assert rest_calls[0][1] == "/api/analysis/radial-profiles"
+    rp_body = rest_calls[0][2]
+    assert rp_body["demo_scale"] == "icm"
+    assert rp_body["r200c_kpc"] == 1500.0
+    assert rp_body["engine_mode"] == "rust"
+    assert "scale" not in rp_body
+    assert "object_id" not in rp_body
+    assert "suite" not in rp_body
+
+    assert [a["slug"] for a in objs["atlases"]] == ["cgm"]
+    assert [p["id"] for p in objs["demo_presets"]] == ["demo-cgm"]
+
+    rpc_calls: list[tuple[str, Any]] = []
+
+    def fake_rpc(method: str, params: Any = None) -> Any:
+        rpc_calls.append((method, params))
+        return {"ok": True, "method": method}
+
+    with mock.patch.object(c, "_rpc", side_effect=fake_rpc):
+        c.set_camera(preset="iso", fov=40.0, start_dist=0.1, dist_max=0.9)
+        c.set_camera(start_dist=0.2, dist_max=0.8)
+        c.set_projection_bounds(start_dist=0.05, dist_max=0.95)
+
+    assert rpc_calls == [
+        ("set_camera", {"preset": "iso", "fov": 40.0}),
+        ("set_projection_bounds", {"start_dist": 0.1, "dist_max": 0.9}),
+        ("set_projection_bounds", {"start_dist": 0.2, "dist_max": 0.8}),
+        ("set_projection_bounds", {"start_dist": 0.05, "dist_max": 0.95}),
+    ]
+
+
+def test_maps_and_jwst_presets_wrappers() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    json_calls: list[tuple[str, str, Any]] = []
+    bytes_calls: list[tuple[str, str, Any]] = []
+
+    def fake_json(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        json_calls.append((method, path, body))
+        return {"ok": True}
+
+    def fake_bytes(method: str, path: str, body: Any = None, query: Any = None, accept: str = "") -> bytes:
+        bytes_calls.append((method, path, body))
+        return b"SIMPLE  =                    T"
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_json), mock.patch.object(
+        c, "_request_bytes", side_effect=fake_bytes
+    ):
+        c.jwst_nebular_presets()
+        c.maps_render(field="nH", n_pix=128)
+        fits_raw = c.maps_fits(field="T", n_pix=64)
+        c.maps_panel_grid(panels=["nH", "T"], n_pix=64)
+
+    assert json_calls == [
+        ("GET", "/api/jwst-nebular/presets", None),
+        ("POST", "/api/maps/render", {"field": "nH", "n_pix": 128}),
+        ("POST", "/api/maps/panel-grid", {"panels": ["nH", "T"], "n_pix": 64}),
+    ]
+    assert bytes_calls == [("POST", "/api/maps/fits", {"field": "T", "n_pix": 64})]
+    assert fits_raw.startswith(b"SIMPLE")

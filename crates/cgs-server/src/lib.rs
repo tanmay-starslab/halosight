@@ -1187,6 +1187,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/prospector/bridge",
             get(prospector_bridge_handler),
         )
+        .route(
+            "/api/toolkits/prospector/status",
+            get(prospector_bridge_handler),
+        )
         // RADEX / DESPOTIC Non-LTE Molecular Line RT Studio (van der Tak+07, Krumholz 2014)
         .route(
             "/api/toolkits/radex/run",
@@ -1211,9 +1215,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/skirt/engines",
             get(skirt_toolkit_engines_handler),
         )
+        .route(
+            "/api/toolkits/skirt/status",
+            get(skirt_toolkit_engines_handler),
+        )
         // VPFIT / VoigtFit Multi-Component Absorber Studio
         .route("/api/toolkits/vpfit/run", post(vpfit_toolkit_run_handler))
         .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
+        .route("/api/toolkits/vpfit/status", get(vpfit_toolkit_bridge_handler))
         // Wave 32 Scientific Toolkits: GALFIT / statmorph 2D Morphology Studio
         .route("/api/toolkits/galfit/run", post(galfit_toolkit_run_handler))
         .route(
@@ -1312,6 +1321,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route(
             "/api/toolkits/eazy-sextractor/engines",
+            get(eazy_sextractor_engines_handler),
+        )
+        .route(
+            "/api/toolkits/eazy-sextractor/status",
             get(eazy_sextractor_engines_handler),
         )
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)

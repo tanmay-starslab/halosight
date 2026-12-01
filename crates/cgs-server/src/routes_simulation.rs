@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 pub struct SnapshotOpenRequest {
     /// Local path to `.hdf5`, `.h5`, `snapdir_*`, `.fits`, `.fit`, `.npz`, `.cgs-snap`, `.bin`
     /// OR a preset ID (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`).
-    #[serde(alias = "path")]
+    #[serde(alias = "path", alias = "demo")]
     pub path_or_preset: String,
     /// Optional cell count for synthetic demo presets or max-cells cap for huge snapshots.
     #[serde(default)]
