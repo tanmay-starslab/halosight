@@ -1023,13 +1023,20 @@ pub fn scattering_timescale_ms(sm_kpc_m20_3: f64, freq_ghz: f64, z_lens: f64) ->
 }
 
 /// Convert emission measure $\mathrm{EM} = \int n_e^2\,dl$ [$\mathrm{pc\,cm^{-6}}$] and turbulent
-/// fluctuation factor $\tilde{F}$ [$\mathrm{pc^{-2/3}\,km^{-1/3}}$] into effective scattering
+/// fluctuation factor $F$ [$\mathrm{pc^{-2/3}}$] into effective scattering
 /// measure $\mathrm{SM}_{\rm eff}$ [$\mathrm{kpc\,m^{-20/3}}$].
+///
+/// Exact derivation (Cordes & Lazio 2002; Cordes et al. 2016; Ocker et al. 2022):
+/// - $C_{\rm SM} = \left[3 (2\pi)^{1/3}\right]^{-1} \approx 0.1806420233797630$
+/// - Unit conversion from $\mathrm{pc^{-2/3}} \cdot (\mathrm{pc\,cm^{-6}})$ to $\mathrm{kpc\,m^{-20/3}}$:
+///   - $\mathrm{pc}^{-2/3} = (3.085677581491367 \times 10^{16}\,\mathrm{m})^{-2/3} \approx 1.016481868980381 \times 10^{-11}\,\mathrm{m^{-2/3}}$
+///   - $\mathrm{pc} = 10^{-3}\,\mathrm{kpc}$
+///   - $\mathrm{cm}^{-6} = (10^{-2}\,\mathrm{m})^{-6} = 10^{12}\,\mathrm{m^{-6}}$
+///   - Product: $C_{\rm SM} \cdot (\mathrm{pc/m})^{-2/3} \cdot 10^{-3} \cdot 10^{12} = 1.836193415414591 \times 10^{-3}\,\mathrm{kpc\,m^{-20/3}} / (\mathrm{pc^{-2/3}\,pc\,cm^{-6}})$
 #[inline]
 pub fn emission_measure_to_sm(em_pc_cm6: f64, fluct_f_tilde: f64) -> f64 {
-    // Cordes+16 / Ocker+22: SM_eff = C_SM * F_tilde * EM, C_SM = 1 / (3 (2pi)^(1/3)) ~ 0.1806
-    // Convert pc cm^-6 -> kpc m^-20/3 scaling (~ 1.0e-3 * 0.1806)
-    1.806e-4 * fluct_f_tilde.max(1.0e-6) * em_pc_cm6.max(0.0)
+    const SM_EM_CONVERSION_KPC_M20_3: f64 = 1.836_193_415_414_591e-3;
+    SM_EM_CONVERSION_KPC_M20_3 * fluct_f_tilde.max(1.0e-6) * em_pc_cm6.max(0.0)
 }
 
 /// A single radial impact-parameter bin of a halo DM / RM / scattering profile.
@@ -2538,5 +2545,51 @@ mod tests {
         assert!((grid_sum - 1.0).abs() < 1.0e-6);
         assert!(res.posterior.f_d_med > 0.55 && res.posterior.f_d_med < 0.98);
         assert!(res.catalog.len() >= 25);
+    }
+
+    #[test]
+    fn emission_measure_to_sm_exact_unit_conversion() {
+        // Exact analytical derivation from first principles:
+        // SM [kpc m^-20/3] = C_SM * (pc/m)^(-2/3) * (1e-3 kpc/pc) * (1e12 cm^6/m^6) * F * EM
+        let c_sm = 1.0 / (3.0 * (2.0 * std::f64::consts::PI).cbrt());
+        let pc_to_m = PC_TO_CM * 1.0e-2;
+        let expected_unit_factor = c_sm * pc_to_m.powf(-2.0 / 3.0) * 1.0e-3 * 1.0e12;
+
+        // Unit inputs: F = 1 pc^-2/3, EM = 1 pc cm^-6
+        let sm_unit = emission_measure_to_sm(1.0, 1.0);
+        let rel_err = (sm_unit - expected_unit_factor).abs() / expected_unit_factor;
+        assert!(
+            rel_err < 1.0e-14,
+            "Unit SM conversion mismatch: got {sm_unit:.15e}, expected {expected_unit_factor:.15e} (rel_err={rel_err:.2e})"
+        );
+        assert!(
+            (sm_unit - 1.836_193_415_414_591e-3).abs() < 1.0e-17,
+            "Expected ~1.8362e-3 kpc m^-20/3, got {sm_unit:.15e}"
+        );
+
+        // Verify linearity in EM and F, plus non-negative / floor guards
+        let em = 42.5;
+        let f_tilde = 2.5e-3;
+        let sm = emission_measure_to_sm(em, f_tilde);
+        let expected_sm = expected_unit_factor * f_tilde * em;
+        assert!(((sm - expected_sm).abs() / expected_sm) < 1.0e-14);
+        assert_eq!(emission_measure_to_sm(-10.0, f_tilde), 0.0);
+        assert_eq!(emission_measure_to_sm(0.0, f_tilde), 0.0);
+        assert!(
+            ((emission_measure_to_sm(1.0, 0.0) - expected_unit_factor * 1.0e-6).abs()
+                / (expected_unit_factor * 1.0e-6))
+                < 1.0e-14
+        );
+
+        // Verify tau_sc consistency (previous buggy constant 1.806e-4 underestimated SM by ~10.17x
+        // and tau_sc ~ SM^1.2 by ~16.17x)
+        let tau_correct = scattering_timescale_ms(sm, 1.0, 0.0);
+        let tau_old_buggy = scattering_timescale_ms(1.806e-4 * f_tilde * em, 1.0, 0.0);
+        let tau_ratio = tau_correct / tau_old_buggy;
+        assert!(
+            (tau_ratio - (expected_unit_factor / 1.806e-4).powf(1.2)).abs() < 1.0e-12,
+            "Unexpected tau_sc ratio {tau_ratio}"
+        );
+        assert!(tau_ratio > 16.0 && tau_ratio < 16.3);
     }
 }
