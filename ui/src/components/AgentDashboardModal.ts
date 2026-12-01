@@ -1,15 +1,20 @@
 import { escapeHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
-import { resolveFocusTrapTarget } from './LabsHubModal';
+import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth';
 import {
+  AI_PROVIDER_DEFAULTS,
   AI_TOOL_ORDER,
-  type AiProviderRuntimeConfig,
-  type AiToolId,
   filterAllowedAiTools,
   findBlockedAiTools,
+  getAiSessionApiKey,
   isAiToolAllowed,
   settingsStore,
+  type AiProviderId,
+  type AiProviderRuntimeConfig,
+  type AiToolId,
+  type StudioSettings,
 } from '../state/settingsStore';
+import { resolveFocusTrapTarget } from './LabsHubModal';
 
 export type AgentDashboardTab = 'tasks' | 'artifacts' | 'skills' | 'automations' | 'tools';
 
@@ -220,6 +225,10 @@ const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string }> = {
     model: 'gemini-2.5-pro',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
   },
+  openrouter: {
+    model: 'anthropic/claude-sonnet-4',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+  },
   ollama: {
     model: 'qwen2.5:14b',
     endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
@@ -229,6 +238,199 @@ const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string }> = {
     endpoint: 'http://127.0.0.1:8000/v1/chat/completions',
   },
 };
+
+export const ENV_KEY_PROVIDERS: ReadonlySet<string> = new Set([
+  'anthropic',
+  'openai',
+  'gemini',
+  'openrouter',
+]);
+
+export function hasDetectedEnvKeyForProvider(
+  detected: DetectedAiProviders | null,
+  provider: string,
+): boolean {
+  if (!detected) return false;
+  switch (provider) {
+    case 'anthropic':
+      return Boolean(detected.env_keys.anthropic);
+    case 'openai':
+      return Boolean(detected.env_keys.openai);
+    case 'gemini':
+      return Boolean(detected.env_keys.gemini);
+    case 'openrouter':
+      return Boolean(detected.env_keys.openrouter);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Convert a Settings base URL to a `/api/ai/proxy` `endpoint_url` override.
+ * Default provider base URLs return empty string so the server uses its canonical
+ * full endpoint path (e.g. `/v1/chat/completions`, `/v1/messages`, `:generateContent`).
+ */
+export function normalizeSettingsBaseUrlForProxy(provider: string, baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  const defaultBase =
+    AI_PROVIDER_DEFAULTS[provider as AiProviderId]?.baseUrl?.replace(/\/+$/, '') ?? '';
+  const normalized = trimmed.replace(/\/+$/, '');
+  if (defaultBase && normalized === defaultBase) {
+    return '';
+  }
+  if (
+    (provider === 'ollama' || provider === 'openai_compatible') &&
+    normalized.endsWith('/v1')
+  ) {
+    return `${normalized}/chat/completions`;
+  }
+  return trimmed;
+}
+
+export interface AiProxyRequestInput {
+  provider: string;
+  model: string;
+  endpointUrl?: string;
+  formApiKey?: string;
+  sessionApiKey?: string;
+  settingsProvider?: string;
+  useServerEnv?: boolean;
+  prompt: string;
+}
+
+export interface AiProxyRequestPayload {
+  provider: string;
+  model: string;
+  endpoint_url?: string;
+  api_key?: string;
+  use_server_env?: boolean;
+  messages: Array<{ role: 'user'; content: string }>;
+}
+
+/**
+ * Build the JSON payload for `POST /api/ai/proxy`, connecting Settings/OAuth session keys
+ * and user-selectable server environment authentication (`use_server_env`).
+ */
+export function buildAiProxyRequestPayload(input: AiProxyRequestInput): AiProxyRequestPayload {
+  const trimmedFormKey = input.formApiKey?.trim() ?? '';
+  const matchingSessionKey =
+    !input.settingsProvider || input.settingsProvider === input.provider
+      ? input.sessionApiKey?.trim() ?? ''
+      : '';
+  const supportsEnv = ENV_KEY_PROVIDERS.has(input.provider);
+
+  let resolvedApiKey: string | undefined;
+  let useServerEnv = false;
+  if (trimmedFormKey) {
+    resolvedApiKey = trimmedFormKey;
+  } else if (Boolean(input.useServerEnv) && supportsEnv) {
+    useServerEnv = true;
+  } else if (matchingSessionKey) {
+    resolvedApiKey = matchingSessionKey;
+  }
+
+  const trimmedEndpoint = input.endpointUrl?.trim() ?? '';
+  return {
+    provider: input.provider,
+    model: input.model.trim(),
+    ...(trimmedEndpoint ? { endpoint_url: trimmedEndpoint } : {}),
+    ...(resolvedApiKey ? { api_key: resolvedApiKey } : {}),
+    ...(useServerEnv ? { use_server_env: true } : {}),
+    messages: [{ role: 'user', content: input.prompt }],
+  };
+}
+
+export interface AiExecutionLogEntry {
+  id: string;
+  tool: string;
+  policy: 'ask' | 'auto_readonly' | 'full_auto';
+  status: 'completed' | 'confirm_required' | 'error';
+  latencyMs: number | null;
+  summary: string;
+  artifactName?: string;
+  outputPreview: string;
+  timestampMs: number;
+}
+
+export interface ExecutableToolPreset {
+  name: string;
+  label: string;
+  defaultArgs: Record<string, unknown>;
+}
+
+export const EXECUTABLE_TOOL_PRESETS: ReadonlyArray<ExecutableToolPreset> = [
+  {
+    name: 'tng_spectra_catalog',
+    label: 'TNG SALSA Spectra Catalog',
+    defaultArgs: {},
+  },
+  {
+    name: 'export_citations',
+    label: 'Export Reproducibility Citations',
+    defaultArgs: { format: 'bibtex' },
+  },
+  {
+    name: 'raycast',
+    label: 'Cast Sightline Ray',
+    defaultArgs: { impact_kpc: 50, ions: ['H I', 'O VI'] },
+  },
+  {
+    name: 'voigt_fit',
+    label: 'Voigt Profile Fit (Demo COS O VI)',
+    defaultArgs: { preset: 'cos_ovi', max_iterations: 25 },
+  },
+  {
+    name: 'obs_crossmatch',
+    label: 'COS-Halos O VI Cross-Match',
+    defaultArgs: {
+      survey_id: 'cos_halos',
+      ion: 'OVI',
+      sub_sample: 'SF',
+      sim_x: [0.1, 0.25, 0.4, 0.6],
+      sim_y: [14.8, 14.55, 14.32, 13.95],
+    },
+  },
+  {
+    name: 'survey_catalog',
+    label: 'Absorber Catalog Survey',
+    defaultArgs: { num_rays: 8, b_min_kpc: 15, b_max_kpc: 150, seed: 42 },
+  },
+  {
+    name: 'list_artifacts',
+    label: 'List Workspace Artifacts',
+    defaultArgs: {},
+  },
+  {
+    name: 'save_artifact',
+    label: 'Save Workspace Artifact',
+    defaultArgs: {
+      name: 'agent_note.md',
+      format: 'markdown',
+      summary: 'Quick note from Agent Dashboard',
+      content: '# Science Note\nGenerated from Agent Dashboard.',
+    },
+  },
+];
+
+export function buildMcpBridgeConfig(cgsUrl = 'http://127.0.0.1:8790'): string {
+  const cleanUrl = cgsUrl.trim().replace(/\/+$/, '') || 'http://127.0.0.1:8790';
+  return JSON.stringify(
+    {
+      mcpServers: {
+        'cosmic-gas-studio': {
+          command: 'python3',
+          args: ['scripts/cgs_mcp_server.py'],
+          env: {
+            CGS_URL: cleanUrl,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
 
 export function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
@@ -261,15 +463,26 @@ export class AgentDashboardModal {
   private automations: AiAutomation[] = [];
   private manifest: AiToolsManifest | null = null;
 
-  // Session-only BYO-AI state (API key is never persisted to localStorage or logged)
+  // Session-only BYO-AI state (API key is never persisted to browser storage or logged)
   private provider = 'ollama';
   private model = PROVIDER_DEFAULTS.ollama.model;
   private endpointUrl = '';
   private sessionApiKey = '';
+  private useServerEnv = false;
+  private useServerEnvTouched = false;
+  private detectedProviders: DetectedAiProviders | null = null;
   private proxyPrompt = '';
   private proxyReply = '';
   private proxyLatencyMs: number | null = null;
   private proxyBusy = false;
+
+  // Live tool quick-runner state
+  private execTool = EXECUTABLE_TOOL_PRESETS[0].name;
+  private execPolicy: 'ask' | 'auto_readonly' | 'full_auto' = 'auto_readonly';
+  private execConfirmed = false;
+  private execArgsText = JSON.stringify(EXECUTABLE_TOOL_PRESETS[0].defaultArgs, null, 2);
+  private execBusy = false;
+  private execLog: AiExecutionLogEntry[] = [];
 
   private dialogEl!: HTMLDivElement;
   private navListEl!: HTMLDivElement;
@@ -286,6 +499,16 @@ export class AgentDashboardModal {
       options.getToolAllowlist ?? (() => settingsStore.get().aiToolAllowlist);
     this.toolAllowlist = { ...this.getToolAllowlist() };
 
+    this.syncProxyConfigFromSettings(settingsStore.get());
+    settingsStore.subscribe((settings, changed) => {
+      if (changed.has('aiProvider') || changed.has('aiModelId') || changed.has('aiBaseUrl')) {
+        this.syncProxyConfigFromSettings(settings);
+        if (this.openState && this.activeTab === 'tools') {
+          this.renderBody();
+        }
+      }
+    });
+
     this.el = document.createElement('div');
     this.el.id = 'agent-dashboard-modal';
     this.el.className = 'modal-backdrop agent-ws-backdrop';
@@ -298,6 +521,25 @@ export class AgentDashboardModal {
 
   private apiUrl(path: string): string {
     return `${this.apiBase}${path}`;
+  }
+
+  private syncProxyConfigFromSettings(settings: StudioSettings): void {
+    const provider = settings.aiProvider;
+    const defaults = PROVIDER_DEFAULTS[provider] ?? PROVIDER_DEFAULTS.ollama;
+    this.provider = provider;
+    this.model = settings.aiModelId.trim() || defaults.model;
+    this.endpointUrl = normalizeSettingsBaseUrlForProxy(provider, settings.aiBaseUrl);
+    this.useServerEnvTouched = false;
+    this.syncDefaultUseServerEnv();
+  }
+
+  private syncDefaultUseServerEnv(): void {
+    if (this.useServerEnvTouched) return;
+    const hasSessionKey =
+      this.sessionApiKey.trim().length > 0 ||
+      (settingsStore.get().aiProvider === this.provider && Boolean(getAiSessionApiKey()));
+    this.useServerEnv =
+      !hasSessionKey && hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
   }
 
   private buildShell(): void {
@@ -489,13 +731,19 @@ export class AgentDashboardModal {
     this.updateStatusBanner();
 
     try {
-      const [tasksRes, artRes, skillsRes, autoRes, toolsRes] = await Promise.all([
+      const [tasksRes, artRes, skillsRes, autoRes, toolsRes, detected] = await Promise.all([
         this.fetchImpl(this.apiUrl('/api/ai/tasks')),
         this.fetchImpl(this.apiUrl('/api/ai/artifacts')),
         this.fetchImpl(this.apiUrl('/api/ai/skills')),
         this.fetchImpl(this.apiUrl('/api/ai/automations')),
         this.fetchImpl(this.apiUrl('/api/ai/tools')),
+        detectLocalAiProviders(this.apiBase, this.fetchImpl).catch(() => null),
       ]);
+
+      if (detected) {
+        this.detectedProviders = detected;
+        this.syncDefaultUseServerEnv();
+      }
 
       if (tasksRes.ok) {
         const data = (await tasksRes.json()) as { tasks?: AiTask[] };
@@ -1047,6 +1295,20 @@ export class AgentDashboardModal {
 
   private renderToolsPane(): void {
     const defaults = PROVIDER_DEFAULTS[this.provider] ?? PROVIDER_DEFAULTS.ollama;
+    const settingsProvider = settingsStore.get().aiProvider;
+    const hasMatchingSessionKey =
+      settingsProvider === this.provider && Boolean(getAiSessionApiKey());
+    const supportsEnvKey = ENV_KEY_PROVIDERS.has(this.provider);
+    const envKeyDetected = hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
+    const apiKeyPlaceholder =
+      this.useServerEnv && supportsEnvKey
+        ? 'Using server environment key (optional override)'
+        : hasMatchingSessionKey
+          ? 'Using active session key from Settings / OAuth'
+          : supportsEnvKey
+            ? 'Enter API key or enable server env key below'
+            : 'Optional for local loopback';
+
     const proxyCard = document.createElement('form');
     proxyCard.className = 'agent-ws-form-card';
     proxyCard.innerHTML = `
@@ -1063,6 +1325,7 @@ export class AgentDashboardModal {
             <option value="anthropic" ${this.provider === 'anthropic' ? 'selected' : ''}>Anthropic</option>
             <option value="openai" ${this.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
             <option value="gemini" ${this.provider === 'gemini' ? 'selected' : ''}>Google Gemini</option>
+            <option value="openrouter" ${this.provider === 'openrouter' ? 'selected' : ''}>OpenRouter</option>
           </select>
         </label>
         <label class="agent-ws-field agent-ws-grow">
@@ -1077,9 +1340,30 @@ export class AgentDashboardModal {
         </label>
         <label class="agent-ws-field agent-ws-grow">
           <span>API Key (session only)</span>
-          <input type="password" name="api_key" autocomplete="off" value="${escapeHtml(this.sessionApiKey)}" placeholder="Optional for local loopback" />
+          <input type="password" name="api_key" autocomplete="off" value="${escapeHtml(this.sessionApiKey)}" placeholder="${escapeHtml(apiKeyPlaceholder)}" />
         </label>
       </div>
+      ${
+        supportsEnvKey
+          ? `<div class="agent-ws-form-row agent-ws-align-center">
+               <label class="agent-ws-check">
+                 <input type="checkbox" name="use_server_env" ${this.useServerEnv ? 'checked' : ''} />
+                 <span>Use server environment API key${
+                   envKeyDetected
+                     ? ' (detected)'
+                     : this.detectedProviders
+                       ? ' (not detected on server)'
+                       : ''
+                 }</span>
+               </label>
+               ${
+                 hasMatchingSessionKey && !this.useServerEnv
+                   ? '<span class="agent-ws-badge">Session key active</span>'
+                   : ''
+               }
+             </div>`
+          : ''
+      }
       <label class="agent-ws-field">
         <span>Science Prompt</span>
         <textarea name="prompt" rows="2" placeholder="Summarize expected O VI and C IV phase diagnostics at b = 75 kpc.">${escapeHtml(this.proxyPrompt)}</textarea>
@@ -1102,12 +1386,30 @@ export class AgentDashboardModal {
       }
     `;
 
+    const captureFormDraft = () => {
+      const fd = new FormData(proxyCard);
+      this.model = String(fd.get('model') ?? this.model).trim();
+      this.endpointUrl = String(fd.get('endpoint_url') ?? '').trim();
+      this.sessionApiKey = String(fd.get('api_key') ?? '');
+      this.proxyPrompt = String(fd.get('prompt') ?? '');
+    };
+
     proxyCard.querySelector<HTMLSelectElement>('select[name="provider"]')?.addEventListener('change', (ev) => {
+      captureFormDraft();
       const next = (ev.target as HTMLSelectElement).value;
       this.provider = next;
       const d = PROVIDER_DEFAULTS[next] ?? PROVIDER_DEFAULTS.ollama;
       this.model = d.model;
       this.endpointUrl = '';
+      this.useServerEnvTouched = false;
+      this.syncDefaultUseServerEnv();
+      this.renderBody();
+    });
+
+    proxyCard.querySelector<HTMLInputElement>('input[name="use_server_env"]')?.addEventListener('change', (ev) => {
+      captureFormDraft();
+      this.useServerEnv = (ev.target as HTMLInputElement).checked;
+      this.useServerEnvTouched = true;
       this.renderBody();
     });
 
@@ -1118,6 +1420,7 @@ export class AgentDashboardModal {
       this.model = String(fd.get('model') ?? '').trim();
       this.endpointUrl = String(fd.get('endpoint_url') ?? '').trim();
       this.sessionApiKey = String(fd.get('api_key') ?? '');
+      this.useServerEnv = fd.get('use_server_env') === 'on';
       this.proxyPrompt = String(fd.get('prompt') ?? '').trim();
       if (!this.model || !this.proxyPrompt) return;
       await this.sendProxyPrompt();
@@ -1125,13 +1428,120 @@ export class AgentDashboardModal {
 
     this.bodyEl.append(proxyCard);
 
+    // Live Tool / Skill Quick-Runner (POST /api/ai/execute)
+    const runnerCard = document.createElement('form');
+    runnerCard.className = 'agent-ws-form-card';
+    runnerCard.setAttribute('data-tool-runner', '');
+    const toolOptionsHtml = EXECUTABLE_TOOL_PRESETS.map(
+      (preset) =>
+        `<option value="${escapeHtml(preset.name)}" ${this.execTool === preset.name ? 'selected' : ''}>${escapeHtml(preset.label)} (${escapeHtml(preset.name)})</option>`,
+    ).join('');
+    const logHtml =
+      this.execLog.length > 0
+        ? `<div class="agent-ws-list" data-exec-log>
+            ${this.execLog
+              .map(
+                (entry) => `
+                  <article class="agent-ws-card">
+                    <div class="agent-ws-card-top">
+                      <div class="agent-ws-card-title-row">
+                        <code class="agent-ws-code">${escapeHtml(entry.tool)}</code>
+                        <span class="agent-ws-badge">${escapeHtml(entry.status)}</span>
+                        <span class="agent-ws-badge">${escapeHtml(entry.policy)}</span>
+                        ${entry.latencyMs !== null ? `<span class="agent-ws-muted">${entry.latencyMs} ms</span>` : ''}
+                        ${entry.artifactName ? `<span class="agent-ws-badge">${escapeHtml(entry.artifactName)}</span>` : ''}
+                      </div>
+                    </div>
+                    <p class="agent-ws-desc">${escapeHtml(entry.summary)}</p>
+                    ${entry.outputPreview ? `<pre class="agent-ws-pre">${escapeHtml(entry.outputPreview)}</pre>` : ''}
+                  </article>
+                `,
+              )
+              .join('')}
+          </div>`
+        : '<p class="agent-ws-muted" data-exec-log>No live tool executions yet. Pick a tool above and click Run Tool.</p>';
+
+    runnerCard.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>Run Tool / Skill</h4>
+        <span class="agent-ws-muted">Dispatches live allowlisted CGS endpoints via POST /api/ai/execute</span>
+      </div>
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Tool</span>
+          <select name="tool">${toolOptionsHtml}</select>
+        </label>
+        <label class="agent-ws-field">
+          <span>Policy</span>
+          <select name="policy">
+            <option value="auto_readonly" ${this.execPolicy === 'auto_readonly' ? 'selected' : ''}>Auto read-only</option>
+            <option value="ask" ${this.execPolicy === 'ask' ? 'selected' : ''}>Ask before compute</option>
+            <option value="full_auto" ${this.execPolicy === 'full_auto' ? 'selected' : ''}>Full auto</option>
+          </select>
+        </label>
+      </div>
+      <label class="agent-ws-field">
+        <span>Arguments JSON</span>
+        <textarea name="arguments" rows="3" spellcheck="false">${escapeHtml(this.execArgsText)}</textarea>
+      </label>
+      <div class="agent-ws-form-row agent-ws-align-center">
+        <label class="agent-ws-check">
+          <input type="checkbox" name="confirmed" ${this.execConfirmed ? 'checked' : ''} />
+          <span>Confirm compute or write action</span>
+        </label>
+        <div class="agent-ws-form-actions">
+          <button type="submit" class="agent-ws-btn agent-ws-btn-primary" data-run-tool ${this.execBusy ? 'disabled' : ''}>
+            ${this.execBusy ? 'Executing...' : 'Run Tool'}
+          </button>
+        </div>
+      </div>
+      ${logHtml}
+    `;
+
+    runnerCard.querySelector<HTMLSelectElement>('select[name="tool"]')?.addEventListener('change', (ev) => {
+      const nextName = (ev.target as HTMLSelectElement).value;
+      this.execTool = nextName;
+      const preset = EXECUTABLE_TOOL_PRESETS.find((p) => p.name === nextName);
+      if (preset) {
+        this.execArgsText = JSON.stringify(preset.defaultArgs, null, 2);
+      }
+      this.renderBody();
+    });
+
+    runnerCard.querySelector<HTMLSelectElement>('select[name="policy"]')?.addEventListener('change', (ev) => {
+      const nextPolicy = (ev.target as HTMLSelectElement).value as 'ask' | 'auto_readonly' | 'full_auto';
+      this.execPolicy = nextPolicy;
+    });
+
+    runnerCard.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(runnerCard);
+      this.execTool = String(fd.get('tool') ?? this.execTool).trim();
+      this.execPolicy = String(fd.get('policy') ?? 'auto_readonly') as 'ask' | 'auto_readonly' | 'full_auto';
+      this.execConfirmed = fd.get('confirmed') === 'on';
+      this.execArgsText = String(fd.get('arguments') ?? '{}');
+      await this.runQuickTool();
+    });
+
+    this.bodyEl.append(runnerCard);
+
     // Tool / MCP manifest section
     const toolsHeader = document.createElement('div');
     toolsHeader.className = 'agent-ws-section-head';
     toolsHeader.innerHTML = `
       <h4>CGS Tool and MCP Schema</h4>
-      <button type="button" class="agent-ws-btn" data-copy-manifest>Copy Manifest JSON</button>
+      <div class="agent-ws-card-actions">
+        <button type="button" class="agent-ws-btn" data-copy-mcp-config>Copy MCP Config</button>
+        <button type="button" class="agent-ws-btn" data-copy-manifest>Copy Manifest JSON</button>
+      </div>
     `;
+    toolsHeader.querySelector<HTMLButtonElement>('[data-copy-mcp-config]')?.addEventListener('click', () => {
+      const base = this.apiBase || (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')
+        ? window.location.origin
+        : 'http://127.0.0.1:8790');
+      void copyTextToClipboard(buildMcpBridgeConfig(base));
+      this.onNotify?.('Copied MCP bridge config', 'python3 scripts/cgs_mcp_server.py');
+    });
     toolsHeader.querySelector<HTMLButtonElement>('[data-copy-manifest]')?.addEventListener('click', () => {
       if (!this.manifest) return;
       const filtered = filterAgentManifest(this.manifest, this.toolAllowlist);
@@ -1314,16 +1724,20 @@ export class AgentDashboardModal {
     this.renderBody();
 
     try {
+      const payload = buildAiProxyRequestPayload({
+        provider: this.provider,
+        model: this.model,
+        endpointUrl: this.endpointUrl,
+        formApiKey: this.sessionApiKey,
+        sessionApiKey: getAiSessionApiKey(),
+        settingsProvider: settingsStore.get().aiProvider,
+        useServerEnv: this.useServerEnv,
+        prompt: this.proxyPrompt,
+      });
       const res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: this.provider,
-          model: this.model,
-          endpoint_url: this.endpointUrl || undefined,
-          api_key: this.sessionApiKey || undefined,
-          messages: [{ role: 'user', content: this.proxyPrompt }],
-        }),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json().catch(() => ({}))) as {
         content?: string;
@@ -1342,6 +1756,103 @@ export class AgentDashboardModal {
       this.errorBanner = 'BYO-AI proxy request failed';
     } finally {
       this.proxyBusy = false;
+      this.updateStatusBanner();
+      this.renderBody();
+    }
+  }
+
+  private async runQuickTool(): Promise<void> {
+    let parsedArgs: Record<string, unknown> = {};
+    const trimmed = this.execArgsText.trim();
+    if (trimmed) {
+      try {
+        const raw = JSON.parse(trimmed) as unknown;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          this.errorBanner = 'Tool arguments must be a JSON object';
+          this.updateStatusBanner();
+          return;
+        }
+        parsedArgs = raw as Record<string, unknown>;
+      } catch {
+        this.errorBanner = 'Tool arguments must be valid JSON';
+        this.updateStatusBanner();
+        return;
+      }
+    }
+
+    this.execBusy = true;
+    this.errorBanner = '';
+    this.updateStatusBanner();
+    this.renderBody();
+
+    try {
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/execute'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tool: this.execTool,
+          arguments: parsedArgs,
+          policy: this.execPolicy,
+          confirmed: this.execConfirmed,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        latency_ms?: number;
+        error?: string;
+        requires_confirmation?: boolean;
+        artifact?: AiArtifact;
+        result?: unknown;
+      };
+      const entryId = `exec-${Date.now()}-${this.execLog.length + 1}`;
+      if (res.status === 409 && data.requires_confirmation) {
+        this.execLog.unshift({
+          id: entryId,
+          tool: this.execTool,
+          policy: this.execPolicy,
+          status: 'confirm_required',
+          latencyMs: null,
+          summary: data.error ?? 'Explicit confirmation required under active policy',
+          outputPreview: '',
+          timestampMs: Date.now(),
+        });
+      } else if (!res.ok || data.ok === false) {
+        this.execLog.unshift({
+          id: entryId,
+          tool: this.execTool,
+          policy: this.execPolicy,
+          status: 'error',
+          latencyMs: typeof data.latency_ms === 'number' ? data.latency_ms : null,
+          summary: data.error ?? `Tool execution failed (HTTP ${res.status})`,
+          outputPreview: '',
+          timestampMs: Date.now(),
+        });
+      } else {
+        const pretty = JSON.stringify(data.result ?? {}, null, 2);
+        const preview = pretty.length > 900 ? `${pretty.slice(0, 900)}\n... (truncated)` : pretty;
+        this.execLog.unshift({
+          id: entryId,
+          tool: this.execTool,
+          policy: this.execPolicy,
+          status: 'completed',
+          latencyMs: typeof data.latency_ms === 'number' ? data.latency_ms : null,
+          summary: data.artifact
+            ? `Completed and saved artifact ${data.artifact.name} v${data.artifact.version}`
+            : `Completed ${this.execTool}`,
+          artifactName: data.artifact ? `${data.artifact.name} v${data.artifact.version}` : undefined,
+          outputPreview: preview,
+          timestampMs: Date.now(),
+        });
+        this.onNotify?.(`Executed ${this.execTool}`, data.artifact ? `Artifact ${data.artifact.name}` : undefined);
+        await this.refreshAll();
+      }
+      if (this.execLog.length > 10) {
+        this.execLog = this.execLog.slice(0, 10);
+      }
+    } catch {
+      this.errorBanner = 'Live tool execution request failed';
+    } finally {
+      this.execBusy = false;
       this.updateStatusBanner();
       this.renderBody();
     }

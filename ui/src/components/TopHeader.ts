@@ -102,6 +102,7 @@ export interface TopHeaderActions {
   onOpenLabsHub?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
   onResetSplitRatio?: () => void;
+  onPopOutWorkspace?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'help' | null;
@@ -339,6 +340,9 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="reset-split-ratio">
                 <span>Reset Split Ratio (42 / 58)</span>
                 <span class="menu-kbd">Alt+0</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="popout-workspace">
+                <span>Open Workspace in New Window</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="recenter" data-tip-title="Re-center 3D Camera" data-tip="Restore home camera framing (1 Face-on, 2 Edge-on, 3 Iso, 0 Reset)." data-tip-shortcut="R">
@@ -918,6 +922,10 @@ export class TopHeader {
         break;
       case 'open-labs-hub':
         this.actions.onOpenLabsHub?.();
+        break;
+      case 'popout-workspace':
+        uisfx.play('popover-open');
+        this.actions.onPopOutWorkspace?.();
         break;
       case 'toggle-ask':
         this.actions.onToggleAsk?.();

@@ -781,7 +781,9 @@ pub fn compute_synchrotron_state(
             // Coasting phase rise: F_nu_max ~ t^1 for Wind before deceleration
             let fmax_coast = fmax * coast_ratio;
             let num = 4.02e15 * (p - 0.69) * eps_bar * eps_bar * eps_b.sqrt() * e52.sqrt() * z1.sqrt() * td_eff.powf(-1.5);
-            let nuc0 = 4.40e11 * (3.45 - p).max(0.2) * (0.45 * p).exp() * eps_b.powf(-1.5) * n_val.powf(-2.0) * e52.sqrt() * z1.powf(-1.5) * td_eff.sqrt();
+            // Granot & Sari (2002, ApJ, 568, 820, Table 2) wind (k = 2) cooling break frequency:
+            // nu_c = 4.40 (3.45 - p) x 10^10 exp(0.45 p) (1 + z)^(-3/2) eps_B^(-3/2) A_*^(-2) E_52^(1/2) t_d^(1/2) Hz
+            let nuc0 = 4.40e10 * (3.45 - p).max(0.2) * (0.45 * p).exp() * eps_b.powf(-1.5) * n_val.powf(-2.0) * e52.sqrt() * z1.powf(-1.5) * td_eff.sqrt();
             let nua = 8.31e9 * p_abs_factor * z1.powf(-0.4) * eps_bar.powf(-1.0) * eps_b.powf(0.2) * n_val.powf(1.2) * e52.powf(-0.4) * td_eff.powf(-0.6);
             (fmax_coast, num, nuc0, nua)
         }
@@ -1165,11 +1167,21 @@ pub fn integrate_structured_jet_fluxes(
                 let f_syn = synchrotron_fnu_mjy(nu_on, &st, req.electron_p);
                 syn_total[k] += weight * f_syn;
                 if nu_obs >= 1.0e21 {
-                    let (_intr, atten, _tau) = ssc_fnu_mjy(nu_on, &st, req.electron_p, req.redshift);
-                    ssc_total[k] += weight * atten;
+                    // Accumulate intrinsic SSC flux here; intergalactic EBL absorption is applied
+                    // once after angular integration at observer-frame nu_obs.
+                    let (intr, _atten, _tau) = ssc_fnu_mjy(nu_on, &st, req.electron_p, req.redshift);
+                    ssc_total[k] += weight * intr;
                 }
             }
         }
+    }
+
+    // Apply cosmological EBL pair-production attenuation exp(-tau_EBL(nu_obs, z))
+    // (Franceschini et al. 2008, A&A, 487, 837; Dominguez et al. 2011, MNRAS, 410, 2556)
+    // strictly at observer-frame frequency nu_obs, independent of jet-patch Doppler factor.
+    for (k, &nu_obs) in freqs_hz.iter().enumerate() {
+        let tau = ebl_optical_depth(nu_obs, req.redshift);
+        ssc_total[k] *= (-tau).exp();
     }
 
     for v in &mut syn_total {
@@ -2249,5 +2261,219 @@ mod tests {
                 max_ssc
             );
         }
+    }
+
+    #[test]
+    fn test_wind_cooling_frequency_matches_granot_sari_2002_table2() {
+        // Granot & Sari (2002, ApJ, 568, 820, Table 2) wind (k = 2) cooling break:
+        // nu_c = 4.40 (3.45 - p) x 10^10 exp(0.45 p) (1 + z)^(-3/2) eps_B^(-3/2) A_*^(-2) E_52^(1/2) t_d^(1/2) Hz
+        // Choose tiny eps_e so Compton Y << 1 and high gamma_0 so t_dec << t_days.
+        let p = 2.2;
+        let ek_iso = 1.0e52;
+        let a_star = 1.0;
+        let eps_e = 1.0e-7;
+        let eps_b = 1.0;
+        let gamma_0 = 1000.0;
+        let z = 0.0;
+        let d_l_mpc = 100.0;
+        let t_days = 1.0;
+
+        let st = compute_synchrotron_state(
+            ek_iso,
+            a_star,
+            MediumKind::Wind,
+            p,
+            eps_e,
+            eps_b,
+            gamma_0,
+            z,
+            d_l_mpc,
+            t_days,
+        );
+
+        let expected_gs02 = 4.40e10 * (3.45 - p) * (0.45 * p).exp(); // 1.4801e11 Hz
+        let rel_err = (st.nu_c_hz - expected_gs02).abs() / expected_gs02;
+        assert!(
+            rel_err < 1.0e-3,
+            "Wind nu_c = {:.4e} Hz does not match Granot & Sari (2002) Table 2 ({:.4e} Hz, rel_err = {:.3e})",
+            st.nu_c_hz,
+            expected_gs02,
+            rel_err
+        );
+
+        // Verify exact parameter scaling: (1+z)^(-3/2) * eps_B^(-3/2) * A_*^(-2) * E_52^(1/2) * t_d^(1/2)
+        let z2 = 1.0;
+        let eps_b2 = 0.25;
+        let a_star2 = 0.5;
+        let ek2 = 4.0e52;
+        let t2 = 4.0;
+        let st2 = compute_synchrotron_state(
+            ek2,
+            a_star2,
+            MediumKind::Wind,
+            p,
+            eps_e,
+            eps_b2,
+            gamma_0,
+            z2,
+            d_l_mpc,
+            t2,
+        );
+        let expected_scaled = expected_gs02
+            * (1.0 + z2).powf(-1.5)
+            * eps_b2.powf(-1.5)
+            * a_star2.powf(-2.0)
+            * (ek2 / 1.0e52).sqrt()
+            * t2.sqrt();
+        let nu_c_no_ic_2 = st2.nu_c_hz * (1.0 + st2.compton_y).powi(2);
+        let rel_err_scaled = (nu_c_no_ic_2 - expected_scaled).abs() / expected_scaled;
+        assert!(
+            rel_err_scaled < 1.0e-3,
+            "Scaled wind nu_c = {:.4e} Hz does not match Granot & Sari (2002) Table 2 ({:.4e} Hz, rel_err = {:.3e})",
+            nu_c_no_ic_2,
+            expected_scaled,
+            rel_err_scaled
+        );
+    }
+
+    #[test]
+    fn test_structured_jet_ssc_ebl_depends_strictly_on_observer_nu_obs() {
+        // Off-axis structured jet at z = 0.4245 (GRB 190114C redshift) so off-axis patches have a_dop << 1.
+        // EBL optical depth tau_EBL(nu_obs, z) must be evaluated strictly at observer-frame nu_obs,
+        // independent of each ring's Doppler factor delta / delta_0 = a_dop.
+        let mut req_off = GrbAfterglowRequest::from_preset(GrbPreset::Grb190114cTev);
+        req_off.jet_structure = JetStructureKind::TopHat;
+        req_off.theta_j_deg = 3.0;
+        req_off.theta_v_deg = 8.0; // strictly off-axis relativistic core (alpha >= 5 deg) -> a_dop << 0.1 on all patches
+
+        let mut req_on = req_off.clone();
+        req_on.theta_v_deg = 0.0;
+
+        let d_l = grb_luminosity_distance_mpc(req_off.redshift);
+        let t_obs = 0.05; // early epoch with large Gamma -> strong Doppler shift on off-axis patches
+        let freqs = [
+            0.01 * TEV_TO_HZ, // 10 GeV: below 30 GeV EBL threshold -> tau_EBL(nu_obs) == 0
+            0.10 * TEV_TO_HZ, // 100 GeV: moderate EBL
+            0.30 * TEV_TO_HZ, // 300 GeV: tau ~ 0.9
+            1.00 * TEV_TO_HZ, // 1 TeV: tau ~ 4.8
+        ];
+
+        // Helper computing the exact unattenuated intrinsic SSC angular integral
+        // and the (buggy) patch-level attenuated integral for comparison.
+        let compute_intrinsic_and_patch_ebl = |req: &GrbAfterglowRequest| -> (Vec<f64>, Vec<f64>) {
+            let ek_core = 10.0_f64.powf(req.log10_ek_iso_erg);
+            let n_val = 10.0_f64.powf(req.log10_n0_or_astar);
+            let eps_e = 10.0_f64.powf(req.log10_eps_e);
+            let eps_b = 10.0_f64.powf(req.log10_eps_b);
+            let th_c = req.theta_j_deg.to_radians();
+            let th_v = req.theta_v_deg.to_radians();
+            let th_max = match req.jet_structure {
+                JetStructureKind::TopHat => th_c,
+                JetStructureKind::Gaussian => (4.2 * th_c).min(0.95),
+                JetStructureKind::PowerLaw => (5.0 * th_c).min(1.05),
+            };
+            let n_theta = 18usize;
+            let n_phi = 16usize;
+            let d_phi = std::f64::consts::PI / (n_phi as f64);
+            let th_edges: Vec<f64> = (0..=n_theta)
+                .map(|i| th_max * ((i as f64) / (n_theta as f64)).powf(1.35))
+                .collect();
+            let t_j_core = jet_break_time_days(ek_core, n_val, req.medium_kind, req.theta_j_deg, req.redshift);
+            let off_axis_ratio = th_v / th_c.max(1.0e-3);
+            let extra_spread_exp = if off_axis_ratio > 1.25 {
+                let t_spread = t_j_core * off_axis_ratio.powf(8.0 / 3.0) * 1.15;
+                let r = t_obs / t_spread.max(1.0e-4);
+                (1.0 + r.powi(5)).powf(-(0.92 * req.electron_p) / 5.0)
+            } else {
+                1.0
+            };
+            let sin_v = th_v.sin();
+            let cos_v = th_v.cos();
+
+            let mut intr_sum = vec![0.0_f64; freqs.len()];
+            let mut patch_atten_sum = vec![0.0_f64; freqs.len()];
+            for i in 0..n_theta {
+                let th0 = th_edges[i];
+                let th1 = th_edges[i + 1];
+                let th_mid = 0.5 * (th0 + th1);
+                let d_cos_th = (th0.cos() - th1.cos()).max(0.0);
+                if d_cos_th <= 0.0 {
+                    continue;
+                }
+                let (e_th, g0_th) = jet_angular_energy_and_gamma0(th_mid, th_c, ek_core, req.gamma_0, req.jet_structure);
+                if e_th <= 1.0e39 {
+                    continue;
+                }
+                let g_on_ref = blastwave_gamma_at_time(e_th, n_val, req.medium_kind, g0_th, req.redshift, t_obs);
+                let sin_t = th_mid.sin();
+                let cos_t = th_mid.cos();
+                for j in 0..n_phi {
+                    let phi = ((j as f64) + 0.5) * d_phi;
+                    let cos_alpha = (cos_t * cos_v + sin_t * sin_v * phi.cos()).clamp(-1.0, 1.0);
+                    let one_minus_cos = (1.0 - cos_alpha).max(0.0);
+                    let u_eats = 2.0 * g_on_ref * g_on_ref * one_minus_cos;
+                    let x_eats = solve_eats_ratio(u_eats, req.medium_kind);
+                    let t_on = (t_obs * x_eats).max(1.0e-6);
+                    let st = compute_synchrotron_state(
+                        e_th, n_val, req.medium_kind, req.electron_p, eps_e, eps_b, g0_th, req.redshift, d_l, t_on,
+                    );
+                    let g = st.gamma;
+                    let beta = (1.0 - 1.0 / (g * g)).max(0.0).sqrt();
+                    let one_minus_beta = (1.0 - beta).max(1.0 / (2.0 * g * g));
+                    let denom = (one_minus_beta + beta * one_minus_cos).max(1.0e-12);
+                    let a_dop = (one_minus_beta / denom).clamp(1.0e-6, 1.0);
+                    let d_omega = 2.0 * d_cos_th * d_phi;
+                    let omega_beam = if beta > 1.0e-3 {
+                        let r_b = one_minus_beta / (1.0 + beta);
+                        (std::f64::consts::PI * one_minus_beta / beta) * (1.0 - r_b * r_b)
+                    } else {
+                        4.0 * std::f64::consts::PI
+                    };
+                    let weight = (d_omega / omega_beam.max(1.0e-12)) * a_dop.powi(3) * extra_spread_exp;
+                    for (k, &nu_obs) in freqs.iter().enumerate() {
+                        let nu_on = nu_obs / a_dop;
+                        let (intr, atten, _tau) = ssc_fnu_mjy(nu_on, &st, req.electron_p, req.redshift);
+                        intr_sum[k] += weight * intr;
+                        patch_atten_sum[k] += weight * atten;
+                    }
+                }
+            }
+            (intr_sum, patch_atten_sum)
+        };
+
+        let (_, ssc_off) = integrate_structured_jet_fluxes(&req_off, d_l, t_obs, &freqs);
+        let (_, ssc_on) = integrate_structured_jet_fluxes(&req_on, d_l, t_obs, &freqs);
+        let (intr_off, buggy_patch_off) = compute_intrinsic_and_patch_ebl(&req_off);
+        let (intr_on, _) = compute_intrinsic_and_patch_ebl(&req_on);
+
+        for (k, &nu_obs) in freqs.iter().enumerate() {
+            let expected_atten = (-ebl_optical_depth(nu_obs, req_off.redshift)).exp();
+            assert!(
+                intr_off[k] > 1.0e-30 && intr_on[k] > 1.0e-30,
+                "Intrinsic SSC flux at bin {k} must be well above floor (off={:.3e}, on={:.3e})",
+                intr_off[k],
+                intr_on[k]
+            );
+            let ratio_off = ssc_off[k] / intr_off[k];
+            let ratio_on = ssc_on[k] / intr_on[k];
+            assert!(
+                (ratio_off - expected_atten).abs() <= 1.0e-12 * expected_atten.max(1.0e-30),
+                "Off-axis SSC EBL attenuation at nu_obs={nu_obs:.3e} Hz: got {ratio_off:.12e}, expected exp(-tau_EBL(nu_obs, z))={expected_atten:.12e}"
+            );
+            assert!(
+                (ratio_on - ratio_off).abs() <= 1.0e-12 * expected_atten.max(1.0e-30),
+                "EBL attenuation must be identical for on-axis ({ratio_on:.12e}) and off-axis ({ratio_off:.12e}) viewing angles"
+            );
+        }
+
+        // At 10 GeV (below 30 GeV threshold), true tau_EBL = 0 so off-axis SSC must have zero EBL attenuation,
+        // whereas evaluating EBL at Doppler-shifted nu_on would have unphysically suppressed it.
+        assert_eq!(ebl_optical_depth(freqs[0], req_off.redshift), 0.0);
+        assert!(
+            ssc_off[0] > buggy_patch_off[0] * 1.5,
+            "At 10 GeV off-axis, observer-frame EBL ({:.3e}) must avoid the unphysical nu_on suppression ({:.3e})",
+            ssc_off[0],
+            buggy_patch_off[0]
+        );
     }
 }

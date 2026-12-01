@@ -733,6 +733,7 @@ pub struct TngSightlinesExportJson {
 pub struct ApiError {
     status: StatusCode,
     message: String,
+    extra: Option<serde_json::Map<String, Value>>,
 }
 
 impl ApiError {
@@ -740,7 +741,15 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            extra: None,
         }
+    }
+
+    fn with_extra(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extra
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), value);
+        self
     }
 
     fn bad_request(msg: impl Into<String>) -> Self {
@@ -766,7 +775,16 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut obj = serde_json::Map::new();
+        obj.insert("error".to_string(), Value::String(self.message));
+        if let Some(extra) = self.extra {
+            for (k, v) in extra {
+                if k != "error" {
+                    obj.insert(k, v);
+                }
+            }
+        }
+        (self.status, Json(Value::Object(obj))).into_response()
     }
 }
 
@@ -2159,6 +2177,84 @@ pub async fn tng_spectra_files_handler(
     }))
 }
 
+/// Query `/api/{sim}/files/abs_spectra/` as a best-effort live discovery fallback when a
+/// specific `(sim, z, config, instrument, ion)` combination returns HTTP 404.
+/// Returns up to 12 ranked hosted files so callers/UI can recover without raw 404 guesswork.
+#[allow(clippy::too_many_arguments)]
+async fn discover_available_files_for_404(
+    cfg: &TngApiConfig,
+    sim: &str,
+    z_tag: &str,
+    config: &str,
+    instrument: &str,
+    ion: &str,
+    api_key: Option<&str>,
+) -> Vec<TngSpectraFileEntry> {
+    if api_key.is_none() {
+        return Vec::new();
+    }
+    let rel_path = format!("/api/{sim}/files/abs_spectra/");
+    let Ok(raw_json) = fetch_tng_json_capped(cfg, &rel_path, api_key, MAX_SPECTRUM_JSON_BYTES).await
+    else {
+        return Vec::new();
+    };
+    let Ok(raw_entries) = parse_tng_files_listing(&raw_json) else {
+        return Vec::new();
+    };
+
+    let mut ranked: Vec<(u8, TngSpectraFileEntry)> = Vec::new();
+    for (fname, url, size_bytes) in raw_entries {
+        let Some(parsed) = parse_salsa_filename(&fname) else {
+            continue;
+        };
+        if parsed.is_integral || !parsed.sim.eq_ignore_ascii_case(sim) {
+            continue;
+        }
+        let same_ion = parsed.ion.eq_ignore_ascii_case(ion);
+        let same_z = parsed.z_tag.eq_ignore_ascii_case(z_tag);
+        let same_inst = parsed.instrument.eq_ignore_ascii_case(instrument);
+        let same_cfg = parsed.config.eq_ignore_ascii_case(config);
+
+        let rank: u8 = if same_ion && same_inst {
+            0
+        } else if same_ion && same_z {
+            1
+        } else if same_z && same_inst && same_cfg {
+            2
+        } else if same_ion {
+            3
+        } else if same_z {
+            4
+        } else {
+            5
+        };
+
+        let snapshot = salsa_epoch_by_redshift(parsed.redshift).map(|e| e.tng_snapshot);
+        ranked.push((
+            rank,
+            TngSpectraFileEntry {
+                filename: fname,
+                sim: parsed.sim,
+                z_tag: parsed.z_tag,
+                redshift: parsed.redshift,
+                snapshot,
+                config: parsed.config,
+                instrument: parsed.instrument,
+                ion: parsed.ion,
+                ext: parsed.ext,
+                is_integral: false,
+                url,
+                size_bytes,
+                cached_locally: false,
+                local_path: None,
+            },
+        ));
+    }
+
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.filename.cmp(&b.1.filename)));
+    ranked.into_iter().take(12).map(|(_, e)| e).collect()
+}
+
 /// `POST /api/tng/spectra/fetch`
 ///
 /// Fetches a single SALSA spectrum by numeric index, `"random"`, or nearest sightline to
@@ -2452,13 +2548,60 @@ pub async fn tng_spectra_fetch_handler(
         Some(&idx_param),
     );
 
-    let raw_json = fetch_tng_json_capped(
+    let raw_json = match fetch_tng_json_capped(
         &state.tng_api,
         &api_path,
         api_key.as_deref(),
         MAX_SPECTRUM_JSON_BYTES,
     )
-    .await?;
+    .await
+    {
+        Ok(body) => body,
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            let requested_filename =
+                build_abs_spectra_filename(&sim, &z_tag, &config, &instrument, &ion, "hdf5");
+            if salsa_simulation_spec(&sim).is_none() {
+                return Err(ApiError::not_found(format!(
+                    "Simulation `{sim}` does not have published SALSA spectra on tng-project.org (requested `{requested_filename}`). Active SALSA simulations: TNG50-1, Eagle100-1, Simba100-1, TNG-Cluster."
+                ))
+                .with_extra("requested_filename", Value::String(requested_filename))
+                .with_extra("available_files", json!([])));
+            }
+
+            let suggestions = discover_available_files_for_404(
+                &state.tng_api,
+                &sim,
+                &z_tag,
+                &config,
+                &instrument,
+                &ion,
+                api_key.as_deref(),
+            )
+            .await;
+
+            let msg = if suggestions.is_empty() {
+                format!(
+                    "SALSA file `{requested_filename}` is not hosted on tng-project.org (HTTP 404). Try `idealized` instrument or use Browse Hosted Files to pick an available combination."
+                )
+            } else {
+                let preview: Vec<String> = suggestions
+                    .iter()
+                    .take(3)
+                    .map(|f| format!("z={} {} {}", f.z_tag, f.instrument, f.ion))
+                    .collect();
+                format!(
+                    "SALSA file `{requested_filename}` is not hosted on tng-project.org (HTTP 404). Available for {sim}: {} (pick one below or use Browse Hosted Files).",
+                    preview.join(", ")
+                )
+            };
+
+            let avail_val = serde_json::to_value(&suggestions).unwrap_or_else(|_| json!([]));
+            return Err(ApiError::not_found(msg)
+                .with_extra("requested_filename", Value::String(requested_filename))
+                .with_extra("available_files", avail_val));
+        }
+        Err(err) => return Err(err),
+    };
 
     let fallback_idx = match resolved_index {
         ResolvedIndex::Concrete(n) => Some(n),
@@ -3103,7 +3246,13 @@ async fn run_archive_download_job(
     {
         Ok(r) => r,
         Err(e) => {
-            fail(e.message);
+            if e.status == StatusCode::NOT_FOUND {
+                fail(format!(
+                    "SALSA archive `{filename}` is not hosted on tng-project.org (HTTP 404). Use Browse Hosted Files to verify available archives for this simulation and redshift."
+                ));
+            } else {
+                fail(e.message);
+            }
             return;
         }
     };
@@ -5763,6 +5912,218 @@ with h5py.File({:?}, "w") as f:
                 leftover.is_empty(),
                 "expected no leftover files after failed archive downloads, found {leftover:?}"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_404_discovers_available_files_and_reports_requested_filename() {
+        let listing = json!({
+            "files": [
+                "abs_spectra_TNG50-1_z0.1_n1000d2-fullbox_COS-G130M_OVI.hdf5",
+                "abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_OVI.hdf5",
+                "abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_HI.hdf5",
+                "integral_TNG50-1_z0.0_n1000d2-fullbox_dm.hdf5",
+                "integral_TNG50-1_z0.0_n1000d2-fullbox_frm.hdf5"
+            ]
+        });
+        let listing_clone = listing.clone();
+        let upstream = Router::new().route(
+            "/api/TNG50-1/files/abs_spectra/",
+            get(move || {
+                let body = listing_clone.clone();
+                async move { (StatusCode::OK, Json(body)) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        // Request an unhosted combo (TNG50-1 z=0.0 COS-G130M OVI -> 404 on TNG)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/spectra/fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-tng-api-key", "test-key-404")
+                    .body(Body::from(
+                        json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "config": "n1000d2-fullbox",
+                            "instrument": "COS-G130M",
+                            "ion": "OVI",
+                            "index": 0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (st, body) = read_json_body(resp).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "body={body}");
+        assert_eq!(
+            body["requested_filename"],
+            "abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5"
+        );
+        let err_msg = body["error"].as_str().unwrap();
+        assert!(
+            err_msg.contains("abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_COS-G130M_OVI.hdf5"),
+            "err={err_msg}"
+        );
+        let avail = body["available_files"].as_array().unwrap();
+        assert_eq!(avail.len(), 3, "only spectroscopic spectra suggested: {avail:?}");
+        assert_eq!(
+            avail[0]["filename"],
+            "abs_spectra_TNG50-1_z0.1_n1000d2-fullbox_COS-G130M_OVI.hdf5"
+        );
+        assert_eq!(
+            avail[1]["filename"],
+            "abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_OVI.hdf5"
+        );
+
+        // Verify GET /api/tng/spectra/files?sim=TNG50-1&include_integrals=true exposes DM & FRM
+        let files_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/tng/spectra/files?sim=TNG50-1&include_integrals=true")
+                    .header("x-tng-api-key", "test-key-404")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (fst, fbody) = read_json_body(files_resp).await;
+        assert_eq!(fst, StatusCode::OK, "fbody={fbody}");
+        assert_eq!(fbody["total_files"], 5);
+        let files_arr = fbody["files"].as_array().unwrap();
+        assert!(files_arr.iter().any(|f| f["is_integral"] == true && f["ion"] == "dm"));
+        assert!(files_arr.iter().any(|f| f["is_integral"] == true && f["ion"] == "frm"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_all_four_sims_and_three_configs_zero_404() {
+        let make_spec_json = |sim: &str, z: f64, snap: u32| {
+            json!({
+                "simName": sim,
+                "redshift": z,
+                "snapshot": snap,
+                "instrument": "idealized",
+                "lineNames": ["OVI_1031"],
+                "count": 1000,
+                "index": 7,
+                "wave": [1031.8, 1031.9261, 1032.1],
+                "flux": [1.0, 0.42, 1.0],
+                "tau_OVI_1031": [0.0, 0.8675, 0.0],
+                "EW_OVI_1031": 0.12,
+                "N_OVI_1031": 1.0e14,
+                "v90_OVI_1031": 65.0,
+                "ray_pos": [1000.0, 2000.0, 0.0],
+                "ray_dir": [0.0, 0.0, 1.0],
+                "ray_total_dl": 35000.0
+            })
+        };
+
+        let s_tng50_fb = make_spec_json("TNG50-1", 0.0, 99);
+        let s_tng50_rnd = make_spec_json("TNG50-1", 0.0, 99);
+        let s_eagle = make_spec_json("Eagle100-1", 0.0, 28);
+        let s_simba = make_spec_json("Simba100-1", 0.0, 151);
+        let s_cluster = make_spec_json("TNG-Cluster", 0.0, 99);
+
+        let upstream = Router::new()
+            .route(
+                "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n1000d2-fullbox_idealized_OVI.json",
+                get(move || {
+                    let b = s_tng50_fb.clone();
+                    async move { (StatusCode::OK, Json(b)) }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/abs_spectra_TNG50-1_z0.0_n2000d2-rndfullbox_idealized_OVI.json",
+                get(move || {
+                    let b = s_tng50_rnd.clone();
+                    async move { (StatusCode::OK, Json(b)) }
+                }),
+            )
+            .route(
+                "/api/Eagle100-1/files/abs_spectra_Eagle100-1_z0.0_n1000d2-fullbox_idealized_OVI.json",
+                get(move || {
+                    let b = s_eagle.clone();
+                    async move { (StatusCode::OK, Json(b)) }
+                }),
+            )
+            .route(
+                "/api/Simba100-1/files/abs_spectra_Simba100-1_z0.0_n1000d2-fullbox_idealized_OVI.json",
+                get(move || {
+                    let b = s_simba.clone();
+                    async move { (StatusCode::OK, Json(b)) }
+                }),
+            )
+            .route(
+                "/api/TNG-Cluster/files/abs_spectra_TNG-Cluster_z0.0_n50d2-rndzoomhalos_idealized_OVI.json",
+                get(move || {
+                    let b = s_cluster.clone();
+                    async move { (StatusCode::OK, Json(b)) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        let cases = [
+            ("TNG50-1", "n1000d2-fullbox"),
+            ("TNG50-1", "n2000d2-rndfullbox"),
+            ("Eagle100-1", "n1000d2-fullbox"),
+            ("Simba100-1", "n1000d2-fullbox"),
+            ("TNG-Cluster", "n50d2-rndzoomhalos"),
+        ];
+
+        for (sim, config) in cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tng/spectra/fetch")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-tng-api-key", "test-all-4-sims")
+                        .body(Body::from(
+                            json!({
+                                "sim": sim,
+                                "z_tag": "0.0",
+                                "config": config,
+                                "instrument": "idealized",
+                                "ion": "OVI",
+                                "index": 7
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (st, body) = read_json_body(resp).await;
+            assert_eq!(st, StatusCode::OK, "sim={sim} config={config} body={body}");
+            assert_eq!(body["sim"], sim);
+            assert_eq!(body["config"], config);
+            assert_eq!(body["ray_index"], 7);
         }
 
         let _ = std::fs::remove_dir_all(&cache_dir);

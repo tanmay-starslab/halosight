@@ -58,6 +58,7 @@ pub mod stellar_wind_api;
 pub mod substructure_api;
 pub mod svo_api;
 pub mod tap_archive_api;
+pub mod terminal_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
@@ -264,6 +265,7 @@ pub struct AppState {
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
+    pub local_viz_inflight: local_viz::LocalVizInflightLevels,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
     pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
@@ -291,6 +293,7 @@ pub struct AppState {
     pub tng_archive_downloads: tng_spectra::TngArchiveDownloadStore,
     pub remote_ssh: remote_ssh::RemoteSshManager,
     pub notebook: jupyter_bridge::NotebookBridgeState,
+    pub terminal: terminal_api::TerminalState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
@@ -325,6 +328,7 @@ impl AppState {
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
+            local_viz_inflight: local_viz::new_local_viz_inflight(),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
                 OBJECT_CACHE_LIMIT,
                 OBJECT_CACHE_MAX_BYTES,
@@ -355,6 +359,7 @@ impl AppState {
             remote_ssh,
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
+            terminal: terminal_api::TerminalState::new(),
             auth_token,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
@@ -442,6 +447,12 @@ impl AppState {
     /// Override the Remote SSH & HPC Cluster manager (useful for deterministic mock-runner tests).
     pub fn with_remote_ssh_manager(mut self, manager: remote_ssh::RemoteSshManager) -> Self {
         self.remote_ssh = manager;
+        self
+    }
+
+    /// Override the opt-in Local Terminal execution flag (useful for deterministic security tests).
+    pub fn with_terminal_enabled(mut self, enabled: bool) -> Self {
+        self.terminal = self.terminal.with_enabled_override(enabled);
         self
     }
 
@@ -820,6 +831,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/ai/proxy", post(ai_workspace::proxy_post_handler))
         .route("/api/ai/proxy/test", post(ai_workspace::proxy_test_handler))
+        .route(
+            "/api/ai/providers/detect",
+            get(ai_workspace::providers_detect_handler),
+        )
+        .route(
+            "/api/ai/oauth/openrouter/exchange",
+            post(ai_workspace::openrouter_pkce_exchange_handler),
+        )
+        .route("/api/ai/execute", post(ai_workspace::execute_post_handler))
         .route("/api/check-update", get(routes_system::check_update_handler))
         .route("/api/telemetry", get(routes_system::telemetry_handler))
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
@@ -988,6 +1008,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/notebook/snippets",
             get(jupyter_bridge::notebook_snippets_handler),
+        )
+        // Opt-In Local Terminal & CLI Workbench
+        .route(
+            "/api/terminal/status",
+            get(terminal_api::terminal_status_handler),
+        )
+        .route(
+            "/api/terminal/exec",
+            post(terminal_api::terminal_exec_handler),
         )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))

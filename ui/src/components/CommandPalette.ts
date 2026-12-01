@@ -11,6 +11,7 @@ import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { SCIENCE_WORKFLOWS } from '../state/workflowEngine';
 import { listWorkspacePresets } from '../state/workspacePresets';
+import { WORKSPACES, type WorkspaceId } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -107,6 +108,7 @@ export interface CommandPaletteActions {
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
   onOpenAgentDashboard?: () => void;
+  onToggleLocalTerminal?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -179,6 +181,8 @@ export interface CommandPaletteActions {
   onRecenterGalaxy?: () => void;
   onOpenSettings?: () => void;
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
+  onSelectWorkspace?: (workspace: WorkspaceId) => void;
+  onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
 }
 
 export class CommandPalette {
@@ -373,6 +377,15 @@ export class CommandPalette {
       'agent dashboard ai workspace tasks artifacts skills automations mcp tools byo-ai ollama anthropic openai gemini',
       29,
       () => this.extraActions.onOpenAgentDashboard?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Local Terminal',
+      'Ctrl+` — Opt-in local CLI and script drawer with Save as Artifact',
+      'local terminal shell cli bash python squeue slurm drawer ctrl backtick artifact',
+      29,
+      () => this.extraActions.onToggleLocalTerminal?.(),
     );
     this.pushItem(
       items,
@@ -1252,6 +1265,35 @@ export class CommandPalette {
       26,
       () => this.extraActions.onRedo?.(),
     );
+    this.pushItem(
+      items,
+      'Workspaces',
+      'Open Workspace in New Window',
+      'Pop out the active workspace into a synced browser window',
+      'pop out popout new window multi monitor workspace sync broadcast',
+      32,
+      () => this.extraActions.onPopOutWorkspace?.(),
+    );
+    for (const ws of WORKSPACES) {
+      this.pushItem(
+        items,
+        'Workspaces',
+        `Switch Workspace: ${ws.label}`,
+        `${ws.description} (${ws.shortcutHint})`,
+        `workspace switch ${ws.id} ${ws.label} ${ws.description}`,
+        31,
+        () => this.extraActions.onSelectWorkspace?.(ws.id),
+      );
+      this.pushItem(
+        items,
+        'Workspaces',
+        `Pop Out ${ws.label} in New Window`,
+        `Open ${ws.label} workspace in a synced browser window (?workspace=${ws.id})`,
+        `pop out popout new window workspace ${ws.id} ${ws.label}`,
+        28,
+        () => this.extraActions.onPopOutWorkspace?.(ws.id),
+      );
+    }
     for (const preset of listWorkspacePresets()) {
       this.pushItem(
         items,

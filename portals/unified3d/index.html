@@ -296,7 +296,7 @@
   /* Fade right-edge legends gracefully only when stage width < 520px and left drawer is open */
   @media (min-width: 560px) and (max-width: 700px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      width: min(296px, calc(100% - 404px)) !important;
+      width: min(296px, calc(100% - 360px)) !important;
     }
   }
   @media (max-width: 519px) {
@@ -390,34 +390,35 @@
     color: #b91c1c;
   }
 
-  /* ===== Liquid-Glass Floating Left-Docked Inspector Drawer (Jakob's Law) ===== */
+  /* ===== Liquid-Glass Floating Left-Docked Inspector Drawer (Slim, Tabbed, Non-Blocking) ===== */
   #v3d-controls-drawer {
     position: absolute;
-    top: 56px;
-    left: 68px;
+    top: 52px;
+    left: 64px;
     right: auto;
     bottom: 14px;
-    width: min(316px, calc(100% - 82px));
+    width: min(286px, 86vw);
+    max-width: calc(100% - 72px);
     z-index: 45;
     display: flex;
     flex-direction: column;
-    border-radius: 14px;
-    background: var(--cgs-glass-bg);
-    backdrop-filter: blur(22px) saturate(165%);
-    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border-radius: 12px;
+    background: rgba(12, 13, 17, 0.72);
+    backdrop-filter: blur(8px) saturate(145%);
+    -webkit-backdrop-filter: blur(8px) saturate(145%);
     border: 1px solid var(--cgs-glass-border);
     box-shadow:
-      0 20px 52px rgba(0, 0, 0, 0.56),
+      0 16px 42px rgba(0, 0, 0, 0.50),
       var(--cgs-glass-hi);
     transform: translateX(calc(-100% - 36px));
     opacity: 0;
     pointer-events: none;
     transition:
-      transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+      transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
     overflow: clip;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
-    font-size: 13px;
+    font-size: 12.5px;
 
     /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards (zero AI blue/purple) */
     --ink: #f2f2f3;
@@ -454,7 +455,9 @@
     --cg-gloss: var(--mat-gloss);
   }
   [data-theme="light"] #v3d-controls-drawer {
-    background: var(--cgs-glass-bg);
+    background: rgba(250, 250, 248, 0.80);
+    backdrop-filter: blur(8px) saturate(145%);
+    -webkit-backdrop-filter: blur(8px) saturate(145%);
     border: 1px solid var(--cgs-glass-border);
     box-shadow:
       0 18px 46px rgba(24, 24, 27, 0.18),
@@ -501,28 +504,35 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 9px 12px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 6px 0 10px;
     border-bottom: 1px solid var(--cg-edge);
     flex-shrink: 0;
+    box-sizing: border-box;
   }
   .drawer-title {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    font: 600 13.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    gap: 6px;
+    font: 600 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     letter-spacing: -0.01em;
     color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .drawer-title-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
     background: var(--accent, #d9a441);
+    flex-shrink: 0;
   }
   .drawer-close-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
@@ -531,12 +541,54 @@
     cursor: pointer;
     font-size: 14px;
     line-height: 1;
+    flex-shrink: 0;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
   .drawer-close-btn:hover {
     background: var(--cg-tint);
     border-color: var(--cg-edge);
     color: var(--ink);
+  }
+  .drawer-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--cg-edge);
+    background: var(--cg-tint);
+    flex-shrink: 0;
+  }
+  .drawer-tab-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font: 500 11.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    min-height: 26px;
+    padding: 0 4px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .drawer-tab-btn:hover {
+    color: var(--ink);
+    background: var(--cg-thin);
+  }
+  .drawer-tab-btn.active,
+  .drawer-tab-btn[aria-selected="true"] {
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cg-raised);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    font-weight: 600;
+    box-shadow: var(--cg-hi);
+  }
+  .drawer-tab-btn:focus-visible {
+    outline: 2px solid var(--cgs-focus-ring) !important;
+    outline-offset: 1px !important;
   }
   .drawer-scroll-body {
     flex: 1 1 auto;
@@ -563,7 +615,7 @@
   #v3d-controls {
     flex: 0 0 auto;
     overflow: visible;
-    padding: 10px 10px 16px;
+    padding: 8px 8px 12px;
     box-sizing: border-box;
     background: transparent;
     border: 0;
@@ -587,13 +639,15 @@
     display: flex !important;
     flex-direction: column !important;
   }
-  #v3d-controls .v3c-body,
-  #v3d-controls .v3c-col {
+  #v3d-controls .v3c-body {
     display: flex !important;
     flex-direction: column;
-    gap: 9px;
+    gap: 7px;
     overflow: visible !important;
     min-width: 0;
+  }
+  #v3d-controls .v3c-col {
+    display: contents !important;
   }
   #v3d-controls .v3c-tabbar,
   #v3d-controls .v3c-head {
@@ -607,8 +661,8 @@
   }
   #v3d-controls .v3c-card:not([hidden]) {
     display: block !important;
-    border-radius: 11px !important;
-    padding: 9px 10px 10px !important;
+    border-radius: 10px !important;
+    padding: 7px 8px 8px !important;
     background: var(--mat-regular) !important;
     border: 1px solid var(--cg-edge) !important;
     box-shadow: var(--cg-hi) !important;
@@ -616,13 +670,49 @@
     -webkit-backdrop-filter: none !important;
     min-width: 0;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
-    font-size: 13px;
+    font-size: 12px;
+  }
+  /* Tabbed 3D Controls Drawer filtering (Render | Field | Overlays | Camera) */
+  #v3d-controls-drawer[data-active-tab] .v3d-superres-card[data-drawer-tab],
+  #v3d-controls-drawer[data-active-tab] #v3d-controls .v3c-card {
+    display: none !important;
+  }
+  #v3d-controls-drawer[data-active-tab="render"] .v3d-superres-card[data-drawer-tab="render"]:not([hidden]) {
+    display: flex !important;
+  }
+  #v3d-controls-drawer[data-active-tab="render"] #v3d-controls .v3c-card[data-group="mode"]:not([hidden]) {
+    display: block !important;
+  }
+  #v3d-controls-drawer[data-active-tab="render"] #v3d-controls .v3c-card[data-group="tf"]:not([hidden]) {
+    display: flex !important;
+  }
+  #v3d-controls-drawer[data-active-tab="field"] #v3d-controls {
+    order: -1;
+    padding-bottom: 6px;
+  }
+  #v3d-controls-drawer[data-active-tab="field"] .v3d-superres-card[data-drawer-tab="field"]:not([hidden]) {
+    display: flex !important;
+    border-bottom: 0;
+    margin: 0 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--cg-edge);
+  }
+  #v3d-controls-drawer[data-active-tab="field"] #v3d-controls .v3c-card[data-group="field"]:not([hidden]) {
+    display: block !important;
+  }
+  #v3d-controls-drawer[data-active-tab="overlays"] #v3d-controls .v3c-card[data-group="layers"]:not([hidden]),
+  #v3d-controls-drawer[data-active-tab="overlays"] #v3d-controls .v3c-card[data-group="pick"]:not([hidden]) {
+    display: block !important;
+  }
+  #v3d-controls-drawer[data-active-tab="camera"] #v3d-controls .v3c-card[data-group="view"]:not([hidden]) {
+    display: block !important;
   }
   #v3d-controls .v3c-card > h2 {
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
-    font-size: 12.5px !important;
+    font-size: 11.5px !important;
     font-weight: 600 !important;
     letter-spacing: 0.04em !important;
+    margin-bottom: 6px !important;
   }
   #v3d-controls .v3c-row,
   #v3d-controls .v3c-row > label,
@@ -634,14 +724,14 @@
   #v3d-controls .v3c-sw,
   #v3d-controls .v3c-hint {
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
-    font-size: 12.5px !important;
+    font-size: 12px !important;
     font-variant-numeric: tabular-nums;
   }
   #v3d-controls .v3c-btns.presets {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
   }
   #v3d-controls .v3c-range-row {
-    grid-template-columns: 62px minmax(0, 1fr) !important;
+    grid-template-columns: 52px minmax(0, 1fr) !important;
   }
   #v3d-controls .v3c-range-btns {
     display: grid;
@@ -649,8 +739,8 @@
     gap: 4px;
   }
   #v3d-controls .v3c-range-btns .v3c-btn {
-    height: 27px;
-    font-size: 12px !important;
+    height: 25px;
+    font-size: 11.5px !important;
     padding: 0 3px;
   }
   #v3d-controls .v3c-proj-row {
@@ -715,7 +805,7 @@
   #v3d-controls .v3tf-plot canvas {
     display: block;
     width: 100% !important;
-    height: 116px !important;
+    height: 100px !important;
     border-radius: 9px !important;
     background: var(--cgs-tf-well) !important;
     box-shadow:
@@ -763,13 +853,13 @@
     white-space: nowrap;
   }
   #v3d-controls .v3tf .v3c-row {
-    grid-template-columns: 74px minmax(0, 1fr) 50px;
-    gap: 7px;
-    min-height: 28px;
+    grid-template-columns: 62px minmax(0, 1fr) 44px;
+    gap: 6px;
+    min-height: 26px;
   }
   #v3d-controls .v3tf #v3-tf-g-row {
-    grid-template-columns: 64px minmax(0, 1fr) 64px;
-    gap: 6px;
+    grid-template-columns: 54px minmax(0, 1fr) 54px;
+    gap: 5px;
   }
   #v3d-controls .v3tf-g {
     display: grid;
@@ -1238,10 +1328,10 @@
     white-space: nowrap;
   }
 
-  /* ===== Liquid-Glass Vertical Left-Edge Tool Rail (Jakob's Law) ===== */
+  /* ===== Liquid-Glass Vertical Left-Edge Tool Rail (Compact Quick-Control Rail) ===== */
   .v3d-left-rail {
     position: absolute;
-    top: 56px;
+    top: 52px;
     left: 12px;
     bottom: auto;
     right: auto;
@@ -1250,55 +1340,64 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    padding: 6px;
-    gap: 4px;
-    border-radius: 12px;
-    width: 48px;
+    padding: 4px;
+    gap: 3px;
+    border-radius: 11px;
+    width: 44px;
+    max-height: calc(100% - 64px);
+    overflow-y: auto;
+    scrollbar-width: none;
     box-sizing: border-box;
     background: var(--cgs-glass-bg);
-    backdrop-filter: blur(22px) saturate(165%);
-    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    backdrop-filter: blur(12px) saturate(155%);
+    -webkit-backdrop-filter: blur(12px) saturate(155%);
     border: 0;
     box-shadow:
       inset 0 0 0 1px var(--cgs-glass-border),
-      0 12px 32px rgba(0, 0, 0, 0.52),
+      0 10px 28px rgba(0, 0, 0, 0.48),
       var(--cgs-glass-hi);
     transition: box-shadow 220ms ease;
+  }
+  .v3d-left-rail::-webkit-scrollbar {
+    display: none;
   }
   [data-theme="light"] .v3d-left-rail {
     box-shadow:
       inset 0 0 0 1px var(--cgs-glass-border),
-      0 10px 28px rgba(24, 24, 27, 0.15),
+      0 10px 26px rgba(24, 24, 27, 0.14),
       var(--cgs-glass-hi);
   }
   .v3d-pill-btn {
     position: relative;
-    width: 36px;
-    height: 36px;
+    width: 30px;
+    height: 30px;
+    min-width: 24px;
+    min-height: 24px;
     padding: 0;
     margin: 0 auto;
-    border-radius: 8px;
+    border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
     color: #d4d4d8;
-    font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font: 500 12px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
+    flex-shrink: 0;
     cursor: pointer;
     transition:
-      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-      color 160ms ease,
-      border-color 160ms ease,
-      transform 120ms ease;
+      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 150ms ease,
+      border-color 150ms ease,
+      transform 110ms ease;
   }
   [data-theme="light"] .v3d-pill-btn {
     color: #3f3f46;
   }
   .v3d-pill-btn svg {
-    width: 17px;
-    height: 17px;
+    width: 15px;
+    height: 15px;
     flex-shrink: 0;
   }
   .v3d-pill-btn > span {
@@ -1321,7 +1420,7 @@
     color: #18181b;
   }
   .v3d-pill-btn:active {
-    transform: scale(0.97);
+    transform: scale(0.96);
   }
   .v3d-pill-btn.active {
     background: var(--cgs-gold-bg);
@@ -1330,10 +1429,10 @@
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
   .v3d-pill-sep {
-    width: 22px;
+    width: 20px;
     height: 1px;
     background: var(--cgs-glass-border);
-    margin: -1px auto;
+    margin: 1px auto;
     flex-shrink: 0;
   }
 
@@ -1534,12 +1633,12 @@
   }
   .v3d-superres-card {
     flex-shrink: 0;
-    padding: 8px 10px 9px;
+    padding: 7px 8px 8px;
     border-bottom: 1px solid var(--cg-edge);
     background: var(--cg-tint);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
   }
   .v3d-superres-card[hidden] {
     display: none !important;
@@ -1608,10 +1707,10 @@
     border-radius: 7px;
     background: transparent;
     color: var(--muted);
-    font: 500 11.5px/1.18 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font: 500 11px/1.15 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
-    padding: 6px 4px;
-    min-height: 30px;
+    padding: 4px 3px;
+    min-height: 26px;
     cursor: pointer;
     text-align: center;
     display: inline-flex;
@@ -2079,14 +2178,20 @@
     </div>
   </div>
 
-  <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
-  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true" inert>
+  <!-- Liquid-Glass Floating Slide-Over Controls Drawer (Slim, Tabbed, closed by default) -->
+  <aside id="v3d-controls-drawer" data-active-tab="render" aria-label="3D controls drawer" aria-hidden="true" inert>
     <div class="drawer-header">
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls <span id="v3d-cvd-pill" class="v3d-cvd-pill" hidden>Cividis CVD</span></span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
-    <div id="v3d-controls-scroll" class="drawer-scroll-body">
-      <section id="v3d-quality-card" class="v3d-superres-card" aria-label="Volume Resolution and Stellar Source">
+    <div class="drawer-tabs" id="v3d-drawer-tabs" role="tablist" aria-label="3D control categories">
+      <button type="button" id="v3d-tab-render" class="drawer-tab-btn active" role="tab" aria-selected="true" aria-controls="v3d-controls-scroll" tabindex="0" data-drawer-tab-btn="render">Render</button>
+      <button type="button" id="v3d-tab-field" class="drawer-tab-btn" role="tab" aria-selected="false" aria-controls="v3d-controls-scroll" tabindex="-1" data-drawer-tab-btn="field">Field</button>
+      <button type="button" id="v3d-tab-overlays" class="drawer-tab-btn" role="tab" aria-selected="false" aria-controls="v3d-controls-scroll" tabindex="-1" data-drawer-tab-btn="overlays">Overlays</button>
+      <button type="button" id="v3d-tab-camera" class="drawer-tab-btn" role="tab" aria-selected="false" aria-controls="v3d-controls-scroll" tabindex="-1" data-drawer-tab-btn="camera">Camera</button>
+    </div>
+    <div id="v3d-controls-scroll" class="drawer-scroll-body" role="tabpanel" aria-labelledby="v3d-tab-render">
+      <section id="v3d-quality-card" class="v3d-superres-card" data-drawer-tab="render" aria-label="Volume Resolution and Stellar Source">
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Volume Quality &amp; Stars</span>
         <span class="v3d-superres-hint" id="v3d-quality-res-hint">256^3 x 5 LOD</span>
@@ -2097,7 +2202,7 @@
       </div>
       <div class="v3d-quality-status" id="v3d-stars-source-badge" data-stars-mode="loading" role="status" aria-live="polite">Loading volume metadata...</div>
     </section>
-    <section id="v3d-superres-card" class="v3d-superres-card" aria-label="Exact Voronoi Inspector" hidden>
+    <section id="v3d-superres-card" class="v3d-superres-card" data-drawer-tab="render" aria-label="Exact Voronoi Inspector" hidden>
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Exact Voronoi Inspector</span>
         <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS</span>
@@ -2113,7 +2218,7 @@
         <output id="v3d-superres-opacity-val" for="v3d-superres-opacity">85%</output>
       </div>
     </section>
-    <section class="v3d-superres-card v3d-compare-card" aria-label="3D Live GPU Field Comparator">
+    <section class="v3d-superres-card v3d-compare-card" data-drawer-tab="field" aria-label="3D Live GPU Field Comparator">
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Field Comparator</span>
         <span class="v3d-superres-hint" id="v3d-cmp-bounds-hint">Live 256³ GPU</span>
@@ -2140,7 +2245,7 @@
         <span class="v3d-superres-hint" id="v3d-cmp-split-val">50%</span>
       </div>
     </section>
-    <section id="v3d-gpu-engine-card" class="v3d-superres-card" aria-label="3D GPU Compute Engine">
+    <section id="v3d-gpu-engine-card" class="v3d-superres-card" data-drawer-tab="render" aria-label="3D GPU Compute Engine">
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">GPU Render Backend</span>
         <span class="v3d-superres-hint" id="v3d-gpu-status-pill" data-gpu-backend="webgl2">WebGL2</span>
@@ -2158,9 +2263,9 @@
   <!-- Polite Frosted-Glass Toast -->
   <div id="v3d-toast" role="status" aria-live="polite"></div>
 
-  <!-- Minimal Liquid-Glass Vertical Left Tool Rail -->
+  <!-- Compact Liquid-Glass Vertical Left Tool Rail -->
   <div id="v3d-left-rail" class="v3d-left-rail" role="toolbar" aria-label="3D viewport quick controls">
-    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)" data-tip-title="3D Volume Controls" data-tip="Open layers, 2D transfer function editor, CLOUDY emission lines, colormaps, FOV/Ortho, and Depth Slab." data-tip-placement="right">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Render, Field, Overlays &amp; Camera)" data-tip-title="Open Full 3D Controls" data-tip="Toggle the slim tabbed 3D Controls drawer (Render, Field, Overlays, Camera)." data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
         <path d="M2 4h12M2 8h12M2 12h12"/>
         <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
@@ -2170,11 +2275,42 @@
       <span>Controls</span>
     </button>
     <span class="v3d-pill-sep" aria-hidden="true"></span>
-    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+    <button type="button" class="v3d-pill-btn" id="pill-field-cycle" aria-label="Cycle Active 3D Field" data-tip-title="Cycle Active Field" data-tip="Step through available gas and ion fields without opening Controls." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 2.2 13.5 5.4 8 8.6 2.5 5.4 8 2.2Z"/>
+        <path d="M2.5 8.2 8 11.4l5.5-3.2"/>
+        <path d="M2.5 10.9 8 14.1l5.5-3.2"/>
       </svg>
-      <span>Hands-Free</span>
+      <span>Cycle Field</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 clipmap raymarching and WebGPU HDR compute." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="4" y="4" width="8" height="8" rx="1.5"/>
+        <path d="M6.5 6.5h3v3h-3zM6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6h2.2M1.8 10h2.2M12 6h2.2M12 10h2.2"/>
+      </svg>
+      <span>GPU Backend</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-compare-toggle" aria-pressed="false" aria-label="Toggle Split-Curtain Field Comparator" data-tip-title="Compare Split Curtain" data-tip="Toggle live split-curtain comparison between Field A and Field B." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.2" y="3" width="11.6" height="10" rx="1.6"/>
+        <path d="M8 1.8v12.4"/>
+        <path d="M5.6 8H4.2M11.8 8h-1.4"/>
+      </svg>
+      <span>Compare Split</span>
+    </button>
+    <button type="button" class="v3d-pill-btn active" id="pill-overlays-toggle" aria-pressed="true" aria-label="Toggle 3D Sightlines Overlay" data-tip-title="Sightlines &amp; Overlays" data-tip="Show or hide 3D sightlines on the galaxy volume." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z"/>
+        <circle cx="8" cy="8" r="1.8"/>
+      </svg>
+      <span>Sightlines Overlay</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-autorotate-toggle" aria-pressed="false" aria-label="Toggle Auto-Rotate Orbit (O)" data-tip-title="Auto-Rotate Orbit" data-tip="Start or pause smooth 3D camera orbit around the volume." data-tip-shortcut="O" data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7"/>
+        <path d="M13.4 2.6v2.8h-2.8"/>
+      </svg>
+      <span>Auto-Rotate</span>
     </button>
     <span class="v3d-pill-sep" aria-hidden="true"></span>
     <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" data-tip-title="Pick Ray / Re-center Camera" data-tip="Click to re-center 3D camera, or Shift+Click anywhere on the volume to aim a new sightline ray." data-tip-physics="Shift+Click aims (b [kpc], PA°)" data-tip-shortcut="R" data-tip-placement="right">
@@ -2184,13 +2320,18 @@
       </svg>
       <span>Re-center</span>
     </button>
-    <span class="v3d-pill-sep" aria-hidden="true"></span>
     <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" data-tip-title="3D ROI Probe &amp; Ray Bundle" data-tip="Drag a region on the 3D canvas (or Alt+Drag) for pixel histograms and an n×n 16-ion covering fraction bundle." data-tip-shortcut="B" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="2.6 2.2"/>
         <path d="M8 5.5v5M5.5 8h5"/>
       </svg>
       <span>ROI Probe</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+      </svg>
+      <span>Hands-Free</span>
     </button>
   </div>
 </div>
@@ -2685,8 +2826,16 @@ const stageEl = document.getElementById("v3d-stage");
 const root = document.getElementById("v3d-root");
 const controls = document.getElementById("v3d-controls");
 const drawer = document.getElementById("v3d-controls-drawer");
+const drawerScrollEl = document.getElementById("v3d-controls-scroll");
+const drawerTabsEl = document.getElementById("v3d-drawer-tabs");
+const drawerTabBtns = Array.from(document.querySelectorAll("[data-drawer-tab-btn]"));
 const toastEl = document.getElementById("v3d-toast");
 const pillControlsBtn = document.getElementById("pill-controls");
+const pillFieldCycleBtn = document.getElementById("pill-field-cycle");
+const pillGpuToggleBtn = document.getElementById("pill-gpu-toggle");
+const pillCompareToggleBtn = document.getElementById("pill-compare-toggle");
+const pillOverlaysToggleBtn = document.getElementById("pill-overlays-toggle");
+const pillAutoRotateBtn = document.getElementById("pill-autorotate-toggle");
 const pillHandsFreeBtn = document.getElementById("pill-handsfree");
 const pillRecenterBtn = document.getElementById("pill-recenter");
 const pillRoiModeBtn = document.getElementById("pill-roi-mode");
@@ -3437,6 +3586,9 @@ function set3dCompareMode(nextMode) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-pressed", String(active));
   }
+  const cmpActive = cmp3dMode !== "off";
+  pillCompareToggleBtn?.classList.toggle("active", cmpActive);
+  pillCompareToggleBtn?.setAttribute("aria-pressed", String(cmpActive));
   if (cmpSplitRow) cmpSplitRow.hidden = cmp3dMode !== "swipe";
   if (cmp3dMode === "off") {
     cmpCaptureSeq++;
@@ -7510,6 +7662,58 @@ function triggerRecenter() {
   }
 }
 
+const DRAWER_TABS = ["render", "field", "overlays", "camera"];
+let activeDrawerTab = "render";
+function setDrawerTab(tab, { silent = false } = {}) {
+  const next = DRAWER_TABS.includes(tab) ? tab : "render";
+  activeDrawerTab = next;
+  if (drawer) drawer.dataset.activeTab = next;
+  for (const btn of drawerTabBtns) {
+    const isAct = btn.dataset.drawerTabBtn === next;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", String(isAct));
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
+  }
+  if (drawerScrollEl) {
+    drawerScrollEl.setAttribute("aria-labelledby", `v3d-tab-${next}`);
+    drawerScrollEl.scrollTop = 0;
+  }
+  if (next === "render") {
+    requestAnimationFrame(() => viewer?.tfEditor?.redraw?.());
+  }
+  if (!silent) sfx("snap");
+}
+
+for (const btn of drawerTabBtns) {
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setDrawerTab(btn.dataset.drawerTabBtn || "render");
+  });
+}
+drawerTabsEl?.addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+  const idx = DRAWER_TABS.indexOf(activeDrawerTab);
+  if (idx < 0) return;
+  e.preventDefault();
+  let nextIdx = idx;
+  if (e.key === "ArrowRight") nextIdx = (idx + 1) % DRAWER_TABS.length;
+  else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + DRAWER_TABS.length) % DRAWER_TABS.length;
+  else if (e.key === "Home") nextIdx = 0;
+  else if (e.key === "End") nextIdx = DRAWER_TABS.length - 1;
+  const nextTab = DRAWER_TABS[nextIdx];
+  setDrawerTab(nextTab);
+  drawerTabBtns.find((b) => b.dataset.drawerTabBtn === nextTab)?.focus?.();
+});
+
+function syncOverlaysRailBtn() {
+  const linesSelect = document.getElementById("v3-lines");
+  const visible = Boolean(linesSelect && linesSelect.value !== "none");
+  pillOverlaysToggleBtn?.classList.toggle("active", visible);
+  pillOverlaysToggleBtn?.setAttribute("aria-pressed", String(visible));
+}
+
+let toggleWebGpuHook = null;
+
 pillControlsBtn?.addEventListener("click", (e) => {
   e.stopPropagation();
   setDrawerOpen(!drawerOpen);
@@ -7517,6 +7721,60 @@ pillControlsBtn?.addEventListener("click", (e) => {
 drawerCloseBtn?.addEventListener("click", (e) => {
   e.stopPropagation();
   setDrawerOpen(false);
+});
+pillFieldCycleBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const radios = Array.from(document.querySelectorAll('#v3-species input[name="v3-species"]:not(:disabled)'));
+  if (!radios.length) {
+    showToast("3D fields are still loading.", { warn: true });
+    return;
+  }
+  const curIdx = radios.findIndex((r) => r.checked);
+  const nextRadio = radios[(curIdx + 1) % radios.length];
+  nextRadio.click();
+  const label = nextRadio.closest("label")?.textContent?.trim() || nextRadio.value;
+  sfx("snap");
+  showToast(`Field: ${label}`);
+});
+pillGpuToggleBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (typeof toggleWebGpuHook === "function") {
+    toggleWebGpuHook();
+  } else {
+    showToast("WebGPU is unavailable in this browser; using WebGL2.", { warn: true });
+  }
+});
+pillCompareToggleBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const next = cmp3dMode === "off" ? "swipe" : "off";
+  set3dCompareMode(next);
+  sfx(next === "off" ? "toggle-off" : "toggle-on");
+  showToast(next === "off" ? "Field comparator off." : "Split-curtain compare active.");
+});
+pillOverlaysToggleBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const linesSelect = document.getElementById("v3-lines");
+  if (!linesSelect) {
+    showToast("3D stage is still initializing.", { warn: true });
+    return;
+  }
+  const hiding = linesSelect.value !== "none";
+  if (!hiding && !lastNonNoneLines) lastNonNoneLines = "selected";
+  if (hiding && linesSelect.value) lastNonNoneLines = linesSelect.value;
+  linesSelect.value = hiding ? "none" : lastNonNoneLines;
+  linesSelect.dispatchEvent(new Event("change", { bubbles: true }));
+  syncOverlaysRailBtn();
+  sfx(hiding ? "toggle-off" : "toggle-on");
+  showToast(hiding ? "Sightlines hidden." : "Sightlines visible.");
+});
+pillAutoRotateBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const orbBtn = document.getElementById("v3-orbit");
+  if (!orbBtn) {
+    showToast("3D stage is still initializing.", { warn: true });
+    return;
+  }
+  orbBtn.click();
 });
 pillRecenterBtn?.addEventListener("click", () => {
   triggerRecenter();
@@ -7910,6 +8168,8 @@ function bindViewerObservers() {
     const syncOrbit = () => {
       const active = orbitBtn.getAttribute("aria-pressed") === "true";
       orbitActiveNow = active;
+      pillAutoRotateBtn?.classList.toggle("active", active);
+      pillAutoRotateBtn?.setAttribute("aria-pressed", String(active));
       syncOrbitTrackingLoop();
       if (currentRenderMode !== "clipmap") {
         if (active) {
@@ -7946,10 +8206,12 @@ function bindViewerObservers() {
   }
 
   const linesSelect = document.getElementById("v3-lines");
+  syncOverlaysRailBtn();
   linesSelect?.addEventListener("change", () => {
     if (linesSelect.value && linesSelect.value !== "none") {
       lastNonNoneLines = linesSelect.value;
     }
+    syncOverlaysRailBtn();
     if (dopplerRayState.enabled) {
       rebuildDopplerRayGeometry({ triggerRender: true });
     }
@@ -8528,6 +8790,9 @@ window.addEventListener("message", (ev) => {
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-pressed", String(isAct));
     });
+    const isWebGpu = mode === "webgpu";
+    pillGpuToggleBtn?.classList.toggle("active", isWebGpu);
+    pillGpuToggleBtn?.setAttribute("aria-pressed", String(isWebGpu));
     if (histCanvas) {
       histCanvas.hidden = mode !== "webgpu";
       histCanvas.style.display = mode === "webgpu" ? "block" : "none";
@@ -8681,6 +8946,17 @@ window.addEventListener("message", (ev) => {
   };
 
   const enableWebGpu = () => webgpuCtrl.enable();
+
+  toggleWebGpuHook = () => {
+    if (activeGpuMode === "webgpu") {
+      disableWebGpu();
+      sfx("toggle-off");
+      showToast("Switched to WebGL2 renderer.");
+    } else {
+      void enableWebGpu();
+      sfx("toggle-on");
+    }
+  };
 
   syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
   disposeWebGpuHook = () => {
