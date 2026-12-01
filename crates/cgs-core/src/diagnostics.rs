@@ -739,11 +739,12 @@ mod tests {
         // second spectrum has tau_max = 80.0 (score = 8.0, display_metric = 80.0).
         // Previously, comparing score (8.0) against stored unscaled tau_max (10.0)
         // failed to replace HI with CIV.
-        let spectra = vec![
+        let spectra = [
             make_dummy_spectrum(IonId::HI, 15.0, 0.30, 0.0, 10.0, None),
             make_dummy_spectrum(IonId::CIV, 15.5, 0.40, 0.0, 80.0, None),
         ];
-        let diag = flag_sightline_anomalies(&snap, &[], &spectra, None, Some(0.0));
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().collect();
+        let diag = flag_sightline_anomalies(&snap, &[], &spec_refs, None, Some(0.0));
         let sat = diag
             .anomalies
             .iter()
