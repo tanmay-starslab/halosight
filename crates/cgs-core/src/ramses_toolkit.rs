@@ -155,11 +155,18 @@ impl RamsesPreset {
         }
     }
 
+    /// Whether this preset is a cosmological expansion run (`cosmo=.true.`) rather than
+    /// a non-cosmological isolated box (`cosmo=.false.`).
+    pub fn is_cosmological(self) -> bool {
+        !matches!(self, Self::IsolatedDiskIsm | Self::GmcTurbulentCollapse)
+    }
+
     pub fn default_request(self) -> RamsesToolkitRequest {
         match self {
             Self::CosmoZoomCgm => RamsesToolkitRequest {
                 preset: Some(self.id().to_string()),
                 run_name: "cosmo_zoom_cgm".to_string(),
+                cosmo_enabled: Some(true),
                 box_len_mpc_h: 25.0,
                 redshift: 2.0,
                 levelmin: 8,
@@ -180,6 +187,7 @@ impl RamsesPreset {
             Self::IsolatedDiskIsm => RamsesToolkitRequest {
                 preset: Some(self.id().to_string()),
                 run_name: "isolated_disk_ism".to_string(),
+                cosmo_enabled: Some(false),
                 box_len_mpc_h: 0.06,
                 redshift: 0.0,
                 levelmin: 7,
@@ -200,6 +208,7 @@ impl RamsesPreset {
             Self::GmcTurbulentCollapse => RamsesToolkitRequest {
                 preset: Some(self.id().to_string()),
                 run_name: "gmc_turbulent_collapse".to_string(),
+                cosmo_enabled: Some(false),
                 box_len_mpc_h: 0.0001,
                 redshift: 0.0,
                 levelmin: 6,
@@ -220,6 +229,7 @@ impl RamsesPreset {
             Self::HighzRtReionization => RamsesToolkitRequest {
                 preset: Some(self.id().to_string()),
                 run_name: "highz_rt_reionization".to_string(),
+                cosmo_enabled: Some(true),
                 box_len_mpc_h: 10.0,
                 redshift: 7.0,
                 levelmin: 8,
@@ -240,6 +250,7 @@ impl RamsesPreset {
             Self::ClusterIcmMhd => RamsesToolkitRequest {
                 preset: Some(self.id().to_string()),
                 run_name: "cluster_icm_mhd".to_string(),
+                cosmo_enabled: Some(true),
                 box_len_mpc_h: 50.0,
                 redshift: 0.1,
                 levelmin: 7,
@@ -267,7 +278,11 @@ impl RamsesPreset {
 pub struct RamsesToolkitRequest {
     pub preset: Option<String>,
     pub run_name: String,
-    /// Comoving simulation box length in Mpc/h.
+    /// Cosmological run mode (`Some(true)` -> `cosmo=.true.`, `Some(false)` -> isolated box).
+    /// When `None`, derived from `preset` (defaults to cosmological when no preset is specified).
+    #[serde(default)]
+    pub cosmo_enabled: Option<bool>,
+    /// Simulation box length (comoving Mpc/h for cosmological runs; physical Mpc for isolated runs).
     pub box_len_mpc_h: f64,
     /// Cosmological redshift z.
     pub redshift: f64,
@@ -376,6 +391,7 @@ pub struct RamsesToolkitResponse {
     pub preset_id: Option<String>,
     pub preset_label: String,
     pub run_name: String,
+    pub cosmo_enabled: bool,
     pub levelmin: u32,
     pub levelmax: u32,
     pub rt_enabled: bool,
@@ -644,6 +660,18 @@ fn validate_finite(name: &str, v: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve whether a request runs in cosmological (`cosmo=.true.`) or isolated (`cosmo=.false.`) mode.
+pub fn resolve_cosmo_enabled(
+    req: &RamsesToolkitRequest,
+    resolved_preset: Option<RamsesPreset>,
+) -> bool {
+    req.cosmo_enabled.unwrap_or_else(|| {
+        resolved_preset
+            .map(|p| p.is_cosmological())
+            .unwrap_or(true)
+    })
+}
+
 /// Validate and normalize request parameters, returning `Err` on unknown preset or non-finite values.
 pub fn validate_request(req: &RamsesToolkitRequest) -> Result<(Option<RamsesPreset>, RamsesToolkitRequest), String> {
     let resolved_preset = match req.preset.as_deref() {
@@ -666,11 +694,17 @@ pub fn validate_request(req: &RamsesToolkitRequest) -> Result<(Option<RamsesPres
     validate_finite("plasma_beta", req.plasma_beta)?;
     validate_finite("eps_star_base", req.eps_star_base)?;
 
+    let cosmo_enabled = resolve_cosmo_enabled(req, resolved_preset);
     let mut clean = req.clone();
     clean.preset = resolved_preset.map(|p| p.id().to_string());
     clean.run_name = sanitize_identifier(&req.run_name, "ramses_amr_run");
+    clean.cosmo_enabled = Some(cosmo_enabled);
     clean.box_len_mpc_h = req.box_len_mpc_h.clamp(1.0e-5, 500.0);
-    clean.redshift = req.redshift.clamp(0.0, 20.0);
+    clean.redshift = if cosmo_enabled {
+        req.redshift.clamp(0.0, 20.0)
+    } else {
+        0.0
+    };
     clean.levelmin = req.levelmin.clamp(4, 12);
     clean.levelmax = req.levelmax.clamp(clean.levelmin + 1, 24);
     clean.m_refine = req.m_refine.clamp(1.0, 64.0);
@@ -690,20 +724,72 @@ pub fn validate_request(req: &RamsesToolkitRequest) -> Result<(Option<RamsesPres
 /// Generate a reproducible `ramses.nml` Fortran namelist matching the validated parameters.
 pub fn generate_ramses_nml(req: &RamsesToolkitRequest) -> String {
     let run_id = sanitize_identifier(&req.run_name, "ramses_amr_run");
+    let resolved_preset = req.preset.as_deref().and_then(RamsesPreset::from_name);
+    let cosmo_enabled = resolve_cosmo_enabled(req, resolved_preset);
+    let cosmo_flag = if cosmo_enabled { ".true." } else { ".false." };
     let hydro_flag = ".true.";
     let rt_flag = if req.rt_enabled { ".true." } else { ".false." };
     let riemann_solver = if req.mhd_enabled { "hlld" } else { "hllc" };
-    let n_levels = (req.levelmax - req.levelmin + 1) as usize;
-    let m_refine_list = vec![format!("{:.1}", req.m_refine); n_levels.min(16)].join(", ");
-    let jeans_list = vec![format!("{}", req.jeans_ncells); n_levels.min(16)].join(", ");
+    let n_levels = (req.levelmax.saturating_sub(req.levelmin) + 1) as usize;
+    let m_refine_list = vec![format!("{:.1}", req.m_refine); n_levels].join(", ");
+    let jeans_list = vec![format!("{}", req.jeans_ncells); n_levels].join(", ");
     let aexp_init = 1.0 / (1.0 + req.redshift.max(0.0));
+
+    let header_meta = if cosmo_enabled {
+        format!(
+            "! Run: {run_id} | Mode: cosmological | Box: {box_len:.5} Mpc/h | z = {z:.3} | Levels: {lmin}..{lmax}",
+            box_len = req.box_len_mpc_h,
+            z = req.redshift,
+            lmin = req.levelmin,
+            lmax = req.levelmax,
+        )
+    } else {
+        format!(
+            "! Run: {run_id} | Mode: isolated | Box: {box_len:.5} Mpc | Levels: {lmin}..{lmax}",
+            box_len = req.box_len_mpc_h,
+            lmin = req.levelmin,
+            lmax = req.levelmax,
+        )
+    };
+
+    let init_params = if cosmo_enabled {
+        format!(
+            "&INIT_PARAMS\n\
+filetype='grafic'\n\
+initfile(1)='ic_{run_id}'\n\
+aexp_ini={aexp:.6}\n\
+/",
+            aexp = aexp_init,
+        )
+    } else {
+        format!(
+            "&INIT_PARAMS\n\
+filetype='ascii'\n\
+initfile(1)='ic_{run_id}'\n\
+nregion=1\n\
+region_type(1)='square'\n\
+x_center=0.5\n\
+y_center=0.5\n\
+z_center=0.5\n\
+length_x=1.0\n\
+length_y=1.0\n\
+length_z=1.0\n\
+/"
+        )
+    };
+
+    let physics_uvb = if cosmo_enabled {
+        "haardt_madau=.true.\nz_reion=8.5\n"
+    } else {
+        "haardt_madau=.false.\n"
+    };
 
     let mut nml = format!(
         "! RAMSES AMR Namelist generated by HaloSight RAMSES/Pymses Studio\n\
-! Run: {run_id} | Box: {box_len:.5} Mpc/h | z = {z:.3} | Levels: {lmin}..{lmax}\n\
+{header_meta}\n\
 \n\
 &RUN_PARAMS\n\
-cosmo=.true.\n\
+cosmo={cosmo_flag}\n\
 pic=.true.\n\
 poisson=.true.\n\
 hydro={hydro_flag}\n\
@@ -714,11 +800,7 @@ nsubcycle=1,2\n\
 verbose=.false.\n\
 /\n\
 \n\
-&INIT_PARAMS\n\
-filetype='grafic'\n\
-initfile(1)='ic_{run_id}'\n\
-aexp_ini={aexp:.6}\n\
-/\n\
+{init_params}\n\
 \n\
 &AMR_PARAMS\n\
 levelmin={lmin}\n\
@@ -738,8 +820,7 @@ riemann='{riemann}'\n\
 \n\
 &PHYSICS_PARAMS\n\
 cooling=.true.\n\
-haardt_madau=.true.\n\
-z_reion=8.5\n\
+{physics_uvb}\
 T2_star={t_floor:.2}\n\
 g_star={gamma_poly:.4}\n\
 n_star={n_star:.4}\n\
@@ -752,12 +833,9 @@ jeans_refine={jeans_list}\n\
 interpol_var=1\n\
 interpol_type=0\n\
 /\n",
-        run_id = run_id,
         box_len = req.box_len_mpc_h,
-        z = req.redshift,
         lmin = req.levelmin,
         lmax = req.levelmax,
-        aexp = aexp_init,
         cfl = CFL_COURANT,
         riemann = riemann_solver,
         t_floor = req.t_floor_k,
@@ -868,9 +946,16 @@ if __name__ == "__main__":
 /// Run the full Native Rust RAMSES / Pymses AMR Octree Hydrodynamics engine.
 pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitResponse, String> {
     let (resolved_preset, clean) = validate_request(req)?;
+    let cosmo_enabled = resolve_cosmo_enabled(&clean, resolved_preset);
 
     // 1. Physical box size and resolution ladder
-    let box_len_phys_mpc = clean.box_len_mpc_h / (H_HUBBLE * (1.0 + clean.redshift));
+    // Cosmological runs convert comoving Mpc/h -> physical Mpc via h * (1 + z);
+    // isolated runs use the physical box length in Mpc directly.
+    let box_len_phys_mpc = if cosmo_enabled {
+        clean.box_len_mpc_h / (H_HUBBLE * (1.0 + clean.redshift))
+    } else {
+        clean.box_len_mpc_h
+    };
     let box_len_phys_kpc = box_len_phys_mpc * 1.0e3;
     let box_len_phys_pc = box_len_phys_mpc * 1.0e6;
 
@@ -879,31 +964,55 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
     let dx_min_pc = box_len_phys_pc / (2.0_f64).powi(clean.levelmax as i32);
     let dynamic_range = 1_u64.checked_shl(clean.levelmax - clean.levelmin).unwrap_or(u64::MAX);
 
-    // 2. Adaptive octree refinement distribution (strictly normalized leaf volume & mass fractions)
-    // Fractal dimension D_f increases slightly with stronger Jeans refinement and smaller m_refine.
+    // 2. Adaptive octree refinement distribution with exact leaf-volume conservation:
+    // Every refined cell at level l is removed from level l and replaced by 8 child
+    // cells at level l+1, so cell_count(l) / 8^l == volume_fraction(l) and
+    // sum_l (cell_count(l) / 8^l) == 1 exactly.
     let df_eff = (2.25
         + 0.08 * (clean.jeans_ncells as f64 / 4.0).ln().max(-0.5)
         - 0.06 * (clean.m_refine / 8.0).ln()
         + 0.03 * (clean.mach_number / 6.0).ln())
     .clamp(1.95, 2.72);
 
-    let mut raw_vol = Vec::with_capacity(n_levels);
+    const MAX_FINE_LEVEL_CELLS: u64 = 2_500_000_000;
+    const MAX_REFINE_PER_STEP: u64 = MAX_FINE_LEVEL_CELLS / 8;
+
+    let mut level_cells = vec![0_u64; n_levels];
+    // Root grid starts with 8^levelmin cells (levelmin <= 12 -> 8^12 = 2^36, exact in u64 & f64).
+    level_cells[0] = 1_u64 << (3 * clean.levelmin);
+
+    let base_refine_rate = 2.0_f64.powf(-(3.0 - df_eff)) * 0.62;
+    let refine_steps = n_levels.saturating_sub(1);
+    for i in 0..refine_steps {
+        let avail = level_cells[i];
+        if avail <= 1 {
+            break;
+        }
+        let depth_frac = if refine_steps > 1 {
+            i as f64 / (refine_steps - 1) as f64
+        } else {
+            0.0
+        };
+        let refine_frac = (base_refine_rate * 0.25_f64.powf(depth_frac)).clamp(0.01, 0.55);
+        let desired = ((avail as f64) * refine_frac).round() as u64;
+        let max_allowed = (avail - 1).min(MAX_REFINE_PER_STEP);
+        let refine_count = desired.clamp(1, max_allowed);
+        level_cells[i] -= refine_count;
+        level_cells[i + 1] = refine_count * 8;
+    }
+
     let mut raw_mass = Vec::with_capacity(n_levels);
     let peak_rel = (n_levels as f64 * 0.58).clamp(1.0, (n_levels.saturating_sub(1)) as f64);
     let mass_width = (n_levels as f64 * 0.28).max(1.2);
 
     for i in 0..n_levels {
         let dl = i as f64;
-        // Volume fraction decays geometrically as 2^{-(3 - D_f) * dl}
-        let v_w = 2.0_f64.powf(-(3.0 - df_eff) * dl);
         // Mass fraction concentrates at intermediate-to-high density AMR levels
         let z_m = (dl - peak_rel) / mass_width;
         let m_w = (-0.5 * z_m * z_m).exp() * (1.0 + 0.15 * dl);
-        raw_vol.push(v_w.max(1e-12));
         raw_mass.push(m_w.max(1e-12));
     }
 
-    let vol_sum: f64 = raw_vol.iter().sum();
     let mass_sum: f64 = raw_mass.iter().sum();
 
     // RAMSES memory per oct (8 cells): hydro ~1.40 kB, MHD +0.45 kB, RT +0.85 kB
@@ -926,23 +1035,13 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
     let mut peak_level = clean.levelmin;
     let mut peak_cells: u64 = 0;
 
-    for (i, (&rv, &rm)) in raw_vol.iter().zip(raw_mass.iter()).enumerate() {
+    for (i, (&est_cells, &rm)) in level_cells.iter().zip(raw_mass.iter()).enumerate() {
         let lvl = clean.levelmin + i as u32;
-        let v_frac = rv / vol_sum;
+        let full_grid_cells = 8.0_f64.powi(lvl as i32);
+        let v_frac = (est_cells as f64) / full_grid_cells;
         let m_frac = rm / mass_sum;
         let dx_pc = box_len_phys_pc / (2.0_f64).powi(lvl as i32);
         let dx_kpc = dx_pc * 1.0e-3;
-
-        // Cell count at level l = f_V(l) * 8^l, capped sensibly for zoom-in octrees
-        let full_grid_cells = (2.0_f64).powf(3.0 * lvl as f64);
-        let zoom_suppression = if lvl > clean.levelmin {
-            (0.32_f64).powf((lvl - clean.levelmin) as f64 * 0.42)
-        } else {
-            1.0
-        };
-        let est_cells = (v_frac * full_grid_cells * zoom_suppression)
-            .clamp(8.0, 2.5e9)
-            .round() as u64;
         let octs = est_cells.div_ceil(8);
         let mem_mb = (octs as f64 * kb_per_oct) / 1024.0;
 
@@ -1137,6 +1236,7 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
         preset_id: clean.preset,
         preset_label,
         run_name: clean.run_name,
+        cosmo_enabled,
         levelmin: clean.levelmin,
         levelmax: clean.levelmax,
         rt_enabled: clean.rt_enabled,
@@ -1157,22 +1257,129 @@ mod tests {
 
     #[test]
     fn octree_resolution_and_conservation_invariants() {
-        let req = RamsesPreset::CosmoZoomCgm.default_request();
-        let resp = run_ramses_toolkit(&req).expect("cosmo_zoom_cgm preset should succeed");
+        for preset in [
+            RamsesPreset::CosmoZoomCgm,
+            RamsesPreset::IsolatedDiskIsm,
+            RamsesPreset::GmcTurbulentCollapse,
+            RamsesPreset::HighzRtReionization,
+            RamsesPreset::ClusterIcmMhd,
+        ] {
+            let req = preset.default_request();
+            let resp = run_ramses_toolkit(&req).expect("preset should succeed");
 
-        assert_eq!(resp.octree_levels.len(), (req.levelmax - req.levelmin + 1) as usize);
-        let vol_sum: f64 = resp.octree_levels.iter().map(|l| l.volume_fraction).sum();
-        let mass_sum: f64 = resp.octree_levels.iter().map(|l| l.mass_fraction).sum();
-        assert!((vol_sum - 1.0).abs() < 1e-10, "volume fractions must sum to 1, got {vol_sum}");
-        assert!((mass_sum - 1.0).abs() < 1e-10, "mass fractions must sum to 1, got {mass_sum}");
+            assert_eq!(resp.octree_levels.len(), (req.levelmax - req.levelmin + 1) as usize);
+            let vol_sum: f64 = resp.octree_levels.iter().map(|l| l.volume_fraction).sum();
+            let implied_vol_sum: f64 = resp
+                .octree_levels
+                .iter()
+                .map(|l| (l.cell_count as f64) / 8.0_f64.powi(l.level as i32))
+                .sum();
+            let mass_sum: f64 = resp.octree_levels.iter().map(|l| l.mass_fraction).sum();
+            assert!((vol_sum - 1.0).abs() < 1e-10, "volume fractions must sum to 1, got {vol_sum}");
+            assert!(
+                (implied_vol_sum - 1.0).abs() < 1e-10,
+                "sum(cell_count / 8^l) must equal 1, got {implied_vol_sum}"
+            );
+            assert!((mass_sum - 1.0).abs() < 1e-10, "mass fractions must sum to 1, got {mass_sum}");
 
-        // Each successive AMR level must halve dx_pc exactly
-        for w in resp.octree_levels.windows(2) {
-            let ratio = w[0].dx_pc / w[1].dx_pc;
-            assert!((ratio - 2.0).abs() < 1e-10, "AMR dx ratio must be 2.0, got {ratio}");
-            assert_eq!(w[1].subcycle_factor, w[0].subcycle_factor * 2);
+            for lvl in &resp.octree_levels {
+                let implied = (lvl.cell_count as f64) / 8.0_f64.powi(lvl.level as i32);
+                assert!(
+                    (implied - lvl.volume_fraction).abs() < 1e-12,
+                    "level {} cell_count/8^l ({}) must match volume_fraction ({})",
+                    lvl.level,
+                    implied,
+                    lvl.volume_fraction
+                );
+            }
+
+            // Summary aggregates must match octree_levels exactly
+            let sum_cells: u64 = resp.octree_levels.iter().map(|l| l.cell_count).sum();
+            let sum_octs: u64 = resp.octree_levels.iter().map(|l| l.oct_count).sum();
+            assert_eq!(resp.summary.total_cells, sum_cells);
+            assert_eq!(resp.summary.total_octs, sum_octs);
+
+            // Each successive AMR level must halve dx_pc exactly
+            for w in resp.octree_levels.windows(2) {
+                let ratio = w[0].dx_pc / w[1].dx_pc;
+                assert!((ratio - 2.0).abs() < 1e-10, "AMR dx ratio must be 2.0, got {ratio}");
+                assert_eq!(w[1].subcycle_factor, w[0].subcycle_factor * 2);
+            }
+            assert!(resp.summary.total_memory_gb > 0.0 && resp.summary.total_memory_gb.is_finite());
         }
-        assert!(resp.summary.total_memory_gb > 0.0 && resp.summary.total_memory_gb.is_finite());
+    }
+
+    #[test]
+    fn emits_all_amr_levels_in_nml_without_16_level_truncation() {
+        let mut req = RamsesPreset::CosmoZoomCgm.default_request();
+        req.levelmin = 4;
+        req.levelmax = 24; // 21 AMR levels
+        let resp = run_ramses_toolkit(&req).expect("21-level run should succeed");
+
+        let m_refine_line = resp
+            .ramses_nml
+            .lines()
+            .find(|l| l.starts_with("m_refine="))
+            .expect("m_refine line missing");
+        let jeans_line = resp
+            .ramses_nml
+            .lines()
+            .find(|l| l.starts_with("jeans_refine="))
+            .expect("jeans_refine line missing");
+
+        let m_entries: Vec<&str> = m_refine_line
+            .trim_start_matches("m_refine=")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        let j_entries: Vec<&str> = jeans_line
+            .trim_start_matches("jeans_refine=")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert_eq!(m_entries.len(), 21, "must emit all 21 m_refine entries");
+        assert_eq!(j_entries.len(), 21, "must emit all 21 jeans_refine entries");
+
+        // Also check octree volume conservation for full 4..=24 span
+        let implied_vol_sum: f64 = resp
+            .octree_levels
+            .iter()
+            .map(|l| (l.cell_count as f64) / 8.0_f64.powi(l.level as i32))
+            .sum();
+        assert!((implied_vol_sum - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn isolated_presets_emit_non_cosmological_nml_and_exact_physical_box() {
+        let gmc = run_ramses_toolkit(&RamsesPreset::GmcTurbulentCollapse.default_request())
+            .expect("GMC preset should succeed");
+        assert!(!gmc.cosmo_enabled);
+        assert!(gmc.ramses_nml.contains("cosmo=.false."));
+        assert!(!gmc.ramses_nml.contains("filetype='grafic'"));
+        assert!(!gmc.ramses_nml.contains("aexp_ini="));
+        assert!(gmc.ramses_nml.contains("filetype='ascii'"));
+        // 0.0001 Mpc == 0.1 kpc == 100 pc exactly (no h=0.6774 division)
+        assert!(
+            (gmc.summary.box_len_phys_kpc - 0.1).abs() < 1e-12,
+            "GMC box should be 0.1 kpc (100 pc), got {} kpc",
+            gmc.summary.box_len_phys_kpc
+        );
+
+        let disk = run_ramses_toolkit(&RamsesPreset::IsolatedDiskIsm.default_request())
+            .expect("Isolated disk preset should succeed");
+        assert!(!disk.cosmo_enabled);
+        assert!(disk.ramses_nml.contains("cosmo=.false."));
+        assert!(!disk.ramses_nml.contains("filetype='grafic'"));
+        assert!(!disk.ramses_nml.contains("aexp_ini="));
+        assert!((disk.summary.box_len_phys_kpc - 60.0).abs() < 1e-12);
+
+        // Cosmological preset still emits cosmo=.true. and grafic ICs
+        let cosmo = run_ramses_toolkit(&RamsesPreset::CosmoZoomCgm.default_request())
+            .expect("Cosmo preset should succeed");
+        assert!(cosmo.cosmo_enabled);
+        assert!(cosmo.ramses_nml.contains("cosmo=.true."));
+        assert!(cosmo.ramses_nml.contains("filetype='grafic'"));
+        assert!(cosmo.ramses_nml.contains("aexp_ini="));
     }
 
     #[test]

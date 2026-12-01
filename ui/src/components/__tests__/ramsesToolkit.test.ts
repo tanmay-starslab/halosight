@@ -38,7 +38,14 @@ describe('RamsesToolkitModal presets, formatting, WCAG invariants, and registrat
       assert.ok(Number.isFinite(p.gammaPoly) && p.gammaPoly >= 1.0 && p.gammaPoly <= 2.5);
       assert.ok(Number.isFinite(p.machNumber) && p.machNumber > 0);
       assert.ok(Number.isFinite(p.plasmaBeta) && p.plasmaBeta > 0);
+      assert.equal(typeof p.cosmoEnabled, 'boolean');
     }
+
+    assert.equal(RAMSES_PRESET_DEFAULTS.cosmo_zoom_cgm.cosmoEnabled, true);
+    assert.equal(RAMSES_PRESET_DEFAULTS.highz_rt_reionization.cosmoEnabled, true);
+    assert.equal(RAMSES_PRESET_DEFAULTS.cluster_icm_mhd.cosmoEnabled, true);
+    assert.equal(RAMSES_PRESET_DEFAULTS.isolated_disk_ism.cosmoEnabled, false);
+    assert.equal(RAMSES_PRESET_DEFAULTS.gmc_turbulent_collapse.cosmoEnabled, false);
 
     assert.equal(resolveRamsesPresetId('gmc'), 'gmc_turbulent_collapse');
     assert.equal(resolveRamsesPresetId('ramses_rt'), 'highz_rt_reionization');

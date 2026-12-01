@@ -73,6 +73,7 @@ export interface RamsesToolkitResponse {
   preset_id: string | null;
   preset_label: string;
   run_name: string;
+  cosmo_enabled: boolean;
   levelmin: number;
   levelmax: number;
   rt_enabled: boolean;
@@ -106,6 +107,7 @@ export interface RamsesBridgeStatus {
 export interface RamsesParams {
   preset: RamsesPresetId | null;
   runName: string;
+  cosmoEnabled: boolean;
   boxLenMpcH: number;
   redshift: number;
   levelmin: number;
@@ -138,6 +140,7 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
   cosmo_zoom_cgm: {
     preset: 'cosmo_zoom_cgm',
     runName: 'cosmo_zoom_cgm',
+    cosmoEnabled: true,
     boxLenMpcH: 25.0,
     redshift: 2.0,
     levelmin: 8,
@@ -158,6 +161,7 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
   isolated_disk_ism: {
     preset: 'isolated_disk_ism',
     runName: 'isolated_disk_ism',
+    cosmoEnabled: false,
     boxLenMpcH: 0.06,
     redshift: 0.0,
     levelmin: 7,
@@ -178,6 +182,7 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
   gmc_turbulent_collapse: {
     preset: 'gmc_turbulent_collapse',
     runName: 'gmc_turbulent_collapse',
+    cosmoEnabled: false,
     boxLenMpcH: 0.0001,
     redshift: 0.0,
     levelmin: 6,
@@ -198,6 +203,7 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
   highz_rt_reionization: {
     preset: 'highz_rt_reionization',
     runName: 'highz_rt_reionization',
+    cosmoEnabled: true,
     boxLenMpcH: 10.0,
     redshift: 7.0,
     levelmin: 8,
@@ -218,6 +224,7 @@ export const RAMSES_PRESET_DEFAULTS: Record<RamsesPresetId, RamsesParams> = {
   cluster_icm_mhd: {
     preset: 'cluster_icm_mhd',
     runName: 'cluster_icm_mhd',
+    cosmoEnabled: true,
     boxLenMpcH: 50.0,
     redshift: 0.1,
     levelmin: 7,
@@ -751,6 +758,7 @@ export class RamsesToolkitModal {
             </div>
 
             <div class="ramses-toggles" aria-label="Physics Modules">
+              <label><input type="checkbox" data-param="cosmoEnabled" checked /> Cosmo</label>
               <label><input type="checkbox" data-param="rtEnabled" checked /> RAMSES-RT</label>
               <label><input type="checkbox" data-param="mhdEnabled" checked /> CT-MHD</label>
             </div>
@@ -868,7 +876,7 @@ export class RamsesToolkitModal {
     }
 
     // Physics toggles
-    for (const key of ['rtEnabled', 'mhdEnabled'] as const) {
+    for (const key of ['cosmoEnabled', 'rtEnabled', 'mhdEnabled'] as const) {
       const cb = backdrop.querySelector<HTMLInputElement>(`input[data-param="${key}"]`);
       cb?.addEventListener('change', () => {
         this.params[key] = cb.checked;
@@ -950,6 +958,8 @@ export class RamsesToolkitModal {
       if (span) span.textContent = label;
     }
 
+    const cosmoCb = this.root.querySelector<HTMLInputElement>('input[data-param="cosmoEnabled"]');
+    if (cosmoCb) cosmoCb.checked = this.params.cosmoEnabled;
     const rtCb = this.root.querySelector<HTMLInputElement>('input[data-param="rtEnabled"]');
     if (rtCb) rtCb.checked = this.params.rtEnabled;
     const mhdCb = this.root.querySelector<HTMLInputElement>('input[data-param="mhdEnabled"]');
@@ -998,6 +1008,7 @@ export class RamsesToolkitModal {
     const payload = {
       preset: this.params.preset,
       run_name: this.params.runName,
+      cosmo_enabled: this.params.cosmoEnabled,
       box_len_mpc_h: this.params.boxLenMpcH,
       redshift: this.params.redshift,
       levelmin: Math.round(this.params.levelmin),

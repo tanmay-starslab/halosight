@@ -19,6 +19,7 @@ use serde_json::Value;
 #[serde(default)]
 struct RamsesPatchFields {
     run_name: Option<String>,
+    cosmo_enabled: Option<bool>,
     box_len_mpc_h: Option<f64>,
     redshift: Option<f64>,
     levelmin: Option<u32>,
@@ -103,6 +104,9 @@ pub async fn ramses_toolkit_run_handler(Json(raw): Json<Value>) -> Response {
 
     if let Some(v) = patch.run_name {
         req.run_name = v;
+    }
+    if let Some(v) = patch.cosmo_enabled {
+        req.cosmo_enabled = Some(v);
     }
     if let Some(v) = patch.box_len_mpc_h {
         req.box_len_mpc_h = v;
@@ -233,7 +237,7 @@ mod tests {
                     .method("POST")
                     .uri("/api/toolkits/ramses/run")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"preset": null, "levelmin": 7, "levelmax": 14}"#))
+                    .body(Body::from(r#"{"preset": null, "levelmin": 7, "levelmax": 14, "cosmo_enabled": false}"#))
                     .unwrap(),
             )
             .await
@@ -242,8 +246,30 @@ mod tests {
         let bytes_null = resp_null.into_body().collect().await.unwrap().to_bytes();
         let v_null: Value = serde_json::from_slice(&bytes_null).unwrap();
         assert!(v_null["preset_id"].is_null());
+        assert_eq!(v_null["cosmo_enabled"], false);
+        assert!(v_null["ramses_nml"].as_str().unwrap().contains("cosmo=.false."));
         assert_eq!(v_null["levelmin"], 7);
         assert_eq!(v_null["levelmax"], 14);
+
+        // Isolated preset must emit cosmo=.false. and exact 100 pc physical box
+        let resp_gmc = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/ramses/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset": "gmc_turbulent_collapse"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_gmc.status(), StatusCode::OK);
+        let bytes_gmc = resp_gmc.into_body().collect().await.unwrap().to_bytes();
+        let v_gmc: Value = serde_json::from_slice(&bytes_gmc).unwrap();
+        assert_eq!(v_gmc["cosmo_enabled"], false);
+        assert!(v_gmc["ramses_nml"].as_str().unwrap().contains("cosmo=.false."));
+        assert!(!v_gmc["ramses_nml"].as_str().unwrap().contains("filetype='grafic'"));
+        assert!((v_gmc["summary"]["box_len_phys_kpc"].as_f64().unwrap() - 0.1).abs() < 1e-12);
     }
 
     #[tokio::test]
