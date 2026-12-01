@@ -58,17 +58,28 @@ describe('CigaleToolkitModal presets, formatting, and registration', () => {
     assert.match(modalSrc, /aria-label="CIGALE UV-to-Radio Energy-Balance SED Studio"/);
     assert.match(modalSrc, /\/api\/toolkits\/cigale\/run/);
     assert.match(modalSrc, /\/api\/toolkits\/cigale\/status/);
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /this\.runAbort\?\.abort\(\)/);
+    assert.match(modalSrc, /this\.statusAbort\?\.abort\(\)/);
+    assert.match(modalSrc, /AbortError/);
+    assert.match(modalSrc, /data-dust-control="dale2014"/);
+    assert.match(modalSrc, /data-param="alphaDale"/);
     assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
     assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
   });
 
-  it('is registered in LABS_HUB_CATALOG and lazily wired in main.ts', () => {
+  it('is registered in LABS_HUB_CATALOG, toolkitRegistry (?toolkit=cigale), and main.ts deep links', () => {
     const entry = LABS_HUB_CATALOG.find((item) => item.id === 'cigale-toolkit');
     assert.ok(entry, 'cigale-toolkit entry missing from LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenCigaleToolkit');
 
+    const registrySrc = src('lib/toolkitRegistry.ts');
+    assert.match(registrySrc, /id:\s*'cigale'/);
+    assert.match(registrySrc, /deepLinkLabId:\s*'cigale-toolkit'/);
+
     const mainSrc = src('main.ts');
     assert.match(mainSrc, /createLazyModal\(\s*'cigaleToolkit'/);
     assert.match(mainSrc, /onOpenCigaleToolkit:\s*\(\)\s*=>\s*openCigaleToolkit\(\)/);
+    assert.match(mainSrc, /case 'cigale-toolkit':/);
   });
 });

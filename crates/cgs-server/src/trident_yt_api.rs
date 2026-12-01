@@ -1,0 +1,300 @@
+//! Axum HTTP handlers for the yt / Trident / SALSA Multi-Code Simulation Studio:
+//! - `GET /api/toolkits/trident-yt/status`: Dual-Engine local bridge probe reporting native
+//!   Rust engine readiness and optional local Python `yt` / `trident` / `salsa` availability.
+//! - `POST /api/toolkits/trident-yt/run`: Runs the multi-code synthetic light-ray preview,
+//!   instrument-convolved absorption spectrum, SALSA absorber extraction, 2D preview map,
+//!   and canonical `run_yt_trident.py` + `run_salsa_catalog.py` Python script generators.
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::trident_yt_toolkit::{run_trident_yt_toolkit, TridentYtRequest, TridentYtResult};
+use serde::{Deserialize, Serialize};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, TridentYtEngineStatus)>>> =
+    OnceLock::new();
+
+/// Dual-Engine availability report for the yt / Trident / SALSA toolkit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TridentYtEngineStatus {
+    pub native_engine: String,
+    pub native_available: bool,
+    pub python_executable: Option<String>,
+    pub yt_available: bool,
+    pub yt_version: Option<String>,
+    pub trident_available: bool,
+    pub trident_version: Option<String>,
+    pub salsa_available: bool,
+    pub salsa_version: Option<String>,
+    pub external_bridge_ready: bool,
+    pub install_command: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyProbeOutput {
+    python: Option<String>,
+    yt: Option<String>,
+    trident: Option<String>,
+    salsa: Option<String>,
+}
+
+fn fallback_native_only_status() -> TridentYtEngineStatus {
+    TridentYtEngineStatus {
+        native_engine: "cgs-core::trident_yt_toolkit (Rust)".to_string(),
+        native_available: true,
+        python_executable: None,
+        yt_available: false,
+        yt_version: None,
+        trident_available: false,
+        trident_version: None,
+        salsa_available: false,
+        salsa_version: None,
+        external_bridge_ready: false,
+        install_command: "pip install yt trident salsa".to_string(),
+    }
+}
+
+async fn probe_python_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<PyProbeOutput> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<PyProbeOutput>(&output.stdout).ok()
+}
+
+/// Safely probe local Python environment for optional `yt`, `trident`, and `salsa` packages
+/// with a strict subprocess timeout so hung interpreters cannot exhaust Tokio threads.
+pub async fn detect_local_engine_status_async() -> TridentYtEngineStatus {
+    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
+def pkg_ver(name):
+    if iu.find_spec(name) is None:
+        return None
+    try:
+        return md.version(name)
+    except Exception:
+        return "installed"
+print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_ver("trident"), "salsa": pkg_ver("salsa")}))"#;
+
+    let probe = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
+
+    match probe {
+        Some(p) => {
+            let yt_available = p.yt.is_some();
+            let trident_available = p.trident.is_some();
+            let salsa_available = p.salsa.is_some();
+            TridentYtEngineStatus {
+                native_engine: "cgs-core::trident_yt_toolkit (Rust)".to_string(),
+                native_available: true,
+                python_executable: p.python,
+                yt_available,
+                yt_version: p.yt,
+                trident_available,
+                trident_version: p.trident,
+                salsa_available,
+                salsa_version: p.salsa,
+                external_bridge_ready: yt_available && trident_available,
+                install_command: "pip install yt trident salsa".to_string(),
+            }
+        }
+        None => fallback_native_only_status(),
+    }
+}
+
+/// `GET /api/toolkits/trident-yt/status`
+pub async fn trident_yt_status_handler() -> Response {
+    let cache = STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < STATUS_CACHE_TTL {
+            return (StatusCode::OK, Json(status.clone())).into_response();
+        }
+    }
+    let status = detect_local_engine_status_async().await;
+    *guard = Some((Instant::now(), status.clone()));
+    (StatusCode::OK, Json(status)).into_response()
+}
+
+/// `POST /api/toolkits/trident-yt/run`
+pub async fn trident_yt_run_handler(Json(req): Json<TridentYtRequest>) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> Result<TridentYtResult, String> {
+        run_trident_yt_toolkit(&req)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Trident/yt toolkit worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn api_toolkits_trident_yt_run_returns_preview_and_scripts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-trident-yt-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        let body_json = serde_json::json!({
+            "sim_code": "IllustrisTNG",
+            "ray_start": [0.1, 0.56, 0.5],
+            "ray_end": [0.9, 0.56, 0.5],
+            "impact_param_kpc": 45.0,
+            "r200_kpc": 215.0,
+            "log_m200_msun": 12.1,
+            "redshift": 0.2,
+            "instrument": "COS-G130M",
+            "snr": 20.0,
+            "ions": ["H I", "Mg II", "C IV", "O VI"],
+            "plot": {
+                "plot_type": "projection",
+                "axis": "z",
+                "width_kpc": 400.0,
+                "field": "density",
+                "colormap": "viridis"
+            },
+            "salsa": {
+                "n_sightlines": 25,
+                "min_impact_kpc": 15.0,
+                "max_impact_kpc": 250.0,
+                "min_log_n": 12.5,
+                "absorber_method": "spice",
+                "seed": 42
+            }
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/trident-yt/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["sim_meta"]["code"], "IllustrisTNG");
+        assert_eq!(val["instrument_spec"]["instrument"], "COS-G130M");
+        assert!(val["run_yt_trident_py"]
+            .as_str()
+            .unwrap()
+            .contains("trident.make_simple_ray("));
+        assert!(val["run_salsa_catalog_py"]
+            .as_str()
+            .unwrap()
+            .contains("salsa.SPICEAbsorberExtractor"));
+        assert!(val["bibtex"].as_str().unwrap().contains("Hummels2017"));
+
+        // Invalid coordinate bounds should return 400 BAD_REQUEST
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/trident-yt/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "ray_start": [-0.5, 0.5, 0.5],
+                    "ray_end": [0.9, 0.5, 0.5]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // SSRF / URL scheme in snapshot_path should return 400 BAD_REQUEST
+        let ssrf_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/trident-yt/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "snapshot_path": "http://127.0.0.1:8790/secret"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ssrf_resp = app.clone().oneshot(ssrf_req).await.unwrap();
+        assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
+
+        // GET /api/toolkits/trident-yt/status returns native + optional bridge status
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/trident-yt/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["native_available"], true);
+        assert!(status_val["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("trident"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn status_probe_enforces_subprocess_timeout_without_hanging() {
+        let start = std::time::Instant::now();
+        let res = super::probe_python_with_timeout(
+            "python3",
+            &["-I", "-c", "import time; time.sleep(10)"],
+            std::time::Duration::from_millis(120),
+        )
+        .await;
+        assert!(res.is_none(), "hung subprocess should time out and return None");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "probe timeout should bound execution promptly"
+        );
+    }
+}

@@ -6247,6 +6247,8 @@ use std::io::Read;
         let ini = json["pcigale_ini"].as_str().unwrap();
         assert!(ini.contains("[[dale2014]]"));
         assert!(ini.contains("[[skirtor2016]]"));
+        assert!(ini.contains("normalise = False"));
+        assert!(json["summary"]["m_dust_msun"].is_null());
         assert!(json["bibtex"]
             .as_str()
             .unwrap()
@@ -6288,4 +6290,158 @@ use std::io::Read;
         assert_eq!(status_json["external_engine"], "pcigale");
         assert_eq!(status_json["mode"], "dual_engine");
         assert!(status_json["external_available"].is_boolean());
+        if let Some(bin) = status_json["external_binary"].as_str() {
+            assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sed_fitter_run_and_presets_axum() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-sed");
+        let app = build_router(state);
+
+        // 1. GET /api/sed-fitter/presets
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sed-fitter/presets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let presets_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(presets_json["presets"].as_array().unwrap().len() >= 4);
+        assert!(presets_json["filters"].as_array().unwrap().len() >= 20);
+
+        // 2. POST /api/sed-fitter/run with preset
+        let run_payload = serde_json::json!({
+            "preset_id": "star_forming_spiral",
+            "redshift": 0.25,
+            "dust_law": "calzetti2000",
+            "include_agn": false,
+            "apply_igm": true,
+            "n_walkers": 20,
+            "n_steps": 180,
+            "burn_fraction": 0.35,
+            "seed": 42
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sed-fitter/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(run_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let fit_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(fit_json["reduced_chi2"].as_f64().unwrap() < 4.0);
+        assert!(fit_json["posteriors"].as_array().unwrap().len() >= 5);
+        assert!(fit_json["band_residuals"].as_array().unwrap().len() >= 10);
+        assert!(fit_json["sed_curve"].as_array().unwrap().len() >= 100);
+        assert!(fit_json["csv_export"].as_str().unwrap().contains("log_mstar"));
+        assert!(fit_json["latex_export"].as_str().unwrap().contains("deluxetable*"));
+
+        // 3. Reject invalid photometry (< 3 bands)
+        let bad_payload = serde_json::json!({
+            "redshift": 0.5,
+            "photometry": [
+                { "band": "SDSS_g", "flux_ujy": 10.0, "flux_err_ujy": 1.0 }
+            ]
+        });
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sed-fitter/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_cloudy_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cloudy/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "Axum CLOUDY Studio Test",
+                            "sed": "hm12",
+                            "redshift": 0.2,
+                            "log_nh": -3.0,
+                            "log_z_sun": -0.5,
+                            "log_t_eval": 4.3,
+                            "stop_column_density": 19.0,
+                            "include_cmb": true,
+                            "cosmic_rays": true,
+                            "grains": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(j["ions_at_eval"].as_array().unwrap().len(), 10);
+        assert_eq!(j["ion_curves"].as_array().unwrap().len(), 10);
+        assert!(j["cooling_curve"].as_array().unwrap().len() >= 25);
+        let deck = j["cloudy_in_deck"].as_str().unwrap();
+        assert!(deck.contains("table HM12 redshift 0.200"));
+        assert!(deck.contains("hden -3.000"));
+        assert!(deck.contains("stop column density 19.00"));
+        assert!(deck.contains("cosmic rays background"));
+        assert!(j["run_cloudy_sh"].as_str().unwrap().contains("halosight_cloudy"));
+        assert!(j["bibtex"].as_str().unwrap().contains("Chatzikos2023RMxAA..59..327C"));
+        assert!(j["external_bridge"]["engine_mode"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cloudy_toolkit_status_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy-status");
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/cloudy/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(j["available"].is_boolean());
+        assert!(!j["engine_mode"].as_str().unwrap().is_empty());
+        assert!(!j["install_hint"].as_str().unwrap().is_empty());
     }

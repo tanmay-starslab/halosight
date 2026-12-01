@@ -1507,7 +1507,7 @@ export class MlPhaseSpaceModal {
         ? `PC1 (${pc1Pct}% var)`
         : this.embeddingView === 'manifold'
           ? 'Diffusion Coordinate ψ_1'
-          : 'log10(n_H) [cm^-3]';
+          : 'log₁₀(n_{H}) [cm⁻³]';
     const yLabel =
       this.embeddingView === 'pca'
         ? `PC2 (${pc2Pct}% var)`

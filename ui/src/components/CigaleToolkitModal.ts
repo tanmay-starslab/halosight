@@ -47,7 +47,7 @@ interface CigaleEnergySummary {
   l_agn_ir_lsun: number;
   l_ir_total_lsun: number;
   l_radio_1p4ghz_w_hz: number;
-  m_dust_msun: number;
+  m_dust_msun: number | null;
   luminosity_distance_mpc: number;
   ebv_mag: number;
 }
@@ -293,6 +293,8 @@ export class CigaleToolkitModal {
   private data: CigaleResponse | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
+  private runAbort: AbortController | null = null;
+  private statusAbort: AbortController | null = null;
 
   private showTotal = true;
   private showStellarInt = true;
@@ -334,7 +336,6 @@ export class CigaleToolkitModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     if (!this.engineChecked) {
-      this.engineChecked = true;
       void this.checkEngineStatus();
     }
     if (!this.data) {
@@ -347,10 +348,15 @@ export class CigaleToolkitModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.reqSeq += 1;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -438,12 +444,20 @@ export class CigaleToolkitModal {
                 <input id="cigale-av" type="range" min="0.0" max="5.0" step="0.05" value="1.15" data-param="avMag" />
               </div>
 
-              <div class="cigale-slider">
+              <div class="cigale-slider" data-dust-control="dl2014">
                 <div class="cigale-slider-head">
                   <label for="cigale-umin">Radiation Field <em>U</em><sub>min</sub></label>
                   <span data-val="uMin">4.0</span>
                 </div>
                 <input id="cigale-umin" type="range" min="0.5" max="50" step="0.5" value="4.0" data-param="uMin" />
+              </div>
+
+              <div class="cigale-slider" data-dust-control="dale2014" hidden>
+                <div class="cigale-slider-head">
+                  <label for="cigale-alpha-dale">Dale+14 Slope <em>&alpha;</em></label>
+                  <span data-val="alphaDale">2.00</span>
+                </div>
+                <input id="cigale-alpha-dale" type="range" min="0.5" max="4.0" step="0.05" value="2.0" data-param="alphaDale" />
               </div>
 
               <div class="cigale-slider">
@@ -589,6 +603,7 @@ export class CigaleToolkitModal {
 
       if (param === 'dustModel') {
         this.params.dustModel = target.value as CigaleDustModelId;
+        this.syncDustControlVisibility();
       } else if (param === 'agnModel') {
         this.params.agnModel = target.value as CigaleAgnModelId;
       } else {
@@ -631,11 +646,21 @@ export class CigaleToolkitModal {
     setInput('sfr', this.params.sfr);
     setInput('avMag', this.params.avMag);
     setInput('uMin', this.params.uMin);
+    setInput('alphaDale', this.params.alphaDale);
     setInput('fracAgn', this.params.fracAgn);
     setInput('viewingAngle', this.params.viewingAngle);
     setInput('qIr', this.params.qIr);
     setInput('rAgnRadio', this.params.rAgnRadio);
+    this.syncDustControlVisibility();
     this.syncValueReadouts();
+  }
+
+  private syncDustControlVisibility(): void {
+    const isDale = this.params.dustModel === 'dale2014';
+    const dlEl = this.el.querySelector('[data-dust-control="dl2014"]') as HTMLElement | null;
+    const daleEl = this.el.querySelector('[data-dust-control="dale2014"]') as HTMLElement | null;
+    if (dlEl) dlEl.hidden = isDale;
+    if (daleEl) daleEl.hidden = !isDale;
   }
 
   private syncValueReadouts(): void {
@@ -648,6 +673,7 @@ export class CigaleToolkitModal {
     setVal('sfr', this.params.sfr.toFixed(1));
     setVal('avMag', this.params.avMag.toFixed(2));
     setVal('uMin', this.params.uMin.toFixed(1));
+    setVal('alphaDale', this.params.alphaDale.toFixed(2));
     setVal('fracAgn', this.params.fracAgn.toFixed(2));
     setVal('viewingAngle', `${Math.round(this.params.viewingAngle)}°`);
     setVal('qIr', this.params.qIr.toFixed(2));
@@ -665,28 +691,46 @@ export class CigaleToolkitModal {
   }
 
   private async checkEngineStatus(): Promise<void> {
+    this.statusAbort?.abort();
+    const ctrl = new AbortController();
+    this.statusAbort = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/cigale/status`);
+      const resp = await fetch(`${API_BASE}/api/toolkits/cigale/status`, {
+        signal: ctrl.signal,
+      });
+      if (ctrl.signal.aborted || !this.openFlag) return;
       if (!resp.ok) return;
       const status = (await resp.json()) as CigaleEngineStatus;
+      if (ctrl.signal.aborted || !this.openFlag) return;
+      this.engineChecked = true;
       if (status.external_available) {
         const ver = status.external_version ? ` (${status.external_version})` : '';
         this.engineEl.textContent = `Native Rust Engine | Local pcigale detected${ver}`;
       } else {
         this.engineEl.textContent = 'Native Rust Engine | Local pcigale not installed (pcigale.ini export ready)';
       }
-    } catch {
+    } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+      if (!this.openFlag) return;
       this.engineEl.textContent = 'Native Rust Engine';
+    } finally {
+      if (this.statusAbort === ctrl) {
+        this.statusAbort = null;
+      }
     }
   }
 
   private async runModel(): Promise<void> {
+    this.runAbort?.abort();
+    const ctrl = new AbortController();
+    this.runAbort = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Synthesizing panchromatic SED...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/cigale/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           preset: this.params.preset,
           redshift: this.params.redshift,
@@ -710,14 +754,25 @@ export class CigaleToolkitModal {
         throw new Error(`HTTP ${resp.status}`);
       }
       const payload = (await resp.json()) as CigaleResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || ctrl.signal.aborted || !this.openFlag) return;
       this.data = payload;
       this.renderResults();
       this.statusEl.textContent = `${payload.preset_label} (${payload.sed.length} grid points)`;
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (
+        seq !== this.reqSeq ||
+        ctrl.signal.aborted ||
+        !this.openFlag ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Request failed';
       this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.runAbort === ctrl) {
+        this.runAbort = null;
+      }
     }
   }
 
@@ -741,7 +796,7 @@ export class CigaleToolkitModal {
       </div>
       <div class="cigale-kpi">
         <span class="cigale-kpi-label"><em>M</em><sub>dust</sub></span>
-        <span class="cigale-kpi-val">${fmtSci(s.m_dust_msun)} M<sub>☉</sub></span>
+        <span class="cigale-kpi-val">${s.m_dust_msun !== null && Number.isFinite(s.m_dust_msun) ? `${fmtSci(s.m_dust_msun)} M<sub>☉</sub>` : 'N/A (Dale+14)'}</span>
       </div>
       <div class="cigale-kpi">
         <span class="cigale-kpi-label"><em>L</em><sub>1.4 GHz</sub></span>

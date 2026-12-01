@@ -321,40 +321,107 @@ impl LocalVoronoiIndex {
             };
         }
 
-        local_positions.reserve(n);
-        local_hsml.reserve(n);
-        cell_ids.reserve(n);
-
-        for i in 0..n {
-            let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
-            let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
-            let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
-            if lx < data_min[0] {
-                data_min[0] = lx;
+        local_positions = if n >= 16_384 {
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    [
+                        (snapshot.x_kpc[i] as f64 - target_kpc[0]) as f32,
+                        (snapshot.y_kpc[i] as f64 - target_kpc[1]) as f32,
+                        (snapshot.z_kpc[i] as f64 - target_kpc[2]) as f32,
+                    ]
+                })
+                .collect()
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push([
+                    (snapshot.x_kpc[i] as f64 - target_kpc[0]) as f32,
+                    (snapshot.y_kpc[i] as f64 - target_kpc[1]) as f32,
+                    (snapshot.z_kpc[i] as f64 - target_kpc[2]) as f32,
+                ]);
             }
-            if ly < data_min[1] {
-                data_min[1] = ly;
+            v
+        };
+        let (dmin, dmax, mh) = if n >= 16_384 {
+            (0..n)
+                .into_par_iter()
+                .fold(
+                    || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0_f32),
+                    |(mut dmin, mut dmax, mut mh), i| {
+                        let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                        let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                        let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                        if lx < dmin[0] {
+                            dmin[0] = lx;
+                        }
+                        if ly < dmin[1] {
+                            dmin[1] = ly;
+                        }
+                        if lz < dmin[2] {
+                            dmin[2] = lz;
+                        }
+                        if lx > dmax[0] {
+                            dmax[0] = lx;
+                        }
+                        if ly > dmax[1] {
+                            dmax[1] = ly;
+                        }
+                        if lz > dmax[2] {
+                            dmax[2] = lz;
+                        }
+                        let hs = snapshot.hsml_kpc[i];
+                        if hs > mh {
+                            mh = hs;
+                        }
+                        (dmin, dmax, mh)
+                    },
+                )
+                .reduce(
+                    || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0.0_f32),
+                    |a, b| {
+                        (
+                            [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+                            [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+                            a.2.max(b.2),
+                        )
+                    },
+                )
+        } else {
+            for i in 0..n {
+                let lx = snapshot.x_kpc[i] as f64 - target_kpc[0];
+                let ly = snapshot.y_kpc[i] as f64 - target_kpc[1];
+                let lz = snapshot.z_kpc[i] as f64 - target_kpc[2];
+                if lx < data_min[0] {
+                    data_min[0] = lx;
+                }
+                if ly < data_min[1] {
+                    data_min[1] = ly;
+                }
+                if lz < data_min[2] {
+                    data_min[2] = lz;
+                }
+                if lx > data_max[0] {
+                    data_max[0] = lx;
+                }
+                if ly > data_max[1] {
+                    data_max[1] = ly;
+                }
+                if lz > data_max[2] {
+                    data_max[2] = lz;
+                }
+                let hs = snapshot.hsml_kpc[i];
+                if hs > max_hsml {
+                    max_hsml = hs;
+                }
             }
-            if lz < data_min[2] {
-                data_min[2] = lz;
-            }
-            if lx > data_max[0] {
-                data_max[0] = lx;
-            }
-            if ly > data_max[1] {
-                data_max[1] = ly;
-            }
-            if lz > data_max[2] {
-                data_max[2] = lz;
-            }
-            let hs = snapshot.hsml_kpc[i];
-            if hs > max_hsml {
-                max_hsml = hs;
-            }
-            local_positions.push([lx as f32, ly as f32, lz as f32]);
-            local_hsml.push(hs);
-            cell_ids.push(i as u32);
-        }
+            (data_min, data_max, max_hsml)
+        };
+        data_min = dmin;
+        data_max = dmax;
+        max_hsml = mh;
+        local_hsml = snapshot.hsml_kpc.clone();
+        cell_ids = (0..n as u32).collect();
 
         let (aabb_min_local, aabb_max_local) =
             compute_full_snapshot_aabb(snapshot, target_kpc, data_min, data_max);
@@ -676,6 +743,41 @@ pub fn render_voronoi_frame(
     ];
     let inv_out_w = 1.0 / (out_w as f64);
     let inv_out_h = 1.0 / (out_h as f64);
+    // Precompute frame-invariant scaled basis vectors so the per-pixel inner loop avoids
+    // redundant scalar-vector multiplies across every scanline.
+    let slice_half_w = if cam.ortho { ortho_half_w } else { persp_focal_half_w };
+    let slice_half_h = if cam.ortho { ortho_half_h } else { persp_focal_half_h };
+    let slice_right = [
+        right[0] * slice_half_w,
+        right[1] * slice_half_w,
+        right[2] * slice_half_w,
+    ];
+    let slice_up = [
+        true_up[0] * slice_half_h,
+        true_up[1] * slice_half_h,
+        true_up[2] * slice_half_h,
+    ];
+    let ortho_right = [
+        right[0] * ortho_half_w,
+        right[1] * ortho_half_w,
+        right[2] * ortho_half_w,
+    ];
+    let ortho_up = [
+        true_up[0] * ortho_half_h,
+        true_up[1] * ortho_half_h,
+        true_up[2] * ortho_half_h,
+    ];
+    let persp_scale_x = aspect * tan_half;
+    let persp_right = [
+        right[0] * persp_scale_x,
+        right[1] * persp_scale_x,
+        right[2] * persp_scale_x,
+    ];
+    let persp_up = [
+        true_up[0] * tan_half,
+        true_up[1] * tan_half,
+        true_up[2] * tan_half,
+    ];
 
     values
         .par_chunks_mut(out_w)
@@ -687,6 +789,22 @@ pub fn render_voronoi_frame(
             }
 
             let v = 1.0 - ((py as f64 + 0.5) * inv_out_h) * 2.0;
+            // Hoist scanline-invariant origin / direction base vectors out of the px loop
+            let slice_row_base = [
+                target_local[0] + slice_up[0] * v,
+                target_local[1] + slice_up[1] * v,
+                target_local[2] + slice_up[2] * v,
+            ];
+            let ortho_row_base = [
+                ortho_eye_local[0] + ortho_up[0] * v,
+                ortho_eye_local[1] + ortho_up[1] * v,
+                ortho_eye_local[2] + ortho_up[2] * v,
+            ];
+            let persp_row_base = [
+                forward[0] + persp_up[0] * v,
+                forward[1] + persp_up[1] * v,
+                forward[2] + persp_up[2] * v,
+            ];
             let mut row_visited = 0u64;
 
             for (px, pixel_out) in row.iter_mut().enumerate() {
@@ -700,15 +818,10 @@ pub fn render_voronoi_frame(
                 let u = ((px as f64 + 0.5) * inv_out_w) * 2.0 - 1.0;
 
                 if is_slice {
-                    let (hx, hy) = if cam.ortho {
-                        (u * ortho_half_w, v * ortho_half_h)
-                    } else {
-                        (u * persp_focal_half_w, v * persp_focal_half_h)
-                    };
                     let p = [
-                        target_local[0] + right[0] * hx + true_up[0] * hy,
-                        target_local[1] + right[1] * hx + true_up[1] * hy,
-                        target_local[2] + right[2] * hx + true_up[2] * hy,
+                        slice_row_base[0] + slice_right[0] * u,
+                        slice_row_base[1] + slice_right[1] * u,
+                        slice_row_base[2] + slice_right[2] * u,
                     ];
                     if p[0] >= bmin[0]
                         && p[0] <= bmax[0]
@@ -735,20 +848,14 @@ pub fn render_voronoi_frame(
 
                 // Build ray in local frame
                 let (ray_origin, ray_dir) = if cam.ortho {
-                    let ox = ortho_eye_local[0]
-                        + right[0] * (u * ortho_half_w)
-                        + true_up[0] * (v * ortho_half_h);
-                    let oy = ortho_eye_local[1]
-                        + right[1] * (u * ortho_half_w)
-                        + true_up[1] * (v * ortho_half_h);
-                    let oz = ortho_eye_local[2]
-                        + right[2] * (u * ortho_half_w)
-                        + true_up[2] * (v * ortho_half_h);
+                    let ox = ortho_row_base[0] + ortho_right[0] * u;
+                    let oy = ortho_row_base[1] + ortho_right[1] * u;
+                    let oz = ortho_row_base[2] + ortho_right[2] * u;
                     ([ox, oy, oz], forward)
                 } else {
-                    let dx = forward[0] + right[0] * (u * aspect * tan_half) + true_up[0] * (v * tan_half);
-                    let dy = forward[1] + right[1] * (u * aspect * tan_half) + true_up[1] * (v * tan_half);
-                    let dz = forward[2] + right[2] * (u * aspect * tan_half) + true_up[2] * (v * tan_half);
+                    let dx = persp_row_base[0] + persp_right[0] * u;
+                    let dy = persp_row_base[1] + persp_right[1] * u;
+                    let dz = persp_row_base[2] + persp_right[2] * u;
                     let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-15);
                     (eye_local, [dx * inv_len, dy * inv_len, dz * inv_len])
                 };
