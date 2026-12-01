@@ -956,10 +956,34 @@ pub fn solve_lvg_co_sled(
     delta_v_kms: f64,
     t_cmb_k: f64,
 ) -> Vec<CoSledTransition> {
-    let n_h2 = n_h2_cm3.clamp(10.0, 1.0e8);
-    let t_k = temp_k.clamp(t_cmb_k + 0.5, 4000.0);
-    let dv_cms = delta_v_kms.clamp(0.5, 50.0) * 1.0e5;
-    let nco_over_dv = (n_co_col_cm2.clamp(1.0e14, 1.0e21)) / dv_cms;
+    let n_h2 = if n_h2_cm3.is_finite() {
+        n_h2_cm3
+    } else {
+        1.0e3
+    }
+    .clamp(10.0, 1.0e8);
+    let t_cmb = if t_cmb_k.is_finite() {
+        t_cmb_k
+    } else {
+        2.725
+    }
+    .clamp(2.0, 3999.0);
+    let t_lo = (t_cmb + 0.5).min(4000.0);
+    let t_k = if temp_k.is_finite() { temp_k } else { 50.0 }.clamp(t_lo, 4000.0);
+    let dv_cms = if delta_v_kms.is_finite() {
+        delta_v_kms
+    } else {
+        3.0
+    }
+    .clamp(0.5, 50.0)
+        * 1.0e5;
+    let nco_over_dv = (if n_co_col_cm2.is_finite() {
+        n_co_col_cm2
+    } else {
+        1.0e17
+    }
+    .clamp(1.0e14, 1.0e21))
+        / dv_cms;
 
     let mut energies_k = [0.0_f64; CO_N_LEVELS];
     let mut g_stat = [0.0_f64; CO_N_LEVELS];
@@ -976,7 +1000,7 @@ pub fn solve_lvg_co_sled(
         let nu = co_transition_freq_ghz(j_u) * 1.0e9;
         freqs_hz[idx] = nu;
         einstein_a[idx] = co_einstein_a_s_inv(j_u);
-        let x_bg = (H_PLANCK_CGS * nu / (K_BOLTZ_CGS * t_cmb_k.max(2.0))).clamp(1.0e-5, 500.0);
+        let x_bg = (H_PLANCK_CGS * nu / (K_BOLTZ_CGS * t_cmb)).clamp(1.0e-5, 500.0);
         bg_occ[idx] = 1.0 / (x_bg.exp() - 1.0);
     }
 
@@ -1097,13 +1121,13 @@ pub fn solve_lvg_co_sled(
         let t_nu = H_PLANCK_CGS * nu / K_BOLTZ_CGS;
         let ratio = (pops[l] * g_stat[u]) / (pops[u] * g_stat[l]).max(1.0e-30);
         let t_ex = if ratio > 1.000_001 {
-            (t_nu / ratio.ln()).clamp(t_cmb_k, t_k * 1.5)
+            (t_nu / ratio.ln()).clamp(t_cmb, t_k * 1.5)
         } else {
             t_k
         };
 
         let j_ex = radiation_temp_k(nu, t_ex);
-        let j_bg = radiation_temp_k(nu, t_cmb_k);
+        let j_bg = radiation_temp_k(nu, t_cmb);
         let t_r = ((j_ex - j_bg) * (1.0 - (-tau).exp())).max(0.0);
 
         // Integrated intensity I_CO in W m^-2 sr^-1:
@@ -2445,5 +2469,16 @@ mod tests {
                 hardcoded_ratio
             );
         }
+    }
+
+    #[test]
+    fn test_solve_lvg_co_sled_handles_extreme_and_nan_t_cmb() {
+        let sled_high = solve_lvg_co_sled(1.0e4, 50.0, 1.0e17, 3.0, 5000.0);
+        assert_eq!(sled_high.len(), CO_N_TRANSITIONS);
+        assert!(sled_high.iter().all(|t| t.t_ex_k.is_finite() && t.intensity_w_m2_sr.is_finite()));
+
+        let sled_nan = solve_lvg_co_sled(f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(sled_nan.len(), CO_N_TRANSITIONS);
+        assert!(sled_nan.iter().all(|t| t.t_ex_k.is_finite() && t.intensity_w_m2_sr.is_finite()));
     }
 }

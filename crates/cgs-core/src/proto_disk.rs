@@ -568,12 +568,29 @@ pub fn kanagawa16_gap_width_au(
     h_over_r: f64,
     alpha_visc: f64,
 ) -> f64 {
-    let q = m_p_over_m_star.max(0.0);
-    let h = h_over_r.max(1e-3);
-    let a = alpha_visc.max(1e-6);
+    let q = if m_p_over_m_star.is_finite() {
+        m_p_over_m_star.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if h_over_r.is_finite() {
+        h_over_r.max(1e-3)
+    } else {
+        0.05
+    };
+    let a = if alpha_visc.is_finite() {
+        alpha_visc.max(1e-6)
+    } else {
+        1e-3
+    };
     let k_prime = q * q * h.powi(-3) / a;
-    let frac = (0.41 * k_prime.powf(0.25)).clamp(1.6 * h, 0.42);
-    r_p_au * frac
+    let lo = (1.6 * h).min(0.42);
+    let frac = (0.41 * k_prime.powf(0.25)).clamp(lo, 0.42);
+    if r_p_au.is_finite() {
+        r_p_au.max(0.0) * frac
+    } else {
+        0.0
+    }
 }
 
 /// Epstein-regime midplane Stokes number $\mathrm{St}(a, r) = \frac{\pi \rho_s a}{2 \Sigma_g(r)}$.
@@ -2111,5 +2128,28 @@ mod tests {
                 "Target PA={target_pa:.1} deg rendered at {measured_pa:.2} deg (error {err:.2} deg)"
             );
         }
+    }
+
+    #[test]
+    fn test_kanagawa16_gap_width_handles_flared_disk_without_clamp_panic() {
+        // h/r > 0.2625 yields 1.6 * h > 0.42; must not panic in clamp()
+        let w = kanagawa16_gap_width_au(150.0, 1e-3, 0.35, 1e-3);
+        assert!(w.is_finite() && w > 0.0 && w <= 150.0 * 0.42 + 1e-9);
+
+        let w_nan = kanagawa16_gap_width_au(100.0, f64::NAN, f64::NAN, f64::NAN);
+        assert!(w_nan.is_finite() && w_nan >= 0.0);
+
+        // Reachable from synthesize_proto_disk with valid flared-disk parameters
+        let req = ProtoDiskRequest {
+            m_star_msun: Some(0.2),
+            l_star_lsun: Some(5.0),
+            temp_q: Some(0.40),
+            primary_planet_au: Some(150.0),
+            grid_size: 48,
+            n_radial: 64,
+            ..Default::default()
+        };
+        let res = synthesize_proto_disk(&req);
+        assert!(res.radial_profile.iter().all(|p| p.t_mid_k.is_finite()));
     }
 }
