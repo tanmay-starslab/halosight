@@ -1170,7 +1170,7 @@ export class ReboundToolkitModal {
     ctx.fillText(`Orbital Plane (x-y, ${resp.length_unit})`, 14, 20);
     ctx.fillStyle = theme.textMuted;
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`Span +/-${maxR.toFixed(1)} ${resp.length_unit}`, w - 135, 20);
+    ctx.fillText(`Span \u00b1${maxR.toFixed(1)} ${resp.length_unit}`, w - 135, 20);
   }
 
   private drawElementsPlot(resp: ReboundToolkitResponse): void {
@@ -1279,12 +1279,12 @@ export class ReboundToolkitModal {
 
     ctx.fillStyle = theme.text;
     ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillText('Symplectic Conservation (log10 |dE/E0|, |dL/L0|)', padL, 20);
+    ctx.fillText('Symplectic Conservation (log\u2081\u2080 |\u0394E/E\u2080|, |\u0394L/L\u2080|)', padL, 20);
     ctx.fillStyle = theme.energy;
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText('Energy |dE/E0|', padL, h - 10);
+    ctx.fillText('Energy |\u0394E/E\u2080|', padL, h - 10);
     ctx.fillStyle = theme.angmom;
-    ctx.fillText('AngMom |dL/L0|', padL + 115, h - 10);
+    ctx.fillText('AngMom |\u0394L/L\u2080|', padL + 115, h - 10);
     ctx.fillStyle = theme.textMuted;
     ctx.fillText('-1', 28, padT + 10);
     ctx.fillText('-16', 22, padT + ph);

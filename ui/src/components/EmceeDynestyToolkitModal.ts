@@ -11,6 +11,47 @@ export type EmceeDynestyPresetId =
 
 export type EmceeDynestyTabId = 'corner' | 'fit' | 'diagnostics' | 'export';
 
+const EMCEE_AXIS_LABEL_MAP: Record<string, string> = {
+  'log10 Wavelength (um)': 'log\u2081\u2080 \u03bb (\u03bcm)',
+  'log10 nu F_nu (arb)': 'log\u2081\u2080 \u03bdF_\u03bd (arb)',
+  'Absolute Magnitude M_r (mag)': 'Absolute Magnitude M\u1d63 (mag)',
+  'Radial Velocity (m/s)': 'Radial Velocity (m s\u207b\u00b9)',
+  'Circular Velocity (km/s)': 'Circular Velocity (km s\u207b\u00b9)',
+};
+
+const EMCEE_SYMBOL_MAP: Record<string, string> = {
+  phi0: '\u03c6\u2080',
+  'log M200': 'log\u2081\u2080 M\u2082\u2080\u2080',
+  c200: 'c\u2082\u2080\u2080',
+  v_disk: 'v(disk)',
+  'log phi*': 'log\u2081\u2080 \u03c6*',
+  alpha: '\u03b1',
+  alpha_PL: '\u03b1(PL)',
+  T_dust: 'T(dust)',
+  'log A_dust': 'log\u2081\u2080 A(dust)',
+};
+
+export function formatEmceeCanvasLabel(raw: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (EMCEE_AXIS_LABEL_MAP[trimmed]) return EMCEE_AXIS_LABEL_MAP[trimmed];
+  return trimmed
+    .replace(/\blog10\b/g, 'log\u2081\u2080')
+    .replace(/\bMpc\^-3\b/g, 'Mpc\u207b\u00b3')
+    .replace(/\bmag\^-1\b/g, 'mag\u207b\u00b9')
+    .replace(/\(um\)/g, '(\u03bcm)')
+    .replace(/\bPhi\b/g, '\u03a6')
+    .replace(/\bnu F_nu\b/g, '\u03bdF_\u03bd');
+}
+
+export function formatEmceeSymbol(raw: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (EMCEE_SYMBOL_MAP[trimmed]) return EMCEE_SYMBOL_MAP[trimmed];
+  return trimmed
+    .replace(/\bphi0\b/g, '\u03c6\u2080')
+    .replace(/\balpha\b/g, '\u03b1')
+    .replace(/\bphi\b/g, '\u03c6');
+}
+
 interface DataPoint {
   x: number;
   y_obs: number;
@@ -483,7 +524,7 @@ export class EmceeDynestyToolkitModal {
               <strong class="kpi-value" data-kpi="logZ">--</strong>
             </div>
             <div class="kpi-card">
-              <span class="kpi-label">Bayes Factor Delta ln(Z)</span>
+              <span class="kpi-label">Bayes Factor &Delta; ln(Z)</span>
               <strong class="kpi-value" data-kpi="deltaLogZ">--</strong>
             </div>
             <div class="kpi-card">
@@ -491,7 +532,7 @@ export class EmceeDynestyToolkitModal {
               <strong class="kpi-value" data-kpi="rHat">--</strong>
             </div>
             <div class="kpi-card">
-              <span class="kpi-label">Mean tau_int</span>
+              <span class="kpi-label">Mean &tau;<sub>int</sub></span>
               <strong class="kpi-value" data-kpi="tauInt">--</strong>
             </div>
             <div class="kpi-card">
@@ -499,7 +540,7 @@ export class EmceeDynestyToolkitModal {
               <strong class="kpi-value" data-kpi="acceptance">--</strong>
             </div>
             <div class="kpi-card">
-              <span class="kpi-label">Reduced chi2</span>
+              <span class="kpi-label">Reduced &chi;<sup>2</sup></span>
               <strong class="kpi-value" data-kpi="chi2">--</strong>
             </div>
           </div>
@@ -806,7 +847,7 @@ export class EmceeDynestyToolkitModal {
       if (el) el.textContent = text;
     };
 
-    setKpi('logZ', `${fmtFinite(s.nested_log_z, 2)} +/- ${fmtFinite(s.nested_log_z_err, 2)}`);
+    setKpi('logZ', `${fmtFinite(s.nested_log_z, 2)} \u00b1 ${fmtFinite(s.nested_log_z_err, 2)}`);
     setKpi('deltaLogZ', `${fmtSigned(s.delta_log_z, 2)}`);
     setKpi('rHat', fmtFinite(s.mcmc_max_r_hat, 3));
     setKpi('tauInt', fmtFinite(s.mcmc_mean_tau_int, 1));
@@ -819,7 +860,7 @@ export class EmceeDynestyToolkitModal {
         .map(
           (p) => `
           <tr>
-            <td>${escapeHtml(p.symbol)}${p.unit ? ` (${escapeHtml(p.unit)})` : ''}</td>
+            <td>${escapeHtml(formatEmceeSymbol(p.symbol))}${p.unit ? ` (${escapeHtml(p.unit)})` : ''}</td>
             <td>${fmtFinite(p.truth, 3)}</td>
             <td>${fmtFinite(p.mcmc_median, 3)} (+${fmtFinite(p.mcmc_err_plus, 3)} / -${fmtFinite(p.mcmc_err_minus, 3)})</td>
             <td>${fmtFinite(p.nested_median, 3)} (+${fmtFinite(p.nested_err_plus, 3)} / -${fmtFinite(p.nested_err_minus, 3)})</td>
@@ -838,7 +879,7 @@ export class EmceeDynestyToolkitModal {
               <th>emcee Median</th>
               <th>dynesty Median</th>
               <th>R-hat</th>
-              <th>tau_int</th>
+              <th>&tau;<sub>int</sub></th>
               <th>ESS</th>
             </tr>
           </thead>
@@ -849,7 +890,7 @@ export class EmceeDynestyToolkitModal {
 
     const banner = this.dialog.querySelector<HTMLElement>('[data-role="evidence-banner"]');
     if (banner) {
-      banner.textContent = `Model comparison vs ${resp.null_model_label}: Delta ln(Z) = ${fmtSigned(s.delta_log_z, 2)} (${s.bayes_factor_interpretation}), Delta BIC = ${fmtSigned(s.delta_bic, 1)}, H = ${fmtFinite(s.nested_information_h, 2)} nats`;
+      banner.textContent = `Model comparison vs ${resp.null_model_label}: \u0394 ln(Z) = ${fmtSigned(s.delta_log_z, 2)} (${s.bayes_factor_interpretation}), \u0394 BIC = ${fmtSigned(s.delta_bic, 1)}, H = ${fmtFinite(s.nested_information_h, 2)} nats`;
     }
 
     const scriptPreview = this.dialog.querySelector<HTMLElement>('[data-role="script-preview"]');
@@ -952,7 +993,7 @@ export class EmceeDynestyToolkitModal {
 
           ctx.fillStyle = '#e2e8f0';
           ctx.font = '11px monospace';
-          ctx.fillText(`${p.symbol} = ${fmtFinite(p.mcmc_median, 2)}`, x0 + 6, y0 + 14);
+          ctx.fillText(`${formatEmceeSymbol(p.symbol)} = ${fmtFinite(p.mcmc_median, 2)}`, x0 + 6, y0 + 14);
         } else {
           const pair = resp.corner_pairs.find((c) => c.param_x === col && c.param_y === row);
           if (pair && pair.grid_size > 0) {
@@ -984,12 +1025,12 @@ export class EmceeDynestyToolkitModal {
         if (row === n - 1) {
           ctx.fillStyle = '#94a3b8';
           ctx.font = '11px sans-serif';
-          ctx.fillText(resp.parameters[col].symbol, x0 + 4, h - 10);
+          ctx.fillText(formatEmceeSymbol(resp.parameters[col].symbol), x0 + 4, h - 10);
         }
         if (col === 0 && row > 0) {
           ctx.fillStyle = '#94a3b8';
           ctx.font = '11px sans-serif';
-          ctx.fillText(resp.parameters[row].symbol, 6, y0 + cellH * 0.5);
+          ctx.fillText(formatEmceeSymbol(resp.parameters[row].symbol), 6, y0 + cellH * 0.5);
         }
       }
     }
@@ -1131,8 +1172,8 @@ export class EmceeDynestyToolkitModal {
 
     ctx.fillStyle = '#cbd5e1';
     ctx.font = '12px sans-serif';
-    ctx.fillText(resp.x_label, padL + pw * 0.42, h - 12);
-    ctx.fillText(resp.y_label, padL + 8, padT + 14);
+    ctx.fillText(formatEmceeCanvasLabel(resp.x_label), padL + pw * 0.42, h - 12);
+    ctx.fillText(formatEmceeCanvasLabel(resp.y_label), padL + 8, padT + 14);
   }
 
   private drawDiagnostics(resp: EmceeDynestyResponse): void {
