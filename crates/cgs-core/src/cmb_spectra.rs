@@ -650,8 +650,11 @@ pub fn compute_acoustic_geometry(params: &CmbCosmoParams) -> CmbAcousticGeometry
         * mnu_growth_factor;
     let s8_param = sigma8 * (omega_m / 0.30).sqrt();
 
-    // Instantaneous reionization midpoint redshift z_reio from tau_e (Planck18 Table 2)
-    let tau_coeff = 0.0691 * (omega_b * h) / (omega_m).max(0.05).sqrt();
+    // Instantaneous reionization midpoint redshift z_reio from tau_e (Planck18 Table 2).
+    // Include the primordial helium electron-per-baryon factor (1 - 3/4 Y_p) for H II + He II
+    // with Y_p = 0.2454 (matching reionization.rs), where 3 c sigma_T H_100 / (8 pi G m_p) = 0.069108.
+    const Y_P: f64 = 0.2454;
+    let tau_coeff = 0.069108 * (1.0 - 0.75 * Y_P) * (omega_b * h) / (omega_m).max(0.05).sqrt();
     let z_reio = ((1.5 * p.tau_reio / tau_coeff.max(1e-4) + 1.0).powf(2.0 / 3.0) - 1.0)
         .clamp(2.5, 18.0);
 
@@ -1868,6 +1871,16 @@ mod tests {
         assert!(
             ratio > 7.5 && ratio < 10.5,
             "EE reionization bump should scale as tau^2 (~9x for 3x tau), got ratio={ratio}"
+        );
+    }
+
+    #[test]
+    fn test_planck18_fiducial_z_reio_includes_helium_factor() {
+        let res = analyze_cmb_spectra(&CmbSpectraRequest::default());
+        assert!(
+            (res.geometry.z_reio - 7.67).abs() < 0.2,
+            "Planck 2018 fiducial z_reio must be within 0.2 of 7.67, got {}",
+            res.geometry.z_reio
         );
     }
 
