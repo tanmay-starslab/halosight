@@ -1155,6 +1155,15 @@ impl SplitMix64 {
     }
 }
 
+/// Derive independent deterministic `SplitMix64` RNG streams for each MCMC walker
+/// using a master `SplitMix64` seeder so adjacent walkers never share shifted state streams.
+fn derive_walker_rngs(seed: u64, n_walkers: usize) -> Vec<SplitMix64> {
+    let mut seeder = SplitMix64::new(seed ^ 0xD1B5_4A32_D192_ED03);
+    (0..n_walkers)
+        .map(|_| SplitMix64::new(seeder.next_u64()))
+        .collect()
+}
+
 // ============================================================================
 // Resolved Photometry & Log-Posterior
 // ============================================================================
@@ -1863,14 +1872,7 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
     let half = n_walkers / 2;
     let mut n_accept = 0usize;
     let mut n_total = 0usize;
-    let mut walker_rngs: Vec<SplitMix64> = (0..n_walkers)
-        .map(|w| {
-            SplitMix64::new(
-                req.seed
-                    .wrapping_add((w as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-            )
-        })
-        .collect();
+    let mut walker_rngs = derive_walker_rngs(req.seed, n_walkers);
 
     // Per-walker post-burn-in chains for each tracked parameter
     let mut ch_log_mstar = vec![Vec::with_capacity(keep_steps); n_walkers];
@@ -2658,6 +2660,31 @@ mod tests {
         for (pa, pb) in res_a.posteriors.iter().zip(res_b.posteriors.iter()) {
             assert_eq!(pa.p50, pb.p50);
             assert_eq!(pa.map_value, pb.map_value);
+        }
+    }
+
+    #[test]
+    fn test_sed_mcmc_walker_rngs_are_independent_and_deterministic() {
+        for &seed in &[0u64, 42, 4242, u64::MAX] {
+            let mut rngs_a = derive_walker_rngs(seed, 64);
+            let rngs_b = derive_walker_rngs(seed, 64);
+
+            // Determinism: identical seeds yield identical initial states
+            for (ra, rb) in rngs_a.iter().zip(rngs_b.iter()) {
+                assert_eq!(ra.state, rb.state);
+            }
+
+            // Independence: collect 32 draws per walker and ensure no shifted/overlapping streams
+            let mut seen = std::collections::HashSet::with_capacity(64 * 32);
+            for (w, rng) in rngs_a.iter_mut().enumerate() {
+                for step in 0..32 {
+                    let val = rng.next_u64();
+                    assert!(
+                        seen.insert(val),
+                        "PRNG stream collision detected at seed={seed}, walker={w}, step={step}"
+                    );
+                }
+            }
         }
     }
 }
