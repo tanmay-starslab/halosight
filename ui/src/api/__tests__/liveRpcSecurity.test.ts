@@ -69,6 +69,11 @@ describe('live_token and OAuth code URL scrubbing', () => {
     assert.equal(cleaned.searchParams.get('mode'), 'research');
     assert.equal(cleaned.searchParams.get('foo'), 'bar');
     assert.equal(cleaned.hash, '#scale=CGM');
+
+    // Subsequent reconnect calls in the same window retain the scrubbed token in memory
+    const reconnectWsUrl = resolveLiveWsUrl();
+    assert.equal(reconnectWsUrl, 'wss://halosight.local/ws/live?token=secret-token-123');
+    assert.equal(replacedUrls.length, 1);
   });
 
   it('store.getShareableUrl strips live_token and code query parameters', () => {

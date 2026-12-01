@@ -332,9 +332,11 @@ describe('createLazyModal + ModalManager', () => {
     assert.equal(errors[1].id, 'asyncFailLab');
     assert.match(String(errors[1].err), /async open boom: cached-call/);
 
-    // Third call: succeeds once open() resolves
+    // Third call: succeeds once open() resolves and marks cached modal open synchronously
     shouldReject = false;
-    const okResult = await modal.open('recovered');
+    const okPromise = modal.open('recovered');
+    assert.equal(modal.isOpen(), true);
+    const okResult = await okPromise;
     assert.ok(okResult !== null);
     assert.equal(errors.length, 2);
   });

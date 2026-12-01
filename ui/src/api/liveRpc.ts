@@ -71,6 +71,7 @@ export class LiveRpcError extends Error {
 type StateUpdateListener = (change: string, state: LiveSessionState) => void;
 
 const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
+const scrubbedLiveTokens = new WeakMap<object, string>();
 
 export function resolveLiveWsUrl(explicitToken?: string): string {
   if (typeof window === 'undefined') {
@@ -86,6 +87,7 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
       const q = new URLSearchParams(window.location.search).get('live_token');
       if (q && q.trim()) {
         token = q.trim();
+        scrubbedLiveTokens.set(window, token);
         try {
           const cleanedUrl = new URL(window.location.href);
           cleanedUrl.searchParams.delete('live_token');
@@ -101,6 +103,9 @@ export function resolveLiveWsUrl(explicitToken?: string): string {
     } catch {
       // ignore
     }
+  }
+  if (!token) {
+    token = scrubbedLiveTokens.get(window) ?? '';
   }
   if (!token) {
     try {

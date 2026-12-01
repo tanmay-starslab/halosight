@@ -133,13 +133,17 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
       if (instance) {
         const cached = instance;
         pendingOpen = false;
-        resolvedPromise = Promise.resolve()
-          .then(() => invoke(cached))
-          .then(() => cached)
-          .catch((err) => {
-            opts.onError?.(err, id);
-            return null;
-          });
+        try {
+          resolvedPromise = Promise.resolve(invoke(cached))
+            .then(() => cached)
+            .catch((err) => {
+              opts.onError?.(err, id);
+              return null;
+            });
+        } catch (err) {
+          opts.onError?.(err, id);
+          resolvedPromise = Promise.resolve(null);
+        }
         return;
       }
 
