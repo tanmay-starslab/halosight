@@ -4491,6 +4491,15 @@ function bootstrap(): void {
       void agentDashboardModal.open();
     },
     onToggleLocalTerminal: () => toggleTerminalDrawer(),
+    onStartMissionBeginnerHalo: () => {
+      activateWorkspace('cgm');
+      store.setUiMode('explorer');
+      showToast("Beginner Mission", "Orbit the 3D galaxy halo and inspect sightlines");
+    },
+    onStartMissionFitsGalaxy: () => {
+      activateWorkspace('fits');
+      showToast('2D FITS Workspace', 'Inspect WCS coordinates, zscale stretch, and aperture photometry');
+    },
   });
   Object.assign(labsHubActions, labsHubModal.getActions());
 

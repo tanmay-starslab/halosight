@@ -724,6 +724,23 @@ export class TimeSeriesStudioModal {
   private frameRequestSeq = 0;
   private playTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (!this.openState) return;
+    const tag = (document.activeElement?.tagName ?? '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      this.togglePlayback();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      this.stopPlayback();
+      this.setTFloat(this.tFloat - (this.smoothSubframes ? 0.25 : 1.0));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      this.stopPlayback();
+      this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
+    }
+  };
   private offscreenCanvas: HTMLCanvasElement;
   private offscreenCtx: CanvasRenderingContext2D;
 
@@ -787,6 +804,14 @@ export class TimeSeriesStudioModal {
       uisfx.play('popover-close');
     }
     this.options.onClose?.();
+  }
+
+  destroy(): void {
+    this.stopPlayback();
+    window.removeEventListener('keydown', this.onWindowKeyDown);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.el.remove();
   }
 
   private renderShell(): void {
@@ -1132,23 +1157,7 @@ export class TimeSeriesStudioModal {
     });
 
     // Spacebar play/pause when modal is open
-    window.addEventListener('keydown', (e) => {
-      if (!this.openState) return;
-      const tag = (document.activeElement?.tagName ?? '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-      if (e.code === 'Space') {
-        e.preventDefault();
-        this.togglePlayback();
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        this.stopPlayback();
-        this.setTFloat(this.tFloat - (this.smoothSubframes ? 0.25 : 1.0));
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        this.stopPlayback();
-        this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
-      }
-    });
+    window.addEventListener('keydown', this.onWindowKeyDown);
 
     const stage = this.el.querySelector('.ts-stage');
     if (stage && typeof ResizeObserver !== 'undefined') {

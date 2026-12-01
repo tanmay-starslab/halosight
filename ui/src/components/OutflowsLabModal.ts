@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 export type OutflowSourceId =
@@ -2341,7 +2342,7 @@ export class OutflowsLabModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     this.budgetReadoutEl.innerHTML = formatMathHtml(
-      `$\\log M_\\star$=${Math.log10(loading.m_star_msun).toFixed(2)} | $\\eta_M$(10 kpc)=${loading.ref_eta_m.toFixed(2)}`,
+      `$\\log M_\\star$=${safeLog10Fixed(loading.m_star_msun, 2)} | $\\eta_M$(10 kpc)=${safeFixed(loading.ref_eta_m, 2)}`,
     );
 
     drawMathText(ctx, 'log_10(M_{★} / M_{⊙})', padL + pw / 2, h - 6, {
