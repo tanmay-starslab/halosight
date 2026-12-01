@@ -25,6 +25,7 @@ pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
 pub mod galpy_toolkit_api;
+pub mod gizmo_fire_toolkit_api;
 pub mod grb_afterglow_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
@@ -1166,6 +1167,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/galpy-gala/run",
             post(galpy_toolkit_api::galpy_run_handler),
+        )
+        // GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (Hopkins 2015, Wetzel+23)
+        .route(
+            "/api/toolkits/gizmo-fire/status",
+            get(gizmo_fire_toolkit_api::gizmo_fire_status_handler),
+        )
+        .route(
+            "/api/toolkits/gizmo-fire/run",
+            post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

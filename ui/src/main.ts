@@ -994,6 +994,7 @@ function bootstrap(): void {
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
+  let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1552,6 +1553,12 @@ function bootstrap(): void {
     'phoebeToolkit',
     () => import('./components/PhoebeToolkitModal'),
     (m) => new m.PhoebeToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const gizmoFireToolkitModal = createLazyModal(
+    'gizmoFireToolkit',
+    () => import('./components/GizmoFireToolkitModal'),
+    (m) => new m.GizmoFireToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2645,6 +2652,10 @@ function bootstrap(): void {
       case 'phoebe':
       case 'phoebe-toolkit':
         openPhoebeToolkit({ presetId: presetId ?? null });
+        return true;
+      case 'gizmo-fire':
+      case 'gizmo-fire-toolkit':
+        openGizmoFireToolkit({ presetId: presetId ?? null });
         return true;
       case 'lensing':
       case 'lensing-phase-space':
@@ -3877,6 +3888,10 @@ function bootstrap(): void {
     void phoebeToolkitModal.open(opts);
   };
 
+  openGizmoFireToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void gizmoFireToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4878,6 +4893,7 @@ function bootstrap(): void {
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
+    onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),

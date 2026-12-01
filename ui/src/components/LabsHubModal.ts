@@ -74,6 +74,7 @@ export type LabHubActionKey =
   | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
   | 'onOpenPhoebeToolkit'
+  | 'onOpenGizmoFireToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -489,6 +490,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['phoebe', 'eclipsing', 'binary', 'roche', 'light curve', 'rv', 'algol', 'w uma'],
+  },
+  {
+    id: 'gizmo-fire-toolkit',
+    actionKey: 'onOpenGizmoFireToolkit',
+    title: 'GIZMO / FIRE-2 Outflow Studio',
+    description: 'Dual-engine bursty SFH, feedback loading, multiphase CGM outflows, and KS depletion.',
+    category: 'galaxy-ism',
+    icon: 'morph-web',
+    keywords: ['gizmo', 'fire', 'fire-2', 'outflow', 'feedback', 'sfh', 'cgm', 'wetzel', 'hopkins'],
   },
   {
     id: 'sed-fitter',
