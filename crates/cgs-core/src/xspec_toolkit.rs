@@ -1,0 +1,1645 @@
+//! XSPEC / Sherpa X-Ray Spectral Fitting Studio (Arnaud 1996, Freeman+01, Cash 1979).
+//!
+//! Provides a pure-Rust composable X-ray spectral forward model and fast parameter fitter across
+//! `0.3–10.0 keV`:
+//!
+//! ```text
+//! M(E) = phabs(N_H) * [ apec(kT, Z, norm_apec) + powerlaw(Gamma, norm_pl) + diskbb(T_in, norm_disk) ]
+//! ```
+//!
+//! Features:
+//! - Morrison & McCammon (1983) photoelectric absorption cross sections (`phabs`).
+//! - Collisionally-ionized optically thin thermal plasma (`apec`: bremsstrahlung continuum +
+//!   temperature- and metallicity-dependent K/L-shell emission complexes).
+//! - Non-thermal power-law continuum (`powerlaw`).
+//! - Multi-color disk blackbody (`diskbb`, Mitsuda et al. 1984).
+//! - Instrument response matrices (ARF + RMF convolution) for Chandra ACIS-S, XMM-Newton EPIC-pn,
+//!   and XRISM Resolve microcalorimeter.
+//! - Cash (1979) C-statistic and $\chi^2$ residual evaluation.
+//! - Unabsorbed and absorbed energy fluxes in `0.5–2.0 keV` and `2.0–10.0 keV` bands.
+//! - Fast Nelder-Mead simplex parameter fitter.
+//! - Canonical `xspec_fit.xcm` and `run_sherpa.py` script exporters + ADS BibTeX
+//!   (`Arnaud1996ASPC..101...17A`, `Freeman2001SPIE.4477...76F`, `Cash1979ApJ...228..939C`).
+
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+/// Conversion factor from keV to erg (`1 keV = 1.602176634e-9 erg`).
+pub const KEV_TO_ERG: f64 = 1.602_176_634e-9;
+
+/// Minimum energy of the canonical X-ray spectral grid (keV).
+pub const ENERGY_MIN_KEV: f64 = 0.3;
+/// Maximum energy of the canonical X-ray spectral grid (keV).
+pub const ENERGY_MAX_KEV: f64 = 10.0;
+
+/// Maximum allowed energy bins in a single request.
+pub const MAX_NUM_BINS: usize = 300;
+/// Minimum allowed energy bins in a single request.
+pub const MIN_NUM_BINS: usize = 40;
+
+#[inline]
+fn finite_clamp(val: f64, default: f64, lo: f64, hi: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        default.clamp(lo, hi)
+    }
+}
+
+/// Dual-Engine local external-tool availability report for XSPEC / Sherpa.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XspecBridgeStatus {
+    pub native_engine: String,
+    pub native_available: bool,
+    pub xspec_available: bool,
+    pub xspec_path: Option<String>,
+    pub sherpa_available: bool,
+    pub sherpa_version: Option<String>,
+    pub active_mode: String,
+    pub export_formats: Vec<String>,
+}
+
+fn find_executable_on_path(binary: &str) -> Option<String> {
+    if let Ok(headas) = std::env::var("HEADAS") {
+        let candidate = std::path::Path::new(&headas).join("bin").join(binary);
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+fn detect_python_sherpa() -> (bool, Option<String>) {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import importlib.metadata, importlib.util; spec = importlib.util.find_spec('sherpa'); print(importlib.metadata.version('sherpa') if spec else '')",
+        ])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if ver.is_empty() {
+                (false, None)
+            } else {
+                (true, Some(ver))
+            }
+        }
+        _ => (false, None),
+    }
+}
+
+/// Detect local HEASoft `xspec` and CIAO/Python `sherpa` installations without shell interpolation.
+pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
+    let xspec_path = find_executable_on_path("xspec");
+    let xspec_available = xspec_path.is_some();
+    let (sherpa_available, sherpa_version) = detect_python_sherpa();
+    let active_mode = if xspec_available {
+        "dual_engine_xspec".to_string()
+    } else if sherpa_available {
+        "dual_engine_sherpa".to_string()
+    } else {
+        "native_rust".to_string()
+    };
+
+    XspecBridgeStatus {
+        native_engine: "cgs-core::xspec_toolkit".to_string(),
+        native_available: true,
+        xspec_available,
+        xspec_path,
+        sherpa_available,
+        sherpa_version,
+        active_mode,
+        export_formats: vec![
+            "xspec_fit.xcm".to_string(),
+            "run_sherpa.py".to_string(),
+            "xspec_sherpa_refs.bib".to_string(),
+        ],
+    }
+}
+
+/// Supported X-ray observatory response matrices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum XrayInstrument {
+    /// Chandra ACIS-S CCD imaging spectrometer (~120–150 eV FWHM, ~650 cm^2 peak).
+    #[default]
+    ChandraAcis,
+    /// XMM-Newton EPIC-pn CCD spectrometer (~130 eV FWHM, ~1400 cm^2 peak).
+    XmmEpic,
+    /// XRISM Resolve microcalorimeter (5 eV FWHM, ~250 cm^2 peak).
+    XrismResolve,
+}
+
+impl XrayInstrument {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chandra_acis" | "chandra" | "acis" | "acis-s" => Some(Self::ChandraAcis),
+            "xmm_epic" | "xmm" | "epic" | "epic-pn" => Some(Self::XmmEpic),
+            "xrism_resolve" | "xrism" | "resolve" => Some(Self::XrismResolve),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ChandraAcis => "chandra_acis",
+            Self::XmmEpic => "xmm_epic",
+            Self::XrismResolve => "xrism_resolve",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ChandraAcis => "Chandra ACIS-S",
+            Self::XmmEpic => "XMM-Newton EPIC-pn",
+            Self::XrismResolve => "XRISM Resolve",
+        }
+    }
+
+    pub fn rmf_filename(self) -> &'static str {
+        match self {
+            Self::ChandraAcis => "acis_s3.rmf",
+            Self::XmmEpic => "epn_ff20_sdY9.rmf",
+            Self::XrismResolve => "rsl_resolve_5ev.rmf",
+        }
+    }
+
+    pub fn arf_filename(self) -> &'static str {
+        match self {
+            Self::ChandraAcis => "acis_s3.arf",
+            Self::XmmEpic => "epn_ff20_sdY9.arf",
+            Self::XrismResolve => "rsl_resolve_open.arf",
+        }
+    }
+}
+
+/// Fit statistic choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FitStatistic {
+    /// Cash (1979) Poisson likelihood C-statistic.
+    #[default]
+    Cstat,
+    /// Standard Pearson / Gaussian chi-squared statistic.
+    Chi2,
+}
+
+impl FitStatistic {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cstat" | "cash" | "c-stat" | "c_stat" => Some(Self::Cstat),
+            "chi2" | "chi" | "chisq" | "chi-squared" => Some(Self::Chi2),
+            _ => None,
+        }
+    }
+
+    pub fn xspec_name(self) -> &'static str {
+        match self {
+            Self::Cstat => "cstat",
+            Self::Chi2 => "chi",
+        }
+    }
+
+    pub fn sherpa_name(self) -> &'static str {
+        match self {
+            Self::Cstat => "cstat",
+            Self::Chi2 => "chi2gehrels",
+        }
+    }
+}
+
+/// Curated astrophysical source presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum XspecPreset {
+    /// Seyfert 1 AGN: weakly absorbed power-law + warm thermal soft excess.
+    #[default]
+    SeyfertAgn,
+    /// Perseus-like galaxy cluster ICM: hot collisionally-ionized APEC plasma.
+    GalaxyCluster,
+    /// Black hole X-ray binary in high/soft state: multi-color diskbb + steep power-law.
+    BhXrbSoft,
+    /// Heavily obscured Seyfert 2 AGN: high N_H photoelectric cutoff + scattered soft emission.
+    ObscuredAgn,
+}
+
+impl XspecPreset {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "seyfert_agn" | "seyfert" | "agn" => Some(Self::SeyfertAgn),
+            "galaxy_cluster" | "cluster" | "icm" | "perseus" => Some(Self::GalaxyCluster),
+            "bh_xrb_soft" | "xrb" | "disk" | "bhxrb" => Some(Self::BhXrbSoft),
+            "obscured_agn" | "seyfert2" | "obscured" => Some(Self::ObscuredAgn),
+            _ => None,
+        }
+    }
+
+    pub fn default_params(self) -> XspecModelParams {
+        match self {
+            Self::SeyfertAgn => XspecModelParams {
+                nh_1e22: 0.08,
+                apec_kt_kev: 0.85,
+                apec_z_solar: 0.6,
+                apec_norm: 0.004,
+                pl_gamma: 1.85,
+                pl_norm: 0.012,
+                diskbb_tin_kev: 0.25,
+                diskbb_norm: 0.0,
+            },
+            Self::GalaxyCluster => XspecModelParams {
+                nh_1e22: 0.14,
+                apec_kt_kev: 5.5,
+                apec_z_solar: 0.55,
+                apec_norm: 0.045,
+                pl_gamma: 1.8,
+                pl_norm: 0.0,
+                diskbb_tin_kev: 0.5,
+                diskbb_norm: 0.0,
+            },
+            Self::BhXrbSoft => XspecModelParams {
+                nh_1e22: 0.55,
+                apec_kt_kev: 1.0,
+                apec_z_solar: 1.0,
+                apec_norm: 0.0,
+                pl_gamma: 2.35,
+                pl_norm: 0.015,
+                diskbb_tin_kev: 1.15,
+                diskbb_norm: 0.08,
+            },
+            Self::ObscuredAgn => XspecModelParams {
+                nh_1e22: 3.2,
+                apec_kt_kev: 1.2,
+                apec_z_solar: 0.8,
+                apec_norm: 0.008,
+                pl_gamma: 1.72,
+                pl_norm: 0.025,
+                diskbb_tin_kev: 0.3,
+                diskbb_norm: 0.0,
+            },
+        }
+    }
+
+    pub fn default_instrument(self) -> XrayInstrument {
+        match self {
+            Self::SeyfertAgn | Self::ObscuredAgn => XrayInstrument::XmmEpic,
+            Self::GalaxyCluster => XrayInstrument::XrismResolve,
+            Self::BhXrbSoft => XrayInstrument::ChandraAcis,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::SeyfertAgn => "Seyfert 1 AGN",
+            Self::GalaxyCluster => "Galaxy Cluster ICM",
+            Self::BhXrbSoft => "BH XRB High/Soft",
+            Self::ObscuredAgn => "Obscured Seyfert 2",
+        }
+    }
+}
+
+/// Physical parameters of the composable `phabs * (apec + powerlaw + diskbb)` spectral model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct XspecModelParams {
+    /// Equivalent hydrogen column density `N_H` in units of `10^22 cm^-2`.
+    pub nh_1e22: f64,
+    /// APEC plasma temperature `kT` in keV.
+    pub apec_kt_kev: f64,
+    /// APEC metal abundance `Z` in solar units (`Z_sun`).
+    pub apec_z_solar: f64,
+    /// APEC normalization (`0.0` disables component).
+    pub apec_norm: f64,
+    /// Power-law photon index `Gamma` (`N(E) ~ E^-Gamma`).
+    pub pl_gamma: f64,
+    /// Power-law normalization at 1 keV in `photons cm^-2 s^-1 keV^-1` (`0.0` disables component).
+    pub pl_norm: f64,
+    /// Diskbb inner disk temperature `T_in` in keV.
+    pub diskbb_tin_kev: f64,
+    /// Diskbb normalization (`0.0` disables component).
+    pub diskbb_norm: f64,
+}
+
+impl Default for XspecModelParams {
+    fn default() -> Self {
+        XspecPreset::SeyfertAgn.default_params()
+    }
+}
+
+impl XspecModelParams {
+    pub fn clamped(self) -> Self {
+        let d = Self::default();
+        Self {
+            nh_1e22: finite_clamp(self.nh_1e22, d.nh_1e22, 0.0, 50.0),
+            apec_kt_kev: finite_clamp(self.apec_kt_kev, d.apec_kt_kev, 0.1, 20.0),
+            apec_z_solar: finite_clamp(self.apec_z_solar, d.apec_z_solar, 0.0, 5.0),
+            apec_norm: finite_clamp(self.apec_norm, d.apec_norm, 0.0, 10.0),
+            pl_gamma: finite_clamp(self.pl_gamma, d.pl_gamma, 0.5, 4.5),
+            pl_norm: finite_clamp(self.pl_norm, d.pl_norm, 0.0, 10.0),
+            diskbb_tin_kev: finite_clamp(self.diskbb_tin_kev, d.diskbb_tin_kev, 0.08, 5.0),
+            diskbb_norm: finite_clamp(self.diskbb_norm, d.diskbb_norm, 0.0, 100.0),
+        }
+    }
+}
+
+/// Request payload for `run_xspec_toolkit` and `POST /api/toolkits/xspec/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XspecToolkitRequest {
+    /// Optional preset name (`seyfert_agn`, `galaxy_cluster`, `bh_xrb_soft`, `obscured_agn`).
+    #[serde(default)]
+    pub preset: Option<XspecPreset>,
+    /// X-ray observatory response matrix.
+    #[serde(default)]
+    pub instrument: Option<XrayInstrument>,
+    /// Fit statistic (`cstat` or `chi2`).
+    #[serde(default)]
+    pub statistic: Option<FitStatistic>,
+    /// Exposure time in kiloseconds (default: 50.0 ks).
+    #[serde(default)]
+    pub exposure_ks: Option<f64>,
+    /// Number of logarithmic energy bins across `0.3–10.0 keV` (default: 140, clamped 40..=300).
+    #[serde(default)]
+    pub num_bins: Option<usize>,
+    /// Deterministic PRNG seed for synthetic Poisson observation generation (default: 42).
+    #[serde(default)]
+    pub noise_seed: Option<u64>,
+    /// If true, run the fast parameter fitter from a perturbed initial guess (default: true).
+    #[serde(default)]
+    pub run_fit: Option<bool>,
+    /// Optional explicit model parameters (overrides preset defaults when provided).
+    #[serde(default)]
+    pub params: Option<XspecModelParams>,
+    /// Optional user-supplied observed count rate spectrum (`counts s^-1 keV^-1`, length == `num_bins`).
+    #[serde(default)]
+    pub observed_counts_per_s_kev: Option<Vec<f64>>,
+}
+
+impl Default for XspecToolkitRequest {
+    fn default() -> Self {
+        Self {
+            preset: Some(XspecPreset::SeyfertAgn),
+            instrument: Some(XrayInstrument::XmmEpic),
+            statistic: Some(FitStatistic::Cstat),
+            exposure_ks: Some(50.0),
+            num_bins: Some(140),
+            noise_seed: Some(42),
+            run_fit: Some(true),
+            params: None,
+            observed_counts_per_s_kev: None,
+        }
+    }
+}
+
+/// Single spectral energy bin with data, folded model, components, and residuals.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XspecSpectralBin {
+    pub energy_kev: f64,
+    pub d_energy_kev: f64,
+    pub arf_cm2: f64,
+    pub transmission: f64,
+    pub observed_rate: f64,
+    pub observed_err: f64,
+    pub model_rate: f64,
+    pub apec_rate: f64,
+    pub powerlaw_rate: f64,
+    pub diskbb_rate: f64,
+    /// Data / Model ratio.
+    pub ratio: f64,
+    /// Ratio 1-sigma uncertainty (`observed_err / model_rate`).
+    pub ratio_err: f64,
+    /// Standardized residual `(data - model) / err`.
+    pub delta_chi: f64,
+}
+
+/// Integrated energy fluxes in canonical soft, hard, and full X-ray bands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct XspecBandFluxes {
+    /// Unabsorbed `0.5–2.0 keV` flux in `erg cm^-2 s^-1`.
+    pub unabsorbed_05_2_cgs: f64,
+    /// Unabsorbed `2.0–10.0 keV` flux in `erg cm^-2 s^-1`.
+    pub unabsorbed_2_10_cgs: f64,
+    /// Unabsorbed `0.3–10.0 keV` flux in `erg cm^-2 s^-1`.
+    pub unabsorbed_03_10_cgs: f64,
+    /// Absorbed `0.5–2.0 keV` flux in `erg cm^-2 s^-1`.
+    pub absorbed_05_2_cgs: f64,
+    /// Absorbed `2.0–10.0 keV` flux in `erg cm^-2 s^-1`.
+    pub absorbed_2_10_cgs: f64,
+}
+
+/// Goodness-of-fit summary metrics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct XspecFitStatistics {
+    /// Cash (1979) C-statistic.
+    pub c_stat: f64,
+    /// Reduced C-statistic (`c_stat / dof`).
+    pub c_stat_reduced: f64,
+    /// Pearson chi-squared statistic.
+    pub chi2: f64,
+    /// Reduced chi-squared (`chi2 / dof`).
+    pub chi2_reduced: f64,
+    /// Degrees of freedom (`num_bins - n_free_params`).
+    pub dof: usize,
+    /// Number of free fitted parameters.
+    pub n_free_params: usize,
+    /// Total observed counts across `0.3–10 keV`.
+    pub total_counts: f64,
+    /// Optimizer iterations used (0 if `run_fit == false`).
+    pub fit_iterations: usize,
+    /// True if fitter converged within tolerance.
+    pub converged: bool,
+}
+
+/// BibTeX citation entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XspecBibtexRef {
+    pub key: String,
+    pub citation: String,
+    pub bibtex: String,
+}
+
+/// Complete response returned by `run_xspec_toolkit` and `POST /api/toolkits/xspec/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XspecToolkitResponse {
+    pub preset: XspecPreset,
+    pub preset_name: String,
+    pub instrument: XrayInstrument,
+    pub instrument_name: String,
+    pub statistic: FitStatistic,
+    pub exposure_ks: f64,
+    pub energy_min_kev: f64,
+    pub energy_max_kev: f64,
+    pub input_params: XspecModelParams,
+    pub fitted_params: XspecModelParams,
+    pub fit_stats: XspecFitStatistics,
+    pub fluxes: XspecBandFluxes,
+    pub spectrum: Vec<XspecSpectralBin>,
+    /// Canonical XSPEC command script (`xspec_fit.xcm`).
+    pub xspec_xcm: String,
+    /// Canonical Sherpa Python script (`run_sherpa.py`).
+    pub sherpa_py: String,
+    /// ADS BibTeX entries (`Arnaud1996ASPC..101...17A`, `Freeman2001SPIE.4477...76F`, `Cash1979ApJ...228..939C`).
+    pub bibtex_refs: Vec<XspecBibtexRef>,
+    pub elapsed_ms: f64,
+}
+
+/// Morrison & McCammon (1983, ApJ 270, 119) photoelectric absorption cross section
+/// $\sigma(E)$ in $\mathrm{cm}^2$ per H atom for solar abundances across `0.03–10 keV`.
+pub fn morrison_mccammon_sigma_cm2(energy_kev: f64) -> f64 {
+    let e = energy_kev.clamp(0.03, 50.0);
+    // Table 2 of Morrison & McCammon (1983): (E_max_keV, c0, c1, c2)
+    // sigma(E) = (c0 + c1*E + c2*E^2) / E^3 * 1e-24 cm^2
+    const BANDS: &[(f64, f64, f64, f64)] = &[
+        (0.100, 17.3, 608.1, -2150.0),
+        (0.284, 34.6, 267.9, -476.1),
+        (0.400, 78.1, 18.8, 4.3),
+        (0.532, 71.4, 66.8, -51.4),
+        (0.707, 95.5, 145.8, -61.1),
+        (0.867, 308.9, -380.6, 294.0),
+        (1.303, 120.6, 169.3, -47.7),
+        (1.840, 141.3, 146.8, -31.5),
+        (2.471, 202.7, 104.7, -17.0),
+        (3.210, 342.7, 18.7, 0.0),
+        (4.038, 352.2, 18.7, 0.0),
+        (7.111, 433.9, -2.4, 0.75),
+        (8.331, 629.0, 30.9, 0.0),
+        (f64::INFINITY, 701.2, 25.2, 0.0),
+    ];
+
+    let (_, c0, c1, c2) = BANDS
+        .iter()
+        .copied()
+        .find(|(emax, _, _, _)| e < *emax)
+        .unwrap_or((f64::INFINITY, 701.2, 25.2, 0.0));
+
+    let poly = (c0 + c1 * e + c2 * e * e).max(0.0);
+    (poly / (e * e * e)) * 1.0e-24
+}
+
+/// Photoelectric absorption transmission factor `phabs(N_H) = exp(-N_H * sigma(E))`.
+/// `nh_1e22` is in units of `10^22 cm^-2`.
+#[inline]
+pub fn phabs_transmission(energy_kev: f64, nh_1e22: f64) -> f64 {
+    if nh_1e22 <= 0.0 {
+        return 1.0;
+    }
+    let tau = (nh_1e22 * 1.0e22) * morrison_mccammon_sigma_cm2(energy_kev);
+    (-tau).exp()
+}
+
+/// Standard XSPEC power-law photon flux `N(E) = norm * (E / 1 keV)^(-Gamma)`
+/// in `photons cm^-2 s^-1 keV^-1`.
+#[inline]
+pub fn powerlaw_photon_flux(energy_kev: f64, gamma: f64, norm: f64) -> f64 {
+    if norm <= 0.0 || energy_kev <= 0.0 {
+        return 0.0;
+    }
+    norm * energy_kev.powf(-gamma)
+}
+
+/// Optically-thin collisionally ionized thermal plasma (`apec`) photon flux
+/// in `photons cm^-2 s^-1 keV^-1`.
+///
+/// Combines free-free thermal bremsstrahlung with major K-shell / L-shell emission lines
+/// (O VII, O VIII, Fe-L, Ne X, Mg XII, Si XIII/XIV, S XV, Fe XXV He-alpha, Fe XXVI Ly-alpha)
+/// weighted by metallicity `Z / Z_sun` and ionization-temperature emissivity envelopes.
+pub fn apec_photon_flux(energy_kev: f64, kt_kev: f64, z_solar: f64, norm: f64) -> f64 {
+    if norm <= 0.0 || energy_kev <= 0.0 || kt_kev <= 0.0 {
+        return 0.0;
+    }
+    let x = energy_kev / kt_kev;
+    let gaunt = x.clamp(0.02, 50.0).powf(-0.35);
+    let brem = norm * gaunt * (-x).exp() / (energy_kev * kt_kev.sqrt());
+
+    // Major atomic line complexes: (E_line_keV, T_peak_keV, sigma_T_dex, base_ew_strength, width_keV)
+    const LINES: &[(f64, f64, f64, f64, f64)] = &[
+        (0.574, 0.25, 0.35, 0.28, 0.015), // O VII triplet
+        (0.654, 0.35, 0.35, 0.36, 0.015), // O VIII Ly-alpha
+        (0.830, 0.65, 0.30, 0.45, 0.035), // Fe XVII
+        (1.022, 0.90, 0.32, 0.38, 0.025), // Ne X + Fe XXI
+        (1.352, 1.20, 0.35, 0.22, 0.020), // Mg XI
+        (1.472, 1.50, 0.35, 0.18, 0.020), // Mg XII
+        (1.865, 1.80, 0.35, 0.26, 0.022), // Si XIII
+        (2.006, 2.50, 0.35, 0.20, 0.022), // Si XIV
+        (2.460, 2.80, 0.35, 0.15, 0.025), // S XV
+        (6.700, 5.50, 0.42, 0.55, 0.022), // Fe XXV He-alpha complex
+        (6.966, 8.50, 0.42, 0.24, 0.020), // Fe XXVI Ly-alpha
+    ];
+
+    let mut line_flux = 0.0;
+    if z_solar > 0.0 {
+        let log_kt = kt_kev.log10();
+        for &(e0, t_peak, sig_logt, strength, width) in LINES {
+            let d_logt = (log_kt - t_peak.log10()) / sig_logt;
+            let ion_weight = (-0.5 * d_logt * d_logt).exp();
+            if ion_weight < 1.0e-4 {
+                continue;
+            }
+            let de = (energy_kev - e0) / width;
+            if de.abs() > 6.0 {
+                continue;
+            }
+            let gauss = (-0.5 * de * de).exp() / (width * (2.0 * std::f64::consts::PI).sqrt());
+            let cont_at_e0 = norm
+                * (e0 / kt_kev).clamp(0.02, 50.0).powf(-0.35)
+                * (-e0 / kt_kev).exp()
+                / (e0 * kt_kev.sqrt());
+            line_flux += z_solar * ion_weight * strength * 0.12 * cont_at_e0 * gauss;
+        }
+    }
+
+    brem + line_flux
+}
+
+/// Multi-color disk blackbody (`diskbb`, Mitsuda et al. 1984) photon flux
+/// in `photons cm^-2 s^-1 keV^-1`.
+///
+/// Integrates blackbody photon spectra over disk temperature from `0.05 * T_in` to `T_in`
+/// with weight `(T / T_in)^(-11/3)`.
+pub fn diskbb_photon_flux(energy_kev: f64, tin_kev: f64, norm: f64) -> f64 {
+    if norm <= 0.0 || energy_kev <= 0.0 || tin_kev <= 0.0 {
+        return 0.0;
+    }
+    const N_QUAD: usize = 20;
+    let t_min = (0.05 * tin_kev).max(0.01);
+    let ln_min = t_min.ln();
+    let ln_max = tin_kev.ln();
+    let d_ln = (ln_max - ln_min) / (N_QUAD as f64);
+
+    let mut sum = 0.0;
+    for i in 0..N_QUAD {
+        let ln_t = ln_min + (i as f64 + 0.5) * d_ln;
+        let t = ln_t.exp();
+        let x = energy_kev / t;
+        if x > 80.0 {
+            continue;
+        }
+        let denom = x.exp_m1().max(1.0e-12);
+        // Weight: (T / T_in)^(-11/3) * (dT / T_in) = (T / T_in)^(-8/3) d(ln T)
+        let weight = (t / tin_kev).powf(-8.0 / 3.0) * d_ln;
+        sum += weight * (energy_kev * energy_kev) / denom;
+    }
+
+    // Scale factor so norm ~ 0.08 at T_in = 1 keV gives realistic Galactic BHXRB photon flux
+    norm * 0.85 * sum
+}
+
+/// Evaluate effective area ARF(E) in `cm^2` for the selected X-ray observatory.
+pub fn instrument_arf_cm2(instrument: XrayInstrument, energy_kev: f64) -> f64 {
+    let e = energy_kev.clamp(0.1, 15.0);
+    match instrument {
+        XrayInstrument::ChandraAcis => {
+            // ACIS-S3 effective area: soft contamination roll-off, ~650 cm^2 peak at 1.5 keV,
+            // Ir M-edge dip near 2.05 keV, HRMA roll-off above 5.5 keV.
+            let soft = (1.0 - (-((e / 0.55).powf(2.4))).exp()).max(0.02);
+            let hard = 1.0 / (1.0 + (e / 5.2).powf(3.4));
+            let ir_edge = 1.0 - 0.22 * (-((e - 2.1) / 0.22).powi(2)).exp();
+            (720.0 * soft * hard * ir_edge).max(5.0)
+        }
+        XrayInstrument::XmmEpic => {
+            // XMM-Newton EPIC-pn: ~1450 cm^2 peak around 1.4 keV, Au M-edge ~2.2 keV,
+            // strong response out to 10 keV.
+            let soft = (1.0 - (-((e / 0.42).powf(2.1))).exp()).max(0.05);
+            let hard = 1.0 / (1.0 + (e / 6.8).powf(2.9));
+            let au_edge = 1.0 - 0.28 * (-((e - 2.25) / 0.25).powi(2)).exp();
+            (1520.0 * soft * hard * au_edge).max(12.0)
+        }
+        XrayInstrument::XrismResolve => {
+            // XRISM Resolve microcalorimeter (open gate valve): ~260 cm^2 peak 2-6 keV,
+            // high-energy mirror response out to 10 keV.
+            let soft = (1.0 - (-((e / 0.75).powf(2.6))).exp()).max(0.01);
+            let hard = 1.0 / (1.0 + (e / 7.8).powf(3.0));
+            let au_edge = 1.0 - 0.16 * (-((e - 2.25) / 0.20).powi(2)).exp();
+            (285.0 * soft * hard * au_edge).max(4.0)
+        }
+    }
+}
+
+/// Evaluate spectral resolution Gaussian sigma (keV) of the RMF at energy `E` (keV).
+pub fn instrument_rmf_sigma_kev(instrument: XrayInstrument, energy_kev: f64) -> f64 {
+    let e = energy_kev.max(0.1);
+    let fwhm = match instrument {
+        XrayInstrument::ChandraAcis => (0.065_f64.powi(2) + (0.045 * e.sqrt()).powi(2)).sqrt(),
+        XrayInstrument::XmmEpic => (0.058_f64.powi(2) + (0.042 * e.sqrt()).powi(2)).sqrt(),
+        // 5 eV constant FWHM microcalorimeter resolution
+        XrayInstrument::XrismResolve => 0.005,
+    };
+    fwhm / 2.354_820_045
+}
+
+/// Build logarithmic energy grid (`centers`, `widths`) across `0.3–10.0 keV`.
+pub fn build_energy_grid(num_bins: usize) -> (Vec<f64>, Vec<f64>) {
+    let n = num_bins.clamp(40, 300);
+    let ln_min = ENERGY_MIN_KEV.ln();
+    let ln_max = ENERGY_MAX_KEV.ln();
+    let step = (ln_max - ln_min) / (n as f64);
+
+    let mut centers = Vec::with_capacity(n);
+    let mut widths = Vec::with_capacity(n);
+    for i in 0..n {
+        let e_lo = (ln_min + (i as f64) * step).exp();
+        let e_hi = (ln_min + ((i + 1) as f64) * step).exp();
+        centers.push((e_lo * e_hi).sqrt());
+        widths.push(e_hi - e_lo);
+    }
+    (centers, widths)
+}
+
+/// Convolve an unconvolved count-rate density (`counts s^-1 keV^-1`) with the instrument RMF
+/// Gaussian redistribution matrix, strictly conserving total count rate.
+fn convolve_rmf(
+    instrument: XrayInstrument,
+    energies: &[f64],
+    widths: &[f64],
+    raw_rates: &[f64],
+) -> Vec<f64> {
+    let n = energies.len();
+    let mut out = vec![0.0; n];
+
+    // XRISM Resolve has 5 eV FWHM (< typical bin width ~15–200 eV); redistribution is sub-bin
+    if matches!(instrument, XrayInstrument::XrismResolve) {
+        out.copy_from_slice(raw_rates);
+        return out;
+    }
+
+    for j in 0..n {
+        let rate_in = raw_rates[j] * widths[j];
+        if rate_in <= 0.0 {
+            continue;
+        }
+        let ej = energies[j];
+        let sig = instrument_rmf_sigma_kev(instrument, ej);
+        let cutoff = 4.0 * sig;
+
+        // Accumulate unnormalized Gaussian weights into target bins within +/- 4 sigma
+        let mut w_sum = 0.0;
+        let mut lo = j;
+        while lo > 0 && (ej - energies[lo - 1]) <= cutoff {
+            lo -= 1;
+        }
+        let mut hi = j;
+        while hi + 1 < n && (energies[hi + 1] - ej) <= cutoff {
+            hi += 1;
+        }
+
+        for i in lo..=hi {
+            let z = (energies[i] - ej) / sig;
+            w_sum += (-0.5 * z * z).exp() * widths[i];
+        }
+        if w_sum > 0.0 {
+            for i in lo..=hi {
+                let z = (energies[i] - ej) / sig;
+                let frac = ((-0.5 * z * z).exp() * widths[i]) / w_sum;
+                out[i] += (rate_in * frac) / widths[i];
+            }
+        } else {
+            out[j] += raw_rates[j];
+        }
+    }
+
+    out
+}
+
+/// Fold the full `phabs * (apec + powerlaw + diskbb)` model through ARF + RMF.
+/// Returns `(total_rate, apec_rate, powerlaw_rate, diskbb_rate)` in `counts s^-1 keV^-1`.
+pub fn fold_model_spectrum(
+    params: XspecModelParams,
+    instrument: XrayInstrument,
+    energies: &[f64],
+    widths: &[f64],
+    arf: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = energies.len();
+    let mut raw_apec = Vec::with_capacity(n);
+    let mut raw_pl = Vec::with_capacity(n);
+    let mut raw_disk = Vec::with_capacity(n);
+    let mut raw_tot = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let e = energies[i];
+        let trans = phabs_transmission(e, params.nh_1e22);
+        let f_apec = trans * apec_photon_flux(e, params.apec_kt_kev, params.apec_z_solar, params.apec_norm);
+        let f_pl = trans * powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm);
+        let f_disk = trans * diskbb_photon_flux(e, params.diskbb_tin_kev, params.diskbb_norm);
+        let a = arf[i];
+        raw_apec.push(f_apec * a);
+        raw_pl.push(f_pl * a);
+        raw_disk.push(f_disk * a);
+        raw_tot.push((f_apec + f_pl + f_disk) * a);
+    }
+
+    let tot = convolve_rmf(instrument, energies, widths, &raw_tot);
+    let apec = convolve_rmf(instrument, energies, widths, &raw_apec);
+    let pl = convolve_rmf(instrument, energies, widths, &raw_pl);
+    let disk = convolve_rmf(instrument, energies, widths, &raw_disk);
+    (tot, apec, pl, disk)
+}
+
+/// Fold total model rate only (fast path for inner optimizer loop).
+fn fold_total_rate_fast(
+    params: XspecModelParams,
+    instrument: XrayInstrument,
+    energies: &[f64],
+    widths: &[f64],
+    arf: &[f64],
+) -> Vec<f64> {
+    let n = energies.len();
+    let mut raw_tot = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = energies[i];
+        let trans = phabs_transmission(e, params.nh_1e22);
+        let f_tot = apec_photon_flux(e, params.apec_kt_kev, params.apec_z_solar, params.apec_norm)
+            + powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm)
+            + diskbb_photon_flux(e, params.diskbb_tin_kev, params.diskbb_norm);
+        raw_tot.push(trans * f_tot * arf[i]);
+    }
+    convolve_rmf(instrument, energies, widths, &raw_tot)
+}
+
+/// Compute Cash (1979) C-statistic and Pearson chi-squared from observed & model counts per bin.
+pub fn compute_statistics(obs_counts: &[f64], model_counts: &[f64]) -> (f64, f64) {
+    let mut c_stat = 0.0;
+    let mut chi2 = 0.0;
+    for (&d, &m_raw) in obs_counts.iter().zip(model_counts.iter()) {
+        let d_pos = d.max(0.0);
+        let m = m_raw.max(1.0e-30);
+        if d_pos > 0.0 {
+            c_stat += 2.0 * (m - d_pos + d_pos * (d_pos / m).ln());
+        } else {
+            c_stat += 2.0 * m;
+        }
+        let var = d_pos.max(1.0);
+        let diff = d_pos - m;
+        chi2 += (diff * diff) / var;
+    }
+    (c_stat.max(0.0), chi2.max(0.0))
+}
+
+/// Integrate unabsorbed and absorbed energy fluxes (`erg cm^-2 s^-1`) across `0.5–2.0`, `2.0–10.0`,
+/// and `0.3–10.0 keV` using high-resolution logarithmic quadrature.
+pub fn compute_band_fluxes(params: XspecModelParams) -> XspecBandFluxes {
+    let integrate_band = |e_lo: f64, e_hi: f64, absorbed: bool| -> f64 {
+        const N_STEPS: usize = 200;
+        let ln_lo = e_lo.ln();
+        let ln_hi = e_hi.ln();
+        let step = (ln_hi - ln_lo) / (N_STEPS as f64);
+        let mut flux_kev = 0.0;
+        for i in 0..N_STEPS {
+            let e0 = (ln_lo + (i as f64) * step).exp();
+            let e1 = (ln_lo + ((i + 1) as f64) * step).exp();
+            let em = (e0 * e1).sqrt();
+            let de = e1 - e0;
+            let f_unabs = apec_photon_flux(em, params.apec_kt_kev, params.apec_z_solar, params.apec_norm)
+                + powerlaw_photon_flux(em, params.pl_gamma, params.pl_norm)
+                + diskbb_photon_flux(em, params.diskbb_tin_kev, params.diskbb_norm);
+            let f = if absorbed {
+                f_unabs * phabs_transmission(em, params.nh_1e22)
+            } else {
+                f_unabs
+            };
+            flux_kev += em * f * de;
+        }
+        flux_kev * KEV_TO_ERG
+    };
+
+    XspecBandFluxes {
+        unabsorbed_05_2_cgs: integrate_band(0.5, 2.0, false),
+        unabsorbed_2_10_cgs: integrate_band(2.0, 10.0, false),
+        unabsorbed_03_10_cgs: integrate_band(0.3, 10.0, false),
+        absorbed_05_2_cgs: integrate_band(0.5, 2.0, true),
+        absorbed_2_10_cgs: integrate_band(2.0, 10.0, true),
+    }
+}
+
+/// Deterministic SplitMix64 PRNG for reproducible synthetic Poisson observations.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().clamp(1.0e-12, 1.0 - 1.0e-12);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+
+    fn next_poisson(&mut self, lambda: f64) -> f64 {
+        if lambda <= 0.0 {
+            return 0.0;
+        }
+        if lambda < 30.0 {
+            let l = (-lambda).exp();
+            let mut k = 0u64;
+            let mut p = 1.0;
+            loop {
+                k += 1;
+                p *= self.next_f64().max(1.0e-15);
+                if p <= l || k > 500 {
+                    return (k - 1) as f64;
+                }
+            }
+        } else {
+            (lambda + lambda.sqrt() * self.next_normal()).round().max(0.0)
+        }
+    }
+}
+
+/// Active parameter vector mapping for the Nelder-Mead fitter.
+#[derive(Debug, Clone, Copy)]
+enum FreeParam {
+    Nh,
+    ApecKt,
+    ApecZ,
+    ApecNorm,
+    PlGamma,
+    PlNorm,
+    DiskTin,
+    DiskNorm,
+}
+
+fn active_free_params(base: XspecModelParams) -> Vec<FreeParam> {
+    let mut free = Vec::new();
+    if base.nh_1e22 > 0.0 {
+        free.push(FreeParam::Nh);
+    }
+    if base.apec_norm > 0.0 {
+        free.push(FreeParam::ApecKt);
+        free.push(FreeParam::ApecZ);
+        free.push(FreeParam::ApecNorm);
+    }
+    if base.pl_norm > 0.0 {
+        free.push(FreeParam::PlGamma);
+        free.push(FreeParam::PlNorm);
+    }
+    if base.diskbb_norm > 0.0 {
+        free.push(FreeParam::DiskTin);
+        free.push(FreeParam::DiskNorm);
+    }
+    free
+}
+
+fn pack_params(p: XspecModelParams, free: &[FreeParam]) -> Vec<f64> {
+    free.iter()
+        .map(|fp| match fp {
+            FreeParam::Nh => p.nh_1e22.max(1.0e-5).ln(),
+            FreeParam::ApecKt => p.apec_kt_kev.max(0.1).ln(),
+            FreeParam::ApecZ => p.apec_z_solar,
+            FreeParam::ApecNorm => p.apec_norm.max(1.0e-8).ln(),
+            FreeParam::PlGamma => p.pl_gamma,
+            FreeParam::PlNorm => p.pl_norm.max(1.0e-8).ln(),
+            FreeParam::DiskTin => p.diskbb_tin_kev.max(0.08).ln(),
+            FreeParam::DiskNorm => p.diskbb_norm.max(1.0e-8).ln(),
+        })
+        .collect()
+}
+
+fn unpack_params(base: XspecModelParams, free: &[FreeParam], x: &[f64]) -> XspecModelParams {
+    let mut p = base;
+    for (fp, &v) in free.iter().zip(x.iter()) {
+        match fp {
+            FreeParam::Nh => p.nh_1e22 = v.clamp(-12.0, 3.9).exp(),
+            FreeParam::ApecKt => p.apec_kt_kev = v.clamp(-2.3, 3.0).exp(),
+            FreeParam::ApecZ => p.apec_z_solar = v.clamp(0.0, 5.0),
+            FreeParam::ApecNorm => p.apec_norm = v.clamp(-18.0, 2.3).exp(),
+            FreeParam::PlGamma => p.pl_gamma = v.clamp(0.5, 4.5),
+            FreeParam::PlNorm => p.pl_norm = v.clamp(-18.0, 2.3).exp(),
+            FreeParam::DiskTin => p.diskbb_tin_kev = v.clamp(-2.5, 1.6).exp(),
+            FreeParam::DiskNorm => p.diskbb_norm = v.clamp(-18.0, 4.6).exp(),
+        }
+    }
+    p.clamped()
+}
+
+/// Fast Nelder-Mead simplex parameter fitter for `phabs * (apec + powerlaw + diskbb)`.
+/// Returns `(fitted_params, iterations, converged, n_free_params)`.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_xspec_model(
+    initial: XspecModelParams,
+    instrument: XrayInstrument,
+    statistic: FitStatistic,
+    energies: &[f64],
+    widths: &[f64],
+    arf: &[f64],
+    obs_counts: &[f64],
+    exposure_s: f64,
+    max_iters: usize,
+) -> (XspecModelParams, usize, bool, usize) {
+    let free = active_free_params(initial);
+    let dim = free.len();
+    if dim == 0 {
+        return (initial, 0, true, 0);
+    }
+
+    let eval_obj = |x: &[f64]| -> f64 {
+        let p = unpack_params(initial, &free, x);
+        let rate = fold_total_rate_fast(p, instrument, energies, widths, arf);
+        let model_counts: Vec<f64> = rate
+            .iter()
+            .zip(widths.iter())
+            .map(|(&r, &de)| r * de * exposure_s)
+            .collect();
+        let (c_stat, chi2) = compute_statistics(obs_counts, &model_counts);
+        match statistic {
+            FitStatistic::Cstat => c_stat,
+            FitStatistic::Chi2 => chi2,
+        }
+    };
+
+    let x0 = pack_params(initial, &free);
+    let mut simplex: Vec<(Vec<f64>, f64)> = Vec::with_capacity(dim + 1);
+    simplex.push((x0.clone(), eval_obj(&x0)));
+    for i in 0..dim {
+        let mut xi = x0.clone();
+        let step = match free[i] {
+            FreeParam::PlGamma => 0.15,
+            FreeParam::ApecZ => 0.12,
+            _ => 0.18,
+        };
+        xi[i] += step;
+        let fi = eval_obj(&xi);
+        simplex.push((xi, fi));
+    }
+
+    let mut converged = false;
+    let mut iters = 0;
+
+    for iter in 0..max_iters {
+        iters = iter + 1;
+        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let f_best = simplex[0].1;
+        let f_worst = simplex[dim].1;
+        if (f_worst - f_best).abs() < 1.0e-6 * (1.0 + f_best.abs()) {
+            converged = true;
+            break;
+        }
+
+        // Centroid of best `dim` vertices
+        let mut centroid = vec![0.0; dim];
+        for vertex in &simplex[..dim] {
+            for (c, &v) in centroid.iter_mut().zip(vertex.0.iter()) {
+                *c += v;
+            }
+        }
+        for c in &mut centroid {
+            *c /= dim as f64;
+        }
+
+        // Reflection
+        let xr: Vec<f64> = centroid
+            .iter()
+            .zip(simplex[dim].0.iter())
+            .map(|(&c, &w)| c + 1.0 * (c - w))
+            .collect();
+        let fr = eval_obj(&xr);
+
+        if fr < simplex[0].1 {
+            // Expansion
+            let xe: Vec<f64> = centroid
+                .iter()
+                .zip(xr.iter())
+                .map(|(&c, &r)| c + 2.0 * (r - c))
+                .collect();
+            let fe = eval_obj(&xe);
+            if fe < fr {
+                simplex[dim] = (xe, fe);
+            } else {
+                simplex[dim] = (xr, fr);
+            }
+        } else if fr < simplex[dim - 1].1 {
+            simplex[dim] = (xr, fr);
+        } else {
+            // Contraction
+            let xc: Vec<f64> = if fr < simplex[dim].1 {
+                centroid
+                    .iter()
+                    .zip(xr.iter())
+                    .map(|(&c, &r)| c + 0.5 * (r - c))
+                    .collect()
+            } else {
+                centroid
+                    .iter()
+                    .zip(simplex[dim].0.iter())
+                    .map(|(&c, &w)| c + 0.5 * (w - c))
+                    .collect()
+            };
+            let fc = eval_obj(&xc);
+            if fc < simplex[dim].1.min(fr) {
+                simplex[dim] = (xc, fc);
+            } else {
+                // Shrink toward best vertex
+                let best = simplex[0].0.clone();
+                for vertex in &mut simplex[1..] {
+                    for (v, &b) in vertex.0.iter_mut().zip(best.iter()) {
+                        *v = b + 0.5 * (*v - b);
+                    }
+                    vertex.1 = eval_obj(&vertex.0);
+                }
+            }
+        }
+    }
+
+    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let best_params = unpack_params(initial, &free, &simplex[0].0);
+    (best_params, iters, converged, dim)
+}
+
+/// Generate a canonical XSPEC (`xspec_fit.xcm`) command script for the fitted model.
+pub fn format_xspec_xcm(
+    params: XspecModelParams,
+    instrument: XrayInstrument,
+    statistic: FitStatistic,
+) -> String {
+    let mut parts = Vec::new();
+    if params.apec_norm > 0.0 {
+        parts.push("apec");
+    }
+    if params.pl_norm > 0.0 {
+        parts.push("powerlaw");
+    }
+    if params.diskbb_norm > 0.0 {
+        parts.push("diskbb");
+    }
+    if parts.is_empty() {
+        parts.push("powerlaw");
+    }
+    let model_expr = format!("phabs*({})", parts.join(" + "));
+
+    let mut lines = vec![
+        "# Canonical XSPEC v12 spectral fitting script (Arnaud 1996, ASPC 101, 17)".to_string(),
+        format!("# Instrument: {} ({}, {})", instrument.display_name(), instrument.rmf_filename(), instrument.arf_filename()),
+        "data 1:1 spectrum.pha".to_string(),
+        format!("response 1:1 {}", instrument.rmf_filename()),
+        format!("arf 1:1 {}", instrument.arf_filename()),
+        "ignore **-0.3 10.0-**".to_string(),
+        format!("statistic {}", statistic.xspec_name()),
+        "abund wilm".to_string(),
+        "xsect vern".to_string(),
+        format!("model {}", model_expr),
+        format!("{:.5}  0.001  0.0  0.0  50.0  50.0", params.nh_1e22),
+    ];
+
+    if params.apec_norm > 0.0 {
+        lines.push(format!("{:.4}  0.01   0.1  0.1  20.0  20.0", params.apec_kt_kev));
+        lines.push(format!("{:.4}  0.01   0.0  0.0   5.0   5.0", params.apec_z_solar));
+        lines.push("0.0000 -1".to_string());
+        lines.push(format!("{:.6e}  1e-4  0.0  0.0  10.0  10.0", params.apec_norm));
+    }
+    if params.pl_norm > 0.0 || (params.apec_norm <= 0.0 && params.diskbb_norm <= 0.0) {
+        lines.push(format!("{:.4}  0.01   0.5  0.5   4.5   4.5", params.pl_gamma));
+        lines.push(format!("{:.6e}  1e-4  0.0  0.0  10.0  10.0", params.pl_norm));
+    }
+    if params.diskbb_norm > 0.0 {
+        lines.push(format!("{:.4}  0.01   0.08 0.08  5.0   5.0", params.diskbb_tin_kev));
+        lines.push(format!("{:.6e}  1e-3  0.0  0.0 100.0 100.0", params.diskbb_norm));
+    }
+
+    lines.extend([
+        "renorm".to_string(),
+        "fit 100".to_string(),
+        "flux 0.5 2.0".to_string(),
+        "flux 2.0 10.0".to_string(),
+        "cpd /xs".to_string(),
+        "setplot energy".to_string(),
+        "plot ldata ratio".to_string(),
+    ]);
+
+    lines.join("\n")
+}
+
+/// Generate a canonical Sherpa (`run_sherpa.py`) Python fitting script (Freeman et al. 2001).
+pub fn format_sherpa_py(
+    params: XspecModelParams,
+    instrument: XrayInstrument,
+    statistic: FitStatistic,
+) -> String {
+    let mut comp_exprs = Vec::new();
+    let mut param_lines = vec![format!("abs1.nH = {:.5}", params.nh_1e22)];
+
+    if params.apec_norm > 0.0 {
+        comp_exprs.push("ui.xsapec.apec1");
+        param_lines.push(format!("apec1.kT = {:.4}", params.apec_kt_kev));
+        param_lines.push(format!("apec1.Abundanc = {:.4}", params.apec_z_solar));
+        param_lines.push("apec1.Redshift = 0.0".to_string());
+        param_lines.push(format!("apec1.norm = {:.6e}", params.apec_norm));
+    }
+    if params.pl_norm > 0.0 || (params.apec_norm <= 0.0 && params.diskbb_norm <= 0.0) {
+        comp_exprs.push("ui.xspowerlaw.pl1");
+        param_lines.push(format!("pl1.PhoIndex = {:.4}", params.pl_gamma));
+        param_lines.push(format!("pl1.norm = {:.6e}", params.pl_norm));
+    }
+    if params.diskbb_norm > 0.0 {
+        comp_exprs.push("ui.xsdiskbb.dbb1");
+        param_lines.push(format!("dbb1.Tin = {:.4}", params.diskbb_tin_kev));
+        param_lines.push(format!("dbb1.norm = {:.6e}", params.diskbb_norm));
+    }
+
+    let additive = comp_exprs.join(" + ");
+    let mut lines = vec![
+        "\"\"\"Canonical CIAO Sherpa X-ray spectral fitting script (Freeman et al. 2001).\"\"\"".to_string(),
+        "from sherpa.astro import ui".to_string(),
+        String::new(),
+        format!("# Instrument: {}", instrument.display_name()),
+        "ui.load_pha(1, \"spectrum.pha\")".to_string(),
+        format!("ui.load_rmf(1, \"{}\")", instrument.rmf_filename()),
+        format!("ui.load_arf(1, \"{}\")", instrument.arf_filename()),
+        "ui.set_analysis(1, \"energy\")".to_string(),
+        "ui.notice_id(1, 0.3, 10.0)".to_string(),
+        format!("ui.set_stat(\"{}\")", statistic.sherpa_name()),
+        "ui.set_method(\"neldermead\")".to_string(),
+        String::new(),
+        format!("ui.set_source(1, ui.xsphabs.abs1 * ({}))", additive),
+    ];
+    lines.extend(param_lines);
+    lines.extend([
+        String::new(),
+        "ui.fit(1)".to_string(),
+        "res = ui.get_fit_results()".to_string(),
+        "print(f\"Stat = {res.statval:.2f}, dof = {res.dof}, rstat = {res.rstat:.3f}\")".to_string(),
+        String::new(),
+        "# Unabsorbed energy fluxes (erg cm^-2 s^-1)".to_string(),
+        "abs1.nH = 0.0".to_string(),
+        "f_soft = ui.calc_energy_flux(0.5, 2.0, id=1)".to_string(),
+        "f_hard = ui.calc_energy_flux(2.0, 10.0, id=1)".to_string(),
+        "print(f\"Unabsorbed F(0.5-2 keV) = {f_soft:.3e}, F(2-10 keV) = {f_hard:.3e} erg cm^-2 s^-1\")".to_string(),
+        "ui.plot_fit_ratio(1)".to_string(),
+    ]);
+
+    lines.join("\n")
+}
+
+/// Canonical ADS BibTeX entries for XSPEC, Sherpa, and the Cash C-statistic.
+pub fn xspec_bibtex_refs() -> Vec<XspecBibtexRef> {
+    vec![
+        XspecBibtexRef {
+            key: "Arnaud1996ASPC..101...17A".to_string(),
+            citation: "Arnaud, K. A. (1996), ASPC 101, 17 — XSPEC: The First Ten Years".to_string(),
+            bibtex: "@INPROCEEDINGS{Arnaud1996ASPC..101...17A,\n  author = {{Arnaud}, K. A.},\n  title = \"{XSPEC: The First Ten Years}\",\n  booktitle = {Astronomical Data Analysis Software and Systems V},\n  year = 1996,\n  editor = {{Jacoby}, George H. and {Barnes}, Jeannette},\n  series = {Astronomical Society of the Pacific Conference Series},\n  volume = {101},\n  pages = {17},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/1996ASPC..101...17A}\n}".to_string(),
+        },
+        XspecBibtexRef {
+            key: "Freeman2001SPIE.4477...76F".to_string(),
+            citation: "Freeman, P., Doe, S., & Siemiginowska, A. (2001), SPIE 4477, 76 — Sherpa".to_string(),
+            bibtex: "@INPROCEEDINGS{Freeman2001SPIE.4477...76F,\n  author = {{Freeman}, Peter and {Doe}, Stephen and {Siemiginowska}, Aneta},\n  title = \"{Sherpa: a mission-independent data analysis application}\",\n  booktitle = {Astronomical Data Analysis},\n  year = 2001,\n  series = {Proc. SPIE},\n  volume = {4477},\n  pages = {76-87},\n  doi = {10.1117/12.447161}\n}".to_string(),
+        },
+        XspecBibtexRef {
+            key: "Cash1979ApJ...228..939C".to_string(),
+            citation: "Cash, W. (1979), ApJ 228, 939 — Parameter estimation in astronomy through application of the likelihood ratio".to_string(),
+            bibtex: "@ARTICLE{Cash1979ApJ...228..939C,\n  author = {{Cash}, W.},\n  title = \"{Parameter estimation in astronomy through application of the likelihood ratio}\",\n  journal = {\\apj},\n  year = 1979,\n  volume = {228},\n  pages = {939-947},\n  doi = {10.1086/156922}\n}".to_string(),
+        },
+    ]
+}
+
+/// Run the XSPEC / Sherpa X-Ray Spectral Fitting Studio end-to-end.
+pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> XspecToolkitResponse {
+    let t0 = Instant::now();
+    let preset = req.preset.unwrap_or(XspecPreset::SeyfertAgn);
+    let instrument = req.instrument.unwrap_or_else(|| preset.default_instrument());
+    let statistic = req.statistic.unwrap_or(FitStatistic::Cstat);
+    let exposure_ks = finite_clamp(req.exposure_ks.unwrap_or(50.0), 50.0, 1.0, 2000.0);
+    let exposure_s = exposure_ks * 1000.0;
+    let num_bins = req.num_bins.unwrap_or(140).clamp(MIN_NUM_BINS, MAX_NUM_BINS);
+    let noise_seed = req.noise_seed.unwrap_or(42);
+    let run_fit = req.run_fit.unwrap_or(true);
+
+    let input_params = req
+        .params
+        .unwrap_or_else(|| preset.default_params())
+        .clamped();
+
+    let (energies, widths) = build_energy_grid(num_bins);
+    let arf: Vec<f64> = energies
+        .iter()
+        .map(|&e| instrument_arf_cm2(instrument, e))
+        .collect();
+
+    // Generate or ingest observed spectrum (counts per bin), strictly sanitizing NaN/Inf
+    let obs_counts: Vec<f64> = if let Some(ref user_rates) = req.observed_counts_per_s_kev {
+        if user_rates.len() == num_bins {
+            user_rates
+                .iter()
+                .zip(widths.iter())
+                .map(|(&r, &de)| {
+                    let safe_rate = finite_clamp(r, 0.0, 0.0, 1.0e10);
+                    safe_rate * de * exposure_s
+                })
+                .collect()
+        } else {
+            synthesize_obs_counts(input_params, instrument, &energies, &widths, &arf, exposure_s, noise_seed)
+        }
+    } else {
+        synthesize_obs_counts(input_params, instrument, &energies, &widths, &arf, exposure_s, noise_seed)
+    };
+
+    let (fitted_params, fit_iterations, converged, n_free_params) = if run_fit {
+        // Perturb initial guess slightly when fitting synthetic data so optimizer genuinely fits
+        let start = if req.observed_counts_per_s_kev.is_some() {
+            input_params
+        } else {
+            XspecModelParams {
+                nh_1e22: (input_params.nh_1e22 * 1.12).clamp(0.0, 50.0),
+                apec_kt_kev: (input_params.apec_kt_kev * 0.92).clamp(0.1, 20.0),
+                apec_z_solar: (input_params.apec_z_solar * 1.08).clamp(0.0, 5.0),
+                apec_norm: input_params.apec_norm * 0.9,
+                pl_gamma: (input_params.pl_gamma + 0.12).clamp(0.5, 4.5),
+                pl_norm: input_params.pl_norm * 1.1,
+                diskbb_tin_kev: (input_params.diskbb_tin_kev * 0.94).clamp(0.08, 5.0),
+                diskbb_norm: input_params.diskbb_norm * 1.08,
+            }
+            .clamped()
+        };
+        fit_xspec_model(
+            start,
+            instrument,
+            statistic,
+            &energies,
+            &widths,
+            &arf,
+            &obs_counts,
+            exposure_s,
+            260,
+        )
+    } else {
+        (input_params, 0, true, 0)
+    };
+
+    let (model_tot, model_apec, model_pl, model_disk) =
+        fold_model_spectrum(fitted_params, instrument, &energies, &widths, &arf);
+
+    let model_counts: Vec<f64> = model_tot
+        .iter()
+        .zip(widths.iter())
+        .map(|(&r, &de)| r * de * exposure_s)
+        .collect();
+
+    let (c_stat, chi2) = compute_statistics(&obs_counts, &model_counts);
+    let dof = num_bins.saturating_sub(n_free_params).max(1);
+    let total_counts: f64 = obs_counts.iter().sum();
+
+    let mut spectrum = Vec::with_capacity(num_bins);
+    for i in 0..num_bins {
+        let de = widths[i];
+        let denom_rate = (de * exposure_s).max(1.0e-30);
+        let obs_rate = obs_counts[i] / denom_rate;
+        let obs_err = obs_counts[i].max(1.0).sqrt() / denom_rate;
+        let m_rate = model_tot[i];
+        let ratio = if m_rate > 1.0e-30 {
+            obs_rate / m_rate
+        } else {
+            1.0
+        };
+        let ratio_err = if m_rate > 1.0e-30 {
+            obs_err / m_rate
+        } else {
+            0.0
+        };
+        let delta_chi = if obs_err > 1.0e-30 {
+            (obs_rate - m_rate) / obs_err
+        } else {
+            0.0
+        };
+
+        spectrum.push(XspecSpectralBin {
+            energy_kev: energies[i],
+            d_energy_kev: de,
+            arf_cm2: arf[i],
+            transmission: phabs_transmission(energies[i], fitted_params.nh_1e22),
+            observed_rate: obs_rate,
+            observed_err: obs_err,
+            model_rate: m_rate,
+            apec_rate: model_apec[i],
+            powerlaw_rate: model_pl[i],
+            diskbb_rate: model_disk[i],
+            ratio,
+            ratio_err,
+            delta_chi,
+        });
+    }
+
+    let fluxes = compute_band_fluxes(fitted_params);
+    let xspec_xcm = format_xspec_xcm(fitted_params, instrument, statistic);
+    let sherpa_py = format_sherpa_py(fitted_params, instrument, statistic);
+    let bibtex_refs = xspec_bibtex_refs();
+
+    XspecToolkitResponse {
+        preset,
+        preset_name: preset.display_name().to_string(),
+        instrument,
+        instrument_name: instrument.display_name().to_string(),
+        statistic,
+        exposure_ks,
+        energy_min_kev: ENERGY_MIN_KEV,
+        energy_max_kev: ENERGY_MAX_KEV,
+        input_params,
+        fitted_params,
+        fit_stats: XspecFitStatistics {
+            c_stat,
+            c_stat_reduced: c_stat / (dof as f64),
+            chi2,
+            chi2_reduced: chi2 / (dof as f64),
+            dof,
+            n_free_params,
+            total_counts,
+            fit_iterations,
+            converged,
+        },
+        fluxes,
+        spectrum,
+        xspec_xcm,
+        sherpa_py,
+        bibtex_refs,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn synthesize_obs_counts(
+    params: XspecModelParams,
+    instrument: XrayInstrument,
+    energies: &[f64],
+    widths: &[f64],
+    arf: &[f64],
+    exposure_s: f64,
+    noise_seed: u64,
+) -> Vec<f64> {
+    let rate = fold_total_rate_fast(params, instrument, energies, widths, arf);
+    let mut rng = SplitMix64::new(noise_seed);
+    rate.iter()
+        .zip(widths.iter())
+        .map(|(&r, &de)| rng.next_poisson((r * de * exposure_s).max(0.0)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_phabs_photoelectric_attenuation_at_low_energy() {
+        // Low energy (0.5 keV) must be strongly attenuated as N_H increases,
+        // while hard X-rays (8.0 keV) remain largely transparent.
+        let t_low_nh0 = phabs_transmission(0.5, 0.0);
+        let t_low_nh01 = phabs_transmission(0.5, 0.1);
+        let t_low_nh1 = phabs_transmission(0.5, 1.0);
+        let t_low_nh5 = phabs_transmission(0.5, 5.0);
+        let t_high_nh1 = phabs_transmission(8.0, 1.0);
+
+        assert!((t_low_nh0 - 1.0).abs() < 1.0e-12);
+        assert!(t_low_nh01 < t_low_nh0);
+        assert!(t_low_nh1 < t_low_nh01);
+        assert!(t_low_nh5 < t_low_nh1);
+        assert!(
+            t_low_nh1 < 0.05,
+            "At 0.5 keV and N_H=1e22 cm^-2, phabs transmission should be < 5%, got {t_low_nh1}"
+        );
+        assert!(
+            t_high_nh1 > 0.95,
+            "At 8.0 keV and N_H=1e22 cm^-2, phabs transmission should be > 95%, got {t_high_nh1}"
+        );
+    }
+
+    #[test]
+    fn test_exact_powerlaw_slope_recovery() {
+        // Generate an exact noiseless absorbed power-law spectrum and verify the fitter
+        // recovers Gamma, N_H, and normalization accurately from a perturbed initial guess.
+        let true_params = XspecModelParams {
+            nh_1e22: 0.45,
+            apec_kt_kev: 1.0,
+            apec_z_solar: 0.5,
+            apec_norm: 0.0,
+            pl_gamma: 2.15,
+            pl_norm: 0.02,
+            diskbb_tin_kev: 0.5,
+            diskbb_norm: 0.0,
+        };
+        let instrument = XrayInstrument::XrismResolve;
+        let (energies, widths) = build_energy_grid(120);
+        let arf: Vec<f64> = energies
+            .iter()
+            .map(|&e| instrument_arf_cm2(instrument, e))
+            .collect();
+        let exposure_s = 100_000.0;
+        let true_rates = fold_total_rate_fast(true_params, instrument, &energies, &widths, &arf);
+        let obs_counts: Vec<f64> = true_rates
+            .iter()
+            .zip(widths.iter())
+            .map(|(&r, &de)| r * de * exposure_s)
+            .collect();
+
+        let perturbed = XspecModelParams {
+            nh_1e22: 0.70,
+            pl_gamma: 1.75,
+            pl_norm: 0.012,
+            ..true_params
+        };
+
+        let (fitted, _iters, _conv, n_free) = fit_xspec_model(
+            perturbed,
+            instrument,
+            FitStatistic::Cstat,
+            &energies,
+            &widths,
+            &arf,
+            &obs_counts,
+            exposure_s,
+            400,
+        );
+
+        assert_eq!(n_free, 3);
+        assert!(
+            (fitted.pl_gamma - true_params.pl_gamma).abs() < 0.01,
+            "Expected Gamma ~ {}, got {}",
+            true_params.pl_gamma,
+            fitted.pl_gamma
+        );
+        assert!(
+            (fitted.nh_1e22 - true_params.nh_1e22).abs() < 0.01,
+            "Expected N_H ~ {}, got {}",
+            true_params.nh_1e22,
+            fitted.nh_1e22
+        );
+        assert!(
+            (fitted.pl_norm - true_params.pl_norm).abs() / true_params.pl_norm < 0.01,
+            "Expected norm ~ {}, got {}",
+            true_params.pl_norm,
+            fitted.pl_norm
+        );
+    }
+
+    #[test]
+    fn test_cstat_and_chi2_zero_on_exact_match() {
+        let counts = vec![10.0, 25.0, 100.0, 0.0, 42.5];
+        let (c_stat, chi2) = compute_statistics(&counts, &counts);
+        assert!(c_stat.abs() < 1.0e-10, "Expected C-stat = 0, got {c_stat}");
+        assert!(chi2.abs() < 1.0e-10, "Expected chi2 = 0, got {chi2}");
+    }
+
+    #[test]
+    fn test_run_xspec_toolkit_exporters_and_fluxes() {
+        for instrument in [
+            XrayInstrument::ChandraAcis,
+            XrayInstrument::XmmEpic,
+            XrayInstrument::XrismResolve,
+        ] {
+            let req = XspecToolkitRequest {
+                preset: Some(XspecPreset::BhXrbSoft),
+                instrument: Some(instrument),
+                statistic: Some(FitStatistic::Cstat),
+                exposure_ks: Some(50.0),
+                num_bins: Some(100),
+                noise_seed: Some(7),
+                run_fit: Some(true),
+                params: None,
+                observed_counts_per_s_kev: None,
+            };
+            let resp = run_xspec_toolkit(&req);
+            assert_eq!(resp.spectrum.len(), 100);
+            assert!(resp.fluxes.unabsorbed_05_2_cgs > 0.0);
+            assert!(resp.fluxes.unabsorbed_2_10_cgs > 0.0);
+            assert!(resp.fluxes.unabsorbed_05_2_cgs >= resp.fluxes.absorbed_05_2_cgs);
+            assert!(resp.fluxes.unabsorbed_2_10_cgs >= resp.fluxes.absorbed_2_10_cgs);
+            assert!(resp.xspec_xcm.contains("model phabs*("));
+            assert!(resp.xspec_xcm.contains("flux 0.5 2.0"));
+            assert!(resp.xspec_xcm.contains("flux 2.0 10.0"));
+            assert!(resp.sherpa_py.contains("from sherpa.astro import ui"));
+            assert!(resp.sherpa_py.contains("ui.xsphabs.abs1"));
+            assert!(
+                resp.bibtex_refs
+                    .iter()
+                    .any(|b| b.key == "Arnaud1996ASPC..101...17A"),
+                "Missing Arnaud1996ASPC..101...17A BibTeX"
+            );
+            assert!(resp.spectrum.iter().all(|b| b.model_rate.is_finite() && b.ratio.is_finite()));
+        }
+    }
+
+    #[test]
+    fn test_nan_and_inf_input_sanitization() {
+        let mut obs = vec![1.0; 60];
+        obs[0] = f64::NAN;
+        obs[1] = f64::INFINITY;
+        obs[2] = f64::NEG_INFINITY;
+        obs[3] = -5.0;
+
+        let req = XspecToolkitRequest {
+            preset: Some(XspecPreset::SeyfertAgn),
+            instrument: Some(XrayInstrument::XmmEpic),
+            statistic: Some(FitStatistic::Cstat),
+            exposure_ks: Some(f64::NAN),
+            num_bins: Some(60),
+            noise_seed: Some(1),
+            run_fit: Some(false),
+            params: Some(XspecModelParams {
+                nh_1e22: f64::NAN,
+                apec_kt_kev: f64::INFINITY,
+                apec_z_solar: f64::NEG_INFINITY,
+                apec_norm: f64::NAN,
+                pl_gamma: f64::INFINITY,
+                pl_norm: f64::NAN,
+                diskbb_tin_kev: f64::NEG_INFINITY,
+                diskbb_norm: f64::NAN,
+            }),
+            observed_counts_per_s_kev: Some(obs),
+        };
+
+        let resp = run_xspec_toolkit(&req);
+        assert!(resp.exposure_ks.is_finite() && resp.exposure_ks >= 1.0);
+        assert!(resp.fit_stats.c_stat.is_finite());
+        assert!(resp.fit_stats.chi2.is_finite());
+        assert!(resp.fluxes.unabsorbed_05_2_cgs.is_finite());
+        assert!(resp.fluxes.unabsorbed_2_10_cgs.is_finite());
+        assert!(resp
+            .spectrum
+            .iter()
+            .all(|b| b.observed_rate.is_finite() && b.model_rate.is_finite() && b.ratio.is_finite() && b.delta_chi.is_finite()));
+    }
+
+    #[test]
+    fn test_detect_external_xspec_bridge_reports_native_engine() {
+        let status = detect_external_xspec_bridge();
+        assert!(status.native_available);
+        assert_eq!(status.native_engine, "cgs-core::xspec_toolkit");
+        assert!(status.export_formats.iter().any(|f| f == "xspec_fit.xcm"));
+        assert!(status.export_formats.iter().any(|f| f == "run_sherpa.py"));
+        assert!(!status.active_mode.is_empty());
+    }
+
+    #[test]
+    fn test_apec_fe_xxv_line_scales_with_metallicity() {
+        let f_z0 = apec_photon_flux(6.700, 5.5, 0.0, 0.05);
+        let f_z1 = apec_photon_flux(6.700, 5.5, 1.0, 0.05);
+        let f_z2 = apec_photon_flux(6.700, 5.5, 2.0, 0.05);
+        assert!(f_z1 > f_z0, "Fe XXV 6.7 keV line must raise flux at Z=1");
+        assert!(
+            ((f_z2 - f_z0) - 2.0 * (f_z1 - f_z0)).abs() < 1.0e-12,
+            "APEC line excess must scale linearly with Z"
+        );
+    }
+
+    #[test]
+    fn test_diskbb_hardens_with_inner_temperature() {
+        let soft_ratio = diskbb_photon_flux(5.0, 0.5, 0.1) / diskbb_photon_flux(1.0, 0.5, 0.1);
+        let hot_ratio = diskbb_photon_flux(5.0, 1.5, 0.1) / diskbb_photon_flux(1.0, 1.5, 0.1);
+        assert!(
+            hot_ratio > soft_ratio,
+            "Higher T_in diskbb must produce a harder 5 keV / 1 keV ratio"
+        );
+    }
+}

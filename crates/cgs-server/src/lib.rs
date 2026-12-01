@@ -1034,7 +1034,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/hosted/spectrum", get(routes_hosted::hosted_spectrum_handler))
         .route("/portals/{*path}", get(routes_hosted::portals_asset_handler))
         .route("/ws/telemetry", get(routes_system::ws_telemetry_handler))
-        .route("/ws/live", get(live_rpc::ws_live_handler));
+        .route("/ws/live", get(live_rpc::ws_live_handler))
+        .route("/api/toolkits/xspec/run", post(xspec_toolkit_run_handler))
+        .route("/api/toolkits/xspec/status", get(xspec_toolkit_status_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
     let api = routes_labs::mount_science_lab_routes(core_routes)
@@ -1165,6 +1167,39 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+async fn xspec_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::xspec_toolkit::XspecToolkitRequest>,
+) -> axum::Json<cgs_core::xspec_toolkit::XspecToolkitResponse> {
+    let resp = tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req))
+        .await
+        .unwrap_or_else(|_| {
+            cgs_core::xspec_toolkit::run_xspec_toolkit(
+                &cgs_core::xspec_toolkit::XspecToolkitRequest::default(),
+            )
+        });
+    axum::Json(resp)
+}
+
+async fn xspec_toolkit_status_handler() -> axum::Json<cgs_core::xspec_toolkit::XspecBridgeStatus> {
+    let status = tokio::task::spawn_blocking(cgs_core::xspec_toolkit::detect_external_xspec_bridge)
+        .await
+        .unwrap_or_else(|_| cgs_core::xspec_toolkit::XspecBridgeStatus {
+            native_engine: "cgs-core::xspec_toolkit".to_string(),
+            native_available: true,
+            xspec_available: false,
+            xspec_path: None,
+            sherpa_available: false,
+            sherpa_version: None,
+            active_mode: "native_rust".to_string(),
+            export_formats: vec![
+                "xspec_fit.xcm".to_string(),
+                "run_sherpa.py".to_string(),
+                "xspec_sherpa_refs.bib".to_string(),
+            ],
+        });
+    axum::Json(status)
 }
 
 #[cfg(test)]

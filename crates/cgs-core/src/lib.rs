@@ -108,6 +108,7 @@ pub mod voronoi_render;
 pub mod xray;
 pub mod xray_binary;
 pub mod xrism_sz;
+pub mod xspec_toolkit;
 
 pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
 pub use adaptive_svo::{

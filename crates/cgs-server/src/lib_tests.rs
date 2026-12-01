@@ -6199,3 +6199,71 @@ use std::io::Read;
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn test_xspec_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-xspec");
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "preset": "seyfert_agn",
+            "instrument": "xmm_epic",
+            "statistic": "cstat",
+            "exposure_ks": 60.0,
+            "num_bins": 120,
+            "noise_seed": 42,
+            "run_fit": true
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/xspec/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["instrument"], "xmm_epic");
+        assert_eq!(j["spectrum"].as_array().unwrap().len(), 120);
+        assert!(j["fluxes"]["unabsorbed_05_2_cgs"].as_f64().unwrap() > 0.0);
+        assert!(j["fluxes"]["unabsorbed_2_10_cgs"].as_f64().unwrap() > 0.0);
+        assert!(j["xspec_xcm"].as_str().unwrap().contains("model phabs*("));
+        assert!(j["sherpa_py"].as_str().unwrap().contains("from sherpa.astro import ui"));
+        assert!(j["bibtex_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"] == "Arnaud1996ASPC..101...17A"));
+    }
+
+    #[tokio::test]
+    async fn test_xspec_toolkit_status_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-xspec-status");
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/xspec/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["native_available"], true);
+        assert_eq!(j["native_engine"], "cgs-core::xspec_toolkit");
+        assert!(j["export_formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "xspec_fit.xcm"));
+    }

@@ -954,6 +954,7 @@ function bootstrap(): void {
   let openReionization = (): void => {};
   let openNeutronStar = (): void => {};
   let openXrayBinary = (): void => {};
+  let openXspecToolkit = (): void => {};
   let openGrbAfterglow = (): void => {};
   let openBlazarNeutrino = (): void => {};
   let openPdrAstrochem = (): void => {};
@@ -1283,6 +1284,12 @@ function bootstrap(): void {
     'xrismSz',
     () => import('./components/XrismSzModal'),
     (m) => new m.XrismSzModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const xspecToolkitModal = createLazyModal(
+    'xspecToolkit',
+    () => import('./components/XspecToolkitModal'),
+    (m) => new m.XspecToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const gwSmbhModal = createLazyModal(
@@ -3493,6 +3500,10 @@ function bootstrap(): void {
     void xrayBinaryModal.open();
   };
 
+  openXspecToolkit = () => {
+    void xspecToolkitModal.open();
+  };
+
   openGrbAfterglow = () => {
     void grbAfterglowModal.open();
   };
@@ -4442,6 +4453,7 @@ function bootstrap(): void {
     onOpenGwSmbh: () => openGwSmbh(),
     onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenXrayBinary: () => openXrayBinary(),
+    onOpenXspecToolkit: () => openXspecToolkit(),
     onOpenNeutronStar: () => openNeutronStar(),
     onOpenBlazarNeutrino: () => openBlazarNeutrino(),
     onOpenGrbAfterglow: () => openGrbAfterglow(),
