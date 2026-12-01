@@ -1416,6 +1416,27 @@ fn run_bounded_probe_command(
     }
 }
 
+fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(py) = cgs_python {
+        let trimmed = py.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_string());
+        }
+    }
+    for fallback in ["python3", "python"] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+    candidates
+}
+
+fn python_probe_candidates() -> Vec<String> {
+    let env_py = std::env::var("CGS_PYTHON").ok();
+    python_probe_candidates_from_env(env_py.as_deref())
+}
+
 /// Perform an uncached, shared-deadline (`<= 2.5s`), path-free local bridge probe for
 /// `enzo`, `pygrackle`, and `yt`. Never exposes `sys.executable` or raw filesystem paths.
 fn detect_local_enzo_grackle_uncached() -> EnzoGrackleEngineStatus {
@@ -1429,7 +1450,7 @@ fn detect_local_enzo_grackle_uncached() -> EnzoGrackleEngineStatus {
         .and_then(sanitize_version_string)
         .or_else(|| enzo_available.then(|| "installed".to_string()));
 
-    // 2. Probe `pygrackle` and `yt` in one isolated Python invocation (NEVER reading sys.executable)
+    // 2. Probe `pygrackle` and `yt` via CGS_PYTHON / python3 / python (NEVER reading sys.executable)
     const PY_PROBE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
 def check(name):
     if iu.find_spec(name) is None:
@@ -1445,22 +1466,35 @@ print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
     let mut yt_available = false;
     let mut yt_version = None;
 
-    if let Some(raw_json) = run_bounded_probe_command("python3", &["-I", "-c", PY_PROBE], deadline) {
-        #[derive(Deserialize)]
-        struct PyProbeOut {
-            pygrackle: Option<String>,
-            yt: Option<String>,
+    #[derive(Deserialize)]
+    struct PyProbeOut {
+        pygrackle: Option<String>,
+        yt: Option<String>,
+    }
+
+    for py_bin in python_probe_candidates() {
+        if Instant::now() >= deadline {
+            break;
         }
-        if let Ok(parsed) = serde_json::from_str::<PyProbeOut>(raw_json.trim()) {
-            if let Some(ver) = parsed.pygrackle {
-                pygrackle_available = true;
-                pygrackle_version =
-                    sanitize_version_string(&ver).or_else(|| Some("installed".to_string()));
-            }
-            if let Some(ver) = parsed.yt {
-                yt_available = true;
-                yt_version =
-                    sanitize_version_string(&ver).or_else(|| Some("installed".to_string()));
+        if let Some(raw_json) = run_bounded_probe_command(&py_bin, &["-c", PY_PROBE], deadline) {
+            if let Ok(parsed) = serde_json::from_str::<PyProbeOut>(raw_json.trim()) {
+                if !pygrackle_available {
+                    if let Some(ver) = parsed.pygrackle {
+                        pygrackle_available = true;
+                        pygrackle_version = sanitize_version_string(&ver)
+                            .or_else(|| Some("installed".to_string()));
+                    }
+                }
+                if !yt_available {
+                    if let Some(ver) = parsed.yt {
+                        yt_available = true;
+                        yt_version = sanitize_version_string(&ver)
+                            .or_else(|| Some("installed".to_string()));
+                    }
+                }
+                if pygrackle_available && yt_available {
+                    break;
+                }
             }
         }
     }
@@ -1792,11 +1826,35 @@ mod tests {
     fn bounded_probe_kills_hung_subprocess_within_deadline() {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(120);
-        let res = run_bounded_probe_command("python3", &["-I", "-c", "import time; time.sleep(10)"], deadline);
+        let res = run_bounded_probe_command("python3", &["-c", "import time; time.sleep(10)"], deadline);
         assert!(res.is_none());
         assert!(
             start.elapsed() < Duration::from_secs(2),
             "Hung probe subprocess must be killed and reaped promptly"
+        );
+    }
+
+    #[test]
+    fn python_probe_candidates_prioritize_cgs_python_and_deduplicate() {
+        assert_eq!(
+            python_probe_candidates_from_env(Some("  /opt/conda/envs/astro/bin/python  ")),
+            vec![
+                "/opt/conda/envs/astro/bin/python".to_string(),
+                "python3".to_string(),
+                "python".to_string(),
+            ]
+        );
+        assert_eq!(
+            python_probe_candidates_from_env(Some("python3")),
+            vec!["python3".to_string(), "python".to_string()]
+        );
+        assert_eq!(
+            python_probe_candidates_from_env(Some("   ")),
+            vec!["python3".to_string(), "python".to_string()]
+        );
+        assert_eq!(
+            python_probe_candidates_from_env(None),
+            vec!["python3".to_string(), "python".to_string()]
         );
     }
 }

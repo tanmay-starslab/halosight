@@ -81,7 +81,8 @@ describe('CambClassToolkitModal registration, Dual-Engine wiring, and WCAG 2.2 A
     assert.match(src, /bindRovingTablist/);
     assert.match(src, /syncRovingTablistState/);
     assert.match(src, /:focus-visible/);
-    assert.match(src, /previouslyFocused\?\.focus\(\)/);
+    assert.match(src, /if \(this\.previouslyFocused && document\.contains\(this\.previouslyFocused\)\)/);
+    assert.match(src, /this\.previouslyFocused\.focus\(\)/);
     assert.match(src, /import \{ safeExp, safeFixed \} from '\.\.\/utils\/safeFormat'/);
 
     const fillTextCalls = src.match(/fillText\([^)]*\)/g) ?? [];

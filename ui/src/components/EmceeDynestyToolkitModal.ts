@@ -255,6 +255,7 @@ export class EmceeDynestyToolkitModal {
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
   private runGeneration = 0;
+  private statusGeneration = 0;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private resizeHandler: (() => void) | null = null;
@@ -278,11 +279,14 @@ export class EmceeDynestyToolkitModal {
     }
     if (!this.dialog) return;
 
-    this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!this.isOpen) {
+      this.previouslyFocused =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     this.isOpen = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    this.attachGlobalListeners();
     this.syncControlsFromParams();
     this.updateTabUi();
 
@@ -297,6 +301,7 @@ export class EmceeDynestyToolkitModal {
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelPendingWork();
+    this.detachGlobalListeners();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
@@ -308,17 +313,10 @@ export class EmceeDynestyToolkitModal {
 
   public destroy(): void {
     this.cancelPendingWork();
+    this.detachGlobalListeners();
     if (this.unbindTablist) {
       this.unbindTablist();
       this.unbindTablist = null;
-    }
-    if (this.keydownHandler) {
-      document.removeEventListener('keydown', this.keydownHandler);
-      this.keydownHandler = null;
-    }
-    if (this.resizeHandler) {
-      window.removeEventListener('resize', this.resizeHandler);
-      this.resizeHandler = null;
     }
     this.el.remove();
     this.dialog = null;
@@ -326,6 +324,8 @@ export class EmceeDynestyToolkitModal {
   }
 
   private cancelPendingWork(): void {
+    this.runGeneration += 1;
+    this.statusGeneration += 1;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -334,6 +334,57 @@ export class EmceeDynestyToolkitModal {
     this.runAbort = null;
     this.statusAbort?.abort();
     this.statusAbort = null;
+  }
+
+  private attachGlobalListeners(): void {
+    if (!this.keydownHandler) {
+      this.keydownHandler = (e: KeyboardEvent) => {
+        if (!this.isOpen || !this.dialog) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.close();
+          return;
+        }
+        if (e.key === 'Tab') {
+          const focusables = Array.from(
+            this.dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = document.activeElement;
+          const inside = active !== null && this.dialog.contains(active);
+          if (e.shiftKey && (!inside || active === first)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && (!inside || active === last)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      };
+      document.addEventListener('keydown', this.keydownHandler);
+    }
+
+    if (!this.resizeHandler) {
+      this.resizeHandler = () => {
+        if (this.isOpen && this.lastResponse) {
+          this.renderActiveCanvas();
+        }
+      };
+      window.addEventListener('resize', this.resizeHandler);
+    }
+  }
+
+  private detachGlobalListeners(): void {
+    if (this.keydownHandler) {
+      document.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
+    }
+    if (this.resizeHandler) {
+      window.removeEventListener('resize', this.resizeHandler);
+      this.resizeHandler = null;
+    }
   }
 
   private mount(): void {
@@ -583,38 +634,6 @@ export class EmceeDynestyToolkitModal {
       void navigator.clipboard?.writeText(this.lastResponse.bibtex);
       this.opts.onNotify?.('Copied BibTeX citations', 'Foreman-Mackey+13 & Speagle 2020');
     });
-
-    this.keydownHandler = (e: KeyboardEvent) => {
-      if (!this.isOpen || !this.dialog) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        this.close();
-        return;
-      }
-      if (e.key === 'Tab') {
-        const focusables = Array.from(
-          this.dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener('keydown', this.keydownHandler);
-
-    this.resizeHandler = () => {
-      if (this.isOpen && this.lastResponse) {
-        this.renderActiveCanvas();
-      }
-    };
-    window.addEventListener('resize', this.resizeHandler);
   }
 
   private syncControlsFromParams(): void {
@@ -685,12 +704,14 @@ export class EmceeDynestyToolkitModal {
     this.statusAbort?.abort();
     const controller = new AbortController();
     this.statusAbort = controller;
+    const statusGen = ++this.statusGeneration;
     try {
       const res = await fetch(`${API_BASE}/api/toolkits/emcee-dynesty/status`, {
         signal: controller.signal,
       });
-      if (!res.ok) return;
+      if (!this.isOpen || this.statusAbort !== controller || statusGen !== this.statusGeneration || !res.ok) return;
       const data = (await res.json()) as EmceeDynestyBridgeStatus;
+      if (!this.isOpen || this.statusAbort !== controller || statusGen !== this.statusGeneration) return;
       const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
       if (pill) {
         if (data.emcee_available && data.dynesty_available) {
@@ -705,7 +726,7 @@ export class EmceeDynestyToolkitModal {
         pill.title = data.message;
       }
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return;
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
     }
   }
 
@@ -736,13 +757,23 @@ export class EmceeDynestyToolkitModal {
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
-      if (!res.ok || gen !== this.runGeneration) return;
+      if (!this.isOpen || gen !== this.runGeneration) return;
+      if (!res.ok) {
+        const errObj = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!this.isOpen || gen !== this.runGeneration) return;
+        this.opts.onNotify?.(
+          'Bayesian inference error',
+          errObj.error ?? `emcee/dynesty request failed (HTTP ${res.status})`,
+        );
+        return;
+      }
       const data = (await res.json()) as EmceeDynestyResponse;
-      if (gen !== this.runGeneration) return;
+      if (!this.isOpen || gen !== this.runGeneration) return;
       this.lastResponse = data;
       this.renderResults(data);
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return;
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
+      if (!this.isOpen || gen !== this.runGeneration) return;
       this.opts.onNotify?.('Bayesian inference error', 'Could not complete emcee/dynesty run');
     }
   }
