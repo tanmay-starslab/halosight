@@ -238,6 +238,26 @@ mod tests {
         assert!(body["voronoi_bins"].as_array().unwrap().len() >= 16);
         assert!(body["mpb_track"].as_array().unwrap().len() >= 16);
 
+        // High-z preset -> snapshot 33 in exported run_sublink.py and no synthetic SUBFIND_ID literal
+        let res_highz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"tng50_highz_starburst"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_highz.status(), StatusCode::OK);
+        let bytes_h = res_highz.into_body().collect().await.unwrap().to_bytes();
+        let body_h: Value = serde_json::from_slice(&bytes_h).unwrap();
+        let script_h = body_h["run_sublink_py"].as_str().unwrap();
+        assert!(script_h.contains("SNAP_NUM = 33"));
+        assert!(!script_h.contains("SUBFIND_ID ="));
+
         // Explicit preset: null -> custom mode preserved
         let res_custom = app
             .oneshot(
