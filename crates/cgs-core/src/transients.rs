@@ -1787,19 +1787,20 @@ pub fn compute_snr_feedback(
             let p_r = p_init + (p_sf - p_init) * ((t_yr / t_sf_yr).powf(0.6));
             (r_pc, v_kms, p_r, 0.717 * e_sn_51, "Sedov-Taylor")
         } else if t_yr < t_merge_yr {
-            // Pressure-Driven Snowplow (R ~ t^(2/7))
+            // Pressure-Driven Snowplow (R ~ t^(2/7)): adiabatic γ=5/3 interior has
+            // V ~ R^3 ~ u^(6/7), P ~ R^-5 ~ u^(-10/7), so E_th = (3/2) P V ~ R^-2 ~ u^(-4/7).
             let u = t_yr / t_sf_yr;
             let r_pc = r_sf_pc * u.powf(2.0 / 7.0);
             let v_kms = ((2.0 / 7.0) * r_pc * PC_CM / (t_yr * YR_S)) / KMS_TO_CMS;
             let p_r = p_sf + (p_term - p_sf) * (1.0 - u.powf(-3.0 / 7.0));
-            let e_th = 0.717 * e_sn_51 * u.powf(-10.0 / 7.0);
+            let e_th = 0.717 * e_sn_51 * u.powf(-4.0 / 7.0);
             (r_pc, v_kms, p_r, e_th, "Pressure-Driven Snowplow")
         } else {
             // Momentum-Conserving Snowplow / Merged into ISM
             let u_m = t_yr / t_merge_yr;
             let r_pc = r_merge_pc * u_m.powf(0.25);
             let v_kms = (c_s_kms * u_m.powf(-0.75)).max(c_s_kms * 0.25);
-            let e_th = 0.717 * e_sn_51 * (t_merge_yr / t_sf_yr).powf(-10.0 / 7.0) * u_m.powf(-1.5);
+            let e_th = 0.717 * e_sn_51 * (t_merge_yr / t_sf_yr).powf(-4.0 / 7.0) * u_m.powf(-1.5);
             (r_pc, v_kms, p_term, e_th, "ISM Fade / MCS")
         };
 
@@ -2369,6 +2370,86 @@ mod tests {
         assert!((res.r_sf_pc - 22.6).abs() < 0.5);
         assert!(!res.evolution.is_empty());
         assert!(!res.density_scaling.is_empty());
+    }
+
+    #[test]
+    fn test_snr_pds_thermal_energy_minus_four_sevenths_and_continuity() {
+        let req = SnrFeedbackRequest {
+            e_sn_51: Some(1.0),
+            n_h_cm3: Some(1.0),
+            metallicity_zsun: Some(1.0),
+            c_s_kms: Some(10.0),
+            n_points: Some(220),
+            ..Default::default()
+        };
+        let res = compute_snr_feedback(&req, None);
+        let e_th_sf = 0.717 * res.e_sn_51;
+
+        let st_pts: Vec<_> = res
+            .evolution
+            .iter()
+            .filter(|p| p.phase == "Sedov-Taylor")
+            .collect();
+        let pds_pts: Vec<_> = res
+            .evolution
+            .iter()
+            .filter(|p| p.phase == "Pressure-Driven Snowplow")
+            .collect();
+        let mcs_pts: Vec<_> = res
+            .evolution
+            .iter()
+            .filter(|p| p.phase == "ISM Fade / MCS")
+            .collect();
+
+        assert!(st_pts.len() >= 2, "Expected Sedov-Taylor points");
+        assert!(pds_pts.len() >= 2, "Expected PDS points");
+        assert!(mcs_pts.len() >= 2, "Expected MCS points");
+
+        // Verify E_th(t) = 0.717 * E_SN * (t / t_sf)^(-4/7) across all PDS points
+        for p in &pds_pts {
+            let expected = e_th_sf * (p.time_yr / res.t_sf_yr).powf(-4.0 / 7.0);
+            let rel_err = (p.e_thermal_51 - expected).abs() / expected;
+            assert!(
+                rel_err < 1e-12,
+                "PDS E_th mismatch at t={:.3e} yr: got {:.6e}, expected {:.6e}",
+                p.time_yr,
+                p.e_thermal_51,
+                expected
+            );
+        }
+
+        // Verify exact log-log slope d ln(E_th) / d ln(t) = -4/7 across PDS
+        let p_first = pds_pts.first().unwrap();
+        let p_last = pds_pts.last().unwrap();
+        let slope = (p_last.e_thermal_51 / p_first.e_thermal_51).ln()
+            / (p_last.time_yr / p_first.time_yr).ln();
+        assert!(
+            (slope - (-4.0 / 7.0)).abs() < 1e-12,
+            "PDS thermal energy slope must be -4/7, got {slope}"
+        );
+
+        // Continuity at t_sf: Sedov-Taylor limit matches PDS limit at t_sf
+        let st_last = st_pts.last().unwrap();
+        let pds_at_tsf = p_first.e_thermal_51 * (p_first.time_yr / res.t_sf_yr).powf(4.0 / 7.0);
+        assert!(
+            (st_last.e_thermal_51 - pds_at_tsf).abs() / e_th_sf < 1e-12,
+            "Discontinuity at t_sf: ST={:.6e}, PDS(t_sf+)={:.6e}",
+            st_last.e_thermal_51,
+            pds_at_tsf
+        );
+
+        // Continuity at t_merge: PDS limit matches MCS limit at t_merge
+        let mcs_first = mcs_pts.first().unwrap();
+        let pds_at_tmerge =
+            p_last.e_thermal_51 * (res.t_merge_yr / p_last.time_yr).powf(-4.0 / 7.0);
+        let mcs_at_tmerge =
+            mcs_first.e_thermal_51 * (mcs_first.time_yr / res.t_merge_yr).powf(1.5);
+        assert!(
+            (pds_at_tmerge - mcs_at_tmerge).abs() / pds_at_tmerge < 1e-12,
+            "Discontinuity at t_merge: PDS(t_merge-)={:.6e}, MCS(t_merge+)={:.6e}",
+            pds_at_tmerge,
+            mcs_at_tmerge
+        );
     }
 
     #[test]
