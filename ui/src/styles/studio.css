@@ -37543,6 +37543,333 @@ html[data-font-scale='120'] {
   }
 }
 
+/* =========================================================================
+   Prospector Dual-Engine SED Studio (Johnson et al. 2021)
+   ========================================================================= */
+
+.prospector-modal-overlay.toolkit-popout-overlay {
+  padding: 0;
+  background: var(--bg-canvas);
+}
+
+.prospector-modal-overlay.toolkit-popout-overlay .prospector-modal-card {
+  width: 100vw;
+  max-width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+
+.prospector-modal-card {
+  width: min(1180px, 95vw);
+  max-width: 1180px;
+  height: min(860px, 92vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+
+.prospector-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-chrome);
+}
+
+.prospector-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prospector-subtitle {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.prospector-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prospector-layout {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.prospector-sidebar {
+  padding: 14px;
+  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.prospector-control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prospector-label {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.prospector-select {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: var(--fs-sm);
+}
+
+.prospector-slider-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.prospector-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.prospector-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.prospector-slider-head output {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
+}
+
+.prospector-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  color: var(--text-primary);
+  padding: 4px 0;
+}
+
+.prospector-status {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.prospector-main {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.prospector-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.prospector-kpi {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prospector-kpi-label {
+  font-size: var(--fs-2xs);
+  color: var(--text-secondary);
+}
+
+.prospector-kpi-value {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.prospector-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 8px;
+}
+
+.prospector-tab {
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.prospector-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.prospector-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.prospector-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.prospector-canvas-wrap {
+  position: relative;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--canvas-bg);
+}
+
+.prospector-sed-canvas {
+  display: block;
+  width: 100%;
+  height: 340px;
+}
+
+.prospector-sfh-canvas {
+  display: block;
+  width: 100%;
+  height: 230px;
+}
+
+.prospector-hover-readout {
+  padding: 5px 10px;
+  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.prospector-photometry-wrap,
+.prospector-posterior-wrap {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+}
+
+.prospector-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+}
+
+.prospector-table th,
+.prospector-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  text-align: left;
+  color: var(--text-primary);
+}
+
+.prospector-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.prospector-table .num {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+.prospector-script-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prospector-script-btns {
+  display: flex;
+  gap: 8px;
+}
+
+.prospector-code-block {
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: auto;
+  max-height: 360px;
+}
+
+.prospector-bib-block {
+  max-height: 160px;
+}
+
+@media (max-width: 900px) {
+  .prospector-layout {
+    grid-template-columns: 1fr;
+  }
+  .prospector-sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .prospector-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* === CIGALE UV-to-Radio Energy-Balance SED Studio === */
 .cigale-backdrop {
   align-items: center;
@@ -37893,6 +38220,7 @@ html[data-font-scale='120'] {
     grid-template-columns: 1fr;
   }
 }
+
 
 /* ===== Pop-Out Companion Window Shell Override ===== */
 /* Placed last with !important so density, perf-footer, and explorer-mode shell rules never re-introduce a 26px bottom strip or 4px top gap. */
