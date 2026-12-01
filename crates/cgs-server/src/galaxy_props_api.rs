@@ -22,7 +22,8 @@ use cgs_core::{
     snapshot::GasSnapshot,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct GalaxyKinematicsApiRequest {
@@ -230,7 +231,7 @@ fn lookup_catalog_hih2(
 
 enum SnapshotRef {
     Loaded(Arc<LoadedSnapshot>),
-    Demo(Box<GasSnapshot>),
+    Demo(Arc<GasSnapshot>),
 }
 
 impl SnapshotRef {
@@ -240,6 +241,23 @@ impl SnapshotRef {
             Self::Loaded(loaded) => &loaded.snapshot,
             Self::Demo(snap) => snap,
         }
+    }
+}
+
+static FALLBACK_DEMO_CACHE: OnceLock<RwLock<HashMap<&'static str, Arc<GasSnapshot>>>> =
+    OnceLock::new();
+
+fn canonical_fallback_preset(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("demo-icm" | "icm") => "demo-icm",
+        Some("demo-ism" | "ism") => "demo-ism",
+        Some("demo-igm" | "igm") => "demo-igm",
+        _ => "demo-cgm",
     }
 }
 
@@ -256,20 +274,36 @@ async fn resolve_snapshot_or_demo(
             ));
         }
     }
-    let preset = fallback_preset
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("demo-cgm")
-        .to_string();
-    let preset_for_worker = preset.clone();
+    let preset = canonical_fallback_preset(fallback_preset);
+
+    let cache = FALLBACK_DEMO_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(cached) = guard.get(preset) {
+            return Ok((
+                SnapshotRef::Demo(Arc::clone(cached)),
+                format!("preset:{preset}"),
+                true,
+            ));
+        }
+    }
+
     let snap = tokio::task::spawn_blocking(move || {
-        GasSnapshot::load_preset(&preset_for_worker, Some(24_000))
+        GasSnapshot::load_preset(preset, Some(24_000))
             .or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)))
     })
     .await
     .map_err(|_| "Fallback preset loader task failed")?
     .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
-    Ok((SnapshotRef::Demo(Box::new(snap)), format!("preset:{preset}"), true))
+    let arc_snap = Arc::new(snap);
+    if let Ok(mut guard) = cache.write() {
+        let entry = guard.entry(preset).or_insert_with(|| Arc::clone(&arc_snap));
+        return Ok((
+            SnapshotRef::Demo(Arc::clone(entry)),
+            format!("preset:{preset}"),
+            true,
+        ));
+    }
+    Ok((SnapshotRef::Demo(arc_snap), format!("preset:{preset}"), true))
 }
 
 /// `POST /api/analysis/galaxy-kinematics`
@@ -534,5 +568,48 @@ mod tests {
             }
             SnapshotRef::Demo(_) => panic!("expected Loaded variant"),
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_snapshot_or_demo_caches_fallback_preset_arc() {
+        let state = AppState::new("ui/dist", std::env::temp_dir().join("cgs-w55-55b-test-cache"));
+        let (first, source1, is_demo1) = resolve_snapshot_or_demo(&state, Some("demo-cgm"))
+            .await
+            .unwrap();
+        let (second, source2, is_demo2) = resolve_snapshot_or_demo(&state, Some("demo-cgm"))
+            .await
+            .unwrap();
+        assert!(is_demo1 && is_demo2);
+        assert_eq!(source1, "preset:demo-cgm");
+        assert_eq!(source2, "preset:demo-cgm");
+        match (&first, &second) {
+            (SnapshotRef::Demo(a), SnapshotRef::Demo(b)) => {
+                assert_eq!(Arc::as_ptr(a), Arc::as_ptr(b));
+                assert_eq!(a.x_kpc.as_ptr(), b.x_kpc.as_ptr());
+            }
+            _ => panic!("expected Demo variants"),
+        }
+
+        // Arbitrary/unknown preset names must canonicalize to demo-cgm and reuse the same Arc
+        let (invalid1, src_inv1, _) = resolve_snapshot_or_demo(&state, Some("unknown-preset-a"))
+            .await
+            .unwrap();
+        let (invalid2, src_inv2, _) = resolve_snapshot_or_demo(&state, Some("unknown-preset-b"))
+            .await
+            .unwrap();
+        assert_eq!(src_inv1, "preset:demo-cgm");
+        assert_eq!(src_inv2, "preset:demo-cgm");
+        match (&first, &invalid1, &invalid2) {
+            (SnapshotRef::Demo(base), SnapshotRef::Demo(a), SnapshotRef::Demo(b)) => {
+                assert_eq!(Arc::as_ptr(base), Arc::as_ptr(a));
+                assert_eq!(Arc::as_ptr(base), Arc::as_ptr(b));
+            }
+            _ => panic!("expected Demo variants"),
+        }
+        let cache_len = FALLBACK_DEMO_CACHE
+            .get()
+            .and_then(|c| c.read().ok().map(|g| g.len()))
+            .unwrap_or(0);
+        assert!(cache_len <= 4, "cache must remain bounded to the 4 built-in presets");
     }
 }

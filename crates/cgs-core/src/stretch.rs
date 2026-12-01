@@ -270,8 +270,16 @@ pub fn percentile_limits(data: &[f32], lo_pct: f64, hi_pct: f64) -> (f32, f32) {
         return (v, v + 1.0);
     }
 
-    let p_lo = lo_pct.clamp(0.0, 100.0);
-    let p_hi = hi_pct.clamp(p_lo, 100.0);
+    let p_lo = if lo_pct.is_finite() {
+        lo_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let p_hi = if hi_pct.is_finite() {
+        hi_pct.clamp(p_lo, 100.0)
+    } else {
+        100.0
+    };
     let last = finite.len() - 1;
     let idx_lo = ((p_lo / 100.0) * (last as f64)).round() as usize;
     let idx_hi = ((p_hi / 100.0) * (last as f64)).round() as usize;
@@ -638,5 +646,20 @@ mod tests {
             false,
         );
         assert!((q_eq[500] as i32 - 128).abs() <= 8);
+    }
+
+    #[test]
+    fn test_percentile_limits_handles_nan_and_out_of_range_bounds() {
+        let data = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        for (lo, hi) in [
+            (f64::NAN, 99.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (150.0, 50.0),
+            (f64::INFINITY, f64::NEG_INFINITY),
+        ] {
+            let (z1, z2) = percentile_limits(&data, lo, hi);
+            assert!(z1.is_finite() && z2.is_finite() && z1 <= z2);
+        }
     }
 }
