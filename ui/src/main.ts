@@ -5913,14 +5913,9 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
-    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlToolkit === 'galfit' || dlToolkit === 'galfit-toolkit' || dlToolkit === 'statmorph') {
-      requestAnimationFrame(() => {
-        openGalfitToolkit(dlPreset ?? undefined, true);
-      });
-    } else if (dlLab && !deepLinkedWorkflow) {
+    if (dlLab && !deepLinkedWorkflow) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

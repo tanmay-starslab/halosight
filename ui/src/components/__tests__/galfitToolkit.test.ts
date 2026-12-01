@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { GALFIT_PRESETS, stretchValue } from '../GalfitToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { getToolkitById } from '../../lib/toolkitRegistry';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -37,18 +38,27 @@ describe('GALFIT / statmorph 2D Morphology Studio UI', () => {
     }
   });
 
-  it('registers in LabsHubModal and main.ts with full-window ?toolkit=galfit routing', () => {
+  it('registers in LabsHubModal, toolkitRegistry, and main.ts without clashing ?toolkit= routing', () => {
     const entry = LABS_HUB_CATALOG.find((e) => e.id === 'galfit-toolkit');
     assert.ok(entry, 'galfit-toolkit missing from LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenGalfitToolkit');
 
+    const toolkitSpec = getToolkitById('galfit');
+    assert.ok(toolkitSpec, 'galfit missing from toolkitRegistry');
+    assert.equal(toolkitSpec.deepLinkLabId, 'galfit');
+
     const mainSrc = src('main.ts');
     assert.match(mainSrc, /createLazyModal\(\s*'galfitToolkit'/);
-    assert.match(mainSrc, /dlToolkit === 'galfit'/);
+    assert.match(mainSrc, /case 'galfit':/);
+    assert.match(mainSrc, /activateToolkitPopout\(/);
+    assert.ok(
+      !mainSrc.includes("dlToolkit === 'galfit'"),
+      'main.ts must not duplicate ?toolkit=galfit routing on top of activateToolkitPopout',
+    );
     assert.match(mainSrc, /onOpenGalfitToolkit:/);
   });
 
-  it('enforces WCAG 2.2 AA semantics, Dual-Engine endpoints, and zero dot separators', () => {
+  it('enforces WCAG 2.2 AA semantics, AbortController request cancellation, Dual-Engine endpoints, and zero dot separators', () => {
     const modalSrc = src('components/GalfitToolkitModal.ts');
     assert.ok(!modalSrc.includes('\u00b7'), 'Middle dot U+00B7 forbidden in UI');
     assert.ok(!modalSrc.includes('\u2022'), 'Bullet U+2022 forbidden in UI');
@@ -57,6 +67,8 @@ describe('GALFIT / statmorph 2D Morphology Studio UI', () => {
     assert.match(modalSrc, /aria-selected="/);
     assert.match(modalSrc, /aria-modal', 'true'/);
     assert.match(modalSrc, /:focus-visible/);
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /fitRequestGen/);
     assert.match(modalSrc, /\/api\/toolkits\/galfit\/run/);
     assert.match(modalSrc, /\/api\/toolkits\/galfit\/status/);
   });

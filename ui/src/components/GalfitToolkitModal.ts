@@ -500,7 +500,8 @@ export class GalfitToolkitModal {
   private readonly opts: GalfitToolkitModalOptions;
   private isOpenFlag = false;
   private fullWindowMode = false;
-  private loading = false;
+  private fitAbortController: AbortController | null = null;
+  private fitRequestGen = 0;
 
   private presetId = 'exp_disk_n1';
   private includeExpDisk = false;
@@ -565,6 +566,9 @@ export class GalfitToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
+    this.fitRequestGen += 1;
+    this.fitAbortController?.abort();
+    this.fitAbortController = null;
     window.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
     this.el.style.display = 'none';
@@ -805,14 +809,17 @@ export class GalfitToolkitModal {
   }
 
   private async runFit(): Promise<void> {
-    if (this.loading) return;
-    this.loading = true;
+    this.fitAbortController?.abort();
+    const controller = new AbortController();
+    this.fitAbortController = controller;
+    const reqGen = ++this.fitRequestGen;
     this.setStatus('Fitting 2D model...');
 
     try {
       const res = await fetch('/api/toolkits/galfit/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           preset: this.presetId,
           width: 64,
@@ -823,23 +830,35 @@ export class GalfitToolkitModal {
           max_iter: 40,
         }),
       });
+      if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
       if (!res.ok) {
         const err = await res.text();
         throw new Error(err || `HTTP ${res.status}`);
       }
-      this.lastResult = (await res.json()) as GalfitToolkitResponse;
+      const data = (await res.json()) as GalfitToolkitResponse;
+      if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
+      this.lastResult = data;
       this.setStatus(
         this.lastResult.fit_stats.converged
           ? `Converged (${this.lastResult.fit_stats.iterations} iter)`
-          : `Max iter (${this.lastResult.fit_stats.iterations})`,
+          : `Stalled / max iter (${this.lastResult.fit_stats.iterations})`,
       );
       this.renderAll();
     } catch (err) {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError')
+      ) {
+        return;
+      }
+      if (reqGen !== this.fitRequestGen || !this.isOpenFlag) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Fit error: ${msg}`);
       this.opts.onNotify?.('GALFIT fit failed', msg);
     } finally {
-      this.loading = false;
+      if (reqGen === this.fitRequestGen && this.fitAbortController === controller) {
+        this.fitAbortController = null;
+      }
     }
   }
 

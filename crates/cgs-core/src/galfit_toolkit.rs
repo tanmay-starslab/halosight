@@ -325,6 +325,15 @@ pub fn sersic_ie_from_flux(f_tot: f64, r_e: f64, n: f64, q: f64) -> f64 {
     f_tot.max(1e-12) * (-ln_denom).exp()
 }
 
+/// Wrap a GALFIT position angle in degrees into `[-90, 90)` in O(1) time.
+#[inline]
+fn wrap_pa_deg(pa_deg: f64) -> f64 {
+    if !pa_deg.is_finite() {
+        return 0.0;
+    }
+    ((pa_deg + 90.0).rem_euclid(180.0)) - 90.0
+}
+
 /// Elliptical radius $r_{\mathrm{ell}}$ in GALFIT convention (PA = 0° along +y, +90° along -x).
 #[inline]
 fn elliptical_radius(dx: f64, dy: f64, q: f64, sin_pa: f64, cos_pa: f64) -> f64 {
@@ -774,14 +783,8 @@ pub fn estimate_initial_sersic(
         let r_e_est = (lam1.sqrt() * 1.15).clamp(1.5, (width.min(height) as f64) * 0.35);
         // Principal axis angle in image coordinates (from +x toward +y)
         let theta_x = 0.5 * (2.0 * mxy).atan2(mxx - myy);
-        // Convert to GALFIT PA (0 deg = +y, +90 deg = -x): theta_galfit = pi/2 - theta_x
-        let mut pa = (PI * 0.5 - theta_x).to_degrees();
-        while pa > 90.0 {
-            pa -= 180.0;
-        }
-        while pa < -90.0 {
-            pa += 180.0;
-        }
+        // Convert to GALFIT PA (0 deg = +y, +90 deg = -x): u_maj = (-sin PA, cos PA) => PA = theta_x - pi/2
+        let pa = wrap_pa_deg((theta_x - PI * 0.5).to_degrees());
         (r_e_est, q_est, pa)
     } else {
         (6.0, 0.8, 0.0)
@@ -871,24 +874,16 @@ fn clamp_params(p: &mut [f64], width: usize, height: usize, two_comp: bool) {
     p[3] = p[3].clamp(0.4, rmax); // r_e
     p[4] = p[4].clamp(0.3, 8.0); // n
     p[5] = p[5].clamp(0.12, 1.0); // q
-    // Wrap PA into [-90, 90]
-    while p[6] > 90.0 {
-        p[6] -= 180.0;
-    }
-    while p[6] < -90.0 {
-        p[6] += 180.0;
-    }
+    // Wrap PA into [-90, 90) in O(1)
+    p[6] = wrap_pa_deg(p[6]);
     // p[7] = sky (unbounded finite)
-    if two_comp && p.len() >= 12 {
-        p[8] = p[8].clamp(5.0, 35.0); // disk m_tot
-        p[9] = p[9].clamp(0.5, rmax); // disk r_s
-        p[10] = p[10].clamp(0.12, 1.0); // disk q
-        while p[11] > 90.0 {
-            p[11] -= 180.0;
-        }
-        while p[11] < -90.0 {
-            p[11] += 180.0;
-        }
+    if two_comp && p.len() >= 14 {
+        p[8] = p[8].clamp(2.0, w - 3.0); // disk x0
+        p[9] = p[9].clamp(2.0, h - 3.0); // disk y0
+        p[10] = p[10].clamp(5.0, 35.0); // disk m_tot
+        p[11] = p[11].clamp(0.5, rmax); // disk r_s
+        p[12] = p[12].clamp(0.12, 1.0); // disk q
+        p[13] = wrap_pa_deg(p[13]); // disk pa_deg
     }
 }
 
@@ -907,14 +902,14 @@ fn params_to_spec(
         q: p[5],
         pa_deg: p[6],
     };
-    let exp_disk = if two_comp && p.len() >= 12 {
+    let exp_disk = if two_comp && p.len() >= 14 {
         Some(ExpDiskComponent {
-            x0: p[0],
-            y0: p[1],
-            m_tot: p[8],
-            r_s: p[9],
-            q: p[10],
-            pa_deg: p[11],
+            x0: p[8],
+            y0: p[9],
+            m_tot: p[10],
+            r_s: p[11],
+            q: p[12],
+            pa_deg: p[13],
         })
     } else {
         None
@@ -939,7 +934,7 @@ pub fn fit_galfit_2d_lm(
 ) -> (GalfitModelSpec, SersicUncertainties, GalfitFitStats, Vec<f64>) {
     let npix = width * height;
     let two_comp = initial.exp_disk.is_some();
-    let npar = if two_comp { 12 } else { 8 };
+    let npar = if two_comp { 14 } else { 8 };
 
     // Estimate per-pixel 1-sigma weight from border MAD + Poisson floor
     let sky_est = estimate_border_sky(data, width, height);
@@ -982,13 +977,13 @@ pub fn fit_galfit_2d_lm(
         initial.sky_level,
     ];
     if let Some(ref d) = initial.exp_disk {
-        params.extend_from_slice(&[d.m_tot, d.r_s, d.q, d.pa_deg]);
+        params.extend_from_slice(&[d.x0, d.y0, d.m_tot, d.r_s, d.q, d.pa_deg]);
     }
     clamp_params(&mut params, width, height, two_comp);
 
     let step_sizes: Vec<f64> = if two_comp {
         vec![
-            1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3, 2e-3, 5e-3, 2e-3, 5e-2,
+            1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3, 1e-3, 1e-3, 2e-3, 5e-3, 2e-3, 5e-2,
         ]
     } else {
         vec![1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3]
@@ -1099,8 +1094,11 @@ pub fn fit_galfit_2d_lm(
             lambda = (lambda * 5.0).min(1e7);
         }
 
-        if converged || !accepted && lambda >= 1e6 {
-            converged = true;
+        if converged {
+            break;
+        }
+        if !accepted && lambda >= 1e6 {
+            // Optimizer stalled without reducing chi-square; leave `converged = false`.
             break;
         }
     }
@@ -1238,13 +1236,8 @@ pub fn compute_statmorph_diagnostics(
         let lam2 = (0.5 * (tr - disc)).max(0.0);
         let q = (lam2 / lam1).sqrt().clamp(0.0, 1.0);
         let theta_x = 0.5 * (2.0 * mxy).atan2(mxx - myy);
-        let mut pa = (PI * 0.5 - theta_x).to_degrees();
-        while pa > 90.0 {
-            pa -= 180.0;
-        }
-        while pa < -90.0 {
-            pa += 180.0;
-        }
+        // GALFIT convention: u_maj = (-sin PA, cos PA) => PA = theta_x - pi/2
+        let pa = wrap_pa_deg((theta_x - PI * 0.5).to_degrees());
         (1.0 - q, pa)
     } else {
         (0.0, 0.0)
@@ -2031,7 +2024,9 @@ pub fn run_galfit_toolkit(req: &GalfitToolkitRequest) -> Result<GalfitToolkitRes
             )
         };
 
-    let include_exp_disk = req.include_exp_disk.unwrap_or(auto_two_comp);
+    let include_exp_disk = req
+        .include_exp_disk
+        .unwrap_or(auto_two_comp || req.initial_exp_disk.is_some());
     let (est_sersic, est_sky) = estimate_initial_sersic(&data_image, width, height, mag_zeropoint);
     let init_sersic = req.initial_sersic.unwrap_or(est_sersic);
     let init_disk = if include_exp_disk {
@@ -2359,5 +2354,195 @@ mod tests {
         assert!(bridge.engine_mode == "dual_engine" || bridge.engine_mode == "native_rust");
         assert!(!bridge.native_engine.is_empty());
         assert!(bridge.install_hint.contains("statmorph"));
+    }
+
+    #[test]
+    fn huge_pa_deg_wraps_in_o1_without_hanging() {
+        let req = GalfitToolkitRequest {
+            preset: Some("exp_disk_n1".to_string()),
+            image: None,
+            width: Some(32),
+            height: Some(32),
+            psf_fwhm_px: Some(2.0),
+            mag_zeropoint: Some(25.0),
+            plate_scale_arcsec: Some(0.06),
+            snr: Some(0.0),
+            seed: Some(1),
+            include_exp_disk: Some(true),
+            initial_sersic: Some(SersicComponent {
+                x0: 15.5,
+                y0: 15.5,
+                m_tot: 15.0,
+                r_e: 6.0,
+                n: 1.0,
+                q: 0.7,
+                pa_deg: 1e20,
+            }),
+            initial_exp_disk: Some(ExpDiskComponent {
+                x0: 15.5,
+                y0: 15.5,
+                m_tot: 16.0,
+                r_s: 5.0,
+                q: 0.65,
+                pa_deg: -1e20,
+            }),
+            max_iter: Some(3),
+            object_name: Some("HUGE_PA_TEST".to_string()),
+        };
+        let resp = run_galfit_toolkit(&req).expect("huge finite PA should wrap in O(1)");
+        let s_pa = resp.fitted_model.sersic.pa_deg;
+        assert!(
+            s_pa.is_finite() && (-90.0..=90.0).contains(&s_pa),
+            "sersic PA out of range: {s_pa}"
+        );
+        let d_pa = resp
+            .fitted_model
+            .exp_disk
+            .expect("exp_disk present")
+            .pa_deg;
+        assert!(
+            d_pa.is_finite() && (-90.0..=90.0).contains(&d_pa),
+            "disk PA out of range: {d_pa}"
+        );
+    }
+
+    #[test]
+    fn moment_estimator_and_statmorph_match_galfit_pa_sign_convention() {
+        for &true_pa in &[45.0_f64, -25.0_f64, 30.0_f64] {
+            let w = 64;
+            let h = 64;
+            let spec = GalfitModelSpec {
+                sersic: SersicComponent {
+                    x0: 31.5,
+                    y0: 31.5,
+                    m_tot: 15.0,
+                    r_e: 9.0,
+                    n: 1.0,
+                    q: 0.45,
+                    pa_deg: true_pa,
+                },
+                exp_disk: None,
+                sky_level: 1.0,
+                mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+                psf_fwhm_px: 1.5,
+            };
+            let img = render_galfit_model(&spec, w, h);
+            let (est, _sky) = estimate_initial_sersic(&img, w, h, DEFAULT_MAG_ZEROPOINT);
+            let diag = compute_statmorph_diagnostics(&img, w, h, Some(1.0));
+            assert!(
+                (est.pa_deg - true_pa).abs() < 2.0,
+                "estimate_initial_sersic PA mismatch for true_pa={true_pa}: got {:.2}",
+                est.pa_deg
+            );
+            assert!(
+                (diag.pa_mom_deg - true_pa).abs() < 2.0,
+                "statmorph.pa_mom_deg mismatch for true_pa={true_pa}: got {:.2}",
+                diag.pa_mom_deg
+            );
+        }
+    }
+
+    #[test]
+    fn lm_damping_stall_reports_converged_false() {
+        // Constant zero image with an initial model far from data at clamped boundary:
+        // when LM cannot reduce chi2 and hits lambda >= 1e6, converged must remain false.
+        let w = 32;
+        let h = 32;
+        let zero_img = vec![0.0_f64; w * h];
+        // Start at exact optimum? No: start with an exact model where chi2 == 0 so any trial step
+        // has cand_chi2 >= cur_chi2 (never strictly less), forcing 6 rejected trials -> lambda >= 1e6.
+        let exact_zero_spec = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 15.5,
+                y0: 15.5,
+                m_tot: 35.0,
+                r_e: 4.0,
+                n: 1.0,
+                q: 1.0,
+                pa_deg: 0.0,
+            },
+            exp_disk: None,
+            sky_level: 0.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 0.0,
+        };
+        let exact_img = render_galfit_model(&exact_zero_spec, w, h);
+        let (_fit, _err, stats, _model) =
+            fit_galfit_2d_lm(&exact_img, w, h, &exact_zero_spec, 15);
+        assert!(
+            !stats.converged,
+            "stalled LM with zero accepted steps must report converged=false (iters={})",
+            stats.iterations
+        );
+        // Also ensure zero_img doesn't panic
+        let (_fit2, _err2, stats2, _model2) =
+            fit_galfit_2d_lm(&zero_img, w, h, &exact_zero_spec, 5);
+        assert!(stats2.chi2.is_finite());
+    }
+
+    #[test]
+    fn two_component_fit_preserves_independent_exp_disk_center() {
+        let w = 64;
+        let h = 64;
+        let truth = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 29.0,
+                y0: 30.0,
+                m_tot: 15.4,
+                r_e: 4.5,
+                n: 2.5,
+                q: 0.85,
+                pa_deg: 10.0,
+            },
+            exp_disk: Some(ExpDiskComponent {
+                x0: 35.0,
+                y0: 33.5,
+                m_tot: 15.0,
+                r_s: 8.0,
+                q: 0.65,
+                pa_deg: -30.0,
+            }),
+            sky_level: 1.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let img = render_galfit_model(&truth, w, h);
+        // Slightly perturbed initial guesses with distinct bulge & disk centers
+        let init = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 28.6,
+                y0: 29.7,
+                m_tot: 15.6,
+                r_e: 4.2,
+                n: 2.2,
+                q: 0.80,
+                pa_deg: 5.0,
+            },
+            exp_disk: Some(ExpDiskComponent {
+                x0: 34.4,
+                y0: 33.1,
+                m_tot: 15.2,
+                r_s: 7.5,
+                q: 0.70,
+                pa_deg: -25.0,
+            }),
+            sky_level: 0.8,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let (fit, _err, _stats, _model) = fit_galfit_2d_lm(&img, w, h, &init, 40);
+        let disk = fit.exp_disk.expect("exp_disk should be present");
+        assert!(
+            (disk.x0 - 35.0).abs() < 0.5 && (disk.y0 - 33.5).abs() < 0.5,
+            "expected disk center ~(35.0, 33.5), got ({:.2}, {:.2}); sersic=({:.2}, {:.2})",
+            disk.x0,
+            disk.y0,
+            fit.sersic.x0,
+            fit.sersic.y0
+        );
+        assert!(
+            (disk.x0 - fit.sersic.x0).abs() > 3.0,
+            "disk center must remain independent of sersic center"
+        );
     }
 }
