@@ -1538,16 +1538,15 @@ fn cholesky_spd(a: &[f64], d: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-fn solve_lower_triangular(l: &[f64], b: &[f64], d: usize) -> Vec<f64> {
-    let mut y = vec![0.0; d];
+fn solve_lower_triangular_into(l: &[f64], b: &[f64], d: usize, y: &mut [f64]) {
     for i in 0..d {
         let mut sum = b[i];
+        let row_off = i * d;
         for j in 0..i {
-            sum -= l[i * d + j] * y[j];
+            sum -= l[row_off + j] * y[j];
         }
-        y[i] = sum / l[i * d + i];
+        y[i] = sum / l[row_off + i];
     }
-    y
 }
 
 fn log_sum_exp(vals: &[f64]) -> f64 {
@@ -1614,12 +1613,32 @@ pub fn fit_gmm(
     }
 
     let reg = 1e-3_f64;
-    let mut resp = vec![vec![1.0 / (k_eff as f64); k_eff]; n];
+    let mut resp_flat = vec![1.0 / (k_eff as f64); n * k_eff];
     let mut prev_ll = f64::NEG_INFINITY;
     let mut total_ll = 0.0;
     let d_log_2pi = (d as f64) * (2.0 * PI).ln();
+    let num_threads = rayon::current_num_threads().max(1);
+    let e_chunk_rows = n.div_ceil(num_threads).max(64);
+    let m_num_chunks = num_threads.min(n.div_ceil(256).max(1));
+    let m_chunk_len = n.div_ceil(m_num_chunks).max(1);
+
+    let mut log_weights = vec![0.0; k_eff];
+    let mut diag_inv_vars = vec![vec![1.0; d]; k_eff];
+    let mut diag_log_dets = vec![0.0; k_eff];
 
     for _iter in 0..90 {
+        // Hoist per-cluster constants outside the sample loop
+        for c in 0..k_eff {
+            log_weights[c] = weights[c].max(1e-12).ln();
+            let mut ld = 0.0;
+            for j in 0..d {
+                let v = diag_vars[c][j].max(reg);
+                diag_inv_vars[c][j] = 1.0 / v;
+                ld += v.ln();
+            }
+            diag_log_dets[c] = ld;
+        }
+
         // Prepare Cholesky factors for full covariance
         let chol_factors: Vec<Option<(Vec<f64>, f64)>> = if covariance == GmmCovariance::Full {
             (0..k_eff)
@@ -1638,95 +1657,192 @@ pub fn fit_gmm(
             Vec::new()
         };
 
-        // E-step
-        total_ll = 0.0;
-        let mut log_probs = vec![0.0; k_eff];
-        let mut diff = vec![0.0; d];
+        // Parallel E-step over contiguous sample chunks with per-chunk scratch buffers
+        total_ll = if n == 0 {
+            0.0
+        } else {
+            resp_flat
+                .par_chunks_mut(e_chunk_rows * k_eff)
+                .enumerate()
+                .map(|(chunk_idx, resp_chunk)| {
+                    let row_start = chunk_idx * e_chunk_rows;
+                    let mut log_probs = vec![0.0; k_eff];
+                    let mut diff = vec![0.0; d];
+                    let mut y_buf = vec![0.0; d];
+                    let mut chunk_ll = 0.0;
 
-        for (i, resp_row) in resp.iter_mut().enumerate() {
-            let row = mat.row(i);
-            for c in 0..k_eff {
-                let lw = weights[c].max(1e-12).ln();
-                let log_gauss = if covariance == GmmCovariance::Full {
-                    if let Some((ref l, log_det)) = chol_factors[c] {
-                        for j in 0..d {
-                            diff[j] = row[j] - means[c][j];
+                    for (local_i, resp_row) in resp_chunk.chunks_exact_mut(k_eff).enumerate() {
+                        let row = mat.row(row_start + local_i);
+                        for c in 0..k_eff {
+                            let lw = log_weights[c];
+                            let mean_c = &means[c];
+                            let log_gauss = if covariance == GmmCovariance::Full {
+                                if let Some((ref l, log_det)) = chol_factors[c] {
+                                    for j in 0..d {
+                                        diff[j] = row[j] - mean_c[j];
+                                    }
+                                    solve_lower_triangular_into(l, &diff, d, &mut y_buf);
+                                    let quad: f64 = y_buf.iter().map(|&v| v * v).sum();
+                                    -0.5 * (d_log_2pi + log_det + quad)
+                                } else {
+                                    let inv_v = &diag_inv_vars[c];
+                                    let mut quad = 0.0;
+                                    for j in 0..d {
+                                        let df = row[j] - mean_c[j];
+                                        quad += (df * df) * inv_v[j];
+                                    }
+                                    -0.5 * (d_log_2pi + diag_log_dets[c] + quad)
+                                }
+                            } else {
+                                let inv_v = &diag_inv_vars[c];
+                                let mut quad = 0.0;
+                                for j in 0..d {
+                                    let df = row[j] - mean_c[j];
+                                    quad += (df * df) * inv_v[j];
+                                }
+                                -0.5 * (d_log_2pi + diag_log_dets[c] + quad)
+                            };
+                            log_probs[c] = lw + log_gauss;
                         }
-                        let y = solve_lower_triangular(l, &diff, d);
-                        let quad: f64 = y.iter().map(|&v| v * v).sum();
-                        -0.5 * (d_log_2pi + log_det + quad)
-                    } else {
-                        let mut quad = 0.0;
-                        let mut log_det = 0.0;
-                        for j in 0..d {
-                            let v = diag_vars[c][j].max(reg);
-                            let df = row[j] - means[c][j];
-                            quad += (df * df) / v;
-                            log_det += v.ln();
+                        let lse = log_sum_exp(&log_probs);
+                        chunk_ll += lse;
+                        for (r_slot, &lp) in resp_row.iter_mut().zip(log_probs.iter()) {
+                            *r_slot = (lp - lse).exp().clamp(0.0, 1.0);
                         }
-                        -0.5 * (d_log_2pi + log_det + quad)
                     }
-                } else {
-                    let mut quad = 0.0;
-                    let mut log_det = 0.0;
-                    for j in 0..d {
-                        let v = diag_vars[c][j].max(reg);
-                        let df = row[j] - means[c][j];
-                        quad += (df * df) / v;
-                        log_det += v.ln();
-                    }
-                    -0.5 * (d_log_2pi + log_det + quad)
-                };
-                log_probs[c] = lw + log_gauss;
-            }
-            let lse = log_sum_exp(&log_probs);
-            total_ll += lse;
-            for (r_slot, &lp) in resp_row.iter_mut().zip(log_probs.iter()) {
-                *r_slot = (lp - lse).exp().clamp(0.0, 1.0);
-            }
-        }
+                    chunk_ll
+                })
+                .sum()
+        };
 
         if (total_ll - prev_ll).abs() < 1e-4 * (1.0 + total_ll.abs()) && _iter > 3 {
             break;
         }
         prev_ll = total_ll;
 
-        // M-step
-        for c in 0..k_eff {
-            let nk: f64 = resp.iter().map(|r| r[c]).sum::<f64>().max(1e-9);
-            weights[c] = (nk / (n as f64)).clamp(1e-6, 1.0);
-            for (j, mean_j) in means[c].iter_mut().enumerate() {
-                let mut m = 0.0;
-                for (i, r_row) in resp.iter().enumerate() {
-                    m += r_row[c] * mat.row(i)[j];
-                }
-                *mean_j = m / nk;
-            }
-            for (j, dv_j) in diag_vars[c].iter_mut().enumerate() {
-                let mut v = 0.0;
-                let mcj = means[c][j];
-                for (i, r_row) in resp.iter().enumerate() {
-                    let df = mat.row(i)[j] - mcj;
-                    v += r_row[c] * df * df;
-                }
-                *dv_j = (v / nk).max(reg);
-            }
-            if covariance == GmmCovariance::Full {
-                let cov = &mut full_covs[c];
-                cov.fill(0.0);
-                for (i, r_row) in resp.iter().enumerate() {
-                    let w = r_row[c];
-                    let row = mat.row(i);
-                    for a in 0..d {
-                        let da = row[a] - means[c][a];
-                        for b in a..d {
-                            cov[a * d + b] += w * da * (row[b] - means[c][b]);
+        // Parallel M-step Pass 1: accumulate cluster weights nk and weighted sums for means
+        let (nk_tot, mean_num) = if n == 0 {
+            (vec![0.0; k_eff], vec![0.0; k_eff * d])
+        } else {
+            (0..m_num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start = chunk_idx * m_chunk_len;
+                    let end = ((chunk_idx + 1) * m_chunk_len).min(n);
+                    let mut nk_loc = vec![0.0; k_eff];
+                    let mut mean_loc = vec![0.0; k_eff * d];
+                    for i in start..end {
+                        let r_row = &resp_flat[i * k_eff..(i + 1) * k_eff];
+                        let row = mat.row(i);
+                        for c in 0..k_eff {
+                            let w = r_row[c];
+                            nk_loc[c] += w;
+                            let m_off = c * d;
+                            for j in 0..d {
+                                mean_loc[m_off + j] += w * row[j];
+                            }
                         }
                     }
-                }
+                    (nk_loc, mean_loc)
+                })
+                .reduce_with(|(mut nka, mut ma), (nkb, mb)| {
+                    for c in 0..k_eff {
+                        nka[c] += nkb[c];
+                    }
+                    for idx in 0..ma.len() {
+                        ma[idx] += mb[idx];
+                    }
+                    (nka, ma)
+                })
+                .unwrap_or_else(|| (vec![0.0; k_eff], vec![0.0; k_eff * d]))
+        };
+
+        let mut nk_clamped = vec![1e-9; k_eff];
+        for c in 0..k_eff {
+            let nk = nk_tot[c].max(1e-9);
+            nk_clamped[c] = nk;
+            weights[c] = (nk / (n as f64)).clamp(1e-6, 1.0);
+            let m_off = c * d;
+            for j in 0..d {
+                means[c][j] = mean_num[m_off + j] / nk;
+            }
+        }
+
+        // Parallel M-step Pass 2: accumulate diagonal variances and (if Full) upper-triangular covariances
+        let is_full = covariance == GmmCovariance::Full;
+        let (diag_num, cov_num) = if n == 0 {
+            (
+                vec![0.0; k_eff * d],
+                if is_full { vec![0.0; k_eff * d * d] } else { Vec::new() },
+            )
+        } else {
+            (0..m_num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start = chunk_idx * m_chunk_len;
+                    let end = ((chunk_idx + 1) * m_chunk_len).min(n);
+                    let mut d_loc = vec![0.0; k_eff * d];
+                    let mut c_loc = if is_full {
+                        vec![0.0; k_eff * d * d]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut diff = vec![0.0; d];
+                    for i in start..end {
+                        let r_row = &resp_flat[i * k_eff..(i + 1) * k_eff];
+                        let row = mat.row(i);
+                        for c in 0..k_eff {
+                            let w = r_row[c];
+                            let mean_c = &means[c];
+                            let d_off = c * d;
+                            for j in 0..d {
+                                let df = row[j] - mean_c[j];
+                                diff[j] = df;
+                                d_loc[d_off + j] += w * df * df;
+                            }
+                            if is_full {
+                                let cov_off = c * d * d;
+                                for a in 0..d {
+                                    let w_da = w * diff[a];
+                                    let row_off = cov_off + a * d;
+                                    for b in a..d {
+                                        c_loc[row_off + b] += w_da * diff[b];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (d_loc, c_loc)
+                })
+                .reduce_with(|(mut da, mut ca), (db, cb)| {
+                    for idx in 0..da.len() {
+                        da[idx] += db[idx];
+                    }
+                    for idx in 0..ca.len() {
+                        ca[idx] += cb[idx];
+                    }
+                    (da, ca)
+                })
+                .unwrap_or_else(|| {
+                    (
+                        vec![0.0; k_eff * d],
+                        if is_full { vec![0.0; k_eff * d * d] } else { Vec::new() },
+                    )
+                })
+        };
+
+        for c in 0..k_eff {
+            let nk = nk_clamped[c];
+            let d_off = c * d;
+            for j in 0..d {
+                diag_vars[c][j] = (diag_num[d_off + j] / nk).max(reg);
+            }
+            if is_full {
+                let cov = &mut full_covs[c];
+                let cov_off = c * d * d;
                 for a in 0..d {
                     for b in a..d {
-                        let val = cov[a * d + b] / nk;
+                        let val = cov_num[cov_off + a * d + b] / nk;
                         cov[a * d + b] = val;
                         cov[b * d + a] = val;
                     }
@@ -1741,8 +1857,8 @@ pub fn fit_gmm(
         }
     }
 
-    let labels: Vec<i32> = resp
-        .iter()
+    let labels: Vec<i32> = resp_flat
+        .chunks_exact(k_eff)
         .map(|r| {
             let mut best_c = 0;
             let mut best_p = -1.0;
@@ -1754,6 +1870,10 @@ pub fn fit_gmm(
             }
             best_c as i32
         })
+        .collect();
+    let resp: Vec<Vec<f64>> = resp_flat
+        .chunks_exact(k_eff)
+        .map(|r| r.to_vec())
         .collect();
 
     let n_params = match covariance {
@@ -3558,5 +3678,209 @@ mod tests {
         assert!(res.chosen_k >= 2);
         assert!(res.silhouette_score.is_finite());
         assert!(res.gmm_bic.is_finite());
+    }
+
+    #[test]
+    fn test_fit_gmm_parallel_parity_with_reference() {
+        let (samples, _rvir, _) =
+            generate_synthetic_ml_dataset(MlDatasetPreset::IsmTurbulent, 240, 0.02, 7771);
+        let mat = standardize_features(&samples, &MlFeatureId::ALL, ScalingMode::ZScore);
+        let n = mat.n_samples;
+        let d = mat.n_features;
+        let k_eff = 4usize;
+        let seed = 1337u64;
+
+        // Direct single-threaded reference EM matching the exact pre-optimization algorithm
+        let reference_gmm = |covariance: GmmCovariance| -> (f64, Vec<f64>, Vec<Vec<f64>>, Vec<i32>) {
+            let km = fit_kmeans(&mat, k_eff, 3, seed ^ 0x6AA1_1111);
+            let mut means = km.centroids;
+            let mut weights = vec![1.0 / (k_eff as f64); k_eff];
+            let mut diag_vars = vec![vec![1.0; d]; k_eff];
+            let mut full_covs: Vec<Vec<f64>> = (0..k_eff)
+                .map(|_| {
+                    let mut eye = vec![0.0; d * d];
+                    for j in 0..d {
+                        eye[j * d + j] = 1.0;
+                    }
+                    eye
+                })
+                .collect();
+            let mut counts = vec![0usize; k_eff];
+            for &lbl in &km.labels {
+                counts[lbl as usize] += 1;
+            }
+            for c in 0..k_eff {
+                weights[c] = (counts[c].max(1) as f64) / (n.max(1) as f64);
+                let mut var = vec![0.0; d];
+                for (i, &lbl) in km.labels.iter().enumerate() {
+                    if lbl as usize == c {
+                        let row = mat.row(i);
+                        for j in 0..d {
+                            let diff = row[j] - means[c][j];
+                            var[j] += diff * diff;
+                        }
+                    }
+                }
+                let denom = counts[c].max(1) as f64;
+                for j in 0..d {
+                    let v = (var[j] / denom).max(0.05);
+                    diag_vars[c][j] = v;
+                    full_covs[c][j * d + j] = v;
+                }
+            }
+            let reg = 1e-3_f64;
+            let mut resp = vec![vec![1.0 / (k_eff as f64); k_eff]; n];
+            let mut prev_ll = f64::NEG_INFINITY;
+            let mut total_ll = 0.0;
+            let d_log_2pi = (d as f64) * (2.0 * PI).ln();
+            for iter in 0..90 {
+                let chol_factors: Vec<Option<(Vec<f64>, f64)>> = if covariance == GmmCovariance::Full {
+                    (0..k_eff)
+                        .map(|c| {
+                            let mut cov = full_covs[c].clone();
+                            for j in 0..d {
+                                cov[j * d + j] += reg;
+                            }
+                            cholesky_spd(&cov, d).map(|l| {
+                                let log_det = 2.0 * (0..d).map(|j| l[j * d + j].ln()).sum::<f64>();
+                                (l, log_det)
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                total_ll = 0.0;
+                let mut log_probs = vec![0.0; k_eff];
+                let mut diff = vec![0.0; d];
+                let mut y = vec![0.0; d];
+                for (i, resp_row) in resp.iter_mut().enumerate() {
+                    let row = mat.row(i);
+                    for c in 0..k_eff {
+                        let lw = weights[c].max(1e-12).ln();
+                        let log_gauss = if covariance == GmmCovariance::Full {
+                            if let Some((ref l, log_det)) = chol_factors[c] {
+                                for j in 0..d {
+                                    diff[j] = row[j] - means[c][j];
+                                }
+                                solve_lower_triangular_into(l, &diff, d, &mut y);
+                                let quad: f64 = y.iter().map(|&v| v * v).sum();
+                                -0.5 * (d_log_2pi + log_det + quad)
+                            } else {
+                                let mut quad = 0.0;
+                                let mut log_det = 0.0;
+                                for j in 0..d {
+                                    let v = diag_vars[c][j].max(reg);
+                                    let df = row[j] - means[c][j];
+                                    quad += (df * df) / v;
+                                    log_det += v.ln();
+                                }
+                                -0.5 * (d_log_2pi + log_det + quad)
+                            }
+                        } else {
+                            let mut quad = 0.0;
+                            let mut log_det = 0.0;
+                            for j in 0..d {
+                                let v = diag_vars[c][j].max(reg);
+                                let df = row[j] - means[c][j];
+                                quad += (df * df) / v;
+                                log_det += v.ln();
+                            }
+                            -0.5 * (d_log_2pi + log_det + quad)
+                        };
+                        log_probs[c] = lw + log_gauss;
+                    }
+                    let lse = log_sum_exp(&log_probs);
+                    total_ll += lse;
+                    for (r_slot, &lp) in resp_row.iter_mut().zip(log_probs.iter()) {
+                        *r_slot = (lp - lse).exp().clamp(0.0, 1.0);
+                    }
+                }
+                if (total_ll - prev_ll).abs() < 1e-4 * (1.0 + total_ll.abs()) && iter > 3 {
+                    break;
+                }
+                prev_ll = total_ll;
+                for c in 0..k_eff {
+                    let nk: f64 = resp.iter().map(|r| r[c]).sum::<f64>().max(1e-9);
+                    weights[c] = (nk / (n as f64)).clamp(1e-6, 1.0);
+                    for (j, mean_j) in means[c].iter_mut().enumerate().take(d) {
+                        let m: f64 = resp.iter().enumerate().map(|(i, r)| r[c] * mat.row(i)[j]).sum();
+                        *mean_j = m / nk;
+                    }
+                    for j in 0..d {
+                        let mcj = means[c][j];
+                        let v: f64 = resp
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                let df = mat.row(i)[j] - mcj;
+                                r[c] * df * df
+                            })
+                            .sum();
+                        diag_vars[c][j] = (v / nk).max(reg);
+                    }
+                    if covariance == GmmCovariance::Full {
+                        let cov = &mut full_covs[c];
+                        cov.fill(0.0);
+                        for (i, r_row) in resp.iter().enumerate() {
+                            let w = r_row[c];
+                            let row = mat.row(i);
+                            for a in 0..d {
+                                let da = row[a] - means[c][a];
+                                for b in a..d {
+                                    cov[a * d + b] += w * da * (row[b] - means[c][b]);
+                                }
+                            }
+                        }
+                        for a in 0..d {
+                            for b in a..d {
+                                let val = cov[a * d + b] / nk;
+                                cov[a * d + b] = val;
+                                cov[b * d + a] = val;
+                            }
+                            cov[a * d + a] = cov[a * d + a].max(reg);
+                        }
+                    }
+                }
+                let wsum: f64 = weights.iter().sum::<f64>().max(1e-12);
+                for w in &mut weights {
+                    *w /= wsum;
+                }
+            }
+            let labels = resp
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map(|(idx, _)| idx as i32)
+                        .unwrap_or(0)
+                })
+                .collect();
+            (total_ll, weights, means, labels)
+        };
+
+        for cov in [GmmCovariance::Diagonal, GmmCovariance::Full] {
+            let opt = fit_gmm(&mat, k_eff, cov, seed);
+            let (ref_ll, ref_w, ref_m, ref_lbl) = reference_gmm(cov);
+            let ll_rel = (opt.log_likelihood - ref_ll).abs() / ref_ll.abs().max(1.0);
+            assert!(
+                ll_rel <= 1e-12,
+                "GMM ({cov:?}) log_likelihood parity failed: opt={} ref={} rel={ll_rel}",
+                opt.log_likelihood,
+                ref_ll
+            );
+            for c in 0..k_eff {
+                assert!(
+                    (opt.weights[c] - ref_w[c]).abs() <= 1e-12,
+                    "GMM ({cov:?}) weight[{c}] mismatch"
+                );
+                for j in 0..d {
+                    let rel = (opt.means[c][j] - ref_m[c][j]).abs() / ref_m[c][j].abs().max(1.0);
+                    assert!(rel <= 1e-12, "GMM ({cov:?}) mean[{c}][{j}] mismatch: rel={rel}");
+                }
+            }
+            assert_eq!(opt.labels, ref_lbl, "GMM ({cov:?}) labels mismatch");
+        }
     }
 }

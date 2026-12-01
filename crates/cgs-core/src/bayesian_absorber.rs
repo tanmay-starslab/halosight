@@ -1325,53 +1325,60 @@ fn run_goodman_weare(
         let is_prod = step >= n_burn;
         // Red-black half-ensemble stretch updates (Goodman & Weare 2010, eq. 9)
         for group in 0..2 {
-            let (active_start, comp_start) = if group == 0 { (0, half) } else { (half, 0) };
-            let comp_slice: Vec<Vec<f64>> = walkers[comp_start..comp_start + half].to_vec();
+            let (first_w, second_w) = walkers.split_at_mut(half);
+            let (first_lp, second_lp) = logp.split_at_mut(half);
+            let (first_rng, second_rng) = walker_rngs.split_at_mut(half);
+            let (active_w, comp_w, active_lp, active_rng) = if group == 0 {
+                (first_w, &*second_w, first_lp, first_rng)
+            } else {
+                (second_w, &*first_w, second_lp, second_rng)
+            };
 
-            let updates: Vec<(Vec<f64>, f64, bool, Rng64)> = (0..half)
-                .into_par_iter()
-                .map(|local_i| {
-                    let wi = active_start + local_i;
-                    let mut rng = walker_rngs[wi].clone();
+            let group_accepts: usize = active_w
+                .par_iter_mut()
+                .zip(active_lp.par_iter_mut())
+                .zip(active_rng.par_iter_mut())
+                .map(|((current, cur_lp), rng)| {
                     let partner_idx = rng.next_usize(half);
-                    let partner = &comp_slice[partner_idx];
-                    let current = &walkers[wi];
-                    let cur_lp = logp[wi];
-
+                    let partner = &comp_w[partner_idx];
                     let z = rng.next_stretch(STRETCH_A);
-                    let mut proposal = vec![0.0; d];
+
+                    let mut stack_prop = [0.0_f64; 16];
+                    let mut heap_prop = Vec::new();
+                    let proposal: &mut [f64] = if d <= stack_prop.len() {
+                        &mut stack_prop[..d]
+                    } else {
+                        heap_prop.resize(d, 0.0);
+                        &mut heap_prop[..d]
+                    };
                     for j in 0..d {
                         proposal[j] = partner[j] + z * (current[j] - partner[j]);
                     }
-                    let prop_lp = model.log_posterior(&proposal);
+                    let prop_lp = model.log_posterior(proposal);
                     let accepted = if prop_lp.is_finite() {
-                        let log_alpha = (d as f64 - 1.0) * z.ln() + (prop_lp - cur_lp);
+                        let log_alpha = (d as f64 - 1.0) * z.ln() + (prop_lp - *cur_lp);
                         log_alpha >= 0.0 || rng.next_f64().ln() < log_alpha
                     } else {
                         false
                     };
                     if accepted {
-                        (proposal, prop_lp, true, rng)
+                        current.copy_from_slice(proposal);
+                        *cur_lp = prop_lp;
+                        1usize
                     } else {
-                        (current.clone(), cur_lp, false, rng)
+                        0usize
                     }
                 })
-                .collect();
+                .sum();
 
-            for (local_i, (new_x, new_lp, acc, new_rng)) in updates.into_iter().enumerate() {
-                let wi = active_start + local_i;
-                walkers[wi] = new_x;
-                logp[wi] = new_lp;
-                walker_rngs[wi] = new_rng;
-                if is_prod {
-                    prod_proposals += 1;
-                    if acc {
-                        prod_accepts += 1;
-                    }
-                }
-                if new_lp > map_logp {
-                    map_logp = new_lp;
-                    map_theta = walkers[wi].clone();
+            if is_prod {
+                prod_proposals += half;
+                prod_accepts += group_accepts;
+            }
+            for (w_vec, &lp) in active_w.iter().zip(active_lp.iter()) {
+                if lp > map_logp {
+                    map_logp = lp;
+                    map_theta.copy_from_slice(w_vec);
                 }
             }
         }
@@ -3654,5 +3661,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_run_goodman_weare_inplace_determinism_and_parity() {
+        let priors = PriorBounds::default();
+        let obs = [
+            IonConstraint {
+                ion: "HI".to_string(),
+                log_n: 15.2,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "SiIII".to_string(),
+                log_n: 13.1,
+                sigma: 0.15,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "CIV".to_string(),
+                log_n: 13.8,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+        ];
+        let parsed: Vec<ParsedObs> = obs
+            .iter()
+            .map(|c| ParsedObs::from_constraint(c).expect("valid obs"))
+            .collect();
+        let model = ForwardModel::new(
+            parsed,
+            0.25,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::SinglePhasePie,
+            false,
+            &priors,
+        );
+
+        let r1 = run_goodman_weare(&model, 16, 15, 25, 2026);
+        let r2 = run_goodman_weare(&model, 16, 15, 25, 2026);
+        assert_eq!(r1.flat_samples, r2.flat_samples);
+        assert_eq!(r1.chains, r2.chains);
+        assert_eq!(r1.map_theta, r2.map_theta);
+        assert_eq!(r1.map_logp, r2.map_logp);
+        assert_eq!(r1.acceptance_fraction, r2.acceptance_fraction);
+        assert_eq!(r1.flat_samples.len(), 16 * 25);
+        assert!(r1.map_logp.is_finite());
+        assert!((r1.map_logp - model.log_posterior(&r1.map_theta)).abs() <= 1e-12);
     }
 }
