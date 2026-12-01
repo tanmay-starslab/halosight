@@ -1015,7 +1015,11 @@ pub fn validate_openrouter_exchange_url(
         return Ok(parsed);
     }
 
-    if scheme == "https" && host == "openrouter.ai" && parsed.path() == "/api/v1/auth/keys" {
+    if scheme == "https"
+        && host == "openrouter.ai"
+        && parsed.port_or_known_default() == Some(443)
+        && parsed.path() == "/api/v1/auth/keys"
+    {
         return Ok(parsed);
     }
 
@@ -1096,6 +1100,15 @@ pub struct AiWorkspaceState {
     inner: Arc<AiWorkspaceInner>,
 }
 
+fn build_loopback_probe_client(user_agent: &str) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .user_agent(user_agent)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(OLLAMA_PROBE_TIMEOUT_MS))
+        .build()
+}
+
 struct AiWorkspaceInner {
     next_id: AtomicU64,
     tasks: RwLock<Vec<AiTask>>,
@@ -1104,7 +1117,7 @@ struct AiWorkspaceInner {
     automations: RwLock<Vec<AiAutomation>>,
     skills_dir: PathBuf,
     proxy_client: reqwest::Client,
-    loopback_probe_client: reqwest::Client,
+    loopback_probe_client: Result<reqwest::Client, String>,
     proxy_timeout: Duration,
     proxy_max_bytes: usize,
     allow_loopback_for_all: bool,
@@ -1122,19 +1135,15 @@ impl Default for AiWorkspaceState {
 impl AiWorkspaceState {
     pub fn new(skills_dir: PathBuf) -> Self {
         let proxy_timeout = Duration::from_secs(DEFAULT_PROXY_TIMEOUT_SECS);
+        let user_agent = format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION);
         let proxy_client = reqwest::Client::builder()
-            .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+            .user_agent(&user_agent)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(proxy_timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let loopback_probe_client = reqwest::Client::builder()
-            .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(OLLAMA_PROBE_TIMEOUT_MS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let loopback_probe_client =
+            build_loopback_probe_client(&user_agent).map_err(|e| e.to_string());
 
         Self {
             inner: Arc::new(AiWorkspaceInner {
@@ -1188,13 +1197,8 @@ impl AiWorkspaceState {
             .timeout(timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let loopback_probe_client = reqwest::Client::builder()
-            .user_agent("cosmic-gas-studio-test")
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(OLLAMA_PROBE_TIMEOUT_MS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let loopback_probe_client =
+            build_loopback_probe_client("cosmic-gas-studio-test").map_err(|e| e.to_string());
 
         Self {
             inner: Arc::new(AiWorkspaceInner {
@@ -1662,10 +1666,15 @@ pub async fn providers_detect_handler(State(state): State<AppState>) -> Response
     };
 
     let cli_task = tokio::task::spawn_blocking(detect_local_clis_blocking);
-    let ollama_fut = probe_local_ollama(
-        &state.ai_workspace.inner.loopback_probe_client,
-        &state.ai_workspace.inner.ollama_tags_url,
-    );
+    let ollama_fut = async {
+        match &state.ai_workspace.inner.loopback_probe_client {
+            Ok(client) => probe_local_ollama(client, &state.ai_workspace.inner.ollama_tags_url).await,
+            Err(_) => DetectedOllamaStatus {
+                reachable: false,
+                models: Vec::new(),
+            },
+        }
+    };
 
     let (cli_res, ollama) = tokio::join!(cli_task, ollama_fut);
     let local_clis = cli_res.unwrap_or_else(|_| {
@@ -3154,5 +3163,31 @@ mod tests {
         assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
 
         handle.abort();
+    }
+
+    #[test]
+    fn openrouter_exchange_url_rejects_non_default_ports_and_probe_client_builds() {
+        assert!(validate_openrouter_exchange_url(OPENROUTER_AUTH_KEYS_URL, false).is_ok());
+        assert!(
+            validate_openrouter_exchange_url("https://openrouter.ai:443/api/v1/auth/keys", false)
+                .is_ok()
+        );
+        assert!(
+            validate_openrouter_exchange_url("https://openrouter.ai:8443/api/v1/auth/keys", false)
+                .is_err()
+        );
+        assert!(
+            validate_openrouter_exchange_url("https://openrouter.ai:8443/api/v1/auth/keys", true)
+                .is_err()
+        );
+        assert!(
+            validate_openrouter_exchange_url("http://127.0.0.1:18443/api/v1/auth/keys", true)
+                .is_ok()
+        );
+        assert!(
+            validate_openrouter_exchange_url("http://127.0.0.1:18443/api/v1/auth/keys", false)
+                .is_err()
+        );
+        assert!(build_loopback_probe_client("cosmic-gas-studio-test").is_ok());
     }
 }

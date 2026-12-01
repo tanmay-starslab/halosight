@@ -131,6 +131,10 @@ const PROVIDER_DEFAULTS: Record<string, { model: string; endpoint: string }> = {
     model: 'gemini-2.5-pro',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/models',
   },
+  openrouter: {
+    model: 'anthropic/claude-sonnet-4',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+  },
   ollama: {
     model: 'qwen2.5:14b',
     endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
@@ -940,6 +944,7 @@ export class AgentDashboardModal {
             <option value="anthropic" ${this.provider === 'anthropic' ? 'selected' : ''}>Anthropic</option>
             <option value="openai" ${this.provider === 'openai' ? 'selected' : ''}>OpenAI</option>
             <option value="gemini" ${this.provider === 'gemini' ? 'selected' : ''}>Google Gemini</option>
+            <option value="openrouter" ${this.provider === 'openrouter' ? 'selected' : ''}>OpenRouter</option>
           </select>
         </label>
         <label class="agent-ws-field agent-ws-grow">

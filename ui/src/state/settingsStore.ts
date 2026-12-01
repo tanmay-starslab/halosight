@@ -28,7 +28,7 @@ export type CosmologyPreset = 'planck18' | 'wmap9' | 'tng';
 
 export type CacheQuotaMb = 256 | 512 | 1024 | 2048 | 4096;
 
-export type AiProviderId = 'anthropic' | 'openai' | 'gemini' | 'ollama';
+export type AiProviderId = 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'ollama';
 export type AiToolPolicy = 'ask' | 'read_only_auto' | 'full_auto';
 
 export interface StudioSettings {
@@ -104,6 +104,12 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderId, AiProviderDefaults> = {
     label: 'Google Gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     modelId: 'gemini-2.5-pro',
+    requiresKey: true,
+  },
+  openrouter: {
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelId: 'anthropic/claude-sonnet-4',
     requiresKey: true,
   },
   ollama: {
@@ -386,7 +392,13 @@ function clampSlurmCores(v: unknown): number {
 }
 
 function isValidAiProvider(v: unknown): v is AiProviderId {
-  return v === 'anthropic' || v === 'openai' || v === 'gemini' || v === 'ollama';
+  return (
+    v === 'anthropic' ||
+    v === 'openai' ||
+    v === 'gemini' ||
+    v === 'openrouter' ||
+    v === 'ollama'
+  );
 }
 
 function isValidAiToolPolicy(v: unknown): v is AiToolPolicy {

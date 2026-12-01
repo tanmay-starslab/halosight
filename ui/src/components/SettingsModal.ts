@@ -994,7 +994,7 @@ export class SettingsModal {
               </div>
 
               <div class="settings-group">
-                <div class="settings-row" data-search-row data-search-keywords="ai provider anthropic openai gemini ollama llm byo">
+                <div class="settings-row" data-search-row data-search-keywords="ai provider anthropic openai gemini openrouter ollama llm byo">
                   <div class="settings-row-text">
                     <div class="settings-row-title">BYO-AI Provider</div>
                     <div class="settings-row-sub">Select upstream LLM provider or local Ollama server.</div>
@@ -1003,6 +1003,7 @@ export class SettingsModal {
                     <button type="button" class="segmented-btn active" data-setting-seg="aiProvider" data-value="anthropic">Anthropic</button>
                     <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="openai">OpenAI</button>
                     <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="gemini">Gemini</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="openrouter">OpenRouter</button>
                     <button type="button" class="segmented-btn" data-setting-seg="aiProvider" data-value="ollama">Local Ollama</button>
                   </div>
                 </div>
@@ -1861,15 +1862,24 @@ export class SettingsModal {
 
     try {
       const exchanged = await exchangeOpenRouterPkceCode(code, verifier, API_BASE);
-      setAiSessionApiKey(exchanged.key, isAiSessionStorageOptIn());
-      settingsStore.update({
-        aiProvider: 'openai',
-        aiBaseUrl: 'https://openrouter.ai/api/v1',
-      });
+      const sessionOptIn = isAiSessionStorageOptIn();
+      setAiSessionApiKey(exchanged.key, sessionOptIn);
+      const cur = settingsStore.get();
+      const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
+      const patch: Partial<StudioSettings> = {
+        aiProvider: 'openrouter',
+        aiBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
+      };
+      if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
+        patch.aiModelId = AI_PROVIDER_DEFAULTS.openrouter.modelId;
+      }
+      settingsStore.update(patch);
       this.syncKeyBadges();
       this.opts.onNotify?.(
         'Signed in with OpenRouter',
-        'OAuth PKCE session key stored in memory only',
+        sessionOptIn
+          ? 'OAuth PKCE session key stored in sessionStorage (tab only)'
+          : 'OAuth PKCE session key stored in memory only',
       );
     } catch {
       this.opts.onNotify?.(

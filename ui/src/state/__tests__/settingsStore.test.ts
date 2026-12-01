@@ -259,6 +259,36 @@ describe('settingsStore', () => {
     }
   });
 
+  it('supports openrouter as a first-class AI provider with https://openrouter.ai/api/v1 default base URL', () => {
+    assert.equal(AI_PROVIDER_DEFAULTS.openrouter.label, 'OpenRouter');
+    assert.equal(AI_PROVIDER_DEFAULTS.openrouter.baseUrl, 'https://openrouter.ai/api/v1');
+    assert.equal(AI_PROVIDER_DEFAULTS.openrouter.requiresKey, true);
+
+    const sanitized = sanitizeSettingsPatch({
+      aiProvider: 'openrouter',
+      aiBaseUrl: 'javascript:alert(1)',
+    });
+    assert.equal(sanitized.aiProvider, 'openrouter');
+    assert.equal(sanitized.aiBaseUrl, 'https://openrouter.ai/api/v1');
+
+    const env = installFakeDom();
+    try {
+      settingsStore.reset();
+      settingsStore.update({
+        aiProvider: 'openrouter',
+        aiBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
+        aiModelId: AI_PROVIDER_DEFAULTS.openrouter.modelId,
+      });
+      const cfg = settingsStore.getAiProviderConfig();
+      assert.equal(cfg.provider, 'openrouter');
+      assert.equal(cfg.baseUrl, 'https://openrouter.ai/api/v1');
+      assert.equal(cfg.modelId, AI_PROVIDER_DEFAULTS.openrouter.modelId);
+      settingsStore.reset();
+    } finally {
+      env.restore();
+    }
+  });
+
   it('SettingsModal includes all 6 Orca-style categories, WCAG 2.2 AA ARIA wiring, instant search, and zero dot separators', () => {
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
     const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
