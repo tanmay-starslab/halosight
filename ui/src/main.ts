@@ -5862,7 +5862,7 @@ function bootstrap(): void {
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
-  const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+  const deepLinkedWorkflow = initialToolkit ? null : workflowEngine.applyUrlDeepLink();
   if (deepLinkedWorkflow) {
     if (store.get().uiMode !== 'research') {
       setUiMode('research', { silentToast: true });
@@ -5905,20 +5905,9 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
-    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlToolkit && !deepLinkedWorkflow) {
-      if (dlToolkit === 'cloudy' || dlToolkit === 'cloudy-toolkit' || dlToolkit === 'cloudy-studio') {
-        requestAnimationFrame(() => {
-          openCloudyToolkit({ popout: true, presetId: dlPreset ?? undefined });
-        });
-      } else {
-        requestAnimationFrame(() => {
-          openLabByDeepLinkId(dlToolkit, dlPreset);
-        });
-      }
-    } else if (dlLab && !deepLinkedWorkflow) {
+    if (dlLab && !deepLinkedWorkflow && !initialToolkit) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

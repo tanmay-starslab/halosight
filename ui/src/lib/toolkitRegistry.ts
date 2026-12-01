@@ -112,7 +112,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'conda install -c conda-forge cloudy',
     canonicalDeckFilename: 'cloudy_model.in',
     supportsPopout: true,
-    deepLinkLabId: 'bayesian-lab',
+    deepLinkLabId: 'cloudy-toolkit',
     keywords: ['photoionization', 'ionization', 'metallicity', 'nebular', 'uvb', 'mcmc'],
   },
   {

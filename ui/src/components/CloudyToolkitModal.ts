@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { buildToolkitUrl } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -70,7 +71,7 @@ interface CloudyToolkitResponse {
   log_t_eval: number;
   log_u_effective: number;
   stop_column_density: number;
-  log_t_eq: number;
+  log_t_eq: number | null;
   t_cool_myr: number;
   lambda_net_eval: number;
   electron_fraction_eval: number;
@@ -555,6 +556,7 @@ export class CloudyToolkitModal {
   private data: CloudyToolkitResponse | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
+  private abortCtrl: AbortController | null = null;
 
   private ionCanvas!: HTMLCanvasElement;
   private coolCanvas!: HTMLCanvasElement;
@@ -616,6 +618,13 @@ export class CloudyToolkitModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.reqSeq++;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (typeof window !== 'undefined') {
@@ -732,7 +741,7 @@ export class CloudyToolkitModal {
                 </label>
                 <span class="cloudy-tk-val" data-val="log_u">Auto</span>
               </div>
-              <input class="cloudy-tk-range" type="range" min="-5.5" max="1.5" step="0.1" value="-2.0" data-ctrl="log_u" disabled />
+              <input id="cloudy-log-u" class="cloudy-tk-range" type="range" min="-5.5" max="1.5" step="0.1" value="-2.0" data-ctrl="log_u" aria-label="Override ionization parameter log10 U" disabled />
             </div>
 
             <div class="cloudy-tk-toggles">
@@ -824,9 +833,18 @@ export class CloudyToolkitModal {
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
 
     this.el.querySelector('[data-action="popout"]')?.addEventListener('click', () => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('toolkit', 'cloudy');
-      window.open(url.toString(), '_blank', 'noopener');
+      const url = new URL(buildToolkitUrl('cloudy'));
+      url.searchParams.delete('workflow');
+      url.searchParams.delete('step');
+      url.searchParams.delete('lab');
+      const win = window.open(url.toString(), '_blank', 'noopener');
+      if (win) {
+        try {
+          win.opener = null;
+        } catch {
+          // ignore restricted opener setter errors
+        }
+      }
     });
 
     this.el.querySelector('[data-action="export-in"]')?.addEventListener('click', () => {
@@ -956,25 +974,32 @@ export class CloudyToolkitModal {
   }
 
   private scheduleRun(): void {
+    if (!this.openFlag) return;
     if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
+      if (!this.openFlag) return;
       void this.runModel();
     }, 60);
   }
 
   private async runModel(initialPresetId?: string): Promise<void> {
+    if (!this.openFlag) return;
     const seq = ++this.reqSeq;
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     this.statusEl.textContent = 'Running...';
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/cloudy/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.params),
+        signal: ctrl.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as CloudyToolkitResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || !this.openFlag || ctrl.signal.aborted) return;
       this.data = json;
 
       if (initialPresetId) {
@@ -991,9 +1016,20 @@ export class CloudyToolkitModal {
       this.renderResults();
       this.drawAllPlots();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (
+        seq !== this.reqSeq ||
+        !this.openFlag ||
+        ctrl.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('CLOUDY Studio error', String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+      }
     }
   }
 
@@ -1010,6 +1046,7 @@ export class CloudyToolkitModal {
 
     const netSign = d.lambda_net_eval < 0 ? 'Heat ' : 'Cool ';
     const logNet = Math.log10(Math.max(Math.abs(d.lambda_net_eval), 1e-30));
+    const hasEq = d.log_t_eq !== null && Number.isFinite(d.log_t_eq);
 
     this.kpiEl.innerHTML = `
       <div class="cloudy-tk-kpi">
@@ -1018,7 +1055,7 @@ export class CloudyToolkitModal {
       </div>
       <div class="cloudy-tk-kpi">
         <div class="cloudy-tk-kpi-label">log<sub>10</sub>(<i>T</i><sub>eq</sub> / K)</div>
-        <div class="cloudy-tk-kpi-value">${Number.isFinite(d.log_t_eq) ? d.log_t_eq.toFixed(2) : '4.00'}</div>
+        <div class="cloudy-tk-kpi-value">${hasEq ? d.log_t_eq!.toFixed(2) : 'N/A'}</div>
       </div>
       <div class="cloudy-tk-kpi">
         <div class="cloudy-tk-kpi-label"><i>t</i><sub>cool</sub></div>
@@ -1211,16 +1248,19 @@ export class CloudyToolkitModal {
       ctx.stroke();
     }
 
-    // Thermal equilibrium vertical line
-    const xEq = xOf(d.log_t_eq);
-    ctx.strokeStyle = th.marker;
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    ctx.moveTo(xEq, m.t);
-    ctx.lineTo(xEq, m.t + ph);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    // Thermal equilibrium vertical line (only when a crossing exists on the grid)
+    const hasEq = d.log_t_eq !== null && Number.isFinite(d.log_t_eq);
+    if (hasEq) {
+      const xEq = xOf(d.log_t_eq!);
+      ctx.strokeStyle = th.marker;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xEq, m.t);
+      ctx.lineTo(xEq, m.t + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // Lambda_cool (solid)
     ctx.strokeStyle = th.cool;
@@ -1290,7 +1330,7 @@ export class CloudyToolkitModal {
       { label: 'Cooling \u039b', color: th.cool },
       { label: 'Heating \u0393/n\u2095\u00b2', color: th.heat },
       { label: 'Net |\u039b|', color: th.net },
-      { label: `log\u2081\u2080 T\u2091q = ${d.log_t_eq.toFixed(2)}`, color: th.marker },
+      ...(hasEq ? [{ label: `log\u2081\u2080 T\u2091q = ${d.log_t_eq!.toFixed(2)}`, color: th.marker }] : []),
     ];
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'left';
