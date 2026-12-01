@@ -59,6 +59,23 @@ import {
 } from './lib/fileDropRouter';
 import { createLazyModal } from './lib/lazyModal';
 import {
+  bindTauriEventSafe,
+  disposeTauriListenerBag,
+  findButtonByDataset,
+  hasModalRelevantMutation,
+  isCgmShortcutWorkspace,
+  isTrustedViewportKeydownMessage,
+  sanitizeLayersImport,
+  sanitizeProjectBundleRay,
+  sanitizeSessionRenderState,
+  sanitizeSpectraControlsImport,
+  sanitizeTransferImport,
+  shouldAllowKeyInToolkitPopout,
+  VALID_COLORMAPS,
+  VALID_FIELD_IDS,
+  type TauriListenerBag,
+} from './lib/mainLifecycleGuards';
+import {
   buildMainWindowUrl,
   isPopoutSearch,
   type WorkspaceId,
@@ -121,6 +138,8 @@ import { uisfx } from './utils/uisfx';
 const OPEN_MODAL_SELECTOR =
   '.modal-backdrop.open, .vo-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open';
 const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
+const MODAL_WATCH_SELECTOR =
+  '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, [role="dialog"]';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -284,12 +303,29 @@ export function installModalFocusTrap(): () => void {
     }
   };
 
+  const hasAnyPotentialOpenModal = (): boolean =>
+    document.querySelector(OPEN_MODAL_SELECTOR) !== null ||
+    document.querySelector(OPEN_MODAL_DIALOG_SELECTOR) !== null;
+
+  let syncRafId: number | null = null;
+  const scheduleSyncOpenModals = () => {
+    if (syncRafId !== null) return;
+    syncRafId = requestAnimationFrame(() => {
+      syncRafId = null;
+      syncOpenModals();
+    });
+  };
+
   const onPointerDown = (e: PointerEvent) => {
     trackTrigger(e.target);
   };
 
   const onFocusIn = (e: FocusEvent) => {
     const target = e.target instanceof HTMLElement ? e.target : null;
+    if (stack.length === 0 && !hasAnyPotentialOpenModal()) {
+      trackTrigger(target);
+      return;
+    }
     syncOpenModals();
     if (stack.length === 0) {
       trackTrigger(target);
@@ -304,6 +340,8 @@ export function installModalFocusTrap(): () => void {
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== 'Tab' && e.key !== 'Escape') return;
+    if (stack.length === 0 && !hasAnyPotentialOpenModal()) return;
     syncOpenModals();
     if (stack.length === 0) return;
 
@@ -342,12 +380,20 @@ export function installModalFocusTrap(): () => void {
       }
     } else if (e.key === 'Escape') {
       // Ensure return-focus runs even if a modal closes asynchronously on Escape
-      requestAnimationFrame(syncOpenModals);
+      scheduleSyncOpenModals();
     }
   };
 
-  const mo = new MutationObserver(() => {
-    syncOpenModals();
+  const mo = new MutationObserver((records) => {
+    if (
+      hasModalRelevantMutation(
+        records,
+        MODAL_WATCH_SELECTOR,
+        stack.map((entry) => entry.backdrop),
+      )
+    ) {
+      scheduleSyncOpenModals();
+    }
   });
   mo.observe(document.body, {
     subtree: true,
@@ -362,6 +408,10 @@ export function installModalFocusTrap(): () => void {
 
   return () => {
     mo.disconnect();
+    if (syncRafId !== null) {
+      cancelAnimationFrame(syncRafId);
+      syncRafId = null;
+    }
     document.removeEventListener('pointerdown', onPointerDown, true);
     document.removeEventListener('focusin', onFocusIn, true);
     document.removeEventListener('keydown', onKeyDown, true);
@@ -584,33 +634,41 @@ function installWindowHdf5DropOverlay(
     store.closeAllModals();
     store.patch({ hdf5ModalOpen: true });
 
-    void ensureHdf5Modal().then((hdf5Modal) => {
-      const applyFields = () => {
-        const pathInput = hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]');
-        const feedbackEl = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="feedback"]');
-        if (pathInput) {
-          pathInput.value = filename;
-          pathInput.focus({ preventScroll: true });
-          try {
-            pathInput.setSelectionRange(0, 0);
-          } catch {
-            // ignore selection errors
+    void ensureHdf5Modal()
+      .then((hdf5Modal) => {
+        if (!store.get().hdf5ModalOpen) return;
+        const applyFields = () => {
+          if (!store.get().hdf5ModalOpen) return;
+          const pathInput = hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]');
+          const feedbackEl = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="feedback"]');
+          if (pathInput) {
+            pathInput.value = filename;
+            pathInput.focus({ preventScroll: true });
+            try {
+              pathInput.setSelectionRange(0, 0);
+            } catch {
+              // ignore selection errors
+            }
           }
-        }
-        if (feedbackEl) {
-          if (errorMessage) {
-            feedbackEl.classList.add('is-error');
-            feedbackEl.textContent = errorMessage;
-          } else {
-            feedbackEl.classList.remove('is-error');
-            feedbackEl.textContent = `Dropped "${filename}" — browsers hide local folder paths for security. Select it in Browse Local Files below, or prepend its directory path above and press Enter.`;
+          if (feedbackEl) {
+            if (errorMessage) {
+              feedbackEl.classList.add('is-error');
+              feedbackEl.textContent = errorMessage;
+            } else {
+              feedbackEl.classList.remove('is-error');
+              feedbackEl.textContent = `Dropped "${filename}" — browsers hide local folder paths for security. Select it in Browse Local Files below, or prepend its directory path above and press Enter.`;
+            }
           }
-        }
-      };
+        };
 
-      applyFields();
-      requestAnimationFrame(applyFields);
-    });
+        applyFields();
+        requestAnimationFrame(applyFields);
+      })
+      .catch((err) => {
+        store.patch({ hdf5ModalOpen: false });
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load HDF5 modal', msg);
+      });
   };
 
   const loadNativePath = async (fullPath: string) => {
@@ -756,22 +814,11 @@ function installWindowHdf5DropOverlay(
   window.addEventListener('keydown', onKeyDown, true);
 
   // Optional Tauri v2/v1 desktop native file-drop event integration (no npm package required)
-  const unlisteners: Array<() => void> = [];
+  const tauriBag: TauriListenerBag = { disposed: false, unlisteners: [] };
   const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
   if (typeof tauriListen === 'function') {
     const bindTauri = (eventName: string, handler: (ev: TauriEventLike<unknown>) => void) => {
-      try {
-        const res = tauriListen(eventName, handler);
-        if (typeof res === 'function') {
-          unlisteners.push(res);
-        } else if (res && typeof res.then === 'function') {
-          void res.then((unsub) => {
-            if (typeof unsub === 'function') unlisteners.push(unsub);
-          });
-        }
-      } catch {
-        // ignore if event bridge unavailable
-      }
+      bindTauriEventSafe(tauriListen, eventName, handler, tauriBag);
     };
 
     bindTauri('tauri://drag-enter', () => setVisible(true));
@@ -801,13 +848,7 @@ function installWindowHdf5DropOverlay(
     window.removeEventListener('dragend', resetOverlay, true);
     window.removeEventListener('blur', resetOverlay);
     window.removeEventListener('keydown', onKeyDown, true);
-    for (const unsub of unlisteners) {
-      try {
-        unsub();
-      } catch {
-        // ignore
-      }
-    }
+    disposeTauriListenerBag(tauriBag);
     overlay.remove();
   };
 }
@@ -897,9 +938,7 @@ function applyAnalysisSessionState(
 ): void {
   if (!raw || typeof raw !== 'object') return;
   if (typeof raw.mode === 'string') {
-    const modeBtn = spectraEl.querySelector<HTMLButtonElement>(
-      `[data-analysis-mode="${raw.mode}"]`,
-    );
+    const modeBtn = findButtonByDataset(spectraEl, '[data-analysis-mode]', 'analysisMode', raw.mode);
     if (modeBtn && !modeBtn.classList.contains('active')) modeBtn.click();
   }
   if (typeof raw.ion === 'string') {
@@ -924,8 +963,11 @@ function applyAnalysisSessionState(
     }
   }
   if (typeof raw.phaseColor === 'string') {
-    const phaseBtn = spectraEl.querySelector<HTMLButtonElement>(
-      `[data-phase-color="${raw.phaseColor}"]`,
+    const phaseBtn = findButtonByDataset(
+      spectraEl,
+      '[data-phase-color]',
+      'phaseColor',
+      raw.phaseColor,
     );
     if (phaseBtn && !phaseBtn.classList.contains('active')) phaseBtn.click();
   }
@@ -1063,10 +1105,7 @@ function bootstrap(): void {
     if (st.layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
     }
-    const spectraTab = document.querySelector<HTMLButtonElement>('.pane-tab[data-tab="spectra"]');
-    if (spectraTab && !spectraTab.classList.contains('active')) {
-      spectraTab.click();
-    }
+    setActiveRightTab(spectra.el, 'spectra');
     if (!spectra.openActiveIonZoom()) {
       showToast('Ion Zoom', 'Waiting for sightline spectra to finish loading.');
     }
@@ -1324,6 +1363,12 @@ function bootstrap(): void {
     {
       ...lazyModalBase,
       isOpen: () => store.get().hdf5ModalOpen,
+      isOpenWhenUnloaded: () => store.get().hdf5ModalOpen,
+      onCloseWhenUnloaded: (opts) => {
+        if (!store.get().hdf5ModalOpen) return;
+        if (!opts?.silent) uisfx.play('popover-close');
+        store.patch({ hdf5ModalOpen: false });
+      },
     },
   );
 
@@ -1340,6 +1385,12 @@ function bootstrap(): void {
     {
       ...lazyModalBase,
       isOpen: () => store.get().helpModalOpen,
+      isOpenWhenUnloaded: () => store.get().helpModalOpen,
+      onCloseWhenUnloaded: (opts) => {
+        if (!store.get().helpModalOpen) return;
+        if (!opts?.silent) uisfx.play('popover-close');
+        store.patch({ helpModalOpen: false });
+      },
     },
   );
 
@@ -2087,14 +2138,21 @@ function bootstrap(): void {
       }
     }
 
-    if (session.spectraControls && typeof session.spectraControls === 'object') {
-      store.updateSpectraControls(session.spectraControls as Partial<typeof st.spectraControls>);
+    const safeSpectraControls = sanitizeSpectraControlsImport(session.spectraControls);
+    if (Object.keys(safeSpectraControls).length > 0) {
+      store.updateSpectraControls(safeSpectraControls);
     }
-    if (session.layers && typeof session.layers === 'object') {
-      store.updateLayers(session.layers as Partial<typeof st.layers>);
+    const safeLayers = sanitizeLayersImport(session.layers);
+    if (Object.keys(safeLayers).length > 0) {
+      store.updateLayers(safeLayers);
     }
-    if (session.transfer && typeof session.transfer === 'object') {
-      store.updateTransfer(session.transfer as Partial<typeof st.transfer>);
+    const safeTransfer = sanitizeTransferImport(session.transfer);
+    if (Object.keys(safeTransfer).length > 0) {
+      store.updateTransfer(safeTransfer);
+    }
+    const safeRenderState = sanitizeSessionRenderState(session, EMISSION_LINE_MAP);
+    if (Object.keys(safeRenderState).length > 0) {
+      store.patch(safeRenderState);
     }
 
     const tabRaw = typeof session.activeTab === 'string' ? session.activeTab.toLowerCase() : '';
@@ -2496,23 +2554,6 @@ function bootstrap(): void {
     lazyModalBase,
   );
 
-  const VALID_FIELD_IDS: ReadonlySet<string> = new Set([
-    'nH',
-    'T',
-    'Z',
-    'Pth',
-    'K',
-    'EM',
-    'tcool',
-    'Mach',
-    'HI',
-    'MgII',
-    'CIV',
-    'OVI',
-    'NeVIII',
-    'OVII',
-    'OVIII',
-  ]);
   const VALID_EXPLORER_LAYERS: ReadonlySet<string> = new Set([
     'density',
     'temperature',
@@ -2520,17 +2561,6 @@ function bootstrap(): void {
     'metals',
     'velocity',
     'magnetic',
-  ]);
-  const VALID_COLORMAPS: ReadonlySet<string> = new Set([
-    'inferno',
-    'viridis',
-    'plasma',
-    'magma',
-    'cividis',
-    'tng_dusk',
-    'ice',
-    'coolwarm',
-    'grayscale',
   ]);
 
   const applyLayerFromParam = (rawLayer: string) => {
@@ -2933,42 +2963,52 @@ function bootstrap(): void {
   };
 
   const applyProjectBundle = (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => {
-    const modeRaw = bundle.ui_mode.trim().toLowerCase();
+    if (!bundle || typeof bundle !== 'object') return;
+    const modeRaw = typeof bundle.ui_mode === 'string' ? bundle.ui_mode.trim().toLowerCase() : '';
     if (modeRaw === 'explorer' || modeRaw === 'research') {
       setUiMode(modeRaw, { silentToast: true });
     }
-    const themeRaw = bundle.theme.trim().toLowerCase();
+    const themeRaw = typeof bundle.theme === 'string' ? bundle.theme.trim().toLowerCase() : '';
     if (themeRaw === 'dark' || themeRaw === 'light') {
       store.patch({ theme: themeRaw as ThemeMode });
     }
 
-    const dsId = bundle.dataset.id.trim();
-    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-    const targetObj =
-      allObjs.find((o) => o.id === dsId) ??
-      allObjs.find((o) => o.id.toLowerCase() === dsId.toLowerCase()) ??
-      allObjs.find((o) => o.rawId?.toLowerCase() === dsId.toLowerCase()) ??
-      null;
-    if (targetObj && targetObj.id !== store.get().activeObject.id) {
-      store.selectObject(targetObj);
+    const dsId = typeof bundle.dataset?.id === 'string' ? bundle.dataset.id.trim() : '';
+    if (dsId) {
+      const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+      const targetObj =
+        allObjs.find((o) => o.id === dsId) ??
+        allObjs.find((o) => o.id.toLowerCase() === dsId.toLowerCase()) ??
+        allObjs.find((o) => o.rawId?.toLowerCase() === dsId.toLowerCase()) ??
+        null;
+      if (targetObj && targetObj.id !== store.get().activeObject.id) {
+        store.selectObject(targetObj);
+      }
     }
 
-    applyLayerFromParam(bundle.viewport.layer);
-    applyPaletteFromParam(bundle.viewport.palette);
+    if (typeof bundle.viewport?.layer === 'string') {
+      applyLayerFromParam(bundle.viewport.layer);
+    }
+    if (typeof bundle.viewport?.palette === 'string') {
+      applyPaletteFromParam(bundle.viewport.palette);
+    }
 
     const objNow = store.get().activeObject;
     const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * unitToKpcFactor(objNow.unit));
-    const impactB = Math.max(0.02, Math.min(0.92, bundle.sightline.impact_kpc / halfBoxKpc));
-    store.updateLayers({ sightline: bundle.sightline.enabled });
-    store.updateRay({
-      impactB,
-      azimuthDeg: bundle.sightline.angle_deg,
-      inclinationDeg: Math.max(10, Math.min(170, 90 - bundle.viewport.elevation_deg)),
-    });
+    const { sightlineEnabled, rayPatch } = sanitizeProjectBundleRay(bundle, halfBoxKpc);
+    if (typeof sightlineEnabled === 'boolean') {
+      store.updateLayers({ sightline: sightlineEnabled });
+    }
+    if (Object.keys(rayPatch).length > 0) {
+      store.updateRay(rayPatch);
+    }
 
-    if (opts?.openLab && bundle.active_lab?.lab_id) {
+    if (opts?.openLab && typeof bundle.active_lab?.lab_id === 'string' && bundle.active_lab.lab_id.trim()) {
+      const labId = bundle.active_lab.lab_id;
+      const presetId =
+        typeof bundle.active_lab.preset_id === 'string' ? bundle.active_lab.preset_id : undefined;
       requestAnimationFrame(() => {
-        openLabByDeepLinkId(bundle.active_lab!.lab_id, bundle.active_lab?.preset_id);
+        openLabByDeepLinkId(labId, presetId);
       });
     }
   };
@@ -5104,7 +5144,9 @@ function bootstrap(): void {
     onOpenHabitabilityEbm: () => openHabitabilityEbm(),
     onOpenStellarEvo: () => openStellarEvo(),
     onOpenUniversalImporter: () => openUniversalImporter(),
-    onOpenHdf5: () => modalManager.open('hdf5', () => store.patch({ hdf5ModalOpen: true })),
+    onOpenHdf5: () => {
+      void hdf5Modal.open();
+    },
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenProjectBundler: () => openProjectBundler(),
     onOpenFigureComposer: () => openFigureComposer(),
@@ -5844,23 +5886,43 @@ function bootstrap(): void {
         state.telemetry.voxelizeLatencyMs,
       );
     }
-    if (state.hdf5ModalOpen) {
-      void hdf5Modal.ensureLoaded();
+    const storeModalChanged =
+      changed.has('paletteOpen') ||
+      changed.has('hdf5ModalOpen') ||
+      changed.has('helpModalOpen') ||
+      changed.has('updateModalOpen');
+
+    if (changed.has('hdf5ModalOpen') && state.hdf5ModalOpen) {
+      void hdf5Modal.ensureLoaded().catch((err) => {
+        store.patch({ hdf5ModalOpen: false });
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load HDF5 modal', msg);
+      });
     }
-    if (state.helpModalOpen || state.updateModalOpen) {
-      void helpModal.ensureLoaded();
+    if (
+      (changed.has('helpModalOpen') && state.helpModalOpen) ||
+      (changed.has('updateModalOpen') && state.updateModalOpen)
+    ) {
+      void helpModal.ensureLoaded().catch((err) => {
+        store.patch({ helpModalOpen: false, updateModalOpen: false });
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load Help / Updater modal', msg);
+      });
     }
-    const activeStoreModalId = state.paletteOpen
-      ? 'palette'
-      : state.hdf5ModalOpen
-        ? 'hdf5'
-        : state.helpModalOpen
-          ? 'help'
-          : state.updateModalOpen
-            ? 'update'
-            : null;
-    if (activeStoreModalId) {
-      modalManager.noteOpened(activeStoreModalId, { closeOthers: true });
+    if (storeModalChanged) {
+      const activeStoreModalId =
+        changed.has('paletteOpen') && state.paletteOpen
+          ? 'palette'
+          : changed.has('hdf5ModalOpen') && state.hdf5ModalOpen
+            ? 'hdf5'
+            : changed.has('helpModalOpen') && state.helpModalOpen
+              ? 'help'
+              : changed.has('updateModalOpen') && state.updateModalOpen
+                ? 'update'
+                : null;
+      if (activeStoreModalId) {
+        modalManager.noteOpened(activeStoreModalId, { closeOthers: true });
+      }
     }
   });
 
@@ -5871,7 +5933,7 @@ function bootstrap(): void {
       const cur = store.get();
       switch (actionId) {
         case 'menu:open-hdf5':
-          modalManager.open('hdf5', () => store.patch({ hdf5ModalOpen: true }));
+          void hdf5Modal.open();
           break;
         case 'menu:export-figure':
           openExportStudio('figure');
@@ -5920,25 +5982,34 @@ function bootstrap(): void {
         case 'menu:help':
           exportModal.close({ silent: true });
           uisfx.play('popover-open');
-          store.openHelp('credits');
+          void helpModal.open('credits');
           break;
         case 'menu:updater':
           exportModal.close({ silent: true });
           uisfx.play('popover-open');
-          store.openUpdateModal();
+          modalManager.open('update', () => store.openUpdateModal());
           break;
       }
     };
 
-    try {
-      void tauriListen('cgs-menu-action', (ev) => {
+    const menuTauriBag: TauriListenerBag = { disposed: false, unlisteners: [] };
+    bindTauriEventSafe(
+      tauriListen,
+      'cgs-menu-action',
+      (ev) => {
         if (typeof ev?.payload === 'string') {
           handleNativeMenuAction(ev.payload);
         }
-      });
-    } catch {
-      // ignore if native menu event bridge is unavailable
-    }
+      },
+      menuTauriBag,
+    );
+    window.addEventListener(
+      'beforeunload',
+      () => {
+        disposeTauriListenerBag(menuTauriBag);
+      },
+      { once: true },
+    );
   }
 
   interface ShortcutKeyInput {
@@ -5954,6 +6025,14 @@ function bootstrap(): void {
   }
 
   const handleGlobalShortcut = (e: ShortcutKeyInput): void => {
+    if (document.documentElement.dataset.toolkit) {
+      if (shouldAllowKeyInToolkitPopout(e.key)) {
+        modalManager.dismissTopOnEscape();
+      }
+      return;
+    }
+
+    const isCgmWorkspace = isCgmShortcutWorkspace(workspaceRouter.getActive());
     const target = e.target;
     const isInput =
       !e.fromIframe &&
@@ -5970,7 +6049,7 @@ function bootstrap(): void {
     }
 
     if ((e.metaKey || e.ctrlKey) && !e.altKey && lowerKey === 'z') {
-      if (!isInput && !isEditableShortcutTarget(e.target)) {
+      if (isCgmWorkspace && !isInput && !isEditableShortcutTarget(e.target)) {
         e.preventDefault();
         if (e.shiftKey) {
           performRedo();
@@ -5982,7 +6061,7 @@ function bootstrap(): void {
     }
 
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'y') {
-      if (!isInput && !isEditableShortcutTarget(e.target)) {
+      if (isCgmWorkspace && !isInput && !isEditableShortcutTarget(e.target)) {
         e.preventDefault();
         performRedo();
       }
@@ -6033,6 +6112,7 @@ function bootstrap(): void {
     }
 
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'j') {
+      if (!isCgmWorkspace) return;
       e.preventDefault();
       modalManager.closeAll({ except: 'sightlineFinder', silent: true });
       if (store.get().layoutMode === '3d') {
@@ -6074,7 +6154,7 @@ function bootstrap(): void {
 
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 'o') {
       e.preventDefault();
-      modalManager.open('hdf5', () => store.patch({ hdf5ModalOpen: true }));
+      void hdf5Modal.open();
       return;
     }
 
@@ -6131,6 +6211,14 @@ function bootstrap(): void {
     }
 
     if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      if (e.code === 'KeyB' || lowerKey === 'b') {
+        e.preventDefault();
+        const next = !settingsStore.get().showPerfFooter;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        settingsStore.update({ showPerfFooter: next });
+        return;
+      }
+      if (!isCgmWorkspace) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         navigateHistoryBack();
@@ -6171,26 +6259,32 @@ function bootstrap(): void {
         split.resetRatio();
         return;
       }
-      if (e.code === 'KeyB' || lowerKey === 'b') {
-        e.preventDefault();
-        const next = !settingsStore.get().showPerfFooter;
-        uisfx.play(next ? 'toggle-on' : 'toggle-off');
-        settingsStore.update({ showPerfFooter: next });
-        return;
-      }
       return;
     }
 
     const noModifiers = !e.metaKey && !e.ctrlKey && !e.altKey;
 
+    if (noModifiers && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
+      e.preventDefault();
+      uisfx.play('click');
+      store.patch({ railCollapsed: !st.railCollapsed });
+      return;
+    }
+    if (noModifiers && !e.shiftKey && lowerKey === 't') {
+      e.preventDefault();
+      uisfx.play('click');
+      store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
+      return;
+    }
+
+    if (!isCgmWorkspace) {
+      return;
+    }
+
     if (e.code === 'Space' && noModifiers && !e.shiftKey) {
       e.preventDefault();
       uisfx.play('ray');
       void spectra.castRay();
-    } else if (noModifiers && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
-      e.preventDefault();
-      uisfx.play('click');
-      store.patch({ railCollapsed: !st.railCollapsed });
     } else if (noModifiers && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
@@ -6236,10 +6330,6 @@ function bootstrap(): void {
           'Press V to switch',
         );
       }
-    } else if (noModifiers && !e.shiftKey && lowerKey === 't') {
-      e.preventDefault();
-      uisfx.play('click');
-      store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
     } else if (noModifiers && !e.shiftKey && lowerKey === 'f') {
       e.preventDefault();
       toggleCurrentFavorite();
@@ -6333,16 +6423,8 @@ function bootstrap(): void {
       | null
       | undefined;
     if (!data || typeof data !== 'object' || data.type !== 'cgs:keydown') return;
-    if (
-      ev.origin &&
-      ev.origin !== 'null' &&
-      window.location.origin !== 'null' &&
-      ev.origin !== window.location.origin
-    ) {
-      return;
-    }
     const iframe = viewport.el.querySelector<HTMLIFrameElement>('iframe');
-    if (iframe?.contentWindow && ev.source && ev.source !== iframe.contentWindow) {
+    if (!isTrustedViewportKeydownMessage(ev, iframe?.contentWindow, window.location.origin)) {
       return;
     }
     const key = typeof data.key === 'string' ? data.key : '';
