@@ -1891,9 +1891,12 @@ pub fn analyze_starforge_gmc(req: &StarforgeAnalyzeRequest) -> StarforgeAnalyzeR
     } else {
         p_hii / 0.25
     };
-    // Direct radiation pressure L_bol * t / c  (1 Lsun * Myr / c = 6.45e-4 Msun * km/s)
+    // Direct radiation pressure L_bol * t / c
+    // 1 Lsun * Myr / c = (3.828e33 * MYR_SEC / 2.99792458e10) / (MSUN_G * 1e5) ~= 2.02645e-2 Msun * km/s
+    const LSUN_MYR_PER_C_MSUN_KMS: f64 =
+        (3.828e33 * MYR_SEC / 2.997_924_58e10) / (MSUN_G * 1.0e5);
     let p_dot_rad = if preset.radiation_enabled {
-        total_l_bol * 6.45e-4
+        total_l_bol * LSUN_MYR_PER_C_MSUN_KMS
     } else {
         0.0
     };
@@ -2455,5 +2458,39 @@ mod tests {
         assert!(bib.contains("@ARTICLE{Guszejnov2021"));
         assert!(bib.contains("@ARTICLE{Guszejnov2022"));
         assert!(bib.contains("CC-BY 4.0"));
+    }
+
+    #[test]
+    fn test_radiation_pressure_momentum_energy_conservation() {
+        const C_CGS: f64 = 2.997_924_58e10;
+        for preset_id in ["m2e4_fiducial", "m2e5_massive"] {
+            let res = analyze_starforge_gmc(&StarforgeAnalyzeRequest {
+                preset_id: Some(preset_id.into()),
+                t_over_tff: Some(1.6),
+                grid_size: Some(48),
+                ..Default::default()
+            });
+            let rad = res
+                .feedback
+                .channels
+                .iter()
+                .find(|c| c.id == "rad")
+                .expect("radiation pressure feedback channel must be present");
+            assert!(rad.active, "radiation should be active for {preset_id}");
+            assert!(rad.energy_erg > 0.0, "e_rad_erg must be positive for {preset_id}");
+            assert!(
+                rad.cumulative_momentum_msun_kms > 0.0,
+                "p_rad must be positive for {preset_id}"
+            );
+
+            let expected_p_rad = rad.energy_erg / (C_CGS * MSUN_G * 1.0e5);
+            let rel_err = (rad.cumulative_momentum_msun_kms - expected_p_rad).abs() / expected_p_rad;
+            assert!(
+                rel_err < 1e-6,
+                "p_rad ({}) must match e_rad_erg / (c * Msun * 1e5) ({}) to < 1e-6 relative error for {preset_id}, got rel_err = {rel_err:.3e}",
+                rad.cumulative_momentum_msun_kms,
+                expected_p_rad
+            );
+        }
     }
 }
