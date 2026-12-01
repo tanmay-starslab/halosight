@@ -1065,7 +1065,7 @@ pub async fn notebook_execute_handler(
     let seq = CELL_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let run_dir = std::env::temp_dir().join(format!("cgs-py-cell-{}-{seq}", std::process::id()));
     let plot_dir = run_dir.join("plots");
-    if let Err(err) = std::fs::create_dir_all(&plot_dir) {
+    if let Err(err) = tokio::fs::create_dir_all(&plot_dir).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1078,10 +1078,12 @@ pub async fn notebook_execute_handler(
 
     let harness_path = run_dir.join("_cgs_harness.py");
     let cell_path = run_dir.join("user_cell.py");
-    if let Err(err) = std::fs::write(&harness_path, PYTHON_CELL_HARNESS)
-        .and_then(|_| std::fs::write(&cell_path, &req.code))
-    {
-        let _ = std::fs::remove_dir_all(&run_dir);
+    let stage_res = match tokio::fs::write(&harness_path, PYTHON_CELL_HARNESS).await {
+        Ok(()) => tokio::fs::write(&cell_path, &req.code).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = stage_res {
+        let _ = tokio::fs::remove_dir_all(&run_dir).await;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1140,7 +1142,7 @@ pub async fn notebook_execute_handler(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&run_dir);
+            let _ = tokio::fs::remove_dir_all(&run_dir).await;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -1205,10 +1207,13 @@ pub async fn notebook_execute_handler(
     let images = if timed_out {
         Vec::new()
     } else {
-        collect_captured_plots(&plot_dir)
+        let plot_dir_owned = plot_dir.clone();
+        tokio::task::spawn_blocking(move || collect_captured_plots(&plot_dir_owned))
+            .await
+            .unwrap_or_default()
     };
 
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let _ = tokio::fs::remove_dir_all(&run_dir).await;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let ok = !timed_out && exit_code == Some(0);
 

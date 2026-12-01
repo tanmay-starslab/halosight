@@ -76,6 +76,7 @@ export type LabHubActionKey =
   | 'onOpenMesaToolkit'
   | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
+  | 'onOpenLenstronomyToolkit'
   | 'onOpenArepoSublinkToolkit'
   | 'onOpenPhoebeToolkit'
   | 'onOpenGizmoFireToolkit'
@@ -107,6 +108,7 @@ export type LabHubActionKey =
   | 'onOpenShocksCavities'
   | 'onOpenMultiMessenger'
   | 'onOpenLssBao'
+  | 'onOpenCambClassToolkit'
   | 'onOpenCamelsSuite'
   | 'onOpenCmbSpectra'
   | 'onOpenReionization'
@@ -515,6 +517,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
   },
   {
+    id: 'lenstronomy-toolkit',
+    actionKey: 'onOpenLenstronomyToolkit',
+    title: 'lenstronomy Strong Lensing',
+    description: 'SIE + external shear + NFW subhalo strong lensing maps, caustics, and H0 time-delay cosmography.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['lenstronomy', 'strong lensing', 'einstein ring', 'quad quasar', 'caustics', 'fermat', 'h0'],
+  },
+  {
     id: 'arepo-sublink-toolkit',
     actionKey: 'onOpenArepoSublinkToolkit',
     title: 'AREPO / SubLink Studio',
@@ -805,6 +816,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cosmology-exoplanets',
     icon: 'morph-web',
     keywords: ['lss', 'bao', 'power spectrum', 'cosmology', 'desi', 'clustering'],
+  },
+  {
+    id: 'camb-class-toolkit',
+    actionKey: 'onOpenCambClassToolkit',
+    title: 'CAMB / CLASS Boltzmann Studio',
+    description: 'Compute CMB TT/TE/EE/BB, lensing, and matter P(k,z) with massive neutrinos and w0-wa.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['camb', 'class', 'classy', 'boltzmann', 'cmb', 'pk', 'halofit', 'hmcode', 'neutrinos', 'w0wa'],
   },
   {
     id: 'halotools',

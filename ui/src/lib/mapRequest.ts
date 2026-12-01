@@ -98,6 +98,8 @@ export function weightApplies(body: MapRenderBody): boolean {
 
 /** Byte offset into an RGBA `lut()` table (256 entries) for value `v` on `[lo, hi]`. */
 export function lutOffset(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v) || !Number.isFinite(lo) || !Number.isFinite(hi)) return 0;
   const t = hi > lo ? (v - lo) / (hi - lo) : 0;
+  if (!Number.isFinite(t)) return 0;
   return Math.max(0, Math.min(255, Math.round(t * 255))) * 4;
 }

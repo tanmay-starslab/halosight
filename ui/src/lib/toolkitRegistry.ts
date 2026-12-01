@@ -36,6 +36,8 @@ export type FlagshipToolkitId =
   | 'eazy-sextractor'
   | 'pyneb'
   | 'cigale'
+  | 'camb-class'
+  | 'lenstronomy'
   | 'xspec'
   | 'skirt'
   | 'emcee-dynesty'
@@ -316,6 +318,54 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     supportsPopout: true,
     deepLinkLabId: 'cigale-toolkit',
     keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
+  },
+  {
+    id: 'camb-class',
+    name: 'CAMB / CLASS',
+    domain: 'cosmology',
+    domainLabel: 'Cosmology & LSS',
+    summary: 'Boltzmann CMB TT/TE/EE/BB, lensing, and matter P(k,z) spectra with massive neutrinos and w0-wa dark energy.',
+    citation: 'Lewis, Challinor & Lasenby (2000), ApJ, 538, 473; Blas, Lesgourgues & Tram (2011), JCAP, 07, 034',
+    bibtex: `@article{Lewis2000CAMB,
+  author  = {Lewis, Antony and Challinor, Anthony and Lasenby, Anthony},
+  title   = {Efficient Computation of Cosmic Microwave Background Anisotropies in Closed Friedmann-Robertson-Walker Models},
+  journal = {ApJ},
+  year    = {2000},
+  volume  = {538},
+  pages   = {473--476},
+  doi     = {10.1086/309179}
+}`,
+    nativeEngineLabel: 'Instant Rust Boltzmann Solver',
+    externalCodeName: 'CAMB / CLASS (camb, classy)',
+    installCmd: 'pip install camb classy',
+    canonicalDeckFilename: 'run_camb_class.py',
+    supportsPopout: true,
+    deepLinkLabId: 'camb-class-toolkit',
+    keywords: ['camb', 'class', 'classy', 'boltzmann', 'cmb', 'pk', 'halofit', 'hmcode', 'neutrinos', 'w0wa', 'cosmology'],
+  },
+  {
+    id: 'lenstronomy',
+    name: 'lenstronomy',
+    domain: 'cosmology',
+    domainLabel: 'Strong Gravitational Lensing',
+    summary: 'SIE + external shear + NFW subhalo strong lensing maps, critical curves, caustics, and Fermat time-delay H0 cosmography.',
+    citation: 'Birrer & Amara (2018), Phys. Dark Univ., 22, 189; Birrer et al. (2021), JOSS, 6(62), 3283',
+    bibtex: `@article{Birrer2018Lenstronomy,
+  author  = {Birrer, S. and Amara, A.},
+  title   = {lenstronomy: Multi-purpose gravitational lens modelling software package},
+  journal = {Physics of the Dark Universe},
+  year    = {2018},
+  volume  = {22},
+  pages   = {189-201},
+  doi     = {10.1016/j.dark.2018.11.002}
+}`,
+    nativeEngineLabel: 'Instant Rust SIE + Shear + NFW Lensing',
+    externalCodeName: 'lenstronomy (Python)',
+    installCmd: 'pip install lenstronomy',
+    canonicalDeckFilename: 'run_lenstronomy.py',
+    supportsPopout: true,
+    deepLinkLabId: 'lenstronomy-toolkit',
+    keywords: ['lenstronomy', 'strong lensing', 'einstein ring', 'quad quasar', 'sie', 'nfw', 'caustics', 'time delay', 'h0'],
   },
   {
     id: 'xspec',
@@ -834,6 +884,12 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
   pcigale: 'cigale',
+  'camb-class-toolkit': 'camb-class',
+  camb: 'camb-class',
+  class: 'camb-class',
+  classy: 'camb-class',
+  'lenstronomy-toolkit': 'lenstronomy',
+  lenstronomy_toolkit: 'lenstronomy',
   arepo: 'arepo-sublink',
   sublink: 'arepo-sublink',
   'arepo-sublink-toolkit': 'arepo-sublink',
@@ -1286,6 +1342,29 @@ export function generateCanonicalDeckPreview(
         `    normalise = False`,
         `  [[redshifting]]`,
         `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'camb-class':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import camb`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `pars = camb.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, mnu=0.06, tau=0.0544, As=2.1e-9, ns=0.9649)`,
+        `pars.set_matter_power(redshifts=[${z.toFixed(4)}], kmax=10.0)`,
+        `results = camb.get_results(pars)`,
+        `powers = results.get_cmb_power_spectra(pars, CMB_unit="muK")`,
+      ].join('\n');
+
+    case 'lenstronomy':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z_lens=${z.toFixed(4)}`,
+        `from lenstronomy.LensModel.lens_model import LensModel`,
+        `from lenstronomy.LensModel.Solver.lens_equation_solver import LensEquationSolver`,
+        `lens_model = LensModel(['SIE', 'SHEAR'])`,
+        `kwargs_lens = [{'theta_E': 1.63, 'e1': 0.054, 'e2': -0.111, 'center_x': 0.0, 'center_y': 0.0}, {'gamma1': 0.060, 'gamma2': 0.066}]`,
+        `solver = LensEquationSolver(lens_model)`,
+        `x_img, y_img = solver.image_position_from_source(0.14, -0.06, kwargs_lens)`,
       ].join('\n');
 
     case 'arepo-sublink':

@@ -1532,7 +1532,7 @@ fn synthesize_curated_benchmark_spectrum(
 
 /// `GET /api/obs-archive/catalog`
 pub async fn obs_archive_catalog_handler(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
 ) -> Json<ObsArchiveCatalogResponse> {
     Json(ObsArchiveCatalogResponse {
         targets: curated_obs_archive_targets(),
@@ -1541,7 +1541,7 @@ pub async fn obs_archive_catalog_handler(
             .map(|h| (*h).to_string())
             .collect(),
         max_fetch_bytes: MAX_OBS_FETCH_BYTES,
-        cache_dir: obs_archive_cache_dir(&state).display().to_string(),
+        cache_dir: "cache://obs-archive".to_string(),
     })
 }
 
@@ -1652,99 +1652,127 @@ pub async fn obs_archive_fetch_handler(
             }
         };
         match fetch_with_policy(client, validated_url.clone(), MAX_OBS_FETCH_BYTES, validate_obs_archive_url).await {
-            Ok(bytes) => match parse_spectrum_bytes(&bytes) {
-                Ok(parsed) => {
-                    let format_detected = parsed.format.to_string();
-                    let (target_id, name, survey, archive, instrument, resolution_r, ra_deg, dec_deg, z_qso, featured_line, band, citation, bibcode) =
-                        match &curated {
-                            Some(t) => (
-                                t.id.clone(),
-                                t.name.clone(),
-                                t.survey.clone(),
-                                t.archive.clone(),
-                                t.instrument.clone(),
-                                t.resolution_r,
-                                Some(t.ra_deg),
-                                Some(t.dec_deg),
-                                Some(t.z_qso),
-                                t.featured_line.clone(),
-                                t.band.clone(),
-                                t.citation.clone(),
-                                t.bibcode.clone(),
-                            ),
-                            None => (
-                                format!("custom_{}", &cache_key[..10]),
-                                validated_url
-                                    .path_segments()
-                                    .and_then(|mut s| s.next_back())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Observed Spectrum")
-                                    .to_string(),
-                                "Custom Archive URL".into(),
-                                validated_url.host_str().unwrap_or("archive").to_string(),
-                                "Public Archive".into(),
-                                18_000.0,
-                                None,
-                                None,
-                                None,
-                                format!("{:.1} A", rest_wavelength_a),
-                                if rest_wavelength_a < 3000.0 {
-                                    "UV".into()
-                                } else {
-                                    "Optical".into()
-                                },
-                                format!("Fetched from {}", validated_url.host_str().unwrap_or("archive")),
-                                String::new(),
-                            ),
-                        };
+            Ok(bytes) => {
+                let (
+                    target_id,
+                    name,
+                    survey,
+                    archive,
+                    instrument,
+                    resolution_r,
+                    ra_deg,
+                    dec_deg,
+                    z_qso,
+                    featured_line,
+                    band,
+                    citation,
+                    bibcode,
+                ) = match &curated {
+                    Some(t) => (
+                        t.id.clone(),
+                        t.name.clone(),
+                        t.survey.clone(),
+                        t.archive.clone(),
+                        t.instrument.clone(),
+                        t.resolution_r,
+                        Some(t.ra_deg),
+                        Some(t.dec_deg),
+                        Some(t.z_qso),
+                        t.featured_line.clone(),
+                        t.band.clone(),
+                        t.citation.clone(),
+                        t.bibcode.clone(),
+                    ),
+                    None => (
+                        format!("custom_{}", &cache_key[..10]),
+                        validated_url
+                            .path_segments()
+                            .and_then(|mut s| s.next_back())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Observed Spectrum")
+                            .to_string(),
+                        "Custom Archive URL".into(),
+                        validated_url.host_str().unwrap_or("archive").to_string(),
+                        "Public Archive".into(),
+                        18_000.0,
+                        None,
+                        None,
+                        None,
+                        format!("{:.1} A", rest_wavelength_a),
+                        if rest_wavelength_a < 3000.0 {
+                            "UV".into()
+                        } else {
+                            "Optical".into()
+                        },
+                        format!(
+                            "Fetched from {}",
+                            validated_url.host_str().unwrap_or("archive")
+                        ),
+                        String::new(),
+                    ),
+                };
 
+                let spec_id = format!("obs_{target_id}");
+                let spec_label = format!("{name} ({featured_line})");
+                let parse_result = tokio::task::spawn_blocking(move || {
+                    let parsed = parse_spectrum_bytes(&bytes)?;
+                    let format_detected = parsed.format.to_string();
                     let spectrum = build_native_spectrum(
                         parsed,
-                        format!("obs_{target_id}"),
-                        format!("{name} ({featured_line})"),
+                        spec_id,
+                        spec_label,
                         band,
                         rest_wavelength_a,
                         z_abs,
                         vel_window_kms,
                     );
-                    let response = ObsArchiveFetchResponse {
-                        target_id,
-                        name,
-                        survey,
-                        archive,
-                        instrument,
-                        resolution_r,
-                        ra_deg,
-                        dec_deg,
-                        z_qso,
-                        z_abs,
-                        featured_line,
-                        rest_wavelength_a,
-                        source_mode: "live_archive".into(),
-                        cache_hit: false,
-                        cache_key: cache_key.clone(),
-                        format_detected,
-                        notice: None,
-                        citation,
-                        bibcode,
-                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        spectrum,
-                    };
-                    let dir_write = cache_dir.clone();
-                    let key_write = cache_key.clone();
-                    let resp_write = response.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        write_cached_obs(&dir_write, &key_write, &resp_write);
-                    })
-                    .await;
-                    return (StatusCode::OK, Json(response)).into_response();
+                    Ok::<_, String>((format_detected, spectrum))
+                })
+                .await
+                .map_err(|e| format!("Spectrum parse worker panicked: {e}"))
+                .and_then(|r| r);
+
+                match parse_result {
+                    Ok((format_detected, spectrum)) => {
+                        let response = ObsArchiveFetchResponse {
+                            target_id,
+                            name,
+                            survey,
+                            archive,
+                            instrument,
+                            resolution_r,
+                            ra_deg,
+                            dec_deg,
+                            z_qso,
+                            z_abs,
+                            featured_line,
+                            rest_wavelength_a,
+                            source_mode: "live_archive".into(),
+                            cache_hit: false,
+                            cache_key: cache_key.clone(),
+                            format_detected,
+                            notice: None,
+                            citation,
+                            bibcode,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            spectrum,
+                        };
+                        let dir_write = cache_dir.clone();
+                        let key_write = cache_key.clone();
+                        let resp_write = response.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            write_cached_obs(&dir_write, &key_write, &resp_write);
+                        })
+                        .await;
+                        return (StatusCode::OK, Json(response)).into_response();
+                    }
+                    Err(parse_err) => {
+                        fallback_notice = Some(format!(
+                            "Upstream payload could not be parsed as 1D spectrum ({parse_err}); served offline curated spectrum."
+                        ));
+                    }
                 }
-                Err(parse_err) => {
-                    fallback_notice = Some(format!(
-                        "Upstream payload could not be parsed as 1D spectrum ({parse_err}); served offline curated spectrum."
-                    ));
-                }
-            },
+            }
             Err(FetchError::TooLarge) => {
                 return (
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -1898,6 +1926,14 @@ mod tests {
         let targets = json["targets"].as_array().unwrap();
         assert!(targets.len() >= 8);
         assert_eq!(json["max_fetch_bytes"].as_u64(), Some(16 * 1024 * 1024));
+        assert_eq!(json["cache_dir"].as_str(), Some("cache://obs-archive"));
+        assert!(
+            !json["cache_dir"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&dir.display().to_string()),
+            "raw host cache_dir path must be redacted"
+        );
 
         let surveys: Vec<&str> = targets
             .iter()
