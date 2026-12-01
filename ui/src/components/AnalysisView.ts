@@ -2614,7 +2614,7 @@ export class AnalysisView {
     const isSameObj = Boolean(ref && this.lastUpdate && ref.id === this.lastUpdate.state.activeObject.id);
 
     this.comparePinBtn.classList.toggle('active', isSameObj);
-    this.comparePinBtn.title = ref
+    this.comparePinBtn.dataset.tip = ref
       ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
       : 'Pin current galaxy & sightline as comparison reference';
 
@@ -2632,7 +2632,7 @@ export class AnalysisView {
       this.compareClearBtn.style.color = isLight ? '#0c4a6e' : '#e0f2fe';
       this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
       const rayPart = ref.rayLabel ? `, ${ref.rayLabel}` : '';
-      this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+      this.compareClearBtn.dataset.tip = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
       if (this.compareModesEl) {
         this.compareModesEl.hidden = false;
         this.compareModesSepEl.hidden = false;
@@ -2665,7 +2665,7 @@ export class AnalysisView {
     }
     if (this.cloudyContourToggleBtn && this.cloudyContourDotEl) {
       const on = this.showCloudyContours;
-      this.cloudyContourToggleBtn.title = `Toggle exact ${modelSpec.badgeLong} ionization fraction (f_ion) contours on T–nH phase diagram`;
+      this.cloudyContourToggleBtn.dataset.tip = `Toggle exact ${modelSpec.badgeLong} ionization fraction (f_ion) contours on T–nH phase diagram`;
       this.cloudyContourToggleBtn.classList.toggle('active', on);
       this.cloudyContourToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
       if (on) {

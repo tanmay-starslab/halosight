@@ -30,7 +30,7 @@ import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { StudioWorkspace } from './components/StudioWorkspace';
-import { installTooltipManager } from './components/TooltipManager';
+import { installUnifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
 import { WorkspaceBar } from './components/WorkspaceBar';
 import {
@@ -4879,7 +4879,7 @@ function bootstrap(): void {
     roiBundlePanel.el,
   );
 
-  installTooltipManager();
+  installUnifiedTooltip();
   installModalFocusTrap();
   initLiveRpcSync();
 
