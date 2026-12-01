@@ -334,11 +334,18 @@ pub struct AppState {
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
     pub(crate) ray_cast_test_gate: Arc<Mutex<Option<routes_spectra::RayCastTestGate>>>,
+    /// Test-only RAII cleanup guards for any `test_temp::unique_test_dir` paths passed into
+    /// `AppState::new`, so server tests never leak unique directories in `/tmp`.
+    #[cfg(test)]
+    _test_temp_guards: Vec<test_temp::TestTempDir>,
 }
 
 impl AppState {
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+        let ui_dir_buf: PathBuf = ui_dir.into();
         let cache_dir_buf: PathBuf = cache_dir.into();
+        #[cfg(test)]
+        let test_temp_guards = test_temp::guards_for_paths(&[&ui_dir_buf, &cache_dir_buf]);
         let http_client = reqwest::Client::builder()
             .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
             .timeout(Duration::from_secs(120))
@@ -396,10 +403,12 @@ impl AppState {
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
             auth_token,
-            ui_dir: ui_dir.into(),
+            ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            _test_temp_guards: test_temp_guards,
         }
     }
 
@@ -2262,44 +2271,97 @@ async fn skirt_toolkit_engines_handler() -> axum::response::Response {
 
 #[cfg(test)]
 pub(crate) mod test_temp {
-    use std::path::{Path, PathBuf};
+    use std::collections::HashMap;
+    use std::path::{Component, Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
 
     static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    static ACTIVE_GUARDS: OnceLock<Mutex<HashMap<PathBuf, Weak<TestTempDirInner>>>> =
+        OnceLock::new();
+
+    fn active_guards() -> &'static Mutex<HashMap<PathBuf, Weak<TestTempDirInner>>> {
+        ACTIVE_GUARDS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn run_root() -> PathBuf {
+        std::env::temp_dir().join(format!("cgs-test-run-{}", std::process::id()))
+    }
 
     /// Return a unique test directory path scoped by PID and a process-wide atomic counter,
     /// preventing collisions across parallel tests, concurrent `cargo test` runs, and multiple
-    /// users on shared hosts.
+    /// users on shared hosts. Passing this path (or any descendant) to `AppState::new`
+    /// automatically attaches a refcounted RAII cleanup guard.
     pub(crate) fn unique_test_dir(tag: &str) -> PathBuf {
         let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("{tag}-{}-{seq}", std::process::id()))
+        run_root().join(format!("{tag}-{seq}"))
     }
 
-    /// RAII-managed unique test directory that cleans itself up on drop.
-    pub(crate) struct TestTempDir(PathBuf);
+    struct TestTempDirInner(PathBuf);
+
+    impl Drop for TestTempDirInner {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            if let Ok(mut map) = active_guards().lock() {
+                if map.get(&self.0).is_some_and(|w| w.strong_count() == 0) {
+                    map.remove(&self.0);
+                }
+            }
+            // Remove the process-scoped run root once its last test directory is gone.
+            let _ = std::fs::remove_dir(run_root());
+        }
+    }
+
+    /// Refcounted RAII-managed unique test directory that cleans itself up once the last
+    /// owner (explicit guard or `AppState`) drops.
+    #[derive(Clone)]
+    pub(crate) struct TestTempDir(Arc<TestTempDirInner>);
 
     impl TestTempDir {
         pub(crate) fn new(tag: &str) -> Self {
             let path = unique_test_dir(tag);
             let _ = std::fs::create_dir_all(&path);
-            Self(path)
+            guard_for_path(&path).expect("unique_test_dir is always under run_root")
         }
 
         pub(crate) fn path(&self) -> &Path {
-            &self.0
+            &self.0 .0
         }
     }
 
     impl AsRef<Path> for TestTempDir {
         fn as_ref(&self) -> &Path {
-            &self.0
+            &self.0 .0
         }
     }
 
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    pub(crate) fn guard_for_path(path: &Path) -> Option<TestTempDir> {
+        let root = run_root();
+        let rel = path.strip_prefix(&root).ok()?;
+        let first = rel.components().find_map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })?;
+        let dir = root.join(first);
+        let mut map = active_guards().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&dir).and_then(Weak::upgrade) {
+            return Some(TestTempDir(existing));
         }
+        let inner = Arc::new(TestTempDirInner(dir.clone()));
+        map.insert(dir, Arc::downgrade(&inner));
+        Some(TestTempDir(inner))
+    }
+
+    pub(crate) fn guards_for_paths(paths: &[&Path]) -> Vec<TestTempDir> {
+        let mut guards: Vec<TestTempDir> = Vec::new();
+        for path in paths {
+            if let Some(g) = guard_for_path(path) {
+                if !guards.iter().any(|existing| Arc::ptr_eq(&existing.0, &g.0)) {
+                    guards.push(g);
+                }
+            }
+        }
+        guards
     }
 
     #[test]
@@ -2322,5 +2384,29 @@ pub(crate) mod test_temp {
             p
         };
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn app_state_cleans_up_unique_test_dir_on_drop() {
+        let root_dir = unique_test_dir("cgs-appstate-cleanup");
+        let cache_sub = root_dir.join("cache");
+        std::fs::create_dir_all(&cache_sub).unwrap();
+        std::fs::write(cache_sub.join("artifact.bin"), b"123").unwrap();
+
+        let state_a = crate::AppState::new(root_dir.join("ui-nonexistent"), &cache_sub);
+        let state_b = crate::AppState::new(&root_dir, &root_dir);
+        assert!(root_dir.is_dir());
+
+        drop(state_a);
+        assert!(
+            root_dir.is_dir(),
+            "shared unique_test_dir must remain alive while another AppState references it"
+        );
+
+        drop(state_b);
+        assert!(
+            !root_dir.exists(),
+            "unique_test_dir must be removed once the last referencing AppState drops"
+        );
     }
 }

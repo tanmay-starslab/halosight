@@ -2119,7 +2119,7 @@ mod tests {
         // Exercise the real timeout & process-kill path with sleeping subprocesses
         // across two candidates sharing a single 120 ms deadline.
         #[cfg(unix)]
-        let (candidates, args): ([&str; 2], [&str; 2]) = (["sh", "sh"], ["-c", "sleep 10"]);
+        let (candidates, args): ([&str; 2], [&str; 1]) = (["sleep", "sleep"], ["10"]);
         #[cfg(not(unix))]
         let (candidates, args): ([&str; 2], [&str; 3]) = (
             ["python3", "python3"],
