@@ -41,6 +41,7 @@ pub mod lss_bao_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod maps_api;
+pub mod mesa_toolkit_api;
 pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod mock_sps_api;
@@ -1149,6 +1150,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        // MESA 1D Stellar Evolution & Kippenhahn Studio (Paxton+11/19)
+        .route(
+            "/api/toolkits/mesa/status",
+            get(mesa_toolkit_api::mesa_status_handler),
+        )
+        .route(
+            "/api/toolkits/mesa/run",
+            post(mesa_toolkit_api::mesa_run_handler),
         )
         // External Astronomy Toolkits: halotools / halomod HOD & Galaxy-Halo Clustering Studio
         .route(

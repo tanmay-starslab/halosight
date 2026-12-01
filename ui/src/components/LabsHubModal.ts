@@ -71,6 +71,7 @@ export type LabHubActionKey =
   | 'onOpenBagpipesToolkit'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
+  | 'onOpenMesaToolkit'
   | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
   | 'onOpenPhoebeToolkit'
@@ -472,6 +473,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'mesa-toolkit',
+    actionKey: 'onOpenMesaToolkit',
+    title: 'MESA Stellar Evolution Studio',
+    description: '1D stellar evolution tracks, HR diagram, Kippenhahn interior zones, and MESA inlist export.',
+    category: 'galaxy-ism',
+    icon: 'timeseries',
+    keywords: ['mesa', 'stellar evolution', 'kippenhahn', 'hr diagram', 'overshooting', 'reimers', 'dutch'],
   },
   {
     id: 'cigale-toolkit',

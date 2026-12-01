@@ -89,6 +89,7 @@ describe('ExternalToolkitSpec registry', () => {
     for (const id of expectedIds) {
       assert.ok(registryIds.includes(id), `Registry missing toolkit "${id}"`);
     }
+    assert.ok(registryIds.includes('mesa'), 'Registry missing extended MESA toolkit');
     assert.ok(registryIds.includes('colossus'), 'Missing colossus toolkit in registry');
     assert.ok(registryIds.includes('halotools'), 'Missing halotools toolkit in registry');
     assert.ok(registryIds.includes('rebound'), 'Missing rebound toolkit in registry');
@@ -181,6 +182,7 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
     assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');
+    assert.equal(filterToolkitSpecs('kippenhahn mesa').map((s) => s.id).join(','), 'mesa');
     assert.equal(filterToolkitSpecs('kron photo-z').map((s) => s.id).join(','), 'eazy-sextractor');
     assert.equal(normalizeToolkitId('eazy'), 'eazy-sextractor');
     assert.equal(normalizeToolkitId('sextractor'), 'eazy-sextractor');

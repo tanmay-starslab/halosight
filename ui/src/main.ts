@@ -991,6 +991,7 @@ function bootstrap(): void {
   let openBagpipesToolkit = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
@@ -1535,6 +1536,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const mesaToolkitModal = createLazyModal(
+    'mesaToolkit',
+    () => import('./components/MesaToolkitModal'),
+    (m) => new m.MesaToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const athenaToolkitModal = createLazyModal(
@@ -2643,6 +2650,16 @@ function bootstrap(): void {
       case 'prospector-toolkit':
         openProspectorToolkit({ preset: presetId ?? null });
         return true;
+      case 'mesa':
+      case 'mesa-toolkit':
+      case 'mesa-studio': {
+        const params = new URLSearchParams(window.location.search);
+        openMesaToolkit({
+          presetId: presetId ?? null,
+          popout: params.get('popout') === '1',
+        });
+        return true;
+      }
       case 'athena':
       case 'athena-toolkit':
       case 'athena-pluto':
@@ -3876,6 +3893,10 @@ function bootstrap(): void {
     void prospectorToolkitModal.open(opts);
   };
 
+  openMesaToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void mesaToolkitModal.open(opts);
+  };
+
   openAthenaToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void athenaToolkitModal.open(opts);
   };
@@ -4890,6 +4911,7 @@ function bootstrap(): void {
     onOpenBagpipesToolkit: () => openBagpipesToolkit(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
@@ -5289,7 +5311,8 @@ function bootstrap(): void {
 
   const toolkitPopoutView = new ToolkitPopoutView({
     onLaunchNativeLab: (deepLinkLabId) => {
-      openLabByDeepLinkId(deepLinkLabId);
+      const urlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+      openLabByDeepLinkId(deepLinkLabId, urlPreset);
     },
     onSelectToolkit: (nextToolkitId) => {
       activateToolkitPopout(nextToolkitId);

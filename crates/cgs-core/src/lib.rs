@@ -77,6 +77,7 @@ pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod maps;
 pub mod merger_tree;
+pub mod mesa_toolkit;
 pub mod mhd_topology;
 pub mod ml_phase_space;
 pub mod mock_sps;
@@ -915,6 +916,14 @@ pub use universal_import::{
     RamsesInfoHeader, SchemaMapping, SupportedFormatInfo, ThermalUnit, TipsyDarkParticle,
     TipsyGasParticle, TipsyHeader, TipsyStarParticle, UnitConversionSpec, UnitPreset,
     UnitPresetInfo, UniversalImportError, VelocityUnit,
+};
+pub use mesa_toolkit::{
+    detect_mesa_bridge, generate_mesa_inlist, generate_mesa_run_script, main_sequence_lifetime_yr,
+    mesa_preset_request, run_mesa_toolkit, sanitize_mesa_identifier, stefan_boltzmann_log_teff,
+    surface_gravity_log_g, zams_conv_core_fraction, zams_log_l_lsun, zams_log_r_rsun,
+    MesaBridgeStatus, MesaPhase, MesaPhaseMarker, MesaResolvedConfig, MesaSummary,
+    MesaToolkitRequest, MesaToolkitResult, MesaTrackPoint, MesaWindScheme, LOG_G_SUN_CGS,
+    LOG_T_EFF_SUN, MESA_BIBTEX, T_EFF_SUN_K as MESA_T_EFF_SUN_K, Z_SUN_ASPLUND09,
 };
 pub use gizmo_fire_toolkit::{
     compute_fire2_loading_factors, compute_virial_properties, detect_gizmo_fire_bridge,
