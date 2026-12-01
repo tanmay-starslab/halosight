@@ -7550,4 +7550,587 @@ use std::io::Read;
         }
     }
 
+    #[tokio::test]
+    async fn test_w60_compression_predicate_skips_precompressed_and_binary_compresses_json() {
+        use tower_http::compression::Predicate;
+
+        let pred = CgsCompressionPredicate::default();
+        let big_body = "x".repeat(2048);
+
+        for skip_ct in [
+            "application/octet-stream",
+            "application/gzip",
+            "application/x-gzip",
+            "font/woff2",
+            "audio/mpeg",
+            "video/mp4",
+        ] {
+            let resp = axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, skip_ct)
+                .body(Body::from(big_body.clone()))
+                .unwrap();
+            assert!(
+                !pred.should_compress(&resp),
+                "expected CgsCompressionPredicate to skip {skip_ct}"
+            );
+        }
+
+        let marked = axum::http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-cgs-precompressed", "1")
+            .body(Body::from(big_body.clone()))
+            .unwrap();
+        assert!(!pred.should_compress(&marked));
+
+        let json_resp = axum::http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(big_body))
+            .unwrap();
+        assert!(pred.should_compress(&json_resp));
+
+        // End-to-end router check: local-viz .u8.gz cube is NOT double-gzipped, while /api/ions IS gzipped.
+        let cache_dir = test_temp::unique_test_dir("w60-compression");
+        let state = AppState::new("ui/dist", &cache_dir);
+        let app = build_router(state);
+
+        let cube_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cube_resp.status(), StatusCode::OK);
+        assert!(
+            cube_resp.headers().get(header::CONTENT_ENCODING).is_none(),
+            "already-gzipped local-viz cube must not be double-compressed"
+        );
+        assert_eq!(
+            cube_resp
+                .headers()
+                .get("x-cgs-precompressed")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let cube_bytes = cube_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(cube_bytes.len() > 2 && cube_bytes[0] == 0x1f && cube_bytes[1] == 0x8b);
+
+        let ions_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ions")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ions_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ions_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_w60_hosted_inflight_single_flight_coalesces_concurrent_followers() {
+        let inflight = routes_hosted::new_hosted_inflight();
+        let key = std::path::PathBuf::from("/tmp/cgs-w60-singleflight/cgm/cube.u8.gz");
+
+        let leader_guard = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
+            routes_hosted::HostedInflightSlot::Leader(g) => g,
+            routes_hosted::HostedInflightSlot::Follower(_) => {
+                panic!("first acquirer must be leader");
+            }
+        };
+
+        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let inf = Arc::clone(&inflight);
+            let k = key.clone();
+            let w = Arc::clone(&woke);
+            let notified = match routes_hosted::acquire_hosted_inflight_slot(&inf, &k) {
+                routes_hosted::HostedInflightSlot::Follower(n) => n,
+                routes_hosted::HostedInflightSlot::Leader(_) => {
+                    panic!("concurrent acquirer must be follower");
+                }
+            };
+            handles.push(tokio::spawn(async move {
+                notified.await;
+                w.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        tokio::task::yield_now().await;
+        assert_eq!(woke.load(Ordering::SeqCst), 0);
+
+        drop(leader_guard);
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(woke.load(Ordering::SeqCst), 4);
+        assert!(inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_w60_object_snapshot_async_single_flight_deduplicates_misses() {
+        let cache_dir = test_temp::unique_test_dir("w60-obj-sf");
+        let state = AppState::new("ui/dist", &cache_dir);
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let st = state.clone();
+            handles.push(tokio::spawn(async move {
+                st.get_or_build_object_snapshot_async(
+                    "w60-singleflight-halo",
+                    Some("CGM"),
+                    Some("TNG50-1"),
+                    Some(320.0),
+                )
+                .await
+            }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+        for r in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0], r),
+                "all concurrent callers must receive the exact same Arc<LoadedSnapshot>"
+            );
+        }
+        let counters = state.counters.read().unwrap();
+        assert_eq!(counters.object_cache_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.object_cache_hits.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn test_w60_local_viz_derived_disk_cache_hit_offloaded_and_byte_identical() {
+        let cache_dir = test_temp::unique_test_dir("w60-derived-disk");
+        let state = AppState::new("ui/dist", &cache_dir);
+        let app = build_router(state.clone());
+
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let bytes1 = r1.into_body().collect().await.unwrap().to_bytes();
+
+        // Clear in-memory LRU to force a persistent derived disk-cache read.
+        state.local_viz_cache.write().unwrap().clear();
+
+        let r2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?object_id=cgm-488530&n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("DISK-HIT")
+        );
+        let bytes2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes1, bytes2);
+        assert!(
+            state
+                .counters
+                .read()
+                .unwrap()
+                .disk_cache_hits
+                .load(Ordering::Relaxed)
+                >= 1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_w60_cache_control_and_etag_304_across_static_portals_hf_and_presets() {
+        let ui_dir = test_temp::unique_test_dir("w60-ui-dist");
+        let cache_dir = test_temp::unique_test_dir("w60-cache-hdrs");
+        let portals_dir = test_temp::unique_test_dir("w60-portals");
+        std::fs::create_dir_all(ui_dir.join("assets")).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html><body>ok</body></html>").unwrap();
+        std::fs::write(
+            ui_dir.join("assets").join("app-deadbeef.js"),
+            "console.log('hi');",
+        )
+        .unwrap();
+        std::fs::create_dir_all(portals_dir.join("cgm")).unwrap();
+        std::fs::write(
+            portals_dir.join("cgm").join("index.html"),
+            "<html>portal</html>",
+        )
+        .unwrap();
+
+        let mut state = AppState::new(&ui_dir, &cache_dir);
+        state.portals_dir = portals_dir;
+
+        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json
+        let hf_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "catalog.json")
+            .unwrap();
+        state
+            .cache
+            .write_path_atomic(&hf_path, br#"{"objects":[]}"#)
+            .unwrap();
+
+        let app = build_router(state);
+
+        // 1. ui/dist /assets/* -> immutable; /index.html -> no-cache
+        let asset_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/app-deadbeef.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let html_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // 2. /portals/cgm/index.html -> Cache-Control + ETag + 304
+        let portal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(portal_resp.status(), StatusCode::OK);
+        assert_eq!(
+            portal_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=3600")
+        );
+        let portal_etag = portal_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("portal ETag must be set")
+            .to_string();
+
+        let portal_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/index.html")
+                    .header(header::IF_NONE_MATCH, &portal_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(portal_304.status(), StatusCode::NOT_MODIFIED);
+        assert!(portal_304
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        // 3. /api/hf/cgm/catalog.json -> Cache-Control: public, max-age=86400
+        let hf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hf_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
+
+        // 4. All 5 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
+        for uri in [
+            "/api/ions",
+            "/api/emission-lines",
+            "/api/cloudy/models",
+            "/api/sed-fitter/presets",
+            "/api/jwst-nebular/presets",
+        ] {
+            let r1 = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK, "GET {uri}");
+            assert_eq!(
+                r1.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=3600"),
+                "Cache-Control on {uri}"
+            );
+            let etag = r1
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_else(|| panic!("ETag missing on {uri}"))
+                .to_string();
+
+            let r2 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::IF_NONE_MATCH, &etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::NOT_MODIFIED, "304 on {uri}");
+            assert!(r2
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_w60_recenter_mutates_in_place_without_cloning_gas_snapshot() {
+        let cache_dir = test_temp::unique_test_dir("w60-recenter-inplace");
+        let state = AppState::new("ui/dist", &cache_dir);
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 42);
+        let nh_ptr_before = snap.nh_cm3.as_ptr();
+        let _ = state.load_snapshot_blocking(snap, "synthetic-cgm".into());
+
+        let app = build_router(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/recenter")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "center": [1.0, -2.0, 3.0], "radius_kpc": 50.0 })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Because no other reader held an Arc clone, recenter must mutate in-place (same nh_cm3 buffer ptr).
+        let after = state.loaded.read().unwrap().as_ref().cloned().unwrap();
+        assert_eq!(
+            after.snapshot.nh_cm3.as_ptr(),
+            nh_ptr_before,
+            "in-place recenter should reuse immutable SoA column buffers without cloning"
+        );
+
+        // Stale version CAS must return None (409 Conflict).
+        let frame = cgs_core::frame::solve_galaxy_frame(
+            &after.snapshot,
+            &cgs_core::frame::FrameOpts::default(),
+        )
+        .unwrap();
+        assert!(state
+            .recenter_loaded_snapshot_if_version(after.version.wrapping_sub(1), &frame)
+            .is_none());
+
+        // While holding `after` (strong_count == 2), fallback path still succeeds with in_place == false.
+        let (_, in_place) = state
+            .recenter_loaded_snapshot_if_version(after.version, &frame)
+            .expect("concurrent-reader recenter must succeed");
+        assert!(!in_place);
+    }
+
+    #[tokio::test]
+    async fn test_w60_clipmap_binary_octet_stream_matches_base64_json_parity() {
+        let cache_dir = test_temp::unique_test_dir("w60-clipmap-bin");
+        let state = AppState::new("ui/dist", &cache_dir);
+        let app = build_router(state);
+
+        let body_json = serde_json::json!({
+            "demo_voronoi": true,
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_size_kpc": 50.0,
+            "dim": 16,
+            "field": "nH",
+            "include_data": true
+        })
+        .to_string();
+
+        let r_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_json.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_json.status(), StatusCode::OK);
+        let json_bytes = r_json.into_body().collect().await.unwrap().to_bytes();
+        let parsed: LocalVizClipmapResponse = serde_json::from_slice(&json_bytes).unwrap();
+        let b64 = parsed.quantized_u8_b64.expect("JSON path includes base64");
+
+        let r_bin = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/octet-stream")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::from(body_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_bin.status(), StatusCode::OK);
+        assert_eq!(
+            r_bin
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert!(r_bin.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            r_bin.headers().get("x-cgs-dim").and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+        assert_eq!(
+            r_bin
+                .headers()
+                .get("x-cgs-field")
+                .and_then(|v| v.to_str().ok()),
+            Some("nH")
+        );
+        assert!(r_bin.headers().get("x-cgs-min").is_some());
+        assert!(r_bin.headers().get("x-cgs-max").is_some());
+        assert!(r_bin.headers().get("x-cgs-center-kpc").is_some());
+        let raw_voxels = r_bin.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(raw_voxels.len(), 16 * 16 * 16);
+        assert_eq!(routes_volume::encode_base64(&raw_voxels), b64);
+    }
+
+    #[tokio::test]
+    async fn test_w60_toolkit_status_endpoints_cached_with_cache_control() {
+        let cache_dir = test_temp::unique_test_dir("w60-toolkit-cache");
+        let state = AppState::new("ui/dist", &cache_dir);
+        let app = build_router(state);
+
+        for uri in [
+            "/api/toolkits/ppxf/status",
+            "/api/toolkits/galfit/status",
+            "/api/toolkits/cloudy/status",
+            "/api/toolkits/skirt/engines",
+            "/api/toolkits/vpfit/status",
+        ] {
+            // Prime cache
+            let r1 = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK, "first GET {uri}");
+            assert_eq!(
+                r1.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=60"),
+                "Cache-Control on {uri}"
+            );
+            let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+
+            // Second call must hit TTL cache rapidly with identical payload
+            let t0 = Instant::now();
+            let r2 = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(r2.status(), StatusCode::OK, "cached GET {uri}");
+            assert_eq!(
+                r2.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=60")
+            );
+            let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(b1, b2, "cached payload parity on {uri}");
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "cached GET {uri} took {elapsed:?}, expected < 50 ms"
+            );
+        }
+    }
+
 

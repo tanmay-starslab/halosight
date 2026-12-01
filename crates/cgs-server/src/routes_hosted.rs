@@ -13,9 +13,60 @@ use cgs_core::atlas::{DiskCache, DiskCacheEntryStatus, DiskCacheRead};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
+
+/// Per-`AppState` single-flight coalescing map keyed by canonical disk `cache_path` so concurrent
+/// requests for the same uncached HF volume cube, catalog, or portal fallback asset only issue one
+/// upstream download while followers await completion and read from the populated disk cache.
+pub type HostedInflightMap = Arc<Mutex<HashMap<PathBuf, Arc<Notify>>>>;
+
+pub fn new_hosted_inflight() -> HostedInflightMap {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub(crate) enum HostedInflightSlot {
+    Leader(HostedInflightGuard),
+    Follower(tokio::sync::futures::OwnedNotified),
+}
+
+pub(crate) struct HostedInflightGuard {
+    inflight: HostedInflightMap,
+    key: PathBuf,
+    notify: Arc<Notify>,
+}
+
+impl Drop for HostedInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+pub(crate) fn acquire_hosted_inflight_slot(
+    inflight: &HostedInflightMap,
+    key: &Path,
+) -> HostedInflightSlot {
+    let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(notify) = map.get(key) {
+        return HostedInflightSlot::Follower(Arc::clone(notify).notified_owned());
+    }
+    let notify = Arc::new(Notify::new());
+    map.insert(key.to_path_buf(), Arc::clone(&notify));
+    HostedInflightSlot::Leader(HostedInflightGuard {
+        inflight: Arc::clone(inflight),
+        key: key.to_path_buf(),
+        notify,
+    })
+}
+
+fn is_precompressed_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".gz")
+}
 
 pub(crate) async fn try_fetch_remote_hf_bytes(
     state: &AppState,
@@ -242,23 +293,64 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
     };
 
     let content_type = proxy_content_type(&rel);
+    let precompressed = is_precompressed_path(&rel);
+    let cache_path = state.cache.safe_path(entry.scale, &rel);
 
-    // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate)
+    let make_hf_resp = |cache_tag: &'static str, cache_control: &'static str, body: Vec<u8>| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert("x-cgs-cache", HeaderValue::from_static(cache_tag));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        if precompressed {
+            headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
+        }
+        (StatusCode::OK, headers, body).into_response()
+    };
+
+    // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate) and
+    //    single-flight coalesce concurrent cache misses for the same `cache_path`.
     let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = cache_read(&state.cache, state.cache.safe_path(entry.scale, &rel)).await {
-        match read.status {
-            DiskCacheEntryStatus::Fresh => {
-                state.inc_disk_cache_hit();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                return (StatusCode::OK, headers, read.bytes).into_response();
-            }
-            DiskCacheEntryStatus::Stale => {
-                stale_fallback = Some(read.bytes);
+    let _inflight_guard = loop {
+        if let Some(read) = cache_read(&state.cache, cache_path.clone()).await {
+            match read.status {
+                DiskCacheEntryStatus::Fresh => {
+                    state.inc_disk_cache_hit();
+                    return make_hf_resp("HIT", "public, max-age=86400", read.bytes);
+                }
+                DiskCacheEntryStatus::Stale => {
+                    stale_fallback = Some(read.bytes);
+                }
             }
         }
-    }
+
+        let Some(ref path_key) = cache_path else {
+            break None;
+        };
+        match acquire_hosted_inflight_slot(&state.hosted_inflight, path_key) {
+            HostedInflightSlot::Follower(notified) => {
+                notified.await;
+                continue;
+            }
+            HostedInflightSlot::Leader(guard) => {
+                // Re-check disk cache in case a sibling populated it before we took the slot.
+                if let Some(read) = cache_read(&state.cache, cache_path.clone()).await {
+                    match read.status {
+                        DiskCacheEntryStatus::Fresh => {
+                            state.inc_disk_cache_hit();
+                            return make_hf_resp("HIT", "public, max-age=86400", read.bytes);
+                        }
+                        DiskCacheEntryStatus::Stale => {
+                            stale_fallback = Some(read.bytes);
+                        }
+                    }
+                }
+                break Some(guard);
+            }
+        }
+    };
 
     // 2. Check per-host circuit breaker before hitting upstream
     let host = cache::extract_url_host(&upstream_url);
@@ -266,10 +358,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         state.inc_circuit_open_skip();
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            return (StatusCode::OK, headers, stale).into_response();
+            return make_hf_resp("STALE", "public, max-age=300", stale);
         }
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -287,10 +376,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             permit.record_failure();
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
+                return make_hf_resp("STALE", "public, max-age=300", stale);
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -310,10 +396,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
         }
         if let Some(stale) = stale_fallback {
             state.inc_stale_serve();
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-            return (StatusCode::OK, headers, stale).into_response();
+            return make_hf_resp("STALE", "public, max-age=300", stale);
         }
         return (
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -330,10 +413,7 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             e.record(permit);
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
+                return make_hf_resp("STALE", "public, max-age=300", stale);
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -345,14 +425,21 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     permit.record_success();
     state.inc_disk_cache_miss();
-    if let Some(p) = state.cache.safe_path(entry.scale, &rel) {
-        atomic_write_disk_cache(&state.cache, &p, bytes.clone()).await;
+    if let Some(ref p) = cache_path {
+        atomic_write_disk_cache(&state.cache, p, bytes.clone()).await;
     }
     state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    if precompressed {
+        headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
+    }
     (StatusCode::OK, headers, bytes).into_response()
 }
 
@@ -578,27 +665,69 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     };
 
     let content_type = proxy_content_type(path_part);
+    let precompressed = is_precompressed_path(path_part);
 
-    // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired
+    // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired + single-flight coalescing
     let mut stale_fallback: Option<Vec<u8>> = None;
-    if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-        match read.status {
-            DiskCacheEntryStatus::Fresh => {
-                state.inc_disk_cache_hit();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                headers.insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=86400"),
-                );
-                return (StatusCode::OK, headers, read.bytes).into_response();
-            }
-            DiskCacheEntryStatus::Stale => {
-                stale_fallback = Some(read.bytes);
+    let _inflight_guard = loop {
+        if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
+            match read.status {
+                DiskCacheEntryStatus::Fresh => {
+                    state.inc_disk_cache_hit();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                    headers.insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=86400"),
+                    );
+                    if precompressed {
+                        headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
+                    }
+                    return (StatusCode::OK, headers, read.bytes).into_response();
+                }
+                DiskCacheEntryStatus::Stale => {
+                    stale_fallback = Some(read.bytes);
+                }
             }
         }
-    }
+        match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
+            HostedInflightSlot::Follower(notified) => {
+                notified.await;
+                continue;
+            }
+            HostedInflightSlot::Leader(guard) => {
+                if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
+                    match read.status {
+                        DiskCacheEntryStatus::Fresh => {
+                            state.inc_disk_cache_hit();
+                            let mut headers = HeaderMap::new();
+                            headers.insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static(content_type),
+                            );
+                            headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                            headers.insert(
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("public, max-age=86400"),
+                            );
+                            if precompressed {
+                                headers.insert(
+                                    "x-cgs-precompressed",
+                                    HeaderValue::from_static("1"),
+                                );
+                            }
+                            return (StatusCode::OK, headers, read.bytes).into_response();
+                        }
+                        DiskCacheEntryStatus::Stale => {
+                            stale_fallback = Some(read.bytes);
+                        }
+                    }
+                }
+                break guard;
+            }
+        }
+    };
 
     // 2. Per-host circuit breaker check
     let host = cache::extract_url_host(raw_url);
@@ -699,6 +828,9 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
     );
+    if precompressed {
+        headers.insert("x-cgs-precompressed", HeaderValue::from_static("1"));
+    }
     (StatusCode::OK, headers, bytes).into_response()
 }
 
@@ -740,6 +872,7 @@ pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str)
 /// for large optional assets.
 pub(crate) async fn portals_asset_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     uri: axum::http::Uri,
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
@@ -766,13 +899,13 @@ pub(crate) async fn portals_asset_handler(
     if trimmed == "favicon.ico" || trimmed == "site.webmanifest" {
         if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), trimmed) {
             if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &cgm_path).await {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(guess_content_type(trimmed)),
+                return crate::bytes_cached_with_etag(
+                    &req_headers,
+                    guess_content_type(trimmed),
+                    "public, max-age=3600",
+                    &[("x-cgs-portal-source", "bundled-cgm")],
+                    bytes,
                 );
-                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
-                return (StatusCode::OK, headers, bytes).into_response();
             }
         }
     }
@@ -786,6 +919,7 @@ pub(crate) async fn portals_asset_handler(
     let mut parts = effective_rel.splitn(2, '/');
     let portal = parts.next().unwrap_or("");
     let inside = parts.next().unwrap_or("index.html");
+    let precompressed = is_precompressed_path(&effective_rel);
 
     // Root-level shared prefixes resolved by relative `../../` paths inside `/portals/learn/*`
     if matches!(portal, "js" | "fonts" | "img" | "data") && !inside.is_empty() {
@@ -805,10 +939,18 @@ pub(crate) async fn portals_asset_handler(
             for (dir, source_tag) in candidates {
                 if let Some(path) = safe_join_relative(&dir, inside) {
                     if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &path).await {
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
-                        return (StatusCode::OK, headers, bytes).into_response();
+                        let extra: &[(&str, &str)] = if precompressed {
+                            &[("x-cgs-portal-source", source_tag), ("x-cgs-precompressed", "1")]
+                        } else {
+                            &[("x-cgs-portal-source", source_tag)]
+                        };
+                        return crate::bytes_cached_with_etag(
+                            &req_headers,
+                            content_type,
+                            "public, max-age=3600",
+                            extra,
+                            bytes,
+                        );
                     }
                 }
             }
@@ -823,10 +965,18 @@ pub(crate) async fn portals_asset_handler(
             for (dir, source_tag) in candidates {
                 if let Some(path) = safe_join_relative(&dir, inside) {
                     if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &path).await {
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
-                        return (StatusCode::OK, headers, bytes).into_response();
+                        let extra: &[(&str, &str)] = if precompressed {
+                            &[("x-cgs-portal-source", source_tag), ("x-cgs-precompressed", "1")]
+                        } else {
+                            &[("x-cgs-portal-source", source_tag)]
+                        };
+                        return crate::bytes_cached_with_etag(
+                            &req_headers,
+                            content_type,
+                            "public, max-age=3600",
+                            extra,
+                            bytes,
+                        );
                     }
                 }
             }
@@ -834,10 +984,18 @@ pub(crate) async fn portals_asset_handler(
             safe_join_relative(&state.portals_dir.join("cgm").join(portal), inside)
         {
             if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &cgm_path).await {
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
-                return (StatusCode::OK, headers, bytes).into_response();
+                let extra: &[(&str, &str)] = if precompressed {
+                    &[("x-cgs-portal-source", "bundled-cgm"), ("x-cgs-precompressed", "1")]
+                } else {
+                    &[("x-cgs-portal-source", "bundled-cgm")]
+                };
+                return crate::bytes_cached_with_etag(
+                    &req_headers,
+                    content_type,
+                    "public, max-age=3600",
+                    extra,
+                    bytes,
+                );
             }
         }
         return (StatusCode::NOT_FOUND, "Portal shared asset not found").into_response();
@@ -906,13 +1064,25 @@ pub(crate) async fn portals_asset_handler(
 
     let content_type = guess_content_type(&effective_rel);
 
+    let make_portal_resp =
+        |extra_name: &'static str, extra_val: &'static str, cache_control: &'static str, bytes: Vec<u8>| {
+            let extra: &[(&str, &str)] = if precompressed {
+                &[(extra_name, extra_val), ("x-cgs-precompressed", "1")]
+            } else {
+                &[(extra_name, extra_val)]
+            };
+            crate::bytes_cached_with_etag(&req_headers, content_type, cache_control, extra, bytes)
+        };
+
     // 1. Serve directly from bundled portals/ directory (strictly confined inside portals_dir)
     if let Some(resolved_file) = resolved_local {
         if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &resolved_file).await {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled"));
-            return (StatusCode::OK, headers, bytes).into_response();
+            return make_portal_resp(
+                "x-cgs-portal-source",
+                "bundled",
+                "public, max-age=3600",
+                bytes,
+            );
         }
     }
 
@@ -920,10 +1090,12 @@ pub(crate) async fn portals_asset_handler(
     if portal == "local3d" || portal == "unified3d" {
         if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), inside) {
             if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &cgm_path).await {
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
-                return (StatusCode::OK, headers, bytes).into_response();
+                return make_portal_resp(
+                    "x-cgs-portal-source",
+                    "bundled-cgm",
+                    "public, max-age=3600",
+                    bytes,
+                );
             }
         }
     }
@@ -939,48 +1111,79 @@ pub(crate) async fn portals_asset_handler(
                     if let Some(bytes) =
                         read_confined_portal_file(&state.portals_dir, &shared_path).await
                     {
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert(
+                        return make_portal_resp(
                             "x-cgs-portal-source",
-                            HeaderValue::from_static("bundled-shared"),
+                            "bundled-shared",
+                            "public, max-age=3600",
+                            bytes,
                         );
-                        return (StatusCode::OK, headers, bytes).into_response();
                     }
                 }
             }
         }
     }
 
-    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream
+    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream with single-flight coalescing
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
             let mut stale_fallback: Option<Vec<u8>> = None;
-            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-                match read.status {
-                    DiskCacheEntryStatus::Fresh => {
-                        state.inc_disk_cache_hit();
-                        let mut headers = HeaderMap::new();
-                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                        return (StatusCode::OK, headers, read.bytes).into_response();
-                    }
-                    DiskCacheEntryStatus::Stale => {
-                        stale_fallback = Some(read.bytes);
+            let _inflight_guard = loop {
+                if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
+                    match read.status {
+                        DiskCacheEntryStatus::Fresh => {
+                            state.inc_disk_cache_hit();
+                            return make_portal_resp(
+                                "x-cgs-cache",
+                                "HIT",
+                                "public, max-age=3600",
+                                read.bytes,
+                            );
+                        }
+                        DiskCacheEntryStatus::Stale => {
+                            stale_fallback = Some(read.bytes);
+                        }
                     }
                 }
-            }
+                match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
+                    HostedInflightSlot::Follower(notified) => {
+                        notified.await;
+                        continue;
+                    }
+                    HostedInflightSlot::Leader(guard) => {
+                        if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await
+                        {
+                            match read.status {
+                                DiskCacheEntryStatus::Fresh => {
+                                    state.inc_disk_cache_hit();
+                                    return make_portal_resp(
+                                        "x-cgs-cache",
+                                        "HIT",
+                                        "public, max-age=3600",
+                                        read.bytes,
+                                    );
+                                }
+                                DiskCacheEntryStatus::Stale => {
+                                    stale_fallback = Some(read.bytes);
+                                }
+                            }
+                        }
+                        break guard;
+                    }
+                }
+            };
 
             let host = cache::extract_url_host(&upstream_url);
             let Some(permit) = state.circuit_breaker.allow_request(&host) else {
                 state.inc_circuit_open_skip();
                 if let Some(stale) = stale_fallback {
                     state.inc_stale_serve();
-                    let mut headers = HeaderMap::new();
-                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                    return (StatusCode::OK, headers, stale).into_response();
+                    return make_portal_resp(
+                        "x-cgs-cache",
+                        "STALE",
+                        "public, max-age=300",
+                        stale,
+                    );
                 }
                 return (StatusCode::NOT_FOUND, "Portal asset not found").into_response();
             };
@@ -992,13 +1195,12 @@ pub(crate) async fn portals_asset_handler(
                             state.inc_disk_cache_miss();
                             atomic_write_disk_cache(&state.cache, &cache_path, bytes.clone()).await;
                             state.invalidate_stats_cache();
-                            let mut headers = HeaderMap::new();
-                            headers.insert(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static(content_type),
+                            return make_portal_resp(
+                                "x-cgs-cache",
+                                "MISS",
+                                "public, max-age=3600",
+                                bytes.to_vec(),
                             );
-                            headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-                            return (StatusCode::OK, headers, bytes).into_response();
                         }
                         Err(e) => e.record(permit),
                     }
@@ -1016,10 +1218,7 @@ pub(crate) async fn portals_asset_handler(
             }
             if let Some(stale) = stale_fallback {
                 state.inc_stale_serve();
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
-                return (StatusCode::OK, headers, stale).into_response();
+                return make_portal_resp("x-cgs-cache", "STALE", "public, max-age=300", stale);
             }
         }
     }
@@ -1612,17 +1811,39 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
         let mut stale_fallback: Option<Vec<u8>> = None;
-        if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-            match read.status {
-                DiskCacheEntryStatus::Fresh => {
-                    state.inc_disk_cache_hit();
-                    return Ok((read.bytes, "HIT"));
-                }
-                DiskCacheEntryStatus::Stale => {
-                    stale_fallback = Some(read.bytes);
+        let _inflight_guard = loop {
+            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
+                match read.status {
+                    DiskCacheEntryStatus::Fresh => {
+                        state.inc_disk_cache_hit();
+                        return Ok((read.bytes, "HIT"));
+                    }
+                    DiskCacheEntryStatus::Stale => {
+                        stale_fallback = Some(read.bytes);
+                    }
                 }
             }
-        }
+            match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
+                HostedInflightSlot::Follower(notified) => {
+                    notified.await;
+                    continue;
+                }
+                HostedInflightSlot::Leader(guard) => {
+                    if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
+                        match read.status {
+                            DiskCacheEntryStatus::Fresh => {
+                                state.inc_disk_cache_hit();
+                                return Ok((read.bytes, "HIT"));
+                            }
+                            DiskCacheEntryStatus::Stale => {
+                                stale_fallback = Some(read.bytes);
+                            }
+                        }
+                    }
+                    break guard;
+                }
+            }
+        };
 
         let host = cache::extract_url_host(&full_url);
         let Some(permit) = state.circuit_breaker.allow_request(&host) else {
@@ -1699,17 +1920,40 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
             let mut stale_fallback: Option<Vec<u8>> = None;
-            if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
-                match read.status {
-                    DiskCacheEntryStatus::Fresh => {
-                        state.inc_disk_cache_hit();
-                        return Ok((read.bytes, "HIT"));
-                    }
-                    DiskCacheEntryStatus::Stale => {
-                        stale_fallback = Some(read.bytes);
+            let _inflight_guard = loop {
+                if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await {
+                    match read.status {
+                        DiskCacheEntryStatus::Fresh => {
+                            state.inc_disk_cache_hit();
+                            return Ok((read.bytes, "HIT"));
+                        }
+                        DiskCacheEntryStatus::Stale => {
+                            stale_fallback = Some(read.bytes);
+                        }
                     }
                 }
-            }
+                match acquire_hosted_inflight_slot(&state.hosted_inflight, &cache_path) {
+                    HostedInflightSlot::Follower(notified) => {
+                        notified.await;
+                        continue;
+                    }
+                    HostedInflightSlot::Leader(guard) => {
+                        if let Some(read) = cache_read(&state.cache, Some(cache_path.clone())).await
+                        {
+                            match read.status {
+                                DiskCacheEntryStatus::Fresh => {
+                                    state.inc_disk_cache_hit();
+                                    return Ok((read.bytes, "HIT"));
+                                }
+                                DiskCacheEntryStatus::Stale => {
+                                    stale_fallback = Some(read.bytes);
+                                }
+                            }
+                        }
+                        break guard;
+                    }
+                }
+            };
             let host = cache::extract_url_host(&upstream_url);
             if let Some(permit) = state.circuit_breaker.allow_request(&host) {
                 match state.hosted_http_client.get(&upstream_url).send().await {

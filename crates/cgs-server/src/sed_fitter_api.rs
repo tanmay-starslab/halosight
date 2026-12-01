@@ -38,9 +38,10 @@ pub struct SedFitterPresetsResponse {
 }
 
 /// `GET /api/sed-fitter/presets`
-pub async fn sed_fitter_presets_handler() -> Json<SedFitterPresetsResponse> {
-    Json(SedFitterPresetsResponse {
+pub async fn sed_fitter_presets_handler(req_headers: axum::http::HeaderMap) -> Response {
+    let payload = SedFitterPresetsResponse {
         presets: builtin_sed_presets(),
         filters: builtin_broadband_filters(),
-    })
+    };
+    crate::json_cached_with_etag(&req_headers, &payload, "public, max-age=3600")
 }

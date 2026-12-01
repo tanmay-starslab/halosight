@@ -933,7 +933,7 @@ const BASE64_TABLE: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Zero-dependency RFC 4648 standard Base64 encoder for lossless `f32`/`u8` plane payloads.
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     if input.is_empty() {
         return String::new();
     }
@@ -1447,10 +1447,17 @@ pub struct LocalVizClipmapResponse {
 
 /// `POST /api/local-viz/clipmap`: Re-voxelize a camera-locked adaptive brick around
 /// `(center_kpc, half_size_kpc)` at resolution `dim` and return resolution metadata.
+/// Clients sending `Accept: application/octet-stream` receive raw `quantized_u8` voxel bytes
+/// directly with brick metadata in `x-cgs-*` headers, avoiding base64 inflation and JSON wrapping.
 pub(crate) async fn local_viz_clipmap_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Json(req): Json<LocalVizClipmapRequest>,
 ) -> Response {
+    let want_binary = req_headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/octet-stream"));
     if !vec3_is_finite(req.center_kpc)
         || !req.half_size_kpc.is_finite()
         || req.half_size_kpc <= 0.0
@@ -1547,12 +1554,15 @@ pub(crate) async fn local_viz_clipmap_handler(
             c.last_voxelize_ms = Some(brick.elapsed_ms);
             c.total_voxelizations += 1;
         }
-        let quantized_u8_b64 = if include_data {
-            Some(encode_base64(&brick.quantized_u8))
+        let vram_bytes = brick.vram_bytes();
+        let (quantized_u8_b64, raw_bytes) = if want_binary {
+            (None, brick.quantized_u8)
+        } else if include_data {
+            (Some(encode_base64(&brick.quantized_u8)), Vec::new())
         } else {
-            None
+            (None, Vec::new())
         };
-        LocalVizClipmapResponse {
+        let payload = LocalVizClipmapResponse {
             center_kpc: brick.center_kpc,
             half_size_kpc: brick.half_size_kpc,
             dim: brick.resolution,
@@ -1563,15 +1573,16 @@ pub(crate) async fn local_viz_clipmap_handler(
             non_empty_voxels: brick.non_empty_voxels,
             min_val: brick.min_val,
             max_val: brick.max_val,
-            vram_bytes: brick.vram_bytes(),
+            vram_bytes,
             elapsed_ms: brick.elapsed_ms,
             quantized_u8_b64,
-        }
+        };
+        (payload, raw_bytes)
     })
     .await;
 
     match res {
-        Ok(payload) => {
+        Ok((payload, raw_bytes)) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             let _ = HeaderValue::from_str(&format!("{:.3}", payload.voxel_size_pc))
@@ -1580,6 +1591,34 @@ pub(crate) async fn local_viz_clipmap_handler(
                 .map(|v| headers.insert("x-cgs-cells-in-frustum", v));
             let _ = HeaderValue::from_str(&format!("{:.3}", payload.elapsed_ms))
                 .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+            if want_binary {
+                let _ = HeaderValue::from_str(&payload.dim.to_string())
+                    .map(|v| headers.insert("x-cgs-dim", v));
+                let _ = HeaderValue::from_str(&payload.field)
+                    .map(|v| headers.insert("x-cgs-field", v));
+                let _ = HeaderValue::from_str(&payload.min_val.to_string())
+                    .map(|v| headers.insert("x-cgs-min", v));
+                let _ = HeaderValue::from_str(&payload.max_val.to_string())
+                    .map(|v| headers.insert("x-cgs-max", v));
+                let _ = HeaderValue::from_str(&payload.non_empty_voxels.to_string())
+                    .map(|v| headers.insert("x-cgs-non-empty-voxels", v));
+                let _ = HeaderValue::from_str(&payload.vram_bytes.to_string())
+                    .map(|v| headers.insert("x-cgs-vram-bytes", v));
+                let _ = HeaderValue::from_str(&format!("{:.6}", payload.voxel_size_kpc))
+                    .map(|v| headers.insert("x-cgs-voxel-size-kpc", v));
+                let _ = HeaderValue::from_str(&format!("{:.6}", payload.half_size_kpc))
+                    .map(|v| headers.insert("x-cgs-half-size-kpc", v));
+                let _ = HeaderValue::from_str(&format!(
+                    "{:.6},{:.6},{:.6}",
+                    payload.center_kpc[0], payload.center_kpc[1], payload.center_kpc[2]
+                ))
+                .map(|v| headers.insert("x-cgs-center-kpc", v));
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                return (StatusCode::OK, headers, raw_bytes).into_response();
+            }
             (StatusCode::OK, headers, Json(payload)).into_response()
         }
         Err(e) => (
