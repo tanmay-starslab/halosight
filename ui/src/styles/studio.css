@@ -11816,8 +11816,16 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .se-axis-select:focus {
-  outline: none;
   border-color: var(--accent-border);
+}
+
+.se-axis-select:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.se-axis-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .se-log-pill {
@@ -23105,8 +23113,18 @@ html[data-font-scale='120'] {
 
 .uimp-select:focus,
 .uimp-num-input:focus {
-  outline: none;
   border-color: var(--gold);
+}
+
+.uimp-select:focus:not(:focus-visible),
+.uimp-num-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.uimp-select:focus-visible,
+.uimp-num-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .uimp-checks-row {

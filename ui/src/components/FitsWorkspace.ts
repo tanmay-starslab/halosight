@@ -475,7 +475,8 @@ export class FitsWorkspace {
             class="cgs-fits-sync-pill is-synced"
             data-action="toggle-sync-3d"
             aria-pressed="true"
-            title="Live 3D Sync: automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
+            data-tip-title="Live 3D Sync"
+            data-tip="Automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
           >
             <span class="cgs-fits-sync-dot" aria-hidden="true"></span>
             <span data-slot="sync-label">Live 3D Sync</span>
@@ -490,8 +491,8 @@ export class FitsWorkspace {
           <button type="button" class="cgs-fits-btn" data-action="open-fits-file">Open FITS / .reg</button>
           <button type="button" class="cgs-fits-btn" data-action="open-ifu-cube">IFU Cube</button>
           <span class="cgs-fits-action-sep" aria-hidden="true"></span>
-          <button type="button" class="cgs-fits-btn" data-action="export-fits" title="Export active 2D map as FITS with WCS headers">Export FITS</button>
-          <button type="button" class="cgs-fits-btn" data-action="export-png" title="Save 2D map canvas as PNG image">PNG</button>
+          <button type="button" class="cgs-fits-btn" data-action="export-fits" data-tip-title="Export FITS" data-tip="Export active 2D map as FITS with WCS headers.">Export FITS</button>
+          <button type="button" class="cgs-fits-btn" data-action="export-png" data-tip-title="Export PNG" data-tip="Save 2D map canvas as a PNG image.">PNG</button>
           <input type="file" data-slot="fits-file-input" accept=".fits,.fit,.fts,.fits.gz,.reg" hidden />
         </div>
       </div>

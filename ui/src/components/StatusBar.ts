@@ -172,7 +172,8 @@ export class StatusBar {
           data-action="toggle-bg-activity"
           aria-expanded="false"
           aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"
-          title="Inspect live background activity, LOD streaming, downloads, and tasks"
+          data-tip-title="Background Activity"
+          data-tip="Inspect live background activity, LOD streaming, downloads, and tasks."
         >
           <span class="sb-activity-led" data-slot="activity-led" aria-hidden="true"></span>
           <span>Activity</span>
@@ -184,14 +185,20 @@ export class StatusBar {
           href="${GITHUB_REPO_URL}"
           target="_blank"
           rel="noopener noreferrer"
-          title="HaloSight on GitHub (Issues &amp; Releases)"
+          data-tip-title="HaloSight on GitHub"
+          data-tip="Open the GitHub repository for issues, discussions, and releases."
           style="text-decoration:none;"
           data-action="open-github"
         >
           GitHub ↗
         </a>
         <span class="status-sep sb-sep" data-sep="credits" aria-hidden="true"></span>
-        <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
+        <button
+          class="status-link-btn"
+          data-action="open-credits"
+          data-tip-title="Simulation Data Credits"
+          data-tip="View simulation data provenance and BibTeX citations."
+        >
           Data Credits
         </button>
       </div>
@@ -247,7 +254,8 @@ export class StatusBar {
 
     if (!isLocal) {
       this.snapshotEl.innerHTML = renderSegments([obj.scale, obj.name]);
-      this.snapshotEl.title = `${obj.scale}: ${obj.name}`;
+      this.snapshotEl.dataset.tipTitle = obj.scale;
+      this.snapshotEl.dataset.tip = obj.name;
       return;
     }
 
@@ -258,6 +266,7 @@ export class StatusBar {
         ? 'Local NPZ'
         : 'Local HDF5';
     this.snapshotEl.innerHTML = renderSegments([localTag, t.snapshotLabel]);
-    this.snapshotEl.title = `${localTag}: ${t.snapshotLabel}`;
+    this.snapshotEl.dataset.tipTitle = localTag;
+    this.snapshotEl.dataset.tip = t.snapshotLabel;
   }
 }
