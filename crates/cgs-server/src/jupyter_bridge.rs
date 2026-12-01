@@ -36,10 +36,13 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Default and maximum per-cell execution timeout in seconds.
 pub const DEFAULT_CELL_TIMEOUT_SECS: u64 = 15;
 pub const MAX_CELL_TIMEOUT_SECS: u64 = 15;
+/// Maximum number of concurrent Python cell executions allowed on one server instance.
+pub const MAX_CONCURRENT_CELLS: usize = 4;
 /// Hard per-stream output cap (256 KiB).
 pub const MAX_STREAM_BYTES: usize = 256 * 1024;
 /// Maximum accepted Python source length per cell (64 KiB).
@@ -94,6 +97,8 @@ pub struct NotebookBridgeState {
     allow_override: Option<bool>,
     token_protected: bool,
     probe_cache: Arc<RwLock<Option<PythonEnvProbe>>>,
+    exec_semaphore: Arc<Semaphore>,
+    max_concurrent_cells: usize,
 }
 
 impl Default for NotebookBridgeState {
@@ -110,7 +115,25 @@ impl NotebookBridgeState {
             allow_override: None,
             token_protected: false,
             probe_cache: Arc::new(RwLock::new(None)),
+            exec_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CELLS)),
+            max_concurrent_cells: MAX_CONCURRENT_CELLS,
         }
+    }
+
+    /// Override the maximum concurrent cell executions (primarily for deterministic tests).
+    pub fn with_max_concurrent_cells(mut self, max_cells: usize) -> Self {
+        let cap = max_cells.max(1);
+        self.exec_semaphore = Arc::new(Semaphore::new(cap));
+        self.max_concurrent_cells = cap;
+        self
+    }
+
+    pub fn max_concurrent_cells(&self) -> usize {
+        self.max_concurrent_cells
+    }
+
+    pub fn try_acquire_exec_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.exec_semaphore).try_acquire_owned().ok()
     }
 
     /// Update the active HTTP bind address (called by `cgs_server::serve`).
@@ -1011,6 +1034,101 @@ pub async fn notebook_snippets_handler() -> Json<NotebookSnippetsResponse> {
     })
 }
 
+/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`) created via `process_group(0)`.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // SAFETY: POSIX `kill(-pgid, SIGKILL)` with `pgid > 1` targets only the
+    // dedicated process group created via `Command::process_group(0)`.
+    // Guarding `pgid > 1` guarantees `-pgid <= -2` (never 0 or -1).
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+/// RAII guard that ensures the Python child's entire Unix process group is killed and
+/// pipe-reader tasks are aborted on timeout or client disconnect (handler drop).
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+    stdout_abort: tokio::task::AbortHandle,
+    stderr_abort: tokio::task::AbortHandle,
+    active: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(
+        pgid: Option<u32>,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            pgid,
+            stdout_abort,
+            stderr_abort,
+            active: true,
+        }
+    }
+
+    fn kill_group(&self) {
+        if let Some(pid) = self.pgid {
+            kill_process_group(pid);
+        }
+    }
+
+    fn abort_readers(&self) {
+        self.stdout_abort.abort();
+        self.stderr_abort.abort();
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.kill_group();
+            self.abort_readers();
+        }
+    }
+}
+
+/// RAII guard that cleans up the ephemeral cell working directory even if the HTTP
+/// request is cancelled or dropped mid-execution.
+struct TempDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// `POST /api/notebook/execute` — Execute a Python cell in a strictly sandboxed loopback
 /// local subprocess with sanitized environment, isolated temp cwd, 15s timeout, 256 KB
 /// stream bounds, pre-injected `cgs = CgsClient(...)`, and Matplotlib PNG capture.
@@ -1053,6 +1171,24 @@ pub async fn notebook_execute_handler(
             .into_response();
     }
 
+    // Acquire concurrency slot before staging files or spawning Python.
+    let _exec_permit = match state.notebook.try_acquire_exec_permit() {
+        Some(permit) => permit,
+        None => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!(
+                        "Maximum concurrent Python cell executions ({}) reached; retry shortly.",
+                        state.notebook.max_concurrent_cells()
+                    )
+                })),
+            )
+                .into_response();
+        }
+    };
+
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(DEFAULT_CELL_TIMEOUT_SECS)
@@ -1075,6 +1211,7 @@ pub async fn notebook_execute_handler(
         )
             .into_response();
     }
+    let mut temp_dir_guard = TempDirGuard::new(run_dir.clone());
 
     let harness_path = run_dir.join("_cgs_harness.py");
     let cell_path = run_dir.join("user_cell.py");
@@ -1084,6 +1221,7 @@ pub async fn notebook_execute_handler(
     };
     if let Err(err) = stage_res {
         let _ = tokio::fs::remove_dir_all(&run_dir).await;
+        temp_dir_guard.disarm();
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1130,6 +1268,12 @@ pub async fn notebook_execute_handler(
 
     let t0 = Instant::now();
     let mut cmd = Command::new("python3");
+    #[cfg(unix)]
+    {
+        // Isolate Python and all descendants in their own process group so timeout or
+        // client-disconnect cleanup can SIGKILL the entire process tree (-pgid).
+        cmd.process_group(0);
+    }
     cmd.arg(&harness_path)
         .current_dir(&run_dir)
         .env_clear()
@@ -1143,6 +1287,7 @@ pub async fn notebook_execute_handler(
         Ok(c) => c,
         Err(err) => {
             let _ = tokio::fs::remove_dir_all(&run_dir).await;
+            temp_dir_guard.disarm();
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -1154,6 +1299,7 @@ pub async fn notebook_execute_handler(
         }
     };
 
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -1170,6 +1316,12 @@ pub async fn notebook_execute_handler(
         }
     });
 
+    let mut proc_guard = ProcessGroupGuard::new(
+        child_pid,
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    );
+
     let mut timed_out = false;
     let exit_code = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await
     {
@@ -1177,14 +1329,40 @@ pub async fn notebook_execute_handler(
         Ok(Err(_)) => None,
         Err(_) => {
             timed_out = true;
+            proc_guard.kill_group();
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             None
         }
     };
 
-    let (stdout_bytes, stdout_trunc) = stdout_task.await.unwrap_or_default();
-    let (stderr_bytes, stderr_trunc) = stderr_task.await.unwrap_or_default();
+    // Bound pipe draining so a grandchild process holding stdout/stderr open cannot hang
+    // the handler past the C5 timeout.
+    let drain_budget = if timed_out {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(2)
+    };
+    let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc)) =
+        match tokio::time::timeout(drain_budget, async {
+            let (out, err) = tokio::join!(stdout_task, stderr_task);
+            (out.unwrap_or_default(), err.unwrap_or_default())
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                proc_guard.kill_group();
+                proc_guard.abort_readers();
+                ((Vec::new(), false), (Vec::new(), false))
+            }
+        };
+
+    if timed_out {
+        proc_guard.kill_group();
+        proc_guard.abort_readers();
+    }
+    proc_guard.disarm();
     let truncated = stdout_trunc || stderr_trunc;
 
     let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
@@ -1214,6 +1392,7 @@ pub async fn notebook_execute_handler(
     };
 
     let _ = tokio::fs::remove_dir_all(&run_dir).await;
+    temp_dir_guard.disarm();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let ok = !timed_out && exit_code == Some(0);
 
@@ -1519,5 +1698,134 @@ mod tests {
         let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
         assert!(exec.truncated);
         assert!(exec.stdout.len() <= MAX_STREAM_BYTES + 128);
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: i32) -> bool {
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        unsafe { kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_http_notebook_execute_kills_grandchild_process_group_on_timeout() {
+        let mut state = test_state();
+        state.notebook = state.notebook.with_allow_override(true);
+        let probe = state.notebook.probe_environment().await;
+        if !probe.python_available {
+            return;
+        }
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "cgs-py-grandchild-pid-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid_file_str = pid_file.display().to_string();
+        let code = format!(
+            "import subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+             f = open({pid_file_str:?}, 'w')\n\
+             f.write(str(p.pid))\n\
+             f.close()\n\
+             time.sleep(60)\n"
+        );
+        let payload = serde_json::json!({
+            "code": code,
+            "timeout_secs": 1
+        });
+        let app = build_router(state);
+        let started = Instant::now();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(6),
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("handler must not hang waiting on grandchild pipe write ends")
+        .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout handler took too long: {:?}",
+            started.elapsed()
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(exec.timed_out, "expected timed_out=true, stderr={}", exec.stderr);
+        assert!(!exec.ok);
+
+        let raw_pid = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file should have been written before timeout");
+        let bg_pid: i32 = raw_pid.trim().parse().expect("valid grandchild pid");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !pid_is_alive(bg_pid),
+            "grandchild pid {bg_pid} survived process-group SIGKILL on timeout"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[tokio::test]
+    async fn test_http_notebook_execute_enforces_concurrency_semaphore_and_temp_dir_guard() {
+        let mut state = test_state();
+        state.notebook = state
+            .notebook
+            .with_allow_override(true)
+            .with_max_concurrent_cells(1);
+
+        // Hold the sole concurrency permit to simulate an in-flight Python execution.
+        let held_permit = state
+            .notebook
+            .try_acquire_exec_permit()
+            .expect("initial permit must succeed");
+        let app = build_router(state.clone());
+
+        let payload = serde_json::json!({ "code": "print('busy')" });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/notebook/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        drop(held_permit);
+        assert!(state.notebook.try_acquire_exec_permit().is_some());
+
+        // Verify TempDirGuard removes run_dir automatically on drop (client disconnect).
+        let guard_dir = std::env::temp_dir().join(format!(
+            "cgs-py-tempdir-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&guard_dir).unwrap();
+        std::fs::write(guard_dir.join("cell.py"), b"x = 1").unwrap();
+        {
+            let _guard = TempDirGuard::new(guard_dir.clone());
+            assert!(guard_dir.exists());
+        }
+        assert!(
+            !guard_dir.exists(),
+            "TempDirGuard must clean up run_dir on drop"
+        );
     }
 }

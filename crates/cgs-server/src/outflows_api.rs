@@ -47,6 +47,7 @@ fn get_demo_outflow_snapshot(preset: OutflowDemoPreset) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo_starburst_wind".to_string(),
+                version: 0,
             })
         })),
         OutflowDemoPreset::MilkyWayFountain => Arc::clone(DEMO_MW_FOUNTAIN_SNAP.get_or_init(|| {
@@ -57,6 +58,7 @@ fn get_demo_outflow_snapshot(preset: OutflowDemoPreset) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo_milkyway_fountain".to_string(),
+                version: 0,
             })
         })),
         OutflowDemoPreset::DwarfBlowout => Arc::clone(DEMO_DWARF_BLOWOUT_SNAP.get_or_init(|| {
@@ -67,6 +69,7 @@ fn get_demo_outflow_snapshot(preset: OutflowDemoPreset) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo_dwarf_blowout".to_string(),
+                version: 0,
             })
         })),
     }

@@ -529,12 +529,26 @@ async fn ensure_active_snapshot(
     }
 
     if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
-        return Ok((existing, state.current_snapshot_version()));
+        let ver = if existing.version != 0 {
+            existing.version
+        } else {
+            state.current_snapshot_version()
+        };
+        return Ok((existing, ver));
     }
 
     // Lazily bootstrap the default TNG50-like Milky Way CGM preset so Local 3D renders immediately.
     let state_clone = state.clone();
     let res = tokio::task::spawn_blocking(move || {
+        // Fast-path re-check before generating demo particles.
+        if let Some(existing) = state_clone.loaded.read().ok().and_then(|g| g.clone()) {
+            let ver = if existing.version != 0 {
+                existing.version
+            } else {
+                state_clone.current_snapshot_version()
+            };
+            return (existing, ver);
+        }
         let snap = GasSnapshot::load_preset("demo-cgm", Some(60_000)).unwrap_or_else(|| {
             GasSnapshot::generate_for_object(
                 "cgm-488530",
@@ -544,14 +558,14 @@ async fn ensure_active_snapshot(
                 60_000,
             )
         });
-        let _ = state_clone.load_snapshot_blocking(snap, "demo-cgm".to_string());
-        let loaded = state_clone
-            .loaded
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .expect("snapshot was just loaded");
-        (loaded, state_clone.current_snapshot_version())
+        let index = cgs_core::SpatialIndex::build(&snap);
+        let candidate = Arc::new(crate::LoadedSnapshot {
+            snapshot: snap,
+            index,
+            source: "demo-cgm".to_string(),
+            version: 0,
+        });
+        state_clone.set_loaded_snapshot_if_empty(candidate)
     })
     .await;
 
@@ -1703,5 +1717,86 @@ mod tests {
         assert_eq!(decoded.gz.as_ref(), payload.as_slice());
         assert_eq!(decoded.z1, level.z1);
         assert_eq!(decoded.z2, level.z2);
+    }
+
+    #[tokio::test]
+    async fn ensure_active_snapshot_version_is_pinned_and_cold_start_does_not_rewipe_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-local-viz-ver-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new(tmp.clone(), tmp.join("cache"));
+
+        // 1. Cold-start race: set_loaded_snapshot_if_empty installs only once and never wipes
+        //    local_viz_cache on a losing concurrent caller.
+        let snap1 = GasSnapshot::generate_for_object("cgm-a", Some("CGM"), None, Some(200.0), 128);
+        let idx1 = cgs_core::SpatialIndex::build(&snap1);
+        let cand1 = Arc::new(crate::LoadedSnapshot {
+            snapshot: snap1,
+            index: idx1,
+            source: "cold-1".to_string(),
+            version: 0,
+        });
+        let (first_active, v1) = state.set_loaded_snapshot_if_empty(cand1);
+        assert_eq!(first_active.version, v1);
+        assert!(v1 > 1);
+
+        // Insert a dummy entry into local_viz_cache to prove a losing cold-start does not wipe it.
+        {
+            let mut cache = state.local_viz_cache.write().unwrap();
+            cache.insert(
+                (v1, "rho".to_string(), 16, 0),
+                Arc::new(CachedLocalVizLevel {
+                    gz: Bytes::from_static(b"dummy"),
+                    z1: 0.0,
+                    z2: 1.0,
+                    stretch: StretchMode::Manifest,
+                }),
+                64,
+            );
+        }
+
+        let snap2 = GasSnapshot::generate_for_object("cgm-b", Some("CGM"), None, Some(200.0), 128);
+        let idx2 = cgs_core::SpatialIndex::build(&snap2);
+        let cand2 = Arc::new(crate::LoadedSnapshot {
+            snapshot: snap2,
+            index: idx2,
+            source: "cold-2".to_string(),
+            version: 0,
+        });
+        let (second_active, v2_same) = state.set_loaded_snapshot_if_empty(cand2);
+        assert!(Arc::ptr_eq(&first_active, &second_active));
+        assert_eq!(v2_same, v1);
+        assert_eq!(
+            state.local_viz_cache.read().unwrap().len(),
+            1,
+            "losing cold-start must not wipe local_viz_cache"
+        );
+
+        // 2. Torn-read immunity: swapping in a new snapshot bumps state.snapshot_version to v_new,
+        //    but the previously read Arc<LoadedSnapshot> keeps its immutable `version == v1`.
+        let snap3 = GasSnapshot::generate_for_object("cgm-c", Some("CGM"), None, Some(200.0), 128);
+        let _ = state.load_snapshot_blocking(snap3, "swap-3".to_string());
+        let v_new = state.current_snapshot_version();
+        assert!(v_new > v1);
+        assert_eq!(first_active.version, v1, "old snapshot must retain its original version");
+
+        let empty_query = LocalVizQuery {
+            n: None,
+            object_id: None,
+            scale: None,
+            suite: None,
+            box_size: None,
+            stretch: None,
+        };
+        let (active_after, active_ver) =
+            ensure_active_snapshot(&state, &empty_query).await.unwrap();
+        assert_eq!(active_ver, v_new);
+        assert_eq!(active_after.version, v_new);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

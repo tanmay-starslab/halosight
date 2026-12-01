@@ -5680,6 +5680,7 @@ use std::io::Read;
             snapshot: loaded.snapshot.clone(),
             index: SpatialIndex::build(&loaded.snapshot),
             source: loaded.source.clone(),
+            version: 0,
         });
         assert!(state.replace_loaded_snapshot_if(&loaded, entry).is_none());
         assert_eq!(state.loaded.read().unwrap().as_ref().unwrap().source, "newer");

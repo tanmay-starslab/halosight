@@ -196,6 +196,9 @@ pub struct LoadedSnapshot {
     pub snapshot: GasSnapshot,
     pub index: SpatialIndex,
     pub source: String,
+    /// Immutable snapshot version assigned when this snapshot is published into `AppState::loaded`
+    /// (0 for ephemeral/demo/object-cache snapshots not published into `state.loaded`).
+    pub version: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -578,18 +581,69 @@ impl AppState {
         self.snapshot_version.load(Ordering::SeqCst)
     }
 
-    pub fn set_loaded_snapshot_arc(&self, entry: Arc<LoadedSnapshot>) -> u64 {
-        if let Ok(guard) = self.loaded.read() {
+    pub fn set_loaded_snapshot_arc(&self, mut entry: Arc<LoadedSnapshot>) -> u64 {
+        let ver = {
+            let Ok(mut guard) = self.loaded.write() else {
+                return self.current_snapshot_version();
+            };
             if let Some(existing) = guard.as_ref() {
                 if Arc::ptr_eq(existing, &entry) {
-                    return self.current_snapshot_version();
+                    return if existing.version != 0 {
+                        existing.version
+                    } else {
+                        self.current_snapshot_version()
+                    };
                 }
             }
-        }
-        if let Ok(mut guard) = self.loaded.write() {
+            let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(inner) = Arc::get_mut(&mut entry) {
+                inner.version = ver;
+            }
             *guard = Some(entry);
+            ver
+        };
+        self.clear_local_viz_caches();
+        ver
+    }
+
+    /// Install `entry` into `self.loaded` ONLY if `self.loaded` is currently `None`.
+    /// Returns the active `(Arc<LoadedSnapshot>, version)` — either the newly installed
+    /// snapshot or the existing snapshot installed by a concurrent caller — without wiping
+    /// `local_viz_cache` when a snapshot was already present.
+    pub fn set_loaded_snapshot_if_empty(
+        &self,
+        mut entry: Arc<LoadedSnapshot>,
+    ) -> (Arc<LoadedSnapshot>, u64) {
+        let (active, installed) = {
+            let Ok(mut guard) = self.loaded.write() else {
+                let ver = if entry.version != 0 {
+                    entry.version
+                } else {
+                    self.current_snapshot_version()
+                };
+                return (entry, ver);
+            };
+            if let Some(existing) = guard.as_ref() {
+                let ver = if existing.version != 0 {
+                    existing.version
+                } else {
+                    self.current_snapshot_version()
+                };
+                return (Arc::clone(existing), ver);
+            }
+            let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(inner) = Arc::get_mut(&mut entry) {
+                inner.version = ver;
+            }
+            let active = Arc::clone(&entry);
+            *guard = Some(entry);
+            (active, true)
+        };
+        if installed {
+            self.clear_local_viz_caches();
         }
-        self.bump_snapshot_version()
+        let ver = active.version;
+        (active, ver)
     }
 
     /// Swap in `entry` only while `expected` is still the loaded snapshot (check and swap under
@@ -597,27 +651,31 @@ impl AppState {
     pub fn replace_loaded_snapshot_if(
         &self,
         expected: &Arc<LoadedSnapshot>,
-        entry: Arc<LoadedSnapshot>,
+        mut entry: Arc<LoadedSnapshot>,
     ) -> Option<u64> {
-        {
+        let ver = {
             let mut guard = self.loaded.write().ok()?;
             if !guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
                 return None;
             }
+            let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(inner) = Arc::get_mut(&mut entry) {
+                inner.version = ver;
+            }
             *guard = Some(entry);
-        }
-        Some(self.bump_snapshot_version())
+            ver
+        };
+        self.clear_local_viz_caches();
+        Some(ver)
     }
 
-    fn bump_snapshot_version(&self) -> u64 {
-        let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+    fn clear_local_viz_caches(&self) {
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
         }
         if let Ok(mut inflight) = self.local_viz_prewarming.lock() {
             inflight.clear();
         }
-        ver
     }
 
     pub fn load_snapshot_blocking(
@@ -632,6 +690,7 @@ impl AppState {
             snapshot,
             index,
             source: source.clone(),
+            version: 0,
         });
         let _ = self.set_loaded_snapshot_arc(entry);
         SnapshotOpenResponse {
@@ -683,6 +742,7 @@ impl AppState {
             snapshot,
             index,
             source: format!("rust-object:{id_clean}"),
+            version: 0,
         });
         let byte_size = estimate_loaded_snapshot_bytes(&entry);
 

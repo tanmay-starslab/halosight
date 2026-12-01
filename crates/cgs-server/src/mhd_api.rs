@@ -42,6 +42,7 @@ fn get_demo_mhd_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
                     snapshot: snap,
                     index,
                     source: "demo_icm_cluster".to_string(),
+                    version: 0,
                 })
             }))
         }
@@ -52,6 +53,7 @@ fn get_demo_mhd_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo_turbulent_dynamo".to_string(),
+                version: 0,
             })
         })),
     }

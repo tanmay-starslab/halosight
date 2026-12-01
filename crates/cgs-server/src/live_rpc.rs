@@ -223,6 +223,31 @@ impl LiveRpcHub {
         self.connected_clients.load(Ordering::SeqCst)
     }
 
+    /// Atomically reserve a live WebSocket client slot up to `MAX_LIVE_CLIENTS`.
+    /// Returns `None` if the cap is already reached; dropping the returned [`ClientGuard`]
+    /// releases the reserved slot.
+    pub(crate) fn try_acquire_client_guard(&self) -> Option<ClientGuard> {
+        let mut cur = self.connected_clients.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_LIVE_CLIENTS {
+                return None;
+            }
+            match self.connected_clients.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ClientGuard {
+                        counter: Arc::clone(&self.connected_clients),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn snapshot_state(&self) -> LiveSessionState {
         let mut s = self
             .state
@@ -324,7 +349,7 @@ pub async fn ws_live_handler(
             .into_response();
     }
 
-    if state.live_rpc.connected_count() >= MAX_LIVE_CLIENTS {
+    let Some(client_guard) = state.live_rpc.try_acquire_client_guard() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -332,24 +357,27 @@ pub async fn ws_live_handler(
             })),
         )
             .into_response();
-    }
+    };
 
     let ws = match ws {
         Ok(upgrade) => upgrade,
-        Err(rej) => return rej.into_response(),
+        Err(rej) => {
+            drop(client_guard);
+            return rej.into_response();
+        }
     };
 
-    ws.on_upgrade(move |socket| handle_ws_live(socket, state))
+    ws.on_upgrade(move |socket| handle_ws_live(socket, state, client_guard))
         .into_response()
 }
 
-struct ClientGuard {
+pub(crate) struct ClientGuard {
     counter: Arc<AtomicUsize>,
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -412,12 +440,7 @@ impl Drop for StreamCancelGuard {
     }
 }
 
-async fn handle_ws_live(mut socket: WebSocket, state: AppState) {
-    state.live_rpc.connected_clients.fetch_add(1, Ordering::SeqCst);
-    let _guard = ClientGuard {
-        counter: Arc::clone(&state.live_rpc.connected_clients),
-    };
-
+async fn handle_ws_live(mut socket: WebSocket, state: AppState, _guard: ClientGuard) {
     let mut rx = state.live_rpc.subscribe();
     let control = Arc::new(LiveStreamControl::new());
     let active_handle_slot: Arc<Mutex<Option<tokio::task::AbortHandle>>> =
@@ -2805,5 +2828,43 @@ mod tests {
             state.live_rpc.state.read().is_ok(),
             "hub.state lock must remain unpoisoned"
         );
+    }
+
+    #[test]
+    fn live_rpc_try_acquire_client_guard_enforces_cap_atomically() {
+        use std::sync::Barrier;
+
+        let hub = Arc::new(LiveRpcHub::new());
+        let threads = MAX_LIVE_CLIENTS * 2;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for _ in 0..threads {
+            let h = Arc::clone(&hub);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                h.try_acquire_client_guard()
+            }));
+        }
+
+        let mut acquired = Vec::new();
+        for handle in handles {
+            if let Some(guard) = handle.join().unwrap() {
+                acquired.push(guard);
+            }
+        }
+
+        assert_eq!(
+            acquired.len(),
+            MAX_LIVE_CLIENTS,
+            "exactly MAX_LIVE_CLIENTS guards must be granted under contention"
+        );
+        assert_eq!(hub.connected_count(), MAX_LIVE_CLIENTS);
+        assert!(hub.try_acquire_client_guard().is_none());
+
+        drop(acquired);
+        assert_eq!(hub.connected_count(), 0);
+        assert!(hub.try_acquire_client_guard().is_some());
     }
 }
