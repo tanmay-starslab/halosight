@@ -949,18 +949,22 @@ function bootstrap(): void {
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
   let openDustPolarization = (): void => {};
+  let openSkirtToolkit = (): void => {};
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
+  let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
+  let openBagpipesToolkit = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openCigaleToolkit = (): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -968,6 +972,7 @@ function bootstrap(): void {
   let openReionization = (): void => {};
   let openNeutronStar = (): void => {};
   let openXrayBinary = (): void => {};
+  let openXspecToolkit = (): void => {};
   let openGrbAfterglow = (): void => {};
   let openBlazarNeutrino = (): void => {};
   let openPdrAstrochem = (): void => {};
@@ -1315,6 +1320,12 @@ function bootstrap(): void {
     (m) => new m.PynebToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const xspecToolkitModal = createLazyModal(
+    'xspecToolkit',
+    () => import('./components/XspecToolkitModal'),
+    (m) => new m.XspecToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const jwstNebularModal = createLazyModal(
     'jwstNebular',
     () => import('./components/JwstNebularModal'),
@@ -1351,6 +1362,12 @@ function bootstrap(): void {
     (m) => new m.DustPolarizationModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const skirtToolkitModal = createLazyModal(
+    'skirtToolkit',
+    () => import('./components/SkirtToolkitModal'),
+    (m) => new m.SkirtToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const frbTomographyModal = createLazyModal(
     'frbTomography',
     () => import('./components/FrbTomographyModal'),
@@ -1380,6 +1397,16 @@ function bootstrap(): void {
       new m.VoigtLabModal({
         getActiveSpectra: () => spectra.getActiveSpectra(),
         onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const vpfitToolkitModal = createLazyModal(
+    'vpfitToolkit',
+    () => import('./components/VpfitToolkitModal'),
+    (m) =>
+      new m.VpfitToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('vpfit'),
       }),
     lazyModalBase,
   );
@@ -1441,6 +1468,12 @@ function bootstrap(): void {
     (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const bagpipesToolkitModal = createLazyModal(
+    'bagpipesToolkit',
+    () => import('./components/BagpipesToolkitModal'),
+    (m) => new m.BagpipesToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const ppxfToolkitModal = createLazyModal(
     'ppxfToolkit',
     () => import('./components/PpxfToolkitModal'),
@@ -1451,6 +1484,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cigaleToolkitModal = createLazyModal(
+    'cigaleToolkit',
+    () => import('./components/CigaleToolkitModal'),
+    (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2397,6 +2436,11 @@ function bootstrap(): void {
       case 'voigt':
         openVoigtLab();
         return true;
+      case 'vpfit':
+      case 'vpfit-toolkit':
+      case 'voigtfit':
+        openVpfitToolkit({ preset: presetId ?? undefined });
+        return true;
       case 'agn-smbh':
       case 'agn':
         openAgnSmbh();
@@ -2416,6 +2460,11 @@ function bootstrap(): void {
       case 'xrism':
         openXrismSz();
         return true;
+      case 'xspec-toolkit':
+      case 'xspec':
+      case 'sherpa':
+        openXspecToolkit();
+        return true;
       case 'jwst-nebular':
       case 'jwst-bpt':
         openJwstNebular();
@@ -2423,6 +2472,13 @@ function bootstrap(): void {
       case 'dust-polarization':
       case 'dust-pol':
         openDustPolarization();
+        return true;
+      case 'skirt':
+      case 'skirt-toolkit':
+      case 'skirt-radmc3d':
+      case 'skirt-radmc3d-toolkit':
+      case 'radmc3d':
+        openSkirtToolkit();
         return true;
       case 'mhd-topology':
       case 'mhd':
@@ -2441,6 +2497,10 @@ function bootstrap(): void {
         return true;
       case 'mock-sps':
         openMockSps();
+        return true;
+      case 'bagpipes':
+      case 'bagpipes-toolkit':
+        openBagpipesToolkit();
         return true;
       case 'ppxf':
       case 'ppxf-toolkit':
@@ -2491,6 +2551,11 @@ function bootstrap(): void {
       case 'pyneb-toolkit':
       case 'pyneb':
         openPynebToolkit();
+        return true;
+      case 'cigale':
+      case 'cigale-toolkit':
+      case 'pcigale':
+        openCigaleToolkit();
         return true;
       case 'neutron-star':
       case 'tov':
@@ -3545,6 +3610,10 @@ function bootstrap(): void {
     void dustPolarizationModal.open();
   };
 
+  openSkirtToolkit = () => {
+    void skirtToolkitModal.open();
+  };
+
   openFrbTomography = () => {
     void frbTomographyModal.open();
   };
@@ -3621,12 +3690,20 @@ function bootstrap(): void {
     void mockSpsModal.open();
   };
 
+  openBagpipesToolkit = () => {
+    void bagpipesToolkitModal.open();
+  };
+
   openPpxfToolkit = (opts?: { fullWindow?: boolean; preset?: string }) => {
     void ppxfToolkitModal.open(opts);
   };
 
   openProspectorToolkit = (opts?: { popout?: boolean; preset?: string | null }) => {
     void prospectorToolkitModal.open(opts);
+  };
+
+  openCigaleToolkit = () => {
+    void cigaleToolkitModal.open();
   };
 
   openSedFitter = () => {
@@ -3665,6 +3742,10 @@ function bootstrap(): void {
     void xrayBinaryModal.open();
   };
 
+  openXspecToolkit = () => {
+    void xspecToolkitModal.open();
+  };
+
   openGrbAfterglow = () => {
     void grbAfterglowModal.open();
   };
@@ -3699,6 +3780,10 @@ function bootstrap(): void {
 
   openVoigtLab = () => {
     void voigtLabModal.open('demo_cos_ovi');
+  };
+
+  openVpfitToolkit = (opts?: { preset?: string | null; popout?: boolean }) => {
+    void vpfitToolkitModal.open(opts);
   };
 
   openBlindFinder = () => {
@@ -4585,6 +4670,7 @@ function bootstrap(): void {
 
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
@@ -4605,8 +4691,10 @@ function bootstrap(): void {
     onOpenPdrAstrochem: () => openPdrAstrochem(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
+    onOpenBagpipesToolkit: () => openBagpipesToolkit(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenCigaleToolkit: () => openCigaleToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
@@ -4615,6 +4703,7 @@ function bootstrap(): void {
     onOpenGalfitToolkit: () => openGalfitToolkit(),
     onOpenMhdTopology: () => openMhdTopology(),
     onOpenDustPolarization: () => openDustPolarization(),
+    onOpenSkirtToolkit: () => openSkirtToolkit(),
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenStellarWind: () => openStellarWind(),
     onOpenPynebToolkit: () => openPynebToolkit(),
@@ -4622,6 +4711,7 @@ function bootstrap(): void {
     onOpenGwSmbh: () => openGwSmbh(),
     onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenXrayBinary: () => openXrayBinary(),
+    onOpenXspecToolkit: () => openXspecToolkit(),
     onOpenNeutronStar: () => openNeutronStar(),
     onOpenBlazarNeutrino: () => openBlazarNeutrino(),
     onOpenGrbAfterglow: () => openGrbAfterglow(),

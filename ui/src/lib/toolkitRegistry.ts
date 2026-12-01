@@ -32,7 +32,10 @@ export type FlagshipToolkitId =
   | 'galfit'
   | 'vpfit'
   | 'ppxf'
-  | 'pyneb';
+  | 'pyneb'
+  | 'cigale'
+  | 'xspec'
+  | 'skirt';
 
 export type ToolkitId = FlagshipToolkitId | (string & {});
 
@@ -185,7 +188,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     installCmd: 'conda install -c conda-forge vpfit',
     canonicalDeckFilename: 'vpfit_fort.26',
     supportsPopout: true,
-    deepLinkLabId: 'voigt-lab',
+    deepLinkLabId: 'vpfit-toolkit',
     keywords: ['voigt', 'aod', 'column density', 'doppler', 'quasar', 'absorber', 'hires'],
   },
   {
@@ -237,12 +240,115 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     deepLinkLabId: 'pyneb-toolkit',
     keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'temperature', 'density', 'abundance', 'icf'],
   },
+  {
+    id: 'cigale',
+    name: 'CIGALE',
+    domain: 'sed-sps',
+    domainLabel: 'SED & Stellar Populations',
+    summary: 'UV-to-Radio energy-balance SED modeling with stellar, dust, AGN torus, and radio components.',
+    citation: 'Boquien et al. (2019), A&A, 622, A103; Yang et al. (2022), ApJ, 927, 192',
+    bibtex: `@article{Boquien2019Cigale,
+  author  = {Boquien, M. and Burgarella, D. and Roehlly, Y. and Buat, V. and Ciesla, L. and Corre, D. and Inoue, A. K. and Salas, H.},
+  title   = {CIGALE: a python Code Investigating GALaxy Emission},
+  journal = {A&A},
+  year    = {2019},
+  volume  = {622},
+  pages   = {A103},
+  doi     = {10.1051/0004-6361/201834156}
+}`,
+    nativeEngineLabel: 'Instant Rust Energy-Balance SED',
+    externalCodeName: 'CIGALE (pcigale)',
+    installCmd: 'pip install pcigale',
+    canonicalDeckFilename: 'pcigale.ini',
+    supportsPopout: true,
+    deepLinkLabId: 'cigale-toolkit',
+    keywords: ['cigale', 'pcigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio'],
+  },
+  {
+    id: 'xspec',
+    name: 'XSPEC / Sherpa',
+    domain: 'high-energy',
+    domainLabel: 'X-Ray Spectral Fitting',
+    summary: 'Composable absorbed thermal, power-law, and disk blackbody X-ray spectral fitting (0.3-10 keV).',
+    citation: 'Arnaud (1996), ASPC, 101, 17; Freeman et al. (2001), SPIE, 4477, 76',
+    bibtex: `@INPROCEEDINGS{Arnaud1996ASPC..101...17A,
+  author    = {{Arnaud}, K. A.},
+  title     = "{XSPEC: The First Ten Years}",
+  booktitle = {Astronomical Data Analysis Software and Systems V},
+  year      = 1996,
+  series    = {ASP Conference Series},
+  volume    = {101},
+  pages     = {17}
+}`,
+    nativeEngineLabel: 'Instant Rust XSPEC / Sherpa Engine',
+    externalCodeName: 'HEASoft XSPEC v12 + CIAO Sherpa',
+    installCmd: 'conda install -c https://cxc.cfa.harvard.edu/conda/ciao sherpa',
+    canonicalDeckFilename: 'xspec_fit.xcm',
+    supportsPopout: true,
+    deepLinkLabId: 'xspec-toolkit',
+    keywords: ['xray', 'x-ray', 'xspec', 'sherpa', 'phabs', 'apec', 'diskbb', 'chandra', 'xmm', 'xrism', 'cstat'],
+  },
+  {
+    id: 'skirt',
+    name: 'SKIRT / RADMC-3D',
+    domain: 'radiative-transfer',
+    domainLabel: '3D Dust Radiative Transfer',
+    summary: '3D Monte Carlo dust radiative transfer, attenuation curves, and ALMA continuum maps.',
+    citation: 'Camps & Baes (2020), A&C, 31, 100381; Dullemond et al. (2012), ASCL, 1202.015',
+    bibtex: `@article{Camps2020A&C....3100381C,
+  author  = {Camps, Peter and Baes, Maarten},
+  title   = {SKIRT 9: Redesigning an advanced dust radiative transfer code to allow kinematics, line transfer and polarization by aligned dust grains},
+  journal = {Astronomy and Computing},
+  year    = {2020},
+  volume  = {31},
+  pages   = {100381},
+  doi     = {10.1016/j.ascom.2020.100381}
+}`,
+    nativeEngineLabel: 'Instant Rust 3D Dust RT Engine',
+    externalCodeName: 'SKIRT 9 / RADMC-3D',
+    installCmd: 'conda install -c conda-forge skirt radmc3d',
+    canonicalDeckFilename: 'halosight.ski',
+    supportsPopout: true,
+    deepLinkLabId: 'skirt-radmc3d-toolkit',
+    keywords: ['skirt', 'radmc3d', 'dust', 'radiative transfer', 'sed', 'alma', 'attenuation'],
+  },
+] as const;
+
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'bagpipes',
+    name: 'Bagpipes',
+    domain: 'sed-sps',
+    domainLabel: 'SED & Stellar Populations',
+    summary: 'Spectro-photometric galaxy SED fitting with double-power-law and delayed-tau SFHs, nebular emission, and dust.',
+    citation: 'Carnall et al. (2018), MNRAS, 480, 4379',
+    bibtex: `@article{Carnall2018MNRAS.480.4379C,
+  author  = {Carnall, A. C. and McLure, R. J. and Dunlop, J. S. and Davé, R.},
+  title   = {Inferring the star formation histories of massive quiescent galaxies with BAGPIPES: evidence for multiple quenching mechanisms},
+  journal = {MNRAS},
+  year    = {2018},
+  volume  = {480},
+  number  = {4},
+  pages   = {4379--4401},
+  doi     = {10.1093/mnras/sty2169}
+}`,
+    nativeEngineLabel: 'Instant Rust Bagpipes Engine',
+    externalCodeName: 'Bagpipes',
+    installCmd: 'pip install bagpipes',
+    canonicalDeckFilename: 'run_bagpipes.py',
+    supportsPopout: true,
+    deepLinkLabId: 'bagpipes-toolkit',
+    keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti', 'jwst'],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -253,8 +359,20 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'bagpipes-toolkit': 'bagpipes',
   'pyneb-toolkit': 'pyneb',
   pyneb_toolkit: 'pyneb',
+  'cigale-toolkit': 'cigale',
+  pcigale: 'cigale',
+  'xspec-toolkit': 'xspec',
+  xspec_toolkit: 'xspec',
+  'xspec-sherpa': 'xspec',
+  sherpa: 'xspec',
+  'skirt-radmc3d': 'skirt',
+  'skirt-radmc3d-toolkit': 'skirt',
+  radmc3d: 'skirt',
+  'vpfit-toolkit': 'vpfit',
+  voigtfit: 'vpfit',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -470,6 +588,22 @@ export function generateCanonicalDeckPreview(
         `)`,
       ].join('\n');
 
+    case 'bagpipes':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import bagpipes as pipes`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `fit_instructions = {`,
+        `    "redshift": ${z.toFixed(4)},`,
+        `    "dblplaw": {"tau": (0.1, 10.0), "alpha": (0.2, 100.0), "beta": (0.2, 100.0), "massformed": (7.0, 12.5), "metallicity": (0.02, 2.5)},`,
+        `    "dust": {"type": "Salim", "Av": (0.0, 4.0), "delta": (-0.6, 0.4), "B": (0.0, 5.0), "eta": 2.0},`,
+        `    "nebular": {"logU": (-4.0, -1.0)},`,
+        `}`,
+        `galaxy = pipes.galaxy(${JSON.stringify(targetStem)}, load_data, filt_list=filt_list)`,
+        `fit = pipes.fit(galaxy, fit_instructions, run=${JSON.stringify(`${targetStem}_bagpipes`)})`,
+        `fit.fit(verbose=False)`,
+      ].join('\n');
+
     case 'pyneb':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
@@ -479,6 +613,59 @@ export function generateCanonicalDeckPreview(
         `tem, den = diags.getCrossTemDen("[OIII] 4363/5007", "[SII] 6731/6716", 0.0046, 1.0 / 0.85)`,
         `O3 = pn.Atom("O", 3)`,
         `ab_O2p = O3.getIonAbundance(int_ratio=350.0, tem=tem, den=den, wave=5007)`,
+      ].join('\n');
+
+    case 'cigale':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `data_file = ${targetStem}_photometry.txt`,
+        `sed_modules = sfhdelayed, bc03, dustatt_modified_starburst, dl2014, skirtor2016, radio, redshifting`,
+        `analysis_method = pdf_analysis`,
+        `[sed_modules_params]`,
+        `  [[sfhdelayed]]`,
+        `    tau_main = 3000`,
+        `    age_main = 6500`,
+        `    sfr_A = 6.2460e4`,
+        `    normalise = False`,
+        `  [[redshifting]]`,
+        `    redshift = ${z.toFixed(4)}`,
+      ].join('\n');
+
+    case 'xspec':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `data 1:1 ${targetStem}.pha`,
+        `ignore **-0.3 10.0-**`,
+        `statistic cstat`,
+        `abund wilm`,
+        `xsect vern`,
+        `model phabs*(apec + powerlaw)`,
+        `0.08000  0.001  0.0  0.0  50.0  50.0`,
+        `0.8500   0.01   0.1  0.1  20.0  20.0`,
+        `0.6000   0.01   0.0  0.0   5.0   5.0`,
+        `${z.toFixed(4)} -1`,
+        `4.000000e-3  1e-4  0.0  0.0  10.0  10.0`,
+        `1.8500   0.01   0.5  0.5   4.5   4.5`,
+        `1.200000e-2  1e-4  0.0  0.0  10.0  10.0`,
+        `fit 100`,
+        `flux 0.5 2.0`,
+        `flux 2.0 10.0`,
+      ].join('\n');
+
+    case 'skirt':
+      return [
+        `<?xml version="1.0" encoding="UTF-8"?>`,
+        `<!-- ${deckHeaderName} (HaloSight Dual-Engine Bridge: SKIRT 9 / RADMC-3D) -->`,
+        `<!-- Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)} -->`,
+        `<skirt-simulation-hierarchy type="MonteCarloSimulation" format="9">`,
+        `  <MonteCarloSimulation numPackets="1000000">`,
+        `    <instrumentSystem type="InstrumentSystem">`,
+        `      <FullInstrument instrumentName="halosight_sed" inclination="${inc.toFixed(2)} deg" azimuth="${az.toFixed(2)} deg"/>`,
+        `    </instrumentSystem>`,
+        `  </MonteCarloSimulation>`,
+        `</skirt-simulation-hierarchy>`,
       ].join('\n');
 
     default:

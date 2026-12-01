@@ -42,6 +42,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
@@ -62,8 +63,10 @@ export type LabHubActionKey =
   | 'onOpenPdrAstrochem'
   | 'onOpenGalacticDynamics'
   | 'onOpenMockSps'
+  | 'onOpenBagpipesToolkit'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
+  | 'onOpenCigaleToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -72,6 +75,7 @@ export type LabHubActionKey =
   | 'onOpenGalfitToolkit'
   | 'onOpenMhdTopology'
   | 'onOpenDustPolarization'
+  | 'onOpenSkirtToolkit'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
   | 'onOpenPynebToolkit'
@@ -79,6 +83,7 @@ export type LabHubActionKey =
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
   | 'onOpenXrayBinary'
+  | 'onOpenXspecToolkit'
   | 'onOpenNeutronStar'
   | 'onOpenBlazarNeutrino'
   | 'onOpenGrbAfterglow'
@@ -194,6 +199,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'explainer',
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
+  },
+  {
+    id: 'vpfit-toolkit',
+    actionKey: 'onOpenVpfitToolkit',
+    title: 'VPFIT / VoigtFit Studio',
+    description: 'Tied thermal and turbulent multi-ion Voigt modeling with .f26 and VoigtFit export.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['vpfit', 'voigtfit', 'f26', 'thermal', 'turbulent', 'tying', 'absorber'],
   },
   {
     id: 'blind-finder',
@@ -387,6 +401,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['sps', 'sed', 'stellar population', 'dust', 'attenuation'],
   },
   {
+    id: 'bagpipes-toolkit',
+    actionKey: 'onOpenBagpipesToolkit',
+    title: 'Bagpipes Galaxy Studio',
+    description: 'Model spectro-photometric SEDs, SFHs, dust, and export run_bagpipes.py.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti'],
+  },
+  {
     id: 'ppxf-toolkit',
     actionKey: 'onOpenPpxfToolkit',
     title: 'pPXF Kinematics Studio',
@@ -403,6 +426,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'cigale-toolkit',
+    actionKey: 'onOpenCigaleToolkit',
+    title: 'CIGALE UV-to-Radio SED',
+    description: 'Energy-balance stellar, dust, AGN torus, and radio SEDs with pcigale.ini export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cigale', 'sed', 'energy balance', 'dl2014', 'dale2014', 'skirtor', 'radio', 'pcigale'],
   },
   {
     id: 'sed-fitter',
@@ -477,6 +509,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['dust', 'polarization', 'stokes', 'magnetic', 'planck'],
   },
   {
+    id: 'skirt-radmc3d-toolkit',
+    actionKey: 'onOpenSkirtToolkit',
+    title: 'SKIRT / RADMC-3D Studio',
+    description: '3D dust radiative transfer, UV-to-mm SED, mock ALMA maps, and .ski export.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['skirt', 'radmc3d', 'dust', 'radiative transfer', 'sed', 'alma', 'attenuation', 'ski'],
+  },
+  {
     id: 'proto-disk',
     actionKey: 'onOpenProtoDisk',
     title: 'Protoplanetary Disk',
@@ -540,6 +581,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'high-energy',
     icon: 'explainer',
     keywords: ['xray', 'binary', 'xrb', 'accretion', 'corona', 'black hole'],
+  },
+  {
+    id: 'xspec-toolkit',
+    actionKey: 'onOpenXspecToolkit',
+    title: 'XSPEC / Sherpa Spectral Studio',
+    description: 'Fit 0.3-10 keV X-ray spectra with phabs, apec, powerlaw, and diskbb.',
+    category: 'high-energy',
+    icon: 'explainer',
+    keywords: ['xspec', 'sherpa', 'xray', 'phabs', 'apec', 'diskbb', 'cstat', 'chandra', 'xmm', 'xrism'],
   },
   {
     id: 'neutron-star',
