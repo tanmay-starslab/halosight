@@ -2914,18 +2914,22 @@ export class BayesianAbsorberModal {
       uisfx.play('select');
       this.opts.onNotify?.('Copied ApJ LaTeX table', `${this.result.system_name}`);
     } catch {
-      this.downloadText(this.result.apj_latex, 'cgs_bayesian_posterior.tex', 'text/plain');
+      this.downloadText(this.result.apj_latex, 'halosight_bayesian_posterior.tex', 'text/plain');
     }
   }
 
   private downloadCsv(): void {
     if (!this.result?.csv) return;
     uisfx.play('select');
-    this.downloadText(this.result.csv, 'cgs_bayesian_posterior.csv', 'text/csv');
+    this.downloadText(this.result.csv, 'halosight_bayesian_posterior.csv', 'text/csv');
     this.opts.onNotify?.('Exported MCMC Posterior CSV', `${this.result.scatter_samples.length} thinned draws`);
   }
 
   private downloadPng(): void {
+    if (!this.result) {
+      this.opts.onNotify?.('No posterior result to export', 'Run inference before exporting PNG');
+      return;
+    }
     const canvas =
       this.activeTab === 'corner'
         ? this.cornerCanvas
@@ -2937,8 +2941,10 @@ export class BayesianAbsorberModal {
     const url = canvas.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cgs_bayesian_${this.activeTab}.png`;
+    a.download = `halosight_bayesian_${this.activeTab}.png`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     uisfx.play('select');
     this.opts.onNotify?.('Saved publication PNG', a.download);
   }

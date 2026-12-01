@@ -797,6 +797,22 @@ fn planck_relative(lambda_m: f64, teff_k: f64) -> f64 {
     1.0 / (x.exp() - 1.0).max(1e-300)
 }
 
+/// Overflow- and cancellation-free relativistic Doppler beaming factor
+/// $\alpha_{\rm beam}(x) = \frac{x e^x}{e^x - 1} = \frac{x}{1 - e^{-x}}$.
+#[inline]
+fn doppler_beaming_alpha(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    if x > 40.0 {
+        x
+    } else if x < 1.0e-6 {
+        1.0 + 0.5 * x + (x * x) / 12.0
+    } else {
+        x / (-(-x).exp_m1())
+    }
+}
+
 /// Exact obscured flux fraction of a quadratic limb-darkened disk of radius `r_eclipsed`
 /// occulted by a disk of radius `r_occulter` at sky-projected separation `d`.
 pub fn limb_darkened_obscured_fraction(
@@ -954,11 +970,11 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
         1.0
     };
 
-    // Relativistic Doppler beaming factors alpha_beam = x e^x / (e^x - 1)
+    // Relativistic Doppler beaming factors alpha_beam = x e^x / (e^x - 1) = x / (1 - e^-x)
     let x1 = (H_PLANCK * C_SI) / (lambda_m * K_BOLTZ * cfg.teff1_k);
     let x2 = (H_PLANCK * C_SI) / (lambda_m * K_BOLTZ * cfg.teff2_k);
-    let alpha_beam1 = (x1 * x1.exp()) / (x1.exp() - 1.0).max(1e-12);
-    let alpha_beam2 = (x2 * x2.exp()) / (x2.exp() - 1.0).max(1e-12);
+    let alpha_beam1 = doppler_beaming_alpha(x1);
+    let alpha_beam2 = doppler_beaming_alpha(x2);
 
     let sec_phase_wrapped = if secondary_eclipse_phase > 0.5 {
         secondary_eclipse_phase - 1.0
@@ -1809,5 +1825,28 @@ mod tests {
             !wuma.run_phoebe_py.contains("b.set_value('requiv@primary'"),
             "contact export must not assign constrained requiv@primary after flipping fillout_factor"
         );
+    }
+
+    #[test]
+    fn test_doppler_beaming_alpha_overflow_and_small_x_accuracy() {
+        // Large x > 709.78 previously overflowed x.exp() to Inf / Inf = NaN
+        for &x in &[50.0_f64, 710.0, 1000.0, 1.0e6] {
+            let a = doppler_beaming_alpha(x);
+            assert!(a.is_finite(), "alpha_beam({x}) must be finite, got {a}");
+            assert!((a - x).abs() <= 1.0e-12 * x);
+        }
+        // Small x: 1 + x/2 + x^2/12
+        let x_tiny = 1.0e-9;
+        let a_tiny = doppler_beaming_alpha(x_tiny);
+        assert!((a_tiny - (1.0 + 0.5 * x_tiny)).abs() < 1.0e-15);
+
+        // Continuity at boundaries 1e-6 and 40.0
+        let a_lo = doppler_beaming_alpha(0.999_999e-6);
+        let a_hi = doppler_beaming_alpha(1.000_001e-6);
+        assert!((a_lo - a_hi).abs() < 1.0e-11);
+
+        let a_40_lo = doppler_beaming_alpha(39.999_999);
+        let a_40_hi = doppler_beaming_alpha(40.000_001);
+        assert!((a_40_lo - a_40_hi).abs() < 1.0e-5);
     }
 }

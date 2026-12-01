@@ -1734,7 +1734,7 @@ export class IfuViewerModal {
       lines.push(row);
     }
     const slug = meta.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32) || 'ifu';
-    const filename = `cgs-ifu-spaxel-${slug}-x${sp.x}-y${sp.y}.csv`;
+    const filename = `halosight-ifu-spaxel-${slug}-x${sp.x}-y${sp.y}.csv`;
     triggerDownload(new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' }), filename);
     this.opts.onNotify?.('Exported IFU spaxel CSV', filename);
   }
@@ -1767,7 +1767,7 @@ export class IfuViewerModal {
     ctx.drawImage(this.specCanvas, 20, 344, 920, 200);
     out.toBlob((blob) => {
       if (!blob) return;
-      const filename = `cgs-ifu-moments-${Date.now()}.png`;
+      const filename = `halosight-ifu-moments-${Date.now()}.png`;
       triggerDownload(blob, filename);
       this.opts.onNotify?.('Saved IFU Moment Maps PNG', filename);
     }, 'image/png');

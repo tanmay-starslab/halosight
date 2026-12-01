@@ -183,11 +183,62 @@ fn resolve_target_snapshot(
     )
 }
 
+const MAX_SUBSETS: usize = 32;
+const MAX_PREDICATES_PER_SUBSET: usize = 32;
+const MAX_LOS_PARCELS: usize = 16_384;
+const MAX_SIGHTLINE_POINTS: usize = 16_384;
+
+fn validate_selection_inputs(
+    subsets: &[SubsetSpec],
+    los_parcels: Option<&[LosParcelInput]>,
+    sightline_points: Option<&[SightlinePointInput]>,
+) -> Result<(), String> {
+    if subsets.len() > MAX_SUBSETS {
+        return Err(format!(
+            "Too many subsets: {} (maximum {MAX_SUBSETS})",
+            subsets.len()
+        ));
+    }
+    for (idx, subset) in subsets.iter().enumerate() {
+        if subset.predicates.len() > MAX_PREDICATES_PER_SUBSET {
+            return Err(format!(
+                "Subset #{idx} has {} predicates (maximum {MAX_PREDICATES_PER_SUBSET})",
+                subset.predicates.len()
+            ));
+        }
+    }
+    if let Some(parcels) = los_parcels {
+        if parcels.len() > MAX_LOS_PARCELS {
+            return Err(format!(
+                "Too many los_parcels: {} (maximum {MAX_LOS_PARCELS})",
+                parcels.len()
+            ));
+        }
+    }
+    if let Some(spts) = sightline_points {
+        if spts.len() > MAX_SIGHTLINE_POINTS {
+            return Err(format!(
+                "Too many sightline_points: {} (maximum {MAX_SIGHTLINE_POINTS})",
+                spts.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/selection/evaluate`
 pub async fn selection_evaluate_handler(
     State(state): State<AppState>,
     Json(req): Json<SelectionEvaluateRequest>,
 ) -> Response {
+    if let Err(msg) = validate_selection_inputs(
+        &req.subsets,
+        req.los_parcels.as_deref(),
+        req.sightline_points.as_deref(),
+    ) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+            .into_response();
+    }
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
     let state_clone = state.clone();
 
@@ -272,6 +323,10 @@ pub async fn selection_mask_volume_handler(
     State(state): State<AppState>,
     Json(req): Json<SelectionMaskVolumeRequest>,
 ) -> Response {
+    if let Err(msg) = validate_selection_inputs(&req.subsets, None, None) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+            .into_response();
+    }
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
     let state_clone = state.clone();
 
@@ -333,6 +388,12 @@ pub async fn selection_export_handler(
     State(state): State<AppState>,
     Json(req): Json<SelectionExportRequest>,
 ) -> Response {
+    if let Err(msg) =
+        validate_selection_inputs(&req.subsets, req.los_parcels.as_deref(), None)
+    {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
+            .into_response();
+    }
     let loaded = state.loaded.read().ok().and_then(|g| g.clone());
     let state_clone = state.clone();
     let fmt = req.format.trim().to_ascii_lowercase();
@@ -581,6 +642,111 @@ mod tests {
         let j4: serde_json::Value =
             serde_json::from_slice(&resp4.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(j4["rows_exported"].as_u64().unwrap(), 12);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_api_selection_rejects_unbounded_subsets_and_parcels() {
+        let tmp = std::env::temp_dir().join("cgs-w57-selection-bounds-test");
+        let state = AppState::new("nonexistent-ui-dir", tmp.clone());
+        let app = build_router(state);
+
+        let make_subset = |idx: usize| {
+            serde_json::json!({
+                "id": format!("s{idx}"),
+                "name": format!("Subset {idx}"),
+                "predicates": [],
+                "combine_op": "union",
+                "enabled": true
+            })
+        };
+
+        // 1. > 32 subsets rejected across evaluate, mask-volume, and export
+        let too_many_subsets: Vec<serde_json::Value> = (0..33).map(make_subset).collect();
+        for uri in [
+            "/api/selection/evaluate",
+            "/api/selection/mask-volume",
+            "/api/selection/export",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "subsets": too_many_subsets }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{uri} must reject > 32 subsets"
+            );
+        }
+
+        // 2. > 32 predicates per subset rejected
+        let too_many_preds: Vec<serde_json::Value> = (0..33)
+            .map(|_| {
+                serde_json::json!({
+                    "kind": "range1d",
+                    "field": "log10_t",
+                    "min": 4.0,
+                    "max": 6.0
+                })
+            })
+            .collect();
+        let resp_pred = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/selection/evaluate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "subsets": [{
+                                "id": "s0",
+                                "name": "Too many preds",
+                                "predicates": too_many_preds,
+                                "combine_op": "union",
+                                "enabled": true
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_pred.status(), StatusCode::BAD_REQUEST);
+
+        // 3. > 16384 sightline_points rejected
+        let too_many_spts: Vec<serde_json::Value> =
+            (0..16_385).map(|_| serde_json::json!({ "log_t": 5.0 })).collect();
+        let resp_spts = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/selection/evaluate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "subsets": [],
+                            "sightline_points": too_many_spts
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spts.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

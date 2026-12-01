@@ -3584,10 +3584,12 @@ export class IonZoomModal {
       { passive: false },
     );
 
-    this.ro = new ResizeObserver(() => {
-      if (this.openState) this.resizeCanvas();
-    });
-    this.ro.observe(this.canvasWrap);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => {
+        if (this.openState) this.resizeCanvas();
+      });
+      this.ro.observe(this.canvasWrap);
+    }
   }
 
   private canStepIon(): boolean {

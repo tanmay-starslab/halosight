@@ -933,6 +933,38 @@ impl SweepScratch {
     }
 }
 
+/// Enforce finite density and internal-energy floors on a conserved MHD state.
+#[inline]
+fn enforce_cons_floors(u: &mut Cons, gamma: f64) {
+    if !u.rho.is_finite() || u.rho < RHO_FLOOR {
+        u.rho = RHO_FLOOR;
+    }
+    if !u.mx.is_finite() {
+        u.mx = 0.0;
+    }
+    if !u.my.is_finite() {
+        u.my = 0.0;
+    }
+    if !u.mz.is_finite() {
+        u.mz = 0.0;
+    }
+    if !u.bx.is_finite() {
+        u.bx = 0.0;
+    }
+    if !u.by.is_finite() {
+        u.by = 0.0;
+    }
+    if !u.bz.is_finite() {
+        u.bz = 0.0;
+    }
+    let ke = 0.5 * (u.mx * u.mx + u.my * u.my + u.mz * u.mz) / u.rho;
+    let me = 0.5 * (u.bx * u.bx + u.by * u.by + u.bz * u.bz);
+    let e_min = P_FLOOR / (gamma - 1.0) + ke + me;
+    if !u.e.is_finite() || u.e < e_min {
+        u.e = e_min;
+    }
+}
+
 /// Perform a 1D conservative finite-volume sweep on a slice of `n` cells with
 /// either periodic or zero-gradient outflow boundaries, writing updated cells
 /// into `scratch.next[..n]` and returning `(left_boundary_flux, right_boundary_flux)`.
@@ -1001,29 +1033,11 @@ fn sweep_1d_into(
     for i in 0..n {
         let df = fluxes[i + 1].sub(fluxes[i]);
         let mut u_new = cells[i].add_scaled(df, -dtdx);
-        if !u_new.rho.is_finite() || u_new.rho < RHO_FLOOR {
-            u_new.rho = RHO_FLOOR;
-        }
+        enforce_cons_floors(&mut u_new, gamma);
         next[i] = u_new;
     }
 
     (fluxes[0], fluxes[n])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sweep_1d_in_place(
-    cells: &mut [Cons],
-    scratch: &mut SweepScratch,
-    dx: f64,
-    dt: f64,
-    gamma: f64,
-    solver: RiemannSolverKind,
-    limiter: SlopeLimiterKind,
-    periodic: bool,
-) -> (Cons, Cons) {
-    let bdy = sweep_1d_into(cells, scratch, dx, dt, gamma, solver, limiter, periodic);
-    cells.copy_from_slice(&scratch.next[..cells.len()]);
-    bdy
 }
 
 /// Run a 1D shock-tube simulation (Sod or Brio-Wu) with RK2 time integration.
@@ -1247,8 +1261,115 @@ fn simulate_1d(cfg: &AthenaRunRequest) -> (Vec<Profile1DSample>, ConservationDia
     (profile, diag)
 }
 
+/// Dedner et al. (2002) hyperbolic/parabolic GLM divergence-cleaning operator on a
+/// periodic 2D grid. Transports `div(B)` errors at speed `ch` via the exact linear
+/// Riemann fluxes for `(Bx, By, psi)` and applies exponential parabolic damping to `psi`.
+#[allow(clippy::too_many_arguments)]
+fn glm_clean_div_b_2d(
+    grid: &mut [Cons],
+    psi: &mut [f64],
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    dt: f64,
+    ch: f64,
+    gamma: f64,
+) {
+    if !(ch.is_finite() && ch > 1.0e-12 && dt > 0.0) {
+        return;
+    }
+    let has_field = grid
+        .iter()
+        .any(|u| u.bx.abs() > 1.0e-15 || u.by.abs() > 1.0e-15)
+        || psi.iter().any(|&p| p.abs() > 1.0e-15);
+    if !has_field {
+        return;
+    }
+
+    let n = nx * ny;
+    let mut f_bx = vec![0.0_f64; n];
+    let mut f_psi_x = vec![0.0_f64; n];
+    let mut f_by = vec![0.0_f64; n];
+    let mut f_psi_y = vec![0.0_f64; n];
+
+    let inv_ch = 1.0 / ch;
+    let ch2 = ch * ch;
+
+    for j in 0..ny {
+        let jp = (j + 1) % ny;
+        for i in 0..nx {
+            let ip = (i + 1) % nx;
+            let idx = j * nx + i;
+            let idx_r = j * nx + ip;
+            let idx_t = jp * nx + i;
+
+            // X-interface (i + 1/2, j)
+            let bx_l = grid[idx].bx;
+            let bx_r = grid[idx_r].bx;
+            let psi_l = psi[idx];
+            let psi_r = psi[idx_r];
+            let psi_mx = 0.5 * (psi_l + psi_r) - 0.5 * ch * (bx_r - bx_l);
+            let bx_m = 0.5 * (bx_l + bx_r) - 0.5 * inv_ch * (psi_r - psi_l);
+            f_bx[idx] = psi_mx;
+            f_psi_x[idx] = ch2 * bx_m;
+
+            // Y-interface (i, j + 1/2)
+            let by_b = grid[idx].by;
+            let by_t = grid[idx_t].by;
+            let psi_b = psi[idx];
+            let psi_t = psi[idx_t];
+            let psi_my = 0.5 * (psi_b + psi_t) - 0.5 * ch * (by_t - by_b);
+            let by_m = 0.5 * (by_b + by_t) - 0.5 * inv_ch * (psi_t - psi_b);
+            f_by[idx] = psi_my;
+            f_psi_y[idx] = ch2 * by_m;
+        }
+    }
+
+    let dtdx = dt / dx;
+    let dtdy = dt / dy;
+    // Dedner parabolic damping factor: exp(-alpha_p * ch * dt / min(dx, dy))
+    let damp = (-0.2 * ch * dt / dx.min(dy)).exp();
+
+    for j in 0..ny {
+        let jm = (j + ny - 1) % ny;
+        for i in 0..nx {
+            let im = (i + nx - 1) % nx;
+            let idx = j * nx + i;
+            let idx_l = j * nx + im;
+            let idx_b = jm * nx + i;
+
+            let me_old = 0.5
+                * (grid[idx].bx * grid[idx].bx
+                    + grid[idx].by * grid[idx].by
+                    + grid[idx].bz * grid[idx].bz);
+            grid[idx].bx -= dtdx * (f_bx[idx] - f_bx[idx_l]);
+            grid[idx].by -= dtdy * (f_by[idx] - f_by[idx_b]);
+            let me_new = 0.5
+                * (grid[idx].bx * grid[idx].bx
+                    + grid[idx].by * grid[idx].by
+                    + grid[idx].bz * grid[idx].bz);
+            // Extended GLM (Dedner et al. 2002 Eq. 38): update total energy by the
+            // magnetic-energy change so divergence cleaning preserves thermal pressure
+            // instead of spuriously heating/cooling gas or tripping the energy floor.
+            grid[idx].e += me_new - me_old;
+
+            let psi_next = psi[idx]
+                - dtdx * (f_psi_x[idx] - f_psi_x[idx_l])
+                - dtdy * (f_psi_y[idx] - f_psi_y[idx_b]);
+            psi[idx] = if psi_next.is_finite() {
+                psi_next * damp
+            } else {
+                0.0
+            };
+            enforce_cons_floors(&mut grid[idx], gamma);
+        }
+    }
+}
+
 /// Run a 2D finite-volume simulation (Sedov-Taylor blast or Kelvin-Helmholtz)
-/// using Strang dimensional splitting (X-Y / Y-X alternation) with periodic boundaries.
+/// using Strang dimensional splitting (X-Y / Y-X alternation) with SSP-RK2 sweeps,
+/// Dedner GLM `div(B)` cleaning, and periodic boundaries.
 fn simulate_2d(
     cfg: &AthenaRunRequest,
 ) -> (Vec<Profile1DSample>, Grid2DSnapshot, ConservationDiagnostics) {
@@ -1348,6 +1469,7 @@ fn simulate_2d(
     };
 
     let (init_mass, init_px, init_energy) = sum_2d(&grid);
+    let mut psi = vec![0.0_f64; nx * ny];
     let mut t = 0.0;
     let mut steps = 0;
     let mut last_dt = 0.0;
@@ -1357,9 +1479,9 @@ fn simulate_2d(
 
     let sweep_x_all = |g: &mut [Cons], dt_step: f64| {
         g.par_chunks_mut(nx).for_each_init(
-            || SweepScratch::new(nx),
-            |scratch, row| {
-                sweep_1d_in_place(
+            || (SweepScratch::new(nx), vec![Cons::default(); nx]),
+            |(scratch, stage1), row| {
+                sweep_1d_into(
                     row,
                     scratch,
                     dx,
@@ -1369,6 +1491,20 @@ fn simulate_2d(
                     slope_limiter,
                     periodic,
                 );
+                stage1.copy_from_slice(&scratch.next[..nx]);
+                sweep_1d_into(
+                    stage1,
+                    scratch,
+                    dx,
+                    dt_step,
+                    gamma,
+                    riemann_solver,
+                    slope_limiter,
+                    periodic,
+                );
+                for (cell, &s2) in row.iter_mut().zip(scratch.next[..nx].iter()) {
+                    *cell = cell.average(s2);
+                }
             },
         );
     };
@@ -1376,12 +1512,12 @@ fn simulate_2d(
     let sweep_y_all = |g: &mut [Cons], trans: &mut [Cons], dt_step: f64| {
         let g_ref: &[Cons] = g;
         trans.par_chunks_mut(ny).enumerate().for_each_init(
-            || SweepScratch::new(ny),
-            |scratch, (i, col)| {
+            || (SweepScratch::new(ny), vec![Cons::default(); ny]),
+            |(scratch, stage1), (i, col)| {
                 for j in 0..ny {
                     col[j] = g_ref[j * nx + i].swap_xy();
                 }
-                sweep_1d_in_place(
+                sweep_1d_into(
                     col,
                     scratch,
                     dy,
@@ -1391,6 +1527,20 @@ fn simulate_2d(
                     slope_limiter,
                     periodic,
                 );
+                stage1.copy_from_slice(&scratch.next[..ny]);
+                sweep_1d_into(
+                    stage1,
+                    scratch,
+                    dy,
+                    dt_step,
+                    gamma,
+                    riemann_solver,
+                    slope_limiter,
+                    periodic,
+                );
+                for (cell, &s2) in col.iter_mut().zip(scratch.next[..ny].iter()) {
+                    *cell = cell.average(s2);
+                }
             },
         );
         let trans_ref: &[Cons] = trans;
@@ -1420,7 +1570,7 @@ fn simulate_2d(
             break;
         }
 
-        // Strang-alternating dimensional split keeps exact conservation in periodic 2D
+        // Strang-alternating dimensional split with SSP-RK2 directional sweeps
         if steps % 2 == 0 {
             sweep_x_all(&mut grid, dt);
             sweep_y_all(&mut grid, &mut transposed, dt);
@@ -1428,6 +1578,10 @@ fn simulate_2d(
             sweep_y_all(&mut grid, &mut transposed, dt);
             sweep_x_all(&mut grid, dt);
         }
+
+        // Dedner GLM hyperbolic/parabolic div(B) cleaning with CFL-safe wave speed ch
+        let ch = cfg.cfl / (dt * (1.0 / dx + 1.0 / dy));
+        glm_clean_div_b_2d(&mut grid, &mut psi, nx, ny, dx, dy, dt, ch, gamma);
 
         t += dt;
         last_dt = dt;
@@ -2148,9 +2302,7 @@ mod tests {
             for i in 0..n {
                 let df = fluxes[i + 1].sub(fluxes[i]);
                 let mut u_new = cells[i].add_scaled(df, -dtdx);
-                if !u_new.rho.is_finite() || u_new.rho < RHO_FLOOR {
-                    u_new.rho = RHO_FLOOR;
-                }
+                enforce_cons_floors(&mut u_new, gamma);
                 next.push(u_new);
             }
             (next, fluxes[0], fluxes[n])
@@ -2209,5 +2361,163 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn enforce_cons_floors_clamps_negative_and_nonfinite_energy() {
+        let gamma = 5.0 / 3.0;
+        let mut u_neg = Cons {
+            rho: 1.0,
+            mx: 2.0,
+            my: -1.0,
+            mz: 0.0,
+            e: -5.0,
+            bx: 0.5,
+            by: -0.5,
+            bz: 0.0,
+        };
+        enforce_cons_floors(&mut u_neg, gamma);
+        let ke = 0.5 * (4.0 + 1.0) / 1.0;
+        let me = 0.5 * (0.25 + 0.25);
+        let expected_e = P_FLOOR / (gamma - 1.0) + ke + me;
+        assert!(u_neg.e.is_finite());
+        assert!((u_neg.e - expected_e).abs() < 1e-14);
+
+        let mut u_nan = Cons {
+            rho: f64::NAN,
+            mx: f64::INFINITY,
+            my: 0.0,
+            mz: 0.0,
+            e: f64::NAN,
+            bx: f64::NEG_INFINITY,
+            by: 0.0,
+            bz: 0.0,
+        };
+        enforce_cons_floors(&mut u_nan, gamma);
+        assert_eq!(u_nan.rho, RHO_FLOOR);
+        assert!(u_nan.e.is_finite() && u_nan.e >= P_FLOOR / (gamma - 1.0));
+    }
+
+    #[test]
+    fn mhd_2d_rk2_and_glm_div_b_control_preserve_stability_and_conservation() {
+        // 1. Direct GLM test: localized div(B) perturbation on a periodic 2D grid must decay
+        let nx = 16;
+        let ny = 16;
+        let dx = 1.0 / nx as f64;
+        let dy = 1.0 / ny as f64;
+        let gamma = 5.0 / 3.0;
+        let mut grid = vec![
+            Prim {
+                rho: 1.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+                p: 1.0,
+                bx: 0.0,
+                by: 0.0,
+                bz: 0.0,
+            }
+            .to_cons(gamma);
+            nx * ny
+        ];
+        // Inject a localized Bx bump with nonzero div(B) at consistent thermal pressure p = 1.0
+        grid[8 * nx + 8].bx = 0.5;
+        grid[8 * nx + 8].e += 0.5 * 0.5 * 0.5;
+        let mut psi = vec![0.0_f64; nx * ny];
+        let measure_max_div_b = |g: &[Cons]| -> f64 {
+            let mut m = 0.0_f64;
+            for j in 0..ny {
+                let jp = (j + 1) % ny;
+                let jm = (j + ny - 1) % ny;
+                for i in 0..nx {
+                    let ip = (i + 1) % nx;
+                    let im = (i + nx - 1) % nx;
+                    let d = ((g[j * nx + ip].bx - g[j * nx + im].bx) / (2.0 * dx)
+                        + (g[jp * nx + i].by - g[jm * nx + i].by) / (2.0 * dy))
+                        .abs();
+                    m = m.max(d);
+                }
+            }
+            m
+        };
+        let div_b_init = measure_max_div_b(&grid);
+        let ch = 2.0;
+        let dt = 0.4 / (ch * (1.0 / dx + 1.0 / dy));
+        for _ in 0..40 {
+            glm_clean_div_b_2d(&mut grid, &mut psi, nx, ny, dx, dy, dt, ch, gamma);
+        }
+        let div_b_final = measure_max_div_b(&grid);
+        assert!(
+            div_b_final < 0.25 * div_b_init,
+            "GLM cleaning should strongly damp div(B): init={div_b_init}, final={div_b_final}"
+        );
+        // Extended GLM energy update must preserve thermal pressure in every cell
+        for (idx, &u) in grid.iter().enumerate() {
+            let p = Prim::from_cons(u, gamma).p;
+            assert!(
+                (p - 1.0).abs() < 1e-12,
+                "GLM cleaning corrupted thermal pressure at cell {idx}: p={p}"
+            );
+        }
+
+        // 1b. Low-beta plasma (p = 1e-3, B = 1.0): cleaning must not drive thermal pressure
+        //     negative or trip the internal-energy floor.
+        let mut low_beta = vec![
+            Prim {
+                rho: 1.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+                p: 1.0e-3,
+                bx: 1.0,
+                by: 0.0,
+                bz: 0.0,
+            }
+            .to_cons(gamma);
+            nx * ny
+        ];
+        low_beta[8 * nx + 8] = Prim {
+            rho: 1.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            p: 1.0e-3,
+            bx: 1.5,
+            by: 0.0,
+            bz: 0.0,
+        }
+        .to_cons(gamma);
+        let mut psi_lb = vec![0.0_f64; nx * ny];
+        for _ in 0..20 {
+            glm_clean_div_b_2d(&mut low_beta, &mut psi_lb, nx, ny, dx, dy, dt, ch, gamma);
+        }
+        for (idx, &u) in low_beta.iter().enumerate() {
+            let p = Prim::from_cons(u, gamma).p;
+            assert!(
+                (p - 1.0e-3).abs() < 1e-12,
+                "low-beta GLM cleaning corrupted thermal pressure at cell {idx}: p={p}"
+            );
+        }
+
+        // 2. Magnetized 2D Kelvin-Helmholtz at max CFL (0.45) with MC limiter must stay
+        //    stable, finite, and mass-conservative under SSP-RK2 + Extended GLM.
+        let mut req = AthenaRunRequest::from_preset(AthenaProblemPreset::KelvinHelmholtz);
+        req.nx = 32;
+        req.ny = 32;
+        req.b0 = 0.2;
+        req.cfl = 0.45;
+        req.t_end = 0.3;
+        req.slope_limiter = SlopeLimiterKind::Mc;
+        let resp = run_athena_studio(&req).expect("magnetized 2D KH should succeed");
+        assert!(resp.diagnostics.mass_rel_error < 1e-10);
+        // Extended GLM dissipates the unphysical divergent magnetic energy (small non-conservative
+        // source -B . grad(psi)), keeping total energy drift tightly bounded while preserving thermal p.
+        assert!(
+            resp.diagnostics.energy_rel_error < 1e-3,
+            "magnetized 2D KH energy drift too large: {}",
+            resp.diagnostics.energy_rel_error
+        );
+        assert!(resp.diagnostics.min_density > 0.0 && resp.diagnostics.peak_density.is_finite());
+        assert!(resp.diagnostics.max_div_b.is_finite());
     }
 }

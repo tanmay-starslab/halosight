@@ -969,7 +969,8 @@ pub fn compute_staeckel_actions(
     let sinh_u = sinh2_u.sqrt();
     let u0 = sinh_u.asinh();
 
-    let cos2_v = ((r2_z2_d2 - disc) / (2.0 * d2)).clamp(0.0, 1.0 - 1.0e-12);
+    // Cancellation-free identity: z = Delta cosh(u) cos(v) => cos^2(v) = z^2 / (Delta^2 cosh^2(u))
+    let cos2_v = (z * z / (d2 * cosh2_u)).clamp(0.0, 1.0 - 1.0e-12);
     let sin2_v = (1.0 - cos2_v).max(1.0e-12);
     let sin_v = sin2_v.sqrt();
     let cos_v = if z >= 0.0 {
@@ -2438,5 +2439,33 @@ mod tests {
             assert_eq!(a.vx_kms.to_bits(), b.vx_kms.to_bits());
             assert_eq!(a.arm, b.arm);
         }
+    }
+
+    #[test]
+    fn staeckel_actions_thin_disk_near_midplane_no_cancellation() {
+        let pot = PotentialConfig::default();
+        // Thin-disk star crossing very close to midplane (|z| << R) where r2_z2_d2 - disc
+        // previously suffered catastrophic cancellation.
+        let init_1 = InitialPhaseSpace {
+            x_kpc: 8.2,
+            y_kpc: 0.0,
+            z_kpc: 1.0e-7,
+            vx_kms: 10.0,
+            vy_kms: 220.0,
+            vz_kms: 15.0,
+        };
+        let init_2 = InitialPhaseSpace {
+            z_kpc: 1.0e-4,
+            ..init_1
+        };
+        let (jr_1, _lz_1, jz_1, _) = compute_staeckel_actions(&pot, &init_1);
+        let (jr_2, _lz_2, jz_2, _) = compute_staeckel_actions(&pot, &init_2);
+        assert!(jr_1.is_finite() && jz_1.is_finite() && jz_1 > 0.0);
+        assert!(jr_2.is_finite() && jz_2.is_finite() && jz_2 > 0.0);
+        let rel_diff = (jz_1 - jz_2).abs() / jz_2.max(1.0e-12);
+        assert!(
+            rel_diff < 1.0e-3,
+            "J_z should vary smoothly near z -> 0: jz(1e-7)={jz_1}, jz(1e-4)={jz_2}"
+        );
     }
 }

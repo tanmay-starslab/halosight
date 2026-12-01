@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
@@ -1156,14 +1157,7 @@ export class ArepoSublinkToolkitModal {
   private downloadTextFile(filename: string, content: string | undefined): void {
     if (!content) return;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
     this.opts.onNotify?.(`Exported ${filename}`, 'Ready for external AREPO / SubLink run');
   }
 

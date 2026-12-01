@@ -694,21 +694,34 @@ fn cartesian_to_kepler(r: Vec3, v: Vec3, mu: f64) -> OrbitalElements {
 /// Stumpff functions `c2(z)` and `c3(z)` for the universal-variable Kepler solver.
 #[inline]
 fn stumpff_c2_c3(z: f64) -> (f64, f64) {
-    if z > 1.0e-6 {
+    if z >= 0.1 {
         let s = z.sqrt();
-        let c2 = (1.0 - s.cos()) / z;
+        let half_sin = (0.5 * s).sin();
+        let c2 = 2.0 * half_sin * half_sin / z;
         let c3 = (s - s.sin()) / (z * s);
         (c2, c3)
-    } else if z < -1.0e-6 {
+    } else if z <= -0.1 {
         let s = (-z).sqrt().min(700.0);
         let neg_z = s * s;
-        let c2 = (s.cosh() - 1.0) / neg_z;
+        let half_sinh = (0.5 * s).sinh();
+        let c2 = 2.0 * half_sinh * half_sinh / neg_z;
         let c3 = (s.sinh() - s) / (neg_z * s);
         (c2, c3)
     } else {
-        // Taylor series around z = 0
-        let c2 = 0.5 - z / 24.0 + (z * z) / 720.0;
-        let c3 = 1.0 / 6.0 - z / 120.0 + (z * z) / 5040.0;
+        // 7-term Horner Taylor series around z = 0 (< 1e-16 relative error for |z| < 0.1)
+        let c2 = 1.0 / 2.0
+            + z * (-1.0 / 24.0
+                + z * (1.0 / 720.0
+                    + z * (-1.0 / 40_320.0
+                        + z * (1.0 / 3_628_800.0
+                            + z * (-1.0 / 479_001_600.0 + z * (1.0 / 87_178_291_200.0))))));
+        let c3 = 1.0 / 6.0
+            + z * (-1.0 / 120.0
+                + z * (1.0 / 5_040.0
+                    + z * (-1.0 / 362_880.0
+                        + z * (1.0 / 39_916_800.0
+                            + z * (-1.0 / 6_227_020_800.0
+                                + z * (1.0 / 1_307_674_368_000.0))))));
         (c2, c3)
     }
 }
@@ -2450,5 +2463,55 @@ mod tests {
             y_rel,
             ym_rel
         );
+    }
+
+    #[test]
+    fn test_stumpff_c2_c3_no_cancellation_near_zero_and_boundary() {
+        // High-order series reference for |z| <= 0.1
+        let ref_series = |z: f64| -> (f64, f64) {
+            let mut c2 = 0.0;
+            let mut c3 = 0.0;
+            let mut term2 = 0.5;
+            let mut term3 = 1.0 / 6.0;
+            for k in 0..12 {
+                c2 += term2;
+                c3 += term3;
+                let n2 = (2 * k + 3) as f64;
+                let n3 = (2 * k + 4) as f64;
+                term2 *= -z / (n2 * n3);
+                term3 *= -z / (n3 * (n3 + 1.0));
+            }
+            (c2, c3)
+        };
+
+        for &z in &[
+            -0.0999, -1.0e-2, -1.0e-4, -2.0e-6, -1.0e-6, -1.0e-9, 0.0, 1.0e-9, 1.0e-6, 2.0e-6,
+            1.0e-4, 1.0e-2, 0.0999,
+        ] {
+            let (c2, c3) = stumpff_c2_c3(z);
+            let (r2, r3) = ref_series(z);
+            assert!(
+                (c2 - r2).abs() <= 1.0e-15 * r2.abs(),
+                "c2({z:e}) = {c2:.16e}, expected {r2:.16e}"
+            );
+            assert!(
+                (c3 - r3).abs() <= 1.0e-15 * r3.abs(),
+                "c3({z:e}) = {c3:.16e}, expected {r3:.16e}"
+            );
+        }
+
+        // Continuity across z = ±0.1 switchover
+        for &z_b in &[0.1_f64, -0.1_f64] {
+            let (c2_b, c3_b) = stumpff_c2_c3(z_b);
+            let (r2, r3) = ref_series(z_b);
+            assert!(
+                (c2_b - r2).abs() <= 1.0e-14 * r2.abs(),
+                "c2 boundary jump at z={z_b}: got {c2_b:.16e}, ref {r2:.16e}"
+            );
+            assert!(
+                (c3_b - r3).abs() <= 1.0e-14 * r3.abs(),
+                "c3 boundary jump at z={z_b}: got {c3_b:.16e}, ref {r3:.16e}"
+            );
+        }
     }
 }

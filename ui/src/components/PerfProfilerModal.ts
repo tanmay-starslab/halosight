@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
@@ -1899,7 +1900,7 @@ export class PerfProfilerModal {
     const blob = new Blob([JSON.stringify(this.benchmark, null, 2)], {
       type: 'application/json',
     });
-    this.downloadBlob(blob, `cgs_benchmark_${this.benchmark.n_cells}.json`);
+    this.downloadBlob(blob, `halosight_benchmark_${this.benchmark.n_cells}.json`);
     this.options.onNotify?.('Exported Benchmark JSON', `${this.benchmark.n_cells} cells`);
   }
 
@@ -1919,31 +1920,26 @@ export class PerfProfilerModal {
     const rows = this.benchmark.stages.map((s) =>
       [
         s.id,
-        `"${s.name.replace(/"/g, '""')}"`,
-        `"${s.category.replace(/"/g, '""')}"`,
+        s.name,
+        s.category,
         s.accelerated_ms,
         s.baseline_ms,
         s.speedup_x,
         s.throughput_value,
         s.throughput_unit,
-        `"${s.detail.replace(/"/g, '""')}"`,
-      ].join(','),
+        s.detail,
+      ]
+        .map((cell) => escapeCsvCell(cell))
+        .join(','),
     );
     const csv = [header, ...rows].join('\n') + '\n';
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    this.downloadBlob(blob, `cgs_benchmark_${this.benchmark.n_cells}.csv`);
+    this.downloadBlob(blob, `halosight_benchmark_${this.benchmark.n_cells}.csv`);
     this.options.onNotify?.('Exported Benchmark CSV', `${this.benchmark.stages.length} stages`);
   }
 
   private downloadBlob(blob: Blob, filename: string): void {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
   }
 
   private async fetchHdf5Plan(): Promise<void> {

@@ -871,7 +871,7 @@ export class MultiMessengerModal {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_${mapKind}.fits`;
+      a.download = `halosight_${mapKind}.fits`;
       document.body.appendChild(a);
       a.click();
       a.remove();

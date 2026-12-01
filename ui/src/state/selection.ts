@@ -806,7 +806,7 @@ class SelectionStore {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = format === 'json' ? 'cgs-linked-subset.json' : 'cgs-linked-subset.csv';
+      a.download = format === 'json' ? 'halosight-linked-subset.json' : 'halosight-linked-subset.csv';
       document.body.appendChild(a);
       a.click();
       a.remove();

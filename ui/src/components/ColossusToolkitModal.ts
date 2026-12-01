@@ -1,5 +1,7 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { buildToolkitUrl } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -464,6 +466,7 @@ export class ColossusToolkitModal {
   private isOpen = false;
   private previouslyFocused: HTMLElement | null = null;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
 
   constructor(opts: ColossusToolkitModalOptions = {}) {
     this.opts = opts;
@@ -478,6 +481,14 @@ export class ColossusToolkitModal {
       this.mount();
     }
     if (!this.backdrop) return;
+    if (!this.resizeObserver) {
+      this.resizeObserver = observeElementResize(
+        this.backdrop.querySelector('.colossus-tk-main') ?? this.backdrop,
+        () => {
+          if (this.isOpen && this.lastResult) this.renderPlots();
+        },
+      );
+    }
 
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -527,6 +538,8 @@ export class ColossusToolkitModal {
 
   public destroy(): void {
     this.close();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (this.keyHandler) {
       window.removeEventListener('keydown', this.keyHandler);
       this.keyHandler = null;
@@ -828,14 +841,7 @@ export class ColossusToolkitModal {
   private downloadPythonScript(): void {
     if (!this.lastResult?.run_colossus_py) return;
     const blob = new Blob([this.lastResult.run_colossus_py], { type: 'text/x-python;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'run_colossus.py';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, 'run_colossus.py');
     this.opts.onNotify?.('Exported run_colossus.py', 'Synced with current cosmology and halo parameters');
   }
 
@@ -1073,11 +1079,9 @@ export class ColossusToolkitModal {
       vLines?: Array<{ x: number; label: string; color: string }>;
     },
   ): void {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
+    const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!setup) return;
+    const { ctx, w, h } = setup;
     const pad = { left: 56, right: 16, top: 24, bottom: 36 };
     const pw = w - pad.left - pad.right;
     const ph = h - pad.top - pad.bottom;

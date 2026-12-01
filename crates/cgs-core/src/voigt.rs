@@ -191,6 +191,21 @@ pub fn voigt_profile_scalar(x: f64, a: f64) -> f64 {
 #[inline(always)]
 fn voigt_gh8_batch4(u: [f64; 4], a: f64) -> [f64; 4] {
     let a2 = a * a;
+    let r2_0 = u[0] * u[0] + a2;
+    let r2_1 = u[1] * u[1] + a2;
+    let r2_2 = u[2] * u[2] + a2;
+    let r2_3 = u[3] * u[3] + a2;
+    // Guard against intermediate squaring overflow (|z| >= 1e75 -> d_k^2 > f64::MAX,
+    // |z| >= 1.34e154 -> r2 = Inf), delegating to the rescaled asymptotic scalar path.
+    if r2_0 > 1.0e150 || r2_1 > 1.0e150 || r2_2 > 1.0e150 || r2_3 > 1.0e150 {
+        return [
+            faddeeva_voigt_h(a, u[0]),
+            faddeeva_voigt_h(a, u[1]),
+            faddeeva_voigt_h(a, u[2]),
+            faddeeva_voigt_h(a, u[3]),
+        ];
+    }
+
     let four_a2 = 4.0 * a2;
     let mut out = [0.0_f64; 4];
     for k in 0..4 {
@@ -3249,5 +3264,36 @@ mod tests {
             !eval.eval_cell_into(&cell, &mut out_tau),
             "CellTauEvaluator must return false for cell completely left of v_min_kms"
         );
+    }
+
+    #[test]
+    fn test_voigt_batch4_large_z_overflow_guard_matches_scalar() {
+        let xs = [1.0e76_f64, 1.0e80, 1.0e155, 1.0e200];
+        let a = 1.0;
+        let batch = voigt_profile_batch4(xs, a);
+        for (k, &x) in xs.iter().enumerate() {
+            let expected = faddeeva_voigt_h(a, x);
+            assert!(
+                batch[k].is_finite(),
+                "lane {k} (x={x:e}) must be finite, got {}",
+                batch[k]
+            );
+            assert_eq!(
+                batch[k], expected,
+                "lane {k} (x={x:e}) diverged from scalar: batch={} vs scalar={}",
+                batch[k], expected
+            );
+        }
+        // For x = 1e76, a = 1.0, H(x, a) ~ INV_SQRT_PI * 1e-152 > 0 (must not underflow to 0.0)
+        assert!(batch[0] > 0.0 && batch[1] > 0.0);
+
+        // Also test huge damping parameter a = 1e160
+        let xs_large_a = [0.0, 10.0, 1.0e80, 1.0e160];
+        let batch_a = voigt_profile_batch4(xs_large_a, 1.0e160);
+        for (k, &x) in xs_large_a.iter().enumerate() {
+            let expected = faddeeva_voigt_h(1.0e160, x);
+            assert!(batch_a[k].is_finite() && batch_a[k] > 0.0);
+            assert_eq!(batch_a[k], expected);
+        }
     }
 }

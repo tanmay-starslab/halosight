@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { escapeCsvCell } from '../lib/exportUtils';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -201,20 +202,11 @@ function fmtCell(val: unknown): string {
   return String(val);
 }
 
-function tableToCsv(table: TapTableResult): string {
+export function tableToCsv(table: TapTableResult): string {
   const cols = table.columns.map((c) => c.name);
-  const lines = [cols.join(',')];
+  const lines = [cols.map((c) => escapeCsvCell(c)).join(',')];
   for (const row of table.rows) {
-    lines.push(
-      cols
-        .map((c) => {
-          const v = row[c];
-          if (v === null || v === undefined) return '';
-          const s = String(v);
-          return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-        })
-        .join(','),
-    );
+    lines.push(cols.map((c) => escapeCsvCell(row[c] as string | number | boolean | null | undefined)).join(','));
   }
   return `${lines.join('\n')}\n`;
 }

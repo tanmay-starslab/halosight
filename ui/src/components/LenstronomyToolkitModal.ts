@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
+import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -1060,31 +1061,32 @@ export class LenstronomyToolkitModal {
     }
     const ctx = this.canvas.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
-    ctx.scale(dpr, dpr);
+    try {
+      const isLight = store.get().theme === 'light';
+      const bg = isLight ? '#fcfcf9' : '#0b0d13';
+      const text = isLight ? '#111318' : '#f1f5f9';
+      const muted = isLight ? '#4b5563' : '#94a3b8';
+      const border = isLight ? 'rgba(17,19,24,0.22)' : 'rgba(255,255,255,0.18)';
 
-    const isLight = store.get().theme === 'light';
-    const bg = isLight ? '#fcfcf9' : '#0b0d13';
-    const text = isLight ? '#111318' : '#f1f5f9';
-    const muted = isLight ? '#4b5563' : '#94a3b8';
-    const border = isLight ? 'rgba(17,19,24,0.22)' : 'rgba(255,255,255,0.18)';
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, cssW, cssH);
 
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, cssW, cssH);
-
-    if (this.activeTab === 'image') {
-      this.drawLensedImagePanel(ctx, 0, 0, cssW, cssH, text, muted, border);
-    } else if (this.activeTab === 'maps') {
-      const half = Math.floor(cssW / 2);
-      this.drawHeatmapPanel(ctx, 0, 0, half, cssH, this.data.convergence_map, 'Convergence kappa(x, y)', 'viridis', text, border, true);
-      this.drawHeatmapPanel(ctx, half, 0, cssW - half, cssH, this.data.magnification_map, 'Signed Magnification mu(x, y)', 'diverging', text, border, true);
-    } else if (this.activeTab === 'cosmography') {
-      const half = Math.floor(cssW / 2);
-      this.drawHeatmapPanel(ctx, 0, 0, half, cssH, this.data.fermat_potential_map, 'Excess Fermat Potential tau(x, y)', 'inferno', text, border, false);
-      this.drawH0CurvePanel(ctx, half, 0, cssW - half, cssH, text, muted, border);
+      if (this.activeTab === 'image') {
+        this.drawLensedImagePanel(ctx, 0, 0, cssW, cssH, text, muted, border);
+      } else if (this.activeTab === 'maps') {
+        const half = Math.floor(cssW / 2);
+        this.drawHeatmapPanel(ctx, 0, 0, half, cssH, this.data.convergence_map, 'Convergence kappa(x, y)', 'viridis', text, border, true);
+        this.drawHeatmapPanel(ctx, half, 0, cssW - half, cssH, this.data.magnification_map, 'Signed Magnification mu(x, y)', 'diverging', text, border, true);
+      } else if (this.activeTab === 'cosmography') {
+        const half = Math.floor(cssW / 2);
+        this.drawHeatmapPanel(ctx, 0, 0, half, cssH, this.data.fermat_potential_map, 'Excess Fermat Potential tau(x, y)', 'inferno', text, border, false);
+        this.drawH0CurvePanel(ctx, half, 0, cssW - half, cssH, text, muted, border);
+      }
+    } finally {
+      ctx.restore();
     }
-
-    ctx.restore();
   }
 
   private drawRasterField(
@@ -1096,6 +1098,7 @@ export class LenstronomyToolkitModal {
     n: number,
     palette: 'inferno' | 'viridis' | 'diverging',
   ): void {
+    if (!isValidImageDataDimensions(n, n)) return;
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
