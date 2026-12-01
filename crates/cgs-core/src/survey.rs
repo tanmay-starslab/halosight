@@ -698,12 +698,22 @@ pub fn compute_cddf(
     if !delta_x_total.is_finite() || delta_x_total <= 0.0 {
         return Vec::new();
     }
-    let vals: Vec<f64> = log10_n_values
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .collect();
-    if vals.is_empty() {
+
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut finite_count = 0usize;
+    for &v in log10_n_values {
+        if v.is_finite() {
+            finite_count += 1;
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+    }
+    if finite_count == 0 {
         return Vec::new();
     }
 
@@ -713,81 +723,75 @@ pub fn compute_cddf(
         DEFAULT_CDDF_BIN_WIDTH_DEX
     };
 
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    for &v in &vals {
-        if v < min_v {
-            min_v = v;
-        }
-        if v > max_v {
-            max_v = v;
-        }
-    }
-
     let lo_edge = (min_v / w).floor() * w;
     let hi_edge = ((max_v / w).floor() + 1.0) * w;
     let n_bins = (((hi_edge - lo_edge) / w).round() as usize).clamp(1, 64);
     let actual_w = (hi_edge - lo_edge) / (n_bins as f64);
+    let inv_actual_w = 1.0 / actual_w;
+    let max_bin = (n_bins - 1) as isize;
 
     let mut counts = vec![0usize; n_bins];
-    for &v in &vals {
-        let bi = (((v - lo_edge) / actual_w).floor() as isize).clamp(0, (n_bins - 1) as isize)
-            as usize;
-        counts[bi] += 1;
+    for &v in log10_n_values {
+        if v.is_finite() {
+            let bi = (((v - lo_edge) * inv_actual_w).floor() as isize).clamp(0, max_bin) as usize;
+            counts[bi] += 1;
+        }
     }
 
-    (0..n_bins)
-        .map(|bi| {
-            let log_lo = lo_edge + (bi as f64) * actual_w;
-            let log_hi = log_lo + actual_w;
-            let log_mid = 0.5 * (log_lo + log_hi);
-            let delta_n_cm2 = 10.0_f64.powf(log_hi) - 10.0_f64.powf(log_lo);
-            let denom = delta_n_cm2 * delta_x_total;
-            let count = counts[bi];
-            let (lam_lo, lam_hi) = gehrels_poisson_ci68(count);
+    let mut bins = Vec::with_capacity(n_bins);
+    let mut pow_lo = 10.0_f64.powf(lo_edge);
+    for (bi, &count) in counts.iter().enumerate() {
+        let log_lo = lo_edge + (bi as f64) * actual_w;
+        let log_hi = log_lo + actual_w;
+        let log_mid = 0.5 * (log_lo + log_hi);
+        let pow_hi = 10.0_f64.powf(log_hi);
+        let delta_n_cm2 = pow_hi - pow_lo;
+        pow_lo = pow_hi;
+        let denom = delta_n_cm2 * delta_x_total;
+        let (lam_lo, lam_hi) = gehrels_poisson_ci68(count);
 
-            let f_nx = (count as f64) / denom;
-            let f_nx_lo = lam_lo / denom;
-            let f_nx_hi = lam_hi / denom;
+        let f_nx = (count as f64) / denom;
+        let f_nx_lo = lam_lo / denom;
+        let f_nx_hi = lam_hi / denom;
 
-            if count > 0 {
-                let log_f = f_nx.log10();
-                let err_lo = (log_f - f_nx_lo.max(1e-300).log10()).max(0.0);
-                let err_hi = (f_nx_hi.log10() - log_f).max(0.0);
-                CddfBin {
-                    log10_n_mid: log_mid,
-                    delta_log10_n: actual_w,
-                    delta_n_cm2,
-                    delta_x: delta_x_total,
-                    count,
-                    f_nx,
-                    f_nx_lo,
-                    f_nx_hi,
-                    log10_f_nx: Some(log_f),
-                    err_lo,
-                    err_hi,
-                    log10_f_nx_upper_limit: None,
-                    is_upper_limit: false,
-                }
-            } else {
-                CddfBin {
-                    log10_n_mid: log_mid,
-                    delta_log10_n: actual_w,
-                    delta_n_cm2,
-                    delta_x: delta_x_total,
-                    count: 0,
-                    f_nx: 0.0,
-                    f_nx_lo: 0.0,
-                    f_nx_hi,
-                    log10_f_nx: None,
-                    err_lo: 0.0,
-                    err_hi: 0.0,
-                    log10_f_nx_upper_limit: Some(f_nx_hi.log10()),
-                    is_upper_limit: true,
-                }
-            }
-        })
-        .collect()
+        if count > 0 {
+            let log_f = f_nx.log10();
+            let err_lo = (log_f - f_nx_lo.max(1e-300).log10()).max(0.0);
+            let err_hi = (f_nx_hi.log10() - log_f).max(0.0);
+            bins.push(CddfBin {
+                log10_n_mid: log_mid,
+                delta_log10_n: actual_w,
+                delta_n_cm2,
+                delta_x: delta_x_total,
+                count,
+                f_nx,
+                f_nx_lo,
+                f_nx_hi,
+                log10_f_nx: Some(log_f),
+                err_lo,
+                err_hi,
+                log10_f_nx_upper_limit: None,
+                is_upper_limit: false,
+            });
+        } else {
+            bins.push(CddfBin {
+                log10_n_mid: log_mid,
+                delta_log10_n: actual_w,
+                delta_n_cm2,
+                delta_x: delta_x_total,
+                count: 0,
+                f_nx: 0.0,
+                f_nx_lo: 0.0,
+                f_nx_hi,
+                log10_f_nx: None,
+                err_lo: 0.0,
+                err_hi: 0.0,
+                log10_f_nx_upper_limit: Some(f_nx_hi.log10()),
+                is_upper_limit: true,
+            });
+        }
+    }
+    bins
 }
 
 /// Format all per-ion CDDF tables from a survey result as RFC-4180 CSV.
@@ -851,39 +855,80 @@ pub fn compute_kinematic_alignments(
     if ion_names.len() < 2 || !max_delta_s_kpc.is_finite() || max_delta_s_kpc <= 0.0 {
         return Vec::new();
     }
-    let mut alignments = Vec::new();
-    for ia in 0..ion_names.len() {
-        for ib in (ia + 1)..ion_names.len() {
-            let name_a = &ion_names[ia];
-            let name_b = &ion_names[ib];
-            let mut abs_dvs: Vec<f64> = Vec::new();
-            let mut signed_dvs: Vec<f64> = Vec::new();
+    let n_ions = ion_names.len();
+    let n_rays = rays.len();
 
-            for ray in rays {
-                let a_list: Vec<&Absorber> =
-                    ray.absorbers.iter().filter(|x| x.ion == *name_a).collect();
-                if a_list.is_empty() {
+    // Single pass over all rays to bucket compact (s_mid, v_los_kms) entries per ion,
+    // eliminating O(N_ions^2 * N_rays) Vec allocations and string comparisons.
+    let mut per_ion_entries: Vec<Vec<(f64, f64)>> = (0..n_ions).map(|_| Vec::new()).collect();
+    let mut per_ion_offsets: Vec<Vec<usize>> = (0..n_ions)
+        .map(|_| {
+            let mut v = Vec::with_capacity(n_rays + 1);
+            v.push(0);
+            v
+        })
+        .collect();
+
+    for ray in rays {
+        for a in &ray.absorbers {
+            let s_mid = 0.5 * (a.s_start_kpc + a.s_end_kpc);
+            let v_los = a.v_los_kms;
+            for (ion_idx, name) in ion_names.iter().enumerate() {
+                if a.ion == *name {
+                    per_ion_entries[ion_idx].push((s_mid, v_los));
+                }
+            }
+        }
+        for ion_idx in 0..n_ions {
+            per_ion_offsets[ion_idx].push(per_ion_entries[ion_idx].len());
+        }
+    }
+
+    let mut alignments = Vec::new();
+    let mut abs_dvs: Vec<f64> = Vec::new();
+    let mut signed_dvs: Vec<f64> = Vec::new();
+
+    for ia in 0..n_ions {
+        if per_ion_entries[ia].is_empty() {
+            continue;
+        }
+        let entries_a = &per_ion_entries[ia];
+        let offsets_a = &per_ion_offsets[ia];
+        for ib in (ia + 1)..n_ions {
+            if per_ion_entries[ib].is_empty() {
+                continue;
+            }
+            let entries_b = &per_ion_entries[ib];
+            let offsets_b = &per_ion_offsets[ib];
+            abs_dvs.clear();
+            signed_dvs.clear();
+
+            for r in 0..n_rays {
+                let a_start = offsets_a[r];
+                let a_end = offsets_a[r + 1];
+                if a_start == a_end {
                     continue;
                 }
-                let b_list: Vec<&Absorber> =
-                    ray.absorbers.iter().filter(|x| x.ion == *name_b).collect();
-                if b_list.is_empty() {
+                let b_start = offsets_b[r];
+                let b_end = offsets_b[r + 1];
+                if b_start == b_end {
                     continue;
                 }
-                for a in &a_list {
-                    let s_a = 0.5 * (a.s_start_kpc + a.s_end_kpc);
-                    let mut best_b: Option<&Absorber> = None;
+                let a_slice = &entries_a[a_start..a_end];
+                let b_slice = &entries_b[b_start..b_end];
+
+                for &(s_a, v_a) in a_slice {
+                    let mut best_v_b: Option<f64> = None;
                     let mut best_ds = f64::INFINITY;
-                    for b in &b_list {
-                        let s_b = 0.5 * (b.s_start_kpc + b.s_end_kpc);
+                    for &(s_b, v_b) in b_slice {
                         let ds = (s_a - s_b).abs();
                         if ds <= max_delta_s_kpc && ds < best_ds {
                             best_ds = ds;
-                            best_b = Some(b);
+                            best_v_b = Some(v_b);
                         }
                     }
-                    if let Some(b) = best_b {
-                        let dv = a.v_los_kms - b.v_los_kms;
+                    if let Some(v_b) = best_v_b {
+                        let dv = v_a - v_b;
                         if dv.is_finite() {
                             signed_dvs.push(dv);
                             abs_dvs.push(dv.abs());
@@ -893,15 +938,15 @@ pub fn compute_kinematic_alignments(
             }
 
             if !abs_dvs.is_empty() {
-                abs_dvs.sort_by(|x, y| x.total_cmp(y));
-                signed_dvs.sort_by(|x, y| x.total_cmp(y));
+                abs_dvs.sort_unstable_by(f64::total_cmp);
+                signed_dvs.sort_unstable_by(f64::total_cmp);
                 let p25 = sorted_quantile(&abs_dvs, 0.25);
                 let med = sorted_quantile(&abs_dvs, 0.50);
                 let p75 = sorted_quantile(&abs_dvs, 0.75);
                 let med_signed = sorted_quantile(&signed_dvs, 0.50);
                 alignments.push(IonPairAlignment {
-                    ion_a: name_a.clone(),
-                    ion_b: name_b.clone(),
+                    ion_a: ion_names[ia].clone(),
+                    ion_b: ion_names[ib].clone(),
                     n_matched_pairs: abs_dvs.len(),
                     median_abs_dv_kms: med,
                     p25_abs_dv_kms: p25,
@@ -946,15 +991,21 @@ pub fn format_absorber_catalog_csv(catalog: &[AbsorberCatalogRow]) -> String {
 
 fn median_option(mut vals: Vec<f64>) -> Option<f64> {
     vals.retain(|v| v.is_finite());
-    if vals.is_empty() {
+    let n = vals.len();
+    if n == 0 {
         return None;
     }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let n = vals.len();
+    let mid = n / 2;
+    let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
     if n % 2 == 1 {
-        Some(vals[n / 2])
+        Some(hi)
     } else {
-        Some(0.5 * (vals[n / 2 - 1] + vals[n / 2]))
+        let lo = vals[..mid]
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
+            .unwrap_or(hi);
+        Some(0.5 * (lo + hi))
     }
 }
 
@@ -1417,30 +1468,47 @@ pub fn cast_survey_absorber_catalog(
         })
         .sum();
 
-    let ion_summaries: Vec<IonCatalogSummary> = target_ions
-        .iter()
-        .map(|&ion| {
-            let name = ion.spec().name;
-            let log_n_min = spice.log_n_min.unwrap_or_else(|| default_log_n_min(ion));
-            let mut all_log_n: Vec<f64> = Vec::new();
-            let mut n_covered_rays = 0usize;
-            let mut bin_covered = vec![0usize; n_radial_bins];
-            let mut bin_log_n: Vec<Vec<f64>> = vec![Vec::new(); n_radial_bins];
+    // Single-pass per-ion bucketing across all rays (replaces O(N_ions * N_rays * N_abs) scans).
+    let n_target_ions = target_ions.len();
+    let mut per_ion_all_log_n: Vec<Vec<f64>> = (0..n_target_ions).map(|_| Vec::new()).collect();
+    let mut per_ion_covered_rays: Vec<usize> = vec![0usize; n_target_ions];
+    let mut per_ion_bin_covered: Vec<Vec<usize>> = (0..n_target_ions)
+        .map(|_| vec![0usize; n_radial_bins])
+        .collect();
+    let mut per_ion_bin_log_n: Vec<Vec<Vec<f64>>> = (0..n_target_ions)
+        .map(|_| vec![Vec::new(); n_radial_bins])
+        .collect();
+    let mut ray_seen = vec![false; n_target_ions];
 
-            for (r, &bi) in rays.iter().zip(ray_bin_indices.iter()) {
-                let mut ray_count = 0usize;
-                for a in &r.absorbers {
-                    if a.ion == name {
-                        ray_count += 1;
-                        all_log_n.push(a.log_n);
-                        bin_log_n[bi].push(a.log_n);
-                    }
-                }
-                if ray_count > 0 {
-                    n_covered_rays += 1;
-                    bin_covered[bi] += 1;
+    for (r, &bi) in rays.iter().zip(ray_bin_indices.iter()) {
+        ray_seen.fill(false);
+        for a in &r.absorbers {
+            for (ii, name) in ion_names.iter().enumerate() {
+                if a.ion == *name {
+                    per_ion_all_log_n[ii].push(a.log_n);
+                    per_ion_bin_log_n[ii][bi].push(a.log_n);
+                    ray_seen[ii] = true;
                 }
             }
+        }
+        for (ii, &seen) in ray_seen.iter().enumerate() {
+            if seen {
+                per_ion_covered_rays[ii] += 1;
+                per_ion_bin_covered[ii][bi] += 1;
+            }
+        }
+    }
+
+    let ion_summaries: Vec<IonCatalogSummary> = target_ions
+        .iter()
+        .enumerate()
+        .map(|(ii, &ion)| {
+            let name = ion.spec().name;
+            let log_n_min = spice.log_n_min.unwrap_or_else(|| default_log_n_min(ion));
+            let all_log_n = std::mem::take(&mut per_ion_all_log_n[ii]);
+            let n_covered_rays = per_ion_covered_rays[ii];
+            let bin_covered = &per_ion_bin_covered[ii];
+            let bin_log_n = &mut per_ion_bin_log_n[ii];
 
             let n_absorbers = all_log_n.len();
             let f_cov = if n_rays > 0 {
@@ -2294,5 +2362,128 @@ mod tests {
             wide_res.delta_x_total,
             expected_hit_only_dx
         );
+    }
+
+    #[test]
+    fn test_cddf_kinematic_alignment_and_median_hotpath_parity_and_edges() {
+        // 1. compute_cddf parity against reference two-powf implementation + edge cases
+        let vals = vec![
+            12.1,
+            f64::NAN,
+            12.55,
+            13.0,
+            f64::INFINITY,
+            13.85,
+            14.2,
+            f64::NEG_INFINITY,
+            15.9,
+            16.05,
+        ];
+        let dx = 1.75;
+        let w = 0.4;
+        let got = compute_cddf(&vals, dx, w);
+        assert!(!got.is_empty());
+        // Verify exact reference delta_n and normalization <= 1e-12
+        let mut total_n = 0.0;
+        for b in &got {
+            let log_lo = b.log10_n_mid - 0.5 * b.delta_log10_n;
+            let log_hi = b.log10_n_mid + 0.5 * b.delta_log10_n;
+            let ref_dn = 10.0_f64.powf(log_hi) - 10.0_f64.powf(log_lo);
+            let rel = (b.delta_n_cm2 - ref_dn).abs() / ref_dn.abs().max(1e-30);
+            assert!(rel <= 1e-12, "delta_n_cm2 rel err {rel:e} > 1e-12");
+            let ref_f = (b.count as f64) / (ref_dn * dx);
+            let rel_f = (b.f_nx - ref_f).abs() / ref_f.abs().max(1e-30);
+            assert!(rel_f <= 1e-12, "f_nx rel err {rel_f:e} > 1e-12");
+            total_n += b.f_nx * b.delta_n_cm2 * b.delta_x;
+        }
+        assert!((total_n - 7.0).abs() <= 1e-12);
+        assert!(compute_cddf(&[f64::NAN, f64::INFINITY], dx, w).is_empty());
+        assert!(compute_cddf(&vals, 0.0, w).is_empty());
+        assert!(compute_cddf(&vals, f64::NAN, w).is_empty());
+
+        // 2. median_option parity against sorted baseline
+        for case in [
+            vec![],
+            vec![f64::NAN, f64::INFINITY],
+            vec![14.2],
+            vec![15.0, 12.0, 13.5, 14.0, 11.0],
+            vec![15.0, f64::NAN, 12.0, 13.5, 14.0, f64::NEG_INFINITY],
+        ] {
+            let mut ref_v: Vec<f64> = case.iter().copied().filter(|v| v.is_finite()).collect();
+            ref_v.sort_by(f64::total_cmp);
+            let expected = if ref_v.is_empty() {
+                None
+            } else if ref_v.len() % 2 == 1 {
+                Some(ref_v[ref_v.len() / 2])
+            } else {
+                Some(0.5 * (ref_v[ref_v.len() / 2 - 1] + ref_v[ref_v.len() / 2]))
+            };
+            assert_eq!(median_option(case), expected);
+        }
+
+        // 3. compute_kinematic_alignments parity with multi-ion, empty-ray, and non-finite edges
+        let make_abs = |ion: &str, s0: f64, s1: f64, v: f64| Absorber {
+            ion: ion.to_string(),
+            sample_start: 0,
+            sample_end: 1,
+            s_start_kpc: s0,
+            s_end_kpc: s1,
+            log_n: 14.0,
+            v_los_kms: v,
+            sigma_v_kms: 5.0,
+            log_t: 4.5,
+            log_nh: -3.0,
+            log_z: -0.5,
+        };
+        let make_ray = |id: &str, absorbers: Vec<Absorber>| SurveyRayAbsorbers {
+            ray_id: id.to_string(),
+            b_kpc: 50.0,
+            azimuth_deg: 0.0,
+            inclination_deg: 90.0,
+            orientation: "edge-on".to_string(),
+            p0_kpc: [0.0; 3],
+            p1_kpc: [0.0; 3],
+            log_n: BTreeMap::new(),
+            total_nh_cm2: 0.0,
+            peak_nh_cm3: 0.0,
+            peak_temp_k: 0.0,
+            num_cells: 0,
+            covered_path_kpc: 100.0,
+            absorbers,
+        };
+        let rays = vec![
+            make_ray(
+                "r0",
+                vec![
+                    make_abs("HI", 10.0, 14.0, 20.0),
+                    make_abs("OVI", 11.0, 15.0, 35.0),
+                    make_abs("CIV", 12.0, 14.0, 28.0),
+                    make_abs("HI", 80.0, 84.0, -40.0),
+                    make_abs("OVI", 81.0, 85.0, f64::NAN), // non-finite dv must be skipped
+                ],
+            ),
+            make_ray("r1_empty", vec![]),
+            make_ray(
+                "r2",
+                vec![
+                    make_abs("HI", 20.0, 24.0, -10.0),
+                    make_abs("OVI", 21.0, 25.0, -2.0),
+                    make_abs("OVI", 50.0, 54.0, 100.0), // outside max_delta_s
+                ],
+            ),
+        ];
+        let ions = vec!["HI".to_string(), "OVI".to_string(), "CIV".to_string()];
+        let aligns = compute_kinematic_alignments(&rays, &ions, 10.0);
+        assert_eq!(aligns.len(), 3);
+        let hi_ovi = aligns
+            .iter()
+            .find(|a| a.ion_a == "HI" && a.ion_b == "OVI")
+            .unwrap();
+        assert_eq!(hi_ovi.n_matched_pairs, 2);
+        // Matched dvs: (20 - 35 = -15, |dv|=15) and (-10 - -2 = -8, |dv|=8)
+        assert!((hi_ovi.median_abs_dv_kms - 11.5).abs() <= 1e-12);
+        assert!((hi_ovi.median_signed_dv_kms - (-11.5)).abs() <= 1e-12);
+        assert!(compute_kinematic_alignments(&rays, &ions, 0.0).is_empty());
+        assert!(compute_kinematic_alignments(&rays, &ions[..1], 10.0).is_empty());
     }
 }

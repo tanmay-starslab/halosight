@@ -621,6 +621,19 @@ pub fn compute_radial_profiles(
     let met_slice = &snap.metallicity_zsun;
     let mass_slice = &snap.mass_msun;
 
+    // Precompute squared radial thresholds so cells outside all active apertures
+    // skip r2.sqrt(), electron_density(), and volume calculations entirely.
+    let r200c_sq = r200c_kpc * r200c_kpc;
+    let r_sb_outer_sq = r_sb_outer_kpc * r_sb_outer_kpc;
+    let r_sb_inner_sq = r_sb_inner_kpc * r_sb_inner_kpc;
+    let r_core_sq = r_core_kpc * r_core_kpc;
+    let r_min_sq = r_min_kpc * r_min_kpc;
+    let r_max_sq = r_max_kpc * r_max_kpc;
+    let r_active_max_sq = r200c_sq
+        .max(r_sb_outer_sq)
+        .max(r_core_sq)
+        .max(r_max_sq);
+
     let acc = (0..n_chunks)
         .into_par_iter()
         .fold(
@@ -633,10 +646,9 @@ pub fn compute_radial_profiles(
                     let dy = y_slice[i] as f64 - center[1];
                     let dz = z_slice[i] as f64 - center[2];
                     let r2 = dx * dx + dy * dy + dz * dz;
-                    if !r2.is_finite() || r2 <= 0.0 {
+                    if !r2.is_finite() || r2 <= 0.0 || r2 > r_active_max_sq {
                         continue;
                     }
-                    let r = r2.sqrt();
                     let nh = (nh_slice[i] as f64).max(1.0e-12);
                     let temp = (t_slice[i] as f64).max(10.0);
                     let z_met = (met_slice[i] as f64).clamp(1.0e-4, 20.0);
@@ -649,7 +661,7 @@ pub fn compute_radial_profiles(
                     let vol = mass / nh;
 
                     // Full-sky mass inside R200c & COM offset
-                    if r <= r200c_kpc {
+                    if r2 <= r200c_sq {
                         local.all_sky_mass_r200 += mass;
                         local.com_mx += mass * dx;
                         local.com_my += mass * dy;
@@ -658,9 +670,11 @@ pub fn compute_radial_profiles(
                     }
 
                     // X-ray surface brightness concentration proxy (< 40 kpc / < 400 kpc)
-                    if r <= r_sb_outer_kpc {
+                    let mut t_sqrt_cached = 0.0_f64;
+                    if r2 <= r_sb_outer_sq {
                         let ne2_vol = ne * ne * vol;
-                        let em_b = ne2_vol * temp.sqrt();
+                        t_sqrt_cached = temp.sqrt();
+                        let em_b = ne2_vol * t_sqrt_cached;
                         local.sx_outer_bol += em_b;
                         let em_x = if temp > 9.3e5 {
                             ne2_vol * xray_band_lambda_proxy(temp, z_met)
@@ -668,14 +682,14 @@ pub fn compute_radial_profiles(
                             0.0
                         };
                         local.sx_outer_xray += em_x;
-                        if r <= r_sb_inner_kpc {
+                        if r2 <= r_sb_inner_sq {
                             local.sx_inner_xray += em_x;
                             local.sx_inner_bol += em_b;
                         }
                     }
 
                     // Core aperture (< 0.012 R500c) for Cool-Core scorecard
-                    if r <= r_core_kpc {
+                    if r2 <= r_core_sq {
                         local.core_count += 1;
                         local.core_vol += vol;
                         local.core_ne_vol += ne * vol;
@@ -686,13 +700,14 @@ pub fn compute_radial_profiles(
                     }
 
                     // Full-sky radial mass accounting for gravity M_enc(<r)
-                    if r < r_min_kpc {
+                    if r2 < r_min_sq {
                         local.all_sky_inner_mass += mass;
                         continue;
                     }
-                    if r >= r_max_kpc {
+                    if r2 >= r_max_sq {
                         continue;
                     }
+                    let r = r2.sqrt();
                     let bin_f = (r.ln() - ln_rmin) * inv_dlnr;
                     let bin_idx = (bin_f as usize).min(n_bins - 1);
                     local.all_sky_shell_mass[bin_idx] += mass;
@@ -726,7 +741,12 @@ pub fn compute_radial_profiles(
                     if temp > MAZZOTTA_MIN_TEMP_K {
                         // T_sl = sum(m * rho * T^0.25) / sum(m * rho * T^-0.75); rho proportional to nH
                         let w_mr = mass * nh;
-                        let t_025 = temp.sqrt().sqrt();
+                        let t_sqrt = if t_sqrt_cached > 0.0 {
+                            t_sqrt_cached
+                        } else {
+                            temp.sqrt()
+                        };
+                        let t_025 = t_sqrt.sqrt();
                         let t_m075 = t_025 / temp;
                         sh.sum_tsl_num += w_mr * t_025;
                         sh.sum_tsl_den += w_mr * t_m075;
@@ -776,26 +796,73 @@ pub fn compute_radial_profiles(
     if mstar_total > 0.0 {
         if let Some(stars) = &snap.stars {
             if !stars.is_empty() {
-                let mut total_w = 0.0_f64;
-                for i in 0..stars.len() {
-                    let dx = stars.x_kpc[i] as f64 - center[0];
-                    let dy = stars.y_kpc[i] as f64 - center[1];
-                    let dz = stars.z_kpc[i] as f64 - center[2];
-                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                    let w = (stars.lum_r[i] as f64).max(1.0e-12);
-                    total_w += w;
-                    if r < r_min_kpc {
-                        star_inner_frac += w;
-                    } else if r < r_max_kpc {
-                        let b = (((r.ln() - ln_rmin) * inv_dlnr) as usize).min(n_bins - 1);
-                        star_shell_frac[b] += w;
+                let n_stars = stars.len();
+                let (total_w, inner_w, mut shells_w) = if n_stars >= CHUNK {
+                    let n_star_chunks = n_stars.div_ceil(CHUNK);
+                    (0..n_star_chunks)
+                        .into_par_iter()
+                        .fold(
+                            || (0.0_f64, 0.0_f64, vec![0.0_f64; n_bins]),
+                            |mut acc_s, chunk_idx| {
+                                let start = chunk_idx * CHUNK;
+                                let end = (start + CHUNK).min(n_stars);
+                                for i in start..end {
+                                    let dx = stars.x_kpc[i] as f64 - center[0];
+                                    let dy = stars.y_kpc[i] as f64 - center[1];
+                                    let dz = stars.z_kpc[i] as f64 - center[2];
+                                    let r2 = dx * dx + dy * dy + dz * dz;
+                                    let w = (stars.lum_r[i] as f64).max(1.0e-12);
+                                    acc_s.0 += w;
+                                    if r2 < r_min_sq {
+                                        acc_s.1 += w;
+                                    } else if r2 < r_max_sq {
+                                        let r = r2.sqrt();
+                                        let b = (((r.ln() - ln_rmin) * inv_dlnr) as usize)
+                                            .min(n_bins - 1);
+                                        acc_s.2[b] += w;
+                                    }
+                                }
+                                acc_s
+                            },
+                        )
+                        .reduce(
+                            || (0.0_f64, 0.0_f64, vec![0.0_f64; n_bins]),
+                            |mut a, b| {
+                                a.0 += b.0;
+                                a.1 += b.1;
+                                for (va, vb) in a.2.iter_mut().zip(b.2.iter()) {
+                                    *va += *vb;
+                                }
+                                a
+                            },
+                        )
+                } else {
+                    let mut total_w = 0.0_f64;
+                    let mut inner_w = 0.0_f64;
+                    let mut shells_w = vec![0.0_f64; n_bins];
+                    for i in 0..n_stars {
+                        let dx = stars.x_kpc[i] as f64 - center[0];
+                        let dy = stars.y_kpc[i] as f64 - center[1];
+                        let dz = stars.z_kpc[i] as f64 - center[2];
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        let w = (stars.lum_r[i] as f64).max(1.0e-12);
+                        total_w += w;
+                        if r2 < r_min_sq {
+                            inner_w += w;
+                        } else if r2 < r_max_sq {
+                            let r = r2.sqrt();
+                            let b = (((r.ln() - ln_rmin) * inv_dlnr) as usize).min(n_bins - 1);
+                            shells_w[b] += w;
+                        }
                     }
-                }
+                    (total_w, inner_w, shells_w)
+                };
                 if total_w > 0.0 {
-                    star_inner_frac /= total_w;
-                    for v in &mut star_shell_frac {
+                    star_inner_frac = inner_w / total_w;
+                    for v in &mut shells_w {
                         *v /= total_w;
                     }
+                    star_shell_frac = shells_w;
                 }
             }
         }
@@ -1954,6 +2021,112 @@ mod tests {
                 res.elapsed_ms < 150.0,
                 "500k-cell radial profile took {:.2} ms, exceeding 150 ms budget",
                 res.elapsed_ms
+            );
+        }
+    }
+
+    #[test]
+    fn test_squared_radius_culling_and_parallel_stars_parity() {
+        let mut snap = make_empty_snapshot("stars-and-culling", 2000.0);
+        // Add gas cells: inside r_min (2 kpc), inside shell (50 kpc, hot X-ray), and outside all apertures (900 kpc)
+        for &(r, t, m) in &[
+            (2.0_f32, 1.0e5_f32, 1.0e7_f32),
+            (50.0_f32, 2.0e7_f32, 3.0e8_f32),
+            (900.0_f32, 1.0e6_f32, 9.0e9_f32),
+        ] {
+            snap.x_kpc.push(r);
+            snap.y_kpc.push(0.0);
+            snap.z_kpc.push(0.0);
+            snap.vx_kms.push(10.0);
+            snap.vy_kms.push(0.0);
+            snap.vz_kms.push(0.0);
+            snap.nh_cm3.push(1.0e-3);
+            snap.temp_k.push(t);
+            snap.metallicity_zsun.push(0.3);
+            snap.mass_msun.push(m);
+        }
+
+        // Populate 10,000 star particles (> CHUNK=8192) to exercise the parallel Rayon stellar loop
+        let n_stars = 10_000usize;
+        let mut sx = Vec::with_capacity(n_stars);
+        let mut sy = Vec::with_capacity(n_stars);
+        let mut sz = Vec::with_capacity(n_stars);
+        let mut lum = Vec::with_capacity(n_stars);
+        for i in 0..n_stars {
+            // Mix of stars inside r_min (5 kpc), inside [10, 300) kpc, and outside r_max (500 kpc)
+            let r = match i % 3 {
+                0 => 5.0_f32,
+                1 => 10.0_f32 + ((i % 250) as f32),
+                _ => 500.0_f32,
+            };
+            sx.push(r);
+            sy.push(0.0);
+            sz.push(0.0);
+            lum.push(1.0 + (i % 7) as f32);
+        }
+        snap.stars = Some(crate::snapshot::StarParticles {
+            x_kpc: sx.clone(),
+            y_kpc: sy.clone(),
+            z_kpc: sz.clone(),
+            hsml_kpc: vec![1.0; n_stars],
+            lum_g: lum.clone(),
+            lum_r: lum.clone(),
+            lum_i: lum.clone(),
+            vx_kms: Vec::new(),
+            vy_kms: Vec::new(),
+            vz_kms: Vec::new(),
+            mass_msun: Vec::new(),
+            age_gyr: Vec::new(),
+            metallicity_zsun: Vec::new(),
+        });
+
+        let req = RadialProfileRequest {
+            n_bins: 10,
+            r_min_kpc: Some(10.0),
+            r_max_kpc: Some(300.0),
+            r200c_kpc: Some(250.0),
+            r500c_kpc: Some(160.0),
+            m200c_msun: Some(1.0e12),
+            mstar_msun: Some(5.0e10),
+            sector: RadialProfileSector::AllSky,
+        };
+        let res = compute_radial_profiles(&snap, &req);
+
+        // Sequential reference for stellar shell fractions
+        let ln_rmin = 10.0_f64.ln();
+        let inv_dlnr = 10.0 / (300.0_f64.ln() - ln_rmin);
+        let mut ref_total = 0.0_f64;
+        let mut ref_inner = 0.0_f64;
+        let mut ref_shells = [0.0_f64; 10];
+        for i in 0..n_stars {
+            let r = sx[i] as f64;
+            let w = (lum[i] as f64).max(1e-12);
+            ref_total += w;
+            if r < 10.0 {
+                ref_inner += w;
+            } else if r < 300.0 {
+                let b = (((r.ln() - ln_rmin) * inv_dlnr) as usize).min(9);
+                ref_shells[b] += w;
+            }
+        }
+        // Verify far-outside gas cell (900 kpc) was culled and didn't enter any bin
+        let total_binned_cells: usize = res.bins.iter().map(|b| b.cell_count).sum();
+        assert_eq!(total_binned_cells, 1);
+
+        // Verify exact stellar enclosed mass contribution in every shell <= 1e-12
+        let mut cum_sf = ref_inner / ref_total;
+        let c200 = nfw_concentration_c200(1.0e12, 0.0);
+        let m_dm_200 = (1.0e12 - (1.0e7 + 3.0e8) - 5.0e10_f64).max(0.0);
+        for (i, bin) in res.bins.iter().enumerate() {
+            let sf_mid = cum_sf + 0.5 * (ref_shells[i] / ref_total);
+            cum_sf += ref_shells[i] / ref_total;
+            let star_mid = 5.0e10 * sf_mid;
+            let dm_mid = m_dm_200 * nfw_enclosed_fraction(bin.r_mid_kpc, 250.0, c200);
+            let expected_tot = bin.m_enc_gas_msun + star_mid + dm_mid;
+            let rel = (bin.m_enc_total_msun - expected_tot).abs() / expected_tot;
+            assert!(
+                rel <= 1e-12,
+                "bin {i}: m_enc_total_msun rel err {rel:e} > 1e-12"
             );
         }
     }
