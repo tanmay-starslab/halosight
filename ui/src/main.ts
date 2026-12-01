@@ -951,6 +951,7 @@ function bootstrap(): void {
   let openDustPolarization = (): void => {};
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
+  let openTridentYtToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
@@ -1353,6 +1354,16 @@ function bootstrap(): void {
     (m) => new m.MultiSimCompareModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const tridentYtToolkitModal = createLazyModal(
+    'tridentYtToolkit',
+    () => import('./components/TridentYtToolkitModal'),
+    (m) =>
+      new m.TridentYtToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('trident'),
+      }),
+    lazyModalBase,
+  );
   const voigtLabModal = createLazyModal(
     'voigtLab',
     () => import('./components/VoigtLabModal'),
@@ -1539,6 +1550,15 @@ function bootstrap(): void {
     (m) => new m.PdrAstrochemModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const cloudyToolkitModal = createLazyModal(
+    'cloudyToolkit',
+    () => import('./components/CloudyToolkitModal'),
+    (m) => new m.CloudyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const openCloudyToolkit = (opts?: { popout?: boolean; presetId?: string }) => {
+    void cloudyToolkitModal.open(opts);
+  };
   const habitabilityEbmModal = createLazyModal(
     'habitabilityEbm',
     () => import('./components/HabitabilityEbmModal'),
@@ -2347,6 +2367,11 @@ function bootstrap(): void {
       case 'bayesian':
         openBayesianLab(presetId ?? undefined);
         return true;
+      case 'cloudy':
+      case 'cloudy-toolkit':
+      case 'cloudy-studio':
+        openCloudyToolkit({ presetId: presetId ?? undefined });
+        return true;
       case 'voigt-lab':
       case 'voigt':
         openVoigtLab();
@@ -2428,6 +2453,11 @@ function bootstrap(): void {
         return true;
       case 'multisim-compare':
         openMultiSimCompare();
+        return true;
+      case 'trident-yt':
+      case 'tridentyt':
+      case 'trident-yt-toolkit':
+        openTridentYtToolkit();
         return true;
       case 'neutron-star':
       case 'tov':
@@ -3490,6 +3520,10 @@ function bootstrap(): void {
     void multiSimCompareModal.open();
   };
 
+  openTridentYtToolkit = (opts?: { popout?: boolean }) => {
+    void tridentYtToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -4506,11 +4540,13 @@ function bootstrap(): void {
 
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
+    onOpenTridentYtToolkit: () => openTridentYtToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),
@@ -5870,7 +5906,7 @@ function bootstrap(): void {
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
-  const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+  const deepLinkedWorkflow = initialToolkit ? null : workflowEngine.applyUrlDeepLink();
   if (deepLinkedWorkflow) {
     if (store.get().uiMode !== 'research') {
       setUiMode('research', { silentToast: true });
@@ -5915,7 +5951,7 @@ function bootstrap(): void {
     }
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow) {
+    if (dlLab && !deepLinkedWorkflow && !initialToolkit) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

@@ -33,6 +33,7 @@ pub mod camels_suite;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
+pub mod cloudy_toolkit;
 pub mod cmb_spectra;
 pub mod column_stats;
 pub mod columnar_ipc;
@@ -103,6 +104,7 @@ pub mod tau_attribution;
 pub mod tap_archive;
 pub mod timeseries;
 pub mod transients;
+pub mod trident_yt_toolkit;
 pub mod universal_import;
 pub mod vo_interop;
 pub mod voigt;
@@ -857,6 +859,13 @@ pub use universal_import::{
     RamsesInfoHeader, SchemaMapping, SupportedFormatInfo, ThermalUnit, TipsyDarkParticle,
     TipsyGasParticle, TipsyHeader, TipsyStarParticle, UnitConversionSpec, UnitPreset,
     UnitPresetInfo, UniversalImportError, VelocityUnit,
+};
+pub use trident_yt_toolkit::{
+    canonical_bibtex as trident_yt_bibtex, generate_salsa_catalog_script,
+    generate_yt_trident_script, run_trident_yt_toolkit, validate_request as validate_trident_yt_request,
+    InstrumentLsf, InstrumentSpec, IonSightlineSummary, PreviewMap2D, RaySample,
+    SalsaAbsorberPreview, SalsaConfig, SimCode, SimCodeMeta, SyntheticSpectrumPreview,
+    TridentYtRequest, TridentYtResult, YtPlotConfig, YtPlotType,
 };
 pub use vo_interop::{
     absorber_summary_rows_from_spectra, build_absorber_summary_votable,
