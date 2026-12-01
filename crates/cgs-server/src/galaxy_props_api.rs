@@ -8,7 +8,7 @@
 //! Automatically joins any loaded IllustrisTNG `stellar_circs` or `hih2_galaxy` catalog rows
 //! matching the active `SubfindID` for side-by-side validation.
 
-use crate::AppState;
+use crate::{AppState, LoadedSnapshot};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -228,14 +228,29 @@ fn lookup_catalog_hih2(
     })
 }
 
-fn resolve_snapshot_or_demo(
+enum SnapshotRef {
+    Loaded(Arc<LoadedSnapshot>),
+    Demo(Box<GasSnapshot>),
+}
+
+impl SnapshotRef {
+    #[inline]
+    fn as_snapshot(&self) -> &GasSnapshot {
+        match self {
+            Self::Loaded(loaded) => &loaded.snapshot,
+            Self::Demo(snap) => snap,
+        }
+    }
+}
+
+async fn resolve_snapshot_or_demo(
     state: &AppState,
     fallback_preset: Option<&str>,
-) -> Result<(Arc<GasSnapshot>, String, bool), &'static str> {
+) -> Result<(SnapshotRef, String, bool), &'static str> {
     if let Ok(guard) = state.loaded.read() {
         if let Some(loaded) = guard.as_ref() {
             return Ok((
-                Arc::new(loaded.snapshot.clone()),
+                SnapshotRef::Loaded(Arc::clone(loaded)),
                 loaded.source.clone(),
                 false,
             ));
@@ -244,11 +259,17 @@ fn resolve_snapshot_or_demo(
     let preset = fallback_preset
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("demo-cgm");
-    let snap = GasSnapshot::load_preset(preset, Some(24_000))
-        .or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)))
-        .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
-    Ok((Arc::new(snap), format!("preset:{preset}"), true))
+        .unwrap_or("demo-cgm")
+        .to_string();
+    let preset_for_worker = preset.clone();
+    let snap = tokio::task::spawn_blocking(move || {
+        GasSnapshot::load_preset(&preset_for_worker, Some(24_000))
+            .or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)))
+    })
+    .await
+    .map_err(|_| "Fallback preset loader task failed")?
+    .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
+    Ok((SnapshotRef::Demo(Box::new(snap)), format!("preset:{preset}"), true))
 }
 
 /// `POST /api/analysis/galaxy-kinematics`
@@ -257,7 +278,7 @@ pub async fn galaxy_kinematics_handler(
     Json(req): Json<GalaxyKinematicsApiRequest>,
 ) -> Response {
     let (snap, source, is_demo_fallback) =
-        match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()) {
+        match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()).await {
             Ok(v) => v,
             Err(msg) => {
                 return (
@@ -269,7 +290,7 @@ pub async fn galaxy_kinematics_handler(
         };
     let detected_subhalo_id = req
         .subhalo_id
-        .or_else(|| extract_subhalo_id(&snap.meta.name, &source));
+        .or_else(|| extract_subhalo_id(&snap.as_snapshot().meta.name, &source));
 
     let catalog_comparison = detected_subhalo_id.and_then(|sid| {
         state
@@ -285,8 +306,10 @@ pub async fn galaxy_kinematics_handler(
         radial_bins: req.radial_bins,
     };
 
-    let res = tokio::task::spawn_blocking(move || compute_galaxy_kinematics(&snap, &core_req))
-        .await;
+    let res = tokio::task::spawn_blocking(move || {
+        compute_galaxy_kinematics(snap.as_snapshot(), &core_req)
+    })
+    .await;
 
     match res {
         Ok(result) => {
@@ -331,7 +354,7 @@ pub async fn hih2_handler(
     };
 
     let (snap, source, is_demo_fallback) =
-        match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()) {
+        match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()).await {
             Ok(v) => v,
             Err(msg) => {
                 return (
@@ -343,7 +366,7 @@ pub async fn hih2_handler(
         };
     let detected_subhalo_id = req
         .subhalo_id
-        .or_else(|| extract_subhalo_id(&snap.meta.name, &source));
+        .or_else(|| extract_subhalo_id(&snap.as_snapshot().meta.name, &source));
 
     let catalog_comparison = detected_subhalo_id.and_then(|sid| {
         state
@@ -357,19 +380,20 @@ pub async fn hih2_handler(
     let max_radius_kpc = req.max_radius_kpc;
 
     let res = tokio::task::spawn_blocking(move || {
+        let snap_ref = snap.as_snapshot();
         // Align face-on HI/H2 projection to the stellar disk frame if stars with kinematics are present
-        let (center_override, l_hat_override) = if snap
+        let (center_override, l_hat_override) = if snap_ref
             .stars
             .as_ref()
             .is_some_and(cgs_core::snapshot::StarParticles::has_kinematics)
         {
-            let kin = compute_galaxy_kinematics(&snap, &GalaxyKinematicsRequest::default());
+            let kin = compute_galaxy_kinematics(snap_ref, &GalaxyKinematicsRequest::default());
             (Some(kin.center_kpc), Some(kin.l_hat))
         } else {
             (None, None)
         };
         compute_hih2_and_ks(
-            &snap,
+            snap_ref,
             &HiH2Request {
                 model,
                 pixel_kpc,
@@ -484,5 +508,30 @@ mod tests {
         );
         assert_eq!(extract_subhalo_id("TNG50-1 #472", "preset:demo-cgm"), Some(472));
         assert_eq!(extract_subhalo_id("demo-cgm", "preset:demo-cgm"), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_snapshot_or_demo_shares_loaded_arc_without_cloning() {
+        let state = AppState::new("ui/dist", std::env::temp_dir().join("cgs-w53-53d-test-cache"));
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(1_000)).unwrap();
+        let snap_ptr_orig = snap.x_kpc.as_ptr();
+        let loaded = Arc::new(LoadedSnapshot {
+            index: cgs_core::SpatialIndex::build(&snap),
+            snapshot: snap,
+            source: "test:zero-copy".to_string(),
+        });
+        let loaded_arc_ptr = Arc::as_ptr(&loaded);
+        *state.loaded.write().unwrap() = Some(loaded);
+
+        let (resolved, source, is_demo) = resolve_snapshot_or_demo(&state, None).await.unwrap();
+        assert!(!is_demo);
+        assert_eq!(source, "test:zero-copy");
+        match &resolved {
+            SnapshotRef::Loaded(arc) => {
+                assert_eq!(Arc::as_ptr(arc), loaded_arc_ptr);
+                assert_eq!(arc.snapshot.x_kpc.as_ptr(), snap_ptr_orig);
+            }
+            SnapshotRef::Demo(_) => panic!("expected Loaded variant"),
+        }
     }
 }
