@@ -14,6 +14,10 @@ pub const MAX_UPSTREAM_METADATA_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum upstream payload for reverse-proxy / binary cutout responses (64 MiB).
 pub const MAX_UPSTREAM_BINARY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum upstream payload for 5-level `RGBA8` `256^3` multilevel volume responses
+/// (`5 * 4 * 256^3 = 320 MiB`).
+pub const MAX_UPSTREAM_MULTILEVEL_VOLUME_BYTES: usize = 320 * 1024 * 1024;
+
 /// Maximum initial `Vec` pre-allocation from a declared `Content-Length` header.
 /// Caps upfront allocation so a lying `Content-Length` on a short/aborted stream
 /// cannot force an immediate multi-megabyte allocation.
@@ -68,17 +72,10 @@ impl std::error::Error for BoundedReadError {
     }
 }
 
-/// Incrementally stream an upstream `reqwest::Response` body up to `max_bytes`.
-///
-/// 1. Checks `resp.content_length()` upfront and immediately rejects if it
-///    exceeds `max_bytes` without reading the body.
-/// 2. Streams chunks via `resp.chunk().await`, aborting as soon as accumulated
-///    bytes would exceed `max_bytes` (handles chunked transfer encoding and
-///    missing/inaccurate `Content-Length` headers).
-pub async fn read_bounded_bytes(
+async fn read_bounded_vec(
     mut resp: reqwest::Response,
     max_bytes: usize,
-) -> Result<Bytes, BoundedReadError> {
+) -> Result<Vec<u8>, BoundedReadError> {
     if let Some(content_len) = resp.content_length() {
         if content_len > max_bytes as u64 {
             return Err(BoundedReadError::TooLarge {
@@ -91,7 +88,7 @@ pub async fn read_bounded_bytes(
     let initial_cap = resp
         .content_length()
         .map(|n| (n as usize).min(max_bytes).min(MAX_INITIAL_ALLOC_BYTES))
-        .unwrap_or(8 * 1024);
+        .unwrap_or_else(|| (8 * 1024).min(max_bytes));
     let mut buf = Vec::with_capacity(initial_cap);
 
     while let Some(chunk) = resp.chunk().await.map_err(BoundedReadError::Transport)? {
@@ -105,7 +102,21 @@ pub async fn read_bounded_bytes(
         buf.extend_from_slice(&chunk);
     }
 
-    Ok(Bytes::from(buf))
+    Ok(buf)
+}
+
+/// Incrementally stream an upstream `reqwest::Response` body up to `max_bytes`.
+///
+/// 1. Checks `resp.content_length()` upfront and immediately rejects if it
+///    exceeds `max_bytes` without reading the body.
+/// 2. Streams chunks via `resp.chunk().await`, aborting as soon as accumulated
+///    bytes would exceed `max_bytes` (handles chunked transfer encoding and
+///    missing/inaccurate `Content-Length` headers).
+pub async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, BoundedReadError> {
+    read_bounded_vec(resp, max_bytes).await.map(Bytes::from)
 }
 
 /// Incrementally stream an upstream `reqwest::Response` body as UTF-8 text up
@@ -114,8 +125,8 @@ pub async fn read_bounded_text(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<String, BoundedReadError> {
-    let bytes = read_bounded_bytes(resp, max_bytes).await?;
-    String::from_utf8(bytes.to_vec()).map_err(BoundedReadError::InvalidUtf8)
+    let buf = read_bounded_vec(resp, max_bytes).await?;
+    String::from_utf8(buf).map_err(BoundedReadError::InvalidUtf8)
 }
 
 #[cfg(test)]
@@ -299,5 +310,36 @@ mod tests {
         assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_vec_does_not_overallocate_for_small_caps_without_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/tiny")).send().await.unwrap();
+        assert!(resp.content_length().is_none());
+
+        let vec = read_bounded_vec(resp, 64).await.unwrap();
+        assert_eq!(vec, b"hello");
+        assert!(
+            vec.capacity() <= 64,
+            "capacity {} should not exceed small cap 64",
+            vec.capacity()
+        );
+
+        server.abort();
     }
 }
