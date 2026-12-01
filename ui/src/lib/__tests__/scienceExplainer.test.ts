@@ -8,11 +8,13 @@ import {
   getScienceExplainer,
   getScienceExplainerForIon,
   listScienceExplainers,
+  readShowExplanationsOverride,
   readShowExplanationsPreference,
   shouldDisplayPhysicalIntuition,
   subscribeShowExplanations,
   toggleShowExplanationsPreference,
   writeShowExplanationsPreference,
+  type ShowExplanationsOverride,
 } from '../scienceExplainer';
 import { FIRST_60_SECONDS_MISSIONS } from '../../components/LabsHubModal';
 
@@ -118,25 +120,70 @@ describe('scienceExplainer physical intuition cards', () => {
     assert.equal(listScienceExplainers().length, SCIENCE_EXPLAINER_CARDS.length);
   });
 
-  it('shows Physical Intuition automatically in Explorer mode and hides it by default in Research mode', () => {
-    assert.equal(shouldDisplayPhysicalIntuition('explorer', false), true);
+  it('uses clean Unicode typography with zero raw ASCII math in card display fields', () => {
+    const rawAsciiMathPatterns: readonly { re: RegExp; label: string }[] = [
+      { re: /\^/, label: 'raw caret exponent (^)' },
+      { re: /cm\^-2/i, label: 'raw cm^-2' },
+      { re: /log_10/i, label: 'raw log_10' },
+      { re: /\d\s*x\s*10/i, label: 'raw ASCII x10 multiplication' },
+      { re: /\d(?:\.\d+)?\s+A\b/, label: 'raw ASCII Angstrom "A"' },
+    ];
+
+    for (const card of SCIENCE_EXPLAINER_CARDS) {
+      for (const field of [card.observable, card.regime, card.intuition]) {
+        for (const { re, label } of rawAsciiMathPatterns) {
+          assert.ok(
+            !re.test(field),
+            `Card "${card.observable}" contains ${label}: "${field}"`,
+          );
+        }
+      }
+    }
+
+    const labsSrc = src('components/LabsHubModal.ts');
+    assert.ok(
+      !labsSrc.includes('10^4'),
+      'LabsHubModal fallback regime markup must use Unicode 10⁴ K, not raw 10^4 K',
+    );
+  });
+
+  it('shows Physical Intuition automatically in Explorer mode, hides by default in Research mode, and honors explicit overrides', () => {
+    assert.equal(shouldDisplayPhysicalIntuition('explorer', null), true);
     assert.equal(shouldDisplayPhysicalIntuition('explorer', true), true);
+    assert.equal(shouldDisplayPhysicalIntuition('explorer', false), false);
+    assert.equal(shouldDisplayPhysicalIntuition('research', null), false);
     assert.equal(shouldDisplayPhysicalIntuition('research', false), false);
     assert.equal(shouldDisplayPhysicalIntuition('research', true), true);
   });
 
-  it('persists and broadcasts Show Explanations preference changes', () => {
-    const seen: boolean[] = [];
-    const unsub = subscribeShowExplanations((enabled) => seen.push(enabled));
+  it('persists, toggles in both Explorer and Research modes, and broadcasts Show Explanations preference changes', () => {
+    const seen: ShowExplanationsOverride[] = [];
+    const unsub = subscribeShowExplanations((override) => seen.push(override));
     try {
-      writeShowExplanationsPreference(false);
-      assert.equal(readShowExplanationsPreference(), false);
-      const toggled = toggleShowExplanationsPreference();
-      assert.equal(toggled, true);
-      assert.equal(readShowExplanationsPreference(), true);
-      writeShowExplanationsPreference(false);
-      assert.deepEqual(seen, [false, true, false]);
+      // Reset to mode default (null): Explorer -> visible, Research -> hidden
+      writeShowExplanationsPreference(null);
+      assert.equal(readShowExplanationsOverride(), null);
+      assert.equal(readShowExplanationsPreference('explorer'), true);
+      assert.equal(readShowExplanationsPreference('research'), false);
+
+      // Toggling in Explorer mode hides explanations via explicit false override
+      assert.equal(toggleShowExplanationsPreference('explorer'), false);
+      assert.equal(readShowExplanationsOverride(), false);
+      assert.equal(readShowExplanationsPreference('explorer'), false);
+
+      // Toggling again in Explorer mode re-enables explanations
+      assert.equal(toggleShowExplanationsPreference('explorer'), true);
+      assert.equal(readShowExplanationsOverride(), true);
+      assert.equal(readShowExplanationsPreference('explorer'), true);
+      assert.equal(readShowExplanationsPreference('research'), true);
+
+      // Toggling in Research mode hides them again
+      assert.equal(toggleShowExplanationsPreference('research'), false);
+      assert.equal(readShowExplanationsPreference('research'), false);
+
+      assert.deepEqual(seen, [null, false, true, false]);
     } finally {
+      writeShowExplanationsPreference(null);
       unsub();
     }
   });
@@ -175,10 +222,28 @@ describe('First 60 Seconds starter missions and Physical Intuition strip wiring'
     assert.ok(spectraSrc.includes('scienceExplainer'), 'SpectraPane must import scienceExplainer');
     assert.ok(spectraSrc.includes('data-slot="physical-intuition-strip"'), 'SpectraPane must render Physical Intuition strip');
     assert.ok(spectraSrc.includes('shouldDisplayPhysicalIntuition('), 'SpectraPane must gate strip visibility by mode/toggle');
+    assert.ok(
+      spectraSrc.includes('${escapeHtml(card.observable)}'),
+      'SpectraPane must HTML-escape card.observable in pill templates',
+    );
+    assert.ok(
+      spectraSrc.includes('toggleShowExplanationsPreference(uiMode)'),
+      'SpectraPane must pass uiMode to toggleShowExplanationsPreference so Explorer mode toggles cleanly',
+    );
+    const directSelectedIonAssignments = spectraSrc.match(/\bthis\.selectedIonId\s*=(?!=)/g) ?? [];
+    assert.equal(
+      directSelectedIonAssignments.length,
+      1,
+      'SpectraPane must route all selectedIonId updates through setSelectedIonId() so Physical Intuition stays in sync',
+    );
 
     assert.ok(labsSrc.includes('scienceExplainer'), 'LabsHubModal must import scienceExplainer');
     assert.ok(labsSrc.includes('data-slot="physical-intuition-strip"'), 'LabsHubModal must render Physical Intuition strip');
     assert.ok(labsSrc.includes('shouldDisplayPhysicalIntuition('), 'LabsHubModal must gate strip visibility by mode/toggle');
+    assert.ok(
+      labsSrc.includes('toggleShowExplanationsPreference(uiMode)'),
+      'LabsHubModal must pass uiMode to toggleShowExplanationsPreference so Explorer mode toggles cleanly',
+    );
     assert.ok(labsSrc.includes('data-slot="starter-missions"'), 'LabsHubModal must render First 60 Seconds starter missions');
 
     assert.ok(mainSrc.includes('onStartMissionBeginnerHalo'), 'main.ts must wire Beginner Halo starter mission');

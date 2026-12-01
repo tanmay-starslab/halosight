@@ -26,45 +26,45 @@ export const SCIENCE_EXPLAINER_CARDS: readonly ScienceExplainerCard[] = [
     id: 'hi-1216',
     observable: 'HI 1216',
     category: 'ion',
-    regime: 'Cool neutral gas (10^4 K)',
+    regime: 'Cool neutral gas (10⁴ K)',
     intuition:
-      'Neutral hydrogen Lyman-alpha at 1215.67 A traces cool 10^4 K gas across galaxy halos and the intergalactic medium, saturating quickly when column density exceeds 10^14 cm^-2.',
+      'Neutral hydrogen Lyman-alpha at 1215.67 Å traces cool 10⁴ K gas across galaxy halos and the intergalactic medium, saturating quickly when column density exceeds 10¹⁴ cm⁻².',
     aliases: ['hi', 'h i', 'hi 1215', 'hi 1216', 'lya', 'ly-a', 'lyman-alpha', 'lyman alpha', '1216', '1215.67'],
   },
   {
     id: 'mgii-2796',
     observable: 'MgII 2796',
     category: 'ion',
-    regime: 'Cool metal clouds (10^4 K)',
+    regime: 'Cool metal clouds (10⁴ K)',
     intuition:
-      'Singly ionized magnesium at 2796.35 A pinpoints cool, metal-enriched clouds around 10^4 K that trace star-forming disks, galactic outflows, and accreting streams.',
+      'Singly ionized magnesium at 2796.35 Å pinpoints cool, metal-enriched clouds around 10⁴ K that trace star-forming disks, galactic outflows, and accreting streams.',
     aliases: ['mgii', 'mg ii', 'mgii 2796', 'mg ii 2796', '2796', '2796.35'],
   },
   {
     id: 'civ-1548',
     observable: 'CIV 1548',
     category: 'ion',
-    regime: 'Warm-ionized halo (10^4.5 to 10^5 K)',
+    regime: 'Warm-ionized halo (10⁴˙⁵–10⁵ K)',
     intuition:
-      'Triply ionized carbon at 1548.20 A probes warm 10^4.5 to 10^5 K halo gas where photoionizing radiation and turbulent mixing layers meet.',
+      'Triply ionized carbon at 1548.20 Å probes warm 10⁴˙⁵–10⁵ K halo gas where photoionizing radiation and turbulent mixing layers meet.',
     aliases: ['civ', 'c iv', 'civ 1548', 'c iv 1548', '1548', '1548.20'],
   },
   {
     id: 'ovi-1032',
     observable: 'OVI 1032',
     category: 'ion',
-    regime: 'Warm-hot cooling gas (3x10^5 K)',
+    regime: 'Warm-hot cooling gas (3×10⁵ K)',
     intuition:
-      'Five-times ionized oxygen at 1031.93 A highlights warm-hot 3x10^5 K gas near the peak of radiative cooling between cool clouds and the hot galaxy halo.',
+      'Five-times ionized oxygen at 1031.93 Å highlights warm-hot 3×10⁵ K gas near the peak of radiative cooling between cool clouds and the hot galaxy halo.',
     aliases: ['ovi', 'o vi', 'ovi 1032', 'o vi 1032', '1032', '1031.93'],
   },
   {
     id: 'ovii-21.6',
     observable: 'OVII 21.6',
     category: 'ion',
-    regime: 'Hot virial corona (10^6 K)',
+    regime: 'Hot virial corona (10⁶ K)',
     intuition:
-      'Helium-like oxygen at 21.60 A in soft X-rays traces the volume-filling 10^6 K virialized corona that holds most of a massive galaxy halo mass in hot gas.',
+      'Helium-like oxygen at 21.60 Å in soft X-rays traces the volume-filling 10⁶ K virialized corona that holds most of a massive galaxy halo mass in hot gas.',
     aliases: ['ovii', 'o vii', 'ovii 21.6', 'o vii 21.6', 'ovii 21.60', '21.6', '21.60'],
   },
   {
@@ -108,7 +108,7 @@ export const SCIENCE_EXPLAINER_CARDS: readonly ScienceExplainerCard[] = [
     category: 'diagnostics',
     regime: 'Nebular ionization',
     intuition:
-      'The Baldwin-Phillips-Terlevich diagram compares optical emission-line ratios ([O III]/H-beta versus [N II]/H-alpha) to separate gas lit by young stars from gas ionized by an active black hole.',
+      'The Baldwin-Phillips-Terlevich diagram compares optical emission-line ratios ([O III]/Hβ versus [N II]/Hα) to separate gas lit by young stars from gas ionized by an active black hole.',
     aliases: ['bpt', 'bpt diagram', 'baldwin-phillips-terlevich', 'agn diagnostic', 'emission line ratio'],
   },
   {
@@ -201,16 +201,25 @@ export function listScienceExplainers(category?: ExplainerCategory): readonly Sc
 export const SHOW_EXPLANATIONS_STORAGE_KEY = 'cgs.showExplanations';
 export const EXPLAINER_COLLAPSED_STORAGE_KEY = 'cgs.explainerStripCollapsed';
 
-type ShowExplanationsListener = (enabled: boolean) => void;
-const showExplanationsListeners = new Set<ShowExplanationsListener>();
-let showExplanationsMemoryFallback = false;
+export type ShowExplanationsOverride = boolean | null;
 
-export function readShowExplanationsPreference(): boolean {
+type ShowExplanationsListener = (override: ShowExplanationsOverride) => void;
+const showExplanationsListeners = new Set<ShowExplanationsListener>();
+let showExplanationsMemoryFallback: ShowExplanationsOverride = null;
+
+/**
+ * Read the explicit user override for "Show Explanations":
+ * - `true`: explicitly enabled (shown in both Explorer and Research modes)
+ * - `false`: explicitly hidden (hidden in both Explorer and Research modes)
+ * - `null`: no explicit override yet (shown in Explorer, hidden in Research)
+ */
+export function readShowExplanationsOverride(): ShowExplanationsOverride {
   try {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(SHOW_EXPLANATIONS_STORAGE_KEY);
       if (raw === '1' || raw === 'true') return true;
       if (raw === '0' || raw === 'false') return false;
+      return null;
     }
   } catch {
     // Ignore storage access errors in restricted contexts
@@ -218,12 +227,22 @@ export function readShowExplanationsPreference(): boolean {
   return showExplanationsMemoryFallback;
 }
 
-export function writeShowExplanationsPreference(enabled: boolean): void {
-  const next = Boolean(enabled);
+export function readShowExplanationsPreference(
+  uiMode: 'explorer' | 'research' = 'research',
+): boolean {
+  return shouldDisplayPhysicalIntuition(uiMode, readShowExplanationsOverride());
+}
+
+export function writeShowExplanationsPreference(enabled: ShowExplanationsOverride): void {
+  const next: ShowExplanationsOverride = enabled === null ? null : Boolean(enabled);
   showExplanationsMemoryFallback = next;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(SHOW_EXPLANATIONS_STORAGE_KEY, next ? '1' : '0');
+      if (next === null) {
+        localStorage.removeItem(SHOW_EXPLANATIONS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(SHOW_EXPLANATIONS_STORAGE_KEY, next ? '1' : '0');
+      }
     }
   } catch {
     // Ignore storage access errors in restricted contexts
@@ -233,8 +252,11 @@ export function writeShowExplanationsPreference(enabled: boolean): void {
   }
 }
 
-export function toggleShowExplanationsPreference(): boolean {
-  const next = !readShowExplanationsPreference();
+export function toggleShowExplanationsPreference(
+  uiMode: 'explorer' | 'research' = 'research',
+): boolean {
+  const currentVisible = shouldDisplayPhysicalIntuition(uiMode, readShowExplanationsOverride());
+  const next = !currentVisible;
   writeShowExplanationsPreference(next);
   return next;
 }
@@ -269,12 +291,17 @@ export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed
 
 /**
  * Determine whether the Physical Intuition strip should be displayed.
- * Displays automatically in Explorer mode, stays hidden in Research mode
- * unless the user explicitly enables "Show Explanations".
+ * When `showExplanationsOverride` is `null` (default), displays automatically in
+ * Explorer mode and stays hidden in Research mode. An explicit boolean override
+ * (`true` or `false`) always takes precedence so users can show or hide the
+ * strip in either mode.
  */
 export function shouldDisplayPhysicalIntuition(
   uiMode: 'explorer' | 'research',
-  showExplanationsOverride: boolean,
+  showExplanationsOverride: ShowExplanationsOverride = null,
 ): boolean {
-  return uiMode === 'explorer' || Boolean(showExplanationsOverride);
+  if (showExplanationsOverride !== null) {
+    return Boolean(showExplanationsOverride);
+  }
+  return uiMode === 'explorer';
 }

@@ -3,7 +3,7 @@ import {
   SCIENCE_EXPLAINER_CARDS,
   getScienceExplainer,
   readExplainerCollapsed,
-  readShowExplanationsPreference,
+  readShowExplanationsOverride,
   shouldDisplayPhysicalIntuition,
   subscribeShowExplanations,
   toggleShowExplanationsPreference,
@@ -955,7 +955,7 @@ export class LabsHubModal {
               class="labs-hub-explainer-toggle"
               data-action="toggle-explanations"
               aria-pressed="false"
-              title="Toggle Physical Intuition explanations in Research mode"
+              title="Toggle Physical Intuition explanations"
             >Show Explanations</button>
             <button
               type="button"
@@ -995,7 +995,7 @@ export class LabsHubModal {
             >
               <span class="physical-intuition-kicker">Physical Intuition</span>
               <span class="physical-intuition-observable" data-slot="intuition-observable">HI 1216</span>
-              <span class="physical-intuition-regime" data-slot="intuition-regime">Cool neutral gas (10^4 K)</span>
+              <span class="physical-intuition-regime" data-slot="intuition-regime">Cool neutral gas (10⁴ K)</span>
               <span class="physical-intuition-chevron" aria-hidden="true"></span>
             </button>
             <div id="labs-hub-intuition-body" class="physical-intuition-body" data-slot="intuition-body">
@@ -1126,8 +1126,9 @@ export class LabsHubModal {
 
     this.showExplanationsBtn.addEventListener('click', () => {
       uisfx.play('select');
-      toggleShowExplanationsPreference();
-      this.syncPhysicalIntuition(store.get().uiMode);
+      const uiMode = store.get().uiMode;
+      toggleShowExplanationsPreference(uiMode);
+      this.syncPhysicalIntuition(uiMode);
     });
 
     this.intuitionToggleBtn.addEventListener('click', () => {
@@ -1152,8 +1153,8 @@ export class LabsHubModal {
   }
 
   private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
-    const showPref = readShowExplanationsPreference();
-    const visible = shouldDisplayPhysicalIntuition(uiMode, showPref);
+    const showOverride = readShowExplanationsOverride();
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
     this.intuitionBodyEl.hidden = this.intuitionCollapsed;
@@ -1161,12 +1162,7 @@ export class LabsHubModal {
 
     this.showExplanationsBtn.setAttribute('aria-pressed', String(visible));
     this.showExplanationsBtn.classList.toggle('active', visible);
-    this.showExplanationsBtn.textContent =
-      uiMode === 'explorer'
-        ? 'Explanations On'
-        : showPref
-          ? 'Hide Explanations'
-          : 'Show Explanations';
+    this.showExplanationsBtn.textContent = visible ? 'Hide Explanations' : 'Show Explanations';
 
     const card = getScienceExplainer(this.activeIntuitionId) ?? SCIENCE_EXPLAINER_CARDS[0];
     this.intuitionObservableEl.textContent = card.observable;

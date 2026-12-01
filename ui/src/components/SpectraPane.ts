@@ -24,7 +24,7 @@ import {
   getScienceExplainer,
   getScienceExplainerForIon,
   readExplainerCollapsed,
-  readShowExplanationsPreference,
+  readShowExplanationsOverride,
   shouldDisplayPhysicalIntuition,
   subscribeShowExplanations,
   toggleShowExplanationsPreference,
@@ -2622,9 +2622,8 @@ export class SpectraPane {
       const detail = (ev as CustomEvent<{ ionId?: string } | null>).detail;
       const ionId = detail?.ionId;
       if (!ionId) return;
-      this.selectedIonId = ionId;
       this.zoomIonId = ionId;
-      this.notifyIonFocusChange(ionId);
+      this.setSelectedIonId(ionId);
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
@@ -2833,6 +2832,11 @@ export class SpectraPane {
       .map((entry) => entry.spec);
   }
 
+  private setSelectedIonId(ionId: string | null): void {
+    this.selectedIonId = ionId;
+    this.notifyIonFocusChange(ionId);
+  }
+
   private notifyIonFocusChange(ionId: string | null): void {
     this.manualIntuitionCardId = null;
     this.syncPhysicalIntuition(store.get().uiMode);
@@ -2925,7 +2929,7 @@ export class SpectraPane {
         this.syncSelectedHighlight();
         this.draw();
       } else if (this.selectedIonId) {
-        this.selectedIonId = null;
+        this.setSelectedIonId(null);
         this.syncInspector();
         this.syncDetectabilityIonSelection();
         this.syncSelectedHighlight();
@@ -3064,7 +3068,7 @@ export class SpectraPane {
       this.abortCtrl?.abort();
       if (converted.length > 0) {
         this.spectra = converted;
-        this.selectedIonId = converted[0].ionId;
+        this.setSelectedIonId(converted[0].ionId);
       }
       this.lastSource = 'rust-local';
       this.lastProvenance = sanitizeDots(buildSalsaProvenanceLabel(payload));
@@ -3127,7 +3131,7 @@ export class SpectraPane {
     this.externalSalsaPayload = null;
     this.externalSalsaMode = null;
     this.spectra = [spec];
-    this.selectedIonId = spec.ionId;
+    this.setSelectedIonId(spec.ionId);
     this.lastSource = 'rust-local';
     this.lastProvenance = sanitizeDots(`Imported 1D table: ${table.filename} (${table.rowCount} samples)`);
     this.viewMode = 'spectra';
@@ -3672,9 +3676,8 @@ export class SpectraPane {
   }
 
   openIonZoom(spec: IonSpectrum): void {
-    this.selectedIonId = spec.ionId;
     this.zoomIonId = spec.ionId;
-    this.notifyIonFocusChange(spec.ionId);
+    this.setSelectedIonId(spec.ionId);
     this.syncInspector();
     this.syncDetectabilityIonSelection();
     this.syncSelectedHighlight();
@@ -3797,9 +3800,9 @@ export class SpectraPane {
         <button
           type="button"
           class="physical-intuition-pill"
-          data-intuition-id="${card.id}"
+          data-intuition-id="${escapeHtml(card.id)}"
           aria-pressed="false"
-        >${card.observable}</button>
+        >${escapeHtml(card.observable)}</button>
       `;
     }).join('');
 
@@ -4150,7 +4153,7 @@ export class SpectraPane {
                       <span class="swatch swatch-voigt"></span>
                       <span>Voigt</span>
                     </button>
-                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" title="Show Physical Intuition explanations in Research mode">
+                    <button type="button" role="checkbox" aria-checked="false" class="spectra-layer-check" data-action="toggle-explanations" title="Toggle Physical Intuition explanations">
                       <span class="check-box" aria-hidden="true">✓</span>
                       <span>Show Explanations</span>
                     </button>
@@ -4843,8 +4846,9 @@ export class SpectraPane {
     this.showExplanationsBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
       uisfx.play('select');
-      toggleShowExplanationsPreference();
-      this.syncPhysicalIntuition(store.get().uiMode);
+      const uiMode = store.get().uiMode;
+      toggleShowExplanationsPreference(uiMode);
+      this.syncPhysicalIntuition(uiMode);
     });
 
     this.intuitionToggleBtn.addEventListener('click', () => {
@@ -4869,8 +4873,8 @@ export class SpectraPane {
 
   private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
     if (!this.intuitionStripEl) return;
-    const showPref = readShowExplanationsPreference();
-    const visible = shouldDisplayPhysicalIntuition(uiMode, showPref);
+    const showOverride = readShowExplanationsOverride();
+    const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
     this.intuitionBodyEl.hidden = this.intuitionCollapsed;
@@ -5029,8 +5033,7 @@ export class SpectraPane {
         const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
         if (!spec) return;
         uisfx.play('select');
-        this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
-        this.notifyIonFocusChange(this.selectedIonId);
+        this.setSelectedIonId(this.selectedIonId === spec.ionId ? null : spec.ionId);
         this.syncInspector();
         this.syncDetectabilityIonSelection();
         this.syncSelectedHighlight();
@@ -6247,7 +6250,7 @@ export class SpectraPane {
 
     this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.selectedIonId = null;
+      this.setSelectedIonId(null);
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
@@ -6815,8 +6818,7 @@ export class SpectraPane {
           const hit = dl.railRows.find((r) => y >= r.y && y <= r.y + r.h);
           if (hit) {
             uisfx.play('select');
-            this.selectedIonId = this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId;
-            this.notifyIonFocusChange(this.selectedIonId);
+            this.setSelectedIonId(this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId);
             this.syncInspector();
             this.syncDetectabilityIonSelection();
             this.syncSelectedHighlight();
@@ -6851,8 +6853,7 @@ export class SpectraPane {
       if (!hit) return;
       const spec = visible[hit.idx];
       uisfx.play('select');
-      this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
-      this.notifyIonFocusChange(this.selectedIonId);
+      this.setSelectedIonId(this.selectedIonId === spec.ionId ? null : spec.ionId);
       this.syncInspector();
       this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
