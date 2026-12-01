@@ -498,7 +498,7 @@ export class PopoutToolbar {
             decoding="async"
           />
         </span>
-        <span class="cgs-popout-ws-badge" data-slot="popout-ws-label">CGM &amp; 3D</span>
+        <span class="cgs-popout-ws-badge" data-slot="popout-ws-label">3D View</span>
         <span class="cgs-popout-sep" aria-hidden="true"></span>
         <span class="cgs-popout-object" data-slot="popout-object-name"></span>
       </div>

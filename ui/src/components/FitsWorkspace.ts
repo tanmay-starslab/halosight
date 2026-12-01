@@ -1,3 +1,5 @@
+import { API_BASE, formatPhysicalLength, getPhysicalRayBounds } from '../api/client';
+import { lut } from '../engine/colormaps';
 import {
   decompressGzipBuffer,
   isGzipBuffer,
@@ -7,6 +9,19 @@ import {
   parseSimpleFits2D,
   type ParsedSimpleFits2D,
 } from '../lib/fileDropRouter';
+import {
+  buildLive2DMapRequest,
+  formatMapUnitUnicode,
+  isMap2DAxisId,
+  isMap2DFieldId,
+  Live2DSyncController,
+  MAP_2D_AXES,
+  MAP_2D_FIELD_BY_ID,
+  MAP_2D_FIELDS,
+  projectRayTo2DMap,
+  type Map2DAxisId,
+  type Map2DFieldId,
+} from '../lib/fitsWorkspaceSync';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
@@ -24,17 +39,18 @@ export interface FitsWorkspaceOptions {
   onFitsChange?: (fitsPath: string | null) => void;
 }
 
-type SyntheticFieldId = 'gas_column' | 'hi_column' | 'ovi_column' | 'temperature';
-
-const FIELD_META: Record<
-  SyntheticFieldId,
-  { label: string; unit: string; diverging?: boolean }
-> = {
-  gas_column: { label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)' },
-  hi_column: { label: 'H I Column Density', unit: 'log₁₀(cm⁻²)' },
-  ovi_column: { label: 'O VI Column Density', unit: 'log₁₀(cm⁻²)' },
-  temperature: { label: 'Mass-Weighted Temperature', unit: 'log10(K)' },
-};
+interface BackendFieldMapResponse {
+  snapshot_name?: string;
+  field?: string;
+  unit?: string;
+  log?: boolean;
+  width: number;
+  height: number;
+  half_extent_kpc?: number;
+  p5?: number;
+  p99?: number;
+  values: Array<number | null>;
+}
 
 let fitsWorkspaceStylesInjected = false;
 function ensureFitsWorkspaceStyles(): void {
@@ -61,7 +77,7 @@ function ensureFitsWorkspaceStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px 12px;
       padding: 6px 12px;
       background: var(--bg-surface);
       border-bottom: 1px solid var(--border-hairline);
@@ -71,8 +87,9 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-title-group {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       min-width: 0;
+      flex: 1 1 220px;
     }
     .cgs-fits-title {
       font-size: 13px;
@@ -87,15 +104,19 @@ function ensureFitsWorkspaceStyles(): void {
       color: var(--text-secondary);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .cgs-fits-actions {
       display: flex;
       align-items: center;
       gap: 6px;
       flex-wrap: wrap;
+      justify-content: flex-end;
     }
     .cgs-fits-select,
-    .cgs-fits-btn {
+    .cgs-fits-btn,
+    .cgs-fits-sync-pill {
       height: 26px;
       padding: 0 9px;
       border-radius: 5px;
@@ -106,15 +127,58 @@ function ensureFitsWorkspaceStyles(): void {
       font-size: 11.5px;
       font-weight: 500;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
     .cgs-fits-btn:hover,
-    .cgs-fits-select:hover {
+    .cgs-fits-select:hover,
+    .cgs-fits-sync-pill:hover {
       background: var(--bg-hover);
+      border-color: var(--border-strong);
     }
     .cgs-fits-btn:focus-visible,
-    .cgs-fits-select:focus-visible {
+    .cgs-fits-select:focus-visible,
+    .cgs-fits-sync-pill:focus-visible {
       outline: 2px solid var(--accent, #38bdf8);
       outline-offset: 1px;
+    }
+    .cgs-fits-sync-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .cgs-fits-sync-pill.is-synced {
+      border-color: rgba(34, 197, 94, 0.45);
+      background: rgba(34, 197, 94, 0.12);
+      color: var(--text-primary);
+    }
+    .cgs-fits-sync-pill.is-synced .cgs-fits-sync-dot {
+      background: #22c55e;
+      box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.24);
+    }
+    [data-theme='light'] .cgs-fits-sync-pill.is-synced {
+      border-color: rgba(21, 128, 61, 0.45);
+      background: rgba(21, 128, 61, 0.10);
+      color: #0f172a;
+    }
+    [data-theme='light'] .cgs-fits-sync-pill.is-synced .cgs-fits-sync-dot {
+      background: #15803d;
+      box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.20);
+    }
+    .cgs-fits-sync-pill.is-loading .cgs-fits-sync-dot {
+      background: #38bdf8;
+    }
+    .cgs-fits-action-sep {
+      display: inline-block;
+      width: 1px;
+      height: 15px;
+      background: var(--border-hairline);
+      flex-shrink: 0;
     }
     .cgs-fits-body {
       flex: 1 1 auto;
@@ -124,6 +188,10 @@ function ensureFitsWorkspaceStyles(): void {
       flex-direction: column;
       overflow: hidden;
       position: relative;
+    }
+    .cgs-fits-body > .obs2d-pv-panel {
+      flex-shrink: 0;
+      margin: 0 10px 8px;
     }
     .cgs-fits-body > .obs2d-drawer {
       flex-shrink: 0;
@@ -138,7 +206,7 @@ function ensureFitsWorkspaceStyles(): void {
       align-items: center;
       justify-content: center;
       background: var(--bg-canvas);
-      padding: 10px;
+      padding: 8px 10px;
       overflow: hidden;
     }
     .cgs-fits-canvas {
@@ -151,6 +219,29 @@ function ensureFitsWorkspaceStyles(): void {
     }
     [data-theme='light'] .cgs-fits-canvas {
       background: #0d1522;
+    }
+    .cgs-fits-workspace.is-loading .cgs-fits-canvas {
+      opacity: 0.72;
+      transition: opacity 140ms ease;
+    }
+    @media (max-width: 1320px) {
+      .cgs-fits-header {
+        padding: 5px 10px;
+        gap: 6px 8px;
+      }
+      .cgs-fits-select,
+      .cgs-fits-btn,
+      .cgs-fits-sync-pill {
+        height: 25px;
+        padding: 0 7px;
+        font-size: 11px;
+      }
+      .cgs-fits-canvas-stage {
+        padding: 6px 8px;
+      }
+      .cgs-fits-body > .obs2d-drawer {
+        margin: 0 8px 8px;
+      }
     }
   `;
   document.head.appendChild(style);
@@ -165,26 +256,14 @@ function hashSeed(str: string): number {
   return h >>> 0;
 }
 
-function infernoRgb(t: number, colorblindSafe: boolean): [number, number, number] {
-  const u = Math.max(0, Math.min(1, t));
-  if (colorblindSafe) {
-    // Cividis-inspired perceptual ramp
-    const r = Math.round(255 * Math.min(1, Math.max(0, 0.00 + 1.02 * u * u + 0.15 * u)));
-    const g = Math.round(255 * Math.min(1, Math.max(0, 0.13 + 0.78 * u)));
-    const b = Math.round(255 * Math.min(1, Math.max(0, 0.30 + 0.25 * Math.sin(u * Math.PI) - 0.12 * u)));
-    return [r, g, b];
-  }
-  // Clean observatory Inferno ramp
-  const r = Math.round(255 * Math.min(1, Math.max(0, 1.55 * Math.pow(u, 0.72) - 0.12 * Math.sin(u * Math.PI))));
-  const g = Math.round(255 * Math.min(1, Math.max(0, Math.pow(u, 1.65) * 0.98)));
-  const b = Math.round(255 * Math.min(1, Math.max(0, 0.62 * Math.sin(u * Math.PI * 0.95) + 0.45 * Math.pow(u, 3.2))));
-  return [r, g, b];
-}
-
-function buildHaloProjectionMap(obj: CosmicObject, field: SyntheticFieldId): Map2DDescriptor {
+function buildHaloProjectionMap(
+  obj: CosmicObject,
+  field: Map2DFieldId,
+  axis: Map2DAxisId,
+): Map2DDescriptor {
   const size = 192;
   const values = new Float32Array(size * size);
-  const seed = hashSeed(`${obj.id}:${field}`);
+  const seed = hashSeed(`${obj.id}:${field}:${axis}`);
   const rng = (idx: number) => {
     const x = Math.sin(seed * 0.0001 + idx * 12.9898) * 43758.5453;
     return x - Math.floor(x);
@@ -205,19 +284,24 @@ function buildHaloProjectionMap(obj: CosmicObject, field: SyntheticFieldId): Map
   const phiFil = rng(99) * Math.PI;
   const cosF = Math.cos(phiFil);
   const sinF = Math.sin(phiFil);
+  const axisFlattenY = axis === 'xz' ? 2.15 : axis === 'yz' ? 1.65 : 1.0;
 
   for (let iy = 0; iy < size; iy++) {
     const y = (iy / (size - 1)) * 2 - 1;
     for (let ix = 0; ix < size; ix++) {
       const x = (ix / (size - 1)) * 2 - 1;
-      const r2 = x * x + y * y;
+      const ys = y * axisFlattenY;
+      const r2 = x * x + ys * ys;
       const r = Math.sqrt(r2);
 
       // Core halo + filamentary inflows + satellite clumps
       const core = Math.exp(-r / 0.28) * 2.4 + Math.exp(-r2 / 0.55) * 0.8;
       const uRot = x * cosF + y * sinF;
       const vRot = -x * sinF + y * cosF;
-      const filament = Math.exp(-(vRot * vRot) / (0.018 + 0.02 * Math.abs(uRot))) * Math.exp(-r2 / 0.9) * 0.55;
+      const filament =
+        Math.exp(-(vRot * vRot) / (0.018 + 0.02 * Math.abs(uRot))) *
+        Math.exp(-r2 / 0.9) *
+        0.55;
 
       let clumpSum = 0;
       for (let k = 0; k < clumps.length; k++) {
@@ -228,12 +312,26 @@ function buildHaloProjectionMap(obj: CosmicObject, field: SyntheticFieldId): Map
       }
 
       let val: number;
-      if (field === 'temperature') {
+      if (field === 'T') {
         val = 4.6 + 1.55 * Math.exp(-r2 / 0.42) + 0.45 * filament - 0.35 * Math.min(1.5, clumpSum);
-      } else if (field === 'ovi_column') {
+      } else if (field === 'Z') {
+        val = -1.6 + 1.4 * Math.exp(-r / 0.35) + 0.35 * clumpSum;
+      } else if (field === 'Pth') {
+        val = 1.4 + 2.3 * Math.exp(-r / 0.30) + 0.4 * filament + 0.35 * clumpSum;
+      } else if (field === 'K') {
+        val = 1.2 + 1.8 * Math.min(1.4, r) - 0.4 * clumpSum;
+      } else if (field === 'vel_los') {
+        const rot = 185 * (x / (0.24 + r)) * Math.exp(-r2 / 1.1);
+        const inflow = 42 * Math.sin(uRot * 3.1) * filament;
+        val = rot + inflow;
+      } else if (field === 'velsigma_los') {
+        val = 38 + 95 * Math.exp(-r2 / 0.38) + 28 * filament + 18 * clumpSum;
+      } else if (field === 'OVI' || field === 'CIV') {
         const shell = Math.exp(-Math.pow((r - 0.34) / 0.22, 2)) * 1.35;
         val = 12.6 + shell + 0.7 * filament + 0.38 * clumpSum;
-      } else if (field === 'hi_column') {
+      } else if (field === 'OVII' || field === 'OVIII') {
+        val = 13.8 + 1.9 * Math.exp(-r2 / 0.35) + 0.35 * filament;
+      } else if (field === 'HI' || field === 'MgII') {
         val = 14.2 + 2.5 * core + 1.1 * filament + 1.25 * clumpSum;
       } else {
         val = 18.4 + 1.45 * core + 0.65 * filament + 0.7 * clumpSum;
@@ -242,19 +340,19 @@ function buildHaloProjectionMap(obj: CosmicObject, field: SyntheticFieldId): Map
     }
   }
 
-  const meta = FIELD_META[field];
+  const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
   return {
     width: size,
     height: size,
     values,
     yUp: true,
     unit: meta.unit,
-    label: `${obj.name} | ${meta.label}`,
+    label: `${obj.name} | ${meta.label} (${axis.toUpperCase()})`,
     halfExtentKpc: Math.max(10, obj.boxSize * 0.5),
     redshift: obj.redshift,
     raDeg: 185.0 + (seed % 40) * 0.15,
     decDeg: 12.0 + ((seed >> 8) % 30) * 0.12,
-    diverging: meta.diverging,
+    diverging: meta.signed,
   };
 }
 
@@ -262,32 +360,39 @@ export class FitsWorkspace {
   readonly el: HTMLElement;
   private readonly opts: FitsWorkspaceOptions;
   private active = false;
-  private field: SyntheticFieldId = 'gas_column';
+  private readonly syncCtrl: Live2DSyncController;
   private loadedFits: ParsedSimpleFits2D | null = null;
-  private loadedFitsPath: string | null = null;
   private currentMap: Map2DDescriptor | null = null;
   private inspector: Observatory2DInspector;
   private canvasEl!: HTMLCanvasElement;
   private titleEl!: HTMLElement;
   private metaEl!: HTMLElement;
+  private syncBtnEl!: HTMLButtonElement;
+  private syncLabelEl!: HTMLElement;
+  private axisSelectEl!: HTMLSelectElement;
   private fieldSelectEl!: HTMLSelectElement;
   private fileInputEl!: HTMLInputElement;
   private detachCanvas: (() => void) | null = null;
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private fetchAbort: AbortController | null = null;
+  private fetchGen = 0;
+  private loading = false;
 
   constructor(opts: FitsWorkspaceOptions = {}) {
     ensureFitsWorkspaceStyles();
     this.opts = opts;
+    this.syncCtrl = new Live2DSyncController(store.get().activeField, 'xy');
+
     this.el = document.createElement('section');
     this.el.className = 'cgs-fits-workspace';
-    this.el.setAttribute('aria-label', '2D FITS Workspace');
+    this.el.setAttribute('aria-label', '2D Maps Workspace');
     this.el.dataset.workspacePanel = 'fits';
 
     this.inspector = new Observatory2DInspector({
       scopeId: 'ws-fits',
       initialStretch: 'zscale',
-      enablePvSlit: false,
+      enablePvSlit: true,
       isHostOpen: () => this.active,
       getActiveMap: () => this.currentMap,
       onRedraw: () => this.redrawCanvas(),
@@ -295,12 +400,36 @@ export class FitsWorkspace {
     });
 
     this.render();
+    this.syncToolbarUi();
     this.refreshFromActiveObject();
 
-    this.unsubStore = store.subscribe((_st, changed) => {
-      if (changed.has('activeObject') && !this.loadedFits) {
-        this.refreshFromActiveObject();
-      } else if (this.active && (changed.has('theme') || changed.has('colorblindSafe'))) {
+    this.unsubStore = store.subscribe((st, changed) => {
+      if (this.syncCtrl.isLiveSynced()) {
+        let needsFetch = false;
+        if (changed.has('activeField')) {
+          const res = this.syncCtrl.onStoreFieldChanged(st.activeField);
+          if (res.changed) {
+            this.syncToolbarUi();
+            needsFetch = true;
+          }
+        }
+        if (changed.has('activeObject') || changed.has('activeScale')) {
+          needsFetch = true;
+        }
+        if (needsFetch) {
+          this.refreshFromActiveObject();
+          return;
+        }
+        if (changed.has('ray') && this.active) {
+          this.redrawCanvas();
+          return;
+        }
+      }
+
+      if (
+        this.active &&
+        (changed.has('theme') || changed.has('colorblindSafe') || changed.has('transfer'))
+      ) {
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
       }
@@ -308,52 +437,107 @@ export class FitsWorkspace {
   }
 
   private render(): void {
+    const snap = this.syncCtrl.getSnapshot();
+    const axisOptionsHtml = MAP_2D_AXES.map(
+      (a) =>
+        `<option value="${a.id}"${a.id === snap.axis ? ' selected' : ''}>${escapeHtml(a.label)}</option>`,
+    ).join('');
+    const fieldOptionsHtml = MAP_2D_FIELDS.map(
+      (f) =>
+        `<option value="${f.id}"${f.id === snap.field ? ' selected' : ''}>${escapeHtml(f.label)}</option>`,
+    ).join('');
+
     this.el.innerHTML = `
       <div class="cgs-fits-header">
         <div class="cgs-fits-title-group">
-          <span class="cgs-fits-title" data-slot="fits-title">2D FITS Inspector</span>
-          <span class="cgs-fits-meta" data-slot="fits-meta">192 x 192</span>
+          <span class="cgs-fits-title" data-slot="fits-title">2D Maps</span>
+          <span class="cgs-fits-meta" data-slot="fits-meta">Live 3D Sync</span>
         </div>
         <div class="cgs-fits-actions">
-          <select class="cgs-fits-select" data-slot="field-select" aria-label="2D projection field">
-            <option value="gas_column">Gas Surface Density</option>
-            <option value="hi_column">H I Column Density</option>
-            <option value="ovi_column">O VI Column Density</option>
-            <option value="temperature">Temperature</option>
+          <button
+            type="button"
+            class="cgs-fits-sync-pill is-synced"
+            data-action="toggle-sync-3d"
+            aria-pressed="true"
+            title="Live 3D Sync: automatically tracks the active 3D object, field, and sightline. Click while viewing a local FITS file to return to live 3D projection."
+          >
+            <span class="cgs-fits-sync-dot" aria-hidden="true"></span>
+            <span data-slot="sync-label">Live 3D Sync</span>
+          </button>
+          <select class="cgs-fits-select" data-slot="axis-select" aria-label="2D projection axis">
+            ${axisOptionsHtml}
           </select>
+          <select class="cgs-fits-select" data-slot="field-select" aria-label="2D projection field">
+            ${fieldOptionsHtml}
+          </select>
+          <span class="cgs-fits-action-sep" aria-hidden="true"></span>
           <button type="button" class="cgs-fits-btn" data-action="open-fits-file">Open FITS / .reg</button>
           <button type="button" class="cgs-fits-btn" data-action="open-ifu-cube">IFU Cube</button>
+          <span class="cgs-fits-action-sep" aria-hidden="true"></span>
+          <button type="button" class="cgs-fits-btn" data-action="export-fits" title="Export active 2D map as FITS with WCS headers">Export FITS</button>
+          <button type="button" class="cgs-fits-btn" data-action="export-png" title="Save 2D map canvas as PNG image">PNG</button>
           <input type="file" data-slot="fits-file-input" accept=".fits,.fit,.fts,.fits.gz,.reg" hidden />
         </div>
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
         <div class="cgs-fits-canvas-stage" data-slot="canvas-stage">
-          <canvas class="cgs-fits-canvas" data-slot="fits-canvas"></canvas>
+          <canvas class="cgs-fits-canvas" data-slot="fits-canvas" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
         </div>
       </div>
     `;
 
     this.titleEl = this.el.querySelector('[data-slot="fits-title"]')!;
     this.metaEl = this.el.querySelector('[data-slot="fits-meta"]')!;
+    this.syncBtnEl = this.el.querySelector('[data-action="toggle-sync-3d"]')!;
+    this.syncLabelEl = this.el.querySelector('[data-slot="sync-label"]')!;
+    this.axisSelectEl = this.el.querySelector('[data-slot="axis-select"]')!;
     this.fieldSelectEl = this.el.querySelector('[data-slot="field-select"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
+
     const headerEl = this.el.querySelector('.cgs-fits-header')!;
     const bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
 
     headerEl.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+    bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
     this.el.appendChild(this.inspector.ds9OverlayEl);
 
     this.detachCanvas = this.inspector.attachCanvas(this.canvasEl, (w, h) => this.computeMapRect(w, h));
 
-    this.fieldSelectEl.addEventListener('change', () => {
+    this.syncBtnEl.addEventListener('click', () => {
       uisfx.play('select');
-      this.loadedFits = null;
-      this.loadedFitsPath = null;
-      this.opts.onFitsChange?.(null);
-      this.field = this.fieldSelectEl.value as SyntheticFieldId;
-      this.refreshFromActiveObject();
+      this.toggleLiveSync();
+    });
+
+    this.axisSelectEl.addEventListener('change', () => {
+      const nextAxis = this.axisSelectEl.value;
+      if (!isMap2DAxisId(nextAxis)) return;
+      uisfx.play('select');
+      const res = this.syncCtrl.setAxis(nextAxis);
+      if (res.returnedFromFits) {
+        this.loadedFits = null;
+        this.opts.onFitsChange?.(null);
+      }
+      this.syncToolbarUi();
+      if (res.shouldFetch) {
+        this.refreshFromActiveObject();
+      }
+    });
+
+    this.fieldSelectEl.addEventListener('change', () => {
+      const nextField = this.fieldSelectEl.value;
+      if (!isMap2DFieldId(nextField)) return;
+      uisfx.play('select');
+      const res = this.syncCtrl.setField(nextField);
+      if (res.returnedFromFits) {
+        this.loadedFits = null;
+        this.opts.onFitsChange?.(null);
+      }
+      this.syncToolbarUi();
+      if (res.shouldFetch) {
+        this.refreshFromActiveObject();
+      }
     });
 
     this.el.querySelector('[data-action="open-fits-file"]')?.addEventListener('click', () => {
@@ -364,6 +548,18 @@ export class FitsWorkspace {
     this.el.querySelector('[data-action="open-ifu-cube"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       this.opts.onOpenIfuViewer?.();
+    });
+
+    this.el.querySelector('[data-action="export-fits"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      const inspectorExportBtn =
+        this.inspector.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-export-fits]');
+      inspectorExportBtn?.click();
+    });
+
+    this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.exportCanvasPng();
     });
 
     this.fileInputEl.addEventListener('change', () => {
@@ -387,11 +583,49 @@ export class FitsWorkspace {
     }
   }
 
+  toggleLiveSync(): void {
+    const res = this.syncCtrl.toggleSyncWith3D(store.get().activeField);
+    if (res.returnedFromFits) {
+      this.loadedFits = null;
+      this.opts.onFitsChange?.(null);
+      this.opts.onNotify?.('Live 3D Sync Restored', 'Returned from local FITS to live 3D projection');
+    }
+    this.syncToolbarUi();
+    if (res.shouldFetch) {
+      this.refreshFromActiveObject();
+    } else if (this.active) {
+      this.updateHeaderMeta();
+      this.redrawCanvas();
+    }
+  }
+
+  private syncToolbarUi(): void {
+    const snap = this.syncCtrl.getSnapshot();
+    const isSynced = this.syncCtrl.isLiveSynced();
+    this.syncBtnEl.classList.toggle('is-synced', isSynced);
+    this.syncBtnEl.classList.toggle('is-loading', this.loading);
+    this.syncBtnEl.setAttribute('aria-pressed', String(isSynced));
+    if (snap.loadedFitsPath) {
+      this.syncLabelEl.textContent = 'Return to 3D Sync';
+    } else {
+      this.syncLabelEl.textContent = isSynced ? 'Live 3D Sync' : '3D Sync Paused';
+    }
+    if (this.axisSelectEl.value !== snap.axis) {
+      this.axisSelectEl.value = snap.axis;
+    }
+    if (this.fieldSelectEl.value !== snap.field) {
+      this.fieldSelectEl.value = snap.field;
+    }
+  }
+
   setActive(next: boolean): void {
     if (this.active === next) return;
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
+      if (this.syncCtrl.isLiveSynced()) {
+        this.refreshFromActiveObject();
+      }
       requestAnimationFrame(() => {
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
@@ -404,7 +638,47 @@ export class FitsWorkspace {
   }
 
   getActiveFitsPath(): string | null {
-    return this.loadedFitsPath;
+    return this.syncCtrl.getSnapshot().loadedFitsPath;
+  }
+
+  isLiveSynced(): boolean {
+    return this.syncCtrl.isLiveSynced();
+  }
+
+  getProjectionAxis(): Map2DAxisId {
+    return this.syncCtrl.getSnapshot().axis;
+  }
+
+  getProjectionField(): Map2DFieldId {
+    return this.syncCtrl.getSnapshot().field;
+  }
+
+  private exportCanvasPng(): void {
+    const desc = this.currentMap;
+    if (!desc) {
+      this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting PNG');
+      return;
+    }
+    try {
+      this.redrawCanvas();
+      const dataUrl = this.canvasEl.toDataURL('image/png');
+      const slug = (desc.label || '2d_map')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 36) || '2d_map';
+      const filename = `halosight_${slug}.png`;
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      this.opts.onNotify?.('Exported 2D Map PNG', filename);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('PNG export failed', msg);
+    }
   }
 
   async loadFitsFile(file: File): Promise<boolean> {
@@ -432,20 +706,24 @@ export class FitsWorkspace {
       const parsed = parseSimpleFits2D(buf, file.name);
       if (!parsed) {
         this.opts.onNotify?.(
-          'FITS file routed to 2D Workspace',
+          'FITS file routed to 2D Maps Workspace',
           `${file.name} (multi-extension or unsupported FITS can be opened in IFU Cube)`,
         );
         return false;
       }
+      this.fetchAbort?.abort();
+      this.fetchAbort = null;
+      this.setLoading(false);
       this.loadedFits = parsed;
-      this.loadedFitsPath = file.name;
-      this.opts.onFitsChange?.(this.loadedFitsPath);
+      this.syncCtrl.onFitsLoaded(file.name);
+      this.syncToolbarUi();
+      this.opts.onFitsChange?.(file.name);
       this.currentMap = {
         width: parsed.width,
         height: parsed.height,
         values: parsed.values,
         yUp: true,
-        unit: parsed.bunit,
+        unit: formatMapUnitUnicode(parsed.bunit),
         label: parsed.objectName,
         halfExtentKpc: Math.max(10, parsed.width * 0.25),
         redshift: store.get().activeObject.redshift,
@@ -487,20 +765,114 @@ export class FitsWorkspace {
     }
   }
 
+  private setLoading(next: boolean): void {
+    this.loading = next;
+    this.el.classList.toggle('is-loading', next);
+    this.syncBtnEl?.classList.toggle('is-loading', next);
+  }
+
   private refreshFromActiveObject(): void {
-    const obj = store.get().activeObject;
-    this.currentMap = buildHaloProjectionMap(obj, this.field);
-    this.updateHeaderMeta();
-    this.inspector.onMapDataUpdated();
-    if (this.active) {
-      this.redrawCanvas();
+    if (this.loadedFits) return;
+    const st = store.get();
+    const obj = st.activeObject;
+    const snap = this.syncCtrl.getSnapshot();
+    const field = snap.field;
+    const axis = snap.axis;
+
+    // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
+    if (!this.currentMap) {
+      this.syncCtrl.setDataSource('procedural-fallback');
+      this.currentMap = buildHaloProjectionMap(obj, field, axis);
+      this.updateHeaderMeta();
+      this.inspector.onMapDataUpdated();
+      if (this.active) {
+        this.redrawCanvas();
+      }
     }
+
+    const gen = ++this.fetchGen;
+    this.fetchAbort?.abort();
+    const ctrl = new AbortController();
+    this.fetchAbort = ctrl;
+    this.setLoading(true);
+
+    const reqBody = buildLive2DMapRequest(field, axis, obj.scale, 256, 2.0);
+    const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
+
+    void fetch(`${API_BASE}/api/maps/render`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reqBody),
+      signal: ctrl.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return (await res.json()) as BackendFieldMapResponse;
+      })
+      .then((resp) => {
+        if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+        const w = Number(resp.width);
+        const h = Number(resp.height);
+        if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0 || !Array.isArray(resp.values)) {
+          throw new Error('Invalid backend 2D map payload');
+        }
+        const halfExtent =
+          Number.isFinite(resp.half_extent_kpc) && (resp.half_extent_kpc ?? 0) > 0
+            ? (resp.half_extent_kpc as number)
+            : Math.max(10, obj.boxSize * 0.5);
+        const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
+
+        this.syncCtrl.setDataSource('live-backend');
+        this.currentMap = {
+          width: w,
+          height: h,
+          values: resp.values,
+          yUp: true,
+          unit: unitLabel,
+          label: `${obj.name} | ${meta.label} (${axis.toUpperCase()})`,
+          halfExtentKpc: halfExtent,
+          redshift: obj.redshift,
+          diverging: meta.signed,
+        };
+        this.updateHeaderMeta();
+        this.inspector.onMapDataUpdated();
+        if (this.active) {
+          this.redrawCanvas();
+          this.inspector.redrawInspectorCanvases();
+        }
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+        this.syncCtrl.setDataSource('procedural-fallback');
+        this.currentMap = buildHaloProjectionMap(obj, field, axis);
+        this.updateHeaderMeta();
+        this.inspector.onMapDataUpdated();
+        if (this.active) {
+          this.redrawCanvas();
+          this.inspector.redrawInspectorCanvases();
+        }
+      })
+      .finally(() => {
+        if (gen === this.fetchGen) {
+          this.setLoading(false);
+        }
+      });
   }
 
   private updateHeaderMeta(): void {
     if (!this.currentMap) return;
+    const snap = this.syncCtrl.getSnapshot();
     this.titleEl.innerHTML = escapeHtml(this.currentMap.label);
+    const sourceBadge =
+      snap.dataSource === 'local-fits'
+        ? `FITS: ${snap.loadedFitsPath ?? 'local'}`
+        : snap.dataSource === 'live-backend'
+          ? 'Live Backend Projection'
+          : 'Procedural Projection';
     const metaParts = [
+      sourceBadge,
       `${this.currentMap.width} x ${this.currentMap.height}`,
       this.currentMap.unit,
     ];
@@ -529,6 +901,111 @@ export class FitsWorkspace {
     };
   }
 
+  private drawSightlineOverlay(
+    ctx: CanvasRenderingContext2D,
+    mapRect: { x: number; y: number; w: number; h: number },
+  ): void {
+    if (!this.syncCtrl.isLiveSynced()) return;
+    const st = store.get();
+    const axis = this.syncCtrl.getSnapshot().axis;
+    const proj = projectRayTo2DMap(st.ray, axis);
+
+    const cx = mapRect.x + mapRect.w * 0.5;
+    const cy = mapRect.y + mapRect.h * 0.5;
+    const halfW = mapRect.w * 0.5;
+    const halfH = mapRect.h * 0.5;
+    const rx = cx + proj.nx * halfW;
+    const ry = cy - proj.ny * halfH;
+    const ringRadius = proj.bNorm * Math.min(halfW, halfH);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mapRect.x, mapRect.y, mapRect.w, mapRect.h);
+    ctx.clip();
+
+    // Dashed impact-parameter ring around halo center
+    if (ringRadius > 4) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Impact-parameter radial guide from halo center to sightline piercing point
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(rx, ry);
+    ctx.stroke();
+    ctx.restore();
+
+    // Halo center tiny cross
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - 4, cy);
+    ctx.lineTo(cx + 4, cy);
+    ctx.moveTo(cx, cy - 4);
+    ctx.lineTo(cx, cy + 4);
+    ctx.stroke();
+
+    // High-contrast sightline crosshair reticle
+    ctx.strokeStyle = 'rgba(6, 9, 17, 0.85)';
+    ctx.lineWidth = 3.2;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 6.5, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 6.5, 0, Math.PI * 2);
+    ctx.moveTo(rx - 11, ry);
+    ctx.lineTo(rx - 3.5, ry);
+    ctx.moveTo(rx + 3.5, ry);
+    ctx.lineTo(rx + 11, ry);
+    ctx.moveTo(rx, ry - 11);
+    ctx.lineTo(rx, ry - 3.5);
+    ctx.moveTo(rx, ry + 3.5);
+    ctx.lineTo(rx, ry + 11);
+    ctx.stroke();
+
+    // Compact physical impact-parameter tag
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const bPhys = st.ray.impactB * bounds.halfBox;
+    const tag = `Sightline b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
+    ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const textW = ctx.measureText(tag).width;
+    const padX = 6;
+    const boxW = textW + padX * 2;
+    const boxH = 18;
+    let tx = rx + 12;
+    let ty = ry - 22;
+    if (tx + boxW > mapRect.x + mapRect.w - 6) tx = rx - boxW - 12;
+    if (ty < mapRect.y + 6) ty = ry + 10;
+
+    ctx.fillStyle = 'rgba(6, 11, 20, 0.82)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(tx, ty, boxW, boxH, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#e0f2fe';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tag, tx + padX, ty + boxH * 0.5);
+    ctx.restore();
+  }
+
   redrawCanvas(): void {
     const desc = this.currentMap;
     if (!desc) return;
@@ -543,9 +1020,10 @@ export class FitsWorkspace {
 
     const ctx = this.canvasEl.getContext('2d');
     if (!ctx) return;
+    const st = store.get();
     ctx.save();
     ctx.scale(dpr, dpr);
-    ctx.fillStyle = store.get().theme === 'light' ? '#0d1522' : '#060911';
+    ctx.fillStyle = st.theme === 'light' ? '#0d1522' : '#060911';
     ctx.fillRect(0, 0, cssW, cssH);
 
     const mapRect = this.computeMapRect(cssW, cssH);
@@ -575,6 +1053,13 @@ export class FitsWorkspace {
       this.inspector.getBias(),
     );
 
+    const cmapName = st.colorblindSafe
+      ? 'cividis'
+      : desc.diverging
+        ? 'coolwarm'
+        : st.transfer.colormap || 'inferno';
+    const table = lut(cmapName);
+
     const offscreen = document.createElement('canvas');
     offscreen.width = width;
     offscreen.height = height;
@@ -582,7 +1067,6 @@ export class FitsWorkspace {
     if (octx) {
       const img = octx.createImageData(width, height);
       const data = img.data;
-      const cvd = store.get().colorblindSafe;
       for (let iy = 0; iy < height; iy++) {
         const srcRow = desc.yUp ? height - 1 - iy : iy;
         for (let ix = 0; ix < width; ix++) {
@@ -595,10 +1079,10 @@ export class FitsWorkspace {
             data[pxIdx + 3] = 255;
           } else {
             const u = evalStretchValue(sctx, val);
-            const [r, g, b] = infernoRgb(u, cvd);
-            data[pxIdx] = r;
-            data[pxIdx + 1] = g;
-            data[pxIdx + 2] = b;
+            const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+            data[pxIdx] = table[lutIdx];
+            data[pxIdx + 1] = table[lutIdx + 1];
+            data[pxIdx + 2] = table[lutIdx + 2];
             data[pxIdx + 3] = 255;
           }
         }
@@ -612,11 +1096,14 @@ export class FitsWorkspace {
     ctx.lineWidth = 1;
     ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
 
+    this.drawSightlineOverlay(ctx, mapRect);
     this.inspector.drawMapOverlays(ctx, mapRect, desc);
     ctx.restore();
   }
 
   destroy(): void {
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
     this.detachCanvas?.();
     this.ro?.disconnect();
     this.unsubStore?.();
