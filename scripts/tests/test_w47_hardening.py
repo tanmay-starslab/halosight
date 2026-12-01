@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import struct
 import sys
 import types
@@ -253,8 +254,14 @@ def test_reproduce_paper_benchmarks_counts_actual_pass_statuses(tmp_path: Path) 
 def test_paper_branding_and_reconciled_metrics() -> None:
     paper_md = (REPO_ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
     summary_md = (REPO_ROOT / "paper" / "benchmark_summary.md").read_text(encoding="utf-8")
+    summary_json = json.loads((REPO_ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
+    core_lib = (REPO_ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
+    pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+    spatial = next(b for b in summary_json["benchmarks"] if b["id"] == "spatial_morton_kdtree")
+    speedup_x = spatial["measured_value"].split("/")[1].strip().split()[0]
+
     assert "Cosmic Gas Studio" not in paper_md
     assert "Cosmic Gas Studio" not in summary_md
-    assert "115 public scientific modules" in paper_md
-    assert "115 public modules" in paper_md
-    assert "25.3x` NN speedup" in paper_md
+    assert f"{pub_mod_count} public scientific modules" in paper_md
+    assert f"{pub_mod_count} public modules" in paper_md
+    assert f"{speedup_x}` NN speedup" in paper_md

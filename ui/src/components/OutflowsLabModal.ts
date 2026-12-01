@@ -99,9 +99,9 @@ interface LoadingProfileResult {
 interface BernoulliDiagnosticsResult {
   map_size: number;
   half_extent_kpc: number;
-  map_vr_kms: number[];
-  map_vb_over_vesc: number[];
-  map_log_temp: number[];
+  map_vr_kms: Array<number | null>;
+  map_vb_over_vesc: Array<number | null>;
+  map_log_temp: Array<number | null>;
   phase_bins: number;
   log_t_min: number;
   log_t_max: number;
@@ -1657,11 +1657,11 @@ export class OutflowsLabModal {
         for (let iy = 1; iy < dim - 1; iy++) {
           for (let ix = 1; ix < dim - 1; ix++) {
             const v = arr[iy * dim + ix];
-            if (!Number.isFinite(v)) continue;
+            if (v === null || !Number.isFinite(v)) continue;
             const vr = arr[iy * dim + ix + 1];
             const vd = arr[(iy + 1) * dim + ix];
-            const crossX = Number.isFinite(vr) && (v - 1.0) * (vr - 1.0) <= 0;
-            const crossY = Number.isFinite(vd) && (v - 1.0) * (vd - 1.0) <= 0;
+            const crossX = vr !== null && Number.isFinite(vr) && (v - 1.0) * (vr - 1.0) <= 0;
+            const crossY = vd !== null && Number.isFinite(vd) && (v - 1.0) * (vd - 1.0) <= 0;
             if (crossX || crossY) {
               ctx.fillRect(ox + ix * cellW, oy + iy * cellH, Math.max(1.4, cellW * 0.7), Math.max(1.4, cellH * 0.7));
             }

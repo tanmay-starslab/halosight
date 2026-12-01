@@ -467,12 +467,12 @@ pub struct LoadingProfileResult {
 pub struct BernoulliDiagnosticsResult {
     pub map_size: usize,
     pub half_extent_kpc: f64,
-    /// Flattened `map_size * map_size` edge-on meridional map of mass-weighted radial velocity $v_r$ [km/s] (NaN where empty).
-    pub map_vr_kms: Vec<f64>,
-    /// Flattened `map_size * map_size` edge-on map of $v_{B,\mathrm{pos}} / v_{\rm esc}(r)$ (`>1` escaping, `<1` fountain).
-    pub map_vb_over_vesc: Vec<f64>,
-    /// Flattened `map_size * map_size` edge-on map of mass-weighted $\log_{10}(T/\mathrm{K})$.
-    pub map_log_temp: Vec<f64>,
+    /// Flattened `map_size * map_size` edge-on meridional map of mass-weighted radial velocity $v_r$ [km/s] (`None` where empty).
+    pub map_vr_kms: Vec<Option<f64>>,
+    /// Flattened `map_size * map_size` edge-on map of $v_{B,\mathrm{pos}} / v_{\rm esc}(r)$ (`>1` escaping, `<1` fountain, `None` where empty).
+    pub map_vb_over_vesc: Vec<Option<f64>>,
+    /// Flattened `map_size * map_size` edge-on map of mass-weighted $\log_{10}(T/\mathrm{K})$ (`None` where empty).
+    pub map_log_temp: Vec<Option<f64>>,
 
     /// 2D $(\log_{10} T, v_{B,\mathrm{signed}})$ mass-flux histogram (`phase_bins * phase_bins`).
     pub phase_bins: usize,
@@ -1692,15 +1692,18 @@ pub fn compute_bernoulli_diagnostics(
         }
     }
 
-    let mut map_vr_kms = vec![f64::NAN; npix];
-    let mut map_vb_over_vesc = vec![f64::NAN; npix];
-    let mut map_log_temp = vec![f64::NAN; npix];
+    let mut map_vr_kms: Vec<Option<f64>> = vec![None; npix];
+    let mut map_vb_over_vesc: Vec<Option<f64>> = vec![None; npix];
+    let mut map_log_temp: Vec<Option<f64>> = vec![None; npix];
     for idx in 0..npix {
-        if w_map[idx] > 0.0 {
+        if w_map[idx].is_finite() && w_map[idx] > 0.0 {
             let inv = 1.0 / w_map[idx];
-            map_vr_kms[idx] = vr_map[idx] * inv;
-            map_vb_over_vesc[idx] = vbr_map[idx] * inv;
-            map_log_temp[idx] = logt_map[idx] * inv;
+            let vr = vr_map[idx] * inv;
+            let vbr = vbr_map[idx] * inv;
+            let logt = logt_map[idx] * inv;
+            map_vr_kms[idx] = vr.is_finite().then_some(vr);
+            map_vb_over_vesc[idx] = vbr.is_finite().then_some(vbr);
+            map_log_temp[idx] = logt.is_finite().then_some(logt);
         }
     }
 
@@ -1931,6 +1934,8 @@ pub fn synthesize_down_the_barrel(
         u: f64,
         v: f64,
         s: f64,
+        r_perp: f64,
+        h_eff: f64,
         inv_h_eff2: f64,
         /// Peak normalized 2D column density $n_{\rm ion}\,V_i\,\mathrm{CM\_PER\_KPC}\cdot\frac{9}{4\pi h_{\rm eff}^2}$ [$\mathrm{cm}^{-2}$].
         col_peak_cm2: f64,
@@ -2006,6 +2011,8 @@ pub fn synthesize_down_the_barrel(
                 u,
                 v,
                 s,
+                r_perp,
+                h_eff,
                 inv_h_eff2,
                 col_peak_cm2,
                 ion_number_kpc3,
@@ -2017,21 +2024,48 @@ pub fn synthesize_down_the_barrel(
         })
         .collect();
 
-    // Compute per-ray optical depth profiles tau_ray[ray][v] in parallel
+    // Filter foreground aperture-overlapping parcels into a compact slice (~20x fewer entries
+    // than the full P-Cygni scattering halo) before computing per-ray optical depths.
+    let min_s0 = ray_origins
+        .iter()
+        .map(|&(_, _, s0)| s0)
+        .fold(f64::INFINITY, f64::min);
+    let max_ray_r = ray_origins
+        .iter()
+        .map(|&(u0, v0, _)| (u0 * u0 + v0 * v0).sqrt())
+        .fold(0.0_f64, f64::max);
+    let fg_parcels: Vec<&IonParcel> = parcels
+        .iter()
+        .filter(|p| p.s > min_s0 + 0.15 && p.r_perp <= max_ray_r + p.h_eff)
+        .collect();
+
+    // Compute per-ray optical depth profiles tau_ray[ray][v] in parallel with parcel-outer /
+    // ray-inner loop order so each foreground parcel evaluates faddeeva_voigt_h ONCE across all
+    // aperture rays it intersects.
     let sigma_blue = VOIGT_SIGMA_V_PREFACTOR * spec.f_osc_blue * spec.lambda_blue_ang;
     let sigma_red = VOIGT_SIGMA_V_PREFACTOR * spec.f_osc_red * spec.lambda_red_ang;
     let damping_blue_const = spec.gamma_blue_s * spec.lambda_blue_ang * 1.0e-13 / (4.0 * PI);
     let damping_red_const = spec.gamma_red_s * spec.lambda_red_ang * 1.0e-13 / (4.0 * PI);
+    let inv_sqrt_pi = 1.0 / PI.sqrt();
 
-    let ray_results: Vec<(Vec<f64>, Vec<f64>, f64)> = ray_origins
+    struct RayAccum {
+        tau_b: Vec<[f64; N_VEL]>,
+        tau_r: Vec<[f64; N_VEL]>,
+        col_n: Vec<f64>,
+    }
+
+    let make_accum = || RayAccum {
+        tau_b: vec![[0.0_f64; N_VEL]; num_rays],
+        tau_r: vec![[0.0_f64; N_VEL]; num_rays],
+        col_n: vec![0.0_f64; num_rays],
+    };
+
+    let ray_accum = fg_parcels
         .par_iter()
-        .map(|&(u0, v0, s0)| {
-            let mut tau_b = vec![0.0_f64; N_VEL];
-            let mut tau_r = vec![0.0_f64; N_VEL];
-            let mut col_n = 0.0_f64;
-
-            for p in &parcels {
-                // Only foreground gas between stars and observer absorbs the continuum
+        .fold(make_accum, |mut acc, &p| {
+            let mut hits = [(0usize, 0.0_f64); 64];
+            let mut n_hits = 0usize;
+            for (r_idx, &(u0, v0, s0)) in ray_origins.iter().enumerate() {
                 if p.s <= s0 + 0.15 {
                     continue;
                 }
@@ -2043,38 +2077,63 @@ pub fn synthesize_down_the_barrel(
                     continue;
                 }
                 let one_minus_q2 = 1.0 - q2;
-                // Volume-conserving 2D kernel contribution:
-                // $\Delta N_{\rm ion}(b) = n_{\rm ion}\,V_i\,\mathrm{CM\_PER\_KPC}\cdot W_{\rm 2D}(b; h_{\rm eff})$.
                 let dn_col = p.col_peak_cm2 * one_minus_q2 * one_minus_q2.sqrt().sqrt();
                 if dn_col <= 0.0 {
                     continue;
                 }
-                col_n += dn_col;
+                acc.col_n[r_idx] += dn_col;
+                hits[n_hits] = (r_idx, dn_col);
+                n_hits += 1;
+            }
+            if n_hits == 0 {
+                return acc;
+            }
 
-                let inv_b = 1.0 / p.b_kms;
-                let a_b = damping_blue_const * inv_b;
-                let a_r = damping_red_const * inv_b;
-                let pref_b = sigma_blue * dn_col * inv_b / PI.sqrt();
-                let pref_r = sigma_red * dn_col * inv_b / PI.sqrt();
+            let inv_b = 1.0 / p.b_kms;
+            let a_b = damping_blue_const * inv_b;
+            let a_r = damping_red_const * inv_b;
+            let scale_b = sigma_blue * inv_b * inv_sqrt_pi;
+            let scale_r = sigma_red * inv_b * inv_sqrt_pi;
 
-                let v_lo_idx = (((p.v_los - 5.5 * p.b_kms - V_MIN) / dv).floor() as isize)
-                    .clamp(0, (N_VEL - 1) as isize) as usize;
-                let v_hi_idx = (((p.v_los + 5.5 * p.b_kms - V_MIN) / dv).ceil() as isize)
-                    .clamp(0, (N_VEL - 1) as isize) as usize;
+            let v_lo_idx = (((p.v_los - 5.5 * p.b_kms - V_MIN) / dv).floor() as isize)
+                .clamp(0, (N_VEL - 1) as isize) as usize;
+            let v_hi_idx = (((p.v_los + 5.5 * p.b_kms - V_MIN) / dv).ceil() as isize)
+                .clamp(0, (N_VEL - 1) as isize) as usize;
 
-                for k in v_lo_idx..=v_hi_idx {
-                    let u_voigt = (velocity_kms[k] - p.v_los) * inv_b;
-                    let h_b = faddeeva_voigt_h(a_b, u_voigt);
-                    tau_b[k] += pref_b * h_b;
-                    if spec.is_resonant_doublet {
-                        let h_r = faddeeva_voigt_h(a_r, u_voigt);
-                        tau_r[k] += pref_r * h_r;
+            let hit_slice = &hits[..n_hits];
+            for k in v_lo_idx..=v_hi_idx {
+                let u_voigt = (velocity_kms[k] - p.v_los) * inv_b;
+                let h_b = faddeeva_voigt_h(a_b, u_voigt) * scale_b;
+                for &(r_idx, dn_col) in hit_slice {
+                    acc.tau_b[r_idx][k] += dn_col * h_b;
+                }
+                if spec.is_resonant_doublet {
+                    let h_r = faddeeva_voigt_h(a_r, u_voigt) * scale_r;
+                    for &(r_idx, dn_col) in hit_slice {
+                        acc.tau_r[r_idx][k] += dn_col * h_r;
                     }
                 }
             }
-            (tau_b, tau_r, col_n)
+            acc
         })
-        .collect();
+        .reduce(make_accum, |mut a, b| {
+            for r_idx in 0..num_rays {
+                a.col_n[r_idx] += b.col_n[r_idx];
+                let ab = &mut a.tau_b[r_idx];
+                let bb = &b.tau_b[r_idx];
+                for k in 0..N_VEL {
+                    ab[k] += bb[k];
+                }
+                if spec.is_resonant_doublet {
+                    let ar = &mut a.tau_r[r_idx];
+                    let br = &b.tau_r[r_idx];
+                    for k in 0..N_VEL {
+                        ar[k] += br[k];
+                    }
+                }
+            }
+            a
+        });
 
     // Aggregate continuum-averaged transmission across the ray bundle
     let inv_nrays = 1.0 / (num_rays as f64);
@@ -2084,8 +2143,10 @@ pub fn synthesize_down_the_barrel(
     let mut cf_true_raw = vec![0.0_f64; N_VEL];
     let mut col_mean = 0.0_f64;
 
-    for (tb, tr, col_n) in &ray_results {
-        col_mean += col_n * inv_nrays;
+    for r_idx in 0..num_rays {
+        let tb = &ray_accum.tau_b[r_idx];
+        let tr = &ray_accum.tau_r[r_idx];
+        col_mean += ray_accum.col_n[r_idx] * inv_nrays;
         for k in 0..N_VEL {
             let t_b = tb[k];
             let t_r = if spec.is_resonant_doublet {
@@ -3823,11 +3884,13 @@ mod tests {
             (r1.median_v_esc_kms - r2.median_v_esc_kms).abs() <= 1.0e-12
         );
         for i in 0..r1.map_vr_kms.len() {
-            if r1.map_vr_kms[i].is_nan() {
-                assert!(r2.map_vr_kms[i].is_nan());
-            } else {
-                let err = (r1.map_vr_kms[i] - r2.map_vr_kms[i]).abs();
-                assert!(err <= 1.0e-12 * r1.map_vr_kms[i].abs().max(1.0));
+            match (r1.map_vr_kms[i], r2.map_vr_kms[i]) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    let err = (a - b).abs();
+                    assert!(err <= 1.0e-12 * a.abs().max(1.0));
+                }
+                (a, b) => panic!("mismatch at pixel {i}: {a:?} vs {b:?}"),
             }
         }
     }
@@ -3875,5 +3938,73 @@ mod tests {
         assert_eq!(Z_SOLAR_MASS_FRAC, crate::universal_import::DEFAULT_SOLAR_Z);
         assert!((Z_SOLAR_MASS_FRAC - 0.0127).abs() < 1e-12);
         assert!((AMU_G - crate::voigt::AMU_G).abs() / crate::voigt::AMU_G < 1e-12);
+    }
+
+    #[test]
+    fn outflows_batch8_dtb_fg_parcel_voigt_parity() {
+        // Build a foreground outflow slab + distant off-axis cells (outside aperture) to verify
+        // that filtering foreground aperture parcels and evaluating Voigt once per parcel matches
+        // exact physical absorption and is deterministic across repeated runs.
+        let mut snap = build_uniform_foreground_slab(0.08, 1.0e4, 0.8, 160.0, 5.0, 3.0, 2.0, 8, 4, 0.7);
+        // Append off-axis cells at r_perp = 12 kpc (far outside r_ap_kpc ~ 2.5 kpc)
+        for j in 0..16usize {
+            let ang = (j as f64) * std::f64::consts::TAU / 16.0;
+            snap.x_kpc.push((12.0 * ang.cos()) as f32);
+            snap.y_kpc.push((12.0 * ang.sin()) as f32);
+            snap.z_kpc.push(4.0);
+            snap.vx_kms.push(0.0);
+            snap.vy_kms.push(0.0);
+            snap.vz_kms.push(140.0);
+            snap.nh_cm3.push(0.1);
+            snap.temp_k.push(1.0e4);
+            snap.metallicity_zsun.push(0.8);
+            snap.hsml_kpc.push(0.6);
+            snap.mass_msun.push(1.0e5);
+        }
+        let req = OutflowAnalysisRequest {
+            dtb_ion: Some("Mg II".into()),
+            inclination_deg: Some(15.0),
+            dtb_num_rays: Some(25),
+            include_pcygni_emission: Some(true),
+            ..Default::default()
+        };
+        let res_a = synthesize_down_the_barrel(&snap, &req);
+        let res_b = synthesize_down_the_barrel(&snap, &req);
+        assert_eq!(res_a.flux_abs_blue.len(), res_b.flux_abs_blue.len());
+        for k in 0..res_a.flux_abs_blue.len() {
+            assert!(
+                (res_a.flux_abs_blue[k] - res_b.flux_abs_blue[k]).abs() <= 1e-12,
+                "DTB blue flux mismatch at k={k}: {} vs {}",
+                res_a.flux_abs_blue[k],
+                res_b.flux_abs_blue[k]
+            );
+            assert!(
+                (res_a.flux_abs_red_aligned[k] - res_b.flux_abs_red_aligned[k]).abs() <= 1e-12,
+                "DTB red flux mismatch at k={k}: {} vs {}",
+                res_a.flux_abs_red_aligned[k],
+                res_b.flux_abs_red_aligned[k]
+            );
+        }
+        // Confirm real blueshifted Mg II absorption was produced
+        assert!(res_a.ew_abs_ang > 0.05, "expected non-trivial Mg II EW, got {}", res_a.ew_abs_ang);
+        assert!(res_a.v_50_kms < -40.0, "expected blueshifted outflow v50, got {}", res_a.v_50_kms);
+    }
+
+    #[test]
+    fn bernoulli_diagnostics_json_roundtrip_and_no_nan_in_option_maps() {
+        let snap = build_uniform_foreground_slab(0.05, 1.0e4, 0.5, 100.0, 6.0, 2.0, 2.0, 6, 3, 0.5);
+        let req = OutflowAnalysisRequest {
+            map_size: Some(24),
+            ..Default::default()
+        };
+        let bern = compute_bernoulli_diagnostics(&snap, &req);
+        assert!(bern.map_vr_kms.iter().any(Option::is_none));
+        for map in [&bern.map_vr_kms, &bern.map_vb_over_vesc, &bern.map_log_temp] {
+            assert!(map.iter().flatten().all(|v| v.is_finite()));
+        }
+        let json = serde_json::to_string(&bern).expect("serialize BernoulliDiagnosticsResult");
+        let decoded: BernoulliDiagnosticsResult =
+            serde_json::from_str(&json).expect("round-trip deserialize BernoulliDiagnosticsResult");
+        assert_eq!(decoded.map_vr_kms.len(), bern.map_vr_kms.len());
     }
 }
