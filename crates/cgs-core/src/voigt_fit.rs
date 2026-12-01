@@ -5459,20 +5459,34 @@ mod tests {
         };
         assert!(fit_voigt_lm(&too_many_tr).is_err());
 
-        // 4. COS LSF kernel radius in LsfPlan::build is capped at MAX_COS_LSF_RADIUS
-        let plan = LsfPlan::build(
-            4096,
-            0.01,
-            1215.67,
-            None,
-            Some(crate::cos_lsf::CosLsf::CosG130mLp4),
+        // 4. Fine-grid COS LSF uses LsfPlan::CosFft and preserves the exact full kernel
+        let n_fine = 4096usize;
+        let dv_fine = 0.1_f64;
+        let lam = 1215.67_f64;
+        let lsf = crate::cos_lsf::CosLsf::CosG130mLp4;
+        let plan = LsfPlan::build(n_fine, dv_fine, lam, None, Some(lsf));
+        assert!(
+            matches!(plan, LsfPlan::CosFft { .. }),
+            "expected CosFft plan for wide COS LSF kernel on fine grid, got {plan:?}"
         );
-        match plan {
-            LsfPlan::Direct { radius, .. } => {
-                assert!(radius <= crate::voigt::MAX_COS_LSF_RADIUS as usize);
-            }
-            _ => panic!("expected Direct COS LSF plan"),
-        }
+        let flux_fine: Vec<f64> = (0..n_fine)
+            .map(|i| {
+                let v = (i as f64 - (n_fine as f64) * 0.5) * dv_fine;
+                1.0 - 0.8 * (-0.5 * (v / 8.0).powi(2)).exp()
+            })
+            .collect();
+        let mut plan_out = vec![0.0; n_fine];
+        plan.convolve_into(&flux_fine, &mut plan_out);
+        let direct_ref = lsf.convolve(&flux_fine, dv_fine, lam);
+        let max_diff = plan_out
+            .iter()
+            .zip(&direct_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-12,
+            "LsfPlan::CosFft must match CosLsf::convolve to machine precision (max_diff={max_diff:.3e})"
+        );
     }
 
     #[test]

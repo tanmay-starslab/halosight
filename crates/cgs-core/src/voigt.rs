@@ -1260,6 +1260,13 @@ pub(crate) enum LsfPlan {
     None,
     /// Precomputed discrete kernel (tabulated HST/COS LSF or direct Gaussian LSF).
     Direct { kernel: Vec<f64>, radius: usize },
+    /// Cached radix-2 FFT convolution for wide tabulated HST/COS LSF kernels on fine grids,
+    /// preserving the exact full kernel (up to `n` pixels) in O(n log n) time without truncation.
+    CosFft {
+        lsf: crate::cos_lsf::CosLsf,
+        dv: f64,
+        lambda_a: f64,
+    },
     /// Coarse-grid Gaussian LSF when `sigma_pix > MAX_LSF_PIXELS_PER_SIGMA`.
     Coarse { dv: f64, resolving_power: f64 },
 }
@@ -1281,8 +1288,10 @@ impl LsfPlan {
         }
         if let Some(lsf) = cos_lsf {
             if lambda_a.is_finite() && crate::cos_lsf::CosLsf::covers(lambda_a) {
-                let max_radius = n.min(MAX_COS_LSF_RADIUS as usize);
-                let kernel = lsf.kernel(lambda_a, dv, max_radius);
+                if lsf.uses_fft(n, dv, lambda_a) {
+                    return Self::CosFft { lsf, dv, lambda_a };
+                }
+                let kernel = lsf.kernel(lambda_a, dv, n);
                 let radius = kernel.len() / 2;
                 return Self::Direct { kernel, radius };
             }
@@ -1313,6 +1322,10 @@ impl LsfPlan {
             Self::None => out.copy_from_slice(flux),
             Self::Direct { kernel, radius } => {
                 convolve_lsf_with_kernel_into(flux, kernel, *radius, out);
+            }
+            Self::CosFft { lsf, dv, lambda_a } => {
+                let conv = lsf.convolve(flux, *dv, *lambda_a);
+                out.copy_from_slice(&conv);
             }
             Self::Coarse {
                 dv,
@@ -1499,14 +1512,17 @@ pub fn fit_voigt_components_with_lsf(
     }
 
     let v_slice = &v_grid[..n];
-    let (v_lo, v_hi) = v_slice
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-            (lo.min(v), hi.max(v))
-        });
-    if !v_lo.is_finite() || !v_hi.is_finite() || v_lo > v_hi {
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    let mut n_finite = 0usize;
+    for &v in v_slice {
+        if v.is_finite() {
+            v_lo = v_lo.min(v);
+            v_hi = v_hi.max(v);
+            n_finite += 1;
+        }
+    }
+    if n_finite == 0 || !v_lo.is_finite() || !v_hi.is_finite() || v_lo > v_hi {
         return VoigtFitResult {
             components: Vec::new(),
             model_flux: vec![1.0; n],
@@ -1768,7 +1784,7 @@ pub fn fit_voigt_components_with_lsf(
         }
     }
 
-    let dof = (n as isize - (3 * components.len()) as isize).max(1) as f64;
+    let dof = (n_finite as isize - (3 * components.len()) as isize).max(1) as f64;
     VoigtFitResult {
         components,
         model_flux: best_model,
@@ -3162,6 +3178,39 @@ mod tests {
         );
         assert!(res_all_nan.components.is_empty());
         assert!(res_all_nan.reduced_chi2.is_finite());
+
+        // 4. Reduced chi-square DOF counts only finite v_grid pixels (not NaN entries)
+        let mut v_many_nan: Vec<f64> = (-5..=5).map(|i| i as f64 * 20.0).collect();
+        let mut f_many_nan = vec![0.9; v_many_nan.len()]; // flat offset from continuum=1.0 -> non-zero chi2
+        let mut e_many_nan = vec![0.1; v_many_nan.len()];
+        let res_clean = fit_voigt_components_with_lsf(
+            IonId::OVI,
+            &v_many_nan,
+            &f_many_nan,
+            &e_many_nan,
+            None,
+            None,
+            0,
+        );
+        // Append 100 NaN velocity pixels: reduced_chi2 must remain identical
+        v_many_nan.extend(std::iter::repeat_n(f64::NAN, 100));
+        f_many_nan.extend(std::iter::repeat_n(0.9, 100));
+        e_many_nan.extend(std::iter::repeat_n(0.1, 100));
+        let res_padded = fit_voigt_components_with_lsf(
+            IonId::OVI,
+            &v_many_nan,
+            &f_many_nan,
+            &e_many_nan,
+            None,
+            None,
+            0,
+        );
+        assert!(
+            (res_padded.reduced_chi2 - res_clean.reduced_chi2).abs() < 1e-12,
+            "reduced_chi2 was diluted by NaN pixels: padded={} vs clean={}",
+            res_padded.reduced_chi2,
+            res_clean.reduced_chi2
+        );
     }
 
     #[test]
