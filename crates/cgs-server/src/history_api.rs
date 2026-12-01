@@ -523,6 +523,18 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !has_h5py {
+            if std::env::var("CGS_REQUIRE_H5").ok().as_deref() == Some("1")
+                || matches!(
+                    std::env::var("CI")
+                        .ok()
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("1" | "true")
+                )
+            {
+                panic!("CGS_REQUIRE_H5=1 or CI is set but h5py/numpy not available in {python}");
+            }
             return;
         }
 

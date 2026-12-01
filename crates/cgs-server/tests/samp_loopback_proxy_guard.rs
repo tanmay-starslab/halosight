@@ -1,8 +1,8 @@
-//! Integration test verifying that the SAMP XML-RPC loopback client in `AppState`
+//! Integration tests verifying that the SAMP XML-RPC loopback client in `AppState`
 //! ignores environment proxy variables (`HTTP_PROXY` / `ALL_PROXY`) and refuses HTTP redirects.
 //!
-//! Runs in its own integration-test binary so setting process-wide proxy env vars cannot race
-//! with other tests in `cgs-server`.
+//! Runs in its own integration-test binary, and serializes all process-wide environment
+//! mutations behind an async `Mutex` + RAII restore guard so tests never race or leak env state.
 
 use axum::{
     body::Body,
@@ -12,11 +12,71 @@ use axum::{
 };
 use cgs_server::{build_router, AppState};
 use http_body_util::BodyExt;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, OnceLock,
 };
+use tokio::sync::Mutex;
 use tower::ServiceExt;
+
+static ENV_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn env_mutex() -> &'static Mutex<()> {
+    ENV_MUTEX.get_or_init(|| Mutex::new(()))
+}
+
+/// RAII guard that restores modified process environment variables on drop (including panics).
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvGuard {
+    fn apply(changes: &[(&'static str, Option<&str>)]) -> Self {
+        let mut saved = Vec::with_capacity(changes.len());
+        for &(key, val) in changes {
+            saved.push((key, std::env::var_os(key)));
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// RAII temp file/directory cleanup guard scoped by PID + atomic counter.
+struct TempPathGuard(PathBuf);
+
+impl TempPathGuard {
+    fn unique(prefix: &str) -> Self {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id())))
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
 
 fn xmlrpc_struct_response(pairs: &[(&str, &str)]) -> String {
     let mut members = String::new();
@@ -31,7 +91,9 @@ fn xmlrpc_struct_response(pairs: &[(&str, &str)]) -> String {
 }
 
 #[tokio::test]
-async fn samp_loopback_client_ignores_env_proxies_and_refuses_redirects() {
+async fn samp_loopback_client_ignores_env_proxies() {
+    let _env_lock = env_mutex().lock().await;
+
     // 1. Mock HTTP proxy that counts any attempt to route SAMP traffic through it.
     let proxy_hits = Arc::new(AtomicUsize::new(0));
     let proxy_hits_srv = proxy_hits.clone();
@@ -77,35 +139,32 @@ async fn samp_loopback_client_ignores_env_proxies_and_refuses_redirects() {
         let _ = axum::serve(hub_listener, hub_app).await;
     });
 
-    // Configure poison proxy env vars BEFORE constructing AppState so default reqwest clients
-    // would honor them while `samp_http_client` (.no_proxy()) must bypass them.
-    let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
-    std::env::set_var("HTTP_PROXY", &proxy_url);
-    std::env::set_var("http_proxy", &proxy_url);
-    std::env::set_var("ALL_PROXY", &proxy_url);
-    std::env::set_var("all_proxy", &proxy_url);
-    std::env::remove_var("NO_PROXY");
-    std::env::remove_var("no_proxy");
-
-    let lockfile_path = std::env::temp_dir().join(format!(
-        "cgs-samp-proxy-guard-{}.samp",
-        std::process::id()
-    ));
+    let lockfile = TempPathGuard::unique("cgs-samp-proxy-guard.samp");
     std::fs::write(
-        &lockfile_path,
+        &lockfile.0,
         format!(
             "samp.secret=proxy-guard-secret\nsamp.hub.xmlrpc.url=http://127.0.0.1:{}/xmlrpc\nsamp.profile.version=1.3\n",
             hub_addr.port()
         ),
     )
     .unwrap();
-    std::env::set_var("CGS_SAMP_LOCKFILE", &lockfile_path);
+    let lockfile_str = lockfile.0.to_string_lossy().into_owned();
+    let proxy_url = format!("http://127.0.0.1:{}", proxy_addr.port());
 
-    let cache_dir = std::env::temp_dir().join(format!(
-        "cgs-samp-proxy-guard-cache-{}",
-        std::process::id()
-    ));
-    let state = AppState::new("ui/dist", &cache_dir);
+    // Configure poison proxy env vars BEFORE constructing AppState so default reqwest clients
+    // would honor them while `samp_http_client` (.no_proxy()) must bypass them.
+    let _env_guard = EnvGuard::apply(&[
+        ("HTTP_PROXY", Some(&proxy_url)),
+        ("http_proxy", Some(&proxy_url)),
+        ("ALL_PROXY", Some(&proxy_url)),
+        ("all_proxy", Some(&proxy_url)),
+        ("NO_PROXY", None),
+        ("no_proxy", None),
+        ("CGS_SAMP_LOCKFILE", Some(&lockfile_str)),
+    ]);
+
+    let cache_dir = TempPathGuard::unique("cgs-samp-proxy-guard-cache");
+    let state = AppState::new("ui/dist", &cache_dir.0);
     let app = build_router(state.clone());
 
     let resp = app
@@ -120,7 +179,10 @@ async fn samp_loopback_client_ignores_env_proxies_and_refuses_redirects() {
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["hub_detected"], true, "expected hub_detected=true: {json}");
+    assert_eq!(
+        json["hub_detected"], true,
+        "expected hub_detected=true: {json}"
+    );
     assert_eq!(json["connected"], true, "expected connected=true: {json}");
     assert_eq!(
         proxy_hits.load(Ordering::SeqCst),
@@ -132,8 +194,94 @@ async fn samp_loopback_client_ignores_env_proxies_and_refuses_redirects() {
         "expected direct loopback XML-RPC calls to reach the mock hub"
     );
 
-    let _ = std::fs::remove_file(&lockfile_path);
-    let _ = std::fs::remove_dir_all(&cache_dir);
     proxy_handle.abort();
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn samp_loopback_client_refuses_http_redirects() {
+    let _env_lock = env_mutex().lock().await;
+
+    // 1. Sentinel listener that must NEVER be contacted via redirect.
+    let sentinel_hits = Arc::new(AtomicUsize::new(0));
+    let sentinel_hits_srv = sentinel_hits.clone();
+    let sentinel_app = Router::new().fallback(move || {
+        let hits = sentinel_hits_srv.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, "sentinel should never be reached")
+        }
+    });
+    let sentinel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sentinel_addr = sentinel_listener.local_addr().unwrap();
+    let sentinel_handle = tokio::spawn(async move {
+        let _ = axum::serve(sentinel_listener, sentinel_app).await;
+    });
+
+    // 2. Mock loopback SAMP hub that responds with 302 Found pointing to the sentinel listener.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_srv = redirect_hits.clone();
+    let sentinel_target = format!("http://127.0.0.1:{}/ssrf-sentinel", sentinel_addr.port());
+    let hub_app = Router::new().route(
+        "/xmlrpc",
+        post(move || {
+            let hits = redirect_hits_srv.clone();
+            let loc = sentinel_target.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::FOUND, [(header::LOCATION, loc)], "")
+            }
+        }),
+    );
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let hub_handle = tokio::spawn(async move {
+        let _ = axum::serve(hub_listener, hub_app).await;
+    });
+
+    let lockfile = TempPathGuard::unique("cgs-samp-redirect-guard.samp");
+    std::fs::write(
+        &lockfile.0,
+        format!(
+            "samp.secret=redirect-guard-secret\nsamp.hub.xmlrpc.url=http://127.0.0.1:{}/xmlrpc\nsamp.profile.version=1.3\n",
+            hub_addr.port()
+        ),
+    )
+    .unwrap();
+    let lockfile_str = lockfile.0.to_string_lossy().into_owned();
+
+    let _env_guard = EnvGuard::apply(&[("CGS_SAMP_LOCKFILE", Some(&lockfile_str))]);
+
+    let cache_dir = TempPathGuard::unique("cgs-samp-redirect-guard-cache");
+    let state = AppState::new("ui/dist", &cache_dir.0);
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/vo/samp/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json["connected"], false,
+        "SAMP client must report disconnected when hub responds with 302 redirect: {json}"
+    );
+    assert!(
+        redirect_hits.load(Ordering::SeqCst) >= 1,
+        "expected SAMP client to contact the redirecting mock hub"
+    );
+    assert_eq!(
+        sentinel_hits.load(Ordering::SeqCst),
+        0,
+        "SAMP loopback client must refuse 302 redirects and never contact the redirect target"
+    );
+
+    sentinel_handle.abort();
     hub_handle.abort();
 }

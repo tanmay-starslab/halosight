@@ -225,7 +225,7 @@ mod tests {
     fn test_router() -> axum::Router {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w54a-blind-finder-test"),
+            crate::test_temp::unique_test_dir("cgs-w54a-blind-finder-test"),
         );
         build_router(state)
     }

@@ -231,7 +231,7 @@ mod tests {
     async fn test_galactic_dynamics_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w62a-galdyn-test"),
+            crate::test_temp::unique_test_dir("cgs-w62a-galdyn-test"),
         );
         let app = build_router(state);
 

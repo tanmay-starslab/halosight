@@ -212,7 +212,7 @@ mod tests {
     async fn test_stellar_evo_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w60b-stellar-evo-test"),
+            crate::test_temp::unique_test_dir("cgs-w60b-stellar-evo-test"),
         );
         let app = build_router(state);
 

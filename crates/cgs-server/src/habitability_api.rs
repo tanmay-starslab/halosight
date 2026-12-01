@@ -260,7 +260,7 @@ mod tests {
     async fn test_habitability_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w65b-habitability-ebm-test"),
+            crate::test_temp::unique_test_dir("cgs-w65b-habitability-ebm-test"),
         );
         let app = build_router(state);
 

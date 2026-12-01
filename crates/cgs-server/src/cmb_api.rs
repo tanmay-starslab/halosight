@@ -217,7 +217,7 @@ mod tests {
     async fn test_cmb_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w61a-cmb-spectra-test"),
+            crate::test_temp::unique_test_dir("cgs-w61a-cmb-spectra-test"),
         );
         let app = build_router(state);
 

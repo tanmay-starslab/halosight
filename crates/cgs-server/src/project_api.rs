@@ -179,7 +179,7 @@ mod tests {
     async fn test_project_bundler_api_routes_roundtrip() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w60c-project-api-test"),
+            crate::test_temp::unique_test_dir("cgs-w60c-project-api-test"),
         );
         let app = build_router(state);
 
