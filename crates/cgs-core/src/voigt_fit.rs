@@ -26,7 +26,9 @@
 use crate::cos_lsf::CosLsf;
 use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
-use crate::voigt::{apply_photon_noise, voigt_profile_slice, LsfPlan, SQRT_PI_E2_OVER_MEC};
+use crate::voigt::{
+    apply_photon_noise, voigt_profile_slice, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
+};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
@@ -41,6 +43,19 @@ pub const LOG_N_MAX: f64 = 22.5;
 pub const B_KMS_MIN: f64 = 1.0;
 pub const B_KMS_MAX: f64 = 250.0;
 pub const MAX_VOIGT_COMPONENTS: usize = 8;
+/// Maximum number of transitions allowed in a single [`fit_voigt_lm`] request.
+pub const MAX_VOIGT_FIT_TRANSITIONS: usize = 16;
+/// Maximum number of columns (`TFIELDS`) accepted in a FITS BINTABLE extension.
+const MAX_FITS_TFIELDS: usize = 1024;
+
+fn validate_redshift(z: f64) -> Result<f64, String> {
+    if !z.is_finite() || z <= -0.99 {
+        return Err(format!(
+            "Invalid redshift z={z}: must be finite and greater than -0.99"
+        ));
+    }
+    Ok(z)
+}
 
 // ============================================================================
 // 1. Offline Rest-Wavelength Atomic Line-ID Catalog (54 transitions)
@@ -983,6 +998,16 @@ fn resolve_transition(
     if n < 5 {
         return Err("Transition spectrum must have at least 5 velocity/flux pixels".into());
     }
+    if n > MAX_FIT_PIXELS {
+        return Err(format!(
+            "Transition spectrum has {n} pixels, exceeding maximum allowed ({MAX_FIT_PIXELS})"
+        ));
+    }
+    if !t.vel_kms[..n].iter().all(|v| v.is_finite()) {
+        return Err("Transition velocity grid contains non-finite values".into());
+    }
+    let v_fit_min = v_fit_min.filter(|v| v.is_finite());
+    let v_fit_max = v_fit_max.filter(|v| v.is_finite());
     let cat = t.line_id.as_deref().and_then(lookup_line);
     let lambda_rest_a = t
         .lambda_rest_a
@@ -1470,6 +1495,16 @@ fn apply_ties(comps: &mut [CompState], guesses: &[VoigtComponentGuess]) {
 }
 
 fn clamp_comp(c: &mut CompState, v_lo: f64, v_hi: f64) {
+    let v_mid = 0.5 * (v_lo + v_hi);
+    if !c.v.is_finite() {
+        c.v = v_mid;
+    }
+    if !c.log_n.is_finite() {
+        c.log_n = 14.0;
+    }
+    if !c.b.is_finite() {
+        c.b = 20.0;
+    }
     c.v = c.v.clamp(v_lo, v_hi);
     c.log_n = c.log_n.clamp(LOG_N_MIN, LOG_N_MAX);
     c.b = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
@@ -1479,6 +1514,12 @@ fn clamp_comp(c: &mut CompState, v_lo: f64, v_hi: f64) {
 pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     if req.transitions.is_empty() {
         return Err("At least one transition spectrum is required for Voigt fitting".into());
+    }
+    if req.transitions.len() > MAX_VOIGT_FIT_TRANSITIONS {
+        return Err(format!(
+            "Too many transitions ({}, maximum allowed is {MAX_VOIGT_FIT_TRANSITIONS})",
+            req.transitions.len()
+        ));
     }
 
     let mut transitions = Vec::with_capacity(req.transitions.len());
@@ -1502,6 +1543,9 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         .flat_map(|t| t.vel_kms.iter().copied())
         .fold(f64::NEG_INFINITY, f64::max)
         + V_BOUND_MARGIN_KMS;
+    if !v_lo.is_finite() || !v_hi.is_finite() || v_lo > v_hi {
+        return Err("Transition velocity grids do not form a finite velocity range".into());
+    }
 
     let mut guesses: Vec<VoigtComponentGuess> = if req.initial_components.is_empty() {
         auto_seed_components(&transitions[0], 4)
@@ -2628,6 +2672,7 @@ pub fn parse_ascii_spectrum(
         x_min < 0.0 && x_max > 0.0 && x_max < 5000.0
     };
 
+    let z = validate_redshift(redshift_override.or(header_z).unwrap_or(0.0))?;
     let cat_line = header_ion.as_deref().and_then(lookup_line);
     let lambda_rest_a = lambda_rest_override
         .filter(|x| x.is_finite() && *x > 0.0)
@@ -2636,7 +2681,6 @@ pub fn parse_ascii_spectrum(
         .unwrap_or_else(|| {
             if !x_is_vel {
                 let mid = x_vals[n / 2];
-                let z = redshift_override.or(header_z).unwrap_or(0.0);
                 let rest_mid = mid / (1.0 + z);
                 // Pick closest catalog line if within 15 Å, else use midpoint
                 identify_lines_at_wavelength(mid, z, 15.0)
@@ -2647,10 +2691,6 @@ pub fn parse_ascii_spectrum(
                 1031.9261
             }
         });
-    let z = redshift_override
-        .filter(|v| v.is_finite())
-        .or(header_z)
-        .unwrap_or(0.0);
 
     let (vel_kms, wave_obs_a) = if x_is_vel {
         let v = x_vals[..n].to_vec();
@@ -2997,7 +3037,7 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
                 _ => {
                     if let Some(rest) = key.strip_prefix("TTYPE") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if idx >= 1 {
+                            if (1..=MAX_FITS_TFIELDS).contains(&idx) {
                                 if hdr.ttype.len() < idx {
                                     hdr.ttype.resize(idx, String::new());
                                 }
@@ -3006,7 +3046,7 @@ fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, 
                         }
                     } else if let Some(rest) = key.strip_prefix("TFORM") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if idx >= 1 {
+                            if (1..=MAX_FITS_TFIELDS).contains(&idx) {
                                 if hdr.tform.len() < idx {
                                     hdr.tform.resize(idx, String::new());
                                 }
@@ -3109,21 +3149,46 @@ fn read_bintable_col_f64(
         }
     };
 
+    if elem_bytes == 0 || col_offset >= table_bytes.len() {
+        return out;
+    }
+
     if repeat > 1 && n_rows >= 1 {
         // HST/COS x1d style: vector array stored inside row 0
         let base = col_offset;
         for k in 0..repeat {
-            let p = base + k * elem_bytes;
-            if p + elem_bytes <= table_bytes.len() {
-                out.push(decode_one(&table_bytes[p..p + elem_bytes]));
+            let Some(p) = k
+                .checked_mul(elem_bytes)
+                .and_then(|off| base.checked_add(off))
+            else {
+                break;
+            };
+            let Some(end) = p.checked_add(elem_bytes) else {
+                break;
+            };
+            if end > table_bytes.len() {
+                break;
             }
+            out.push(decode_one(&table_bytes[p..end]));
         }
     } else {
+        if row_stride == 0 {
+            return out;
+        }
         for r in 0..n_rows {
-            let p = r * row_stride + col_offset;
-            if p + elem_bytes <= table_bytes.len() {
-                out.push(decode_one(&table_bytes[p..p + elem_bytes]));
+            let Some(p) = r
+                .checked_mul(row_stride)
+                .and_then(|off| off.checked_add(col_offset))
+            else {
+                break;
+            };
+            let Some(end) = p.checked_add(elem_bytes) else {
+                break;
+            };
+            if end > table_bytes.len() {
+                break;
             }
+            out.push(decode_one(&table_bytes[p..end]));
         }
     }
     out
@@ -3145,13 +3210,20 @@ pub fn parse_fits_1d_spectrum(
     let primary = parse_hdu_header(bytes, 0)?;
     let primary_bpp = (primary.bitpix.unsigned_abs() as usize / 8).max(1);
     let primary_elems = match primary.naxis {
-        0 => 0,
+        0 => 0usize,
         1 => primary.naxis1,
-        2 => primary.naxis1.saturating_mul(primary.naxis2),
-        _ => primary.naxis1.saturating_mul(primary.naxis2),
+        _ => primary
+            .naxis1
+            .checked_mul(primary.naxis2)
+            .ok_or_else(|| "FITS primary HDU dimensions overflow".to_string())?,
     };
-    let primary_data_bytes = primary_elems * primary_bpp;
-    let primary_data_padded = primary_data_bytes.div_ceil(FITS_BLOCK_BYTES) * FITS_BLOCK_BYTES;
+    let primary_data_bytes = primary_elems
+        .checked_mul(primary_bpp)
+        .ok_or_else(|| "FITS primary HDU byte size overflow".to_string())?;
+    let primary_data_padded = primary_data_bytes
+        .div_ceil(FITS_BLOCK_BYTES)
+        .checked_mul(FITS_BLOCK_BYTES)
+        .ok_or_else(|| "FITS primary HDU padded byte size overflow".to_string())?;
 
     let mut object = if !primary.object.is_empty() {
         primary.object.clone()
@@ -3164,25 +3236,45 @@ pub fn parse_fits_1d_spectrum(
     let mut hdr_r = primary.resolv;
 
     // 1. Check for a BINTABLE extension first if primary has NAXIS=0 or is empty
-    let mut offset = primary.header_bytes + primary_data_padded;
-    while offset + FITS_BLOCK_BYTES <= bytes.len() {
+    let mut offset = primary
+        .header_bytes
+        .checked_add(primary_data_padded)
+        .ok_or_else(|| "FITS primary HDU offset overflow".to_string())?;
+    while offset
+        .checked_add(FITS_BLOCK_BYTES)
+        .is_some_and(|end| end <= bytes.len())
+    {
         let Ok(ext) = parse_hdu_header(bytes, offset) else {
             break;
         };
         let ext_bpp = (ext.bitpix.unsigned_abs() as usize / 8).max(1);
         let ext_elems = match ext.naxis {
-            0 => 0,
+            0 => 0usize,
             1 => ext.naxis1,
-            _ => ext.naxis1.saturating_mul(ext.naxis2),
+            _ => ext
+                .naxis1
+                .checked_mul(ext.naxis2)
+                .ok_or_else(|| "FITS extension HDU dimensions overflow".to_string())?,
         };
         let ext_data_raw = ext_elems
-            .saturating_add(ext.pcount)
-            .saturating_mul(ext.gcount)
-            .saturating_mul(ext_bpp);
-        let ext_data_start = offset + ext.header_bytes;
-        let ext_data_end = (ext_data_start + ext_data_raw).min(bytes.len());
+            .checked_add(ext.pcount)
+            .and_then(|v| v.checked_mul(ext.gcount))
+            .and_then(|v| v.checked_mul(ext_bpp))
+            .ok_or_else(|| "FITS extension HDU byte size overflow".to_string())?;
+        let ext_data_start = offset
+            .checked_add(ext.header_bytes)
+            .ok_or_else(|| "FITS extension HDU header offset overflow".to_string())?;
+        let ext_data_end = ext_data_start
+            .checked_add(ext_data_raw)
+            .map_or(bytes.len(), |end| end.min(bytes.len()));
 
         if ext.xtension.eq_ignore_ascii_case("BINTABLE") && ext.tfields >= 2 && ext.naxis2 >= 1 {
+            if ext.tfields > MAX_FITS_TFIELDS {
+                return Err(format!(
+                    "FITS BINTABLE TFIELDS={} exceeds maximum allowed ({MAX_FITS_TFIELDS})",
+                    ext.tfields
+                ));
+            }
             if !ext.object.is_empty() {
                 object = ext.object.clone();
             }
@@ -3202,11 +3294,17 @@ pub fn parse_fits_1d_spectrum(
                 let (rep, code, eb) = parse_tform(tf);
                 offsets.push(cur);
                 specs.push((rep, code, eb));
-                cur += rep * eb;
+                let col_bytes = rep
+                    .checked_mul(eb)
+                    .ok_or_else(|| "FITS BINTABLE column byte width overflow".to_string())?;
+                cur = cur
+                    .checked_add(col_bytes)
+                    .ok_or_else(|| "FITS BINTABLE row offset overflow".to_string())?;
             }
             let find_col = |needles: &[&str]| -> Option<usize> {
                 ext.ttype
                     .iter()
+                    .take(ext.tfields)
                     .position(|name| needles.iter().any(|nd| name.contains(nd)))
             };
             let vel_c = find_col(&["vel", "v_kms"]);
@@ -3218,6 +3316,9 @@ pub fn parse_fits_1d_spectrum(
             let x_c = vel_c.or(wave_c).unwrap_or(0);
             let tbl = &bytes[ext_data_start..ext_data_end];
             let read_c = |ci: usize| {
+                if ci >= specs.len() || ci >= offsets.len() {
+                    return Vec::new();
+                }
                 let (rep, code, eb) = specs[ci];
                 read_bintable_col_f64(tbl, ext.naxis1, ext.naxis2, offsets[ci], rep, code, eb)
             };
@@ -3238,7 +3339,7 @@ pub fn parse_fits_1d_spectrum(
 
                 let x_is_vel = vel_c.is_some() && x_c == vel_c.unwrap();
                 let cat_line = lookup_line(&ion_str);
-                let z = redshift_override.or(hdr_z).unwrap_or(0.0);
+                let z = validate_redshift(redshift_override.or(hdr_z).unwrap_or(0.0))?;
                 let lam0 = lambda_rest_override
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .or(hdr_lam)
@@ -3287,8 +3388,17 @@ pub fn parse_fits_1d_spectrum(
             }
         }
 
-        let ext_data_padded = ext_data_raw.div_ceil(FITS_BLOCK_BYTES) * FITS_BLOCK_BYTES;
-        offset = ext_data_start + ext_data_padded;
+        let ext_data_padded = ext_data_raw
+            .div_ceil(FITS_BLOCK_BYTES)
+            .checked_mul(FITS_BLOCK_BYTES)
+            .ok_or_else(|| "FITS extension HDU padded byte size overflow".to_string())?;
+        let next_offset = ext_data_start
+            .checked_add(ext_data_padded)
+            .ok_or_else(|| "FITS extension HDU next offset overflow".to_string())?;
+        if next_offset <= offset {
+            return Err("FITS extension HDU offset failed to advance".into());
+        }
+        offset = next_offset;
     }
 
     // 2. Otherwise parse Primary HDU NAXIS=1 or NAXIS=2 (e.g. CGS 4-row 1D spectrum FITS)
@@ -3296,17 +3406,24 @@ pub fn parse_fits_1d_spectrum(
         return Err("FITS file contains no readable 1D spectrum or BINTABLE extension".into());
     }
     let start = primary.header_bytes;
-    let end = (start + primary_data_bytes).min(bytes.len());
+    let end = start
+        .checked_add(primary_data_bytes)
+        .map_or(bytes.len(), |e| e.min(bytes.len()));
     let arr = decode_fits_array(&bytes[start..end], primary.bitpix, primary.bscale, primary.bzero)?;
     let n = primary.naxis1;
     let cat_line = lookup_line(&ion_str);
-    let z = redshift_override.or(hdr_z).unwrap_or(0.0);
+    let z = validate_redshift(redshift_override.or(hdr_z).unwrap_or(0.0))?;
 
-    if primary.naxis == 2 && primary.naxis2 >= 2 && arr.len() >= 2 * n {
+    if primary.naxis == 2
+        && primary.naxis2 >= 2
+        && n.checked_mul(2).is_some_and(|two_n| arr.len() >= two_n)
+    {
         // Row 0 = WAVE_OBS_A, Row 1 = FLUX, Row 2 (opt) = ERROR
         let row0 = &arr[0..n];
         let row1 = &arr[n..2 * n];
-        let row2 = if primary.naxis2 >= 3 && arr.len() >= 3 * n {
+        let row2 = if primary.naxis2 >= 3
+            && n.checked_mul(3).is_some_and(|three_n| arr.len() >= three_n)
+        {
             arr[2 * n..3 * n].to_vec()
         } else {
             vec![estimate_flux_rms(row1); n]
@@ -3358,6 +3475,9 @@ pub fn parse_fits_1d_spectrum(
     // NAXIS=1 primary spectrum using WCS CRVAL1 / CDELT1 / CRPIX1
     let flux_raw = arr[..n.min(arr.len())].to_vec();
     let n = flux_raw.len();
+    if n < 5 {
+        return Err("FITS primary HDU data is truncated (fewer than 5 pixels)".into());
+    }
     let crval1 = primary.crval1.unwrap_or(-300.0);
     let cdelt1 = primary.cdelt1.unwrap_or(2.0);
     let crpix1 = primary.crpix1.unwrap_or(1.0);
@@ -5097,5 +5217,304 @@ mod tests {
         let tex = format_voigt_apj_latex(&res, r"TNG50_Subhalo #488530 ($10^{12}$) \input{x}");
         assert!(tex.contains(r"TNG50\_Subhalo \#488530 (\$10\textasciicircum{}\{12\}\$) \textbackslash{}input\{x\}"));
         assert!(tex.contains(r"O\_VI 1032 \& 100\%"));
+    }
+
+    fn make_fits_header_block(cards: &[&str]) -> Vec<u8> {
+        let mut hdr = vec![b' '; FITS_BLOCK_BYTES];
+        for (i, card) in cards.iter().enumerate() {
+            let bytes = card.as_bytes();
+            let len = bytes.len().min(80);
+            hdr[i * 80..i * 80 + len].copy_from_slice(&bytes[..len]);
+        }
+        let end_off = cards.len() * 80;
+        hdr[end_off..end_off + 3].copy_from_slice(b"END");
+        hdr
+    }
+
+    #[test]
+    fn test_parse_fits_bintable_rejects_huge_tfields_and_bounds_loops() {
+        // 1. Huge TFIELDS must return Err rather than OOM aborting
+        let mut huge_tfields = make_fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+        ]);
+        huge_tfields.extend_from_slice(&make_fits_header_block(&[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    1",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =           1000000000",
+        ]));
+        let err = parse_fits_1d_spectrum(&huge_tfields, None, None, None, None)
+            .expect_err("huge TFIELDS must be rejected");
+        assert!(err.contains("TFIELDS"), "unexpected error: {err}");
+
+        // 2. Huge NAXIS2 / TFORM repeat must terminate immediately without hanging
+        let mut huge_naxis2 = make_fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+        ]);
+        huge_naxis2.extend_from_slice(&make_fits_header_block(&[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =        1000000000000",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    2",
+            "TTYPE1  = 'WAVE    '",
+            "TFORM1  = '1E      '",
+            "TTYPE2  = 'FLUX    '",
+            "TFORM2  = '1E      '",
+        ]));
+        assert!(parse_fits_1d_spectrum(&huge_naxis2, None, None, None, None).is_err());
+
+        // 3. Direct read_bintable_col_f64 with huge repeat / n_rows / zero stride
+        let tiny = [0u8; 16];
+        assert!(read_bintable_col_f64(&tiny, 8, 1_000_000_000_000, 0, 1, 'E', 4).len() <= 2);
+        assert!(read_bintable_col_f64(&tiny, 8, 1, 0, 1_000_000_000_000, 'E', 4).len() <= 4);
+        assert!(read_bintable_col_f64(&tiny, 0, 1_000_000_000_000, 0, 1, 'E', 4).is_empty());
+
+        // 4. Primary HDU overflow dimensions must return Err cleanly
+        let overflow_primary = make_fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -64",
+            "NAXIS   =                    2",
+            "NAXIS1  =  9999999999999999999",
+            "NAXIS2  =  9999999999999999999",
+        ]);
+        assert!(parse_fits_1d_spectrum(&overflow_primary, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn test_parse_fits_no_oob_on_ttype_gt_tfields_or_truncated_primary() {
+        // 1. TTYPE5 = 'WAVE' when TFIELDS = 2 must not panic with OOB
+        let mut ttype_gt_tfields = make_fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+        ]);
+        ttype_gt_tfields.extend_from_slice(&make_fits_header_block(&[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    6",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    2",
+            "TTYPE5  = 'WAVE    '",
+            "TTYPE6  = 'FLUX    '",
+            "TFORM1  = '1E      '",
+            "TFORM2  = '1E      '",
+        ]));
+        let mut tbl = vec![0u8; FITS_BLOCK_BYTES];
+        for r in 0..6 {
+            let v = (-50.0f32 + r as f32 * 20.0).to_be_bytes();
+            let f = 0.9f32.to_be_bytes();
+            tbl[r * 8..r * 8 + 4].copy_from_slice(&v);
+            tbl[r * 8 + 4..r * 8 + 8].copy_from_slice(&f);
+        }
+        ttype_gt_tfields.extend_from_slice(&tbl);
+        let parsed = parse_fits_1d_spectrum(&ttype_gt_tfields, None, None, None, None)
+            .expect("should ignore TTYPE > TFIELDS without panicking");
+        assert_eq!(parsed.vel_kms.len(), 6);
+
+        // 2. Truncated primary NAXIS=1 HDU (no data block after 2880-byte header) must return Err
+        let truncated_primary = make_fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    1",
+            "NAXIS1  =                  100",
+        ]);
+        let err = parse_fits_1d_spectrum(&truncated_primary, None, None, None, None)
+            .expect_err("truncated primary HDU must return Err instead of panicking");
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_fit_voigt_lm_rejects_non_finite_vel_caps_inputs_and_sanitizes_guesses() {
+        // 1. All-NaN vel_kms must return Err instead of panicking in f64::clamp
+        let nan_req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: vec![f64::NAN; 10],
+                flux: vec![0.8; 10],
+                flux_err: vec![0.05; 10],
+                resolving_power: None,
+                lsf: None,
+            }],
+            resolving_power: None,
+            lsf: None,
+            initial_components: vec![],
+            max_iterations: Some(5),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: None,
+        };
+        assert!(fit_voigt_lm(&nan_req).is_err());
+
+        // 2. Non-finite initial_components must be sanitized and produce finite results
+        let vel: Vec<f64> = (-20..=20).map(|i| i as f64 * 5.0).collect();
+        let flux = evaluate_voigt_transition_flux(
+            1031.9261,
+            0.1325,
+            4.149e8,
+            &vel,
+            &[(0.0, 14.2, 20.0)],
+            Some(20_000.0),
+        );
+        let finite_req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: vel.clone(),
+                flux: flux.clone(),
+                flux_err: vec![0.02; vel.len()],
+                resolving_power: Some(20_000.0),
+                lsf: None,
+            }],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: f64::NAN,
+                log10_n_cm2: f64::INFINITY,
+                b_kms: f64::NEG_INFINITY,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            max_iterations: Some(15),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: None,
+        };
+        let res = fit_voigt_lm(&finite_req).expect("sanitized initial guess should fit cleanly");
+        assert!(res.chi2.is_finite());
+        assert!(res.components[0].v_center_kms.is_finite());
+        assert!(res.components[0].log10_n_cm2.is_finite());
+        assert!(res.components[0].b_kms.is_finite());
+
+        // 3. Exceeding MAX_FIT_PIXELS or MAX_VOIGT_FIT_TRANSITIONS must return Err
+        let too_many_pix = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: (0..=MAX_FIT_PIXELS).map(|i| i as f64).collect(),
+                flux: vec![1.0; MAX_FIT_PIXELS + 1],
+                flux_err: vec![0.05; MAX_FIT_PIXELS + 1],
+                resolving_power: None,
+                lsf: None,
+            }],
+            resolving_power: None,
+            lsf: None,
+            initial_components: vec![],
+            max_iterations: Some(5),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: None,
+        };
+        assert!(fit_voigt_lm(&too_many_pix).is_err());
+
+        let base_tr = TransitionSpectrumInput {
+            line_id: Some("OVI_1032".into()),
+            label: None,
+            lambda_rest_a: None,
+            f_osc: None,
+            gamma_s: None,
+            vel_kms: vel,
+            flux,
+            flux_err: vec![0.02; 41],
+            resolving_power: None,
+            lsf: None,
+        };
+        let too_many_tr = VoigtLmRequest {
+            transitions: vec![base_tr; MAX_VOIGT_FIT_TRANSITIONS + 1],
+            resolving_power: None,
+            lsf: None,
+            initial_components: vec![],
+            max_iterations: Some(5),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: None,
+        };
+        assert!(fit_voigt_lm(&too_many_tr).is_err());
+
+        // 4. Fine-grid COS LSF uses LsfPlan::CosFft and preserves the exact full kernel
+        let n_fine = 4096usize;
+        let dv_fine = 0.1_f64;
+        let lam = 1215.67_f64;
+        let lsf = crate::cos_lsf::CosLsf::CosG130mLp4;
+        let plan = LsfPlan::build(n_fine, dv_fine, lam, None, Some(lsf));
+        assert!(
+            matches!(plan, LsfPlan::CosFft { .. }),
+            "expected CosFft plan for wide COS LSF kernel on fine grid, got {plan:?}"
+        );
+        let flux_fine: Vec<f64> = (0..n_fine)
+            .map(|i| {
+                let v = (i as f64 - (n_fine as f64) * 0.5) * dv_fine;
+                1.0 - 0.8 * (-0.5 * (v / 8.0).powi(2)).exp()
+            })
+            .collect();
+        let mut plan_out = vec![0.0; n_fine];
+        plan.convolve_into(&flux_fine, &mut plan_out);
+        let direct_ref = lsf.convolve(&flux_fine, dv_fine, lam);
+        let max_diff = plan_out
+            .iter()
+            .zip(&direct_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-12,
+            "LsfPlan::CosFft must match CosLsf::convolve to machine precision (max_diff={max_diff:.3e})"
+        );
+    }
+
+    #[test]
+    fn test_parse_spectrum_rejects_invalid_redshift_neg_one() {
+        let ascii = "wave flux err\n1215.0 0.9 0.05\n1215.5 0.6 0.05\n1216.0 0.4 0.05\n1216.5 0.7 0.05\n1217.0 0.95 0.05\n";
+        for bad_z in [-1.0, -0.99, -2.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                parse_ascii_spectrum(ascii, None, None, Some(bad_z), None).is_err(),
+                "ASCII parser must reject z={bad_z}"
+            );
+        }
+
+        // Primary NAXIS=1 FITS with REDSHIFT = -1.0
+        let mut fits = make_fits_header_block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    1",
+            "NAXIS1  =                    6",
+            "CRVAL1  =               1215.0",
+            "CDELT1  =                  0.5",
+            "REDSHIFT=                 -1.0",
+        ]);
+        let mut data = Vec::with_capacity(FITS_BLOCK_BYTES);
+        for _ in 0..6 {
+            data.extend_from_slice(&0.8f32.to_be_bytes());
+        }
+        data.resize(FITS_BLOCK_BYTES, 0);
+        fits.extend_from_slice(&data);
+        assert!(parse_fits_1d_spectrum(&fits, None, None, None, None).is_err());
     }
 }
