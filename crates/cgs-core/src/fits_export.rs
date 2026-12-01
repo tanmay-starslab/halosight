@@ -29,14 +29,14 @@ pub const FITS_CARD_BYTES: usize = 80;
 /// Number of 80-byte cards per 2880-byte header block.
 pub const FITS_CARDS_PER_BLOCK: usize = FITS_BLOCK_BYTES / FITS_CARD_BYTES;
 /// Default originator string for `ORIGIN` header card.
-pub const FITS_DEFAULT_ORIGIN: &str = "Cosmic Gas Studio";
+pub const FITS_DEFAULT_ORIGIN: &str = "HaloSight";
 
 /// Physical WCS & astrophysical provenance metadata for FITS 4.0 2D images and 3D cubes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitsWcsMetadata {
     /// Target object / halo / cluster identifier (`OBJECT` card).
     pub object: String,
-    /// Originating software (`ORIGIN` card, defaults to `"Cosmic Gas Studio"`).
+    /// Originating software (`ORIGIN` card, defaults to `"HaloSight"`).
     pub origin: String,
     /// Physical pixel / voxel brightness or quantity unit (`BUNIT` card).
     pub bunit: String,
@@ -110,16 +110,20 @@ impl FitsWcsMetadata {
         axis_labels: [&str; 2],
         redshift: f64,
     ) -> Self {
-        let dx = if nx > 0 {
-            (2.0 * half_extent_x_kpc.max(1e-6)) / (nx as f64)
+        let safe_hx = if half_extent_x_kpc.is_finite() && half_extent_x_kpc > 0.0 {
+            half_extent_x_kpc.max(1e-6)
         } else {
             1.0
         };
-        let dy = if ny > 0 {
-            (2.0 * half_extent_y_kpc.max(1e-6)) / (ny as f64)
+        let safe_hy = if half_extent_y_kpc.is_finite() && half_extent_y_kpc > 0.0 {
+            half_extent_y_kpc.max(1e-6)
         } else {
             1.0
         };
+        let dx = if nx > 0 { (2.0 * safe_hx) / (nx as f64) } else { 1.0 };
+        let dy = if ny > 0 { (2.0 * safe_hy) / (ny as f64) } else { 1.0 };
+        let cx = if center_xy_kpc[0].is_finite() { center_xy_kpc[0] } else { 0.0 };
+        let cy = if center_xy_kpc[1].is_finite() { center_xy_kpc[1] } else { 0.0 };
         Self {
             object: object.into(),
             origin: FITS_DEFAULT_ORIGIN.to_string(),
@@ -130,7 +134,7 @@ impl FitsWcsMetadata {
                 "Z-KPC".to_string(),
             ],
             crpix: [(nx as f64 + 1.0) * 0.5, (ny as f64 + 1.0) * 0.5, 1.0],
-            crval: [center_xy_kpc[0], center_xy_kpc[1], 0.0],
+            crval: [cx, cy, 0.0],
             cdelt: [dx, dy, 1.0],
             cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
             redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
@@ -157,10 +161,20 @@ impl FitsWcsMetadata {
         center_kpc: [f64; 3],
         redshift: f64,
     ) -> Self {
-        let span = 2.0 * half_extent_kpc.max(1e-6);
+        let safe_h = if half_extent_kpc.is_finite() && half_extent_kpc > 0.0 {
+            half_extent_kpc.max(1e-6)
+        } else {
+            1.0
+        };
+        let span = 2.0 * safe_h;
         let dx = if nx > 0 { span / (nx as f64) } else { 1.0 };
         let dy = if ny > 0 { span / (ny as f64) } else { 1.0 };
         let dz = if nz > 0 { span / (nz as f64) } else { 1.0 };
+        let safe_center = [
+            if center_kpc[0].is_finite() { center_kpc[0] } else { 0.0 },
+            if center_kpc[1].is_finite() { center_kpc[1] } else { 0.0 },
+            if center_kpc[2].is_finite() { center_kpc[2] } else { 0.0 },
+        ];
         Self {
             object: object.into(),
             origin: FITS_DEFAULT_ORIGIN.to_string(),
@@ -175,7 +189,7 @@ impl FitsWcsMetadata {
                 (ny as f64 + 1.0) * 0.5,
                 (nz as f64 + 1.0) * 0.5,
             ],
-            crval: center_kpc,
+            crval: safe_center,
             cdelt: [dx, dy, dz],
             cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
             redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
@@ -216,7 +230,11 @@ impl FitsWcsMetadata {
                 "VELO".to_string(),
             ],
             crpix: [(nx as f64 + 1.0) * 0.5, (ny as f64 + 1.0) * 0.5, 1.0],
-            crval: [ra_deg, dec_deg, 0.0],
+            crval: [
+                if ra_deg.is_finite() { ra_deg } else { 0.0 },
+                if dec_deg.is_finite() { dec_deg } else { 0.0 },
+                0.0,
+            ],
             cdelt: [-scale, scale, 1.0],
             cunit: ["deg".to_string(), "deg".to_string(), "km/s".to_string()],
             redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
@@ -596,15 +614,22 @@ fn build_hdu_bytes(
 
     cards.push(finalize_card("END"));
 
-    let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
+    let header_raw_bytes = cards
+        .len()
+        .checked_mul(FITS_CARD_BYTES)
+        .ok_or_else(|| "FITS header byte size overflows usize".to_string())?;
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
-    let header_padded_bytes = header_blocks * FITS_BLOCK_BYTES;
+    let header_padded_bytes = header_blocks
+        .checked_mul(FITS_BLOCK_BYTES)
+        .ok_or_else(|| "FITS padded header byte size overflows usize".to_string())?;
 
     let data_raw_bytes = expected_len
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| "FITS payload byte size overflows usize".to_string())?;
     let data_blocks = data_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
-    let data_padded_bytes = data_blocks * FITS_BLOCK_BYTES;
+    let data_padded_bytes = data_blocks
+        .checked_mul(FITS_BLOCK_BYTES)
+        .ok_or_else(|| "FITS padded data byte size overflows usize".to_string())?;
 
     let total_bytes = header_padded_bytes
         .checked_add(data_padded_bytes)
@@ -823,13 +848,22 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                     }
                 }
                 "REDSHIFT" => {
-                    redshift = parse_fits_scalar_token(rhs).parse::<f64>().ok();
+                    redshift = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
                 }
                 "DATAMIN" => {
-                    datamin = parse_fits_scalar_token(rhs).parse::<f64>().ok();
+                    datamin = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
                 }
                 "DATAMAX" => {
-                    datamax = parse_fits_scalar_token(rhs).parse::<f64>().ok();
+                    datamax = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
                 }
                 _ => {
                     if let Some(rest) = kw.strip_prefix("NAXIS") {
@@ -853,19 +887,25 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                     } else if let Some(rest) = kw.strip_prefix("CRPIX") {
                         if let Ok(idx) = rest.parse::<usize>() {
                             if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                crpix_map.push((idx, v));
+                                if v.is_finite() {
+                                    crpix_map.push((idx, v));
+                                }
                             }
                         }
                     } else if let Some(rest) = kw.strip_prefix("CRVAL") {
                         if let Ok(idx) = rest.parse::<usize>() {
                             if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                crval_map.push((idx, v));
+                                if v.is_finite() {
+                                    crval_map.push((idx, v));
+                                }
                             }
                         }
                     } else if let Some(rest) = kw.strip_prefix("CDELT") {
                         if let Ok(idx) = rest.parse::<usize>() {
                             if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                cdelt_map.push((idx, v));
+                                if v.is_finite() {
+                                    cdelt_map.push((idx, v));
+                                }
                             }
                         }
                     }
@@ -1174,7 +1214,23 @@ pub fn project_snapshot_2d_fits_field(
     center_kpc: [f64; 3],
     redshift: f64,
 ) -> Vec<f32> {
-    let n_pix = nx * ny;
+    if nx == 0 || ny == 0 {
+        return Vec::new();
+    }
+    let Some(n_pix) = nx.checked_mul(ny) else {
+        return Vec::new();
+    };
+    if !half_extent_kpc.is_finite()
+        || half_extent_kpc <= 0.0
+        || !center_kpc.iter().all(|c| c.is_finite())
+    {
+        return vec![0.0_f32; n_pix];
+    }
+    let safe_z = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
     let pix_x = (2.0 * half_extent_kpc) / (nx as f64);
     let pix_y = (2.0 * half_extent_kpc) / (ny as f64);
     let pix_avg = 0.5 * (pix_x + pix_y);
@@ -1183,7 +1239,7 @@ pub fn project_snapshot_2d_fits_field(
     let inv_pix_area = 1.0 / (pix_x * pix_y);
     let weighted = field.is_weighted_average();
     let sb_prefactor =
-        1.0 / (4.0 * std::f64::consts::PI * (1.0 + redshift.max(0.0)).powi(4) * ARCMIN2_PER_SR);
+        1.0 / (4.0 * std::f64::consts::PI * (1.0 + safe_z).powi(4) * ARCMIN2_PER_SR);
 
     let (num_grid, den_grid) = (0..snapshot.len())
         .into_par_iter()
@@ -1202,6 +1258,9 @@ pub fn project_snapshot_2d_fits_field(
                 let dx = snapshot.x_kpc[i] as f64 - center_kpc[0];
                 let dy = snapshot.y_kpc[i] as f64 - center_kpc[1];
                 let dz = snapshot.z_kpc[i] as f64 - center_kpc[2];
+                if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+                    return (num, den);
+                }
 
                 let (u, v) = match axis {
                     FitsProjectionAxis::Z => (dx, dy),
@@ -1210,13 +1269,24 @@ pub fn project_snapshot_2d_fits_field(
                 };
 
                 // `hsml_kpc` is the full kernel support radius, as in `projections` and the voxelizer.
-                let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_avg);
+                let hsml_raw = snapshot.hsml_kpc[i] as f64;
+                let h_kpc = if hsml_raw.is_finite() {
+                    hsml_raw.max(0.5 * pix_avg)
+                } else {
+                    0.5 * pix_avg
+                };
                 let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+                if !vol_kpc3.is_finite() || vol_kpc3 < 0.0 {
+                    return (num, den);
+                }
                 let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt();
                 let r_max_kpc = h_kpc
                     .max(crate::projections::MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
                     .max(1.35 * pix_avg)
                     .min((MAX_FITS_2D_KERNEL_PIX as f64) * pix_avg);
+                if !r_max_kpc.is_finite() || r_max_kpc <= 0.0 {
+                    return (num, den);
+                }
 
                 if u + r_max_kpc < -half_extent_kpc
                     || u - r_max_kpc > half_extent_kpc
@@ -1226,25 +1296,28 @@ pub fn project_snapshot_2d_fits_field(
                     return (num, den);
                 }
 
-                let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
-                let temp_k = (snapshot.temp_k[i] as f64).max(0.0);
-                let z_met = (snapshot.metallicity_zsun[i] as f64).max(0.0);
+                let nh_raw = snapshot.nh_cm3[i] as f64;
+                let temp_raw = snapshot.temp_k[i] as f64;
+                let z_raw = snapshot.metallicity_zsun[i] as f64;
+                let nh = if nh_raw.is_finite() { nh_raw.max(0.0) } else { 0.0 };
+                let temp_k = if temp_raw.is_finite() { temp_raw.max(0.0) } else { 0.0 };
+                let z_met = if z_raw.is_finite() { z_raw.max(0.0) } else { 0.0 };
+                let mass_raw = snapshot.mass_msun[i] as f64;
+                let safe_w = if mass_raw.is_finite() {
+                    mass_raw.max(1e-12)
+                } else {
+                    1e-12
+                };
 
                 let (val_num, val_den) = match field {
                     Fits2DField::NH => (nh * (vol_kpc3 * KPC_TO_CM), 0.0),
-                    Fits2DField::Temp => {
-                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
-                        (temp_k * w, w)
-                    }
-                    Fits2DField::Metallicity => {
-                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
-                        (z_met * w, w)
-                    }
+                    Fits2DField::Temp => (temp_k * safe_w, safe_w),
+                    Fits2DField::Metallicity => (z_met * safe_w, safe_w),
                     Fits2DField::Ion(ion) => {
                         let n_ion = if ion == IonId::HI {
                             nh * snapshot.neutral_fraction(i)
                         } else {
-                            ion_number_density(ion, nh, temp_k, z_met, redshift)
+                            ion_number_density(ion, nh, temp_k, z_met, safe_z)
                         };
                         (n_ion.max(0.0) * (vol_kpc3 * KPC_TO_CM), 0.0)
                     }
@@ -1259,27 +1332,32 @@ pub fn project_snapshot_2d_fits_field(
                     }
                     Fits2DField::Derived(VolumeField::K) => {
                         // Same n_e as the 3D volume and the X-ray maps; log10 like evaluate_cell_field.
-                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
-                        let k = evaluate_cell_linear_snapshot(VolumeField::K, snapshot, i, redshift);
-                        (k.log10() * w, w)
+                        let k = evaluate_cell_linear_snapshot(VolumeField::K, snapshot, i, safe_z);
+                        if k.is_finite() && k > 0.0 {
+                            (k.log10() * safe_w, safe_w)
+                        } else {
+                            return (num, den);
+                        }
                     }
                     Fits2DField::Derived(vf) => {
-                        let w = (snapshot.mass_msun[i] as f64).max(1e-12);
+                        let vx = snapshot.vx_kms[i] as f64;
+                        let vy = snapshot.vy_kms[i] as f64;
+                        let vz = snapshot.vz_kms[i] as f64;
                         let val = evaluate_cell_field(
                             vf,
                             nh,
                             temp_k,
                             z_met,
-                            snapshot.vx_kms[i] as f64,
-                            snapshot.vy_kms[i] as f64,
-                            snapshot.vz_kms[i] as f64,
-                            redshift,
+                            if vx.is_finite() { vx } else { 0.0 },
+                            if vy.is_finite() { vy } else { 0.0 },
+                            if vz.is_finite() { vz } else { 0.0 },
+                            safe_z,
                         );
-                        (val * w, w)
+                        (val * safe_w, safe_w)
                     }
                 };
 
-                if !weighted && val_num == 0.0 {
+                if !val_num.is_finite() || !val_den.is_finite() || (!weighted && val_num == 0.0) {
                     return (num, den);
                 }
 
@@ -1364,11 +1442,13 @@ pub fn project_snapshot_2d_fits_field(
         for p in 0..n_pix {
             let d = den_grid[p];
             let v = if d > 1e-30 { num_grid[p] / d } else { 0.0 };
-            out.push(v as f32);
+            let f = v as f32;
+            out.push(if f.is_finite() { f } else { 0.0 });
         }
     } else {
         for &v in &num_grid {
-            out.push(v as f32);
+            let f = v as f32;
+            out.push(if f.is_finite() { f } else { 0.0 });
         }
     }
     out
@@ -1421,7 +1501,7 @@ mod tests {
         assert_eq!(summary.data_blocks, 2);
         assert_eq!(summary.total_blocks, 3);
         assert_eq!(summary.object, "TNG50-Subhalo-488530");
-        assert_eq!(summary.origin, "Cosmic Gas Studio");
+        assert_eq!(summary.origin, "HaloSight");
         assert_eq!(summary.bunit, "cm^-2");
         assert_eq!(summary.simcode, "AREPO/IllustrisTNG");
         assert_eq!(summary.layer, "OVI");
@@ -1706,5 +1786,64 @@ mod tests {
             err.contains("overflow"),
             "expected block size overflow error, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_inspect_fits_header_filters_non_finite_scalars_and_projection_guards() {
+        let mut block = vec![b' '; FITS_BLOCK_BYTES];
+        let cards = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    2",
+            "NAXIS2  =                    2",
+            "REDSHIFT=                  NaN",
+            "DATAMIN =                 -inf",
+            "DATAMAX =                  inf",
+            "CRPIX1  =                  NaN",
+            "CRVAL1  =                  inf",
+            "CDELT1  =                  NaN",
+            "END",
+        ];
+        for (i, card) in cards.iter().enumerate() {
+            let bytes = card.as_bytes();
+            let start = i * FITS_CARD_BYTES;
+            block[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut fits = block;
+        fits.resize(FITS_BLOCK_BYTES * 2, 0u8);
+        let summary = inspect_fits_header(&fits).unwrap();
+        assert_eq!(summary.redshift, None);
+        assert_eq!(summary.datamin, None);
+        assert_eq!(summary.datamax, None);
+        assert!(summary.crpix.iter().all(|v| v.is_finite()));
+        assert!(summary.crval.iter().all(|v| v.is_finite()));
+        assert!(summary.cdelt.iter().all(|v| v.is_finite()));
+
+        // Guard degenerate projection dimensions & non-finite inputs
+        let snap = GasSnapshot::generate_for_object("test-nan", None, None, None, 16);
+        assert!(project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::NH,
+            FitsProjectionAxis::Z,
+            0,
+            8,
+            100.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+        )
+        .is_empty());
+        let zeros = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::NH,
+            FitsProjectionAxis::Z,
+            4,
+            4,
+            f64::NAN,
+            [0.0, 0.0, 0.0],
+            f64::INFINITY,
+        );
+        assert_eq!(zeros.len(), 16);
+        assert!(zeros.iter().all(|v| v.is_finite()));
     }
 }
