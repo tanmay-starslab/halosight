@@ -35377,6 +35377,169 @@ html[data-font-scale='120'] {
   outline-offset: 2px;
 }
 
+.labs-hub-toolkits {
+  margin-bottom: 16px;
+}
+
+.labs-hub-toolkits-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 960px) {
+  .labs-hub-toolkits-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .labs-hub-toolkits-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.labs-hub-toolkit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  transition: border-color 140ms var(--ease-crisp), background-color 140ms var(--ease-crisp);
+}
+
+[data-theme='light'] .labs-hub-toolkit-card {
+  background: #ffffff;
+}
+
+.labs-hub-toolkit-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+[data-theme='light'] .labs-hub-toolkit-card:hover {
+  background: #f8fafc;
+}
+
+.labs-hub-toolkit-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.labs-hub-toolkit-open {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: inherit;
+  font-family: inherit;
+}
+
+.labs-hub-toolkit-open:focus-visible,
+.labs-hub-toolkit-popout:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 5px;
+}
+
+.labs-hub-toolkit-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.labs-hub-toolkit-domain {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.labs-hub-toolkit-popout {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #0f4c81;
+  background: #0f4c81;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.labs-hub-toolkit-popout:hover {
+  background: #135d9e;
+  border-color: #135d9e;
+}
+
+.labs-hub-toolkit-summary {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.labs-hub-toolkit-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: auto;
+}
+
+.labs-hub-toolkit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border-hairline);
+}
+
+.labs-hub-toolkit-badge.is-rust {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.36);
+  color: #34d399;
+}
+
+[data-theme='light'] .labs-hub-toolkit-badge.is-rust {
+  background: #e6f6ef;
+  border-color: #86d3b2;
+  color: #065f46;
+}
+
+.labs-hub-toolkit-badge.is-bridge {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: #7dd3fc;
+}
+
+[data-theme='light'] .labs-hub-toolkit-badge.is-bridge {
+  background: #e7f2fc;
+  border-color: #93c5fd;
+  color: #0c4a6e;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .labs-hub-card,
   .labs-hub-tab,

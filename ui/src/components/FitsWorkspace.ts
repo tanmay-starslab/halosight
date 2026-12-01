@@ -21,6 +21,7 @@ import {
 export interface FitsWorkspaceOptions {
   onOpenIfuViewer?: (initialPath?: string) => void;
   onNotify?: (message: string, sub?: string) => void;
+  onFitsChange?: (fitsPath: string | null) => void;
 }
 
 type SyntheticFieldId = 'gas_column' | 'hi_column' | 'ovi_column' | 'temperature';
@@ -263,6 +264,7 @@ export class FitsWorkspace {
   private active = false;
   private field: SyntheticFieldId = 'gas_column';
   private loadedFits: ParsedSimpleFits2D | null = null;
+  private loadedFitsPath: string | null = null;
   private currentMap: Map2DDescriptor | null = null;
   private inspector: Observatory2DInspector;
   private canvasEl!: HTMLCanvasElement;
@@ -348,6 +350,8 @@ export class FitsWorkspace {
     this.fieldSelectEl.addEventListener('change', () => {
       uisfx.play('select');
       this.loadedFits = null;
+      this.loadedFitsPath = null;
+      this.opts.onFitsChange?.(null);
       this.field = this.fieldSelectEl.value as SyntheticFieldId;
       this.refreshFromActiveObject();
     });
@@ -399,6 +403,10 @@ export class FitsWorkspace {
     return this.active;
   }
 
+  getActiveFitsPath(): string | null {
+    return this.loadedFitsPath;
+  }
+
   async loadFitsFile(file: File): Promise<boolean> {
     try {
       if (file.size > MAX_DROPPED_FITS_BYTES) {
@@ -430,6 +438,8 @@ export class FitsWorkspace {
         return false;
       }
       this.loadedFits = parsed;
+      this.loadedFitsPath = file.name;
+      this.opts.onFitsChange?.(this.loadedFitsPath);
       this.currentMap = {
         width: parsed.width,
         height: parsed.height,
