@@ -1370,19 +1370,35 @@ export class FigureComposerModal {
   }
 
   private async export300DpiPng(): Promise<void> {
-    const ctx = this.lastCtx ?? this.opts.getContext();
-    const { width, height } = this.getOutputDimensions(300);
-    const off = document.createElement('canvas');
-    this.renderFigureToCanvas(off, width, height);
-    const blob = await new Promise<Blob | null>((resolve) => off.toBlob(resolve, 'image/png'));
-    if (!blob) return;
-    const rawBytes = new Uint8Array(await blob.arrayBuffer());
-    const withDpi = injectPngDpi(rawBytes, 300);
-    const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
-    triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), `halosight_${slug}_300dpi.png`);
-    uisfx.play('select');
-    this.statusEl.textContent = `Exported ${width}×${height} 300 DPI PNG`;
-    this.opts.onNotify?.('Exported 300 DPI PNG figure', `${width}×${height} px`);
+    try {
+      const ctx = this.lastCtx ?? this.opts.getContext();
+      const { width, height } = this.getOutputDimensions(300);
+      const off = document.createElement('canvas');
+      this.renderFigureToCanvas(off, width, height);
+      const blob = await new Promise<Blob | null>((resolve, reject) => {
+        try {
+          off.toBlob(resolve, 'image/png');
+        } catch (err) {
+          reject(err);
+        }
+      });
+      if (!blob) {
+        this.statusEl.textContent = 'PNG export failed: canvas encoding returned empty image';
+        this.opts.onNotify?.('PNG export failed', 'Canvas encoding returned empty image');
+        return;
+      }
+      const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      const withDpi = injectPngDpi(rawBytes, 300);
+      const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
+      triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), `halosight_${slug}_300dpi.png`);
+      uisfx.play('select');
+      this.statusEl.textContent = `Exported ${width}×${height} 300 DPI PNG`;
+      this.opts.onNotify?.('Exported 300 DPI PNG figure', `${width}×${height} px`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `PNG export failed: ${msg}`;
+      this.opts.onNotify?.('PNG export failed', msg);
+    }
   }
 
   destroy(): void {

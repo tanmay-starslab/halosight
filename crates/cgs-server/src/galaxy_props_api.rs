@@ -472,7 +472,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_galaxy_kinematics_and_hih2_with_catalog_overlay() {
-        let state = AppState::new("ui/dist", std::env::temp_dir().join("cgs-w30b-test-cache"));
+        let state = AppState::new("ui/dist", crate::test_temp::unique_test_dir("cgs-w30b-test-cache"));
         let demo_tables = build_demo_tng50_bundle();
         let first_id = demo_tables[0].row_ids[0];
         let joined = JoinedCatalogStore::join_tables(demo_tables, JoinMode::Left).unwrap();
@@ -546,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_snapshot_or_demo_shares_loaded_arc_without_cloning() {
-        let state = AppState::new("ui/dist", std::env::temp_dir().join("cgs-w53-53d-test-cache"));
+        let state = AppState::new("ui/dist", crate::test_temp::unique_test_dir("cgs-w53-53d-test-cache"));
         let snap = GasSnapshot::load_preset("demo-cgm", Some(1_000)).unwrap();
         let snap_ptr_orig = snap.x_kpc.as_ptr();
         let loaded = Arc::new(LoadedSnapshot {
@@ -572,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_snapshot_or_demo_caches_fallback_preset_arc() {
-        let state = AppState::new("ui/dist", std::env::temp_dir().join("cgs-w55-55b-test-cache"));
+        let state = AppState::new("ui/dist", crate::test_temp::unique_test_dir("cgs-w55-55b-test-cache"));
         let (first, source1, is_demo1) = resolve_snapshot_or_demo(&state, Some("demo-cgm"))
             .await
             .unwrap();

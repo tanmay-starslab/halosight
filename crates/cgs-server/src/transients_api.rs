@@ -317,7 +317,7 @@ mod tests {
     async fn test_transients_all_four_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w57b-transients-test"),
+            crate::test_temp::unique_test_dir("cgs-w57b-transients-test"),
         );
         // Load a synthetic benchmark snapshot to verify live snapshot ISM extraction
         let snap = GasSnapshot::generate_synthetic_ism(1024, 42);

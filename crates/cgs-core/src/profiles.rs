@@ -20,6 +20,7 @@ use crate::snapshot::GasSnapshot;
 use crate::volume::cooling_lambda_cgs;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Boltzmann constant in erg K^-1.
@@ -323,6 +324,7 @@ pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
 /// Soft/hard X-ray band ($0.5\text{–}2\,\mathrm{keV}$) emissivity weighting proxy $\Lambda_X(T, Z)$
 /// for computing the Hudson+10 / Lehle+24 X-ray surface-brightness concentration $c_{\rm SB}$.
 #[inline]
+#[allow(dead_code)]
 fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
     let kt_kev = temp_k.max(100.0) * K_B_KEV;
     if kt_kev < 0.08 {
@@ -333,6 +335,86 @@ fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
     let log_kt = kt_kev.log10();
     let line_bump = z_zsun.clamp(0.01, 5.0) * 1.6 * (-((log_kt + 0.05) / 0.35).powi(2)).exp();
     (brem + line_bump).max(0.0)
+}
+
+/// Precomputed cubic-Hermite 1D LUT in `u = ln(kT_keV)` for the two temperature-only
+/// factors of `xray_band_lambda_proxy`:
+/// - `brem_exp(u) = exp(-0.5 / kT_keV)` (multiplied by `t_sqrt * sqrt(K_B_KEV)`)
+/// - `line_fn(u)  = 1.6 * exp(-((log10(kT_keV) + 0.05) / 0.35)^2)` (multiplied by `Z_clamped`)
+///
+/// Achieves < 1e-12 relative accuracy across `[0.08, 100.0] keV` with a single `ln()` and zero `exp()`/`sqrt()`.
+struct XrayProxyLut {
+    u_min: f64,
+    inv_h: f64,
+    /// Packed `[brem_val, brem_dh, line_val, line_dh]` per knot.
+    knots: Vec<[f64; 4]>,
+}
+
+const XRAY_LUT_BINS: usize = 16384;
+const XRAY_KT_MIN: f64 = 0.08;
+const XRAY_KT_MAX: f64 = 100.0;
+
+fn xray_proxy_lut() -> &'static XrayProxyLut {
+    static LUT: OnceLock<XrayProxyLut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let u_min = XRAY_KT_MIN.ln();
+        let u_max = XRAY_KT_MAX.ln();
+        let h = (u_max - u_min) / (XRAY_LUT_BINS as f64);
+        let inv_ln10 = 1.0 / std::f64::consts::LN_10;
+        let dw_du = inv_ln10 / 0.35;
+        let mut knots = Vec::with_capacity(XRAY_LUT_BINS + 1);
+        for k in 0..=XRAY_LUT_BINS {
+            let u = u_min + (k as f64) * h;
+            let kt = u.exp();
+            let inv_kt = 1.0 / kt;
+            let brem_exp = (-0.5 * inv_kt).exp();
+            let brem_du = brem_exp * (0.5 * inv_kt);
+
+            let log_kt = u * inv_ln10;
+            let w = (log_kt + 0.05) / 0.35;
+            let line_val = 1.6 * (-(w * w)).exp();
+            let line_du = line_val * (-2.0 * w * dw_du);
+
+            knots.push([brem_exp, brem_du * h, line_val, line_du * h]);
+        }
+        XrayProxyLut {
+            u_min,
+            inv_h: 1.0 / h,
+            knots,
+        }
+    })
+}
+
+/// Fast separable evaluation of `xray_band_lambda_proxy(temp_k, z_zsun)` reusing
+/// the already-computed `t_sqrt_cached = temp_k.sqrt()` and the 1D cubic-Hermite LUT.
+#[inline]
+fn xray_band_lambda_proxy_fast(temp_k: f64, t_sqrt_cached: f64, z_zsun: f64) -> f64 {
+    const SQRT_K_B_KEV: f64 = 0.000_293_552_946_876_709_1; // K_B_KEV.sqrt()
+    let kt_kev = temp_k.max(100.0) * K_B_KEV;
+    if kt_kev < XRAY_KT_MIN {
+        return 0.0;
+    }
+    let kt_sqrt = t_sqrt_cached * SQRT_K_B_KEV;
+    if kt_kev >= XRAY_KT_MAX {
+        return (kt_sqrt * (-0.5 / kt_kev).exp()).max(0.0);
+    }
+    let lut = xray_proxy_lut();
+    let pos = ((kt_kev.ln() - lut.u_min) * lut.inv_h).clamp(0.0, XRAY_LUT_BINS as f64);
+    let idx = (pos as usize).min(XRAY_LUT_BINS - 1);
+    let s = pos - (idx as f64);
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = s3 - 2.0 * s2 + s;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = s3 - s2;
+
+    let k0 = lut.knots[idx];
+    let k1 = lut.knots[idx + 1];
+    let brem_exp = h00 * k0[0] + h10 * k0[1] + h01 * k1[0] + h11 * k1[1];
+    let line_fn = h00 * k0[2] + h10 * k0[3] + h01 * k1[2] + h11 * k1[3];
+
+    (kt_sqrt * brem_exp + z_zsun.clamp(0.01, 5.0) * line_fn).max(0.0)
 }
 
 /// Electron number density from hydrogen number density and neutral fraction:
@@ -358,6 +440,7 @@ fn fast_quantile(vals: &mut [f64], q: f64) -> f64 {
 }
 
 /// Linear-time $O(N)$ quantile extraction on a mutable slice of finite `f32` values.
+#[allow(dead_code)]
 fn fast_quantile_f32(vals: &mut [f32], q: f64) -> f64 {
     let n = vals.len();
     if n == 0 {
@@ -369,6 +452,42 @@ fn fast_quantile_f32(vals: &mut [f32], q: f64) -> f64 {
     let idx = ((n - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
     let (_, mid, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
     *mid as f64
+}
+
+/// Extract `(p16, p50, p84)` quantiles in a single divide-and-conquer pass over `vals`,
+/// partitioning at `i50` first, then partitioning only `..i50` for `p16` and `i50+1..` for `p84`.
+fn fast_quantiles_16_50_84_f32(vals: &mut [f32]) -> (f64, f64, f64) {
+    let n = vals.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    if n == 1 {
+        let v = vals[0] as f64;
+        return (v, v, v);
+    }
+    let last = (n - 1) as f64;
+    let i16 = (last * 0.16).round() as usize;
+    let i50 = (last * 0.50).round() as usize;
+    let i84 = (last * 0.84).round() as usize;
+
+    let (left, mid50, right) = vals.select_nth_unstable_by(i50, |a, b| a.total_cmp(b));
+    let p50 = *mid50 as f64;
+
+    let p16 = if i16 < i50 {
+        let (_, m16, _) = left.select_nth_unstable_by(i16, |a, b| a.total_cmp(b));
+        *m16 as f64
+    } else {
+        p50
+    };
+
+    let p84 = if i84 > i50 {
+        let (_, m84, _) = right.select_nth_unstable_by(i84 - i50 - 1, |a, b| a.total_cmp(b));
+        *m84 as f64
+    } else {
+        p50
+    };
+
+    (p16, p50, p84)
 }
 
 /// Classify Cool-Core state using Hudson et al. (2010) and Lehle et al. (2024) thresholds:
@@ -682,7 +801,7 @@ pub fn compute_radial_profiles(
                         let em_b = ne2_vol * t_sqrt_cached;
                         local.sx_outer_bol += em_b;
                         let em_x = if temp > 9.3e5 {
-                            ne2_vol * xray_band_lambda_proxy(temp, z_met)
+                            ne2_vol * xray_band_lambda_proxy_fast(temp, t_sqrt_cached, z_met)
                         } else {
                             0.0
                         };
@@ -985,13 +1104,9 @@ pub fn compute_radial_profiles(
                 None
             };
 
-            let ne_p16 = fast_quantile_f32(&mut sh.ne_samples, 0.16);
-            let ne_median_cm3 = fast_quantile_f32(&mut sh.ne_samples, 0.50);
-            let ne_p84 = fast_quantile_f32(&mut sh.ne_samples, 0.84);
-
-            let entropy_p16 = fast_quantile_f32(&mut sh.k_samples, 0.16);
-            let entropy_med = fast_quantile_f32(&mut sh.k_samples, 0.50);
-            let entropy_p84 = fast_quantile_f32(&mut sh.k_samples, 0.84);
+            let (ne_p16, ne_median_cm3, ne_p84) = fast_quantiles_16_50_84_f32(&mut sh.ne_samples);
+            let (entropy_p16, entropy_med, entropy_p84) =
+                fast_quantiles_16_50_84_f32(&mut sh.k_samples);
 
             // Radiative cooling time t_cool = (3/2) * n_tot * k_B * T / (n_e * n_H * Lambda(T, Z))
             let n_tot = NTOT_OVER_NE_IONIZED * ne_vw;
@@ -2212,6 +2327,58 @@ mod tests {
         for b in &res.bins {
             assert!(b.z_mw_zsun.is_finite(), "z_mw_zsun non-finite");
             assert!(b.tcool_gyr.is_finite(), "tcool_gyr non-finite");
+        }
+    }
+
+    #[test]
+    fn xray_proxy_fast_lut_and_combined_quantiles_parity() {
+        // 1. X-ray proxy LUT parity (<= 1e-12 relative error across all hot temperatures & Z,
+        //    including the top LUT interval right below XRAY_KT_MAX = 100 keV)
+        let z_vals = [0.001, 0.01, 0.1, 0.3, 1.0, 3.0, 5.0, 10.0];
+        let mut temps: Vec<f64> = (0..=2000)
+            .map(|step| 10.0_f64.powf(5.5 + (step as f64) * (9.5 - 5.5) / 2000.0))
+            .collect();
+        temps.push(99.99 / K_B_KEV);
+        temps.push(99.999 / K_B_KEV);
+        for temp in temps {
+            let t_sqrt = temp.sqrt();
+            for &z in &z_vals {
+                let ref_val = xray_band_lambda_proxy(temp, z);
+                let fast_val = xray_band_lambda_proxy_fast(temp, t_sqrt, z);
+                if ref_val == 0.0 {
+                    assert_eq!(fast_val, 0.0);
+                } else {
+                    let rel = (fast_val - ref_val).abs() / ref_val.abs();
+                    assert!(
+                        rel <= 1e-12,
+                        "xray_band_lambda_proxy_fast mismatch at T={temp:.3e}, Z={z}: fast={fast_val} vs ref={ref_val} (rel={rel:.3e})"
+                    );
+                }
+            }
+        }
+
+        // 2. Combined (p16, p50, p84) quantile partitioner bit-exact parity
+        for &n in &[0usize, 1, 2, 3, 4, 5, 7, 16, 101, 1024] {
+            let base: Vec<f32> = (0..n)
+                .map(|i| {
+                    // Deterministic pseudo-random unsorted sequence with duplicates
+                    let x = ((i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 33) as f32;
+                    (x * 1e-6) % 13.7
+                })
+                .collect();
+            let mut v_comb = base.clone();
+            let (c16, c50, c84) = fast_quantiles_16_50_84_f32(&mut v_comb);
+
+            let mut v16 = base.clone();
+            let mut v50 = base.clone();
+            let mut v84 = base;
+            let r16 = fast_quantile_f32(&mut v16, 0.16);
+            let r50 = fast_quantile_f32(&mut v50, 0.50);
+            let r84 = fast_quantile_f32(&mut v84, 0.84);
+
+            assert_eq!(c16.to_bits(), r16.to_bits(), "p16 mismatch at n={n}");
+            assert_eq!(c50.to_bits(), r50.to_bits(), "p50 mismatch at n={n}");
+            assert_eq!(c84.to_bits(), r84.to_bits(), "p84 mismatch at n={n}");
         }
     }
 }

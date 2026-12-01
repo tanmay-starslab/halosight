@@ -99,6 +99,8 @@ pub struct NotebookBridgeState {
     probe_cache: Arc<RwLock<Option<PythonEnvProbe>>>,
     exec_semaphore: Arc<Semaphore>,
     max_concurrent_cells: usize,
+    #[cfg(test)]
+    extra_base_env: Vec<(String, String)>,
 }
 
 impl Default for NotebookBridgeState {
@@ -117,7 +119,17 @@ impl NotebookBridgeState {
             probe_cache: Arc::new(RwLock::new(None)),
             exec_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CELLS)),
             max_concurrent_cells: MAX_CONCURRENT_CELLS,
+            #[cfg(test)]
+            extra_base_env: Vec::new(),
         }
+    }
+
+    /// Inject additional base environment entries before sanitization (tests only),
+    /// enabling E2E verification that secrets present in the parent env are scrubbed.
+    #[cfg(test)]
+    pub fn with_extra_base_env(mut self, vars: Vec<(String, String)>) -> Self {
+        self.extra_base_env = vars;
+        self
     }
 
     /// Override the maximum concurrent cell executions (primarily for deterministic tests).
@@ -176,6 +188,18 @@ impl NotebookBridgeState {
 
     /// Determine whether local Python cell execution is permitted under strict C5 policy.
     pub fn execution_policy(&self) -> (bool, String) {
+        let allow_local_python = env_flag_enabled("CGS_ALLOW_LOCAL_PYTHON");
+        let auth_token_env_set = std::env::var("CGS_AUTH_TOKEN")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        self.execution_policy_with_env(allow_local_python, auth_token_env_set)
+    }
+
+    fn execution_policy_with_env(
+        &self,
+        allow_local_python: bool,
+        auth_token_env_set: bool,
+    ) -> (bool, String) {
         if let Some(forced) = self.allow_override {
             if forced {
                 return (true, "explicit-allow-override".to_string());
@@ -186,13 +210,10 @@ impl NotebookBridgeState {
             );
         }
 
-        if env_flag_enabled("CGS_ALLOW_LOCAL_PYTHON") {
+        if allow_local_python {
             return (true, "CGS_ALLOW_LOCAL_PYTHON=1".to_string());
         }
 
-        let auth_token_env_set = std::env::var("CGS_AUTH_TOKEN")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
         if self.token_protected || auth_token_env_set {
             return (
                 false,
@@ -1247,6 +1268,13 @@ pub async fn notebook_execute_handler(
     let max_plots_str = MAX_CAPTURE_IMAGES.to_string();
     let run_dir_str = run_dir.display().to_string();
 
+    #[cfg(test)]
+    let base_env: Vec<(String, String)> = {
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        env.extend(state.notebook.extra_base_env.iter().cloned());
+        env
+    };
+    #[cfg(not(test))]
     let base_env: Vec<(String, String)> = std::env::vars().collect();
     let sanitized_env = build_sanitized_python_env(
         &base_env,
@@ -1488,19 +1516,38 @@ mod tests {
     fn test_token_protected_worker_refuses_python_on_loopback() {
         let st = NotebookBridgeState::new().with_token_protected(true);
         st.set_bind_addr("127.0.0.1:18890");
-        if !env_flag_enabled("CGS_ALLOW_LOCAL_PYTHON") {
-            let (allowed, reason) = st.execution_policy();
-            assert!(!allowed);
-            assert!(reason.contains("CGS_AUTH_TOKEN"));
-        }
+        let (allowed, reason) = st.execution_policy_with_env(false, false);
+        assert!(!allowed);
+        assert!(reason.contains("CGS_AUTH_TOKEN"));
+
+        // Explicit CGS_ALLOW_LOCAL_PYTHON=1 overrides token-protected refusal
+        let (allowed_override, reason_override) = st.execution_policy_with_env(true, true);
+        assert!(allowed_override);
+        assert!(reason_override.contains("CGS_ALLOW_LOCAL_PYTHON=1"));
+
         let open = NotebookBridgeState::new();
         open.set_bind_addr("127.0.0.1:18890");
-        if std::env::var("CGS_AUTH_TOKEN")
-            .ok()
-            .is_none_or(|v| v.trim().is_empty())
-        {
-            assert!(open.is_execution_allowed());
+        // Ambient CGS_AUTH_TOKEN refuses execution even when token_protected=false
+        let (env_tok_allowed, env_tok_reason) = open.execution_policy_with_env(false, true);
+        assert!(!env_tok_allowed);
+        assert!(env_tok_reason.contains("CGS_AUTH_TOKEN"));
+
+        // Open loopback workstation without auth token allows execution
+        let (open_allowed, _) = open.execution_policy_with_env(false, false);
+        assert!(open_allowed);
+    }
+
+    fn require_live_python_or_skip(probe: &PythonEnvProbe) -> bool {
+        if probe.python_available {
+            return true;
         }
+        if env_flag_enabled("CI") || env_flag_enabled("CGS_REQUIRE_PYTHON") {
+            panic!(
+                "Live Python probe failed (binary={:?}) while CI or CGS_REQUIRE_PYTHON is enabled",
+                probe.python_binary
+            );
+        }
+        false
     }
 
     #[test]
@@ -1575,15 +1622,35 @@ mod tests {
     #[tokio::test]
     async fn test_http_notebook_execute_live_python_and_secret_scrubbing() {
         let mut state = test_state();
-        state.notebook = state.notebook.with_allow_override(true);
+        state.notebook = state
+            .notebook
+            .with_allow_override(true)
+            .with_extra_base_env(vec![
+                (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "sk-ant-test-secret-do-not-leak".to_string(),
+                ),
+                (
+                    "TNG_API_KEY".to_string(),
+                    "tng-test-secret-do-not-leak".to_string(),
+                ),
+                (
+                    "HF_TOKEN".to_string(),
+                    "hf_test-secret-do-not-leak".to_string(),
+                ),
+                (
+                    "CGS_NON_SECRET_CANARY".to_string(),
+                    "visible-canary-42".to_string(),
+                ),
+            ]);
         let probe = state.notebook.probe_environment().await;
-        if !probe.python_available {
+        if !require_live_python_or_skip(&probe) {
             return;
         }
         let app = build_router(state);
 
         let payload = serde_json::json!({
-            "code": "import os\nprint('SUM:', 6 * 7)\nprint('CTX:', ctx.get('object_id'))\nprint('ANTHROPIC:', os.environ.get('ANTHROPIC_API_KEY'))\nprint('TNG:', os.environ.get('TNG_API_KEY'))\nprint('HF:', os.environ.get('HF_TOKEN'))\nprint('CLIENT_TYPE:', type(cgs).__name__)\n",
+            "code": "import os\nprint('SUM:', 6 * 7)\nprint('CTX:', ctx.get('object_id'))\nprint('ANTHROPIC:', os.environ.get('ANTHROPIC_API_KEY'))\nprint('TNG:', os.environ.get('TNG_API_KEY'))\nprint('HF:', os.environ.get('HF_TOKEN'))\nprint('CANARY:', os.environ.get('CGS_NON_SECRET_CANARY'))\nprint('CLIENT_TYPE:', type(cgs).__name__)\n",
             "context": { "object_id": "cgm-488530", "scale": "CGM" }
         });
 
@@ -1609,6 +1676,8 @@ mod tests {
         assert!(exec.stdout.contains("ANTHROPIC: None"));
         assert!(exec.stdout.contains("TNG: None"));
         assert!(exec.stdout.contains("HF: None"));
+        assert!(exec.stdout.contains("CANARY: visible-canary-42"));
+        assert!(!exec.stdout.contains("do-not-leak"));
         assert!(exec.stdout.contains("CLIENT_TYPE: CgsClient"));
         assert!(exec.elapsed_ms >= 0.0);
     }
@@ -1618,7 +1687,7 @@ mod tests {
         let mut state = test_state();
         state.notebook = state.notebook.with_allow_override(true);
         let probe = state.notebook.probe_environment().await;
-        if !probe.python_available {
+        if !require_live_python_or_skip(&probe) {
             return;
         }
         let app = build_router(state);
@@ -1674,7 +1743,7 @@ mod tests {
         let mut state = test_state();
         state.notebook = state.notebook.with_allow_override(true);
         let probe = state.notebook.probe_environment().await;
-        if !probe.python_available {
+        if !require_live_python_or_skip(&probe) {
             return;
         }
         let app = build_router(state);
@@ -1714,7 +1783,7 @@ mod tests {
         let mut state = test_state();
         state.notebook = state.notebook.with_allow_override(true);
         let probe = state.notebook.probe_environment().await;
-        if !probe.python_available {
+        if !require_live_python_or_skip(&probe) {
             return;
         }
 

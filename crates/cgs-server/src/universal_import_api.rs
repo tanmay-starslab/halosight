@@ -592,7 +592,7 @@ mod tests {
     async fn test_universal_import_endpoints_and_live_session_load() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w50b-universal-import-test"),
+            crate::test_temp::unique_test_dir("cgs-w50b-universal-import-test"),
         );
         let app = build_router(state.clone());
 
@@ -671,7 +671,7 @@ mod tests {
     async fn test_columnar_export_and_inspect_roundtrip() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w58c-columnar-ipc-test"),
+            crate::test_temp::unique_test_dir("cgs-w58c-columnar-ipc-test"),
         );
         let snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(512)).unwrap();
         state.load_snapshot_blocking(snap, "demo-cgm".into());
@@ -744,7 +744,7 @@ mod tests {
     async fn test_universal_import_load_skips_eeos_for_amr_demos() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-issue343-amr-eeos-test"),
+            crate::test_temp::unique_test_dir("cgs-issue343-amr-eeos-test"),
         );
         let app = build_router(state.clone());
 

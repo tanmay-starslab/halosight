@@ -1,5 +1,6 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
@@ -765,14 +766,22 @@ export class ColossusToolkitModal {
     root.querySelector('[data-action="export-py"]')?.addEventListener('click', () => this.downloadPythonScript());
     root.querySelector('[data-action="copy-py"]')?.addEventListener('click', () => {
       if (this.lastResult?.run_colossus_py) {
-        void navigator.clipboard?.writeText(this.lastResult.run_colossus_py);
-        this.opts.onNotify?.('Copied run_colossus.py', 'Ready to execute with local colossus package');
+        void copyTextToClipboard(this.lastResult.run_colossus_py).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied run_colossus.py' : 'Copy unavailable',
+            ok ? 'Ready to execute with local colossus package' : 'Clipboard access denied',
+          );
+        });
       }
     });
     const copyBib = () => {
       if (this.lastResult?.bibtex) {
-        void navigator.clipboard?.writeText(this.lastResult.bibtex);
-        this.opts.onNotify?.('Copied COLOSSUS BibTeX', 'Diemer (2018) and model citations');
+        void copyTextToClipboard(this.lastResult.bibtex).then((ok) => {
+          this.opts.onNotify?.(
+            ok ? 'Copied COLOSSUS BibTeX' : 'Copy unavailable',
+            ok ? 'Diemer (2018) and model citations' : 'Clipboard access denied',
+          );
+        });
       }
     };
     root.querySelector('[data-action="copy-bib"]')?.addEventListener('click', copyBib);

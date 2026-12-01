@@ -386,7 +386,7 @@ mod tests {
     async fn post(uri: &str, body: serde_json::Value) -> (StatusCode, axum::body::Bytes) {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-maps-test"),
+            crate::test_temp::unique_test_dir("cgs-maps-test"),
         );
         let resp = build_router(state)
             .oneshot(

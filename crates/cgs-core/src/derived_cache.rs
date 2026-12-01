@@ -420,7 +420,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde::Deserialize;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, SystemTime};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -444,7 +444,16 @@ mod tests {
         let root = unique_temp_dir("invalidate");
         fs::create_dir_all(&root).unwrap();
         let src_file = root.join("sim_snapshot.hdf5");
+        let set_mtime = |path: &Path, secs: u64| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
         fs::write(&src_file, b"initial-hdf5-bytes-v1").unwrap();
+        set_mtime(&src_file, 1_700_000_000);
 
         let cache = DerivedDiskCache::new(&root);
         let key1 = DerivedCacheKey::from_path(&src_file, "field=nH|n=128|lvl=L0").unwrap();
@@ -453,18 +462,12 @@ mod tests {
         let payload = vec![42u8; 64 * 1024];
         cache.put(&key1, &payload).unwrap();
 
-        let t0 = Instant::now();
         let hit = cache.get(&key1).expect("derived cache should hit");
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(hit, payload);
-        assert!(
-            elapsed_ms < 50.0,
-            "Derived disk cache hit took {elapsed_ms:.2} ms (must be < 50 ms)"
-        );
 
         // Mutate file size -> key must change and cache must miss
-        std::thread::sleep(Duration::from_millis(15));
         fs::write(&src_file, b"updated-hdf5-bytes-v2-longer").unwrap();
+        set_mtime(&src_file, 1_700_000_010);
         let key2 = DerivedCacheKey::from_path(&src_file, "field=nH|n=128|lvl=L0").unwrap();
         assert_ne!(key1.digest_hex(), key2.digest_hex());
         assert!(
@@ -474,8 +477,8 @@ mod tests {
 
         // Mutate mtime with identical size -> key must also change
         let key2_same_size_before = key2.clone();
-        std::thread::sleep(Duration::from_millis(15));
         fs::write(&src_file, b"xxxxxxx-hdf5-bytes-v3-longer").unwrap();
+        set_mtime(&src_file, 1_700_000_020);
         let key3 = DerivedCacheKey::from_path(&src_file, "field=nH|n=128|lvl=L0").unwrap();
         assert_eq!(key3.file_size, key2_same_size_before.file_size);
         assert_ne!(

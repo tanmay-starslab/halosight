@@ -21,6 +21,7 @@
 //! - Fast Gauss-Newton / Laplace Fisher covariance posterior uncertainty estimator
 //!   with seeded posterior draws (16th / 50th / 84th percentiles).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::process::Command;
@@ -860,6 +861,278 @@ fn build_rest_wavelength_grid() -> Vec<f64> {
     grid
 }
 
+/// Universal static wavelength grid, frequency step grid, and Draine & Li IR template cache.
+struct StaticSedGrid {
+    wave_rest: Vec<f64>,
+    dnu_rest: Vec<f64>,
+    ir_shape: Vec<f64>,
+    ir_shape_norm: f64,
+}
+
+static STATIC_SED_GRID: OnceLock<StaticSedGrid> = OnceLock::new();
+
+fn static_sed_grid() -> &'static StaticSedGrid {
+    STATIC_SED_GRID.get_or_init(|| {
+        let wave_rest = build_rest_wavelength_grid();
+        let n = wave_rest.len();
+        let mut dnu_rest = Vec::with_capacity(n.saturating_sub(1));
+        for j in 0..n.saturating_sub(1) {
+            let nu1 = C_CGS / (wave_rest[j] * 1.0e-4);
+            let nu2 = C_CGS / (wave_rest[j + 1] * 1.0e-4);
+            dnu_rest.push((nu1 - nu2).abs());
+        }
+        let ir_shape: Vec<f64> = wave_rest.iter().map(|&lam| dust_ir_pah_shape(lam)).collect();
+
+        // Integrate dust IR template normalization over full IR grid extending to 1000 um.
+        let n_ir_quad = 240usize;
+        let ln_ir_min = 0.5_f64.ln();
+        let ln_ir_max = 1000.0_f64.ln();
+        let mut ir_shape_norm = 0.0;
+        let mut prev_lam = 0.5_f64;
+        let mut prev_ir = dust_ir_pah_shape(prev_lam);
+        for k in 1..n_ir_quad {
+            let f = k as f64 / (n_ir_quad - 1) as f64;
+            let lam = (ln_ir_min + f * (ln_ir_max - ln_ir_min)).exp();
+            let cur_ir = dust_ir_pah_shape(lam);
+            let nu1 = C_CGS / (prev_lam * 1.0e-4);
+            let nu2 = C_CGS / (lam * 1.0e-4);
+            let dnu = (nu1 - nu2).abs();
+            ir_shape_norm += 0.5 * (prev_ir + cur_ir) * dnu;
+            prev_lam = lam;
+            prev_ir = cur_ir;
+        }
+
+        StaticSedGrid {
+            wave_rest,
+            dnu_rest,
+            ir_shape,
+            ir_shape_norm,
+        }
+    })
+}
+
+/// Request-invariant forward SED cache shared across all Levenberg-Marquardt evaluations
+/// (and across Rayon worker threads during Jacobian finite-differencing).
+struct ForwardSedCache {
+    grid: &'static StaticSedGrid,
+    dl_cm: f64,
+    lnu_to_ujy: f64,
+    wave_obs: Vec<f64>,
+    t_igm: Vec<f64>,
+    agn_shape: Vec<f64>,
+    agn_shape_norm: f64,
+    base_sfh_bins: Vec<ProspectorSfhBin>,
+    base_sfr_young_msun_yr: f64,
+    base_log_mass: f64,
+}
+
+impl ForwardSedCache {
+    fn new(req: &ProspectorRunRequest) -> Self {
+        let grid = static_sed_grid();
+        let dl_cm = prospector_luminosity_distance_mpc(req.redshift) * MPC_CM;
+        let zp1 = 1.0 + req.redshift;
+        let lnu_to_ujy = (zp1 / (4.0 * PI * dl_cm * dl_cm)) / (JY_TO_CGS * 1.0e-6);
+
+        let n = grid.wave_rest.len();
+        let mut wave_obs = Vec::with_capacity(n);
+        let mut t_igm = Vec::with_capacity(n);
+        let mut agn_shape = Vec::with_capacity(n);
+        for &lam_rest in &grid.wave_rest {
+            let lam_obs = lam_rest * zp1;
+            wave_obs.push(lam_obs);
+            t_igm.push(crate::sed_fitter::madau1995_igm_transmission(
+                lam_obs,
+                req.redshift,
+            ));
+            agn_shape.push(nenkova_agn_torus_shape(lam_rest, req.agn_tau));
+        }
+
+        let n_ir_quad = 240usize;
+        let ln_ir_min = 0.5_f64.ln();
+        let ln_ir_max = 1000.0_f64.ln();
+        let mut agn_shape_norm = 0.0;
+        let mut prev_lam = 0.5_f64;
+        let mut prev_agn = nenkova_agn_torus_shape(prev_lam, req.agn_tau);
+        for k in 1..n_ir_quad {
+            let f = k as f64 / (n_ir_quad - 1) as f64;
+            let lam = (ln_ir_min + f * (ln_ir_max - ln_ir_min)).exp();
+            let cur_agn = nenkova_agn_torus_shape(lam, req.agn_tau);
+            let nu1 = C_CGS / (prev_lam * 1.0e-4);
+            let nu2 = C_CGS / (lam * 1.0e-4);
+            let dnu = (nu1 - nu2).abs();
+            agn_shape_norm += 0.5 * (prev_agn + cur_agn) * dnu;
+            prev_lam = lam;
+            prev_agn = cur_agn;
+        }
+
+        let base_sfh_bins = compute_sfh_bins(req);
+        let mut base_sfr_young_msun_yr = 0.0;
+        for bin in &base_sfh_bins {
+            let overlap =
+                (bin.lookback_end_gyr.min(0.015) - bin.lookback_start_gyr.min(0.015)).max(0.0);
+            if overlap > 0.0 {
+                base_sfr_young_msun_yr += bin.sfr_msun_yr * (overlap / 0.015);
+            }
+        }
+
+        Self {
+            grid,
+            dl_cm,
+            lnu_to_ujy,
+            wave_obs,
+            t_igm,
+            agn_shape,
+            agn_shape_norm,
+            base_sfh_bins,
+            base_sfr_young_msun_yr,
+            base_log_mass: req.log_mass,
+        }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation forward SED evaluation inside LM optimization.
+struct ForwardSedScratch {
+    l_nu_int: Vec<f64>,
+    l_nu_att: Vec<f64>,
+    l_nu_neb: Vec<f64>,
+    total_flux_ujy: Vec<f64>,
+}
+
+impl ForwardSedScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            l_nu_int: vec![0.0_f64; n],
+            l_nu_att: vec![0.0_f64; n],
+            l_nu_neb: vec![0.0_f64; n],
+            total_flux_ujy: vec![0.0_f64; n],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LmTheta {
+    log_mass: f64,
+    logzsol: f64,
+    dust2: f64,
+    dust_index: f64,
+    fagn: f64,
+}
+
+/// Evaluate total observed SED flux `[uJy]` into `scratch.total_flux_ujy` using cached
+/// invariant grids, IGM transmission, and IR/AGN template normalizations.
+fn evaluate_forward_sed_total_flux_cached(
+    base_req: &ProspectorRunRequest,
+    theta: LmTheta,
+    cache: &ForwardSedCache,
+    scratch: &mut ForwardSedScratch,
+) {
+    let wave_rest = &cache.grid.wave_rest;
+    let dnu_rest = &cache.grid.dnu_rest;
+    let ir_shape = &cache.grid.ir_shape;
+    let n = wave_rest.len();
+    let mass_scale = 10.0_f64.powf(theta.log_mass - cache.base_log_mass);
+
+    for (j, &lam) in wave_rest.iter().enumerate() {
+        let tau_diff = kriek_conroy_tau(lam, theta.dust2, theta.dust_index);
+        let tau_bc = kriek_conroy_tau(lam, theta.dust2 * base_req.dust1_fraction, -0.7);
+        let att_diff = (-tau_diff).exp();
+        let att_young = (-(tau_diff + tau_bc)).exp();
+
+        let mut sum_int = 0.0;
+        let mut sum_att = 0.0;
+        for bin in &cache.base_sfh_bins {
+            let ssp = fsps_ssp_l_nu_per_msun(lam, bin.lookback_mid_gyr, theta.logzsol);
+            let contrib = (bin.mass_formed_msun * mass_scale) * ssp;
+            sum_int += contrib;
+            if bin.lookback_mid_gyr <= 0.015 {
+                sum_att += contrib * att_young;
+            } else {
+                sum_att += contrib * att_diff;
+            }
+        }
+        scratch.l_nu_int[j] = sum_int;
+        scratch.l_nu_att[j] = sum_att;
+    }
+
+    scratch.l_nu_neb.fill(0.0);
+    let sfr_young_msun_yr = cache.base_sfr_young_msun_yr * mass_scale;
+    if base_req.add_neb_emission && sfr_young_msun_yr > 0.0 {
+        let l_ha_int = 1.85e41 * sfr_young_msun_yr;
+        let logu_term = ((base_req.gas_logu + 2.5) * 0.55).clamp(-1.0, 1.0);
+        let z_term = (-(base_req.gas_logz + 0.3).powi(2) / 0.65).exp();
+        let oiii_over_hb =
+            (3.8 * 10.0_f64.powf(0.45 * logu_term) * (0.35 + 0.65 * z_term)).clamp(0.2, 9.0);
+        let nii_over_ha =
+            (0.32 * 10.0_f64.powf(0.65 * base_req.gas_logz - 0.25 * logu_term)).clamp(0.02, 0.85);
+        let oii_over_hb =
+            (2.1 * 10.0_f64.powf(-0.35 * logu_term) * (0.4 + 0.6 * z_term)).clamp(0.3, 5.0);
+
+        let lines: &[(f64, f64)] = &[
+            (0.1216, 1.40),
+            (0.3727, oii_over_hb / 2.86),
+            (0.4340, 0.47 / 2.86),
+            (0.4861, 1.00 / 2.86),
+            (0.4959, (oiii_over_hb / 3.0) / 2.86),
+            (0.5007, oiii_over_hb / 2.86),
+            (0.6563, 1.00),
+            (0.6584, nii_over_ha),
+            (0.6717, 0.22),
+            (1.8751, 0.118),
+        ];
+
+        for &(lam0_um, rel_ha) in lines {
+            let tau_line = kriek_conroy_tau(
+                lam0_um,
+                theta.dust2 * (1.0 + 0.5 * base_req.dust1_fraction),
+                theta.dust_index,
+            );
+            let l_line = l_ha_int * rel_ha * (-tau_line).exp();
+            let sigma_lam_um = lam0_um * 0.0022;
+            let nu0 = C_CGS / (lam0_um * 1.0e-4);
+            let sigma_nu = nu0 * (sigma_lam_um / lam0_um);
+            let norm = 1.0 / ((2.0 * PI).sqrt() * sigma_nu);
+            for (j, &lam) in wave_rest.iter().enumerate() {
+                let d = (lam - lam0_um) / sigma_lam_um;
+                if d.abs() < 5.0 {
+                    scratch.l_nu_neb[j] += l_line * norm * (-0.5 * d * d).exp();
+                }
+            }
+        }
+    }
+
+    let mut l_bol_erg_s = 0.0;
+    let mut l_abs_erg_s = 0.0;
+    for j in 0..(n - 1) {
+        let dnu = dnu_rest[j];
+        l_bol_erg_s += 0.5 * (scratch.l_nu_int[j] + scratch.l_nu_int[j + 1]) * dnu;
+        let abs1 = (scratch.l_nu_int[j] - scratch.l_nu_att[j]).max(0.0);
+        let abs2 = (scratch.l_nu_int[j + 1] - scratch.l_nu_att[j + 1]).max(0.0);
+        l_abs_erg_s += 0.5 * (abs1 + abs2) * dnu;
+    }
+
+    let ir_scale = if cache.grid.ir_shape_norm > 0.0 {
+        l_abs_erg_s / cache.grid.ir_shape_norm
+    } else {
+        0.0
+    };
+    let l_agn_erg_s = theta.fagn * l_bol_erg_s;
+    let agn_scale = if cache.agn_shape_norm > 0.0 && theta.fagn > 0.0 {
+        l_agn_erg_s / cache.agn_shape_norm
+    } else {
+        0.0
+    };
+
+    let lnu_to_ujy = cache.lnu_to_ujy;
+    for j in 0..n {
+        let t_igm = cache.t_igm[j];
+        let f_ste = scratch.l_nu_att[j] * t_igm * lnu_to_ujy;
+        let f_neb = scratch.l_nu_neb[j] * t_igm * lnu_to_ujy;
+        let f_ir = ir_shape[j] * ir_scale * lnu_to_ujy;
+        let f_agn = cache.agn_shape[j] * agn_scale * lnu_to_ujy;
+        scratch.total_flux_ujy[j] = f_ste + f_neb + f_ir + f_agn;
+    }
+}
+
 struct ForwardSedInternal {
     sed: Vec<ProspectorSedPoint>,
     sfh_bins: Vec<ProspectorSfhBin>,
@@ -871,26 +1144,19 @@ struct ForwardSedInternal {
 }
 
 fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
-    let sfh_bins = compute_sfh_bins(req);
-    let wave_rest = build_rest_wavelength_grid();
-    let dl_cm = prospector_luminosity_distance_mpc(req.redshift) * MPC_CM;
-    let zp1 = 1.0 + req.redshift;
-    // F_nu_obs [erg s^-1 cm^-2 Hz^-1] = (1 + z) * L_nu_rest / (4 pi D_L^2)
-    let lnu_to_ujy = (zp1 / (4.0 * PI * dl_cm * dl_cm)) / (JY_TO_CGS * 1.0e-6);
-
+    let cache = ForwardSedCache::new(req);
+    let wave_rest = &cache.grid.wave_rest;
+    let dnu_rest = &cache.grid.dnu_rest;
+    let ir_shape = &cache.grid.ir_shape;
     let n = wave_rest.len();
+    let dl_cm = cache.dl_cm;
+    let lnu_to_ujy = cache.lnu_to_ujy;
+    let sfh_bins = cache.base_sfh_bins;
+    let sfr_young_msun_yr = cache.base_sfr_young_msun_yr;
+
     let mut l_nu_int = vec![0.0_f64; n];
     let mut l_nu_att = vec![0.0_f64; n];
     let mut l_nu_neb = vec![0.0_f64; n];
-
-    // Young stellar mass formed in last 10 Myr (drives nebular emission & birth-cloud dust)
-    let mut sfr_young_msun_yr = 0.0;
-    for bin in &sfh_bins {
-        let overlap = (bin.lookback_end_gyr.min(0.015) - bin.lookback_start_gyr.min(0.015)).max(0.0);
-        if overlap > 0.0 {
-            sfr_young_msun_yr += bin.sfr_msun_yr * (overlap / 0.015);
-        }
-    }
 
     for (j, &lam) in wave_rest.iter().enumerate() {
         let tau_diff = kriek_conroy_tau(lam, req.dust2, req.dust_index);
@@ -918,7 +1184,6 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
     let mut halpha_flux_cgs = 0.0;
     let mut oiii5007_flux_cgs = 0.0;
     if req.add_neb_emission && sfr_young_msun_yr > 0.0 {
-        // L(Halpha) [erg/s] = 1.26e41 * SFR [M_sun/yr] (Chabrier IMF factor ~1.6)
         let l_ha_int = 1.85e41 * sfr_young_msun_yr;
         let logu_term = ((req.gas_logu + 2.5) * 0.55).clamp(-1.0, 1.0);
         let z_term = (-(req.gas_logz + 0.3).powi(2) / 0.65).exp();
@@ -927,16 +1192,16 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
         let oii_over_hb = (2.1 * 10.0_f64.powf(-0.35 * logu_term) * (0.4 + 0.6 * z_term)).clamp(0.3, 5.0);
 
         let lines: &[(f64, f64)] = &[
-            (0.1216, 1.40),                     // Lyalpha (partially escaped)
-            (0.3727, oii_over_hb / 2.86),       // [O II] 3727
-            (0.4340, 0.47 / 2.86),              // Hgamma
-            (0.4861, 1.00 / 2.86),              // Hbeta
-            (0.4959, (oiii_over_hb / 3.0) / 2.86), // [O III] 4959
-            (0.5007, oiii_over_hb / 2.86),      // [O III] 5007
-            (0.6563, 1.00),                     // Halpha
-            (0.6584, nii_over_ha),              // [N II] 6584
-            (0.6717, 0.22),                     // [S II] 6717+6731
-            (1.8751, 0.118),                    // Paalpha
+            (0.1216, 1.40),
+            (0.3727, oii_over_hb / 2.86),
+            (0.4340, 0.47 / 2.86),
+            (0.4861, 1.00 / 2.86),
+            (0.4959, (oiii_over_hb / 3.0) / 2.86),
+            (0.5007, oiii_over_hb / 2.86),
+            (0.6563, 1.00),
+            (0.6584, nii_over_ha),
+            (0.6717, 0.22),
+            (1.8751, 0.118),
         ];
 
         for &(lam0_um, rel_ha) in lines {
@@ -948,8 +1213,7 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
             if (lam0_um - 0.5007).abs() < 1e-4 {
                 oiii5007_flux_cgs = l_line / (4.0 * PI * dl_cm * dl_cm);
             }
-            // Convert integrated line luminosity L_line [erg/s] into Gaussian L_nu profile
-            let sigma_lam_um = lam0_um * 0.0022; // ~650 km/s effective spectral resolution on SED grid
+            let sigma_lam_um = lam0_um * 0.0022;
             let nu0 = C_CGS / (lam0_um * 1.0e-4);
             let sigma_nu = nu0 * (sigma_lam_um / lam0_um);
             let norm = 1.0 / ((2.0 * PI).sqrt() * sigma_nu);
@@ -962,73 +1226,37 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
         }
     }
 
-    // Integrate bolometric stellar luminosity and absorbed energy for energy-balanced dust IR
     let mut l_bol_erg_s = 0.0;
     let mut l_abs_erg_s = 0.0;
-    let mut ir_shape = vec![0.0_f64; n];
-    let mut agn_shape = vec![0.0_f64; n];
-    for (j, &lam) in wave_rest.iter().enumerate() {
-        ir_shape[j] = dust_ir_pah_shape(lam);
-        agn_shape[j] = nenkova_agn_torus_shape(lam, req.agn_tau);
-    }
     for j in 0..(n - 1) {
-        let nu1 = C_CGS / (wave_rest[j] * 1.0e-4);
-        let nu2 = C_CGS / (wave_rest[j + 1] * 1.0e-4);
-        let dnu = (nu1 - nu2).abs();
+        let dnu = dnu_rest[j];
         l_bol_erg_s += 0.5 * (l_nu_int[j] + l_nu_int[j + 1]) * dnu;
         let abs1 = (l_nu_int[j] - l_nu_att[j]).max(0.0);
         let abs2 = (l_nu_int[j + 1] - l_nu_att[j + 1]).max(0.0);
         l_abs_erg_s += 0.5 * (abs1 + abs2) * dnu;
     }
 
-    // Integrate dust IR and AGN torus template normalizations over a full IR grid extending
-    // to 1000 um so the 32 K cold-dust component (~90-160 um peak) is properly accounted for
-    // instead of dumping 100% of bolometric L_IR into the <= 28 um MIR/PAH window.
-    let n_ir_quad = 240usize;
-    let ln_ir_min = 0.5_f64.ln();
-    let ln_ir_max = 1000.0_f64.ln();
-    let mut ir_shape_norm = 0.0;
-    let mut agn_shape_norm = 0.0;
-    let mut prev_lam = 0.5_f64;
-    let mut prev_ir = dust_ir_pah_shape(prev_lam);
-    let mut prev_agn = nenkova_agn_torus_shape(prev_lam, req.agn_tau);
-    for k in 1..n_ir_quad {
-        let f = k as f64 / (n_ir_quad - 1) as f64;
-        let lam = (ln_ir_min + f * (ln_ir_max - ln_ir_min)).exp();
-        let cur_ir = dust_ir_pah_shape(lam);
-        let cur_agn = nenkova_agn_torus_shape(lam, req.agn_tau);
-        let nu1 = C_CGS / (prev_lam * 1.0e-4);
-        let nu2 = C_CGS / (lam * 1.0e-4);
-        let dnu = (nu1 - nu2).abs();
-        ir_shape_norm += 0.5 * (prev_ir + cur_ir) * dnu;
-        agn_shape_norm += 0.5 * (prev_agn + cur_agn) * dnu;
-        prev_lam = lam;
-        prev_ir = cur_ir;
-        prev_agn = cur_agn;
-    }
-
-    let ir_scale = if ir_shape_norm > 0.0 {
-        l_abs_erg_s / ir_shape_norm
+    let ir_scale = if cache.grid.ir_shape_norm > 0.0 {
+        l_abs_erg_s / cache.grid.ir_shape_norm
     } else {
         0.0
     };
     let l_agn_erg_s = req.fagn * l_bol_erg_s;
-    let agn_scale = if agn_shape_norm > 0.0 && req.fagn > 0.0 {
-        l_agn_erg_s / agn_shape_norm
+    let agn_scale = if cache.agn_shape_norm > 0.0 && req.fagn > 0.0 {
+        l_agn_erg_s / cache.agn_shape_norm
     } else {
         0.0
     };
 
     let mut sed = Vec::with_capacity(n);
     for (j, &lam_rest) in wave_rest.iter().enumerate() {
-        let lam_obs = lam_rest * zp1;
-        // Apply Madau (1995) IGM attenuation along the line of sight to stellar + nebular emission
-        let t_igm = crate::sed_fitter::madau1995_igm_transmission(lam_obs, req.redshift);
+        let lam_obs = cache.wave_obs[j];
+        let t_igm = cache.t_igm[j];
         let f_int = l_nu_int[j] * lnu_to_ujy;
         let f_ste = l_nu_att[j] * t_igm * lnu_to_ujy;
         let f_neb = l_nu_neb[j] * t_igm * lnu_to_ujy;
         let f_ir = ir_shape[j] * ir_scale * lnu_to_ujy;
-        let f_agn = agn_shape[j] * agn_scale * lnu_to_ujy;
+        let f_agn = cache.agn_shape[j] * agn_scale * lnu_to_ujy;
         sed.push(ProspectorSedPoint {
             rest_wave_um: lam_rest,
             obs_wave_um: lam_obs,
@@ -1049,6 +1277,58 @@ fn evaluate_forward_sed(req: &ProspectorRunRequest) -> ForwardSedInternal {
         l_agn_lsun: l_agn_erg_s / L_SUN_CGS,
         halpha_flux_cgs,
         oiii5007_flux_cgs,
+    }
+}
+
+/// Integrate synthetic broadband flux F_nu [microJy] directly from parallel wavelength & flux slices.
+fn integrate_filter_flux_slices(
+    wave_obs: &[f64],
+    total_flux_ujy: &[f64],
+    lambda_eff_um: f64,
+    width_um: f64,
+) -> f64 {
+    if wave_obs.is_empty() {
+        return 0.0;
+    }
+    let half_w = 0.5 * width_um;
+    let lam_lo = (lambda_eff_um - 1.5 * half_w).max(0.05);
+    let lam_hi = lambda_eff_um + 1.5 * half_w;
+
+    if lam_hi < wave_obs[0] || lam_lo > wave_obs[wave_obs.len() - 1] {
+        return 0.0;
+    }
+
+    let inv_half_w = 1.0 / half_w.max(1e-4);
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..wave_obs.len().saturating_sub(1) {
+        let x0 = wave_obs[i];
+        let x1 = wave_obs[i + 1];
+        if x1 < lam_lo || x0 > lam_hi {
+            continue;
+        }
+        let xm = 0.5 * (x0 + x1);
+        let dx = (x1 - x0).max(0.0);
+        let u = ((xm - lambda_eff_um) * inv_half_w).abs();
+        let trans = (-0.5 * u.powi(4)).exp();
+        let fm = 0.5 * (total_flux_ujy[i] + total_flux_ujy[i + 1]);
+        let w = trans * dx / xm.max(1e-4);
+        num += fm * w;
+        den += w;
+    }
+    if den > 0.0 {
+        num / den
+    } else {
+        wave_obs
+            .iter()
+            .zip(total_flux_ujy.iter())
+            .min_by(|(a, _), (b, _)| {
+                (*a - lambda_eff_um)
+                    .abs()
+                    .total_cmp(&(*b - lambda_eff_um).abs())
+            })
+            .map(|(_, &f)| f)
+            .unwrap_or(0.0)
     }
 }
 
@@ -1252,24 +1532,36 @@ fn estimate_laplace_posterior(
         .filter(|b| b.is_observed && b.obs_err_ujy.is_finite() && b.obs_err_ujy > 0.0)
         .collect();
 
-    let apply_theta = |theta: &[f64; 5]| -> ProspectorRunRequest {
-        let mut r = req.clone();
-        r.log_mass = theta[0].clamp(specs[0].lo, specs[0].hi);
-        r.logzsol = theta[1].clamp(specs[1].lo, specs[1].hi);
-        r.dust2 = theta[2].clamp(specs[2].lo, specs[2].hi);
-        r.dust_index = theta[3].clamp(specs[3].lo, specs[3].hi);
-        r.fagn = theta[4].clamp(specs[4].lo, specs[4].hi);
-        r
+    let cache = ForwardSedCache::new(req);
+    let n_wave = cache.grid.wave_rest.len();
+    let mut single_scratch = ForwardSedScratch::new(n_wave);
+
+    let to_lm_theta = |theta: &[f64; 5]| -> LmTheta {
+        LmTheta {
+            log_mass: theta[0].clamp(specs[0].lo, specs[0].hi),
+            logzsol: theta[1].clamp(specs[1].lo, specs[1].hi),
+            dust2: theta[2].clamp(specs[2].lo, specs[2].hi),
+            dust_index: theta[3].clamp(specs[3].lo, specs[3].hi),
+            fagn: theta[4].clamp(specs[4].lo, specs[4].hi),
+        }
     };
 
-    let eval_model_fluxes = |theta: &[f64; 5]| -> Vec<f64> {
-        let r = apply_theta(theta);
-        let sed = evaluate_forward_sed(&r).sed;
-        observed_bands
-            .iter()
-            .map(|b| integrate_filter_flux_ujy(&sed, b.lambda_eff_um, b.width_um))
-            .collect()
-    };
+    let eval_model_fluxes_with_scratch =
+        |theta: &[f64; 5], scratch: &mut ForwardSedScratch| -> Vec<f64> {
+            let lm_theta = to_lm_theta(theta);
+            evaluate_forward_sed_total_flux_cached(req, lm_theta, &cache, scratch);
+            observed_bands
+                .iter()
+                .map(|b| {
+                    integrate_filter_flux_slices(
+                        &cache.wave_obs,
+                        &scratch.total_flux_ujy,
+                        b.lambda_eff_um,
+                        b.width_um,
+                    )
+                })
+                .collect()
+        };
 
     let eval_neg_log_post = |theta: &[f64; 5], model_fluxes: &[f64]| -> f64 {
         let mut obj = 0.0;
@@ -1290,14 +1582,39 @@ fn estimate_laplace_posterior(
         if n_b == 0 {
             return jac;
         }
-        for (p_idx, spec) in specs.iter().enumerate() {
-            let mut th_p = *theta;
-            let mut th_m = *theta;
-            th_p[p_idx] = (theta[p_idx] + spec.step).clamp(spec.lo, spec.hi);
-            th_m[p_idx] = (theta[p_idx] - spec.step).clamp(spec.lo, spec.hi);
-            let dp = (th_p[p_idx] - th_m[p_idx]).max(1e-6);
-            let fp = eval_model_fluxes(&th_p);
-            let fm = eval_model_fluxes(&th_m);
+        let perturbs: Vec<([f64; 5], [f64; 5], f64)> = specs
+            .iter()
+            .enumerate()
+            .map(|(p_idx, spec)| {
+                let mut th_p = *theta;
+                let mut th_m = *theta;
+                th_p[p_idx] = (theta[p_idx] + spec.step).clamp(spec.lo, spec.hi);
+                th_m[p_idx] = (theta[p_idx] - spec.step).clamp(spec.lo, spec.hi);
+                let dp = (th_p[p_idx] - th_m[p_idx]).max(1e-6);
+                (th_p, th_m, dp)
+            })
+            .collect();
+
+        let fd_fluxes: Vec<Vec<f64>> = (0..(n_p * 2))
+            .into_par_iter()
+            .map_init(
+                || ForwardSedScratch::new(n_wave),
+                |scratch, eval_idx| {
+                    let p_idx = eval_idx / 2;
+                    let th = if eval_idx % 2 == 0 {
+                        &perturbs[p_idx].0
+                    } else {
+                        &perturbs[p_idx].1
+                    };
+                    eval_model_fluxes_with_scratch(th, scratch)
+                },
+            )
+            .collect();
+
+        for p_idx in 0..n_p {
+            let dp = perturbs[p_idx].2;
+            let fp = &fd_fluxes[p_idx * 2];
+            let fm = &fd_fluxes[p_idx * 2 + 1];
             for b_idx in 0..n_b {
                 jac[b_idx][p_idx] = (fp[b_idx] - fm[b_idx]) / dp;
             }
@@ -1315,7 +1632,7 @@ fn estimate_laplace_posterior(
     ];
 
     if !observed_bands.is_empty() {
-        let mut model_fluxes = eval_model_fluxes(&theta);
+        let mut model_fluxes = eval_model_fluxes_with_scratch(&theta, &mut single_scratch);
         let mut current_obj = eval_neg_log_post(&theta, &model_fluxes);
         let mut lambda = 1e-3_f64;
 
@@ -1369,7 +1686,7 @@ fn estimate_laplace_posterior(
                     max_delta = step_norm;
                     break;
                 }
-                let cand_fluxes = eval_model_fluxes(&cand);
+                let cand_fluxes = eval_model_fluxes_with_scratch(&cand, &mut single_scratch);
                 let cand_obj = eval_neg_log_post(&cand, &cand_fluxes);
                 if cand_obj.is_finite() && cand_obj < current_obj {
                     theta = cand;
@@ -2186,5 +2503,65 @@ mod tests {
             mir_frac > 0.02 && mir_frac < 0.55,
             "MIR (<=28 um) should carry a realistic fraction of bolometric L_IR (not ~100%); got {mir_frac:.4}"
         );
+    }
+
+    #[test]
+    fn test_cached_forward_sed_workspace_matches_full_sed_within_1e12() {
+        let base_req = ProspectorRunRequest {
+            redshift: 1.35,
+            log_mass: 10.4,
+            logzsol: -0.25,
+            dust2: 0.7,
+            dust_index: -0.15,
+            fagn: 0.12,
+            agn_tau: 35.0,
+            ..Default::default()
+        };
+        let cache = ForwardSedCache::new(&base_req);
+        let mut scratch = ForwardSedScratch::new(cache.grid.wave_rest.len());
+
+        let pert_req = ProspectorRunRequest {
+            log_mass: 10.75,
+            logzsol: -0.45,
+            dust2: 1.15,
+            dust_index: -0.35,
+            fagn: 0.25,
+            ..base_req.clone()
+        };
+        let theta = LmTheta {
+            log_mass: pert_req.log_mass,
+            logzsol: pert_req.logzsol,
+            dust2: pert_req.dust2,
+            dust_index: pert_req.dust_index,
+            fagn: pert_req.fagn,
+        };
+        evaluate_forward_sed_total_flux_cached(&base_req, theta, &cache, &mut scratch);
+        let direct = evaluate_forward_sed(&pert_req);
+
+        assert_eq!(scratch.total_flux_ujy.len(), direct.sed.len());
+        for (j, pt) in direct.sed.iter().enumerate() {
+            let rel = (scratch.total_flux_ujy[j] - pt.total_flux_ujy).abs()
+                / pt.total_flux_ujy.abs().max(1e-30);
+            assert!(
+                rel <= 1e-12,
+                "Cached SED total_flux_ujy mismatch at bin {j}: rel={rel}"
+            );
+        }
+
+        // Also check filter slice integration parity against SedPoint integration.
+        for &(lam_eff, width) in &[(0.47, 0.14), (1.50, 0.32), (4.44, 1.02), (15.0, 3.0)] {
+            let fast_f = integrate_filter_flux_slices(
+                &cache.wave_obs,
+                &scratch.total_flux_ujy,
+                lam_eff,
+                width,
+            );
+            let ref_f = integrate_filter_flux_ujy(&direct.sed, lam_eff, width);
+            let rel = (fast_f - ref_f).abs() / ref_f.abs().max(1e-30);
+            assert!(
+                rel <= 1e-12,
+                "Filter integration parity mismatch at {lam_eff} um: rel={rel}"
+            );
+        }
     }
 }

@@ -225,7 +225,7 @@ mod tests {
     async fn test_neutron_star_all_routes_http_200_and_finite() {
         let state = AppState::new(
             "nonexistent-ui-dir",
-            std::env::temp_dir().join("cgs-w60a-neutron-star-test"),
+            crate::test_temp::unique_test_dir("cgs-w60a-neutron-star-test"),
         );
         let app = build_router(state);
 

@@ -595,21 +595,32 @@ mod tests {
             .with_ttls(Duration::from_secs(60), Duration::from_secs(3600))
             .with_prune_interval(Duration::from_secs(600));
 
-        // Write 3 binary cubes (1000 bytes each) with separated timestamps + 1 mutable catalog JSON
-        cache
+        // Write 3 binary cubes (1000 bytes each) with deterministically ordered mtimes + 1 mutable catalog JSON
+        let now = SystemTime::now();
+        let set_mtime = |path: &Path, ts: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        };
+        let old_path = cache
             .write_cached(AtlasScale::Cgm, "old.bin", &[1u8; 1000])
             .unwrap();
-        thread::sleep(Duration::from_millis(25));
-        cache
+        let mid_path = cache
             .write_cached(AtlasScale::Cgm, "mid.bin", &[2u8; 1000])
             .unwrap();
-        thread::sleep(Duration::from_millis(25));
-        cache
+        let new_path = cache
             .write_cached(AtlasScale::Cgm, "new.bin", &[3u8; 1000])
             .unwrap();
-        cache
+        let cat_path = cache
             .write_cached(AtlasScale::Cgm, "catalog.json", &[b'{'; 200])
             .unwrap();
+        set_mtime(&old_path, now - Duration::from_secs(30));
+        set_mtime(&mid_path, now - Duration::from_secs(20));
+        set_mtime(&new_path, now - Duration::from_secs(10));
+        set_mtime(&cat_path, now - Duration::from_secs(5));
 
         // 1. Quota prune at current time: 3200 bytes > 2500 -> evicts oldest (old.bin) to reach 2200 <= 2500
         let rep = cache.prune_now();
