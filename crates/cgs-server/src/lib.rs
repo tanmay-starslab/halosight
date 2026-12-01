@@ -16,6 +16,7 @@ pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dust_pol_api;
+pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
 pub mod frb_api;
@@ -1103,6 +1104,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        // Enzo / Grackle Cosmological AMR & Primordial Cooling Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/enzo-grackle/run",
+            post(enzo_grackle_api::enzo_grackle_run_handler),
+        )
+        .route(
+            "/api/toolkits/enzo-grackle/status",
+            get(enzo_grackle_api::enzo_grackle_status_handler),
+        )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 

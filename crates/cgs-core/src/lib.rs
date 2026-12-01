@@ -48,6 +48,7 @@ pub mod dm_halos;
 pub mod dust_pol;
 pub mod emissivity;
 pub mod environment;
+pub mod enzo_grackle_toolkit;
 pub mod exoplanet_spec;
 pub mod fits_export;
 pub mod frame;
@@ -290,6 +291,15 @@ pub use emissivity::{
     log10_emissivity, log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
     EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
+};
+pub use enzo_grackle_toolkit::{
+    detect_local_enzo_grackle_status, evaluate_grackle_rates, free_fall_time_myr,
+    generate_enzo_param, generate_run_grackle_py, jeans_mass_and_length, run_enzo_grackle_toolkit,
+    sanitize_identifier as enzo_sanitize_identifier,
+    sanitize_version_string as enzo_sanitize_version_string, solve_primordial_9species,
+    validate_request as validate_enzo_grackle_request, AmrLevelDiagnostic, CollapseTrackPoint,
+    CoolingCurvePoint, EnzoGrackleEngineStatus, EnzoGracklePreset, EnzoGrackleRequest,
+    EnzoGrackleResponse, EnzoGrackleSummary, PrimordialSpeciesFractions, ENZO_GRACKLE_BIBTEX,
 };
 pub use environment::{
     analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,

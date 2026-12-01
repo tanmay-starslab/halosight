@@ -65,6 +65,7 @@ export type LabHubActionKey =
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
   | 'onOpenCigaleToolkit'
+  | 'onOpenEnzoGrackleToolkit'
   | 'onOpenSedFitter'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
@@ -614,7 +615,16 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['multi-messenger', 'gw', 'neutrino', 'horizon', 'counterpart'],
   },
 
-  // 4. Cosmology & Exoplanets (11)
+  // 4. Cosmology & Exoplanets (12)
+  {
+    id: 'enzo-grackle-toolkit',
+    actionKey: 'onOpenEnzoGrackleToolkit',
+    title: 'Enzo / Grackle AMR & Cooling',
+    description: '9-species primordial chemistry, Pop III Jeans collapse tracks, and block-AMR diagnostics.',
+    category: 'cosmology-exoplanets',
+    icon: 'morph-web',
+    keywords: ['enzo', 'grackle', 'pygrackle', 'amr', 'pop3', 'primordial', 'cooling', 'jeans', 'minihalo'],
+  },
   {
     id: 'lss-bao',
     actionKey: 'onOpenLssBao',

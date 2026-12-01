@@ -961,6 +961,7 @@ function bootstrap(): void {
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openEnzoGrackleToolkit = (_opts?: { presetId?: string }): void => {};
   let openSedFitter = (): void => {};
   let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
@@ -1457,6 +1458,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const enzoGrackleToolkitModal = createLazyModal(
+    'enzoGrackleToolkit',
+    () => import('./components/EnzoGrackleToolkitModal'),
+    (m) => new m.EnzoGrackleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const sedFitterModal = createLazyModal(
@@ -2497,6 +2504,12 @@ function bootstrap(): void {
       case 'cigale-toolkit':
       case 'pcigale':
         openCigaleToolkit();
+        return true;
+      case 'enzo-grackle':
+      case 'enzo-grackle-toolkit':
+      case 'enzo':
+      case 'grackle':
+        openEnzoGrackleToolkit({ presetId: presetId ?? undefined });
         return true;
       case 'neutron-star':
       case 'tov':
@@ -3623,6 +3636,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openEnzoGrackleToolkit = (opts?: { presetId?: string }) => {
+    void enzoGrackleToolkitModal.open(opts);
+  };
+
   openSedFitter = () => {
     void sedFitterModal.open();
   };
@@ -4602,6 +4619,7 @@ function bootstrap(): void {
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
     onOpenSedFitter: () => openSedFitter(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
