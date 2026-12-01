@@ -71,6 +71,7 @@ export type LabHubActionKey =
   | 'onOpenBagpipesToolkit'
   | 'onOpenPpxfToolkit'
   | 'onOpenProspectorToolkit'
+  | 'onOpenRadexToolkit'
   | 'onOpenMesaToolkit'
   | 'onOpenAthenaToolkit'
   | 'onOpenCigaleToolkit'
@@ -473,6 +474,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['prospector', 'fsps', 'sed', 'sfh', 'dynesty', 'kriek', 'agn'],
+  },
+  {
+    id: 'radex-toolkit',
+    actionKey: 'onOpenRadexToolkit',
+    title: 'RADEX / DESPOTIC RT Studio',
+    description: 'Non-LTE molecular line radiative transfer, CO SLED, T_ex, and optical depth diagnostics.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['radex', 'despotic', 'lvg', 'non-lte', 'co', 'sled', 'hcn', 'hco+', 'cs', 'molecular'],
   },
   {
     id: 'mesa-toolkit',

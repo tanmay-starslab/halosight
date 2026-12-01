@@ -991,6 +991,7 @@ function bootstrap(): void {
   let openBagpipesToolkit = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
+  let openRadexToolkit = (_opts?: { popout?: boolean; preset?: string | null; presetId?: string | null }): void => {};
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
@@ -1536,6 +1537,12 @@ function bootstrap(): void {
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
     (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const radexToolkitModal = createLazyModal(
+    'radexToolkit',
+    () => import('./components/RadexToolkitModal'),
+    (m) => new m.RadexToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const mesaToolkitModal = createLazyModal(
@@ -2649,6 +2656,11 @@ function bootstrap(): void {
       case 'prospector':
       case 'prospector-toolkit':
         openProspectorToolkit({ preset: presetId ?? null });
+        return true;
+      case 'radex':
+      case 'radex-toolkit':
+      case 'despotic':
+        openRadexToolkit({ presetId: presetId ?? null });
         return true;
       case 'mesa':
       case 'mesa-toolkit':
@@ -3893,6 +3905,10 @@ function bootstrap(): void {
     void prospectorToolkitModal.open(opts);
   };
 
+  openRadexToolkit = (opts?: { popout?: boolean; preset?: string | null; presetId?: string | null }) => {
+    void radexToolkitModal.open(opts);
+  };
+
   openMesaToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void mesaToolkitModal.open(opts);
   };
@@ -4911,6 +4927,7 @@ function bootstrap(): void {
     onOpenBagpipesToolkit: () => openBagpipesToolkit(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
+    onOpenRadexToolkit: () => openRadexToolkit(),
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
