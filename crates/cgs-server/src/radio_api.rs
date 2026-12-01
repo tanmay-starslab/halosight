@@ -197,11 +197,23 @@ fn build_sync_request(
     Ok(SynchrotronRequest {
         band,
         cre_model,
-        eta_cr: req.eta_cr.unwrap_or(0.10),
-        zeta_cr: req.zeta_cr.unwrap_or(0.01),
+        eta_cr: req
+            .eta_cr
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(1.0e-4, 10.0))
+            .unwrap_or(0.10),
+        zeta_cr: req
+            .zeta_cr
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(1.0e-5, 1.0))
+            .unwrap_or(0.01),
         p_index: req.p_index.unwrap_or(2.2),
         size: req.size.unwrap_or(128).clamp(32, 256),
-        half_extent_kpc: req.half_extent_kpc.or(default_half_ext),
+        half_extent_kpc: req
+            .half_extent_kpc
+            .or(default_half_ext)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.1, 1.0e5)),
         view: req.view.clone().unwrap_or_else(|| "face".to_string()),
         right: req.right,
         up: req.up,
