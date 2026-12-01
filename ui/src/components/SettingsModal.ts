@@ -266,12 +266,15 @@ export class SettingsModal {
   private detectAbort: AbortController | null = null;
   private lastDetected: DetectedAiProviders | null = null;
   private unsubSettings: (() => void) | null = null;
+  private unsubStore: (() => void) | null = null;
+  private previousFocus: HTMLElement | null = null;
 
   constructor(opts: SettingsModalOptions = {}) {
     this.opts = opts;
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop settings-modal-backdrop';
     this.el.setAttribute('data-settings-modal', '');
+    this.el.setAttribute('aria-hidden', 'true');
     this.render();
     this.bindEvents();
     this.syncUI(settingsStore.get());
@@ -279,7 +282,7 @@ export class SettingsModal {
     this.unsubSettings = settingsStore.subscribe((settings) => {
       this.syncUI(settings);
     });
-    store.subscribe((st, changed) => {
+    this.unsubStore = store.subscribe((st, changed) => {
       if (changed.has('swapPanes')) {
         this.syncWorkspaceSwitches(st.swapPanes);
       }
@@ -294,9 +297,14 @@ export class SettingsModal {
   open(tab?: SettingsTabId): void {
     if (tab) this.setTab(tab);
     if (!this.openState) {
+      this.previousFocus =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       this.openState = true;
       this.el.classList.add('open');
+      this.el.setAttribute('aria-hidden', 'false');
       uisfx.play('popover-open');
+      const card = this.el.querySelector<HTMLElement>('.settings-card');
+      card?.focus();
     }
     this.syncUI(settingsStore.get());
     if (this.activeTab === 'data_hpc' || this.activeTab === 'ai_providers') {
@@ -308,12 +316,18 @@ export class SettingsModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this.diagAbort?.abort();
     this.diagAbort = null;
     this.abortAiTestProbe();
     this.resetAiKeyInputState();
     this.detectAbort?.abort();
     this.detectAbort = null;
+    const prev = this.previousFocus;
+    this.previousFocus = null;
+    if (prev && prev.isConnected) {
+      prev.focus();
+    }
     if (!opts.silent) {
       uisfx.play('popover-close');
     }
@@ -2642,5 +2656,7 @@ export class SettingsModal {
     this.close({ silent: true });
     this.unsubSettings?.();
     this.unsubSettings = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
   }
 }

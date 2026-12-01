@@ -194,6 +194,7 @@ export class CommandPalette {
   private filtered: PaletteItem[] = [];
   private totalMatches = 0;
   private selectedIndex = 0;
+  private unsubStore: (() => void) | null = null;
 
   constructor(
     private onCastRay: () => void,
@@ -201,23 +202,35 @@ export class CommandPalette {
   ) {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
     this.render();
     this.rebuildCatalogItems();
 
-    store.subscribe((state, changed) => {
+    this.unsubStore = store.subscribe((state, changed) => {
       if (changed.has('nativeSnapshots') || changed.has('engineMode')) {
         this.rebuildCatalogItems();
       }
       if (changed.has('paletteOpen')) {
         this.el.classList.toggle('open', state.paletteOpen);
+        this.el.setAttribute('aria-hidden', state.paletteOpen ? 'false' : 'true');
         if (state.paletteOpen) {
+          this.input.setAttribute('aria-expanded', 'true');
           this.input.value = '';
           this.selectedIndex = 0;
           this.filterAndRender('');
           requestAnimationFrame(() => this.input.focus());
+        } else {
+          this.input.setAttribute('aria-expanded', 'false');
+          this.input.removeAttribute('aria-activedescendant');
         }
       }
     });
+  }
+
+  dispose(): void {
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 
   private render(): void {
@@ -228,13 +241,18 @@ export class CommandPalette {
           <input
             type="text"
             class="palette-input"
+            role="combobox"
+            aria-label="Search commands, objects, fields, and lines"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            aria-controls="cgs-palette-results"
             placeholder="Fuzzy search objects, ISM/CGM/ICM/IGM, TEMET fields, CLOUDY lines…"
             autocomplete="off"
             spellcheck="false"
           />
           <span class="kbd">ESC</span>
         </div>
-        <div class="palette-results" data-slot="results"></div>
+        <div class="palette-results" id="cgs-palette-results" role="listbox" aria-label="Command palette results" data-slot="results"></div>
         <div class="palette-footer">
           <span class="palette-footer-hint" style="display:inline-flex;align-items:center;gap:8px;">
             <span>↑↓ Navigate</span>
@@ -251,6 +269,37 @@ export class CommandPalette {
     this.input = this.el.querySelector('.palette-input')!;
     this.resultsEl = this.el.querySelector('[data-slot="results"]')!;
     this.metaEl = this.el.querySelector('[data-slot="meta"]')!;
+
+    const card = this.el.querySelector<HTMLElement>('.palette-card');
+    card?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        uisfx.play('popover-close');
+        store.patch({ paletteOpen: false });
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const focusables = Array.from(
+        card.querySelectorAll<HTMLElement>(
+          'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !card.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !card.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    });
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
@@ -1581,18 +1630,27 @@ export class CommandPalette {
 
   private syncSelectedRow(): void {
     const rows = this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row');
+    let activeId: string | null = null;
     rows.forEach((r, i) => {
       const isSelected = i === this.selectedIndex;
       r.classList.toggle('selected', isSelected);
+      r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
       if (isSelected) {
+        activeId = r.id || null;
         r.scrollIntoView({ block: 'nearest' });
       }
     });
+    if (activeId) {
+      this.input.setAttribute('aria-activedescendant', activeId);
+    } else {
+      this.input.removeAttribute('aria-activedescendant');
+    }
   }
 
   private renderRows(): void {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
+      this.input.removeAttribute('aria-activedescendant');
       this.resultsEl.innerHTML = `<div class="palette-empty">No matching objects, scales, TEMET fields, or emission lines.</div>`;
       return;
     }
@@ -1609,6 +1667,10 @@ export class CommandPalette {
       }
 
       const row = document.createElement('button');
+      row.type = 'button';
+      row.id = `cgs-palette-opt-${idx}`;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', idx === this.selectedIndex ? 'true' : 'false');
       row.className = `palette-row${idx === this.selectedIndex ? ' selected' : ''}`;
       row.innerHTML = `
         <span class="palette-row-title">${escapeHtml(item.title)}</span>
@@ -1617,8 +1679,11 @@ export class CommandPalette {
       row.addEventListener('mouseenter', () => {
         this.selectedIndex = idx;
         this.resultsEl.querySelectorAll('.palette-row').forEach((r, i) => {
-          r.classList.toggle('selected', i === idx);
+          const isSelected = i === idx;
+          r.classList.toggle('selected', isSelected);
+          r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
         });
+        this.input.setAttribute('aria-activedescendant', row.id);
       });
       row.addEventListener('click', () => {
         uisfx.play('select');
@@ -1628,5 +1693,6 @@ export class CommandPalette {
       frag.appendChild(row);
     });
     this.resultsEl.appendChild(frag);
+    this.input.setAttribute('aria-activedescendant', `cgs-palette-opt-${this.selectedIndex}`);
   }
 }

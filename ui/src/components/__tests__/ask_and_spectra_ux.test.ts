@@ -8,6 +8,7 @@ import {
   MAX_COMPOSER_HEIGHT_PX,
   buildContextStarterPrompts,
   computeComposerHeightPx,
+  resolveConfiguredApiBase,
   type AskStudioContext,
 } from '../AskChatDrawer';
 import {
@@ -158,5 +159,140 @@ describe('Spectra pane ergonomics and WCAG 2.2 AA focus rings', () => {
     assert.ok(css.includes('.spectra-compare-mode-btn:focus-visible'));
     assert.ok(css.includes('scroll-margin-top: 56px;'));
     assert.ok(css.includes('scroll-margin-bottom: 44px;'));
+  });
+});
+
+describe('AskChatDrawer resolveConfiguredApiBase security hardening', () => {
+  function withMockWindow(
+    opts: {
+      origin?: string;
+      protocol?: string;
+      search?: string;
+      storedChatApi?: string | null;
+      globalChatApi?: string;
+    },
+    fn: () => void,
+  ): void {
+    const storage = new MemoryStorage();
+    if (opts.storedChatApi) {
+      storage.setItem('cgs.chatApi', opts.storedChatApi);
+    }
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const mockWin: Record<string, unknown> = {
+      location: {
+        origin: opts.origin ?? 'https://halosight.app',
+        protocol: opts.protocol ?? 'https:',
+        search: opts.search ?? '',
+      },
+      localStorage: storage,
+    };
+    if (opts.globalChatApi !== undefined) {
+      mockWin.__CGS_CHAT_API__ = opts.globalChatApi;
+    }
+    (globalThis as Record<string, unknown>).window = mockWin;
+    try {
+      fn();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+    }
+  }
+
+  it('rejects cross-origin, non-HTTP(S), spoofed-host, and credentialed query overrides', () => {
+    const blockedQueries = [
+      '?chatApi=https://attacker.example',
+      '?api=https://evil.example/api',
+      '?chatApi=http://localhost.attacker.example:8790',
+      '?chatApi=http://127.0.0.1.attacker.example',
+      '?chatApi=javascript:alert(1)',
+      '?chatApi=file:///etc/passwd',
+      '?chatApi=http://user:pass@localhost:8790',
+    ];
+    for (const search of blockedQueries) {
+      withMockWindow({ search }, () => {
+        assert.equal(resolveConfiguredApiBase(), '', `expected ${search} to be rejected`);
+      });
+    }
+  });
+
+  it('rejects cross-origin localStorage cgs.chatApi overrides', () => {
+    withMockWindow({ storedChatApi: 'https://attacker.example/exfil' }, () => {
+      assert.equal(resolveConfiguredApiBase(), '');
+    });
+    withMockWindow({ storedChatApi: 'http://localhost.attacker.example:8790' }, () => {
+      assert.equal(resolveConfiguredApiBase(), '');
+    });
+  });
+
+  it('allows same-origin and loopback query and localStorage overrides', () => {
+    withMockWindow({ search: '?chatApi=http://127.0.0.1:8790/' }, () => {
+      assert.equal(resolveConfiguredApiBase(), 'http://127.0.0.1:8790');
+    });
+    withMockWindow({ search: '?api=http://localhost:8790/' }, () => {
+      assert.equal(resolveConfiguredApiBase(), 'http://localhost:8790');
+    });
+    withMockWindow({ search: '?chatApi=https://halosight.app/backend/' }, () => {
+      assert.equal(resolveConfiguredApiBase(), 'https://halosight.app/backend');
+    });
+    withMockWindow({ storedChatApi: 'http://127.0.0.1:8790/' }, () => {
+      assert.equal(resolveConfiguredApiBase(), 'http://127.0.0.1:8790');
+    });
+    withMockWindow({ storedChatApi: 'https://halosight.app/api/' }, () => {
+      assert.equal(resolveConfiguredApiBase(), 'https://halosight.app/api');
+    });
+  });
+});
+
+describe('Wave 14 Core UI XSS, accessibility, and lifecycle invariants', () => {
+  it('SpectraPane avoids DOM XSS in subset badge and sightline finder and cleans up listeners/RAF', () => {
+    const spectraSrc = src('components/SpectraPane.ts');
+    assert.ok(
+      spectraSrc.includes('this.subsetContribBadgeEl.replaceChildren(swatchEl, labelEl, clearBtn);'),
+      'syncSubsetContribBadge must build DOM nodes safely without innerHTML',
+    );
+    assert.ok(
+      spectraSrc.includes('${escapeHtml(formatCompactRayId(row.id))}'),
+      'renderSightlineFinderList must escape formatCompactRayId(row.id)',
+    );
+    assert.ok(
+      !spectraSrc.includes("document.addEventListener('click'"),
+      'SpectraPane must not leak anonymous document click listeners',
+    );
+    assert.ok(spectraSrc.includes('this.unsubStore = store.subscribe('));
+    assert.ok(spectraSrc.includes('this.unsubStore?.();'));
+    assert.ok(spectraSrc.includes('cancelAnimationFrame(this.pendingFrame);'));
+  });
+
+  it('CamelsSuiteModal, CommandPalette, SettingsModal, and JwstNebularModal enforce a11y and lifecycle cleanup', () => {
+    const camelsSrc = src('components/CamelsSuiteModal.ts');
+    assert.ok(camelsSrc.includes('dispose(): void'));
+    assert.ok(camelsSrc.includes('this.resizeObserver?.disconnect();'));
+    assert.ok(camelsSrc.includes('this.unsubStore?.();'));
+    assert.ok(camelsSrc.includes('this.previousFocus'));
+
+    const paletteSrc = src('components/CommandPalette.ts');
+    assert.ok(paletteSrc.includes('role="combobox"'));
+    assert.ok(paletteSrc.includes('role="listbox"'));
+    assert.ok(paletteSrc.includes("row.setAttribute('role', 'option')"));
+    assert.ok(paletteSrc.includes('aria-activedescendant'));
+    assert.ok(paletteSrc.includes('dispose(): void'));
+
+    const settingsSrc = src('components/SettingsModal.ts');
+    assert.ok(settingsSrc.includes("this.el.setAttribute('aria-hidden', 'true')"));
+    assert.ok(settingsSrc.includes("this.el.setAttribute('aria-hidden', 'false')"));
+    assert.ok(settingsSrc.includes('this.unsubStore = store.subscribe('));
+    assert.ok(settingsSrc.includes('this.unsubStore?.();'));
+    assert.ok(settingsSrc.includes('this.previousFocus'));
+
+    const jwstSrc = src('components/JwstNebularModal.ts');
+    assert.ok(jwstSrc.includes('private analyzeAbort: AbortController | null = null;'));
+    assert.ok(jwstSrc.includes('private runGeneration = 0;'));
+    assert.ok(jwstSrc.includes('signal: controller.signal'));
+    assert.ok(jwstSrc.includes("this.el.setAttribute('aria-hidden', 'true')"));
+    assert.ok(jwstSrc.includes("this.el.setAttribute('aria-hidden', 'false')"));
+    assert.ok(jwstSrc.includes('this.previousFocus'));
   });
 });
