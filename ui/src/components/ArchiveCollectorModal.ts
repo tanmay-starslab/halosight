@@ -1560,7 +1560,7 @@ export class ArchiveCollectorModal {
       const hostList =
         this.obsAllowlistedHosts.length > 0
           ? this.obsAllowlistedHosts.join(' | ')
-          : 'skyserver.sdss.org | dr17.sdss.org | mast.stsci.edu | archive.eso.org | koa.ipac.caltech.edu';
+          : 'skyserver.sdss.org | dr17.sdss.org | mast.stsci.edu | archive.eso.org | dataportal.eso.org | koa.ipac.caltech.edu';
 
       this.bodyEl.innerHTML = `
         ${errHtml}

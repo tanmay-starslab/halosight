@@ -5,10 +5,10 @@
 //!   (COS-Halos, COS-Dwarfs, KODIAQ/Keck HIRES, SQUAD/VLT UVES, SDSS DR17 QSOs) with
 //!   ICRS coordinates, redshifts, instrument metadata, spectral resolution `R`, and allowlisted URLs.
 //! - `POST /api/obs-archive/fetch`: Allowlisted HTTPS fetcher (`skyserver.sdss.org`,
-//!   `dr17.sdss.org`, `mast.stsci.edu`, `archive.eso.org`, `koa.ipac.caltech.edu`) with
-//!   `Policy::none()` redirects, 16 MiB bounded response cap, SHA-256 disk cache, FITS/CSV/JSON
-//!   1D spectrum conversion into HaloSight's native 1D spectrum JSON format, and offline curated
-//!   spectral loader fallback.
+//!   `dr17.sdss.org`, `mast.stsci.edu`, `archive.eso.org`, `dataportal.eso.org`,
+//!   `koa.ipac.caltech.edu`) with `Policy::none()` redirects, 16 MiB bounded response cap,
+//!   SHA-256 disk cache, FITS/CSV/JSON 1D spectrum conversion into HaloSight's native 1D spectrum
+//!   JSON format, and offline curated spectral loader fallback.
 
 use crate::AppState;
 use axum::{
@@ -25,6 +25,7 @@ use std::f64::consts::PI;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Strict host allowlist for outbound observational spectrum archive fetches.
@@ -33,13 +34,14 @@ pub const ALLOWED_OBS_ARCHIVE_HOSTS: &[&str] = &[
     "dr17.sdss.org",
     "mast.stsci.edu",
     "archive.eso.org",
+    "dataportal.eso.org",
     "koa.ipac.caltech.edu",
 ];
 
 /// Hard cap on fetched or decompressed upstream spectrum payloads (16 MiB).
 pub const MAX_OBS_FETCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 2;
-const MAX_SPECTRUM_PIXELS: usize = 65_536;
+const MAX_SPECTRUM_PIXELS: usize = 262_144;
 const C_KMS: f64 = 299_792.458;
 const FITS_BLOCK_BYTES: usize = 2880;
 const FITS_CARD_BYTES: usize = 80;
@@ -341,7 +343,7 @@ pub fn curated_obs_archive_targets() -> Vec<ObsArchiveTarget> {
             featured_line: "C IV 1548".into(),
             rest_wavelength_a: 1548.195,
             band: "UV".into(),
-            fetch_url: "https://archive.eso.org/datalink/links?ID=ivo://eso.org/ID?ADP.2019-03-01T00:00:00.000".into(),
+            fetch_url: "https://dataportal.eso.org/dataPortal/file/ADP.2019-03-12T05:26:44.438".into(),
             citation: "Murphy et al. (2019), MNRAS, 482, 3458".into(),
             bibcode: "2019MNRAS.482.3458M".into(),
             description: "Ultra-high S/N VLT/UVES benchmark quasar from UVES SQUAD DR1.".into(),
@@ -364,7 +366,7 @@ pub fn curated_obs_archive_targets() -> Vec<ObsArchiveTarget> {
             featured_line: "Mg II 2796".into(),
             rest_wavelength_a: 2796.352,
             band: "Optical".into(),
-            fetch_url: "https://archive.eso.org/datalink/links?ID=ivo://eso.org/ID?ADP.2019-03-01T00:00:01.000".into(),
+            fetch_url: "https://dataportal.eso.org/dataPortal/file/ADP.2019-03-12T05:26:44.543".into(),
             citation: "Murphy et al. (2019), MNRAS, 482, 3458".into(),
             bibcode: "2019MNRAS.482.3458M".into(),
             description: "Classic sub-DLA absorber at z = 1.8389 with finely resolved Mg II and Fe II kinematics.".into(),
@@ -452,6 +454,14 @@ fn build_obs_archive_http_client() -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("Failed to construct SSRF-safe HTTP client: {e}"))
+}
+
+fn obs_archive_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(build_obs_archive_http_client)
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1565,7 +1575,7 @@ pub async fn obs_archive_fetch_handler(
     let fallback_notice: Option<String>;
 
     if !req.prefer_offline && !offline_env {
-        let client = match build_obs_archive_http_client() {
+        let client = match obs_archive_http_client() {
             Ok(c) => c,
             Err(msg) => {
                 return (
@@ -1575,7 +1585,7 @@ pub async fn obs_archive_fetch_handler(
                     .into_response();
             }
         };
-        match fetch_with_policy(&client, validated_url.clone(), MAX_OBS_FETCH_BYTES, validate_obs_archive_url).await {
+        match fetch_with_policy(client, validated_url.clone(), MAX_OBS_FETCH_BYTES, validate_obs_archive_url).await {
             Ok(bytes) => match parse_spectrum_bytes(&bytes) {
                 Ok(parsed) => {
                     let format_detected = parsed.format.to_string();
@@ -2191,5 +2201,29 @@ wavelength,flux,ivar
             "Unbiased W_r on zero-mean noisy continuum should be ~0 mA, got {} mA",
             native.ew_milli_a
         );
+    }
+
+    #[test]
+    fn curated_targets_use_allowlisted_direct_spectrum_urls_and_shared_client() {
+        let targets = curated_obs_archive_targets();
+        assert!(!targets.is_empty());
+        for t in &targets {
+            validate_obs_archive_url(&t.fetch_url).unwrap_or_else(|e| {
+                panic!("Curated target '{}' URL must be allowlisted: {e}", t.id)
+            });
+            assert!(
+                !t.fetch_url.contains("SqlSearch"),
+                "Curated target '{}' must point at a 1D spectrum, not a SQL metadata query",
+                t.id
+            );
+            assert!(
+                !t.fetch_url.contains("/datalink/links"),
+                "Curated target '{}' must point at a direct FITS spectrum, not a DataLink XML document",
+                t.id
+            );
+        }
+        let c1 = obs_archive_http_client().expect("shared HTTP client should initialize");
+        let c2 = obs_archive_http_client().expect("shared HTTP client should be reused");
+        assert!(std::ptr::eq(c1, c2), "obs_archive_http_client must reuse OnceLock instance");
     }
 }
