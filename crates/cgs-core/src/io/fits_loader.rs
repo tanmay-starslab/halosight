@@ -18,6 +18,10 @@ pub const FITS_BLOCK_BYTES: usize = 2880;
 pub const FITS_CARD_BYTES: usize = 80;
 /// Guard against corrupted files lacking an `END` card (1024 blocks = 2.95 MB header max).
 const MAX_HEADER_BLOCKS: usize = 1024;
+/// Upper bound on FITS pixel payload allocation (512 MiB) to prevent OOM DoS from crafted headers.
+pub const MAX_FITS_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Upper bound on skipped MEF HDU payload blocks (512 MiB).
+const MAX_SKIP_HDU_BLOCKS: usize = (MAX_FITS_PAYLOAD_BYTES as usize) / FITS_BLOCK_BYTES;
 
 /// Parsed primary-HDU FITS header metadata (zero pixel payload read).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,10 +159,13 @@ fn parse_fits_f64(raw: &str) -> Option<f64> {
         return None;
     }
     if let Ok(v) = s.parse::<f64>() {
-        return Some(v);
+        return v.is_finite().then_some(v);
     }
     // Support legacy Fortran 'D' exponents (e.g. 1.25D-03)
-    s.replace(['D', 'd'], "E").parse::<f64>().ok()
+    s.replace(['D', 'd'], "E")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 fn parse_fits_i64(raw: &str) -> Option<i64> {
@@ -276,7 +283,7 @@ fn read_raw_hdu_header<R: Read>(
                     xtension = Some(parse_fits_value(val_slice));
                 }
                 "BITPIX" => {
-                    bitpix = parse_fits_i64(val_slice).map(|v| v as i32);
+                    bitpix = parse_fits_i64(val_slice).and_then(|v| i32::try_from(v).ok());
                 }
                 "NAXIS" => {
                     if let Some(n) = parse_fits_i64(val_slice) {
@@ -427,15 +434,23 @@ fn skip_hdu_payload<R: Read>(reader: &mut R, raw: &RawHduHeader) -> Result<usize
     let naxis = raw.naxis.unwrap_or(0);
     let mut payload_elems = if naxis == 0 { 0u64 } else { 1u64 };
     for &dim in raw.axis_lens.iter().take(naxis.min(8)) {
-        payload_elems = payload_elems.saturating_mul(dim as u64);
+        payload_elems = payload_elems
+            .checked_mul(dim as u64)
+            .ok_or_else(|| IoError::InvalidFits("FITS skipped HDU axis dimensions overflow".into()))?;
     }
     let elem_bytes = (raw.bitpix.unwrap_or(8).unsigned_abs() as u64) / 8;
     let raw_bytes = payload_elems
-        .saturating_add(raw.pcount)
-        .saturating_mul(raw.gcount.max(1))
-        .saturating_mul(elem_bytes);
+        .checked_add(raw.pcount)
+        .and_then(|v| v.checked_mul(raw.gcount.max(1)))
+        .and_then(|v| v.checked_mul(elem_bytes))
+        .ok_or_else(|| IoError::InvalidFits("FITS skipped HDU byte size overflow".into()))?;
     let padded_blocks = usize::try_from(raw_bytes.div_ceil(FITS_BLOCK_BYTES as u64))
         .map_err(|_| IoError::InvalidFits("FITS skipped HDU payload exceeds addressable blocks".into()))?;
+    if padded_blocks > MAX_SKIP_HDU_BLOCKS {
+        return Err(IoError::InvalidFits(format!(
+            "FITS skipped HDU payload ({raw_bytes} bytes) exceeds maximum allowed skip size ({MAX_FITS_PAYLOAD_BYTES} bytes)"
+        )));
+    }
     let mut scratch = [0u8; FITS_BLOCK_BYTES];
     for _ in 0..padded_blocks {
         reader.read_exact(&mut scratch).map_err(|e| {
@@ -508,6 +523,10 @@ fn finalize_image_hdu(
         }
     }
 
+    let data_offset_bytes = (total_blocks_read as u64)
+        .checked_mul(FITS_BLOCK_BYTES as u64)
+        .ok_or_else(|| IoError::InvalidFits("FITS data offset overflow".into()))?;
+
     Ok(FitsHeader {
         naxis,
         axes,
@@ -515,7 +534,7 @@ fn finalize_image_hdu(
         bitpix,
         bscale: raw.bscale,
         bzero: raw.bzero,
-        data_offset_bytes: (total_blocks_read * FITS_BLOCK_BYTES) as u64,
+        data_offset_bytes,
         data_bytes,
         ctype: raw.ctype,
         cunit: raw.cunit,
@@ -605,19 +624,27 @@ pub fn parse_fits_cube_from_bytes(bytes: &[u8]) -> Result<FitsCube3D, IoError> {
 
 fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoError> {
     let hdr = parse_fits_header_from_reader(reader)?;
+    if hdr.data_bytes > MAX_FITS_PAYLOAD_BYTES {
+        return Err(IoError::InvalidFits(format!(
+            "FITS payload size ({} bytes) exceeds maximum allowed ({MAX_FITS_PAYLOAD_BYTES} bytes)",
+            hdr.data_bytes
+        )));
+    }
     let data_len = usize::try_from(hdr.data_bytes)
         .map_err(|_| IoError::InvalidFits("FITS payload exceeds addressable memory".into()))?;
 
-    let mut raw = vec![0u8; data_len];
-    reader.read_exact(&mut raw).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            IoError::InvalidFits(format!(
-                "truncated FITS data payload: expected {data_len} bytes"
-            ))
-        } else {
-            IoError::Io(e)
-        }
-    })?;
+    // Cap initial reservation so a truncated header claiming hundreds of MiB cannot OOM.
+    let mut raw = Vec::with_capacity(data_len.min(1 << 20));
+    reader
+        .take(hdr.data_bytes)
+        .read_to_end(&mut raw)
+        .map_err(IoError::Io)?;
+    if raw.len() != data_len {
+        return Err(IoError::InvalidFits(format!(
+            "truncated FITS data payload: expected {data_len} bytes, got {}",
+            raw.len()
+        )));
+    }
 
     let scale_identity = (hdr.bscale - 1.0).abs() <= f64::EPSILON && hdr.bzero == 0.0;
     let bscale = hdr.bscale;
@@ -914,5 +941,81 @@ mod tests {
         no_img.extend_from_slice(&hdu0);
         no_img.extend_from_slice(&hdu1);
         assert!(parse_fits_cube_from_bytes(&no_img).is_err());
+    }
+
+    #[test]
+    fn test_fits_loader_rejects_oversized_payload_and_truncating_bitpix() {
+        // Header claiming 100000 x 100000 x 8 bytes (~80 GB) must fail immediately without OOM
+        let huge = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -64",
+                "NAXIS   =                    2",
+                "NAXIS1  =               100000",
+                "NAXIS2  =               100000",
+            ],
+            &[],
+        );
+        let err = parse_fits_cube_from_bytes(&huge).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed"),
+            "unexpected error: {err}"
+        );
+
+        // Truncated header claiming 200 MiB (under cap) must fail cleanly without allocating 200 MiB
+        let truncated_big = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                10000",
+                "NAXIS2  =                 5000",
+            ],
+            &[],
+        );
+        let err2 = parse_fits_cube_from_bytes(&truncated_big).unwrap_err();
+        assert!(
+            err2.to_string().contains("truncated FITS data payload"),
+            "unexpected error: {err2}"
+        );
+
+        // 64-bit integer BITPIX that would wrap to -32 via `as i32` must be rejected
+        let wrapped_bitpix = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =           4294967264",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+            ],
+            &[0u8; 16],
+        );
+        assert!(parse_fits_cube_from_bytes(&wrapped_bitpix).is_err());
+    }
+
+    #[test]
+    fn test_fits_loader_ignores_non_finite_header_floats() {
+        let mut payload = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 4.0] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        let fits = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "BSCALE  =                  NaN",
+                "BZERO   =                  inf",
+                "CRVAL1  =                  NaN",
+                "CDELT1  =                 -inf",
+            ],
+            &payload,
+        );
+        let cube = parse_fits_cube_from_bytes(&fits).unwrap();
+        assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
+        assert!(cube.crval[0].is_finite());
+        assert!(cube.cdelt[0].is_finite());
     }
 }

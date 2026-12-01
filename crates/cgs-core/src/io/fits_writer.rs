@@ -175,8 +175,21 @@ fn card_float(keyword: &str, val: f64, comment: &str) -> [u8; FITS_CARD_BYTES] {
 /// Build a standard 80-byte FITS string header card (single-quoted, escaped `''`, min 8 chars).
 fn card_string(keyword: &str, val: &str, comment: &str) -> [u8; FITS_CARD_BYTES] {
     let kw = format!("{:<8}", &keyword[..keyword.len().min(8)]);
-    let clean = sanitize_fits_ascii(val, 40);
-    let escaped = clean.replace('\'', "''");
+    let clean = sanitize_fits_ascii(val, 64);
+    let mut escaped = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if ch == '\'' {
+            if escaped.len() + 2 > 66 {
+                break;
+            }
+            escaped.push_str("''");
+        } else {
+            if escaped.len() + 1 > 66 {
+                break;
+            }
+            escaped.push(ch);
+        }
+    }
     let padded = if escaped.len() < 8 {
         format!("{escaped:<8}")
     } else {
@@ -185,6 +198,8 @@ fn card_string(keyword: &str, val: &str, comment: &str) -> [u8; FITS_CARD_BYTES]
     let quoted = format!("'{padded}'");
     let line = if quoted.len() < 20 {
         format!("{kw}= {quoted:<20} / {comment}")
+    } else if comment.is_empty() || kw.len() + 2 + quoted.len() + 3 >= FITS_CARD_BYTES {
+        format!("{kw}= {quoted}")
     } else {
         format!("{kw}= {quoted} / {comment}")
     };
@@ -220,8 +235,23 @@ fn resolve_pixel_arrays(
         0.0
     };
     let default_err = if meta.snr.is_finite() && meta.snr > 0.0 {
-        let dv = if n > 1 { (vel_kms[1] - vel_kms[0]).abs() } else { 0.0 };
-        1.0 / crate::voigt::snr_per_pixel(meta.snr, dv, Some(meta.resolving_power))
+        let dv = if n > 1 {
+            let d = (vel_kms[1] - vel_kms[0]).abs();
+            if d.is_finite() { d } else { 0.0 }
+        } else {
+            0.0
+        };
+        let r_opt = if meta.resolving_power.is_finite() && meta.resolving_power > 0.0 {
+            Some(meta.resolving_power)
+        } else {
+            None
+        };
+        let snr_pix = crate::voigt::snr_per_pixel(meta.snr, dv, r_opt);
+        if snr_pix.is_finite() && snr_pix > 0.0 {
+            1.0 / snr_pix
+        } else {
+            0.04
+        }
     } else {
         0.04
     };
@@ -364,7 +394,7 @@ pub fn write_spectrum_fits_1d(
         card_string("ROW2", "FLUX", "Row 2: Continuum-normalized flux"),
         card_string("ROW3", "ERROR", "Row 3: 1-sigma flux uncertainty"),
         card_string("ROW4", "TAU", "Row 4: Optical depth tau(v)"),
-        card_string("ORIGIN", "Cosmic Gas Studio", "FITS file originator"),
+        card_string("ORIGIN", "HaloSight", "FITS file originator"),
         finalize_card("END"),
     ];
 
@@ -372,11 +402,19 @@ pub fn write_spectrum_fits_1d(
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
     let header_padded_bytes = header_blocks * FITS_BLOCK_BYTES;
 
-    let data_raw_bytes = n * 4 * std::mem::size_of::<f32>();
+    let data_raw_bytes = n
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| IoError::InvalidFits("spectrum FITS byte size overflow".into()))?;
     let data_blocks = data_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
-    let data_padded_bytes = data_blocks * FITS_BLOCK_BYTES;
+    let data_padded_bytes = data_blocks
+        .checked_mul(FITS_BLOCK_BYTES)
+        .ok_or_else(|| IoError::InvalidFits("spectrum FITS padded block size overflow".into()))?;
+    let total_bytes = header_padded_bytes
+        .checked_add(data_padded_bytes)
+        .ok_or_else(|| IoError::InvalidFits("spectrum FITS total byte size overflow".into()))?;
 
-    let mut out = Vec::with_capacity(header_padded_bytes + data_padded_bytes);
+    let mut out = Vec::with_capacity(total_bytes);
     for card in &cards {
         out.extend_from_slice(card);
     }
@@ -396,7 +434,7 @@ pub fn write_spectrum_fits_1d(
 
 /// Write a standards-compliant 2D projected sky map FITS file (`BITPIX = -32`, `NAXIS = 2`,
 /// `NAXIS1 = width`, `NAXIS2 = height`) with full astrophysical WCS headers (`CTYPE1/2`,
-/// `CRPIX1/2`, `CRVAL1/2`, `CDELT1/2`, `CUNIT1/2`, `BUNIT`, `OBJECT`, `ORIGIN='Cosmic Gas Studio'`),
+/// `CRPIX1/2`, `CRVAL1/2`, `CDELT1/2`, `CUNIT1/2`, `BUNIT`, `OBJECT`, `ORIGIN='HaloSight'`),
 /// big-endian IEEE-754 float32 payload, strictly padded to 2880-byte FITS logical blocks.
 ///
 /// Pixel layout follows standard FITS Fortran order (`x` fastest: `data[y * width + x]`).
@@ -509,7 +547,7 @@ pub fn write_image_fits_2d(
         card_float("REDSHIFT", redshift, "System cosmological redshift"),
         card_string("MAPKIND", map_kind_str, "Projected physical observable"),
         card_string("VIEW", view_str, "Projection viewing orientation"),
-        card_string("ORIGIN", "Cosmic Gas Studio", "FITS file originator"),
+        card_string("ORIGIN", "HaloSight", "FITS file originator"),
         finalize_card("END"),
     ];
 
@@ -554,28 +592,54 @@ pub fn format_spectrum_ascii(
     let e_arr = &resolved.error;
     let t_arr = &resolved.tau;
     let n = v_arr.len();
-    let object_str = if meta.object.trim().is_empty() {
-        "CGS-Sightline"
-    } else {
-        meta.object.trim()
+    let object_str = {
+        let clean = sanitize_fits_ascii(&meta.object, 128);
+        if clean.is_empty() {
+            "CGS-Sightline".to_string()
+        } else {
+            clean
+        }
     };
-    let ion_str = if meta.ion.trim().is_empty() {
-        "HI_1216"
+    let ion_str = {
+        let clean = sanitize_fits_ascii(&meta.ion, 64);
+        if clean.is_empty() {
+            "HI_1216".to_string()
+        } else {
+            clean
+        }
+    };
+    let lam_rest_val = if meta.lambda_rest_a.is_finite() && meta.lambda_rest_a > 0.0 {
+        meta.lambda_rest_a
     } else {
-        meta.ion.trim()
+        1215.6701
+    };
+    let z_val = if meta.redshift.is_finite() {
+        meta.redshift
+    } else {
+        0.0
+    };
+    let r_val = if meta.resolving_power.is_finite() && meta.resolving_power > 0.0 {
+        meta.resolving_power
+    } else {
+        18_000.0
+    };
+    let snr_val = if meta.snr.is_finite() && meta.snr > 0.0 {
+        meta.snr
+    } else {
+        25.0
     };
 
     let mut out = String::with_capacity(512 + n * 64);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio -- 1D Absorption Spectrum (VPFIT / linetools ASCII)"
+        "# HaloSight -- 1D Absorption Spectrum (VPFIT / linetools ASCII)"
     );
     let _ = writeln!(out, "# OBJECT: {object_str}");
     let _ = writeln!(out, "# ION: {ion_str}");
-    let _ = writeln!(out, "# LAMREST_A: {:.6}", meta.lambda_rest_a);
-    let _ = writeln!(out, "# REDSHIFT: {:.6}", meta.redshift);
-    let _ = writeln!(out, "# RESOLV: {:.1}", meta.resolving_power);
-    let _ = writeln!(out, "# SNR: {:.2}", meta.snr);
+    let _ = writeln!(out, "# LAMREST_A: {:.6}", lam_rest_val);
+    let _ = writeln!(out, "# REDSHIFT: {:.6}", z_val);
+    let _ = writeln!(out, "# RESOLV: {:.1}", r_val);
+    let _ = writeln!(out, "# SNR: {:.2}", snr_val);
     let _ = writeln!(out, "# NPIX: {n}");
     let _ = writeln!(
         out,
@@ -641,7 +705,7 @@ mod tests {
         assert!(hdr_str.contains("CUNIT1  = 'km/s    '"));
         assert!(hdr_str.contains("CRVAL1  ="));
         assert!(hdr_str.contains("CDELT1  ="));
-        assert!(hdr_str.contains("ORIGIN  = 'Cosmic Gas Studio'"));
+        assert!(hdr_str.contains("ORIGIN  = 'HaloSight'"));
 
         // Round-trip via pure-Rust FITS parser
         let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
@@ -761,7 +825,7 @@ mod tests {
         assert!(hdr_str.contains("BUNIT   = 'rad m^-2'"));
         assert!(hdr_str.contains("CUNIT1  = 'kpc     '"));
         assert!(hdr_str.contains("CUNIT2  = 'kpc     '"));
-        assert!(hdr_str.contains("ORIGIN  = 'Cosmic Gas Studio'"));
+        assert!(hdr_str.contains("ORIGIN  = 'HaloSight'"));
 
         // Round-trip through pure-Rust fits_loader
         let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
@@ -791,5 +855,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_card_string_preserves_closing_quote_under_heavy_escaping() {
+        let quotes = "'".repeat(50);
+        let card = card_string("OBJECT", &quotes, "Target");
+        let s = std::str::from_utf8(&card).unwrap();
+        assert_eq!(s.len(), FITS_CARD_BYTES);
+        let rhs = &s[10..];
+        let trimmed = rhs.trim_end();
+        assert!(trimmed.starts_with('\''));
+        assert!(
+            trimmed.ends_with('\''),
+            "closing single quote was truncated: {s}"
+        );
+    }
+
+    #[test]
+    fn test_format_spectrum_ascii_sanitizes_non_finite_and_newlines() {
+        let meta = SpectrumExportMeta {
+            object: "Halo\nINJECTED_ROW".to_string(),
+            ion: "OVI\r\n1032".to_string(),
+            lambda_rest_a: f64::NAN,
+            redshift: f64::INFINITY,
+            resolving_power: f64::NEG_INFINITY,
+            snr: f64::NAN,
+        };
+        let text = format_spectrum_ascii(
+            &[f64::NAN, f64::INFINITY],
+            &[1.0, 0.5],
+            &[],
+            &[],
+            &meta,
+        );
+        assert!(text.contains("# HaloSight -- 1D Absorption Spectrum"));
+        assert!(!text.contains("NaN"));
+        assert!(!text.contains("inf"));
+        assert!(!text.lines().any(|l| l.starts_with("INJECTED_ROW")));
     }
 }
