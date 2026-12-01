@@ -5,9 +5,10 @@
 //!   (COS-Halos, COS-Dwarfs, KODIAQ/Keck HIRES, SQUAD/VLT UVES, SDSS DR17 QSOs) with
 //!   ICRS coordinates, redshifts, instrument metadata, spectral resolution `R`, and allowlisted URLs.
 //! - `POST /api/obs-archive/fetch`: Allowlisted HTTPS fetcher (`skyserver.sdss.org`,
-//!   `mast.stsci.edu`, `archive.eso.org`, `koa.ipac.caltech.edu`) with `Policy::none()` redirects,
-//!   16 MiB bounded response cap, SHA-256 disk cache, FITS/CSV/JSON 1D spectrum conversion into
-//!   HaloSight's native 1D spectrum JSON format, and offline curated spectral loader fallback.
+//!   `dr17.sdss.org`, `mast.stsci.edu`, `archive.eso.org`, `koa.ipac.caltech.edu`) with
+//!   `Policy::none()` redirects, 16 MiB bounded response cap, SHA-256 disk cache, FITS/CSV/JSON
+//!   1D spectrum conversion into HaloSight's native 1D spectrum JSON format, and offline curated
+//!   spectral loader fallback.
 
 use crate::AppState;
 use axum::{
@@ -23,11 +24,13 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Strict host allowlist for outbound observational spectrum archive fetches.
 pub const ALLOWED_OBS_ARCHIVE_HOSTS: &[&str] = &[
     "skyserver.sdss.org",
+    "dr17.sdss.org",
     "mast.stsci.edu",
     "archive.eso.org",
     "koa.ipac.caltech.edu",
@@ -40,6 +43,10 @@ const MAX_SPECTRUM_PIXELS: usize = 65_536;
 const C_KMS: f64 = 299_792.458;
 const FITS_BLOCK_BYTES: usize = 2880;
 const FITS_CARD_BYTES: usize = 80;
+/// Large uncertainty assigned to masked/invalid pixels (e.g. `IVAR <= 0.0`) so they never
+/// artificially inflate median S/N.
+const MASKED_FLUX_ERR: f64 = 1e6;
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn obs_archive_cache_dir(state: &AppState) -> PathBuf {
     state.cache.root().join("obs_archive")
@@ -367,11 +374,11 @@ pub fn curated_obs_archive_targets() -> Vec<ObsArchiveTarget> {
             name: "SDSS J0927+2943 (SDSS DR17 QSO)".into(),
             survey: "SDSS DR17".into(),
             archive: "SDSS".into(),
-            ra_deg: 141.7975,
-            dec_deg: 29.7294,
-            z_qso: 0.697,
+            ra_deg: 141.8027,
+            dec_deg: 29.7289,
+            z_qso: 0.6973,
             z_abs: 0.4120,
-            instrument: "SDSS/BOSS".into(),
+            instrument: "SDSS/eBOSS".into(),
             grating: "Optical R = 2000".into(),
             resolution_r: 2_000.0,
             snr_median: 24.0,
@@ -380,10 +387,10 @@ pub fn curated_obs_archive_targets() -> Vec<ObsArchiveTarget> {
             featured_line: "Mg II 2796".into(),
             rest_wavelength_a: 2796.352,
             band: "Optical".into(),
-            fetch_url: "https://skyserver.sdss.org/dr17/SkyServerWS/SearchTools/SqlSearch?cmd=SELECT%20TOP%201%20specObjID,ra,dec,z%20FROM%20SpecObj%20WHERE%20class=%27QSO%27&format=csv".into(),
+            fetch_url: "https://dr17.sdss.org/sas/dr17/eboss/spectro/redux/v5_13_2/spectra/lite/11376/spec-11376-58430-0084.fits".into(),
             citation: "Abdurro'uf et al. (2022), ApJS, 259, 35".into(),
             bibcode: "2022ApJS..259...35A".into(),
-            description: "SDSS DR17 quasar sightline with intervening Mg II 2796/2803 doublet absorption.".into(),
+            description: "SDSS DR17 quasar sightline (plate 11376, MJD 58430, fiber 0084) with intervening Mg II 2796/2803 doublet absorption.".into(),
         },
     ]
 }
@@ -438,13 +445,13 @@ pub fn validate_obs_archive_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
-fn build_obs_archive_http_client() -> reqwest::Client {
+fn build_obs_archive_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("HaloSight-ObsArchiveFetcher/1.0")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(12))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|e| format!("Failed to construct SSRF-safe HTTP client: {e}"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -551,10 +558,18 @@ fn read_cached_obs(cache_dir: &Path, cache_key: &str) -> Option<ObsArchiveFetchR
     let path = cache_dir.join(format!("{cache_key}.json"));
     let raw = std::fs::read_to_string(path).ok()?;
     let env: CachedObsEnvelope = serde_json::from_str(&raw).ok()?;
+    // Guard against cache poisoning: never serve synthetic/offline fallback entries as live cache.
+    if env.response.source_mode != "live_archive" {
+        return None;
+    }
     Some(env.response)
 }
 
 fn write_cached_obs(cache_dir: &Path, cache_key: &str, response: &ObsArchiveFetchResponse) {
+    // Only genuine live archive responses may be persisted under the live cache key.
+    if response.source_mode != "live_archive" {
+        return;
+    }
     if std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
@@ -563,10 +578,14 @@ fn write_cached_obs(cache_dir: &Path, cache_key: &str, response: &ObsArchiveFetc
         response: response.clone(),
     };
     if let Ok(json) = serde_json::to_string(&env) {
-        let tmp = cache_dir.join(format!("{cache_key}.json.tmp"));
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cache_dir.join(format!(
+            "{cache_key}.{}.{seq}.json.tmp",
+            std::process::id()
+        ));
         let final_path = cache_dir.join(format!("{cache_key}.json"));
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(tmp, final_path);
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -621,7 +640,7 @@ fn parse_fits_tform(tform: &str) -> Option<(usize, char)> {
     } else {
         t[..idx].parse().ok()?
     };
-    let code = t.as_bytes()[idx] as char;
+    let code = (t.as_bytes()[idx] as char).to_ascii_uppercase();
     Some((repeat, code))
 }
 
@@ -630,8 +649,50 @@ fn fits_type_size(code: char) -> Option<usize> {
         'L' | 'B' | 'A' => Some(1),
         'I' => Some(2),
         'J' | 'E' => Some(4),
-        'K' | 'D' => Some(8),
+        'K' | 'D' | 'C' | 'P' => Some(8),
+        'M' | 'Q' => Some(16),
         _ => None,
+    }
+}
+
+/// Compute the exact byte width of a FITS BINTABLE column given its repeat count and TFORM code
+/// (FITS 4.0 Table 18), including bit arrays (`X`), complex (`C`, `M`), and variable-length array
+/// descriptors (`P`, `Q`). Returns `None` for unrecognized codes so callers fail closed instead
+/// of silently corrupting subsequent column offsets.
+fn fits_tform_byte_width(repeat: usize, code: char) -> Option<usize> {
+    match code {
+        'L' | 'B' | 'A' => Some(repeat),
+        'X' => Some(repeat.div_ceil(8)),
+        'I' => repeat.checked_mul(2),
+        'J' | 'E' => repeat.checked_mul(4),
+        'K' | 'D' | 'C' | 'P' => repeat.checked_mul(8),
+        'M' | 'Q' => repeat.checked_mul(16),
+        _ => None,
+    }
+}
+
+/// Convert a raw error or inverse-variance (`IVAR`) sample into a positive 1-sigma flux error.
+/// Non-positive or non-finite `IVAR` (masked pixels) and non-positive/non-finite errors map to
+/// `MASKED_FLUX_ERR` so masked pixels never inflate S/N.
+fn convert_err_or_ivar(raw: f64, is_ivar: bool) -> f64 {
+    if !raw.is_finite() {
+        return MASKED_FLUX_ERR;
+    }
+    if is_ivar {
+        if raw > 0.0 {
+            let sigma = 1.0 / raw.sqrt();
+            if sigma.is_finite() {
+                sigma
+            } else {
+                MASKED_FLUX_ERR
+            }
+        } else {
+            MASKED_FLUX_ERR
+        }
+    } else if raw > 0.0 {
+        raw
+    } else {
+        MASKED_FLUX_ERR
     }
 }
 
@@ -647,6 +708,10 @@ fn read_fits_scalar_f64(bytes: &[u8], code: char) -> Option<f64> {
         'J' if bytes.len() >= 4 => {
             Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64)
         }
+        'K' if bytes.len() >= 8 => Some(i64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]) as f64),
+        'B' if !bytes.is_empty() => Some(bytes[0] as f64),
         _ => None,
     }
 }
@@ -768,22 +833,35 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
             let tfields = get_i64("TFIELDS").unwrap_or(0).max(0) as usize;
             let mut col_offset = 0usize;
             let mut cols: Vec<(String, usize, usize, char)> = Vec::new();
+            let mut layout_valid = true;
             for col_idx in 1..=tfields {
                 let name = get_str(&format!("TTYPE{col_idx}"))
                     .unwrap_or("")
                     .to_ascii_uppercase();
                 let form = get_str(&format!("TFORM{col_idx}")).unwrap_or("");
-                if let Some((repeat, code)) = parse_fits_tform(form) {
-                    if let Some(sz) = fits_type_size(code) {
-                        cols.push((name, col_offset, repeat, code));
-                        col_offset = col_offset.saturating_add(repeat.saturating_mul(sz));
-                    }
-                }
+                let Some((repeat, code)) = parse_fits_tform(form) else {
+                    layout_valid = false;
+                    break;
+                };
+                let Some(byte_width) = fits_tform_byte_width(repeat, code) else {
+                    layout_valid = false;
+                    break;
+                };
+                cols.push((name, col_offset, repeat, code));
+                col_offset = col_offset.saturating_add(byte_width);
+            }
+            if !layout_valid {
+                offset = header_end.saturating_add(padded_bytes);
+                hdu_index += 1;
+                continue;
             }
 
             let find_col = |candidates: &[&str]| {
                 cols.iter()
-                    .find(|(name, _, _, _)| candidates.iter().any(|c| name == c))
+                    .find(|(name, _, _, code)| {
+                        matches!(code, 'E' | 'D' | 'I' | 'J' | 'K' | 'B')
+                            && candidates.iter().any(|c| name == c)
+                    })
                     .cloned()
             };
 
@@ -824,18 +902,16 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                                     if *e_rep == w_rep {
                                         let e_sz = fits_type_size(*e_code).unwrap_or(4);
                                         let es = e_off + i * e_sz;
-                                        let raw_e = if es + e_sz <= payload.len() {
+                                        let e_val = if es + e_sz <= payload.len() {
                                             read_fits_scalar_f64(&payload[es..es + e_sz], *e_code)
-                                                .unwrap_or(0.05)
+                                                .map(|raw_e| {
+                                                    convert_err_or_ivar(raw_e, e_name == "IVAR")
+                                                })
+                                                .unwrap_or(MASKED_FLUX_ERR)
                                         } else {
-                                            0.05
+                                            MASKED_FLUX_ERR
                                         };
-                                        let e_val = if e_name == "IVAR" && raw_e > 0.0 {
-                                            1.0 / raw_e.sqrt()
-                                        } else {
-                                            raw_e.abs()
-                                        };
-                                        ev.push(if e_val.is_finite() { e_val } else { 0.05 });
+                                        ev.push(e_val);
                                     }
                                 }
                             }
@@ -865,18 +941,16 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
                                     if *e_rep == 1 {
                                         let e_sz = fits_type_size(*e_code).unwrap_or(4);
                                         let es = base + e_off;
-                                        let raw_e = if es + e_sz <= payload.len() {
+                                        let e_val = if es + e_sz <= payload.len() {
                                             read_fits_scalar_f64(&payload[es..es + e_sz], *e_code)
-                                                .unwrap_or(0.05)
+                                                .map(|raw_e| {
+                                                    convert_err_or_ivar(raw_e, e_name == "IVAR")
+                                                })
+                                                .unwrap_or(MASKED_FLUX_ERR)
                                         } else {
-                                            0.05
+                                            MASKED_FLUX_ERR
                                         };
-                                        let e_val = if e_name == "IVAR" && raw_e > 0.0 {
-                                            1.0 / raw_e.sqrt()
-                                        } else {
-                                            raw_e.abs()
-                                        };
-                                        ev.push(if e_val.is_finite() { e_val } else { 0.05 });
+                                        ev.push(e_val);
                                     }
                                 }
                             }
@@ -936,7 +1010,12 @@ fn parse_json_1d_spectrum(text: &str) -> Result<ParsedSpectrumColumns, String> {
         }
         let (_, flux) = extract_arr(&["flux", "norm_flux", "flux_norm", "flam"])
             .ok_or_else(|| "JSON spectrum missing flux array".to_string())?;
-        let flux_err = extract_arr(&["flux_err", "error", "err", "sigma"]).map(|(_, v)| v);
+        let flux_err = extract_arr(&["flux_err", "error", "err", "sigma", "ivar"]).map(|(k, v)| {
+            let is_ivar = k == "ivar";
+            v.into_iter()
+                .map(|raw| convert_err_or_ivar(raw, is_ivar))
+                .collect::<Vec<f64>>()
+        });
         let n = wave.len().min(flux.len()).min(MAX_SPECTRUM_PIXELS);
         wave.truncate(n);
         let mut flux = flux;
@@ -987,9 +1066,12 @@ fn parse_json_1d_spectrum(text: &str) -> Result<ParsedSpectrumColumns, String> {
                         .and_then(|v| v.as_f64())
                     {
                         has_err = true;
-                        err.push(ev.abs());
+                        err.push(convert_err_or_ivar(ev, false));
+                    } else if let Some(iv) = obj.get("ivar").and_then(|v| v.as_f64()) {
+                        has_err = true;
+                        err.push(convert_err_or_ivar(iv, true));
                     } else {
-                        err.push(0.05);
+                        err.push(MASKED_FLUX_ERR);
                     }
                 }
             }
@@ -1011,6 +1093,7 @@ fn parse_csv_1d_spectrum(text: &str) -> Result<ParsedSpectrumColumns, String> {
     let mut wave_col: Option<usize> = None;
     let mut flux_col: Option<usize> = None;
     let mut err_col: Option<usize> = None;
+    let mut err_is_ivar = false;
     let mut is_loglam = false;
     let mut wave = Vec::new();
     let mut flux = Vec::new();
@@ -1052,6 +1135,7 @@ fn parse_csv_1d_spectrum(text: &str) -> Result<ParsedSpectrumColumns, String> {
                     && (hl.contains("err") || hl.contains("sig") || hl.contains("ivar"))
                 {
                     err_col = Some(i);
+                    err_is_ivar = hl.contains("ivar");
                 }
             }
             continue;
@@ -1070,14 +1154,10 @@ fn parse_csv_1d_spectrum(text: &str) -> Result<ParsedSpectrumColumns, String> {
                 flux.push(fv);
                 if let Some(e_idx) = ei {
                     if let Some(Ok(ev)) = parts.get(e_idx).map(|s| s.parse::<f64>()) {
-                        if ev.is_finite() {
-                            has_err = true;
-                            err.push(ev.abs());
-                        } else {
-                            err.push(0.05);
-                        }
+                        has_err = true;
+                        err.push(convert_err_or_ivar(ev, err_is_ivar));
                     } else {
-                        err.push(0.05);
+                        err.push(MASKED_FLUX_ERR);
                     }
                 }
             }
@@ -1190,27 +1270,31 @@ fn build_native_spectrum(
 
     for (w, f, e) in active_rows {
         let nf = f / scale;
-        let ne = if has_err {
-            (e / scale).max(1e-4)
-        } else {
+        let is_masked = has_err && e >= MASKED_FLUX_ERR * 0.5;
+        let ne = if !has_err {
             0.05
+        } else if is_masked {
+            MASKED_FLUX_ERR
+        } else {
+            (e / scale).max(1e-4)
         };
         wavelength_grid_a.push(w);
         velocity_kms.push(C_KMS * (w - center_a) / center_a);
         flux.push(nf);
         flux_err.push(ne);
         continuum.push(1.0);
-        if ne > 0.0 {
+        if ne > 0.0 && !is_masked {
             snr_samples.push((nf.abs() / ne).clamp(0.5, 500.0));
         }
     }
 
-    // Trapezoidal rest-frame equivalent width [mÅ]
+    // Unbiased trapezoidal rest-frame equivalent width [mÅ]:
+    // W_r = sum(0.5 * ((1 - F_{i-1}) + (1 - F_i)) * dlambda_rest_i) without per-pixel clipping.
     let mut ew_vel = 0.0_f64;
     for i in 1..n {
         let dv = (velocity_kms[i] - velocity_kms[i - 1]).abs();
-        let d0 = (1.0 - flux[i - 1]).max(0.0);
-        let d1 = (1.0 - flux[i]).max(0.0);
+        let d0 = 1.0 - flux[i - 1];
+        let d1 = 1.0 - flux[i];
         ew_vel += 0.5 * (d0 + d1) * dv;
     }
     let ew_milli_a = (ew_vel / C_KMS) * eff_rest_a * 1000.0;
@@ -1345,10 +1429,11 @@ fn synthesize_curated_benchmark_spectrum(
         continuum.push(1.0);
     }
 
+    // Unbiased trapezoidal rest-frame equivalent width [mÅ] without per-pixel clipping
     let mut ew_vel = 0.0_f64;
     for i in 1..n_pix {
-        let d0 = (1.0 - flux[i - 1]).max(0.0);
-        let d1 = (1.0 - flux[i]).max(0.0);
+        let d0 = 1.0 - flux[i - 1];
+        let d1 = 1.0 - flux[i];
         ew_vel += 0.5 * (d0 + d1) * dv;
     }
     let ew_milli_a = (ew_vel / C_KMS) * rest_wavelength_a * 1000.0;
@@ -1461,7 +1546,7 @@ pub async fn obs_archive_fetch_handler(
     );
     let cache_dir = obs_archive_cache_dir(&state);
 
-    if !req.bypass_cache {
+    if !req.bypass_cache && !req.prefer_offline {
         let dir_read = cache_dir.clone();
         let key_read = cache_key.clone();
         let cached_opt = tokio::task::spawn_blocking(move || read_cached_obs(&dir_read, &key_read))
@@ -1480,7 +1565,16 @@ pub async fn obs_archive_fetch_handler(
     let fallback_notice: Option<String>;
 
     if !req.prefer_offline && !offline_env {
-        let client = build_obs_archive_http_client();
+        let client = match build_obs_archive_http_client() {
+            Ok(c) => c,
+            Err(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
         match fetch_with_policy(&client, validated_url.clone(), MAX_OBS_FETCH_BYTES, validate_obs_archive_url).await {
             Ok(bytes) => match parse_spectrum_bytes(&bytes) {
                 Ok(parsed) => {
@@ -1630,13 +1724,8 @@ pub async fn obs_archive_fetch_handler(
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             spectrum,
         };
-        let dir_write = cache_dir.clone();
-        let key_write = cache_key.clone();
-        let resp_write = response.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            write_cached_obs(&dir_write, &key_write, &resp_write);
-        })
-        .await;
+        // Never persist synthetic `offline_curated` fallbacks under the live disk cache key,
+        // preserving true provenance so synthetic data can never poison live fetches.
         return (StatusCode::OK, Json(response)).into_response();
     }
 
@@ -1770,7 +1859,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_endpoint_serves_offline_curated_and_disk_cache() {
+    async fn fetch_endpoint_offline_curated_never_poisons_live_disk_cache() {
         let (state, dir) = test_state();
         let app = test_router(state.clone());
         let payload = serde_json::json!({
@@ -1797,14 +1886,47 @@ mod tests {
         assert!(parsed1.spectrum.n_pixels >= 100);
         assert!(parsed1.spectrum.ew_milli_a > 50.0);
 
-        // Second call hits disk cache
+        // Offline curated fallback must NEVER be persisted into the live disk cache.
+        let cache_dir = obs_archive_cache_dir(&state);
+        assert!(
+            read_cached_obs(&cache_dir, &parsed1.cache_key).is_none(),
+            "Synthetic offline_curated fallback must not be written to live disk cache"
+        );
+
+        // Even if a stale poisoned offline_curated file existed on disk, read_cached_obs rejects it.
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let poisoned = CachedObsEnvelope {
+            updated_at_ms: now_unix_ms(),
+            response: parsed1.clone(),
+        };
+        std::fs::write(
+            cache_dir.join(format!("{}.json", parsed1.cache_key)),
+            serde_json::to_string(&poisoned).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_cached_obs(&cache_dir, &parsed1.cache_key).is_none(),
+            "Poisoned offline_curated cache entry must never be served as live disk_cache"
+        );
+
+        // A genuine live_archive entry IS cached and served on subsequent live requests.
+        let mut live_resp = parsed1.clone();
+        live_resp.source_mode = "live_archive".into();
+        live_resp.notice = None;
+        write_cached_obs(&cache_dir, &live_resp.cache_key, &live_resp);
+        assert!(read_cached_obs(&cache_dir, &live_resp.cache_key).is_some());
+
+        let live_payload = serde_json::json!({
+            "target_id": "cos_halos_j0910_p1014",
+            "prefer_offline": false
+        });
         let resp2 = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/obs-archive/fetch")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(payload.to_string()))
+                    .body(Body::from(live_payload.to_string()))
                     .unwrap(),
             )
             .await
@@ -1859,7 +1981,7 @@ mod tests {
             let _ = axum::serve(listener, mock_app).await;
         });
 
-        let client = build_obs_archive_http_client();
+        let client = build_obs_archive_http_client().expect("SSRF-safe HTTP client must build");
         let allow_localhost = move |raw: &str| -> Result<reqwest::Url, String> {
             let u = reqwest::Url::parse(raw).map_err(|e| e.to_string())?;
             if u.host_str() == Some("127.0.0.1") {
@@ -1936,5 +2058,138 @@ mod tests {
         assert!((parsed.wavelength_a[0] - 1214.0).abs() < 1e-6);
         assert!((parsed.wavelength_a[2] - 1215.0).abs() < 1e-6);
         assert!((parsed.flux[3] - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fits_bintable_handles_all_tform_offsets_and_masked_ivar() {
+        // Primary empty HDU
+        let mut primary = [b' '; FITS_BLOCK_BYTES];
+        for (i, card) in [
+            "SIMPLE  =                    T / Primary FITS",
+            "BITPIX  =                    8 / byte",
+            "NAXIS   =                    0 / no primary image",
+            "EXTEND  =                    T / extensions follow",
+            "END",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = card.as_bytes();
+            primary[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+        }
+
+        // BINTABLE with preceding X (12 bits -> 2 bytes), C (8 bytes), P (8 bytes),
+        // followed by LOGLAM (1E = 4B), FLUX (1E = 4B), IVAR (1E = 4B) -> NAXIS1 = 30 bytes
+        let naxis1: usize = 2 + 8 + 8 + 4 + 4 + 4;
+        let n_rows: usize = 6;
+        let mut ext_hdr = [b' '; FITS_BLOCK_BYTES];
+        let ext_cards = [
+            "XTENSION= 'BINTABLE'           / binary table extension",
+            "BITPIX  =                    8 / 8-bit bytes",
+            "NAXIS   =                    2 / 2-dimensional binary table",
+            "NAXIS1  =                   30 / width of table in bytes",
+            "NAXIS2  =                    6 / number of rows in table",
+            "PCOUNT  =                    0 / size of special data area",
+            "GCOUNT  =                    1 / one data group",
+            "TFIELDS =                    6 / number of fields in each row",
+            "TTYPE1  = 'MASKBITS'           / bit mask",
+            "TFORM1  = '12X     '           / 12 bits = 2 bytes",
+            "TTYPE2  = 'COMPLEX '           / single complex",
+            "TFORM2  = '1C      '           / 8 bytes",
+            "TTYPE3  = 'VARRAY  '           / 32-bit descriptor",
+            "TFORM3  = '1PE(10) '           / 8 bytes",
+            "TTYPE4  = 'LOGLAM  '           / log10 wavelength",
+            "TFORM4  = '1E      '           / 4 bytes",
+            "TTYPE5  = 'FLUX    '           / flux",
+            "TFORM5  = '1E      '           / 4 bytes",
+            "TTYPE6  = 'IVAR    '           / inverse variance",
+            "TFORM6  = '1E      '           / 4 bytes",
+            "END",
+        ];
+        for (i, card) in ext_cards.iter().enumerate() {
+            let b = card.as_bytes();
+            ext_hdr[i * FITS_CARD_BYTES..i * FITS_CARD_BYTES + b.len()].copy_from_slice(b);
+        }
+
+        let mut payload = vec![0u8; FITS_BLOCK_BYTES];
+        let waves_a = [3940.0_f64, 3941.0, 3942.0, 3943.0, 3944.0, 3945.0];
+        let fluxes = [1.0_f32, 0.9, 0.5, 0.6, 0.95, 1.0];
+        // Include masked pixels with IVAR = 0.0 and IVAR = -4.0 alongside valid IVAR = 100.0 (sigma = 0.1)
+        let ivars = [100.0_f32, 0.0, 100.0, -4.0, 100.0, 100.0];
+        for row in 0..n_rows {
+            let base = row * naxis1;
+            let loglam = waves_a[row].log10() as f32;
+            payload[base + 18..base + 22].copy_from_slice(&loglam.to_be_bytes());
+            payload[base + 22..base + 26].copy_from_slice(&fluxes[row].to_be_bytes());
+            payload[base + 26..base + 30].copy_from_slice(&ivars[row].to_be_bytes());
+        }
+
+        let mut fits_bytes = Vec::with_capacity(FITS_BLOCK_BYTES * 3);
+        fits_bytes.extend_from_slice(&primary);
+        fits_bytes.extend_from_slice(&ext_hdr);
+        fits_bytes.extend_from_slice(&payload);
+
+        let parsed = parse_spectrum_bytes(&fits_bytes).expect("BINTABLE should parse cleanly");
+        assert_eq!(parsed.format, "fits");
+        assert_eq!(parsed.wavelength_a.len(), 6);
+        assert!((parsed.wavelength_a[0] - 3940.0).abs() < 1e-2);
+        let errs = parsed.flux_err.as_ref().expect("IVAR column should produce flux_err");
+        assert!((errs[0] - 0.1).abs() < 1e-4, "IVAR=100 -> sigma=0.1, got {}", errs[0]);
+        assert!(errs[1] >= 1e5, "IVAR=0 must map to masked/large error, got {}", errs[1]);
+        assert!(errs[3] >= 1e5, "IVAR<0 must map to masked/large error, got {}", errs[3]);
+
+        let native = build_native_spectrum(
+            parsed,
+            "obs_test".into(),
+            "Test".into(),
+            "Optical".into(),
+            2796.352,
+            0.412,
+            650.0,
+        );
+        assert!(
+            native.snr_median < 50.0,
+            "Masked IVAR<=0 pixels must not inflate snr_median toward 500 (got {})",
+            native.snr_median
+        );
+    }
+
+    #[test]
+    fn csv_ivar_converts_to_sigma_and_ew_is_unbiased_on_noisy_continuum() {
+        // Symmetric zero-mean noise around continuum F = 1.0 with IVAR = 400 (sigma = 0.05) and a masked IVAR = 0 pixel
+        let csv = "\
+wavelength,flux,ivar
+1214.0,1.05,400.0
+1214.5,0.95,400.0
+1215.0,1.08,0.0
+1215.5,0.92,400.0
+1216.0,1.04,400.0
+1216.5,0.96,400.0
+1217.0,1.00,400.0
+";
+        let parsed = parse_spectrum_bytes(csv.as_bytes()).expect("CSV with ivar should parse");
+        let errs = parsed.flux_err.as_ref().expect("CSV ivar should produce flux_err");
+        assert!((errs[0] - 0.05).abs() < 1e-6, "IVAR=400 -> sigma=0.05, got {}", errs[0]);
+        assert!(errs[2] >= 1e5, "CSV IVAR=0 must map to masked/large error, got {}", errs[2]);
+
+        let native = build_native_spectrum(
+            parsed,
+            "obs_csv_ivar".into(),
+            "CSV IVAR".into(),
+            "UV".into(),
+            1215.6701,
+            0.0,
+            650.0,
+        );
+        assert!(
+            native.snr_median > 10.0 && native.snr_median < 30.0,
+            "Expected median S/N ~20 from IVAR=400, got {}",
+            native.snr_median
+        );
+        assert!(
+            native.ew_milli_a.abs() < 20.0,
+            "Unbiased W_r on zero-mean noisy continuum should be ~0 mA, got {} mA",
+            native.ew_milli_a
+        );
     }
 }

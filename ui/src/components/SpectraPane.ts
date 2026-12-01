@@ -3209,7 +3209,7 @@ export class SpectraPane {
     this.externalSalsaPayload = null;
     this.externalSalsaMode = null;
     this.spectra = [spec];
-    this.selectedIonId = spec.ionId;
+    this.setSelectedIonId(spec.ionId);
     this.lastSource = 'rust-local';
     const modeTag =
       payload.source_mode === 'live_archive'
