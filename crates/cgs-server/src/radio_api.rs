@@ -39,6 +39,7 @@ fn get_demo_radio_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
                     snapshot: snap,
                     index,
                     source: "demo_icm_halo".to_string(),
+                    version: 0,
                 })
             }))
         }
@@ -49,6 +50,7 @@ fn get_demo_radio_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo_cgm_disk".to_string(),
+                version: 0,
             })
         })),
     }

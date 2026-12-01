@@ -24,9 +24,10 @@ use std::f64::consts::PI;
 /// Exact speed of light in vacuum [km/s].
 pub const C_KMS: f64 = 299_792.458;
 
-/// Savage & Sembach (1991) apparent optical depth conversion constant:
-/// $m_e c / (\pi e^2) \times 10^{13} = 3.76846 \times 10^{14}\;\mathrm{cm}^{-2}\,(\mathrm{km\,s^{-1}}\,\text{\AA})^{-1}$.
-pub const AOD_CONST: f64 = 3.76846e14;
+/// Savage & Sembach (1991) apparent optical depth conversion constant (CODATA 2018 exact):
+/// $m_e c / (\pi e^2) \times 10^{13} = 3.767885 \times 10^{14}\;\mathrm{cm}^{-2}\,(\mathrm{km\,s^{-1}}\,\text{\AA})^{-1}$,
+/// exact reciprocal of $10^{13}\,\pi e^2 / (m_e c) = 2.654009 \times 10^{-15}$ used in `voigt.rs`.
+pub const AOD_CONST: f64 = 3.767_885e14;
 
 /// Default minimum $\log_{10}(N / \mathrm{cm}^{-2})$ for Curve-of-Growth grids.
 pub const COG_LOG_N_MIN: f64 = 11.5;
@@ -170,10 +171,44 @@ pub fn compute_kinematics_with_continuum_err(
     snr: f64,
     continuum_err: Option<&[f64]>,
 ) -> SpectrumKinematics {
-    let n = v_kms.len().min(flux.len());
-    if n < 2 || !lambda0_a.is_finite() || lambda0_a <= 0.0 {
+    let raw_n = v_kms.len().min(flux.len());
+    if raw_n < 2 || !lambda0_a.is_finite() || lambda0_a <= 0.0 {
         return SpectrumKinematics::default();
     }
+
+    // Filter out any non-finite velocity coordinates so NaN/Inf cannot poison quadrature weights,
+    // centroids, or v05/v95 percentiles. Fast path avoids allocation when all v_kms are finite.
+    let mut filtered_v: Vec<f64> = Vec::new();
+    let mut filtered_f: Vec<f64> = Vec::new();
+    let mut filtered_ce: Vec<f64> = Vec::new();
+    let (v_kms, flux, continuum_err): (&[f64], &[f64], Option<&[f64]>) =
+        if v_kms[..raw_n].iter().all(|v| v.is_finite()) {
+            (&v_kms[..raw_n], &flux[..raw_n], continuum_err)
+        } else {
+            filtered_v.reserve(raw_n);
+            filtered_f.reserve(raw_n);
+            if continuum_err.is_some() {
+                filtered_ce.reserve(raw_n);
+            }
+            for i in 0..raw_n {
+                if v_kms[i].is_finite() {
+                    filtered_v.push(v_kms[i]);
+                    filtered_f.push(flux[i]);
+                    if let Some(ce) = continuum_err {
+                        filtered_ce.push(ce.get(i).copied().unwrap_or(0.0));
+                    }
+                }
+            }
+            if filtered_v.len() < 2 {
+                return SpectrumKinematics::default();
+            }
+            (
+                &filtered_v,
+                &filtered_f,
+                continuum_err.map(|_| filtered_ce.as_slice()),
+            )
+        };
+    let n = v_kms.len();
 
     // Trapezoidal quadrature pixel widths w_i [km/s] supporting arbitrary monotonic grids:
     // sum_i g_i * w_i == composite trapezoidal integral of g(v) dv.
@@ -259,12 +294,20 @@ pub fn compute_kinematics_with_continuum_err(
         weighted_v_sum += v_kms[i] * tdv;
     }
 
-    if total_tau_dv <= 1e-12 {
+    if !total_tau_dv.is_finite() || total_tau_dv <= 1e-12 {
         return SpectrumKinematics {
-            ew_ma,
-            ew_err_ma,
-            ew_err_stat_ma,
-            ew_err_cont_ma,
+            ew_ma: if ew_ma.is_finite() { ew_ma } else { 0.0 },
+            ew_err_ma: if ew_err_ma.is_finite() { ew_err_ma } else { 0.0 },
+            ew_err_stat_ma: if ew_err_stat_ma.is_finite() {
+                ew_err_stat_ma
+            } else {
+                0.0
+            },
+            ew_err_cont_ma: if ew_err_cont_ma.is_finite() {
+                ew_err_cont_ma
+            } else {
+                0.0
+            },
             dv90_kms: 0.0,
             v05_kms: 0.0,
             v95_kms: 0.0,
@@ -740,16 +783,19 @@ pub fn fit_legendre_continuum(
         })
         .collect();
 
-    // Determine formal per-pixel flux uncertainties (or uniform fallback when omitted)
+    // Determine formal per-pixel flux uncertainties (or uniform fallback when omitted).
+    // Floor at 1e-12 so sigma^2 never underflows to 0.0 and w = 1/sigma^2 never overflows to +inf.
+    const MIN_CONTINUUM_SIGMA: f64 = 1e-12;
     let mut pos_errs: Vec<f64> = flux_err
         .iter()
         .take(n)
         .copied()
         .filter(|e| e.is_finite() && *e > 0.0)
+        .map(|e| e.max(MIN_CONTINUUM_SIGMA))
         .collect();
     let has_formal_err = !pos_errs.is_empty();
     let fallback_err = if has_formal_err {
-        median_f64(&mut pos_errs)
+        median_f64(&mut pos_errs).max(MIN_CONTINUUM_SIGMA)
     } else {
         1.0
     };
@@ -759,6 +805,7 @@ pub fn fit_legendre_continuum(
                 .get(i)
                 .copied()
                 .filter(|e| e.is_finite() && *e > 0.0)
+                .map(|e| e.max(MIN_CONTINUUM_SIGMA))
                 .unwrap_or(fallback_err)
         })
         .collect();
@@ -835,6 +882,9 @@ pub fn fit_legendre_continuum(
                 continue;
             }
             let w = 1.0 / (sigmas[i] * sigmas[i]);
+            if !w.is_finite() {
+                continue;
+            }
             let p = &basis[i];
             let wf = w * flux[i];
             for r in 0..m {
@@ -857,15 +907,26 @@ pub fn fit_legendre_continuum(
             for i in 0..n {
                 if mask[i] {
                     let w = 1.0 / (sigmas[i] * sigmas[i]);
+                    if !w.is_finite() {
+                        continue;
+                    }
                     sum_w += w;
                     sum_wf += w * flux[i];
                 }
             }
-            let mean_f = if sum_w > 0.0 { sum_wf / sum_w } else { 1.0 };
+            let mean_f = if sum_w.is_finite() && sum_w > 0.0 && sum_wf.is_finite() {
+                sum_wf / sum_w
+            } else {
+                1.0
+            };
             let mut c = [0.0_f64; 5];
             c[0] = mean_f / (0.5_f64).sqrt();
             let mut inv = [[0.0_f64; 5]; 5];
-            inv[0][0] = if sum_w > 0.0 { 2.0 / sum_w } else { 0.0 };
+            inv[0][0] = if sum_w.is_finite() && sum_w > 0.0 {
+                2.0 / sum_w
+            } else {
+                0.0
+            };
             (c, inv)
         }
     };
@@ -2348,11 +2409,13 @@ pub fn compute_azimuthal_profile(
 // Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition
 // ============================================================================
 
-/// Physical thermal broadening constant $2 k_B / m_p$ in $\mathrm{km^2\,s^{-2}\,K^{-1}}$.
+/// Physical thermal broadening constant $2 k_B / u$ in $\mathrm{km^2\,s^{-2}\,K^{-1}}$
+/// (CODATA 2018: $k_B = 1.380649 \times 10^{-16}\,\mathrm{erg\,K^{-1}}$,
+/// unified atomic mass unit $u = 1.66053906660 \times 10^{-24}\,\mathrm{g}$, matching `voigt::AMU_G`).
 ///
 /// For an ion of atomic mass $m$ [amu], the pure thermal Doppler parameter is
-/// $b_{\mathrm{th}} = \sqrt{(2 k_B / m_p) \, T / m}$.
-pub const TWO_KB_OVER_MP_KMS2_PER_K: f64 = 0.01650378;
+/// $b_{\mathrm{th}} = \sqrt{(2 k_B / u) \, T / m}$.
+pub const TWO_KB_OVER_MP_KMS2_PER_K: f64 = 0.016_628_925;
 
 /// Look up standard atomic mass [amu] for all 16 studio ions (and common UV/EUV/X-ray
 /// transitions), accepting canonical names, labels, or IDs (e.g. `"HI"`, `"HI 1216"`,
@@ -2443,7 +2506,7 @@ pub struct ThermalDecompResult {
 ///
 /// $$b_1^2 = \frac{c_T T}{m_1} + b_{\mathrm{nt}}^2, \qquad b_2^2 = \frac{c_T T}{m_2} + b_{\mathrm{nt}}^2$$
 ///
-/// with $c_T = 2 k_B / m_p = 0.01650378\,\mathrm{km^2\,s^{-2}\,K^{-1}}$.
+/// with $c_T = 2 k_B / u = 0.016628925\,\mathrm{km^2\,s^{-2}\,K^{-1}}$.
 ///
 /// If `mass_light_amu > mass_heavy_amu`, the two species are automatically ordered so that
 /// $m_1 < m_2$. Degenerate masses, non-positive inputs, or $b_{\mathrm{heavy}} \ge b_{\mathrm{light}}$
@@ -4236,5 +4299,78 @@ mod tests {
         assert!(kin_lo_cont.ew_err_ma > kin_hi_cont.ew_err_ma);
         assert!(kin_lo_cont.log_n_aod_err_cont > kin_hi_cont.log_n_aod_err_cont);
         assert!(kin_lo_cont.log_n_aod_err > kin_hi_cont.log_n_aod_err);
+    }
+
+    #[test]
+    fn test_decompose_thermal_turbulent_matches_voigt_amu_constant() {
+        // Exact voigt.rs thermal broadening formula: b_th [km/s] = sqrt(2 k_B T / (m_amu * AMU_G)) * 1e-5
+        const K_B_ERG: f64 = 1.380649e-16;
+        const AMU_G: f64 = 1.66053906660e-24;
+        let t_true = 10_000.0_f64;
+        let m_hi = ion_atomic_mass_amu("HI").unwrap();
+        let m_civ = ion_atomic_mass_amu("CIV").unwrap();
+        let b_hi = ((2.0 * K_B_ERG * t_true) / (m_hi * AMU_G)).sqrt() * 1e-5;
+        let b_civ = ((2.0 * K_B_ERG * t_true) / (m_civ * AMU_G)).sqrt() * 1e-5;
+
+        let res = decompose_thermal_turbulent(b_hi, 0.2, m_hi, b_civ, 0.2, m_civ);
+        let t_rec = res.temperature_k.expect("expected recovered temperature");
+        let rel_err = (t_rec - t_true).abs() / t_true;
+        assert!(
+            rel_err < 1e-4,
+            "temperature round-trip mismatch: got {t_rec:.2} K vs {t_true:.2} K (rel_err={rel_err:.2e})"
+        );
+    }
+
+    #[test]
+    fn test_fit_legendre_continuum_tiny_sigma_and_kinematics_non_finite_v() {
+        // 1. Sub-1e-154 positive flux_err must not overflow weights to +inf / NaN
+        let vel: Vec<f64> = (-20..=20).map(|i| i as f64 * 10.0).collect();
+        let flux: Vec<f64> = vel.iter().map(|&v| 1.0 + 0.0002 * v).collect();
+        let tiny_err = vec![1e-200; vel.len()];
+        let fit = fit_legendre_continuum(&vel, &flux, &tiny_err, &[(-200.0, 200.0)], 2, 3.0, 3);
+        assert!(fit.coeffs.iter().all(|c| c.is_finite()));
+        assert!(fit.continuum_curve.iter().all(|c| c.is_finite()));
+        assert!(fit.continuum_err.iter().all(|c| c.is_finite()));
+        assert!(fit.reduced_chi2.is_finite());
+
+        // Degenerate single-point geometry with tiny sigma also stays finite
+        let deg_vel = vec![0.0; 5];
+        let deg_flux = vec![1.2; 5];
+        let deg_err = vec![1e-200; 5];
+        let deg_fit = fit_legendre_continuum(&deg_vel, &deg_flux, &deg_err, &[], 1, 0.0, 0);
+        assert!(deg_fit.coeffs.iter().all(|c| c.is_finite()));
+        assert!(deg_fit.continuum_curve.iter().all(|c| c.is_finite()));
+
+        // 2. Non-finite v_kms in compute_kinematics_with_continuum_err must not poison outputs with NaN
+        let mut v_bad = vec![-100.0, -50.0, 0.0, 50.0, 100.0];
+        v_bad[1] = f64::NAN;
+        v_bad[3] = f64::INFINITY;
+        let f_bad = vec![1.0, 0.5, 0.3, 0.5, 1.0];
+        let kin = compute_kinematics_with_continuum_err(&v_bad, &f_bad, 1031.9261, 0.1325, 20.0, None);
+        assert!(kin.ew_ma.is_finite());
+        assert!(kin.ew_err_ma.is_finite());
+        assert!(kin.v_centroid_kms.is_finite());
+        assert!(kin.v05_kms.is_finite());
+        assert!(kin.v95_kms.is_finite());
+        assert!(kin.dv90_kms.is_finite());
+        assert!(kin.log_n_aod.is_finite());
+    }
+
+    #[test]
+    fn codata_aod_and_thermal_broadening_constants_match_voigt() {
+        // AOD_CONST = m_e c / (pi e^2) * 1e13 must be exact reciprocal of pi e^2 / (m_e c) * 1e-13
+        let pi_e2_over_mec_times_1e_13 = SQRT_PI_E2_OVER_MEC * PI.sqrt() * 1.0e-13;
+        let expected_aod_const = 1.0 / pi_e2_over_mec_times_1e_13;
+        assert!(
+            (AOD_CONST - expected_aod_const).abs() / expected_aod_const < 1e-5,
+            "AOD_CONST={AOD_CONST} must match CODATA exact 1/(pi e^2/m_e c * 1e-13)={expected_aod_const}"
+        );
+
+        // TWO_KB_OVER_MP_KMS2_PER_K = 2 k_B / u * 1e-10 matching voigt::AMU_G (unified atomic mass unit)
+        let expected_2kb_over_u = (2.0 * crate::outflows::K_BOLTZ_CGS / crate::voigt::AMU_G) * 1.0e-10;
+        assert!(
+            (TWO_KB_OVER_MP_KMS2_PER_K - expected_2kb_over_u).abs() / expected_2kb_over_u < 1e-6,
+            "TWO_KB_OVER_MP_KMS2_PER_K={TWO_KB_OVER_MP_KMS2_PER_K} must match 2*k_B/u={expected_2kb_over_u}"
+        );
     }
 }

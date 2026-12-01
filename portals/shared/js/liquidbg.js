@@ -59,10 +59,11 @@ void main(){
   vec3 col = mix(uLow, uBase, smoothstep(0.18, 0.42, f));
   col = mix(col, uMetal, smoothstep(0.38, 0.64, f) * 0.88);
   col = mix(col, uHigh, smoothstep(0.60, 0.82, f) * 0.94);
-  float band = exp(-pow((f - 0.51) / 0.03, 2.0));
+  float bd = (f - 0.51) / 0.03;
+  float band = exp(-bd * bd);
   col += (uHigh - col) * band * uBand;
   col += (hash21(gl_FragCoord.xy + fract(t * 7.13) * 91.0) - 0.5) * uGrain;
-  float vig = smoothstep(1.15, 0.25, length((uv - 0.5) * vec2(uRes.x / m, uRes.y / m) * 0.9));
+  float vig = 1.0 - smoothstep(0.25, 1.15, length((uv - 0.5) * vec2(uRes.x / m, uRes.y / m) * 0.9));
   col = mix(uFlat, col, mix(1.0 - uVig, 1.0, vig));
   vec2 c0 = gl_FragCoord.xy - uCalm.xy, c1 = uCalm.zw - gl_FragCoord.xy;
   float feather = 0.06 * m, inside = smoothstep(0.0, feather, min(min(c0.x, c0.y), min(c1.x, c1.y)));

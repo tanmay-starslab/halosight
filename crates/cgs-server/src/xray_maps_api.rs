@@ -94,6 +94,7 @@ fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo-cgm".to_string(),
+                version: 0,
             })
         })),
         _ => Arc::clone(DEMO_ICM_SNAP.get_or_init(|| {
@@ -105,6 +106,7 @@ fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo-icm".to_string(),
+                version: 0,
             })
         })),
     }

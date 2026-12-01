@@ -987,8 +987,8 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
                     let dust_cell = if has_dust {
                         (snap.dust_msun[i] as f64).max(0.0)
                     } else if temp < 8.0e4 {
-                        // DTM = 0.4 * Z_solar_mass_frac (0.0134) * (Z / Zsun) * M_gas
-                        0.40 * 0.0134 * z_zsun * mass * (1.0 / (1.0 + (temp / 3.0e4).powi(2)))
+                        // DTM = 0.4 * Z_SOLAR_MASS_FRAC (0.0127) * (Z / Zsun) * M_gas
+                        0.40 * crate::snapshot::Z_SOLAR_MASS_FRAC * z_zsun * mass * (1.0 / (1.0 + (temp / 3.0e4).powi(2)))
                     } else {
                         0.0
                     };
@@ -1746,7 +1746,7 @@ pub fn compute_broadband_sed(
         let dust_c = if has_dust {
             (snap.dust_msun[i] as f64).max(0.0)
         } else if temp < 8.0e4 {
-            0.40 * 0.0134 * z_zsun * mass / (1.0 + (temp / 3.0e4).powi(2))
+            0.40 * crate::snapshot::Z_SOLAR_MASS_FRAC * z_zsun * mass / (1.0 + (temp / 3.0e4).powi(2))
         } else {
             0.0
         };
@@ -2376,7 +2376,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
                 0.0
             };
             // Dust-to-metals ~ 0.42 + spiral dust lane concentration (typical M_dust ~ 6e7 Msun, A_V ~ 0.7-1.6 mag)
-            let cell_dust = 0.42 * 0.0134 * z_sun * cell_mass * (0.8 + 1.1 * arm_sharp) * 18.0;
+            let cell_dust = 0.42 * crate::snapshot::Z_SOLAR_MASS_FRAC * z_sun * cell_mass * (0.8 + 1.1 * arm_sharp) * 18.0;
 
             x_kpc.push(x as f32);
             y_kpc.push(y as f32);
@@ -2425,7 +2425,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
             mass_msun.push(cell_mass as f32);
             x_hi.push(0.05);
             sfr_msun_yr.push(0.0);
-            dust_msun.push((0.15 * 0.0134 * z_sun * cell_mass) as f32);
+            dust_msun.push((0.15 * crate::snapshot::Z_SOLAR_MASS_FRAC * z_sun * cell_mass) as f32);
         }
     }
 

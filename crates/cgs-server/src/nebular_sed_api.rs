@@ -43,6 +43,7 @@ fn get_demo_nebular_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
                     snapshot: snap,
                     index,
                     source: "demo_starburst".to_string(),
+                    version: 0,
                 })
             }))
         }
@@ -53,6 +54,7 @@ fn get_demo_nebular_snapshot(preset: &str) -> Arc<LoadedSnapshot> {
                 snapshot: snap,
                 index,
                 source: "demo_nebular_disk".to_string(),
+                version: 0,
             })
         })),
     }

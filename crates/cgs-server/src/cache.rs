@@ -253,6 +253,57 @@ struct HostCircuit {
     consecutive_failures: u32,
     open_until: Option<Instant>,
     probe_in_flight: bool,
+    probe_generation: u64,
+}
+
+/// RAII permit issued by [`CircuitBreakerRegistry::allow_request`].
+///
+/// If this permit was issued for a half-open probe and is dropped without calling
+/// [`CircuitPermit::record_success`] or [`CircuitPermit::record_failure`] (e.g., if an
+/// async HTTP handler is cancelled mid-flight), `Drop` clears `probe_in_flight` so the
+/// circuit cannot permanently wedge in `HalfOpen`.
+#[derive(Debug)]
+pub struct CircuitPermit {
+    registry: CircuitBreakerRegistry,
+    key: String,
+    probe_generation: Option<u64>,
+    settled: bool,
+}
+
+impl CircuitPermit {
+    /// Record a successful/reachable upstream response, resetting the host circuit to `Closed`.
+    pub fn record_success(mut self) {
+        self.settled = true;
+        self.registry.record_success(&self.key);
+    }
+
+    /// Record an upstream failure.
+    pub fn record_failure(mut self) {
+        self.settled = true;
+        self.registry.record_failure(&self.key);
+    }
+
+    /// Record an upstream failure at an explicit timestamp (primarily for deterministic tests).
+    pub fn record_failure_at(mut self, now: Instant) {
+        self.settled = true;
+        self.registry.record_failure_at(&self.key, now);
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Some(gen) = self.probe_generation {
+                if let Ok(mut guard) = self.registry.hosts.lock() {
+                    if let Some(entry) = guard.get_mut(&self.key) {
+                        if entry.probe_in_flight && entry.probe_generation == gen {
+                            entry.probe_in_flight = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Lightweight per-host circuit breaker:
@@ -281,31 +332,54 @@ impl CircuitBreakerRegistry {
     }
 
     /// Check whether an upstream request to `host` should be attempted right now.
-    /// Transitions an elapsed open circuit into half-open and permits a single probe request.
-    pub fn allow_request(&self, host: &str) -> bool {
+    /// Transitions an elapsed open circuit into half-open and returns an RAII [`CircuitPermit`]
+    /// for the single probe request (or normal request when closed).
+    pub fn allow_request(&self, host: &str) -> Option<CircuitPermit> {
         self.allow_request_at(host, Instant::now())
     }
 
-    pub fn allow_request_at(&self, host: &str, now: Instant) -> bool {
+    pub fn allow_request_at(&self, host: &str, now: Instant) -> Option<CircuitPermit> {
         let key = host.trim().to_ascii_lowercase();
         let Ok(mut guard) = self.hosts.lock() else {
-            return true;
+            return Some(CircuitPermit {
+                registry: self.clone(),
+                key,
+                probe_generation: None,
+                settled: false,
+            });
         };
         let Some(entry) = guard.get_mut(&key) else {
-            return true;
+            return Some(CircuitPermit {
+                registry: self.clone(),
+                key,
+                probe_generation: None,
+                settled: false,
+            });
         };
         if let Some(until) = entry.open_until {
             if now < until {
-                return false;
+                return None;
             }
             // Cooldown elapsed -> allow a single half-open probe at a time.
             if entry.probe_in_flight {
-                return false;
+                return None;
             }
             entry.probe_in_flight = true;
-            return true;
+            entry.probe_generation = entry.probe_generation.wrapping_add(1);
+            let gen = entry.probe_generation;
+            return Some(CircuitPermit {
+                registry: self.clone(),
+                key,
+                probe_generation: Some(gen),
+                settled: false,
+            });
         }
-        true
+        Some(CircuitPermit {
+            registry: self.clone(),
+            key,
+            probe_generation: None,
+            settled: false,
+        })
     }
 
     /// Record a successful upstream response, resetting the host circuit to `Closed`.
@@ -478,40 +552,68 @@ mod tests {
         let host = "huggingface.co";
 
         assert_eq!(cb.state_at(host, t0), CircuitState::Closed);
-        assert!(cb.allow_request_at(host, t0));
+        assert!(cb.allow_request_at(host, t0).is_some());
 
         // 2 failures -> still closed
         cb.record_failure_at(host, t0);
         cb.record_failure_at(host, t0 + Duration::from_secs(1));
         assert_eq!(cb.state_at(host, t0 + Duration::from_secs(1)), CircuitState::Closed);
-        assert!(cb.allow_request_at(host, t0 + Duration::from_secs(1)));
+        assert!(cb.allow_request_at(host, t0 + Duration::from_secs(1)).is_some());
 
         // 3rd consecutive failure -> trips open for 60s
         cb.record_failure_at(host, t0 + Duration::from_secs(2));
         assert_eq!(cb.state_at(host, t0 + Duration::from_secs(3)), CircuitState::Open);
-        assert!(!cb.allow_request_at(host, t0 + Duration::from_secs(3)));
-        assert!(!cb.allow_request_at(host, t0 + Duration::from_secs(61)));
+        assert!(cb.allow_request_at(host, t0 + Duration::from_secs(3)).is_none());
+        assert!(cb.allow_request_at(host, t0 + Duration::from_secs(61)).is_none());
 
         // Different host remains unaffected
-        assert!(cb.allow_request_at("api.github.com", t0 + Duration::from_secs(3)));
+        assert!(cb.allow_request_at("api.github.com", t0 + Duration::from_secs(3)).is_some());
 
         // After 60s cooldown -> HalfOpen allows exactly one probe
         let t_probe = t0 + Duration::from_secs(62);
         assert_eq!(cb.state_at(host, t_probe), CircuitState::HalfOpen);
-        assert!(cb.allow_request_at(host, t_probe));
-        assert!(!cb.allow_request_at(host, t_probe)); // concurrent second probe blocked
+        let probe = cb.allow_request_at(host, t_probe).expect("first half-open probe allowed");
+        assert!(cb.allow_request_at(host, t_probe).is_none()); // concurrent second probe blocked
 
         // Failed half-open probe immediately re-opens circuit
-        cb.record_failure_at(host, t_probe);
+        probe.record_failure_at(t_probe);
         assert_eq!(cb.state_at(host, t_probe + Duration::from_secs(1)), CircuitState::Open);
-        assert!(!cb.allow_request_at(host, t_probe + Duration::from_secs(1)));
+        assert!(cb.allow_request_at(host, t_probe + Duration::from_secs(1)).is_none());
 
         // Next cooldown expiry -> probe succeeds -> auto-resets to Closed
         let t_recover = t_probe + Duration::from_secs(60);
-        assert!(cb.allow_request_at(host, t_recover));
-        cb.record_success(host);
+        let recover_probe = cb.allow_request_at(host, t_recover).expect("recovery probe allowed");
+        recover_probe.record_success();
         assert_eq!(cb.state_at(host, t_recover), CircuitState::Closed);
-        assert!(cb.allow_request_at(host, t_recover));
+        assert!(cb.allow_request_at(host, t_recover).is_some());
+    }
+
+    #[test]
+    fn test_circuit_breaker_dropped_half_open_probe_releases_slot() {
+        let t0 = Instant::now();
+        let cb = CircuitBreakerRegistry::new(2, Duration::from_secs(30));
+        let host = "galaxies.tanmaysingh.uk";
+
+        cb.record_failure_at(host, t0);
+        cb.record_failure_at(host, t0 + Duration::from_secs(1));
+        assert_eq!(cb.state_at(host, t0 + Duration::from_secs(2)), CircuitState::Open);
+
+        let t_probe = t0 + Duration::from_secs(32);
+        {
+            let _cancelled_probe = cb
+                .allow_request_at(host, t_probe)
+                .expect("first probe should be permitted");
+            // While held, a second concurrent probe is rejected.
+            assert!(cb.allow_request_at(host, t_probe).is_none());
+            // `_cancelled_probe` is dropped without calling record_success/record_failure.
+        }
+
+        // Circuit must NOT remain wedged: a subsequent probe is immediately permitted.
+        let retry_probe = cb
+            .allow_request_at(host, t_probe + Duration::from_millis(10))
+            .expect("probe slot must be released when previous permit drops unsettled");
+        retry_probe.record_success();
+        assert_eq!(cb.state_at(host, t_probe + Duration::from_millis(20)), CircuitState::Closed);
     }
 
     #[test]

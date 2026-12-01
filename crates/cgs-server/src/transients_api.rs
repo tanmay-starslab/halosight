@@ -323,6 +323,7 @@ mod tests {
             snapshot: snap,
             index,
             source: "synthetic-demo-galaxy".into(),
+            version: state.current_snapshot_version(),
         }));
 
         let app = build_router(state);

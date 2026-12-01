@@ -375,6 +375,17 @@ struct InspectDaemon {
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
 
+/// Structured error classification for [`InspectDaemon::inspect_with_limits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InspectDaemonError {
+    /// Daemon remained healthy and returned a valid JSON error payload (`{"ok": false, ...}`).
+    Application(String),
+    /// Daemon timed out and was killed by the watchdog; do not trigger a second 30s oneshot.
+    Timeout(String),
+    /// Pipe/IO failure, unexpected EOF, oversized line, or corrupt JSON; daemon is unhealthy.
+    Transport(String),
+}
+
 impl InspectDaemon {
     fn spawn(bridge: &std::path::Path) -> Result<Self, String> {
         let python = resolve_python_executable();
@@ -401,31 +412,23 @@ impl InspectDaemon {
         })
     }
 
-    fn inspect(
-        &mut self,
-        path: &std::path::Path,
-        primary_only: bool,
-    ) -> Result<serde_json::Value, String> {
-        self.inspect_with_limits(path, primary_only, INSPECT_DAEMON_TIMEOUT, INSPECT_MAX_STDOUT_BYTES)
-    }
-
     fn inspect_with_limits(
         &mut self,
         path: &std::path::Path,
         primary_only: bool,
         timeout: Duration,
         max_stdout_bytes: usize,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, InspectDaemonError> {
         use std::io::Write;
         let req = serde_json::json!({
             "path": path.to_string_lossy(),
             "primary_only": primary_only,
         });
         writeln!(self.stdin, "{req}")
-            .map_err(|e| format!("Failed writing to inspect daemon: {e}"))?;
+            .map_err(|e| InspectDaemonError::Transport(format!("Failed writing to inspect daemon: {e}")))?;
         self.stdin
             .flush()
-            .map_err(|e| format!("Failed flushing inspect daemon stdin: {e}"))?;
+            .map_err(|e| InspectDaemonError::Transport(format!("Failed flushing inspect daemon stdin: {e}")))?;
 
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -457,10 +460,10 @@ impl InspectDaemon {
         let _ = watchdog.join();
 
         if timed_out.load(Ordering::Acquire) {
-            return Err(format!(
+            return Err(InspectDaemonError::Timeout(format!(
                 "Inspect daemon timed out after {}s",
                 timeout.as_secs()
-            ));
+            )));
         }
 
         let line = match line_res {
@@ -469,25 +472,28 @@ impl InspectDaemon {
                 if let Ok(mut child) = self.child.lock() {
                     let _ = child.kill();
                 }
-                return Err(err);
+                return Err(InspectDaemonError::Transport(err));
             }
         };
         if line.is_empty() {
-            return Err("Inspect daemon closed stdout".to_string());
+            return Err(InspectDaemonError::Transport(
+                "Inspect daemon closed stdout".to_string(),
+            ));
         }
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
-            .map_err(|e| format!("Invalid JSON from inspect daemon: {e}"))?;
+            .map_err(|e| InspectDaemonError::Transport(format!("Invalid JSON from inspect daemon: {e}")))?;
         if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-            parsed
-                .get("manifest")
-                .cloned()
-                .ok_or_else(|| "Missing manifest field in inspect daemon response".to_string())
+            parsed.get("manifest").cloned().ok_or_else(|| {
+                InspectDaemonError::Transport(
+                    "Missing manifest field in inspect daemon response".to_string(),
+                )
+            })
         } else {
             let err = parsed
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Inspect daemon reported an error");
-            Err(err.to_string())
+            Err(InspectDaemonError::Application(err.to_string()))
         }
     }
 }
@@ -569,6 +575,51 @@ fn run_bridge_inspect_oneshot(
         .map_err(|e| format!("Invalid JSON from hdf5_mmap_bridge.py --inspect: {e}"))
 }
 
+fn run_inspect_via_slot<F>(
+    slot: &Mutex<Option<InspectDaemon>>,
+    bridge: &std::path::Path,
+    path: &std::path::Path,
+    primary_only: bool,
+    timeout: Duration,
+    oneshot_fallback: F,
+) -> Result<serde_json::Value, String>
+where
+    F: FnOnce() -> Result<serde_json::Value, String>,
+{
+    let mut result: Option<serde_json::Value> = None;
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            if let Ok(daemon) = InspectDaemon::spawn(bridge) {
+                *guard = Some(daemon);
+            }
+        }
+        if let Some(daemon) = guard.as_mut() {
+            match daemon.inspect_with_limits(path, primary_only, timeout, INSPECT_MAX_STDOUT_BYTES) {
+                Ok(val) => result = Some(val),
+                Err(InspectDaemonError::Application(msg)) => {
+                    // Daemon stayed healthy and returned a valid JSON application error;
+                    // keep it alive and do NOT trigger a redundant oneshot subprocess.
+                    return Err(msg);
+                }
+                Err(InspectDaemonError::Timeout(msg)) => {
+                    // Daemon was killed by watchdog on timeout; clear slot and fail fast
+                    // instead of doubling the timeout with a redundant oneshot retry.
+                    *guard = None;
+                    return Err(msg);
+                }
+                Err(InspectDaemonError::Transport(_)) => {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    match result {
+        Some(v) => Ok(v),
+        None => oneshot_fallback(),
+    }
+}
+
 fn run_bridge_inspect(
     path: &std::path::Path,
     primary_only: bool,
@@ -589,27 +640,14 @@ fn run_bridge_inspect(
         "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
     })?;
 
-    let mut result: Option<serde_json::Value> = None;
-    if let Ok(mut guard) = inspect_daemon_slot().lock() {
-        if guard.is_none() {
-            if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
-                *guard = Some(daemon);
-            }
-        }
-        if let Some(daemon) = guard.as_mut() {
-            match daemon.inspect(path, primary_only) {
-                Ok(val) => result = Some(val),
-                Err(_) => {
-                    *guard = None;
-                }
-            }
-        }
-    }
-
-    let payload = match result {
-        Some(v) => v,
-        None => run_bridge_inspect_oneshot(&bridge, path)?,
-    };
+    let payload = run_inspect_via_slot(
+        inspect_daemon_slot(),
+        &bridge,
+        path,
+        primary_only,
+        INSPECT_DAEMON_TIMEOUT,
+        || run_bridge_inspect_oneshot(&bridge, path),
+    )?;
 
     if let Some((mtime_ns, size_bytes)) = stamp {
         if let Ok(mut cache) = bridge_inspect_cache().lock() {
@@ -1674,7 +1712,12 @@ pub(crate) async fn simulation_recenter_handler(
         snapshot.apply_frame(&frame);
         let meta = snapshot.meta.clone();
         let index = SpatialIndex::build(&snapshot);
-        let entry = Arc::new(LoadedSnapshot { snapshot, index, source: loaded.source.clone() });
+        let entry = Arc::new(LoadedSnapshot {
+            snapshot,
+            index,
+            source: loaded.source.clone(),
+            version: 0,
+        });
         // A snapshot opened while we solved wins; never overwrite it with the stale re-frame.
         state_clone.replace_loaded_snapshot_if(&loaded, entry).ok_or(StatusCode::CONFLICT)?;
         Ok(RecenterResponse { frame, meta })
@@ -1770,5 +1813,123 @@ mod bridge_guard_tests {
             err.contains("exceeded 256 byte limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_inspect_via_slot_preserves_daemon_on_app_error_and_skips_oneshot_on_timeout() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("cgs-inspect-daemon-test-{uniq}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mock_bridge = tmp_dir.join("mock_bridge.py");
+        let script = r#"import json, os, sys, time
+if '--inspect-daemon' in sys.argv:
+    for raw in sys.stdin:
+        req = json.loads(raw)
+        p = req['path']
+        if p.endswith('bad.hdf5'):
+            print(json.dumps({'ok': False, 'error': 'corrupt hdf5 header'}), flush=True)
+        elif p.endswith('slow.hdf5'):
+            time.sleep(5)
+        elif p.endswith('crash.hdf5'):
+            sys.exit(0)
+        else:
+            print(json.dumps({'ok': True, 'manifest': {'pid': os.getpid(), 'path': p}}), flush=True)
+"#;
+        std::fs::write(&mock_bridge, script).unwrap();
+
+        let slot: Mutex<Option<InspectDaemon>> = Mutex::new(None);
+
+        // 1. Valid JSON application error: must return error, NOT call oneshot, and KEEP daemon alive.
+        let mut oneshot_called = false;
+        let err = run_inspect_via_slot(
+            &slot,
+            &mock_bridge,
+            std::path::Path::new("bad.hdf5"),
+            true,
+            Duration::from_secs(3),
+            || {
+                oneshot_called = true;
+                Ok(serde_json::json!({"fallback": true}))
+            },
+        )
+        .expect_err("application error must propagate");
+        assert_eq!(err, "corrupt hdf5 header");
+        assert!(!oneshot_called, "application error must NOT trigger oneshot fallback");
+        assert!(
+            slot.lock().unwrap().is_some(),
+            "healthy daemon must remain alive in slot after JSON application error"
+        );
+
+        // Confirm the exact same daemon PID serves the next valid request.
+        let first_ok = run_inspect_via_slot(
+            &slot,
+            &mock_bridge,
+            std::path::Path::new("good1.hdf5"),
+            true,
+            Duration::from_secs(3),
+            || panic!("oneshot must not be called for healthy daemon"),
+        )
+        .expect("healthy daemon should answer good1.hdf5");
+        let second_ok = run_inspect_via_slot(
+            &slot,
+            &mock_bridge,
+            std::path::Path::new("good2.hdf5"),
+            true,
+            Duration::from_secs(3),
+            || panic!("oneshot must not be called for healthy daemon"),
+        )
+        .expect("healthy daemon should answer good2.hdf5");
+        assert_eq!(
+            first_ok["pid"], second_ok["pid"],
+            "daemon process must be reused across requests"
+        );
+
+        // 2. Timeout: must kill/clear daemon AND NOT trigger redundant oneshot retry.
+        let mut timeout_oneshot_called = false;
+        let timeout_err = run_inspect_via_slot(
+            &slot,
+            &mock_bridge,
+            std::path::Path::new("slow.hdf5"),
+            true,
+            Duration::from_millis(150),
+            || {
+                timeout_oneshot_called = true;
+                Ok(serde_json::json!({"fallback": true}))
+            },
+        )
+        .expect_err("slow inspect must time out");
+        assert!(timeout_err.contains("timed out"), "unexpected err: {timeout_err}");
+        assert!(
+            !timeout_oneshot_called,
+            "timeout must NOT double latency with oneshot fallback"
+        );
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "timed-out daemon must be evicted from slot"
+        );
+
+        // 3. Transport error (daemon exits unexpectedly): clears slot and falls back to oneshot.
+        let mut transport_oneshot_called = false;
+        let fallback_val = run_inspect_via_slot(
+            &slot,
+            &mock_bridge,
+            std::path::Path::new("crash.hdf5"),
+            true,
+            Duration::from_secs(3),
+            || {
+                transport_oneshot_called = true;
+                Ok(serde_json::json!({"fallback": "ok"}))
+            },
+        )
+        .expect("transport error should fall back to oneshot");
+        assert!(transport_oneshot_called);
+        assert_eq!(fallback_val["fallback"], "ok");
+        assert!(slot.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

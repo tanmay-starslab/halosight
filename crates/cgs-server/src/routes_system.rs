@@ -136,10 +136,10 @@ async fn check_update_from_url(
     max_body_bytes: usize,
 ) -> CheckUpdateResponse {
     let host = cache::extract_url_host(releases_api_url);
-    if !state.circuit_breaker.allow_request(&host) {
+    let Some(permit) = state.circuit_breaker.allow_request(&host) else {
         state.inc_circuit_open_skip();
         return fallback_update_response();
-    }
+    };
 
     let mut req = state
         .http_client
@@ -158,14 +158,16 @@ async fn check_update_from_url(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(_) => {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
             return fallback_update_response();
         }
     };
 
     if !resp.status().is_success() {
         if is_upstream_circuit_failure(resp.status()) {
-            state.circuit_breaker.record_failure(&host);
+            permit.record_failure();
+        } else {
+            permit.record_success();
         }
         // 401/403/404 (e.g. private repo without token) or rate limit -> graceful fallback
         return fallback_update_response();
@@ -173,12 +175,16 @@ async fn check_update_from_url(
 
     let bytes = match crate::bounded_http::read_bounded_bytes(resp, max_body_bytes).await {
         Ok(b) => b,
-        Err(_) => {
-            state.circuit_breaker.record_failure(&host);
+        Err(err) => {
+            if err.is_too_large() {
+                permit.record_success();
+            } else {
+                permit.record_failure();
+            }
             return fallback_update_response();
         }
     };
-    state.circuit_breaker.record_success(&host);
+    permit.record_success();
 
     let Ok(release) = serde_json::from_slice::<GitHubReleasePayload>(&bytes) else {
         return fallback_update_response();
@@ -1457,6 +1463,49 @@ mod bounded_http_tests {
             !stats.cache_dir.contains(&tmp_dir.display().to_string()),
             "raw host path must not appear in StatsResponse::cache_dir"
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn check_update_from_url_404_probe_resets_half_open_circuit_instead_of_wedging() {
+        use axum::{routing::get, Router};
+
+        let upstream = Router::new().route("/releases/latest", get(|| async { StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-cb-404-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cb = cache::CircuitBreakerRegistry::new(1, Duration::from_millis(20));
+        let url = format!("http://{addr}/releases/latest");
+        let host = cache::extract_url_host(&url);
+        cb.record_failure(&host);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(cb.state(&host), cache::CircuitState::HalfOpen);
+
+        let state = AppState::new(tmp_dir.clone(), tmp_dir.join("cache"))
+            .with_circuit_breaker(cb.clone());
+        let _ = check_update_from_url(&state, &url, 4096).await;
+
+        assert_eq!(
+            cb.state(&host),
+            cache::CircuitState::Closed,
+            "404 response from reachable host must reset HalfOpen circuit to Closed"
+        );
+        assert!(
+            cb.allow_request(&host).is_some(),
+            "subsequent request must not be permanently blocked after 404 probe"
+        );
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

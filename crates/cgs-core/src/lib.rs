@@ -46,6 +46,7 @@ pub mod columnar_ipc;
 pub mod compare;
 pub mod cos_lsf;
 pub mod cosmo_evolution;
+pub mod cosmology;
 pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;

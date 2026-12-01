@@ -196,15 +196,18 @@ var<workgroup> localHist : array<atomic<u32>, 64>;
 fn main(
   @builtin(global_invocation_id) gid : vec3<u32>,
   @builtin(local_invocation_index) lid : u32,
+  @builtin(num_workgroups) numWg : vec3<u32>,
 ) {
   // Stage 1: cooperatively clear 64-bin workgroup-shared histogram
   atomicStore(&localHist[lid], 0u);
   workgroupBarrier();
 
-  // Stage 2: accumulate 4 packed u8 voxels per invocation into workgroup-shared memory
-  let idx = gid.x;
+  // Stage 2: grid-stride loop over packed u32 words (4 u8 voxels per word)
+  // Keeps X dispatch strictly <= maxComputeWorkgroupsPerDimension (65,535) even for 256^3+ volumes.
   let nWords = arrayLength(&volumePacked);
-  if (idx < nWords) {
+  let stride = max(1u, numWg.x) * 64u;
+  var idx = gid.x;
+  while (idx < nWords) {
     let word = volumePacked[idx];
     let b0 =  word         & 0xffu;
     let b1 = (word >>  8u) & 0xffu;
@@ -215,6 +218,7 @@ fn main(
     if (b1 > 0u) { atomicAdd(&localHist[b1 >> 2u], 1u); }
     if (b2 > 0u) { atomicAdd(&localHist[b2 >> 2u], 1u); }
     if (b3 > 0u) { atomicAdd(&localHist[b3 >> 2u], 1u); }
+    idx = idx + stride;
   }
 
   workgroupBarrier();
@@ -692,6 +696,7 @@ export class WebGpuRaymarchEngine {
     this.histBoundSize = 0;
     this.histBindGroup = null;
     this.histPadScratch = null;
+    this._histChain = Promise.resolve();
 
     this.tfParams = {
       densityGain: 1.55,
@@ -1008,8 +1013,17 @@ export class WebGpuRaymarchEngine {
   /**
    * Compute a 64-bin non-empty voxel transfer-function histogram via workgroup-shared WGSL
    * two-stage reduction, reusing the GPU staging buffer across same-size or smaller uploads.
+   * Serialized behind `_histChain` so concurrent calls never race on `histReadbackBuffer.mapAsync`.
    */
-  async computeHistogram(u8Data) {
+  computeHistogram(u8Data) {
+    if (this.destroyed || !u8Data || u8Data.length === 0) return Promise.resolve(this.histogram);
+    const run = () => this._computeHistogramSerialized(u8Data);
+    const next = this._histChain.then(run, run);
+    this._histChain = next.catch(() => this.histogram);
+    return next;
+  }
+
+  async _computeHistogramSerialized(u8Data) {
     if (this.destroyed || !u8Data || u8Data.length === 0) return this.histogram;
     const paddedLen = Math.ceil(u8Data.length / 4) * 4;
     let packed = u8Data;
@@ -1048,25 +1062,37 @@ export class WebGpuRaymarchEngine {
     this.device.queue.writeBuffer(this.histStagingBuffer, 0, packed);
     this.device.queue.writeBuffer(this.histBuffer, 0, this.histZeroBins);
 
+    const maxWg = Math.max(1, Number(this.device?.limits?.maxComputeWorkgroupsPerDimension) || 65535);
+    const wgCount = Math.min(Math.max(1, Math.ceil(wordCount / 64)), maxWg);
+
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.histPipeline);
     pass.setBindGroup(0, this.histBindGroup);
-    pass.dispatchWorkgroups(Math.ceil(wordCount / 64));
+    pass.dispatchWorkgroups(wgCount);
     pass.end();
     encoder.copyBufferToBuffer(this.histBuffer, 0, this.histReadbackBuffer, 0, WEBGPU_HISTOGRAM_BINS * 4);
     this.device.queue.submit([encoder.finish()]);
 
+    let mapped = false;
     try {
       await this.histReadbackBuffer.mapAsync(GPUMapMode.READ);
+      mapped = true;
       if (this.destroyed) return this.histogram;
       const copy = new Uint32Array(this.histReadbackBuffer.getMappedRange().slice(0));
-      this.histReadbackBuffer.unmap();
       this.histogram = copy;
     } catch {
       if (this.destroyed) return this.histogram;
       // Fall back to CPU histogram if device lost during readback
       this.histogram = computeHistogramCpu(u8Data);
+    } finally {
+      if (mapped) {
+        try {
+          this.histReadbackBuffer.unmap();
+        } catch {
+          // ignore unmap errors if buffer was already destroyed
+        }
+      }
     }
     return this.histogram;
   }
