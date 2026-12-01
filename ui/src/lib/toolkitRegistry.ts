@@ -214,10 +214,67 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'galpy-gala',
+    name: 'galpy / gala',
+    domain: 'dynamics',
+    domainLabel: 'Galactic Dynamics & Streams',
+    summary:
+      'MWPotential2014 + rotating bar 3D orbit integration, Staeckel-fudge actions, and Fardal+15 tidal streams.',
+    citation: 'Bovy (2015), ApJS, 216, 29; Price-Whelan (2017), JOSS, 2, 388',
+    bibtex: `@article{Bovy2015galpy,
+  author  = {Bovy, Jo},
+  title   = {galpy: A python Library for Galactic Dynamics},
+  journal = {ApJS},
+  year    = {2015},
+  volume  = {216},
+  number  = {2},
+  pages   = {29},
+  doi     = {10.1088/0067-0049/216/2/29}
+}
+
+@article{PriceWhelan2017gala,
+  author  = {Price-Whelan, Adrian M.},
+  title   = {Gala: A Python package for galactic dynamics},
+  journal = {JOSS},
+  year    = {2017},
+  volume  = {2},
+  number  = {18},
+  pages   = {388},
+  doi     = {10.21105/joss.00388}
+}`,
+    nativeEngineLabel: 'Instant Rust Symplectic Integrator',
+    externalCodeName: 'galpy + gala',
+    installCmd: 'pip install galpy gala astropy',
+    canonicalDeckFilename: 'run_galpy_gala.py',
+    supportsPopout: true,
+    deepLinkLabId: 'galpy-gala',
+    keywords: [
+      'galpy',
+      'gala',
+      'orbit',
+      'mwpotential2014',
+      'staeckel',
+      'action',
+      'angle',
+      'jacobi',
+      'tidal stream',
+      'fardal',
+      'gd-1',
+      'pal5',
+      'bar',
+    ],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -228,6 +285,9 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  galpy: 'galpy-gala',
+  gala: 'galpy-gala',
+  'galpy-toolkit': 'galpy-gala',
 };
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
@@ -441,6 +501,18 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'galpy-gala':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import gala.potential as gp`,
+        `from gala.units import galactic`,
+        `from galpy.potential import MWPotential2014`,
+        `# Target: ${target} | Scale: ${scale}`,
+        `pot = gp.MilkyWayPotential()`,
+        `ham = gp.Hamiltonian(pot)`,
+        `# Integrate orbit & Staeckel actions via galpy.actionAngle.actionAngleStaeckel`,
       ].join('\n');
 
     default:

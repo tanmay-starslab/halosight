@@ -21,6 +21,7 @@ pub mod fits_export_api;
 pub mod frb_api;
 pub mod galactic_dynamics_api;
 pub mod galaxy_props_api;
+pub mod galpy_toolkit_api;
 pub mod grb_afterglow_api;
 pub mod gw_smbh_api;
 pub mod habitability_api;
@@ -1046,6 +1047,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        // External Astronomy Toolkits: galpy / gala Galactic Potential & Action-Angle Studio
+        .route(
+            "/api/toolkits/galpy-gala/status",
+            get(galpy_toolkit_api::galpy_status_handler),
+        )
+        .route(
+            "/api/toolkits/galpy-gala/run",
+            post(galpy_toolkit_api::galpy_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))
