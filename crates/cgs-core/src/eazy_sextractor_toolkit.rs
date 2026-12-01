@@ -15,8 +15,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, VecDeque};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// Maximum duration for any single external CLI/Python engine availability probe.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Maximum number of user-supplied photometric bands accepted per EAZY request.
 const MAX_EAZY_BANDS: usize = 64;
@@ -400,10 +404,40 @@ pub struct EazySextractorResponse {
     pub exports: EazySextractorExports,
 }
 
+/// Run an allowlisted probe command with a strict wall-clock timeout, killing and reaping on expiry.
+fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 /// Probe a fixed allowlisted local CLI binary for availability (no shell, no user input).
 fn probe_cli_binary(name: &str, candidates: &[&str], arg: &str) -> EngineCapability {
     for &bin in candidates {
-        if let Ok(output) = Command::new(bin).arg(arg).output() {
+        if let Some(output) = run_command_with_timeout(bin, &[arg], PROBE_TIMEOUT) {
             if output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty() {
                 let raw = if !output.stdout.is_empty() {
                     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -444,7 +478,7 @@ fn probe_python_module(name: &str, module: &str) -> EngineCapability {
             version_hint: None,
         },
     };
-    if let Ok(output) = Command::new("python3").args(["-c", code]).output() {
+    if let Some(output) = run_command_with_timeout("python3", &["-c", code], PROBE_TIMEOUT) {
         if output.status.success() {
             let ver = String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -1634,13 +1668,19 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         }
     }
 
-    // 4. Photometry, second moments, Kron radius & FLUX_AUTO, half-light radius, ellipticity
+    // 4. Populate segmentation map for all final objects BEFORE photometry so
+    //    neighbor exclusion is symmetric across all sources regardless of iteration order.
+    for (obj_i, (pixels, _)) in final_objects.iter().enumerate() {
+        let obj_id = (obj_i + 1) as u32;
+        for &idx in pixels {
+            segmap[idx] = obj_id;
+        }
+    }
+
+    // 5. Photometry, second moments, Kron radius & FLUX_AUTO, half-light radius, ellipticity
     let mut sources = Vec::with_capacity(final_objects.len());
     for (obj_i, (pixels, deblended)) in final_objects.iter().enumerate() {
         let obj_id = obj_i + 1;
-        for &idx in pixels {
-            segmap[idx] = obj_id as u32;
-        }
 
         // Flux-weighted centroid & peak.
         let mut wsum = 0.0;
@@ -1667,6 +1707,11 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         }
 
         if wsum <= 1e-12 {
+            for &idx in pixels {
+                if segmap[idx] == obj_id as u32 {
+                    segmap[idx] = 0;
+                }
+            }
             continue;
         }
         let xc = xsum / wsum;
@@ -1872,9 +1917,29 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
 // Canonical Exporters (zphot.param, default.sex, run_sep.py, BibTeX)
 // ============================================================================
 
+/// Sanitize a preset identifier for safe single-line interpolation in config/script exports.
+/// Strips newlines, control characters, whitespace, and any non-`[A-Za-z0-9_-]` characters.
+fn sanitize_preset_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        default_eazy_preset()
+    } else {
+        cleaned
+    }
+}
+
 /// Export canonical EAZY `zphot.param` configuration file.
 pub fn export_zphot_param(req: &EazyRequest) -> String {
     let apply_prior = if req.apply_prior { "Y" } else { "N" };
+    let z_min = finite_clamp(req.z_min, 0.0, 14.5, default_z_min());
+    let z_max = finite_clamp(req.z_max, z_min + 0.5, 15.0, default_z_max());
+    let z_step = finite_clamp(req.z_step, 0.01, 0.25, default_z_step());
+    let sys_err = finite_clamp(req.sys_err, 0.0, 0.5, default_sys_err());
+    let preset = sanitize_preset_slug(&req.preset);
     format!(
         "# EAZY zphot.param generated by Cosmic Gas Studio (Brammer+08)\n\
          FILTERS_RES          FILTER.RES.latest\n\
@@ -1908,12 +1973,24 @@ pub fn export_zphot_param(req: &EazyRequest) -> String {
          H0                   67.4\n\
          OMEGA_M              0.315\n\
          OMEGA_L              0.685\n",
-        req.sys_err, req.preset, req.preset, req.z_min, req.z_max, req.z_step, apply_prior
+        sys_err, preset, preset, z_min, z_max, z_step, apply_prior
     )
 }
 
 /// Export canonical SExtractor `default.sex` configuration file.
 pub fn export_default_sex(req: &SextractorRequest) -> String {
+    let width = req.width.clamp(32, 160);
+    let height = req.height.clamp(32, 160);
+    let detect_thresh = finite_clamp(req.detect_thresh, 0.5, 25.0, default_detect_thresh());
+    let min_area = req.min_area.clamp(1, 200);
+    let back_size = req.back_size.clamp(8, width.min(height));
+    let back_filtersize = (req.back_filtersize.clamp(1, 7) | 1).min(7);
+    let deblend_nthresh = req.deblend_nthresh.clamp(1, 64);
+    let deblend_mincont = finite_clamp(req.deblend_mincont, 0.0, 1.0, default_deblend_mincont());
+    let kron_k = finite_clamp(req.kron_k, 1.0, 5.0, default_kron_k());
+    let kron_min_radius = finite_clamp(req.kron_min_radius, 1.0, 6.0, default_kron_min_radius());
+    let mag_zeropoint = finite_clamp(req.mag_zeropoint, -50.0, 50.0, default_mag_zeropoint());
+    let gain = finite_clamp(req.gain, 0.01, 1e6, default_gain());
     format!(
         "# SExtractor default.sex generated by Cosmic Gas Studio (Bertin & Arnouts 1996)\n\
          CATALOG_NAME     sources.cat\n\
@@ -1944,22 +2021,34 @@ pub fn export_default_sex(req: &SextractorRequest) -> String {
          BACKPHOTO_TYPE   LOCAL\n\
          CHECKIMAGE_TYPE  SEGMENTATION,BACKGROUND\n\
          CHECKIMAGE_NAME  segmap.fits,background.fits\n",
-        req.min_area,
-        req.detect_thresh,
-        req.detect_thresh,
-        req.deblend_nthresh,
-        req.deblend_mincont,
-        req.kron_k,
-        req.kron_min_radius,
-        req.mag_zeropoint,
-        req.gain,
-        req.back_size,
-        req.back_filtersize
+        min_area,
+        detect_thresh,
+        detect_thresh,
+        deblend_nthresh,
+        deblend_mincont,
+        kron_k,
+        kron_min_radius,
+        mag_zeropoint,
+        gain,
+        back_size,
+        back_filtersize
     )
 }
 
 /// Export canonical runnable Python `run_sep.py` script using `sep` (Barbary 2016).
 pub fn export_run_sep_py(req: &SextractorRequest) -> String {
+    let width = req.width.clamp(32, 160);
+    let height = req.height.clamp(32, 160);
+    let detect_thresh = finite_clamp(req.detect_thresh, 0.5, 25.0, default_detect_thresh());
+    let min_area = req.min_area.clamp(1, 200);
+    let back_size = req.back_size.clamp(8, width.min(height));
+    let back_filtersize = (req.back_filtersize.clamp(1, 7) | 1).min(7);
+    let deblend_nthresh = req.deblend_nthresh.clamp(1, 64);
+    let deblend_mincont = finite_clamp(req.deblend_mincont, 0.0, 1.0, default_deblend_mincont());
+    let kron_k = finite_clamp(req.kron_k, 1.0, 5.0, default_kron_k());
+    let kron_min_radius = finite_clamp(req.kron_min_radius, 1.0, 6.0, default_kron_min_radius());
+    let mag_zeropoint = finite_clamp(req.mag_zeropoint, -50.0, 50.0, default_mag_zeropoint());
+    let gain = finite_clamp(req.gain, 0.01, 1e6, default_gain());
     format!(
         "#!/usr/bin/env python3\n\
          \"\"\"SEP source extraction pipeline generated by Cosmic Gas Studio (Barbary 2016).\"\"\"\n\
@@ -2008,18 +2097,18 @@ pub fn export_run_sep_py(req: &SextractorRequest) -> String {
          \n\
          if __name__ == \"__main__\":\n\
              run_extraction()\n",
-        bw = req.back_size,
-        bh = req.back_size,
-        fw = req.back_filtersize,
-        fh = req.back_filtersize,
-        thresh = req.detect_thresh,
-        minarea = req.min_area,
-        nthresh = req.deblend_nthresh,
-        mincont = req.deblend_mincont,
-        rmin = req.kron_min_radius,
-        k = req.kron_k,
-        gain = req.gain,
-        zp = req.mag_zeropoint,
+        bw = back_size,
+        bh = back_size,
+        fw = back_filtersize,
+        fh = back_filtersize,
+        thresh = detect_thresh,
+        minarea = min_area,
+        nthresh = deblend_nthresh,
+        mincont = deblend_mincont,
+        rmin = kron_min_radius,
+        k = kron_k,
+        gain = gain,
+        zp = mag_zeropoint,
     )
 }
 
@@ -2337,5 +2426,136 @@ mod tests {
         let resp2 = run_eazy_sextractor_toolkit(&req);
         assert_eq!(resp2.eazy.band_fits.len(), MAX_EAZY_BANDS);
         assert!(resp2.eazy.z_peak.is_finite());
+    }
+
+    #[test]
+    fn test_segmap_neighbor_masking_is_symmetric() {
+        // Build a deterministic, noiseless 96x96 image with two identical circular
+        // Gaussian sources placed symmetrically at (41, 48) and (54, 48) so their
+        // 6*a Kron search regions overlap cleanly.
+        let width = 96usize;
+        let height = 96usize;
+        let mut image = vec![0.0_f64; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let r1_sq = ((x as f64) - 41.0).powi(2) + ((y as f64) - 48.0).powi(2);
+                let r2_sq = ((x as f64) - 54.0).powi(2) + ((y as f64) - 48.0).powi(2);
+                let g1 = 120.0 * (-r1_sq / (2.0 * 2.4 * 2.4)).exp();
+                let g2 = 120.0 * (-r2_sq / (2.0 * 2.4 * 2.4)).exp();
+                // Tiny deterministic symmetric checkerboard ripple so RMS > 0 everywhere
+                let ripple = if (x + y) % 2 == 0 { 0.05 } else { -0.05 };
+                image[y * width + x] = 10.0 + ripple + g1 + g2;
+            }
+        }
+        let req = SextractorRequest {
+            width,
+            height,
+            image,
+            detect_thresh: 5.0,
+            min_area: 5,
+            back_size: 32,
+            back_filtersize: 3,
+            deblend_mincont: 0.005,
+            kron_k: 2.5,
+            kron_min_radius: 3.5,
+            ..Default::default()
+        };
+        let res = run_sextractor_sep(&req);
+        assert_eq!(
+            res.sources.len(),
+            2,
+            "expected exactly 2 symmetric sources, got {}",
+            res.sources.len()
+        );
+        let s0 = &res.sources[0];
+        let s1 = &res.sources[1];
+        // Both sources must symmetrically mask each other's segmap pixels.
+        assert_ne!(s0.flags & 1, 0, "first source must flag neighbor contamination");
+        assert_ne!(s1.flags & 1, 0, "second source must flag neighbor contamination");
+        let rel_flux_diff = (s0.flux_auto - s1.flux_auto).abs() / s0.flux_auto.max(1e-9);
+        assert!(
+            rel_flux_diff < 1e-3,
+            "expected symmetric FLUX_AUTO, got {} vs {} (rel diff {})",
+            s0.flux_auto,
+            s1.flux_auto,
+            rel_flux_diff
+        );
+        assert!(
+            (s0.kron_radius - s1.kron_radius).abs() < 1e-3,
+            "expected symmetric Kron radius, got {} vs {}",
+            s0.kron_radius,
+            s1.kron_radius
+        );
+        assert!(
+            (s0.half_light_radius_px - s1.half_light_radius_px).abs() < 1e-3,
+            "expected symmetric r_50, got {} vs {}",
+            s0.half_light_radius_px,
+            s1.half_light_radius_px
+        );
+    }
+
+    #[test]
+    fn test_exporters_sanitize_nan_zero_kron_and_preset_injection() {
+        let eazy_req = EazyRequest {
+            preset: "custom\nCATALOG_FILE /etc/passwd\r\n; rm -rf".to_string(),
+            z_min: f64::NAN,
+            z_max: f64::INFINITY,
+            z_step: f64::NEG_INFINITY,
+            sys_err: f64::NAN,
+            apply_prior: false,
+            ..Default::default()
+        };
+        let zphot = export_zphot_param(&eazy_req);
+        assert!(!zphot.contains("NaN") && !zphot.contains("inf"));
+        assert!(!zphot.contains("/etc/passwd"));
+        assert_eq!(
+            zphot
+                .lines()
+                .filter(|l| l.trim_start().starts_with("CATALOG_FILE"))
+                .count(),
+            1,
+            "injected CATALOG_FILE line must not appear"
+        );
+        assert!(zphot.contains("CATALOG_FILE         photometry_customCATALOG_FILEetcpasswdrm-rf.cat"));
+
+        let sep_req = SextractorRequest {
+            width: 9999,
+            height: 4,
+            detect_thresh: f64::NAN,
+            min_area: 0,
+            back_size: 0,
+            back_filtersize: 99,
+            deblend_nthresh: 0,
+            deblend_mincont: f64::INFINITY,
+            kron_k: 0.0,
+            kron_min_radius: f64::NEG_INFINITY,
+            mag_zeropoint: f64::NAN,
+            gain: f64::NAN,
+            ..Default::default()
+        };
+        let sex = export_default_sex(&sep_req);
+        let py = export_run_sep_py(&sep_req);
+        for text in [&sex, &py] {
+            assert!(!text.contains("NaN") && !text.contains("inf"));
+        }
+        assert!(
+            !py.contains("/ 0.00"),
+            "kron_k=0.0 must be clamped to avoid division by zero in run_sep.py"
+        );
+        assert!(py.contains("/ 1.00"));
+        assert!(sex.contains("PHOT_AUTOPARAMS  1.00,3.50"));
+    }
+
+    #[test]
+    fn test_probe_command_timeout_kills_and_reaps() {
+        let start = Instant::now();
+        let out = run_command_with_timeout("sleep", &["10"], Duration::from_millis(120));
+        let elapsed = start.elapsed();
+        assert!(out.is_none(), "timed-out probe must return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe timeout should return promptly, took {:?}",
+            elapsed
+        );
     }
 }

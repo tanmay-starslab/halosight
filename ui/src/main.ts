@@ -2460,6 +2460,14 @@ function bootstrap(): void {
       case 'trident-yt-toolkit':
         openTridentYtToolkit();
         return true;
+      case 'eazy-sextractor':
+      case 'eazy':
+      case 'sextractor':
+      case 'eazy-sep':
+      case 'eazy-sextractor-toolkit':
+      case 'eazysextractor':
+        openEazySextractor();
+        return true;
       case 'neutron-star':
       case 'tov':
         openNeutronStar();

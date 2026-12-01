@@ -196,6 +196,13 @@ function fmtNum(v: number, digits = 2): string {
   return Number.isFinite(v) ? v.toFixed(digits) : '--';
 }
 
+export function parseFiniteInput(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return fallback;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 function prepCanvas(
   canvas: HTMLCanvasElement,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
@@ -528,6 +535,8 @@ export class EazySextractorToolkitModal {
   private errorMsg: string | null = null;
   private selectedSourceId: number | null = null;
   private hoveredPzIdx: number | null = null;
+  private runAbortController: AbortController | null = null;
+  private runGen = 0;
 
   private bodyEl!: HTMLDivElement;
   private tabBtns = new Map<EazySepTabId, HTMLButtonElement>();
@@ -620,11 +629,22 @@ export class EazySextractorToolkitModal {
     }
   }
 
+  private abortPendingRun(): void {
+    this.runGen += 1;
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+      this.runAbortController = null;
+    }
+    this.loading = false;
+  }
+
   close(): void {
+    this.abortPendingRun();
     this.el.classList.remove('open');
   }
 
   destroy(): void {
+    this.abortPendingRun();
     window.removeEventListener('resize', this.onWindowResize);
     window.removeEventListener('keydown', this.onKeyDown);
     if (this.resizeObserver) {
@@ -654,6 +674,12 @@ export class EazySextractorToolkitModal {
   }
 
   private async runPipeline(): Promise<void> {
+    if (this.runAbortController) {
+      this.runAbortController.abort();
+    }
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const gen = ++this.runGen;
     this.loading = true;
     this.errorMsg = null;
     this.render();
@@ -661,6 +687,7 @@ export class EazySextractorToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/eazy-sextractor/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           eazy: {
             preset: this.preset,
@@ -685,11 +712,18 @@ export class EazySextractorToolkitModal {
           },
         }),
       });
+      if (gen !== this.runGen || controller.signal.aborted) {
+        return;
+      }
       if (!resp.ok) {
         const text = await resp.text();
         throw new Error(`HTTP ${resp.status}: ${text.slice(0, 160)}`);
       }
-      this.data = (await resp.json()) as EazySextractorResponse;
+      const parsed = (await resp.json()) as EazySextractorResponse;
+      if (gen !== this.runGen || controller.signal.aborted) {
+        return;
+      }
+      this.data = parsed;
       if (
         this.selectedSourceId !== null &&
         !this.data.sextractor.sources.some((s) => s.id === this.selectedSourceId)
@@ -697,11 +731,24 @@ export class EazySextractorToolkitModal {
         this.selectedSourceId = null;
       }
     } catch (err) {
+      if (
+        gen !== this.runGen ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      this.loading = false;
-      this.render();
-      requestAnimationFrame(() => this.redrawCanvases());
+      if (gen === this.runGen) {
+        if (this.runAbortController === controller) {
+          this.runAbortController = null;
+        }
+        this.loading = false;
+        this.render();
+        requestAnimationFrame(() => this.redrawCanvases());
+      }
     }
   }
 
@@ -803,9 +850,11 @@ export class EazySextractorToolkitModal {
       void this.runPipeline();
     });
     runBtn.addEventListener('click', () => {
-      this.zMax = Number(zMaxEl.value) || 15.0;
-      this.zStep = Number(zStepEl.value) || 0.05;
-      this.sysErr = Number(sysErrEl.value) || 0.03;
+      const nextZMax = parseFiniteInput(zMaxEl.value, 15.0);
+      const nextZStep = parseFiniteInput(zStepEl.value, 0.05);
+      this.zMax = nextZMax > 0 ? nextZMax : 15.0;
+      this.zStep = nextZStep > 0 ? nextZStep : 0.05;
+      this.sysErr = parseFiniteInput(sysErrEl.value, 0.03);
       this.applyPrior = priorEl.checked;
       void this.runPipeline();
     });
@@ -958,11 +1007,15 @@ export class EazySextractorToolkitModal {
       this.drawFieldCanvas();
     });
     runBtn.addEventListener('click', () => {
-      this.detectThresh = Number(threshEl.value) || 2.5;
-      this.minArea = Number(minAreaEl.value) || 5;
-      this.backSize = Number(backSizeEl.value) || 24;
-      this.deblendMincont = Number(minContEl.value) || 0.005;
-      this.kronK = Number(kronKEl.value) || 2.5;
+      const nextThresh = parseFiniteInput(threshEl.value, 2.5);
+      const nextMinArea = parseFiniteInput(minAreaEl.value, 5);
+      const nextBackSize = parseFiniteInput(backSizeEl.value, 24);
+      const nextKronK = parseFiniteInput(kronKEl.value, 2.5);
+      this.detectThresh = nextThresh > 0 ? nextThresh : 2.5;
+      this.minArea = nextMinArea > 0 ? nextMinArea : 5;
+      this.backSize = nextBackSize > 0 ? nextBackSize : 24;
+      this.deblendMincont = parseFiniteInput(minContEl.value, 0.005);
+      this.kronK = nextKronK > 0 ? nextKronK : 2.5;
       void this.runPipeline();
     });
 
@@ -1037,7 +1090,7 @@ export class EazySextractorToolkitModal {
       : '';
 
     this.bodyEl.innerHTML = `
-      ${engineCards ? `<div class="ezs-kpis" aria-label="Dual-Engine status">${engineCards}</div>` : ''}
+      ${engineCards ? `<div class="ezs-kpi-grid" aria-label="Dual-Engine status">${engineCards}</div>` : ''}
       <div class="ezs-controls">
         ${btns}
         <button type="button" class="ezs-btn ezs-btn-sec" id="ezs-copy-btn">Copy</button>
