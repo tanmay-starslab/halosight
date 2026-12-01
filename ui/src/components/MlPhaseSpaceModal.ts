@@ -6,6 +6,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type MlAlgorithmId = 'k_means' | 'gmm' | 'dbscan';
 export type MlEmbeddingView = 'pca' | 'manifold' | 'nh_t';
 export type MlScalingMode = 'z_score' | 'robust_iqr';
@@ -264,6 +265,9 @@ function fmtSigned(v: number, digits = 0): string {
 }
 
 export class MlPhaseSpaceModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private algorithm: MlAlgorithmId = 'k_means';
@@ -318,12 +322,13 @@ export class MlPhaseSpaceModal {
 
   constructor(private opts: MlPhaseSpaceModalOptions = {}) {
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop mlps-backdrop';
     this.el.setAttribute('data-modal-id', 'ml-phase-space');
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         requestAnimationFrame(() => this.redrawAll());
       }
@@ -335,6 +340,9 @@ export class MlPhaseSpaceModal {
   }
 
   open(initialPreset?: MlDatasetPresetId): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialPreset) {
       this.preset = initialPreset;
       if (this.presetSelectEl) this.presetSelectEl.value = initialPreset;
@@ -350,6 +358,9 @@ export class MlPhaseSpaceModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -697,7 +708,7 @@ export class MlPhaseSpaceModal {
     this.resizeObserver = new ResizeObserver(() => {
       if (this.openState) this.redrawAll();
     });
-    this.resizeObserver.observe(this.scatterCanvas.parentElement!);
+    this._roTargetEl = this.scatterCanvas.parentElement!;
     this.resizeObserver.observe(this.diagCanvas.parentElement!);
   }
 
@@ -2073,5 +2084,16 @@ export class MlPhaseSpaceModal {
       align: 'center',
       baseline: 'bottom',
     });
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

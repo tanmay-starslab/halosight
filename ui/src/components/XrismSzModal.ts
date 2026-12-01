@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type XrismSzTabId = 'spectrum' | 'sz_maps' | 'hydrostatic' | 'benchmarks';
 export type XrismPresetId =
   | 'perseus'
@@ -397,6 +398,9 @@ function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
 }
 
 export class XrismSzModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: XrismSzTabId = 'spectrum';
@@ -444,7 +448,7 @@ export class XrismSzModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -456,6 +460,8 @@ export class XrismSzModal {
   }
 
   open(tab?: XrismSzTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -470,6 +476,8 @@ export class XrismSzModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -796,7 +804,7 @@ export class XrismSzModal {
         if (this.openFlag) this.redrawActiveTab();
       });
       const mainEl = this.el.querySelector('.xrism-main');
-      if (mainEl) this.resizeObserver.observe(mainEl);
+      if (mainEl) this._roTargetEl = mainEl;
     }
   }
 
@@ -2373,6 +2381,17 @@ export class XrismSzModal {
       color: th.textSec,
       align: 'left',
     });
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }
 

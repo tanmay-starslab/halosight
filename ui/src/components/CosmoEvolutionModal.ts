@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CosmoEvoTabId = 'assembly' | 'sfh' | 'accretion' | 'scanner';
 export type CosmoEvoPresetId =
   | 'fire2_m12i_mw'
@@ -327,6 +328,9 @@ const PRESET_DEFAULTS: Record<CosmoEvoPresetId, PresetDefaults> = {
 };
 
 export class CosmoEvolutionModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: CosmoEvoTabId = 'assembly';
@@ -380,7 +384,7 @@ export class CosmoEvolutionModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -392,6 +396,8 @@ export class CosmoEvolutionModal {
   }
 
   open(tab?: CosmoEvoTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -406,6 +412,8 @@ export class CosmoEvolutionModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.stopPlayback();
     this.openFlag = false;
@@ -878,7 +886,7 @@ export class CosmoEvolutionModal {
             this.redrawActiveTab();
           }
         });
-        this.resizeObserver.observe(card);
+        this._roTargetEl = card;
       }
     }
 
@@ -2653,5 +2661,16 @@ export class CosmoEvolutionModal {
         family: UI_SANS,
       });
     });
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

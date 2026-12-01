@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
   | 'cygnus_x1'
@@ -290,6 +291,8 @@ function fmtSci(v: number, digits = 2): string {
 }
 
 export class XrayBinaryModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: XrayBinaryTabId = 'feka';
@@ -341,7 +344,7 @@ export class XrayBinaryModal {
     this.render();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
@@ -353,6 +356,7 @@ export class XrayBinaryModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -366,6 +370,7 @@ export class XrayBinaryModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -2311,5 +2316,16 @@ export class XrayBinaryModal {
       weight: 600,
     });
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

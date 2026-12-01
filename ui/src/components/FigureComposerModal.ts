@@ -2,6 +2,7 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ComposerLayoutId = 'quad-2x2' | 'hero-1x2' | 'strip-3col';
 export type JournalPresetId = 'apj-double' | 'apj-single' | 'mnras-double';
 export type ComposerTheme = 'light' | 'dark';
@@ -479,6 +480,7 @@ interface PanelRect {
 }
 
 export class FigureComposerModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
 
   private readonly opts: FigureComposerOptions;
@@ -703,6 +705,7 @@ export class FigureComposerModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -731,6 +734,7 @@ export class FigureComposerModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1384,5 +1388,12 @@ export class FigureComposerModal {
     uisfx.play('select');
     this.statusEl.textContent = `Exported ${width}×${height} 300 DPI PNG`;
     this.opts.onNotify?.('Exported 300 DPI PNG figure', `${width}×${height} px`);
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.el.remove();
   }
 }

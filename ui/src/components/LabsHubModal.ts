@@ -1159,6 +1159,7 @@ export function resolveFocusTrapTarget<T>(
 }
 
 export class LabsHubModal {
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private windowEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
@@ -1195,7 +1196,7 @@ export class LabsHubModal {
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
-    store.subscribe((state, changed) => {
+    this._unsubStore = store.subscribe((state, changed) => {
       if (changed.has('uiMode')) {
         this.syncPhysicalIntuition(state.uiMode);
       }
@@ -1797,5 +1798,12 @@ export class LabsHubModal {
 
   isOpen(): boolean {
     return this.openState;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

@@ -1,7 +1,8 @@
 import { API_BASE } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { store } from '../state/store';
 import type { CosmicObject, IonSpectrum } from '../types';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1012,6 +1013,9 @@ export class BayesianAbsorberModal {
   private chainsCanvas!: HTMLCanvasElement;
   private latexPreEl!: HTMLPreElement;
   private resizeObserver: ResizeObserver | null = null;
+  private resizeStageEl: HTMLElement | null = null;
+  private unsubStore: (() => void) | null = null;
+  private focusTrap: ModalFocusTrap;
   private cornerCellRects: Array<{
     row: number;
     col: number;
@@ -1033,11 +1037,13 @@ export class BayesianAbsorberModal {
     this.el.className = 'modal-backdrop ba-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'Bayesian Photoionization and MCMC Absorber Inference Lab');
     this.renderShell();
+    this.focusTrap = new ModalFocusTrap(this.el);
     this.bindEvents();
 
-    store.subscribe((_st, changed) => {
+    this.unsubStore = store.subscribe((_st, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveCanvas();
       }
@@ -1051,6 +1057,11 @@ export class BayesianAbsorberModal {
   async open(presetId?: string): Promise<void> {
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this.resizeStageEl) {
+      this.resizeObserver.observe(this.resizeStageEl);
+    }
+    this.focusTrap.activate();
     uisfx.play('popover-open');
 
     if (this.presets.length <= 1) {
@@ -1078,6 +1089,9 @@ export class BayesianAbsorberModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.resizeObserver?.disconnect();
+    this.focusTrap.deactivate({ restoreFocus: !options?.silent });
     if (!options?.silent) {
       uisfx.play('popover-close');
     }
@@ -1430,13 +1444,13 @@ export class BayesianAbsorberModal {
     });
 
     const stage = this.el.querySelector<HTMLElement>('.ba-stage');
+    this.resizeStageEl = stage;
     if (stage && typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.openState) {
           this.redrawActiveCanvas();
         }
       });
-      this.resizeObserver.observe(stage);
     }
   }
 
@@ -1474,7 +1488,7 @@ export class BayesianAbsorberModal {
     const chips = this.presets
       .map(
         (p) =>
-          `<button type="button" class="ba-chip ${p.id === this.activePresetId ? 'active' : ''}" data-preset="${p.id}" title="${p.description}">${p.short_label}</button>`,
+          `<button type="button" class="ba-chip ${p.id === this.activePresetId ? 'active' : ''}" data-preset="${escapeHtml(p.id)}" title="${escapeHtml(p.description)}">${escapeHtml(p.short_label)}</button>`,
       )
       .join('');
     this.presetBarEl.innerHTML = `
@@ -1877,7 +1891,7 @@ export class BayesianAbsorberModal {
         const statusColor = c.satisfied ? 'var(--emerald, #34d399)' : '#f59e0b';
         return `
           <tr>
-            <td class="is-text">${c.label}</td>
+            <td class="is-text">${escapeHtml(c.label)}</td>
             <td>${flagSym}</td>
             <td class="is-text">${flagLbl}</td>
             <td>${c.pred_median.toFixed(2)} [${c.pred_p16.toFixed(2)}, ${c.pred_p84.toFixed(2)}]</td>
@@ -1900,12 +1914,12 @@ export class BayesianAbsorberModal {
         const isBest = m.model_id === ev.best_model_id;
         return `
           <tr style="${isBest ? 'font-weight:600;' : ''}">
-            <td class="is-text">${m.model_label}${isBest ? ' (Best)' : ''}</td>
+            <td class="is-text">${escapeHtml(m.model_label)}${isBest ? ' (Best)' : ''}</td>
             <td>${m.n_params}</td>
             <td>${m.ln_z.toFixed(2)} ± ${m.ln_z_err.toFixed(2)}</td>
             <td>${m.delta_ln_z >= 0 ? '+' : ''}${m.delta_ln_z.toFixed(2)}</td>
             <td>${(m.posterior_prob * 100).toFixed(1)}%</td>
-            <td class="is-text">${m.jeffreys_verdict}</td>
+            <td class="is-text">${escapeHtml(m.jeffreys_verdict)}</td>
           </tr>
         `;
       })
@@ -2937,5 +2951,15 @@ export class BayesianAbsorberModal {
     a.download = filename;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this.focusTrap.destroy();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }

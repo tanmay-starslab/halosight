@@ -21,6 +21,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export {
   isValidColormapId,
   isValidFieldId,
@@ -898,6 +899,7 @@ function ensureStyles(): void {
 }
 
 export class ProjectBundleModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: ProjectBundleTabId = 'save-restore';
@@ -939,6 +941,7 @@ export class ProjectBundleModal {
   }
 
   open(initialTab: ProjectBundleTabId = 'save-restore'): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openFlag = true;
     this.activeTab = initialTab;
     this.draftBundle = this.opts.captureCurrentBundle();
@@ -962,6 +965,7 @@ export class ProjectBundleModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -1681,6 +1685,13 @@ export class ProjectBundleModal {
         );
       }
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.el.remove();
   }
 }
 

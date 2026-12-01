@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type IgmEorTabId = 'lya_p1d' | 'thermal_tau' | 'eor_power' | 'eor_tomo';
 export type IgmSourceId = 'synthetic_igm' | 'active';
 export type P1dAxisUnit = 'velocity' | 'comoving';
@@ -803,6 +804,7 @@ function ensureIgmEorStyles(): void {
 }
 
 export class IgmEorModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: IgmEorModalOptions;
 
@@ -1507,6 +1509,7 @@ export class IgmEorModal {
   }
 
   open(tab?: IgmEorTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) {
       this.activeTab = tab;
     }
@@ -1523,6 +1526,7 @@ export class IgmEorModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -3096,6 +3100,8 @@ export class IgmEorModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.ro?.disconnect();
     this.unsubStore?.();
     this.lyaAbort?.abort();

@@ -18,6 +18,7 @@ import { safeFixed, safeScaledFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type LyaMcrtTabId = 'profile' | 'lyc' | 'halo' | 'diagnostics';
 export type LyaPresetId =
   | 'outflow_starburst'
@@ -601,6 +602,8 @@ function ensureLyaMcrtStyles(): void {
 }
 
 export class LyaMcrtModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: LyaMcrtTabId = 'profile';
@@ -622,11 +625,12 @@ export class LyaMcrtModal {
   constructor(private readonly opts: LyaMcrtModalOptions = {}) {
     ensureLyaMcrtStyles();
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop lya-backdrop';
     this.el.setAttribute('data-modal', 'lya-mcrt');
     this.renderShell();
 
-    store.subscribe((_st, changed) => {
+    this._unsubStore = store.subscribe((_st, changed) => {
       if (this.openState && changed.has('theme')) {
         requestAnimationFrame(() => this.renderActiveTab());
       }
@@ -638,6 +642,8 @@ export class LyaMcrtModal {
   }
 
   open(tab?: LyaMcrtTabId): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
@@ -647,6 +653,8 @@ export class LyaMcrtModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1698,5 +1706,14 @@ export class LyaMcrtModal {
     } catch (err) {
       this.opts.onNotify?.('Export failed', err instanceof Error ? err.message : String(err));
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

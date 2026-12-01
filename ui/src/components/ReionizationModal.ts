@@ -5,6 +5,7 @@ import { safeFixed, safeSignedFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ReionizationTabId = 'history' | 'uvlf' | 'signal21' | 'benchmarks';
 export type ReionizationPresetId =
   | 'fiducial_jwst_planck'
@@ -355,6 +356,9 @@ function formatProbeHtml(raw: string): string {
 }
 
 export class ReionizationModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: ReionizationTabId = 'history';
@@ -404,7 +408,7 @@ export class ReionizationModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -416,6 +420,8 @@ export class ReionizationModal {
   }
 
   open(tab?: ReionizationTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -430,6 +436,8 @@ export class ReionizationModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -847,7 +855,7 @@ export class ReionizationModal {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.openFlag) this.redrawActiveTab();
       });
-      this.resizeObserver.observe(card);
+      this._roTargetEl = card;
     }
   }
 
@@ -2354,5 +2362,16 @@ export class ReionizationModal {
         baseline: 'middle',
       });
     });
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

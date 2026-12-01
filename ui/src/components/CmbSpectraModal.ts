@@ -4,6 +4,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -363,6 +364,9 @@ function fmtSciShort(val: number): string {
 }
 
 export class CmbSpectraModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: CmbTabId = 'tt';
@@ -402,7 +406,7 @@ export class CmbSpectraModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -414,6 +418,8 @@ export class CmbSpectraModal {
   }
 
   open(tab?: CmbTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -428,6 +434,8 @@ export class CmbSpectraModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -843,7 +851,7 @@ export class CmbSpectraModal {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.openFlag) this.redrawActiveTab();
       });
-      this.resizeObserver.observe(card);
+      this._roTargetEl = card;
     }
 
     this.syncSliderInputsAndReadouts();
@@ -2360,5 +2368,16 @@ export class CmbSpectraModal {
       ctx.fillText(label, x + 18, yCenter + 3.5);
       x += 26 + ctx.measureText(label).width;
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

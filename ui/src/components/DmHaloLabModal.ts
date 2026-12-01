@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type DmSourcePresetId =
   | 'tng50_mw_nfw'
   | 'fire2_cored_dwarf'
@@ -208,6 +209,7 @@ function lerpColorHex(tRaw: number, isLight: boolean): string {
 }
 
 export class DmHaloLabModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: DmHaloLabModalOptions;
 
@@ -658,6 +660,7 @@ export class DmHaloLabModal {
   }
 
   public open(preset?: DmSourcePresetId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (preset) {
       this.source = preset;
       this.sourceSelectEl.value = preset;
@@ -671,6 +674,7 @@ export class DmHaloLabModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -686,6 +690,8 @@ export class DmHaloLabModal {
   }
 
   public destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.unsubStore?.();
     this.ro?.disconnect();
     this.abortCtrl?.abort();

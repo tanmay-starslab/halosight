@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type StarforgeTabId = 'map' | 'imf' | 'npdf' | 'sfe';
 export type StarforgeColormapId = 'inferno' | 'viridis' | 'cividis';
 
@@ -315,6 +316,7 @@ function downloadBlob(filename: string, content: string, mime = 'text/plain;char
 }
 
 export class StarforgeGmcModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: StarforgeGmcModalOptions;
 
@@ -688,6 +690,7 @@ export class StarforgeGmcModal {
   }
 
   open(initialPreset?: string): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialPreset) {
       this.presetId = initialPreset;
       this.presetSelectEl.value = initialPreset;
@@ -704,6 +707,7 @@ export class StarforgeGmcModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -721,6 +725,8 @@ export class StarforgeGmcModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.unsubStore?.();
     this.ro?.disconnect();
     this.el.remove();

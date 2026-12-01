@@ -34,6 +34,7 @@ import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
   ObsOverlayPicker,
   drawObsEnvelopeBand,
@@ -587,6 +588,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
 }
 
 export class ScalingExplorerModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: ScalingExplorerOptions;
 
@@ -1245,6 +1247,7 @@ export class ScalingExplorerModal {
   }
 
   open(initialMode?: ScalingExplorerMode): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openState) {
       if (initialMode && initialMode !== this.mode) {
         this.setMode(initialMode);
@@ -1283,6 +1286,7 @@ export class ScalingExplorerModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.hoveredPoint = null;
@@ -3215,5 +3219,16 @@ export class ScalingExplorerModal {
 
     this.linkedSubsetEl.hidden = true;
     this.linkedSubsetEl.innerHTML = '';
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }
