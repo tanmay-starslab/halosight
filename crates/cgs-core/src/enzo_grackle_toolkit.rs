@@ -574,8 +574,10 @@ pub fn solve_primordial_9species(
     uv_background: bool,
     primordial_chemistry: u8,
 ) -> PrimordialSpeciesFractions {
-    let t = t_k.clamp(10.0, 1.0e8);
-    let nh = nh_cm3.clamp(1.0e-8, 1.0e12);
+    let t = if t_k.is_finite() { t_k } else { 1.0e4 }.clamp(10.0, 1.0e8);
+    let nh = if nh_cm3.is_finite() { nh_cm3 } else { 1.0 }.clamp(1.0e-8, 1.0e12);
+    let z = if redshift.is_finite() { redshift } else { 0.0 }.clamp(0.0, 1000.0);
+    let j21 = if j21_lw.is_finite() { j21_lw } else { 0.0 }.clamp(0.0, 1.0e8);
     let log_t = t.log10();
 
     // Collisional ionization balance for H and He (Sutherland & Dopita / Abel+97 steep Boltzmann cliffs)
@@ -584,8 +586,8 @@ pub fn solve_primordial_9species(
     let f_he2_coll = sigmoid((log_t - 4.92) / 0.07);
 
     // Optional HM12 metagalactic UV photoionization at low density (n_H < 0.01 cm^-3)
-    let f_uv = if uv_background && redshift < 11.0 {
-        let z_att = sigmoid((9.0 - redshift) / 1.2);
+    let f_uv = if uv_background && z < 11.0 {
+        let z_att = sigmoid((9.0 - z) / 1.2);
         let n_self_shield = 1.0 / (1.0 + (nh / 0.01).powf(1.5));
         0.995 * z_att * n_self_shield
     } else {
@@ -593,7 +595,7 @@ pub fn solve_primordial_9species(
     };
 
     // Residual freeze-out electron fraction from recombination (Peebles / Galli & Palla 1998)
-    let x_e_freeze = (1.2e-4 * ((1.0 + redshift) / 21.0).powf(0.3) / (1.0 + (nh / 1.0e3).powf(0.45)))
+    let x_e_freeze = (1.2e-4 * ((1.0 + z) / 21.0).powf(0.3) / (1.0 + (nh / 1.0e3).powf(0.45)))
         .clamp(1.0e-9, 5.0e-4);
 
     let x_hii = (f_h_coll + f_uv * (1.0 - f_h_coll)).clamp(x_e_freeze, 0.999_999);
@@ -612,7 +614,7 @@ pub fn solve_primordial_9species(
         // H- branching ratio: associative detachment (1.3e-9 n_H) vs Pop II/III photodetachment (Shang+10)
         // + collisional detachment with H (Abel+97) + mutual neutralization with H+
         let r_ad = 1.3e-9 * nh;
-        let r_hm_photo = 2.0e-8 * j21_lw;
+        let r_hm_photo = 2.0e-8 * j21;
         let r_hm_cd = 5.3e-20 * t.powf(2.17) * (-8750.0 / t).exp() * nh;
         let r_hm_mn = 4.0e-6 * t.powf(-0.5) * nh * x_hii;
         let k_det_eff = (r_ad + r_hm_photo + r_hm_cd + r_hm_mn).max(1.0e-30);
@@ -632,7 +634,7 @@ pub fn solve_primordial_9species(
 
         // First estimate unshielded H2 fraction so strong LW backgrounds (J_21 >= 100)
         // cannot artificially self-shield before H2 builds up (Shang+10, Wolcott-Green+11)
-        let k_lw_unshielded = 1.38e-12 * j21_lw;
+        let k_lw_unshielded = 1.38e-12 * j21;
         let dest_unshielded = k_coll_diss * nh + k_lw_unshielded;
         let x_h2_est = if dest_unshielded * t_ff_s > 1.0e-3 {
             (total_form / dest_unshielded) * (1.0 - (-dest_unshielded * t_ff_s).exp())
@@ -650,7 +652,7 @@ pub fn solve_primordial_9species(
         let b5 = (2.0 * K_B_CGS * t / (2.0 * M_P_CGS)).sqrt() / 1.0e5;
         let f_shield = 0.965 / (1.0 + x_col / b5.max(0.5)).powf(1.1)
             + (0.035 / (1.0 + x_col).sqrt()) * (-8.5e-4 * (1.0 + x_col).sqrt()).exp();
-        let k_lw = 1.38e-12 * j21_lw * f_shield.clamp(1.0e-6, 1.0);
+        let k_lw = 1.38e-12 * j21 * f_shield.clamp(1.0e-6, 1.0);
         let total_dest = k_coll_diss * nh + k_lw;
 
         // Integrated H2 buildup over t_ff with self-consistent shielding
@@ -822,10 +824,11 @@ pub fn evaluate_grackle_rates(
 
 /// Compute Jeans mass (`M_sun`) and Jeans length (`pc`) at `(T, n_H, mu)`.
 pub fn jeans_mass_and_length(t_k: f64, nh_cm3: f64, mu: f64) -> (f64, f64) {
-    let t = t_k.clamp(2.7, 1.0e9);
-    let nh = nh_cm3.clamp(1.0e-8, 1.0e14);
+    let t = if t_k.is_finite() { t_k } else { 1.0e4 }.clamp(2.7, 1.0e9);
+    let nh = if nh_cm3.is_finite() { nh_cm3 } else { 1.0 }.clamp(1.0e-8, 1.0e14);
+    let mu_safe = if mu.is_finite() { mu } else { 1.22 }.clamp(0.1, 10.0);
     let rho = nh * M_P_CGS / X_H_PRIMORDIAL;
-    let c_s = (K_B_CGS * t / (mu * M_P_CGS)).sqrt();
+    let c_s = (K_B_CGS * t / (mu_safe * M_P_CGS)).sqrt();
     // Standard Jeans length lambda_J = c_s * sqrt(pi / (G * rho))
     let lambda_j_cm = c_s * (PI / (G_CGS * rho)).sqrt();
     // Jeans mass M_J = (pi / 6) * rho * lambda_J^3
@@ -1195,7 +1198,7 @@ def main():
 
     print(f"Run: {run_id} | z = {z:.3} | n_H = {nh_ref:.3e} cm^-3 | Z = {z_solar:.3e} Zsun")
     print(f"Median mu = {{np.median(fc['mean_molecular_weight']):.3f}}")
-    print(f"Min |t_cool| = {{np.min(np.abs(fc['cooling_time'])) / sec_per_Myr:.3e}} Myr")
+    print(f"Min |t_cool| = {{np.min(np.abs(fc['cooling_time'])) * chem.time_units / sec_per_Myr:.3e}} Myr")
 
 
 if __name__ == "__main__":
@@ -1740,6 +1743,49 @@ mod tests {
         assert_eq!(sanitize_version_string("grackle 3.2.0-dev"), Some("3.2.0-dev".to_string()));
         assert_eq!(sanitize_version_string("/usr/bin/python3"), None);
         assert_eq!(sanitize_version_string("C:\\Python\\python.exe"), None);
+    }
+
+    #[test]
+    fn solve_primordial_9species_and_jeans_handle_nan_and_negative_inputs() {
+        for (t, nh, z, j21) in [
+            (1000.0, 1.0, -2.0, 0.0),
+            (1000.0, 1.0, f64::NAN, 0.0),
+            (f64::NAN, f64::NAN, f64::NAN, f64::NAN),
+            (f64::INFINITY, f64::NEG_INFINITY, -10.0, f64::INFINITY),
+        ] {
+            let sp = solve_primordial_9species(t, nh, z, j21, true, 2);
+            assert!(sp.x_e.is_finite() && sp.x_hi.is_finite() && sp.x_hii.is_finite());
+            assert!(sp.x_h2.is_finite() && sp.mu.is_finite() && sp.gamma_eff.is_finite());
+            let h_sum = sp.x_hi + sp.x_hii + sp.x_hm + 2.0 * sp.x_h2 + 2.0 * sp.x_h2p;
+            assert!((h_sum - 1.0).abs() < 1.0e-9, "H conservation failed: {h_sum}");
+        }
+
+        for (t, nh, mu) in [
+            (1000.0, 1.0, 0.0),
+            (1000.0, 1.0, -1.5),
+            (1000.0, 1.0, f64::NAN),
+            (f64::NAN, f64::NAN, f64::INFINITY),
+        ] {
+            let (mj, lj) = jeans_mass_and_length(t, nh, mu);
+            assert!(mj.is_finite() && mj > 0.0, "Jeans mass must be finite positive: {mj}");
+            assert!(lj.is_finite() && lj > 0.0, "Jeans length must be finite positive: {lj}");
+        }
+    }
+
+    #[test]
+    fn run_grackle_py_does_not_double_divide_cooling_time() {
+        let req = EnzoGracklePreset::Pop3Minihalo.default_request();
+        let res = run_enzo_grackle_toolkit(&req).expect("Pop III preset should succeed");
+        assert!(
+            res.run_grackle_py
+                .contains("np.min(np.abs(fc['cooling_time'])) * chem.time_units / sec_per_Myr"),
+            "run_grackle.py must convert code time units to Myr via chem.time_units / sec_per_Myr"
+        );
+        assert!(
+            !res.run_grackle_py
+                .contains("np.min(np.abs(fc['cooling_time'])) / sec_per_Myr"),
+            "run_grackle.py must not double-divide cooling_time by sec_per_Myr"
+        );
     }
 
     #[test]
