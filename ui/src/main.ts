@@ -996,6 +996,7 @@ function bootstrap(): void {
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openEnzoGrackleToolkit = (_opts?: { presetId?: string }): void => {};
   let openRamsesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCambClassToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
@@ -1577,6 +1578,12 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const enzoGrackleToolkitModal = createLazyModal(
+    'enzoGrackleToolkit',
+    () => import('./components/EnzoGrackleToolkitModal'),
+    (m) => new m.EnzoGrackleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const ramsesToolkitModal = createLazyModal(
@@ -2804,6 +2811,12 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'enzo-grackle':
+      case 'enzo-grackle-toolkit':
+      case 'enzo':
+      case 'grackle':
+        openEnzoGrackleToolkit({ presetId: presetId ?? undefined });
+        return true;
       case 'ramses':
       case 'ramses-toolkit':
       case 'pymses':
@@ -4005,6 +4018,10 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openEnzoGrackleToolkit = (opts?: { presetId?: string }) => {
+    void enzoGrackleToolkitModal.open(opts);
+  };
+
   openRamsesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void ramsesToolkitModal.open(opts);
   };
@@ -5036,6 +5053,7 @@ function bootstrap(): void {
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenEnzoGrackleToolkit: () => openEnzoGrackleToolkit(),
     onOpenRamsesToolkit: () => openRamsesToolkit(),
     onOpenCambClassToolkit: () => openCambClassToolkit(),
     onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),

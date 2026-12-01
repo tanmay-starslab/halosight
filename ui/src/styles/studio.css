@@ -39679,3 +39679,348 @@ html[data-font-scale='120'] {
   max-height: 240px;
   margin-bottom: 10px;
 }
+
+/* ==========================================================================
+   Enzo / Grackle Cosmological AMR & Primordial Cooling Studio
+   ========================================================================== */
+
+.enzo-backdrop {
+  z-index: 120;
+  padding: 20px;
+}
+
+.enzo-card {
+  width: min(1160px, 96vw);
+  height: min(820px, 92vh);
+  background: var(--bg-panel, #11141c);
+  color: var(--text-primary, #f4f5f7);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  outline: none;
+}
+
+.enzo-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+}
+
+.enzo-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.enzo-title-group h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.enzo-subtitle {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted, #9aa4b5);
+}
+
+.enzo-icon {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+}
+
+.enzo-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.enzo-btn {
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.06));
+  color: inherit;
+  cursor: pointer;
+}
+
+.enzo-btn-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+.enzo-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.enzo-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 290px 1fr;
+}
+
+.enzo-controls {
+  padding: 14px 16px;
+  border-right: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.enzo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.enzo-field label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted, #a1a8b8);
+}
+
+.enzo-field select {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.18));
+  background: var(--bg-input, rgba(255, 255, 255, 0.05));
+  color: inherit;
+  font-size: 12.5px;
+}
+
+.enzo-toggle-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.enzo-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.enzo-slider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.enzo-slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 2px;
+}
+
+.enzo-slider input[type="range"] {
+  width: 100%;
+}
+
+.enzo-engine-box {
+  margin-top: auto;
+  padding: 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+}
+
+.enzo-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 12px 16px;
+  gap: 10px;
+}
+
+.enzo-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.enzo-kpi {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+}
+
+.enzo-kpi-label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted, #9aa4b5);
+}
+
+.enzo-kpi-val {
+  display: block;
+  margin-top: 2px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.enzo-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  padding-bottom: 6px;
+}
+
+.enzo-tab {
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted, #9aa4b5);
+  cursor: pointer;
+}
+
+.enzo-tab.active {
+  background: rgba(56, 189, 248, 0.15);
+  border-color: rgba(56, 189, 248, 0.35);
+  color: var(--text-primary, #f4f5f7);
+}
+
+.enzo-panel-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.enzo-canvas-wrap {
+  flex: 1;
+  min-height: 240px;
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+}
+
+.enzo-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.enzo-subpanel {
+  overflow: auto;
+}
+
+.enzo-table-head {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.enzo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.enzo-table th,
+.enzo-table td {
+  padding: 5px 7px;
+  text-align: right;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.enzo-table th:first-child,
+.enzo-table td:first-child {
+  text-align: left;
+}
+
+.enzo-amr-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  height: 100%;
+  min-height: 360px;
+}
+
+.enzo-amr-table-wrap,
+.enzo-export-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.enzo-export-bar {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.enzo-mini-btn {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.enzo-mini-btn.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.enzo-code-pre {
+  flex: 1;
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: auto;
+  white-space: pre;
+}
+
+.enzo-collapse-note {
+  font-size: 12.5px;
+  color: var(--text-muted, #a1a8b8);
+}
+
+.enzo-footer {
+  font-size: 12px;
+  color: var(--text-muted, #9aa4b5);
+  border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  padding-top: 6px;
+}
