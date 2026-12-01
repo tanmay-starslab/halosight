@@ -278,6 +278,7 @@ describe('Wave 14 Core UI XSS, accessibility, and lifecycle invariants', () => {
     assert.ok(paletteSrc.includes('role="listbox"'));
     assert.ok(paletteSrc.includes("row.setAttribute('role', 'option')"));
     assert.ok(paletteSrc.includes('aria-activedescendant'));
+    assert.ok(paletteSrc.includes('e.stopPropagation();'));
     assert.ok(paletteSrc.includes('dispose(): void'));
 
     const settingsSrc = src('components/SettingsModal.ts');

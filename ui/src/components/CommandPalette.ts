@@ -273,7 +273,9 @@ export class CommandPalette {
     const card = this.el.querySelector<HTMLElement>('.palette-card');
     card?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        if (!store.get().paletteOpen) return;
         e.preventDefault();
+        e.stopPropagation();
         uisfx.play('popover-close');
         store.patch({ paletteOpen: false });
         return;
@@ -332,9 +334,6 @@ export class CommandPalette {
           store.patch({ paletteOpen: false });
           item.run();
         }
-      } else if (e.key === 'Escape') {
-        uisfx.play('popover-close');
-        store.patch({ paletteOpen: false });
       }
     });
   }
