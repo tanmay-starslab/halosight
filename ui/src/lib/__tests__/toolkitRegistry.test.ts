@@ -86,7 +86,7 @@ describe('ExternalToolkitSpec registry', () => {
 
     const registry = getToolkitRegistry();
     for (const id of expectedIds) {
-      assert.ok(registry.some((s) => s.id === id), `Registry missing flagship "${id}"`);
+      assert.ok(registry.some((s) => s.id === id), `Registry missing toolkit "${id}"`);
     }
 
     for (const id of expectedIds) {
