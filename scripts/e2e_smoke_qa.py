@@ -69,6 +69,48 @@ def validate_base_url(url: str) -> str:
     return cleaned
 
 
+def _origin_tuple(url: str) -> Optional[Tuple[str, str, int]]:
+    """Return normalized (scheme, hostname, effective_port) for http(s) URLs, else None."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, parsed.hostname.lower(), port)
+
+
+def is_same_origin(request_url: str, base_url: str) -> bool:
+    """Return True iff request_url shares scheme, hostname, and effective port with base_url."""
+    req_origin = _origin_tuple(request_url)
+    base_origin = _origin_tuple(base_url)
+    return req_origin is not None and req_origin == base_origin
+
+
+def attach_origin_scoped_auth(context: object, base_url: str, auth_token: str) -> None:
+    """Attach Authorization: Bearer <token> only to requests matching base_url's origin."""
+    if "\r" in auth_token or "\n" in auth_token:
+        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
+    target_origin = _origin_tuple(validate_base_url(base_url))
+    if target_origin is None:
+        raise ValueError(f"Invalid server URL {base_url!r}")
+
+    def _route_handler(route: object) -> None:
+        req = getattr(route, "request")
+        req_url = str(getattr(req, "url", ""))
+        if _origin_tuple(req_url) == target_origin:
+            headers = dict(getattr(req, "headers", {}) or {})
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = f"Bearer {auth_token}"
+            getattr(route, "continue_")(headers=headers)
+        else:
+            getattr(route, "continue_")()
+
+    getattr(context, "route")("**/*", _route_handler)
+
+
 @dataclass
 class CheckResult:
     index: int
@@ -613,14 +655,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args=launch_args,
             )
 
-        context_kwargs: dict = {
-            "viewport": {"width": 1440, "height": 900},
-            "device_scale_factor": 1,
-            "reduced_motion": "reduce",
-        }
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            device_scale_factor=1,
+            reduced_motion="reduce",
+        )
         if auth_token:
-            context_kwargs["extra_http_headers"] = {"Authorization": f"Bearer {auth_token}"}
-        context = browser.new_context(**context_kwargs)
+            attach_origin_scoped_auth(context, base_url, auth_token)
         if not args.full_gpu:
             context.add_init_script(
                 """(() => {

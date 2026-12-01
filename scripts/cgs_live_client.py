@@ -716,11 +716,15 @@ class CosmicGasLiveClient:
             b = float(impact_b_kpc if impact_b_kpc is not None else 50.0)
             az = math.radians(float(azimuth_deg))
             inc = math.radians(float(inclination_deg))
-            dx = math.sin(inc) * math.cos(az)
-            dy = math.sin(inc) * math.sin(az)
+            # Match crates/cgs-server/src/ai_workspace.rs canonical sightline semantics:
+            # rotate the observer frame around the y-axis by inclination_deg (keeping
+            # direction in the x-z plane) and rotate the sky-plane impact vector by azimuth_deg.
+            dx = math.sin(inc)
+            dy = 0.0
             dz = math.cos(inc)
-            # Unit vector strictly orthogonal to (dx, dy, dz) for all (inc, az)
-            ux, uy, uz = -math.sin(az), math.cos(az), 0.0
+            ux = math.cos(az) * math.cos(inc)
+            uy = math.sin(az)
+            uz = -math.cos(az) * math.sin(inc)
             origin_vec = [
                 b * ux - 0.5 * length * dx,
                 b * uy - 0.5 * length * dy,

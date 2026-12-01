@@ -224,6 +224,26 @@ class TestCgsClientV2(unittest.TestCase):
         mid = [ray["origin_kpc"][i] + 0.5 * ray["length_kpc"] * ray["direction"][i] for i in range(3)]
         self.assertAlmostEqual(math.sqrt(sum(c * c for c in mid)), 35.0, places=5)
 
+        # Canonical server sightline angle semantics (crates/cgs-server/src/ai_workspace.rs):
+        # direction stays in x-z plane [sin(inc), 0, cos(inc)], azimuth rotates impact vector.
+        res_canon = self.client.cast_ray(
+            impact_b_kpc=50.0,
+            azimuth_deg=90.0,
+            inclination_deg=60.0,
+            length_kpc=400.0,
+        )
+        ray_canon = res_canon["echo"]["ray"]
+        self.assertAlmostEqual(ray_canon["direction"][0], math.sin(math.radians(60.0)), places=6)
+        self.assertAlmostEqual(ray_canon["direction"][1], 0.0, places=6)
+        self.assertAlmostEqual(ray_canon["direction"][2], math.cos(math.radians(60.0)), places=6)
+        mid_canon = [
+            ray_canon["origin_kpc"][i] + 0.5 * ray_canon["length_kpc"] * ray_canon["direction"][i]
+            for i in range(3)
+        ]
+        self.assertAlmostEqual(mid_canon[0], 0.0, places=5)
+        self.assertAlmostEqual(mid_canon[1], 50.0, places=5)
+        self.assertAlmostEqual(mid_canon[2], 0.0, places=5)
+
     def test_default_token_env_precedence(self) -> None:
         with mock.patch.dict(os.environ, {"CGS_AUTH_TOKEN": "auth-tok", "CGS_LIVE_TOKEN": "live-tok"}, clear=True):
             c = CgsClient(self.base_url)

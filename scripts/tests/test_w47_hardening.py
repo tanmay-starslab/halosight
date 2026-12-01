@@ -165,6 +165,38 @@ def test_e2e_smoke_qa_url_validation_auth_and_read_cap() -> None:
         with pytest.raises(AssertionError, match="exceeded"):
             mod.fetch_health("http://127.0.0.1:8790", 5.0)
 
+    # Origin-scoped auth header attaches Bearer token ONLY to same-origin requests
+    assert mod.is_same_origin("http://127.0.0.1:8790/api/health", "http://127.0.0.1:8790")
+    assert not mod.is_same_origin("https://huggingface.co/datasets/foo", "http://127.0.0.1:8790")
+    assert not mod.is_same_origin("http://127.0.0.1:9999/api/health", "http://127.0.0.1:8790")
+    assert not mod.is_same_origin("http://127.0.0.1:8790.evil.test/api/health", "http://127.0.0.1:8790")
+
+    registered = {}
+
+    class _FakeContext:
+        def route(self, pattern, handler):
+            registered["pattern"] = pattern
+            registered["handler"] = handler
+
+    mod.attach_origin_scoped_auth(_FakeContext(), "http://127.0.0.1:8790", "secret-tok")
+    assert registered["pattern"] == "**/*"
+
+    calls = []
+
+    class _FakeRoute:
+        def __init__(self, url: str, headers: dict):
+            self.request = types.SimpleNamespace(url=url, headers=headers)
+
+        def continue_(self, **kwargs):
+            calls.append((self.request.url, kwargs))
+
+    registered["handler"](_FakeRoute("http://127.0.0.1:8790/api/health", {"accept": "application/json"}))
+    registered["handler"](_FakeRoute("https://huggingface.co/resolve/main/file.bin", {"accept": "*/*"}))
+
+    assert calls[0][1]["headers"]["Authorization"] == "Bearer secret-tok"
+    assert calls[0][1]["headers"]["accept"] == "application/json"
+    assert calls[1][1] == {}
+
 
 def test_benchmark_salsa_accuracy_no_hardcoded_paths_or_pickle() -> None:
     src = (SCRIPTS_DIR / "benchmark_salsa_accuracy.py").read_text(encoding="utf-8")
