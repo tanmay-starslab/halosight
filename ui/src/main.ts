@@ -972,6 +972,7 @@ function bootstrap(): void {
   let openCmbSpectra = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
+  let openPynebToolkit = (): void => {};
   let openXrismSz = (): void => {};
   let openGwSmbh = (): void => {};
   let openTransients = (): void => {};
@@ -1283,6 +1284,12 @@ function bootstrap(): void {
     'xrismSz',
     () => import('./components/XrismSzModal'),
     (m) => new m.XrismSzModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const pynebToolkitModal = createLazyModal(
+    'pynebToolkit',
+    () => import('./components/PynebToolkitModal'),
+    (m) => new m.PynebToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const gwSmbhModal = createLazyModal(
@@ -3453,6 +3460,10 @@ function bootstrap(): void {
     void xrismSzModal.open();
   };
 
+  openPynebToolkit = () => {
+    void pynebToolkitModal.open();
+  };
+
   openGwSmbh = () => {
     void gwSmbhModal.open();
   };
@@ -4438,6 +4449,7 @@ function bootstrap(): void {
     onOpenDustPolarization: () => openDustPolarization(),
     onOpenProtoDisk: () => openProtoDisk(),
     onOpenStellarWind: () => openStellarWind(),
+    onOpenPynebToolkit: () => openPynebToolkit(),
     onOpenXrismSz: () => openXrismSz(),
     onOpenGwSmbh: () => openGwSmbh(),
     onOpenAgnSmbh: () => openAgnSmbh(),

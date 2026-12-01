@@ -1,0 +1,1283 @@
+//! PyNeb Nebular Diagnostics & Ionic Abundance Studio (Luridiana et al. 2015, A&A 573, A42).
+//!
+//! Pure-Rust 5-level statistical equilibrium solver for collisionally excited nebular emission
+//! lines (`[O III]`, `[N II]`, `[S II]`, `[O II]`, `[Ar IV]`), simultaneous $(T_e, n_e)$
+//! diagnostic intersection solver, ionic and total elemental abundances with ionization
+//! correction factors (ICFs), diagnostic contour grids, and canonical `run_pyneb.py` script +
+//! BibTeX export.
+
+use serde::{Deserialize, Serialize};
+
+/// Planck constant times speed of light in erg cm (h * c).
+const HC_ERG_CM: f64 = 1.986_445_857e-16;
+/// Boltzmann constant in cm^-1 / K (k_B / (h c)).
+const KB_CM1_PER_K: f64 = 0.695_034_800;
+/// Collisional de-excitation prefactor 8.629e-6 cm^3 s^-1 K^(1/2).
+const COLL_PREFACTOR: f64 = 8.629e-6;
+
+/// Canonical BibTeX citation for PyNeb (Luridiana et al. 2015).
+pub const PYNEB_BIBTEX: &str = r#"@ARTICLE{Luridiana2015A&A...573A..42L,
+       author = {{Luridiana}, V. and {Morisset}, C. and {Shaw}, R.~A.},
+        title = "{PyNeb: a new tool for analyzing emission lines. I. Code description and validation of results}",
+      journal = {\aap},
+     keywords = {methods: data analysis, atomic data, ISM: abundances, Astrophysics - Astrophysics of Galaxies, Astrophysics - Instrumentation and Methods for Astrophysics},
+         year = 2015,
+        month = jan,
+       volume = {573},
+          eid = {A42},
+        pages = {A42},
+          doi = {10.1051/0004-6361/201323152},
+archivePrefix = {arXiv},
+       eprint = {1410.6662},
+ primaryClass = {astro-ph.GA},
+       adsurl = {https://ui.adsabs.harvard.edu/abs/2015A&A...573A..42L},
+      adsnote = {Provided by the SAO/NASA Astrophysics Data System}
+}"#;
+
+/// Five-level atomic model for collisionally excited nebular ions.
+#[derive(Debug, Clone)]
+pub struct FiveLevelAtom {
+    pub name: &'static str,
+    pub elem: &'static str,
+    pub spec: u8,
+    /// Statistical weights g_i = 2J_i + 1 for levels i = 0..5.
+    pub g: [f64; 5],
+    /// Level energies in cm^-1 relative to ground state (level 0).
+    pub energy_cm1: [f64; 5],
+    /// Einstein spontaneous transition probabilities A[j][i] (s^-1) for upper j > lower i.
+    pub a_ji: [[f64; 5]; 5],
+    /// Effective collision strengths Omega[i][j] (symmetric, upper triangle i < j) at T = 10^4 K.
+    pub omega_10k: [[f64; 5]; 5],
+    /// Weak temperature power-law exponent alpha where Omega(T) = Omega_10k * (T / 1e4)^alpha.
+    pub omega_alpha: f64,
+}
+
+impl FiveLevelAtom {
+    /// Solve the 5-level statistical equilibrium equations for fractional level populations n_i
+    /// (normalized so sum_i n_i = 1) at electron temperature `te_k` (K) and density `ne_cm3` (cm^-3).
+    pub fn level_populations(&self, te_k: f64, ne_cm3: f64) -> [f64; 5] {
+        let te = te_k.clamp(1_000.0, 100_000.0);
+        let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
+        let sqrt_te = te.sqrt();
+        let t4_factor = (te / 1.0e4).powf(self.omega_alpha);
+
+        // Build rate matrix R[from][to] = transition rate from level `from` to level `to` (s^-1).
+        let mut rate = [[0.0_f64; 5]; 5];
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                let omega = self.omega_10k[i][j] * t4_factor;
+                let q_ji = COLL_PREFACTOR * omega / (self.g[j] * sqrt_te);
+                let delta_e_cm1 = (self.energy_cm1[j] - self.energy_cm1[i]).max(0.0);
+                let boltz = (-delta_e_cm1 / (KB_CM1_PER_K * te)).exp();
+                let q_ij = (self.g[j] / self.g[i]) * q_ji * boltz;
+
+                rate[i][j] = ne * q_ij;
+                rate[j][i] = self.a_ji[j][i] + ne * q_ji;
+            }
+        }
+
+        // Linear system M * n = b.
+        // Rows 0..4: equilibrium for levels 1..5; Row 4: normalization sum_j n_j = 1.
+        let mut mat = [[0.0_f64; 5]; 5];
+        let mut rhs = [0.0_f64; 5];
+        for row in 0..4 {
+            let lvl = row + 1;
+            let mut loss = 0.0;
+            for other in 0..5 {
+                if other != lvl {
+                    mat[row][other] = rate[other][lvl];
+                    loss += rate[lvl][other];
+                }
+            }
+            mat[row][lvl] = -loss;
+            rhs[row] = 0.0;
+        }
+        mat[4] = [1.0; 5];
+        rhs[4] = 1.0;
+
+        let sol = solve_5x5(mat, rhs);
+        // Clamp numerical dust and renormalize.
+        let mut out = [0.0_f64; 5];
+        let mut sum = 0.0;
+        for i in 0..5 {
+            out[i] = sol[i].max(0.0);
+            sum += out[i];
+        }
+        if sum > 0.0 {
+            for v in &mut out {
+                *v /= sum;
+            }
+        } else {
+            out[0] = 1.0;
+        }
+        out
+    }
+
+    /// Volume emissivity per ion per electron j_{ji}(T_e, n_e) in erg cm^3 s^-1
+    /// matching PyNeb's `Atom.getEmissivity(tem, den, lev_i, lev_j)` convention:
+    /// j = (n_j / n_e) * A_{ji} * h * nu_{ji}.
+    pub fn line_emissivity(&self, upper: usize, lower: usize, te_k: f64, ne_cm3: f64) -> f64 {
+        if upper <= lower || upper >= 5 {
+            return 0.0;
+        }
+        let pops = self.level_populations(te_k, ne_cm3);
+        let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
+        let delta_e_cm1 = (self.energy_cm1[upper] - self.energy_cm1[lower]).max(0.0);
+        let h_nu = HC_ERG_CM * delta_e_cm1;
+        (pops[upper] / ne) * self.a_ji[upper][lower] * h_nu
+    }
+}
+
+/// Gaussian elimination with partial pivoting for a 5x5 linear system.
+fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> [f64; 5] {
+    for col in 0..5 {
+        let mut pivot_row = col;
+        let mut max_abs = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            if row[col].abs() > max_abs {
+                max_abs = row[col].abs();
+                pivot_row = r;
+            }
+        }
+        if max_abs < 1.0e-30 {
+            continue;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let pivot = a[col][col];
+        for r in (col + 1)..5 {
+            let factor = a[r][col] / pivot;
+            a[r][col] = 0.0;
+            for c in (col + 1)..5 {
+                a[r][c] -= factor * a[col][c];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 5];
+    for r in (0..5).rev() {
+        let mut sum = b[r];
+        for c in (r + 1)..5 {
+            sum -= a[r][c] * x[c];
+        }
+        let diag = a[r][r];
+        x[r] = if diag.abs() > 1.0e-30 {
+            sum / diag
+        } else {
+            0.0
+        };
+    }
+    x
+}
+
+/// Standard PyNeb atomic dataset for `[O III]` (Storey et al. 2014; Froese Fischer & Tachiev 2004).
+pub fn atom_o3() -> FiveLevelAtom {
+    let mut a = [[0.0; 5]; 5];
+    // 0: 3P0, 1: 3P1, 2: 3P2, 3: 1D2, 4: 1S0
+    a[1][0] = 2.61e-5;
+    a[2][1] = 9.76e-5;
+    a[3][1] = 6.79e-3; // 4959 A
+    a[3][2] = 2.02e-2; // 5007 A
+    a[4][1] = 2.26e-1; // 2321 A
+    a[4][2] = 7.10e-4;
+    a[4][3] = 1.685; // 4363 A
+
+    let mut om = [[0.0; 5]; 5];
+    om[0][1] = 0.55;
+    om[0][2] = 0.27;
+    om[1][2] = 1.29;
+    om[0][3] = 0.254;
+    om[1][3] = 0.762;
+    om[2][3] = 1.270;
+    om[0][4] = 0.032;
+    om[1][4] = 0.096;
+    om[2][4] = 0.160;
+    om[3][4] = 0.58;
+
+    FiveLevelAtom {
+        name: "[O III]",
+        elem: "O",
+        spec: 3,
+        g: [1.0, 3.0, 5.0, 5.0, 1.0],
+        energy_cm1: [0.0, 113.178, 306.174, 20_273.27, 43_185.74],
+        a_ji: a,
+        omega_10k: om,
+        omega_alpha: 0.08,
+    }
+}
+
+/// Standard PyNeb atomic dataset for `[N II]` (Tayal 2011; Froese Fischer & Tachiev 2004).
+pub fn atom_n2() -> FiveLevelAtom {
+    let mut a = [[0.0; 5]; 5];
+    // 0: 3P0, 1: 3P1, 2: 3P2, 3: 1D2, 4: 1S0
+    a[1][0] = 2.08e-6;
+    a[2][1] = 7.46e-6;
+    a[3][1] = 9.84e-4; // 6548 A
+    a[3][2] = 2.91e-3; // 6584 A
+    a[4][1] = 3.23e-2; // 3063 A
+    a[4][2] = 1.26e-4;
+    a[4][3] = 1.17; // 5755 A
+
+    let mut om = [[0.0; 5]; 5];
+    om[0][1] = 0.41;
+    om[0][2] = 0.28;
+    om[1][2] = 1.15;
+    om[0][3] = 0.295;
+    om[1][3] = 0.885;
+    om[2][3] = 1.475;
+    om[0][4] = 0.036;
+    om[1][4] = 0.108;
+    om[2][4] = 0.180;
+    om[3][4] = 0.72;
+
+    FiveLevelAtom {
+        name: "[N II]",
+        elem: "N",
+        spec: 2,
+        g: [1.0, 3.0, 5.0, 5.0, 1.0],
+        energy_cm1: [0.0, 48.7, 130.8, 15_316.2, 32_688.8],
+        a_ji: a,
+        omega_10k: om,
+        omega_alpha: 0.05,
+    }
+}
+
+/// Standard PyNeb atomic dataset for `[S II]` (Tayal & Zatsarinny 2010; Podobedova et al. 2009).
+pub fn atom_s2() -> FiveLevelAtom {
+    let mut a = [[0.0; 5]; 5];
+    // 0: 4S3/2, 1: 2D3/2, 2: 2D5/2, 3: 2P1/2, 4: 2P3/2
+    a[1][0] = 6.84e-4; // 6731 A
+    a[2][0] = 2.02e-4; // 6716 A
+    a[2][1] = 3.35e-7;
+    a[3][0] = 7.75e-2; // 4076 A
+    a[3][1] = 1.33e-1;
+    a[3][2] = 6.82e-2;
+    a[4][0] = 1.92e-1; // 4069 A
+    a[4][1] = 1.33e-1;
+    a[4][2] = 1.57e-1;
+    a[4][3] = 1.03e-6;
+
+    let mut om = [[0.0; 5]; 5];
+    om[0][1] = 2.76;
+    om[0][2] = 4.14;
+    om[1][2] = 7.47;
+    om[0][3] = 0.80;
+    om[0][4] = 1.60;
+    om[1][3] = 1.85;
+    om[1][4] = 3.20;
+    om[2][3] = 2.30;
+    om[2][4] = 4.90;
+    om[3][4] = 2.10;
+
+    FiveLevelAtom {
+        name: "[S II]",
+        elem: "S",
+        spec: 2,
+        g: [4.0, 4.0, 6.0, 2.0, 4.0],
+        energy_cm1: [0.0, 14_852.9, 14_884.7, 24_524.8, 24_571.5],
+        a_ji: a,
+        omega_10k: om,
+        omega_alpha: -0.05,
+    }
+}
+
+/// Standard PyNeb atomic dataset for `[O II]` (Kisielius et al. 2009; Zeippen 1982).
+pub fn atom_o2() -> FiveLevelAtom {
+    let mut a = [[0.0; 5]; 5];
+    // 0: 4S3/2, 1: 2D5/2, 2: 2D3/2, 3: 2P3/2, 4: 2P1/2
+    a[1][0] = 3.06e-5; // 3729 A
+    a[2][0] = 1.59e-4; // 3726 A
+    a[2][1] = 1.20e-7;
+    a[3][0] = 5.64e-2; // 2470 A
+    a[3][1] = 1.15e-1; // 7320 A
+    a[3][2] = 6.14e-2; // 7330 A
+    a[4][0] = 2.32e-2;
+    a[4][1] = 6.15e-2;
+    a[4][2] = 1.00e-1;
+
+    let mut om = [[0.0; 5]; 5];
+    om[0][1] = 0.801;
+    om[0][2] = 0.534;
+    om[1][2] = 1.17;
+    om[0][3] = 0.273;
+    om[0][4] = 0.137;
+    om[1][3] = 0.72;
+    om[1][4] = 0.29;
+    om[2][3] = 0.41;
+    om[2][4] = 0.28;
+    om[3][4] = 0.29;
+
+    FiveLevelAtom {
+        name: "[O II]",
+        elem: "O",
+        spec: 2,
+        g: [4.0, 6.0, 4.0, 4.0, 2.0],
+        energy_cm1: [0.0, 26_810.55, 26_830.57, 40_468.01, 40_470.00],
+        a_ji: a,
+        omega_10k: om,
+        omega_alpha: 0.02,
+    }
+}
+
+/// Standard PyNeb atomic dataset for `[Ar IV]` (Ramsbottom & Bell 1997; Mendoza & Zeippen 1982).
+pub fn atom_ar4() -> FiveLevelAtom {
+    let mut a = [[0.0; 5]; 5];
+    // 0: 4S3/2, 1: 2D3/2, 2: 2D5/2, 3: 2P1/2, 4: 2P3/2
+    a[1][0] = 2.23e-2; // 4740 A
+    a[2][0] = 1.77e-3; // 4711 A
+    a[2][1] = 1.48e-5;
+    a[3][0] = 1.13;
+    a[3][1] = 1.38;
+    a[3][2] = 0.70;
+    a[4][0] = 2.55;
+    a[4][1] = 1.56;
+    a[4][2] = 2.13;
+
+    let mut om = [[0.0; 5]; 5];
+    om[0][1] = 0.56;
+    om[0][2] = 0.84;
+    om[1][2] = 3.10;
+    om[0][3] = 0.18;
+    om[0][4] = 0.36;
+    om[1][3] = 0.65;
+    om[1][4] = 1.15;
+    om[2][3] = 0.80;
+    om[2][4] = 1.75;
+    om[3][4] = 0.90;
+
+    FiveLevelAtom {
+        name: "[Ar IV]",
+        elem: "Ar",
+        spec: 4,
+        g: [4.0, 4.0, 6.0, 2.0, 4.0],
+        energy_cm1: [0.0, 21_090.4, 21_219.4, 34_855.5, 35_032.7],
+        a_ji: a,
+        omega_10k: om,
+        omega_alpha: -0.04,
+    }
+}
+
+/// Case B H-beta volume emissivity j_{Hbeta}(T_e, n_e) in erg cm^3 s^-1
+/// (Storey & Hummer 1995 / Osterbrock & Ferland 2006).
+pub fn hbeta_emissivity(te_k: f64, ne_cm3: f64) -> f64 {
+    let t4 = (te_k.clamp(1_000.0, 100_000.0)) / 1.0e4;
+    let log_ne = ne_cm3.clamp(1.0, 1.0e8).log10();
+    let ne_corr = 1.0 + 0.008 * (log_ne - 2.0);
+    1.238e-25 * t4.powf(-0.874) * ne_corr.clamp(0.92, 1.12)
+}
+
+/// Evaluate the 5 supported nebular diagnostic line ratios at `(te_k, ne_cm3)`.
+pub fn ratio_o3_4363_5007(te_k: f64, ne_cm3: f64) -> f64 {
+    let atom = atom_o3();
+    let j4363 = atom.line_emissivity(4, 3, te_k, ne_cm3);
+    let j5007 = atom.line_emissivity(3, 2, te_k, ne_cm3);
+    if j5007 > 0.0 { j4363 / j5007 } else { 0.0 }
+}
+
+pub fn ratio_n2_5755_6584(te_k: f64, ne_cm3: f64) -> f64 {
+    let atom = atom_n2();
+    let j5755 = atom.line_emissivity(4, 3, te_k, ne_cm3);
+    let j6584 = atom.line_emissivity(3, 2, te_k, ne_cm3);
+    if j6584 > 0.0 { j5755 / j6584 } else { 0.0 }
+}
+
+pub fn ratio_s2_6716_6731(te_k: f64, ne_cm3: f64) -> f64 {
+    let atom = atom_s2();
+    let j6716 = atom.line_emissivity(2, 0, te_k, ne_cm3);
+    let j6731 = atom.line_emissivity(1, 0, te_k, ne_cm3);
+    if j6731 > 0.0 { j6716 / j6731 } else { 0.0 }
+}
+
+pub fn ratio_o2_3729_3726(te_k: f64, ne_cm3: f64) -> f64 {
+    let atom = atom_o2();
+    let j3729 = atom.line_emissivity(1, 0, te_k, ne_cm3);
+    let j3726 = atom.line_emissivity(2, 0, te_k, ne_cm3);
+    if j3726 > 0.0 { j3729 / j3726 } else { 0.0 }
+}
+
+pub fn ratio_ar4_4711_4740(te_k: f64, ne_cm3: f64) -> f64 {
+    let atom = atom_ar4();
+    let j4711 = atom.line_emissivity(2, 0, te_k, ne_cm3);
+    let j4740 = atom.line_emissivity(1, 0, te_k, ne_cm3);
+    if j4740 > 0.0 { j4711 / j4740 } else { 0.0 }
+}
+
+/// Supported temperature diagnostic identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TempDiagnostic {
+    Oiii4363_5007,
+    Nii5755_6584,
+}
+
+impl TempDiagnostic {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Oiii4363_5007 => "[O III] 4363/5007",
+            Self::Nii5755_6584 => "[N II] 5755/6584",
+        }
+    }
+
+    pub fn pyneb_key(self) -> &'static str {
+        match self {
+            Self::Oiii4363_5007 => "[OIII] 4363/5007",
+            Self::Nii5755_6584 => "[NII] 5755/6584",
+        }
+    }
+
+    pub fn evaluate(self, te_k: f64, ne_cm3: f64) -> f64 {
+        match self {
+            Self::Oiii4363_5007 => ratio_o3_4363_5007(te_k, ne_cm3),
+            Self::Nii5755_6584 => ratio_n2_5755_6584(te_k, ne_cm3),
+        }
+    }
+}
+
+/// Supported density diagnostic identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DensityDiagnostic {
+    Sii6716_6731,
+    Oii3729_3726,
+    Ariv4711_4740,
+}
+
+impl DensityDiagnostic {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sii6716_6731 => "[S II] 6716/6731",
+            Self::Oii3729_3726 => "[O II] 3729/3726",
+            Self::Ariv4711_4740 => "[Ar IV] 4711/4740",
+        }
+    }
+
+    pub fn pyneb_key(self) -> &'static str {
+        match self {
+            Self::Sii6716_6731 => "[SII] 6731/6716",
+            Self::Oii3729_3726 => "[OII] 3726/3729",
+            Self::Ariv4711_4740 => "[ArIV] 4740/4711",
+        }
+    }
+
+    pub fn evaluate(self, te_k: f64, ne_cm3: f64) -> f64 {
+        match self {
+            Self::Sii6716_6731 => ratio_s2_6716_6731(te_k, ne_cm3),
+            Self::Oii3729_3726 => ratio_o2_3729_3726(te_k, ne_cm3),
+            Self::Ariv4711_4740 => ratio_ar4_4711_4740(te_k, ne_cm3),
+        }
+    }
+}
+
+/// Solve `diag.evaluate(te, ne) == target_ratio` for `te` in `[2500, 45000]` K at fixed `ne`.
+/// Since auroral/nebular temperature ratios are strictly monotonically increasing with `T_e`,
+/// bisection is unconditionally convergent.
+pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> Option<f64> {
+    if !target_ratio.is_finite() || target_ratio <= 0.0 {
+        return None;
+    }
+    let mut lo = 2_500.0_f64;
+    let mut hi = 45_000.0_f64;
+    let r_lo = diag.evaluate(lo, ne_cm3);
+    let r_hi = diag.evaluate(hi, ne_cm3);
+    if target_ratio <= r_lo {
+        return Some(lo);
+    }
+    if target_ratio >= r_hi {
+        return Some(hi);
+    }
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let r_mid = diag.evaluate(mid, ne_cm3);
+        if r_mid < target_ratio {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+/// Solve `diag.evaluate(te, ne) == target_ratio` for `log10(ne)` in `[0.5, 6.5]` at fixed `te`.
+/// Since `[S II] 6716/6731`, `[O II] 3729/3726`, and `[Ar IV] 4711/4740` are monotonically
+/// decreasing with `n_e`, bisection in `log10(n_e)` is unconditionally convergent.
+pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> Option<f64> {
+    if !target_ratio.is_finite() || target_ratio <= 0.0 {
+        return None;
+    }
+    let mut lo = 0.5_f64; // 3.16 cm^-3
+    let mut hi = 6.5_f64; // 3.16e6 cm^-3
+    let r_lo = diag.evaluate(te_k, 10.0_f64.powf(lo));
+    let r_hi = diag.evaluate(te_k, 10.0_f64.powf(hi));
+    if target_ratio >= r_lo {
+        return Some(10.0_f64.powf(lo));
+    }
+    if target_ratio <= r_hi {
+        return Some(10.0_f64.powf(hi));
+    }
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let r_mid = diag.evaluate(te_k, 10.0_f64.powf(mid));
+        if r_mid > target_ratio {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(10.0_f64.powf(0.5 * (lo + hi)))
+}
+
+/// Solve simultaneous `(T_e, n_e)` intersection for a temperature diagnostic and a density
+/// diagnostic (analogous to `pn.Diagnostics().getCrossTemDen()`).
+pub fn solve_cross_tem_den(
+    t_diag: TempDiagnostic,
+    t_ratio: f64,
+    d_diag: DensityDiagnostic,
+    d_ratio: f64,
+) -> Option<(f64, f64, usize)> {
+    let mut ne = 100.0_f64;
+    let mut te = 10_000.0_f64;
+    for iter in 1..=40 {
+        let next_te = solve_te_at_ne(t_diag, t_ratio, ne)?;
+        let next_ne = solve_ne_at_te(d_diag, d_ratio, next_te)?;
+        let rel_te = (next_te - te).abs() / next_te.max(1.0);
+        let rel_ne = (next_ne.log10() - ne.log10()).abs();
+        te = 0.75 * next_te + 0.25 * te;
+        ne = 10.0_f64.powf(0.75 * next_ne.log10() + 0.25 * ne.log10());
+        if rel_te < 1.0e-5 && rel_ne < 1.0e-5 {
+            return Some((next_te, next_ne, iter));
+        }
+    }
+    Some((te, ne, 40))
+}
+
+/// Execution engine selection for the Dual-Engine PyNeb toolkit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PynebEngineMode {
+    /// Pure-Rust 5-level statistical equilibrium solver (default, instant, zero dependencies).
+    #[default]
+    NativeRust,
+    /// Optional local Python `pyneb` bridge with automatic fallback to `NativeRust`.
+    ExternalPyneb,
+}
+
+/// Availability probe response for `GET /api/toolkits/pyneb/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PynebExternalEngineStatus {
+    pub available: bool,
+    pub python_executable: Option<String>,
+    pub pyneb_version: Option<String>,
+    pub default_engine: String,
+    pub message: String,
+}
+
+/// Sanitize a floating-point input so non-finite or out-of-range values never produce NaN/Inf.
+fn sanitize_finite(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+/// Sanitize preset identifier for safe inclusion in generated scripts.
+fn sanitize_preset_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "custom".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Request payload for `POST /api/toolkits/pyneb/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PynebToolkitRequest {
+    /// Optional preset name (`orion`, `izw18`, `ngc7027`, `m101_ngc5471`, `custom`).
+    #[serde(default = "default_preset")]
+    pub preset: String,
+    /// Execution engine preference (`native_rust` or `external_pyneb`).
+    #[serde(default)]
+    pub engine_mode: PynebEngineMode,
+    /// Primary temperature diagnostic for cross-intersection.
+    #[serde(default = "default_temp_diag")]
+    pub primary_temp_diag: TempDiagnostic,
+    /// Primary density diagnostic for cross-intersection.
+    #[serde(default = "default_density_diag")]
+    pub primary_density_diag: DensityDiagnostic,
+    /// Observed de-reddened diagnostic line ratios.
+    #[serde(default = "default_r_o3")]
+    pub ratio_o3_4363_5007: f64,
+    #[serde(default = "default_r_n2")]
+    pub ratio_n2_5755_6584: f64,
+    #[serde(default = "default_r_s2")]
+    pub ratio_s2_6716_6731: f64,
+    #[serde(default = "default_r_o2")]
+    pub ratio_o2_3729_3726: f64,
+    #[serde(default = "default_r_ar4")]
+    pub ratio_ar4_4711_4740: f64,
+    /// De-reddened line intensities normalized to H-beta = 1.0.
+    #[serde(default = "default_i_o3_5007")]
+    pub flux_o3_5007_hb: f64,
+    #[serde(default = "default_i_o2_3727")]
+    pub flux_o2_3727_hb: f64,
+    #[serde(default = "default_i_n2_6584")]
+    pub flux_n2_6584_hb: f64,
+    #[serde(default = "default_i_s2_6724")]
+    pub flux_s2_6724_hb: f64,
+    /// Optional He II 4686 / H-beta ratio for high-excitation O ICF correction (default 0.0).
+    #[serde(default)]
+    pub flux_he2_4686_hb: f64,
+    /// Grid resolution for contour curves (clamped 16..=64).
+    #[serde(default = "default_grid_points")]
+    pub grid_points: usize,
+}
+
+fn default_preset() -> String {
+    "orion".to_string()
+}
+fn default_temp_diag() -> TempDiagnostic {
+    TempDiagnostic::Oiii4363_5007
+}
+fn default_density_diag() -> DensityDiagnostic {
+    DensityDiagnostic::Sii6716_6731
+}
+fn default_r_o3() -> f64 {
+    0.0036
+}
+fn default_r_n2() -> f64 {
+    0.0115
+}
+fn default_r_s2() -> f64 {
+    0.66
+}
+fn default_r_o2() -> f64 {
+    0.62
+}
+fn default_r_ar4() -> f64 {
+    1.15
+}
+fn default_i_o3_5007() -> f64 {
+    3.42
+}
+fn default_i_o2_3727() -> f64 {
+    1.28
+}
+fn default_i_n2_6584() -> f64 {
+    0.58
+}
+fn default_i_s2_6724() -> f64 {
+    0.11
+}
+fn default_grid_points() -> usize {
+    36
+}
+
+impl Default for PynebToolkitRequest {
+    fn default() -> Self {
+        Self::preset("orion")
+    }
+}
+
+impl PynebToolkitRequest {
+    /// Construct a validated astrophysical benchmark preset.
+    pub fn preset(id: &str) -> Self {
+        match id {
+            "izw18" => Self {
+                preset: "izw18".to_string(),
+                engine_mode: PynebEngineMode::NativeRust,
+                primary_temp_diag: TempDiagnostic::Oiii4363_5007,
+                primary_density_diag: DensityDiagnostic::Sii6716_6731,
+                ratio_o3_4363_5007: 0.0285,
+                ratio_n2_5755_6584: 0.0290,
+                ratio_s2_6716_6731: 1.28,
+                ratio_o2_3729_3726: 1.32,
+                ratio_ar4_4711_4740: 1.34,
+                flux_o3_5007_hb: 2.15,
+                flux_o2_3727_hb: 0.36,
+                flux_n2_6584_hb: 0.012,
+                flux_s2_6724_hb: 0.035,
+                flux_he2_4686_hb: 0.02,
+                grid_points: 36,
+            },
+            "ngc7027" => Self {
+                preset: "ngc7027".to_string(),
+                engine_mode: PynebEngineMode::NativeRust,
+                primary_temp_diag: TempDiagnostic::Oiii4363_5007,
+                primary_density_diag: DensityDiagnostic::Ariv4711_4740,
+                ratio_o3_4363_5007: 0.0175,
+                ratio_n2_5755_6584: 0.0245,
+                ratio_s2_6716_6731: 0.50,
+                ratio_o2_3729_3726: 0.43,
+                ratio_ar4_4711_4740: 0.58,
+                flux_o3_5007_hb: 11.4,
+                flux_o2_3727_hb: 0.48,
+                flux_n2_6584_hb: 0.92,
+                flux_s2_6724_hb: 0.065,
+                flux_he2_4686_hb: 0.42,
+                grid_points: 36,
+            },
+            "m101_ngc5471" => Self {
+                preset: "m101_ngc5471".to_string(),
+                engine_mode: PynebEngineMode::NativeRust,
+                primary_temp_diag: TempDiagnostic::Oiii4363_5007,
+                primary_density_diag: DensityDiagnostic::Oii3729_3726,
+                ratio_o3_4363_5007: 0.0128,
+                ratio_n2_5755_6584: 0.0185,
+                ratio_s2_6716_6731: 1.24,
+                ratio_o2_3729_3726: 1.26,
+                ratio_ar4_4711_4740: 1.32,
+                flux_o3_5007_hb: 6.45,
+                flux_o2_3727_hb: 1.12,
+                flux_n2_6584_hb: 0.095,
+                flux_s2_6724_hb: 0.145,
+                flux_he2_4686_hb: 0.0,
+                grid_points: 36,
+            },
+            _ => Self {
+                preset: "orion".to_string(),
+                engine_mode: PynebEngineMode::NativeRust,
+                primary_temp_diag: TempDiagnostic::Oiii4363_5007,
+                primary_density_diag: DensityDiagnostic::Sii6716_6731,
+                ratio_o3_4363_5007: default_r_o3(),
+                ratio_n2_5755_6584: default_r_n2(),
+                ratio_s2_6716_6731: default_r_s2(),
+                ratio_o2_3729_3726: default_r_o2(),
+                ratio_ar4_4711_4740: default_r_ar4(),
+                flux_o3_5007_hb: default_i_o3_5007(),
+                flux_o2_3727_hb: default_i_o2_3727(),
+                flux_n2_6584_hb: default_i_n2_6584(),
+                flux_s2_6724_hb: default_i_s2_6724(),
+                flux_he2_4686_hb: 0.0,
+                grid_points: 36,
+            },
+        }
+    }
+}
+
+/// A single diagnostic locus curve in the `(log10 n_e, T_e)` plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticCurve {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub observed_ratio: f64,
+    pub log_ne: Vec<f64>,
+    pub te_k: Vec<f64>,
+}
+
+/// A pairwise `(T_e, n_e)` intersection solution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossIntersection {
+    pub temp_diag: String,
+    pub density_diag: String,
+    pub te_k: f64,
+    pub ne_cm3: f64,
+    pub log_ne: f64,
+    pub iterations: usize,
+    pub is_primary: bool,
+}
+
+/// Computed ionic abundance entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IonicAbundanceRow {
+    pub ion: String,
+    pub line_label: String,
+    pub flux_over_hb: f64,
+    pub te_used_k: f64,
+    pub ne_used_cm3: f64,
+    pub emissivity_ratio: f64,
+    pub abundance_x_over_h: f64,
+    pub log12_x_over_h: f64,
+}
+
+/// Total elemental abundance summary with ICFs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotalAbundanceSummary {
+    pub o_plus_over_h: f64,
+    pub o_2plus_over_h: f64,
+    pub n_plus_over_h: f64,
+    pub s_plus_over_h: f64,
+    pub icf_o: f64,
+    pub icf_n: f64,
+    pub icf_s: f64,
+    pub o_over_h: f64,
+    pub log12_o_h: f64,
+    pub n_over_h: f64,
+    pub log12_n_h: f64,
+    pub log_n_over_o: f64,
+    pub s_over_h: f64,
+    pub log12_s_h: f64,
+    pub z_over_z_solar: f64,
+}
+
+/// Complete response from `run_pyneb_toolkit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PynebToolkitResponse {
+    pub preset: String,
+    pub engine_used: String,
+    #[serde(default)]
+    pub external_engine_note: Option<String>,
+    pub te_primary_k: f64,
+    pub ne_primary_cm3: f64,
+    pub log_ne_primary: f64,
+    pub te_high_k: f64,
+    pub te_low_k: f64,
+    pub intersections: Vec<CrossIntersection>,
+    pub curves: Vec<DiagnosticCurve>,
+    pub ionic_abundances: Vec<IonicAbundanceRow>,
+    pub total_abundances: TotalAbundanceSummary,
+    pub run_pyneb_py: String,
+    pub bibtex: String,
+}
+
+/// Generate the canonical standalone `run_pyneb.py` script using `pn.Atom` and
+/// `pn.Diagnostics.getCrossTemDen`.
+pub fn generate_run_pyneb_script(req: &PynebToolkitRequest, te_k: f64, ne_cm3: f64) -> String {
+    let preset = sanitize_preset_label(&req.preset);
+    let r_o3 = sanitize_finite(req.ratio_o3_4363_5007, 1e-5, 1.0, default_r_o3());
+    let r_n2 = sanitize_finite(req.ratio_n2_5755_6584, 1e-5, 1.0, default_r_n2());
+    let r_s2 = sanitize_finite(req.ratio_s2_6716_6731, 0.1, 2.0, default_r_s2());
+    let r_o2 = sanitize_finite(req.ratio_o2_3729_3726, 0.1, 2.0, default_r_o2());
+    let r_ar4 = sanitize_finite(req.ratio_ar4_4711_4740, 0.05, 2.0, default_r_ar4());
+    let i_o3 = sanitize_finite(req.flux_o3_5007_hb, 1e-6, 1e4, default_i_o3_5007());
+    let i_o2 = sanitize_finite(req.flux_o2_3727_hb, 1e-6, 1e4, default_i_o2_3727());
+    let i_n2 = sanitize_finite(req.flux_n2_6584_hb, 1e-6, 1e4, default_i_n2_6584());
+    let i_s2 = sanitize_finite(req.flux_s2_6724_hb, 1e-6, 1e4, default_i_s2_6724());
+    let te_safe = sanitize_finite(te_k, 1_000.0, 100_000.0, 10_000.0);
+    let ne_safe = sanitize_finite(ne_cm3, 1.0, 1.0e8, 100.0);
+
+    let t_key = req.primary_temp_diag.pyneb_key();
+    let d_key = req.primary_density_diag.pyneb_key();
+    let t_val = match req.primary_temp_diag {
+        TempDiagnostic::Oiii4363_5007 => r_o3,
+        TempDiagnostic::Nii5755_6584 => r_n2,
+    };
+    // PyNeb's canonical density keys are 6731/6716, 3726/3729, 4740/4711 (reciprocals of our ratios).
+    let d_val_pyneb = match req.primary_density_diag {
+        DensityDiagnostic::Sii6716_6731 => 1.0 / r_s2.max(1e-6),
+        DensityDiagnostic::Oii3729_3726 => 1.0 / r_o2.max(1e-6),
+        DensityDiagnostic::Ariv4711_4740 => 1.0 / r_ar4.max(1e-6),
+    };
+
+    format!(
+        r#"#!/usr/bin/env python3
+"""Canonical PyNeb Nebular Diagnostics & Ionic Abundance Script.
+Reference: Luridiana, Morisset & Shaw (2015), A&A 573, A42.
+Generated by HaloSight PyNeb Studio (preset={preset}).
+"""
+
+import numpy as np
+import pyneb as pn
+
+# 1. Initialize 5-level atomic models
+O3 = pn.Atom("O", 3)
+N2 = pn.Atom("N", 2)
+S2 = pn.Atom("S", 2)
+O2 = pn.Atom("O", 2)
+Ar4 = pn.Atom("Ar", 4)
+
+# 2. Simultaneous (T_e, n_e) cross-diagnostic intersection
+diags = pn.Diagnostics()
+tem, den = diags.getCrossTemDen(
+    diag_tem="{t_key}",
+    diag_den="{d_key}",
+    value_tem={t_val:.6},
+    value_den={d_val_pyneb:.6},
+)
+print(f"Cross-intersection ({t_key} vs {d_key}): T_e = {{tem:.1f}} K, n_e = {{den:.1f}} cm^-3")
+print(f"HaloSight reference solver: T_e = {te_safe:.1} K, n_e = {ne_safe:.1} cm^-3")
+
+# 3. Evaluate additional diagnostic curves
+te_n2 = N2.getTemDen(int_ratio={r_n2:.6}, den=den, wave1=5755, wave2=6584)
+ne_o2 = O2.getTemDen(int_ratio={r_o2:.6}, tem=tem, wave1=3729, wave2=3726)
+ne_ar4 = Ar4.getTemDen(int_ratio={r_ar4:.6}, tem=tem, wave1=4711, wave2=4740)
+print(f"T_e([N II]) = {{te_n2:.1f}} K | n_e([O II]) = {{ne_o2:.1f}} cm^-3 | n_e([Ar IV]) = {{ne_ar4:.1f}} cm^-3")
+
+# 4. Ionic abundances relative to H+ (de-reddened fluxes normalized to Hbeta = 100)
+te_low = te_n2 if np.isfinite(te_n2) else 0.7 * tem + 3000.0
+ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.4} * 100.0, tem=tem, den=den, wave=5007)
+ab_Op = O2.getIonAbundance(int_ratio={i_o2:.4} * 100.0, tem=te_low, den=den, to_eval="L(3726)+L(3729)")
+ab_Np = N2.getIonAbundance(int_ratio={i_n2:.4} * 100.0, tem=te_low, den=den, wave=6584)
+ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.4} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
+
+# 5. Total elemental abundances with Ionization Correction Factors (ICFs)
+icf = pn.ICF()
+atom_abun = {{"O2": ab_Op, "O3": ab_O2p, "N2": ab_Np, "S2": ab_Sp}}
+o_h = ab_Op + ab_O2p
+icf_n = o_h / ab_Op if ab_Op > 0 else 1.0
+n_h = ab_Np * icf_n
+print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{12.0 + np.log10(ab_Op):.3f}}")
+print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{12.0 + np.log10(ab_O2p):.3f}}")
+print(f"N+/H+  = {{ab_Np:.3e}} | 12+log10(N+/H+)  = {{12.0 + np.log10(ab_Np):.3f}}")
+print(f"S+/H+  = {{ab_Sp:.3e}} | 12+log10(S+/H+)  = {{12.0 + np.log10(ab_Sp):.3f}}")
+print(f"Total 12 + log10(O/H) = {{12.0 + np.log10(o_h):.3f}}")
+print(f"Total log10(N/O)      = {{np.log10(n_h / o_h):.3f}}")
+"#,
+        preset = preset,
+        t_key = t_key,
+        d_key = d_key,
+        t_val = t_val,
+        d_val_pyneb = d_val_pyneb,
+        te_safe = te_safe,
+        ne_safe = ne_safe,
+        r_n2 = r_n2,
+        r_o2 = r_o2,
+        r_ar4 = r_ar4,
+        i_o3 = i_o3,
+        i_o2 = i_o2,
+        i_n2 = i_n2,
+        i_s2 = i_s2,
+    )
+}
+
+/// Run the full PyNeb Nebular Diagnostics & Ionic Abundance Studio calculation.
+pub fn run_pyneb_toolkit(req: &PynebToolkitRequest) -> PynebToolkitResponse {
+    let n_pts = req.grid_points.clamp(16, 64);
+    let preset_clean = sanitize_preset_label(&req.preset);
+
+    let r_o3 = sanitize_finite(req.ratio_o3_4363_5007, 1e-5, 1.0, default_r_o3());
+    let r_n2 = sanitize_finite(req.ratio_n2_5755_6584, 1e-5, 1.0, default_r_n2());
+    let r_s2 = sanitize_finite(req.ratio_s2_6716_6731, 0.1, 2.0, default_r_s2());
+    let r_o2 = sanitize_finite(req.ratio_o2_3729_3726, 0.1, 2.0, default_r_o2());
+    let r_ar4 = sanitize_finite(req.ratio_ar4_4711_4740, 0.05, 2.0, default_r_ar4());
+
+    let flux_o3 = sanitize_finite(req.flux_o3_5007_hb, 1e-6, 1e4, default_i_o3_5007());
+    let flux_o2 = sanitize_finite(req.flux_o2_3727_hb, 1e-6, 1e4, default_i_o2_3727());
+    let flux_n2 = sanitize_finite(req.flux_n2_6584_hb, 1e-6, 1e4, default_i_n2_6584());
+    let flux_s2 = sanitize_finite(req.flux_s2_6724_hb, 1e-6, 1e4, default_i_s2_6724());
+    let flux_he2 = sanitize_finite(req.flux_he2_4686_hb, 0.0, 1e3, 0.0);
+
+    let temp_specs: [(TempDiagnostic, f64); 2] = [
+        (TempDiagnostic::Oiii4363_5007, r_o3),
+        (TempDiagnostic::Nii5755_6584, r_n2),
+    ];
+    let den_specs: [(DensityDiagnostic, f64); 3] = [
+        (DensityDiagnostic::Sii6716_6731, r_s2),
+        (DensityDiagnostic::Oii3729_3726, r_o2),
+        (DensityDiagnostic::Ariv4711_4740, r_ar4),
+    ];
+
+    // 1. Solve all pairwise (T_e, n_e) intersections.
+    let mut intersections = Vec::with_capacity(6);
+    let mut te_primary = 10_000.0;
+    let mut ne_primary = 100.0;
+
+    for (td, tr) in temp_specs {
+        for (dd, dr) in den_specs {
+            if let Some((te, ne, iters)) = solve_cross_tem_den(td, tr, dd, dr) {
+                let is_primary = td == req.primary_temp_diag && dd == req.primary_density_diag;
+                if is_primary {
+                    te_primary = te;
+                    ne_primary = ne;
+                }
+                intersections.push(CrossIntersection {
+                    temp_diag: td.label().to_string(),
+                    density_diag: dd.label().to_string(),
+                    te_k: te,
+                    ne_cm3: ne,
+                    log_ne: ne.log10(),
+                    iterations: iters,
+                    is_primary,
+                });
+            }
+        }
+    }
+
+    // Two-zone temperatures: T_e(high) from [O III], T_e(low) from [N II] or Garnett (1992).
+    let te_high = solve_te_at_ne(TempDiagnostic::Oiii4363_5007, r_o3, ne_primary)
+        .unwrap_or(te_primary);
+    let te_low = solve_te_at_ne(TempDiagnostic::Nii5755_6584, r_n2, ne_primary)
+        .unwrap_or(0.7 * te_high + 3_000.0);
+
+    // 2. Build diagnostic locus curves across log10(n_e) in [1.0, 5.5] and T_e in [5000, 25000] K.
+    let mut curves = Vec::with_capacity(5);
+    let log_ne_min = 1.0_f64;
+    let log_ne_max = 5.5_f64;
+    let te_min = 5_000.0_f64;
+    let te_max = 25_000.0_f64;
+
+    for (td, tr) in temp_specs {
+        let mut lne_vec = Vec::with_capacity(n_pts);
+        let mut te_vec = Vec::with_capacity(n_pts);
+        for k in 0..n_pts {
+            let frac = k as f64 / (n_pts - 1) as f64;
+            let lne = log_ne_min + frac * (log_ne_max - log_ne_min);
+            if let Some(te) = solve_te_at_ne(td, tr, 10.0_f64.powf(lne)) {
+                lne_vec.push(lne);
+                te_vec.push(te);
+            }
+        }
+        curves.push(DiagnosticCurve {
+            id: match td {
+                TempDiagnostic::Oiii4363_5007 => "o3_4363_5007".to_string(),
+                TempDiagnostic::Nii5755_6584 => "n2_5755_6584".to_string(),
+            },
+            label: td.label().to_string(),
+            kind: "temperature".to_string(),
+            observed_ratio: tr,
+            log_ne: lne_vec,
+            te_k: te_vec,
+        });
+    }
+
+    for (dd, dr) in den_specs {
+        let mut lne_vec = Vec::with_capacity(n_pts);
+        let mut te_vec = Vec::with_capacity(n_pts);
+        for k in 0..n_pts {
+            let frac = k as f64 / (n_pts - 1) as f64;
+            let te = te_min + frac * (te_max - te_min);
+            if let Some(ne) = solve_ne_at_te(dd, dr, te) {
+                lne_vec.push(ne.log10());
+                te_vec.push(te);
+            }
+        }
+        curves.push(DiagnosticCurve {
+            id: match dd {
+                DensityDiagnostic::Sii6716_6731 => "s2_6716_6731".to_string(),
+                DensityDiagnostic::Oii3729_3726 => "o2_3729_3726".to_string(),
+                DensityDiagnostic::Ariv4711_4740 => "ar4_4711_4740".to_string(),
+            },
+            label: dd.label().to_string(),
+            kind: "density".to_string(),
+            observed_ratio: dr,
+            log_ne: lne_vec,
+            te_k: te_vec,
+        });
+    }
+
+    // 3. Ionic abundances: X^{i+}/H+ = (I_line / I_Hb) * (j_Hb / j_line).
+    let o2_atom = atom_o2();
+    let o3_atom = atom_o3();
+    let n2_atom = atom_n2();
+    let s2_atom = atom_s2();
+
+    let j_hb_low = hbeta_emissivity(te_low, ne_primary);
+    let j_hb_high = hbeta_emissivity(te_high, ne_primary);
+
+    let j_o2_3727 =
+        o2_atom.line_emissivity(1, 0, te_low, ne_primary) + o2_atom.line_emissivity(2, 0, te_low, ne_primary);
+    let j_o3_5007 = o3_atom.line_emissivity(3, 2, te_high, ne_primary);
+    let j_n2_6584 = n2_atom.line_emissivity(3, 2, te_low, ne_primary);
+    let j_s2_6724 =
+        s2_atom.line_emissivity(2, 0, te_low, ne_primary) + s2_atom.line_emissivity(1, 0, te_low, ne_primary);
+
+    let o_plus = (flux_o2 * j_hb_low / j_o2_3727.max(1e-40)).max(1e-12);
+    let o_2plus = (flux_o3 * j_hb_high / j_o3_5007.max(1e-40)).max(1e-12);
+    let n_plus = (flux_n2 * j_hb_low / j_n2_6584.max(1e-40)).max(1e-12);
+    let s_plus = (flux_s2 * j_hb_low / j_s2_6724.max(1e-40)).max(1e-12);
+
+    let ionic_abundances = vec![
+        IonicAbundanceRow {
+            ion: "O+".to_string(),
+            line_label: "[O II] 3726+3729".to_string(),
+            flux_over_hb: flux_o2,
+            te_used_k: te_low,
+            ne_used_cm3: ne_primary,
+            emissivity_ratio: j_o2_3727 / j_hb_low,
+            abundance_x_over_h: o_plus,
+            log12_x_over_h: 12.0 + o_plus.log10(),
+        },
+        IonicAbundanceRow {
+            ion: "O2+".to_string(),
+            line_label: "[O III] 5007".to_string(),
+            flux_over_hb: flux_o3,
+            te_used_k: te_high,
+            ne_used_cm3: ne_primary,
+            emissivity_ratio: j_o3_5007 / j_hb_high,
+            abundance_x_over_h: o_2plus,
+            log12_x_over_h: 12.0 + o_2plus.log10(),
+        },
+        IonicAbundanceRow {
+            ion: "N+".to_string(),
+            line_label: "[N II] 6584".to_string(),
+            flux_over_hb: flux_n2,
+            te_used_k: te_low,
+            ne_used_cm3: ne_primary,
+            emissivity_ratio: j_n2_6584 / j_hb_low,
+            abundance_x_over_h: n_plus,
+            log12_x_over_h: 12.0 + n_plus.log10(),
+        },
+        IonicAbundanceRow {
+            ion: "S+".to_string(),
+            line_label: "[S II] 6716+6731".to_string(),
+            flux_over_hb: flux_s2,
+            te_used_k: te_low,
+            ne_used_cm3: ne_primary,
+            emissivity_ratio: j_s2_6724 / j_hb_low,
+            abundance_x_over_h: s_plus,
+            log12_x_over_h: 12.0 + s_plus.log10(),
+        },
+    ];
+
+    // 4. Ionization Correction Factors (Delgado-Inglada et al. 2014 / Peimbert & Costero 1969).
+    let he2_corr = flux_he2;
+    // Approximate He++/He+ ~ 0.08 * I(4686)/I(Hb); ICF(O) = (1 + He++/He+)^(2/3)
+    let icf_o = (1.0 + 0.08 * he2_corr).powf(2.0 / 3.0);
+    let o_over_h = (o_plus + o_2plus) * icf_o;
+    let log12_o_h = 12.0 + o_over_h.log10();
+
+    // Peimbert & Costero (1969) ICF(N) = O / O+
+    let icf_n = (o_over_h / o_plus).clamp(1.0, 50.0);
+    let n_over_h = n_plus * icf_n;
+    let log12_n_h = 12.0 + n_over_h.log10();
+    let log_n_over_o = (n_over_h / o_over_h).log10();
+
+    // Stasinska (1978) / Delgado-Inglada et al. (2014) ICF(S) from O+/O
+    let o_frac_low = (o_plus / o_over_h).clamp(0.01, 0.99);
+    let icf_s = (1.0 - (1.0 - o_frac_low).powi(3)).powf(-1.0 / 3.0).clamp(1.0, 20.0);
+    let s_over_h = s_plus * icf_s;
+    let log12_s_h = 12.0 + s_over_h.log10();
+
+    // Asplund et al. (2009) solar 12 + log10(O/H) = 8.69
+    let z_over_z_solar = 10.0_f64.powf(log12_o_h - 8.69);
+
+    let total_abundances = TotalAbundanceSummary {
+        o_plus_over_h: o_plus,
+        o_2plus_over_h: o_2plus,
+        n_plus_over_h: n_plus,
+        s_plus_over_h: s_plus,
+        icf_o,
+        icf_n,
+        icf_s,
+        o_over_h,
+        log12_o_h,
+        n_over_h,
+        log12_n_h,
+        log_n_over_o,
+        s_over_h,
+        log12_s_h,
+        z_over_z_solar,
+    };
+
+    let run_pyneb_py = generate_run_pyneb_script(req, te_primary, ne_primary);
+
+    PynebToolkitResponse {
+        preset: preset_clean,
+        engine_used: "native_rust".to_string(),
+        external_engine_note: None,
+        te_primary_k: te_primary,
+        ne_primary_cm3: ne_primary,
+        log_ne_primary: ne_primary.log10(),
+        te_high_k: te_high,
+        te_low_k: te_low,
+        intersections,
+        curves,
+        ionic_abundances,
+        total_abundances,
+        run_pyneb_py,
+        bibtex: PYNEB_BIBTEX.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_level_populations_sum_to_unity_and_stay_positive() {
+        for atom in [atom_o3(), atom_n2(), atom_s2(), atom_o2(), atom_ar4()] {
+            let pops = atom.level_populations(10_000.0, 1_000.0);
+            let sum: f64 = pops.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-10, "{} sum = {}", atom.name, sum);
+            assert!(pops.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        }
+    }
+
+    #[test]
+    fn density_diagnostics_match_physical_limits() {
+        let r_s2_low = ratio_s2_6716_6731(10_000.0, 1.0);
+        let r_s2_high = ratio_s2_6716_6731(10_000.0, 1.0e6);
+        assert!(r_s2_low > 1.35 && r_s2_low < 1.55, "S II low={r_s2_low}");
+        assert!(r_s2_high > 0.38 && r_s2_high < 0.50, "S II high={r_s2_high}");
+
+        let r_o2_low = ratio_o2_3729_3726(10_000.0, 1.0);
+        let r_o2_high = ratio_o2_3729_3726(10_000.0, 1.0e6);
+        assert!(r_o2_low > 1.40 && r_o2_low < 1.60, "O II low={r_o2_low}");
+        assert!(r_o2_high > 0.25 && r_o2_high < 0.42, "O II high={r_o2_high}");
+
+        let r_ar4_low = ratio_ar4_4711_4740(10_000.0, 1.0);
+        let r_ar4_high = ratio_ar4_4711_4740(10_000.0, 1.0e7);
+        assert!(r_ar4_low > 1.25 && r_ar4_low < 1.55, "Ar IV low={r_ar4_low}");
+        assert!(r_ar4_high > 0.08 && r_ar4_high < 0.22, "Ar IV high={r_ar4_high}");
+    }
+
+    #[test]
+    fn cross_tem_den_recovers_ground_truth_te_ne() {
+        let true_te = 12_500.0;
+        let true_ne = 850.0;
+        let r_o3 = ratio_o3_4363_5007(true_te, true_ne);
+        let r_s2 = ratio_s2_6716_6731(true_te, true_ne);
+
+        let (rec_te, rec_ne, _iters) = solve_cross_tem_den(
+            TempDiagnostic::Oiii4363_5007,
+            r_o3,
+            DensityDiagnostic::Sii6716_6731,
+            r_s2,
+        )
+        .expect("cross intersection should converge");
+
+        assert!(
+            (rec_te - true_te).abs() < 5.0,
+            "recovered Te={rec_te}, expected {true_te}"
+        );
+        assert!(
+            (rec_ne - true_ne).abs() / true_ne < 0.01,
+            "recovered ne={rec_ne}, expected {true_ne}"
+        );
+    }
+
+    #[test]
+    fn toolkit_presets_produce_physical_metallicities_and_pyneb_script() {
+        let orion = run_pyneb_toolkit(&PynebToolkitRequest::preset("orion"));
+        let izw18 = run_pyneb_toolkit(&PynebToolkitRequest::preset("izw18"));
+
+        assert!(orion.te_primary_k > 7_000.0 && orion.te_primary_k < 11_000.0);
+        assert!(izw18.te_primary_k > 15_000.0 && izw18.te_primary_k < 25_000.0);
+        assert!(
+            orion.total_abundances.log12_o_h > izw18.total_abundances.log12_o_h + 0.5,
+            "Orion ({}) should be more metal-rich than I Zw 18 ({})",
+            orion.total_abundances.log12_o_h,
+            izw18.total_abundances.log12_o_h
+        );
+        assert_eq!(orion.curves.len(), 5);
+        assert_eq!(orion.intersections.len(), 6);
+        assert_eq!(orion.ionic_abundances.len(), 4);
+        assert!(orion.run_pyneb_py.contains("pn.Atom"));
+        assert!(orion.run_pyneb_py.contains("getCrossTemDen"));
+        assert!(orion.bibtex.contains("Luridiana2015A&A...573A..42L"));
+        assert_eq!(orion.engine_used, "native_rust");
+    }
+
+    #[test]
+    fn non_finite_and_extreme_inputs_produce_finite_bounded_outputs() {
+        let mut bad = PynebToolkitRequest::preset("orion");
+        bad.preset = "bad\"; import os #".to_string();
+        bad.ratio_o3_4363_5007 = f64::NAN;
+        bad.ratio_n2_5755_6584 = f64::INFINITY;
+        bad.ratio_s2_6716_6731 = -5.0;
+        bad.flux_o3_5007_hb = f64::INFINITY;
+        bad.flux_o2_3727_hb = f64::NEG_INFINITY;
+        bad.flux_n2_6584_hb = f64::NAN;
+        bad.flux_s2_6724_hb = 0.0;
+        bad.flux_he2_4686_hb = f64::INFINITY;
+        bad.grid_points = 9999;
+
+        let res = run_pyneb_toolkit(&bad);
+        assert!(res.te_primary_k.is_finite());
+        assert!(res.ne_primary_cm3.is_finite());
+        assert!(res.log_ne_primary.is_finite());
+        assert!(res.total_abundances.log12_o_h.is_finite());
+        assert!(res.total_abundances.log_n_over_o.is_finite());
+        assert!(res.total_abundances.z_over_z_solar.is_finite());
+        assert!(res.curves.iter().all(|c| c.log_ne.len() <= 64));
+        assert!(!res.preset.contains('"'));
+        assert!(!res.preset.contains(';'));
+    }
+}

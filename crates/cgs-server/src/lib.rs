@@ -46,6 +46,7 @@ pub mod pdr_astrochem_api;
 pub mod perf_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1026,6 +1027,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
+        )
+        // PyNeb Nebular Diagnostics & Ionic Abundance Studio (Dual-Engine)
+        .route(
+            "/api/toolkits/pyneb/status",
+            get(pyneb_toolkit_api::pyneb_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/pyneb/run",
+            post(pyneb_toolkit_api::pyneb_toolkit_run_handler),
         )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))

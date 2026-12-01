@@ -6199,3 +6199,82 @@ use std::io::Read;
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn test_pyneb_toolkit_run_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let payload = cgs_core::pyneb_toolkit::PynebToolkitRequest::preset("orion");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&body).unwrap();
+        assert!(parsed.te_primary_k > 7_000.0 && parsed.te_primary_k < 11_000.0);
+        assert!(parsed.ne_primary_cm3 > 200.0);
+        assert_eq!(parsed.curves.len(), 5);
+        assert_eq!(parsed.intersections.len(), 6);
+        assert_eq!(parsed.ionic_abundances.len(), 4);
+        assert!(parsed.total_abundances.log12_o_h > 7.5 && parsed.total_abundances.log12_o_h < 9.5);
+        assert!(parsed.run_pyneb_py.contains("pn.Diagnostics()"));
+        assert!(parsed.bibtex.contains("Luridiana2015A&A...573A..42L"));
+        assert_eq!(parsed.engine_used, "native_rust");
+    }
+
+    #[tokio::test]
+    async fn test_pyneb_toolkit_status_and_external_fallback_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/pyneb/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status: cgs_core::pyneb_toolkit::PynebExternalEngineStatus =
+            serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status.default_engine, "native_rust");
+        assert!(!status.message.is_empty());
+
+        let mut payload = cgs_core::pyneb_toolkit::PynebToolkitRequest::preset("izw18");
+        payload.engine_mode = cgs_core::pyneb_toolkit::PynebEngineMode::ExternalPyneb;
+        let run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_body = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&run_body).unwrap();
+        assert!(parsed.te_primary_k.is_finite());
+        assert!(parsed.ne_primary_cm3.is_finite());
+        assert!(parsed.engine_used == "native_rust" || parsed.engine_used == "external_pyneb");
+        assert!(parsed.external_engine_note.is_some());
+    }

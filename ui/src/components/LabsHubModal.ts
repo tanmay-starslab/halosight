@@ -65,6 +65,7 @@ export type LabHubActionKey =
   | 'onOpenDustPolarization'
   | 'onOpenProtoDisk'
   | 'onOpenStellarWind'
+  | 'onOpenPynebToolkit'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
@@ -403,6 +404,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'shockwave',
     keywords: ['stellar wind', 'bubble', 'weaver', 'feedback', 'shock'],
+  },
+  {
+    id: 'pyneb-toolkit',
+    actionKey: 'onOpenPynebToolkit',
+    title: 'PyNeb Nebular Diagnostics',
+    description: 'Solve 5-level nebular diagnostics, ionic abundances, and ICFs.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'oii', 'ariv', 'abundance', 'icf'],
   },
 
   // 3. High-Energy & Clusters (12)
