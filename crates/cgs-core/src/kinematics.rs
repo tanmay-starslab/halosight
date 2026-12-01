@@ -24,9 +24,10 @@ use std::f64::consts::PI;
 /// Exact speed of light in vacuum [km/s].
 pub const C_KMS: f64 = 299_792.458;
 
-/// Savage & Sembach (1991) apparent optical depth conversion constant:
-/// $m_e c / (\pi e^2) \times 10^{13} = 3.76846 \times 10^{14}\;\mathrm{cm}^{-2}\,(\mathrm{km\,s^{-1}}\,\text{\AA})^{-1}$.
-pub const AOD_CONST: f64 = 3.76846e14;
+/// Savage & Sembach (1991) apparent optical depth conversion constant (CODATA 2018 exact):
+/// $m_e c / (\pi e^2) \times 10^{13} = 3.767885 \times 10^{14}\;\mathrm{cm}^{-2}\,(\mathrm{km\,s^{-1}}\,\text{\AA})^{-1}$,
+/// exact reciprocal of $10^{13}\,\pi e^2 / (m_e c) = 2.654009 \times 10^{-15}$ used in `voigt.rs`.
+pub const AOD_CONST: f64 = 3.767_885e14;
 
 /// Default minimum $\log_{10}(N / \mathrm{cm}^{-2})$ for Curve-of-Growth grids.
 pub const COG_LOG_N_MIN: f64 = 11.5;
@@ -2348,11 +2349,13 @@ pub fn compute_azimuthal_profile(
 // Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition
 // ============================================================================
 
-/// Physical thermal broadening constant $2 k_B / m_p$ in $\mathrm{km^2\,s^{-2}\,K^{-1}}$.
+/// Physical thermal broadening constant $2 k_B / u$ in $\mathrm{km^2\,s^{-2}\,K^{-1}}$
+/// (CODATA 2018: $k_B = 1.380649 \times 10^{-16}\,\mathrm{erg\,K^{-1}}$,
+/// unified atomic mass unit $u = 1.66053906660 \times 10^{-24}\,\mathrm{g}$, matching `voigt::AMU_G`).
 ///
 /// For an ion of atomic mass $m$ [amu], the pure thermal Doppler parameter is
-/// $b_{\mathrm{th}} = \sqrt{(2 k_B / m_p) \, T / m}$.
-pub const TWO_KB_OVER_MP_KMS2_PER_K: f64 = 0.01650378;
+/// $b_{\mathrm{th}} = \sqrt{(2 k_B / u) \, T / m}$.
+pub const TWO_KB_OVER_MP_KMS2_PER_K: f64 = 0.016_628_925;
 
 /// Look up standard atomic mass [amu] for all 16 studio ions (and common UV/EUV/X-ray
 /// transitions), accepting canonical names, labels, or IDs (e.g. `"HI"`, `"HI 1216"`,
@@ -4236,5 +4239,23 @@ mod tests {
         assert!(kin_lo_cont.ew_err_ma > kin_hi_cont.ew_err_ma);
         assert!(kin_lo_cont.log_n_aod_err_cont > kin_hi_cont.log_n_aod_err_cont);
         assert!(kin_lo_cont.log_n_aod_err > kin_hi_cont.log_n_aod_err);
+    }
+
+    #[test]
+    fn codata_aod_and_thermal_broadening_constants_match_voigt() {
+        // AOD_CONST = m_e c / (pi e^2) * 1e13 must be exact reciprocal of pi e^2 / (m_e c) * 1e-13
+        let pi_e2_over_mec_times_1e_13 = SQRT_PI_E2_OVER_MEC * PI.sqrt() * 1.0e-13;
+        let expected_aod_const = 1.0 / pi_e2_over_mec_times_1e_13;
+        assert!(
+            (AOD_CONST - expected_aod_const).abs() / expected_aod_const < 1e-5,
+            "AOD_CONST={AOD_CONST} must match CODATA exact 1/(pi e^2/m_e c * 1e-13)={expected_aod_const}"
+        );
+
+        // TWO_KB_OVER_MP_KMS2_PER_K = 2 k_B / u * 1e-10 matching voigt::AMU_G (unified atomic mass unit)
+        let expected_2kb_over_u = (2.0 * crate::outflows::K_BOLTZ_CGS / crate::voigt::AMU_G) * 1.0e-10;
+        assert!(
+            (TWO_KB_OVER_MP_KMS2_PER_K - expected_2kb_over_u).abs() / expected_2kb_over_u < 1e-6,
+            "TWO_KB_OVER_MP_KMS2_PER_K={TWO_KB_OVER_MP_KMS2_PER_K} must match 2*k_B/u={expected_2kb_over_u}"
+        );
     }
 }

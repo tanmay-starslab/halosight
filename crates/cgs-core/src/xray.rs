@@ -28,6 +28,8 @@ pub const K_B_KEV_K: f64 = 8.617_333_262e-8;
 pub const K_B_ERG_K: f64 = 1.380_649e-16;
 /// Proton rest energy [keV].
 pub const M_P_KEV: f64 = 938_272.088_16;
+/// Unified atomic mass unit rest energy [keV] (CODATA 2018, matching `xrism_sz::XRISM_AMU_KEV`).
+pub const AMU_KEV: f64 = 931_494.102_42;
 /// Conversion from Gaussian FWHM to standard deviation: `1 / (2 * sqrt(2 * ln 2))`.
 pub const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
 /// Parsec/kpc & mass constants matching `raycast.rs`.
@@ -569,7 +571,7 @@ pub fn synthesize_xray_microcalorimeter(
     let e0_rest = complex.rest_energy_kev();
     let e0_obs = e0_rest * inv_1pz;
     let sigma_lsf = instrument.sigma_kev();
-    let ion_mass_kev = complex.ion_mass_amu() * M_P_KEV;
+    let ion_mass_kev = complex.ion_mass_amu() * AMU_KEV;
     let n_bins = cfg.num_bins.clamp(64, 2048);
 
     // Build adaptive energy grid covering all multiplet components + Doppler/LSF wings
@@ -1028,7 +1030,7 @@ fn recover_microcalorimeter_kinematics(
     }
 
     // Step 3: Exact Gaussian deconvolution of thermal + instrumental LSF width
-    let ion_mass_kev = complex.ion_mass_amu() * M_P_KEV;
+    let ion_mass_kev = complex.ion_mass_amu() * AMU_KEV;
     let sigma_th_mw = e0_obs * (t_emit_kev.max(0.0) / ion_mass_kev).sqrt();
     let sigma_turb_e2 = (sigma_obs * sigma_obs - sigma_th_mw * sigma_th_mw - sigma_lsf2).max(0.0);
     let sigma_turb_kms = C_KMS * sigma_turb_e2.sqrt() / e0_obs;
@@ -1299,5 +1301,16 @@ mod tests {
             max_rel <= 1e-12,
             "bremsstrahlung continuum recurrence parity exceeded 1e-12: max_rel={max_rel:.3e}"
         );
+    }
+
+    #[test]
+    fn amu_kev_matches_xrism_sz_unified_atomic_mass_unit() {
+        assert!(
+            (AMU_KEV - crate::xrism_sz::XRISM_AMU_KEV).abs() < 1e-6,
+            "xray::AMU_KEV={AMU_KEV} must match xrism_sz::XRISM_AMU_KEV={}",
+            crate::xrism_sz::XRISM_AMU_KEV
+        );
+        // Verify Fe XXV thermal broadening uses AMU_KEV rather than M_P_KEV
+        assert!((XrayLineComplex::FeXXV.ion_mass_amu() * AMU_KEV - crate::xrism_sz::XRISM_FE_MASS_KEV).abs() < 1e-3);
     }
 }

@@ -351,7 +351,8 @@ pub const SALSA_IONS: &[SalsaIonSpec] = &[
     SalsaIonSpec { key: "CI", label: "C I", primary_line: "CI_1656", primary_lambda_a: 1656.9283, cgs_ion: None, band: "UV" },
     SalsaIonSpec { key: "CII", label: "C II", primary_line: "CII_1334", primary_lambda_a: 1334.532, cgs_ion: Some(IonId::CII), band: "UV" },
     SalsaIonSpec { key: "CIII", label: "C III", primary_line: "CIII_977", primary_lambda_a: 977.0201, cgs_ion: Some(IonId::CIII), band: "UV" },
-    SalsaIonSpec { key: "CIV", label: "C IV", primary_line: "CIV_1548", primary_lambda_a: 1548.195, cgs_ion: Some(IonId::CIV), band: "UV" },
+    // Rest wavelength aligned to Morton (2003) (1548.2040 A vs older SALSA/Morton 1991 1548.1950 A, 1.74 km/s offset).
+    SalsaIonSpec { key: "CIV", label: "C IV", primary_line: "CIV_1548", primary_lambda_a: 1548.2040, cgs_ion: Some(IonId::CIV), band: "UV" },
     SalsaIonSpec { key: "CaII", label: "Ca II", primary_line: "CaII_3934", primary_lambda_a: 3934.777, cgs_ion: None, band: "Optical" },
     SalsaIonSpec { key: "FeI", label: "Fe I", primary_line: "FeI_2484", primary_lambda_a: 2484.0209, cgs_ion: None, band: "UV" },
     SalsaIonSpec { key: "FeII", label: "Fe II", primary_line: "FeII_2600", primary_lambda_a: 2600.1729, cgs_ion: Some(IonId::FeII), band: "UV" },
@@ -365,10 +366,13 @@ pub const SALSA_IONS: &[SalsaIonSpec] = &[
     SalsaIonSpec { key: "OI", label: "O I", primary_line: "OI_1302", primary_lambda_a: 1302.1685, cgs_ion: Some(IonId::OI), band: "UV" },
     SalsaIonSpec { key: "OVI", label: "O VI", primary_line: "OVI_1031", primary_lambda_a: 1031.9261, cgs_ion: Some(IonId::OVI), band: "UV" },
     SalsaIonSpec { key: "OVII", label: "O VII", primary_line: "OVII_21", primary_lambda_a: 21.6019, cgs_ion: Some(IonId::OVII), band: "X-ray" },
-    SalsaIonSpec { key: "OVIII", label: "O VIII", primary_line: "OVIII_18a", primary_lambda_a: 18.9725, cgs_ion: Some(IonId::OVIII), band: "X-ray" },
+    // Stronger Lya1 component (OVIII_18b, 18.9671 A, f=0.2775; 2x stronger than Lya2 OVIII_18a 18.9725 A, f=0.1387).
+    // Blended doublet centroid in ionization.rs is 18.9689 A (28.5 km/s from Lya1 vs 56.9 km/s from Lya2).
+    SalsaIonSpec { key: "OVIII", label: "O VIII", primary_line: "OVIII_18b", primary_lambda_a: 18.9671, cgs_ion: Some(IonId::OVIII), band: "X-ray" },
     SalsaIonSpec { key: "SiII", label: "Si II", primary_line: "SiII_1260", primary_lambda_a: 1260.4221, cgs_ion: Some(IonId::SiII), band: "UV" },
     SalsaIonSpec { key: "SiIII", label: "Si III", primary_line: "SiIII_1206", primary_lambda_a: 1206.500, cgs_ion: Some(IonId::SiIII), band: "UV" },
-    SalsaIonSpec { key: "SiIV", label: "Si IV", primary_line: "SiIV_1393", primary_lambda_a: 1393.755, cgs_ion: Some(IonId::SiIV), band: "UV" },
+    // Rest wavelength aligned to Morton (2003) (1393.7602 A vs older SALSA/Morton 1991 1393.7550 A, 1.12 km/s offset).
+    SalsaIonSpec { key: "SiIV", label: "Si IV", primary_line: "SiIV_1393", primary_lambda_a: 1393.7602, cgs_ion: Some(IonId::SiIV), band: "UV" },
 ];
 
 /// Atomic transition entry for `temet` SALSA line names (vacuum Å, Morton 2003 / `temet/spectra/util.py`).
@@ -406,8 +410,8 @@ pub const SALSA_LINES: &[SalsaLineSpec] = &[
     SalsaLineSpec { line_name: "CII_1334", ion_key: "CII", lambda0_a: 1334.5323, f_osc: 0.1278 },
     SalsaLineSpec { line_name: "CII_1036", ion_key: "CII", lambda0_a: 1036.3367, f_osc: 0.1180 },
     SalsaLineSpec { line_name: "CIII_977", ion_key: "CIII", lambda0_a: 977.0201, f_osc: 0.7570 },
-    SalsaLineSpec { line_name: "CIV_1548", ion_key: "CIV", lambda0_a: 1548.1950, f_osc: 0.1908 },
-    SalsaLineSpec { line_name: "CIV_1550", ion_key: "CIV", lambda0_a: 1550.7700, f_osc: 0.09522 },
+    SalsaLineSpec { line_name: "CIV_1548", ion_key: "CIV", lambda0_a: 1548.2040, f_osc: 0.1899 },
+    SalsaLineSpec { line_name: "CIV_1550", ion_key: "CIV", lambda0_a: 1550.7785, f_osc: 0.09475 },
     // NII, NIII, NV
     SalsaLineSpec { line_name: "NII_1083", ion_key: "NII", lambda0_a: 1083.9937, f_osc: 0.1110 },
     SalsaLineSpec { line_name: "NII_915", ion_key: "NII", lambda0_a: 915.6131, f_osc: 0.1600 },
@@ -446,13 +450,13 @@ pub const SALSA_LINES: &[SalsaLineSpec] = &[
     SalsaLineSpec { line_name: "SiII_1526", ion_key: "SiII", lambda0_a: 1526.7070, f_osc: 0.1330 },
     SalsaLineSpec { line_name: "SiII_1304", ion_key: "SiII", lambda0_a: 1304.3702, f_osc: 0.0863 },
     SalsaLineSpec { line_name: "SiII_1260", ion_key: "SiII", lambda0_a: 1260.4221, f_osc: 1.180 },
-    SalsaLineSpec { line_name: "SiII_1193", ion_key: "SiII", lambda0_a: 1193.2897, f_osc: 0.5820 },
-    SalsaLineSpec { line_name: "SiII_1190", ion_key: "SiII", lambda0_a: 1190.4158, f_osc: 0.2920 },
+    SalsaLineSpec { line_name: "SiII_1193", ion_key: "SiII", lambda0_a: 1193.2897, f_osc: 0.5750 },
+    SalsaLineSpec { line_name: "SiII_1190", ion_key: "SiII", lambda0_a: 1190.4158, f_osc: 0.2770 },
     SalsaLineSpec { line_name: "SiII_1020", ion_key: "SiII", lambda0_a: 1020.6989, f_osc: 0.0168 },
     SalsaLineSpec { line_name: "SiII_989", ion_key: "SiII", lambda0_a: 989.8731, f_osc: 0.1710 },
     SalsaLineSpec { line_name: "SiIII_1206", ion_key: "SiIII", lambda0_a: 1206.5000, f_osc: 1.630 },
-    SalsaLineSpec { line_name: "SiIV_1393", ion_key: "SiIV", lambda0_a: 1393.7550, f_osc: 0.5130 },
-    SalsaLineSpec { line_name: "SiIV_1402", ion_key: "SiIV", lambda0_a: 1402.7700, f_osc: 0.2540 },
+    SalsaLineSpec { line_name: "SiIV_1393", ion_key: "SiIV", lambda0_a: 1393.7602, f_osc: 0.5130 },
+    SalsaLineSpec { line_name: "SiIV_1402", ion_key: "SiIV", lambda0_a: 1402.7729, f_osc: 0.2540 },
     // CaII
     SalsaLineSpec { line_name: "CaII_3934", ion_key: "CaII", lambda0_a: 3934.777, f_osc: 0.6267 },
     SalsaLineSpec { line_name: "CaII_3969", ion_key: "CaII", lambda0_a: 3969.591, f_osc: 0.3116 },
@@ -2426,5 +2430,34 @@ mod tests {
         assert!(!lines[1].has_native_n);
         assert!(!lines[1].has_native_v90);
         assert!((lines[1].ew_rest_a - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn salsa_atomic_data_aligned_to_morton2003_and_oviii_lya1() {
+        // O VIII primary line must be the 2x stronger Lya1 component (OVIII_18b, 18.9671 A)
+        let oviii = SALSA_IONS.iter().find(|i| i.key == "OVIII").unwrap();
+        assert_eq!(oviii.primary_line, "OVIII_18b");
+        assert!((oviii.primary_lambda_a - 18.9671).abs() < 1e-6);
+
+        let oviii_b = salsa_line_spec("OVIII_18b").unwrap();
+        let oviii_a = salsa_line_spec("OVIII_18a").unwrap();
+        assert!(oviii_b.f_osc > 1.9 * oviii_a.f_osc);
+
+        // Morton (2003) alignment for C IV, Si IV, Si II 1190/1193
+        let civ_1548 = salsa_line_spec("CIV_1548").unwrap();
+        assert!((civ_1548.lambda0_a - 1548.2040).abs() < 1e-6);
+        assert!((civ_1548.f_osc - 0.1899).abs() < 1e-6);
+
+        let civ_1550 = salsa_line_spec("CIV_1550").unwrap();
+        assert!((civ_1550.lambda0_a - 1550.7785).abs() < 1e-6);
+
+        let siiv_1393 = salsa_line_spec("SiIV_1393").unwrap();
+        assert!((siiv_1393.lambda0_a - 1393.7602).abs() < 1e-6);
+
+        let siii_1190 = salsa_line_spec("SiII_1190").unwrap();
+        assert!((siii_1190.f_osc - 0.2770).abs() < 1e-6);
+
+        let siii_1193 = salsa_line_spec("SiII_1193").unwrap();
+        assert!((siii_1193.f_osc - 0.5750).abs() < 1e-6);
     }
 }

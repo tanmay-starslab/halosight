@@ -35,7 +35,7 @@ const GYR_TO_S: f64 = 3.15576e16;
 const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
-const Z_SOLAR_MASS_FRAC: f64 = 0.0127;
+const Z_SOLAR_MASS_FRAC: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 
 /// Concentric nested half-width fractions for 5-level `raymarch.js` (`tng50-viz/2`) rendering:
 /// For `H = 400 kpc`: `L0 = 400`, `L1 = 100`, `L2 = 25`, `L3 = 6.25`, `L4 = 1.5 kpc`.

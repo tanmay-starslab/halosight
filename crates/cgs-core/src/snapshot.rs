@@ -39,6 +39,9 @@ pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// genuinely star-forming cells can sit at n_H ~ 0.093.
 pub const EEOS_SF_NH_FLOOR_CM3: f32 = 0.085;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
+/// Canonical solar metal mass fraction $Z_\odot$ used to normalize `GasSnapshot::metallicity_zsun`
+/// (Wiersma et al. 2009 / IllustrisTNG / EAGLE standard: $Z_\odot = 0.0127$).
+pub const Z_SOLAR_MASS_FRAC: f64 = 0.0127;
 
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -132,8 +135,7 @@ impl SimFormat {
     pub fn eeos_sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
         let base = EEOS_SF_NH_FLOOR_CM3 as f64;
         if matches!(self, Self::Eagle) && metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
-            const Z_SOLAR_EAGLE: f64 = 0.0127;
-            let z_mass_frac = (metallicity_zsun * Z_SOLAR_EAGLE).max(1.0e-6);
+            let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
             let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
             (0.85 * eagle_thresh).clamp(1.0e-3, base)
         } else {
