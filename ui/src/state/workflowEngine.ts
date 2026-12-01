@@ -145,8 +145,8 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         actionId: 'bayesianLab',
         labBadge: 'CLOUDY c17.03',
         description:
-          'Sample CLOUDY c17.03 (+ FG20 approx.) photoionization posteriors for [Z/H], log n_H, and UVB slope with upper/lower limits.',
-        expectedOutput: 'Corner posterior quantiles for [Z/H], log n_H, and Bayes factor',
+          'Sample CLOUDY c17.03 (+ FG20 approx.) photoionization posteriors for [Z/H], log nₕ, and UVB slope with upper/lower limits.',
+        expectedOutput: 'Corner posterior quantiles for [Z/H], log nₕ, and Bayes factor',
         pythonSnippet: `mcmc = client.post("/api/cloudy/bayesian-mcmc", {"object_id": OBJECT_ID, "redshift": REDSHIFT, "n_walkers": 32, "n_steps": 400})\nprint("Step 3 [CLOUDY MCMC]: [Z/H] =", mcmc.get("summary", {}).get("log_z_median"))`,
       },
       {
@@ -219,7 +219,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
       'Decompose galaxy rotation curves and the SPARC Radial Acceleration Relation, test satellite-plane anisotropy & Too-Big-to-Fail, and close the CGM missing-metals budget.',
     estimatedMinutes: 10,
     targetScale: 'CGM',
-    sharedContextSummary: 'Halo virial mass M_200c, stellar mass M_*, circular velocity profile, and baryon/metal inventory',
+    sharedContextSummary: 'Halo virial mass M₂₀₀c, stellar mass M★, circular velocity profile, and baryon/metal inventory',
     citations: ['Lelli et al. 2016 (SPARC)', 'Boylan-Kolchin et al. 2011 (TBTF)', 'Peeples et al. 2014 (CGM Metals)'],
     keywords: 'dark matter halo nfw einasto burkert sparc rar rotation curve substructure satellites shmf tbtf plane chemical evolution metal budget peeples',
     steps: [
@@ -290,7 +290,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         labBadge: 'RASCAS / MUSE',
         description:
           'Run Monte Carlo Lyα resonant scattering for double-peak separation, blue/red peak ratio, and LyC escape fraction.',
-        expectedOutput: 'Emergent Lyα spectrum, Delta v_peak, and predicted f_esc(LyC)',
+        expectedOutput: 'Emergent Lyα spectrum, Δv(peak), and predicted f(esc)(LyC)',
         pythonSnippet: `lya = client.post("/api/lya-mcrt/run", {"log_nhi": 19.2, "v_exp_kms": 120.0})\nprint("Step 2 [Lya MCRT]: delta_v_peak =", lya.get("delta_v_peak_kms"), "km/s")`,
       },
       {
@@ -315,7 +315,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
       'Connect XRISM Resolve Fe-K cluster turbulence and SZ hydrostatic bias to central AGN accretion/reverberation physics and LISA/PTA gravitational-wave SMBH mergers.',
     estimatedMinutes: 10,
     targetScale: 'ICM',
-    sharedContextSummary: 'Cluster M_500c/T_X, non-thermal pressure support, central SMBH mass M_BH, and merger redshift',
+    sharedContextSummary: 'Cluster M₅₀₀c/T(X), non-thermal pressure support, central SMBH mass M(BH), and merger redshift',
     citations: ['Hitomi Collaboration 2016 (Nature)', 'Shakura & Sunyaev 1973', 'Agazie et al. 2023 (NANOGrav 15-yr)'],
     keywords: 'cluster icm xrism fe-k sz compton hydrostatic bias agn accretion disk reverberation smbh gw gravitational wave lisa nanograv pta binary merger',
     steps: [
@@ -327,7 +327,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         labBadge: 'XRISM / Planck',
         description:
           'Synthesize 5 eV XRISM Resolve Fe XXV/XXVI triplets, tSZ/kSZ Compton-y maps, and radial hydrostatic mass bias 1 - b(r).',
-        expectedOutput: 'Turbulent velocity sigma_v, Compton-y profile, and 1 - b(r) curve',
+        expectedOutput: 'Turbulent velocity σᵥ, Compton-y profile, and 1 − b(r) curve',
         pythonSnippet: `icm = client.post("/api/xrism/spectrum", {})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("sigma_v_kms"), "km/s")`,
       },
       {
@@ -338,7 +338,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         labBadge: 'SMBH / Bondi',
         description:
           'Model Shakura-Sunyaev + clumpy torus SEDs, DRW/ICCF broad-line reverberation lags, and Bondi jet quenching.',
-        expectedOutput: 'AGN bolometric SED, BLR lag tau_cent, and M_BH scaling position',
+        expectedOutput: 'AGN bolometric SED, BLR lag τ(cent), and M(BH) scaling position',
         pythonSnippet: `agn = client.post("/api/agn/sed", {"log_mbh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("blr_lag_days"), "days")`,
       },
       {
@@ -529,7 +529,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
       'Cross-check ΛCDM and dynamical dark energy across 13.8 Gyr from Planck/ACT/BICEP CMB angular power spectra through JWST Epoch of Reionization and DESI BAO/RSD clustering to FRB missing-baryon tomography.',
     estimatedMinutes: 12,
     targetScale: 'IGM',
-    sharedContextSummary: 'Cosmological parameters (H_0, Ω_m, Ω_b, σ_8, τ_e, r_d), reionization history x_HI(z), and baryon census',
+    sharedContextSummary: 'Cosmological parameters (H₀, Ωₘ, Ω(b), σ₈, τₑ, r(d)), reionization history x(HI)(z), and baryon census',
     citations: ['Planck Collaboration 2020 (A&A)', 'DESI Collaboration 2024 (DR1 BAO)', 'Harikane et al. 2024 (JWST UVLF)', 'Macquart et al. 2020 (Nature)'],
     keywords: 'precision cosmology cmb tt te ee bb lensing planck act bicep reionization cosmic dawn jwst uvlf lss power spectrum p(k) bao desi rsd frb missing baryons macquart',
     steps: [
@@ -541,7 +541,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         labBadge: 'Planck / BK18',
         description:
           'Compute acoustic peak geometry (100θ_*, ℓ_A, ℓ_D), primordial tensor B-modes, and lensing φφ power against Planck, ACT, SPT & BK18.',
-        expectedOutput: 'D_ℓ TT/TE/EE/BB spectra, sound horizon r_s*, and acoustic multipole scale',
+        expectedOutput: 'D(ℓ) TT/TE/EE/BB spectra, sound horizon rₛ★, and acoustic multipole scale',
         pythonSnippet: `cmb = client.post("/api/cmb/analyze", {"preset": "planck18_lcdm"})\nprint("Step 1 [CMB Spectra]: 100*theta_* =", cmb.get("geometry", {}).get("hundred_theta_star"))`,
       },
       {
@@ -588,7 +588,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
       'Connect the cosmological baryon-cycle assembly of a Milky Way-mass halo to 3D symplectic tidal-stream orbits, Gaia DR3 color-magnitude diagrams & asteroseismology, and the 18-order-of-magnitude Cosmic Scale Ladder.',
     estimatedMinutes: 10,
     targetScale: 'CGM',
-    sharedContextSummary: 'Milky Way virial assembly M_vir(z), 3-component Galactic potential, Gaia DR3 phase space, and multi-scale context',
+    sharedContextSummary: 'Milky Way virial assembly M(vir)(z), 3-component Galactic potential, Gaia DR3 phase space, and multi-scale context',
     citations: ['Wetzel et al. 2023 (FIRE-2)', 'Bovy 2015 (galpy)', 'Gaia Collaboration 2023 (DR3)', 'Choi et al. 2016 (MIST Isochrones)'],
     keywords: 'milky way assembly gaia dr3 halo evolution baryon cycle fire2 galactic dynamics orbits tidal streams gd1 palomar5 stellar evolution cmd isochrone asteroseismology scale ladder',
     steps: [
@@ -600,7 +600,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         labBadge: 'FIRE-2 / SHMR',
         description:
           'Track dark-matter halo accretion, star formation history, CGM cooling vs outflows, and <1% baryon closure across 90 cosmological epochs.',
-        expectedOutput: 'M_vir(z), M_*(z), SFR(z), SHMR trajectory, and baryon closure diagnostics',
+        expectedOutput: 'M(vir)(z), M★(z), SFR(z), SHMR trajectory, and baryon closure diagnostics',
         pythonSnippet: `evo = client.post("/api/cosmo-evo/analyze", {"preset": "fire2_m12i_mw"})\nprint("Step 1 [Halo Assembly]: max baryon closure err =", evo.get("max_baryon_conservation_err"))`,
       },
       {

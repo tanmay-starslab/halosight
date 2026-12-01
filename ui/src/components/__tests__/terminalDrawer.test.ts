@@ -104,4 +104,12 @@ describe('TerminalDrawer (Phase B Opt-In Local Terminal)', () => {
     assert.ok(palette.includes("'Local Terminal'"), 'CommandPalette must expose Local Terminal');
     assert.ok(hub.includes("title: 'Local Terminal'"), 'LabsHubModal must expose Local Terminal');
   });
+
+  it('guards in-flight auto-save and manual save against duplicate POSTs and post-destroy updates', () => {
+    const code = readSrc('components/TerminalDrawer.ts');
+    assert.ok(code.includes('private savingEntryIds = new Set<string>()'));
+    assert.ok(code.includes('private destroyed = false'));
+    assert.ok(code.includes('this.savingEntryIds.has(entry.id)'));
+    assert.ok(code.includes('if (this.destroyed) return;'));
+  });
 });

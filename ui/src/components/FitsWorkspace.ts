@@ -29,9 +29,9 @@ const FIELD_META: Record<
   SyntheticFieldId,
   { label: string; unit: string; diverging?: boolean }
 > = {
-  gas_column: { label: 'Gas Surface Density', unit: 'log10(cm^-2)' },
-  hi_column: { label: 'H I Column Density', unit: 'log10(cm^-2)' },
-  ovi_column: { label: 'O VI Column Density', unit: 'log10(cm^-2)' },
+  gas_column: { label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)' },
+  hi_column: { label: 'H I Column Density', unit: 'log₁₀(cm⁻²)' },
+  ovi_column: { label: 'O VI Column Density', unit: 'log₁₀(cm⁻²)' },
   temperature: { label: 'Mass-Weighted Temperature', unit: 'log10(K)' },
 };
 
