@@ -453,6 +453,30 @@ fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+/// Canonicalize `base` and `candidate` asynchronously and verify that the resolved
+/// target remains strictly inside `base`, blocking symlink escapes outside `portals_dir`.
+async fn resolve_confined_path(
+    base: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Option<PathBuf> {
+    let canonical_base = tokio::fs::canonicalize(base).await.ok()?;
+    let canonical_target = tokio::fs::canonicalize(candidate).await.ok()?;
+    if canonical_target.starts_with(&canonical_base) {
+        Some(canonical_target)
+    } else {
+        None
+    }
+}
+
+/// Read a portal file only after confirming its canonical path stays inside `base`.
+async fn read_confined_portal_file(
+    base: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Option<Vec<u8>> {
+    let resolved = resolve_confined_path(base, candidate).await?;
+    tokio::fs::read(&resolved).await.ok()
+}
+
 /// Transparent local SSD cache proxy for Hugging Face datasets under `tanmay-starslab`:
 /// `GET /api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/...`
 /// Downloads any 256^3 cube or spectrum once to `<cache_dir>/hf/` and serves subsequent
@@ -714,7 +738,7 @@ pub(crate) async fn portals_asset_handler(
             ];
             for (dir, source_tag) in candidates {
                 if let Some(path) = safe_join_relative(&dir, inside) {
-                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                    if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &path).await {
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                         headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
@@ -732,7 +756,7 @@ pub(crate) async fn portals_asset_handler(
             ];
             for (dir, source_tag) in candidates {
                 if let Some(path) = safe_join_relative(&dir, inside) {
-                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                    if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &path).await {
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                         headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
@@ -743,7 +767,7 @@ pub(crate) async fn portals_asset_handler(
         } else if let Some(cgm_path) =
             safe_join_relative(&state.portals_dir.join("cgm").join(portal), inside)
         {
-            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+            if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &cgm_path).await {
                 let mut headers = HeaderMap::new();
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                 headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
@@ -772,30 +796,64 @@ pub(crate) async fn portals_asset_handler(
             .into_response();
     };
 
+    let resolved_local = resolve_confined_path(&state.portals_dir, &local_path).await;
+    if resolved_local.is_none() && tokio::fs::symlink_metadata(&local_path).await.is_ok() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Portal path escapes portals directory" })),
+        )
+            .into_response();
+    }
+
     // Redirect bare subdirectory URLs (e.g. `/portals/learn/how-a-spectrum-is-made` or `.../clean`)
     // to their trailing-slash URL so `<base href="../">` and relative fetches resolve cleanly.
-    if !trimmed.ends_with('/') && local_path.is_dir() && local_path.join("index.html").is_file() {
-        let mut headers = HeaderMap::new();
-        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/{query_suffix}")) {
-            headers.insert(header::LOCATION, loc);
+    if !trimmed.ends_with('/') {
+        if let Some(ref resolved_dir) = resolved_local {
+            let is_dir = tokio::fs::metadata(resolved_dir)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if is_dir {
+                let index_candidate = resolved_dir.join("index.html");
+                let has_index = if let Some(resolved_index) =
+                    resolve_confined_path(&state.portals_dir, &index_candidate).await
+                {
+                    tokio::fs::metadata(&resolved_index)
+                        .await
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if has_index {
+                    let mut headers = HeaderMap::new();
+                    if let Ok(loc) =
+                        HeaderValue::from_str(&format!("/portals/{trimmed}/{query_suffix}"))
+                    {
+                        headers.insert(header::LOCATION, loc);
+                    }
+                    return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+                }
+            }
         }
-        return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
     }
 
     let content_type = guess_content_type(&effective_rel);
 
-    // 1. Serve directly from bundled portals/ directory
-    if let Ok(bytes) = tokio::fs::read(&local_path).await {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled"));
-        return (StatusCode::OK, headers, bytes).into_response();
+    // 1. Serve directly from bundled portals/ directory (strictly confined inside portals_dir)
+    if let Some(resolved_file) = resolved_local {
+        if let Ok(bytes) = tokio::fs::read(&resolved_file).await {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled"));
+            return (StatusCode::OK, headers, bytes).into_response();
+        }
     }
 
     // 1b. For `local3d` and `unified3d`, transparently share static data/css/fonts/vendor assets from `portals/cgm/`
     if portal == "local3d" || portal == "unified3d" {
         if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), inside) {
-            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+            if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &cgm_path).await {
                 let mut headers = HeaderMap::new();
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                 headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
@@ -812,7 +870,9 @@ pub(crate) async fn portals_asset_handler(
                 if let Some(shared_path) =
                     safe_join_relative(&state.portals_dir.join("shared").join("js"), js_rel)
                 {
-                    if let Ok(bytes) = tokio::fs::read(&shared_path).await {
+                    if let Some(bytes) =
+                        read_confined_portal_file(&state.portals_dir, &shared_path).await
+                    {
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                         headers.insert(
@@ -2061,5 +2121,68 @@ mod tests {
             err.is_redirect(),
             "expected redirect error from hosted_http_client, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn portals_asset_handler_blocks_symlink_escape_outside_portals_dir() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-portal-symlink-test-{uniq}"));
+        let portals_dir = root.join("portals");
+        let cgm_dir = portals_dir.join("cgm");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&cgm_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let secret_file = outside_dir.join("secret.txt");
+        std::fs::write(&secret_file, b"TOP_SECRET_OUTSIDE_PORTALS").unwrap();
+        std::fs::write(cgm_dir.join("ok.txt"), b"SAFE_PORTAL_CONTENT").unwrap();
+        std::os::unix::fs::symlink(&secret_file, cgm_dir.join("escape.txt")).unwrap();
+
+        let state = crate::AppState::new(root.join("ui"), root.join("cache"))
+            .with_portals_dir(&portals_dir);
+        let app = crate::build_router(state);
+
+        // 1. Legitimate bundled asset succeeds
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/ok.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&ok_body[..], b"SAFE_PORTAL_CONTENT");
+
+        // 2. Symlink escaping portals_dir is blocked with 403 Forbidden and never leaks secret
+        let esc_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/escape.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc_resp.status(), StatusCode::FORBIDDEN);
+        let esc_body = esc_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !String::from_utf8_lossy(&esc_body).contains("TOP_SECRET_OUTSIDE_PORTALS"),
+            "symlink escape leaked outside file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

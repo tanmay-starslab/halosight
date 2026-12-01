@@ -34,8 +34,11 @@ use cgs_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Deserialize)]
 pub struct SnapshotOpenRequest {
@@ -205,8 +208,169 @@ fn locate_hdf5_bridge_script() -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.exists())
 }
 
+const INSPECT_DAEMON_TIMEOUT: Duration = Duration::from_secs(30);
+const INSPECT_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const BRIDGE_ONESHOT_TIMEOUT: Duration = Duration::from_secs(30);
+const BRIDGE_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const BRIDGE_MAX_STDERR_BYTES: usize = 1024 * 1024;
+const BRIDGE_LOAD_MAX_STDOUT_BYTES: usize = 512 * 1024 * 1024;
+
+/// Read a single `\n`-terminated line from `reader` without allowing memory growth past `max_bytes`.
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("Failed reading from inspect daemon: {e}"))?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!(
+                    "Inspect daemon stdout line exceeded {max_bytes} byte limit"
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(format!(
+                "Inspect daemon stdout line exceeded {max_bytes} byte limit"
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("Invalid UTF-8 from inspect daemon: {e}"))
+}
+
+struct BoundedCommandOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn read_stream_bounded<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+    exceeded_flag: Option<Arc<AtomicBool>>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    if let Some(ref flag) = exceeded_flag {
+                        flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    let remaining = max_bytes.saturating_sub(out.len());
+                    if remaining > 0 {
+                        out.extend_from_slice(&chunk[..remaining]);
+                    }
+                    // Keep draining stderr so child never deadlocks on a full pipe.
+                    continue;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn run_command_bounded_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    label: &str,
+) -> Result<BoundedCommandOutput, String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch {label}: {e}"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{label} stdout pipe unavailable"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{label} stderr pipe unavailable"))?;
+
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded_worker = Arc::clone(&stdout_exceeded);
+    let stdout_handle = std::thread::spawn(move || {
+        read_stream_bounded(stdout_pipe, max_stdout_bytes, Some(stdout_exceeded_worker))
+    });
+    let stderr_handle =
+        std::thread::spawn(move || read_stream_bounded(stderr_pipe, max_stderr_bytes, None));
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if stdout_exceeded.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "{label} stdout exceeded {max_stdout_bytes} byte limit"
+                    ));
+                }
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "{label} timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Failed waiting for {label}: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if stdout_exceeded.load(Ordering::Acquire) {
+        return Err(format!(
+            "{label} stdout exceeded {max_stdout_bytes} byte limit"
+        ));
+    }
+
+    Ok(BoundedCommandOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 struct InspectDaemon {
-    child: std::process::Child,
+    child: Arc<Mutex<std::process::Child>>,
     stdin: std::io::BufWriter<std::process::ChildStdin>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
@@ -231,7 +395,7 @@ impl InspectDaemon {
             .take()
             .ok_or_else(|| "Inspect daemon stdout unavailable".to_string())?;
         Ok(Self {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin: std::io::BufWriter::new(stdin),
             stdout: std::io::BufReader::new(stdout),
         })
@@ -242,7 +406,17 @@ impl InspectDaemon {
         path: &std::path::Path,
         primary_only: bool,
     ) -> Result<serde_json::Value, String> {
-        use std::io::{BufRead, Write};
+        self.inspect_with_limits(path, primary_only, INSPECT_DAEMON_TIMEOUT, INSPECT_MAX_STDOUT_BYTES)
+    }
+
+    fn inspect_with_limits(
+        &mut self,
+        path: &std::path::Path,
+        primary_only: bool,
+        timeout: Duration,
+        max_stdout_bytes: usize,
+    ) -> Result<serde_json::Value, String> {
+        use std::io::Write;
         let req = serde_json::json!({
             "path": path.to_string_lossy(),
             "primary_only": primary_only,
@@ -252,12 +426,53 @@ impl InspectDaemon {
         self.stdin
             .flush()
             .map_err(|e| format!("Failed flushing inspect daemon stdin: {e}"))?;
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed reading from inspect daemon: {e}"))?;
-        if n == 0 {
+
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let done_watchdog = Arc::clone(&done);
+        let timed_out_watchdog = Arc::clone(&timed_out);
+        let child_watchdog = Arc::clone(&self.child);
+        let watchdog = std::thread::spawn(move || {
+            let (lock, cvar) = &*done_watchdog;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, wait_res) = cvar
+                .wait_timeout_while(guard, timeout, |finished| !*finished)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*guard && wait_res.timed_out() {
+                timed_out_watchdog.store(true, Ordering::Release);
+                if let Ok(mut child) = child_watchdog.lock() {
+                    let _ = child.kill();
+                }
+            }
+        });
+
+        let line_res = read_bounded_line(&mut self.stdout, max_stdout_bytes);
+
+        {
+            let (lock, cvar) = &*done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        }
+        let _ = watchdog.join();
+
+        if timed_out.load(Ordering::Acquire) {
+            return Err(format!(
+                "Inspect daemon timed out after {}s",
+                timeout.as_secs()
+            ));
+        }
+
+        let line = match line_res {
+            Ok(l) => l,
+            Err(err) => {
+                if let Ok(mut child) = self.child.lock() {
+                    let _ = child.kill();
+                }
+                return Err(err);
+            }
+        };
+        if line.is_empty() {
             return Err("Inspect daemon closed stdout".to_string());
         }
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
@@ -279,8 +494,10 @@ impl InspectDaemon {
 
 impl Drop for InspectDaemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -335,14 +552,15 @@ fn run_bridge_inspect_oneshot(
     path: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
     let python = resolve_python_executable();
-    let output = std::process::Command::new(&python)
-        .arg(bridge)
-        .arg("--inspect")
-        .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("Failed to launch hdf5_mmap_bridge.py --inspect: {e}"))?;
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg(bridge).arg("--inspect").arg(path);
+    let output = run_command_bounded_with_timeout(
+        cmd,
+        BRIDGE_ONESHOT_TIMEOUT,
+        INSPECT_MAX_STDOUT_BYTES,
+        BRIDGE_MAX_STDERR_BYTES,
+        "hdf5_mmap_bridge.py --inspect",
+    )?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Bridge --inspect failed: {}", err.trim()));
@@ -443,12 +661,13 @@ fn load_hdf5_via_bridge_generalized(
         cmd.arg("--bbox")
             .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
     }
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to launch python3 HDF5 bridge: {e}"))?;
+    let output = run_command_bounded_with_timeout(
+        cmd,
+        BRIDGE_LOAD_TIMEOUT,
+        BRIDGE_LOAD_MAX_STDOUT_BYTES,
+        BRIDGE_MAX_STDERR_BYTES,
+        "python3 HDF5 bridge",
+    )?;
     let stderr_text = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(stderr_text.trim().to_string());
@@ -1491,5 +1710,54 @@ pub(crate) async fn snapshot_open_handler(
             Json(serde_json::json!({ "error": format!("Worker join error: {e}") })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod bridge_guard_tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_line_enforces_byte_limit() {
+        let mut ok_reader = std::io::Cursor::new(b"{\"ok\":true}\n".to_vec());
+        let line = read_bounded_line(&mut ok_reader, 64).expect("short line should succeed");
+        assert_eq!(line, "{\"ok\":true}\n");
+
+        let mut big_reader = std::io::Cursor::new(vec![b'x'; 256]);
+        let err = read_bounded_line(&mut big_reader, 64).expect_err("oversized line must fail");
+        assert!(err.contains("exceeded 64 byte limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_enforces_timeout_and_stdout_cap() {
+        let mut sleep_cmd = std::process::Command::new("sh");
+        sleep_cmd.arg("-c").arg("sleep 5");
+        let err = run_command_bounded_with_timeout(
+            sleep_cmd,
+            Duration::from_millis(120),
+            1024,
+            1024,
+            "test-sleep",
+        )
+        .err()
+        .expect("sleeping command must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        let mut loud_cmd = std::process::Command::new("sh");
+        loud_cmd.arg("-c").arg("head -c 4096 /dev/zero");
+        let err = run_command_bounded_with_timeout(
+            loud_cmd,
+            Duration::from_secs(5),
+            256,
+            1024,
+            "test-loud",
+        )
+        .err()
+        .expect("oversized stdout must be rejected");
+        assert!(
+            err.contains("exceeded 256 byte limit"),
+            "unexpected error: {err}"
+        );
     }
 }
