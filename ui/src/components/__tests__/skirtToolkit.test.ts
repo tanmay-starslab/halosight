@@ -2,19 +2,39 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import {
+  generateCanonicalDeckPreview,
+  getToolkitById,
+  normalizeToolkitId,
+} from '../../lib/toolkitRegistry';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 describe('SKIRT / RADMC-3D Toolkit Modal invariants', () => {
-  it('registers skirtToolkit in main.ts and LabsHubModal.ts', () => {
+  it('registers skirtToolkit in main.ts, LabsHubModal.ts, and toolkitRegistry.ts with pop-out parity', () => {
     const mainTs = uiSrc('main.ts');
     const labsHub = uiSrc('components/LabsHubModal.ts');
 
     assert.match(mainTs, /createLazyModal\(\s*'skirtToolkit'/);
     assert.match(mainTs, /import\('\.\/components\/SkirtToolkitModal'\)/);
     assert.match(mainTs, /onOpenSkirtToolkit:\s*\(\)\s*=>\s*openSkirtToolkit\(\)/);
+    assert.match(mainTs, /case\s+'skirt-radmc3d-toolkit':/);
+    assert.ok(
+      !mainTs.includes('const dlToolkit'),
+      'main.ts must not duplicate ?toolkit= routing outside workspaceRouter.getActiveToolkit()',
+    );
     assert.match(labsHub, /id:\s*'skirt-radmc3d-toolkit'/);
     assert.match(labsHub, /actionKey:\s*'onOpenSkirtToolkit'/);
+
+    const spec = getToolkitById('skirt');
+    assert.ok(spec, 'skirt entry missing from toolkitRegistry');
+    assert.equal(spec.supportsPopout, true);
+    assert.equal(spec.deepLinkLabId, 'skirt-radmc3d-toolkit');
+    assert.equal(normalizeToolkitId('skirt-radmc3d-toolkit'), 'skirt');
+    assert.equal(normalizeToolkitId('radmc3d'), 'skirt');
+    const deck = generateCanonicalDeckPreview(spec, { objectName: 'NGC891', inclinationDeg: 89 });
+    assert.match(deck, /<skirt-simulation-hierarchy/);
+    assert.match(deck, /89\.00 deg/);
   });
 
   it('meets WCAG 2.2 AA dialog, keyboard Escape, and light-theme rules with zero forbidden tokens', () => {
@@ -38,10 +58,16 @@ describe('SKIRT / RADMC-3D Toolkit Modal invariants', () => {
     }
   });
 
-  it('wires POST /api/toolkits/skirt/run and exposes Dual-Engine status + SKIRT/RADMC-3D exports', () => {
+  it('wires POST /api/toolkits/skirt/run, AbortController teardown, preset fields, and exports', () => {
     const src = uiSrc('components/SkirtToolkitModal.ts');
 
     assert.match(src, /\/api\/toolkits\/skirt\/run/);
+    assert.match(src, /new AbortController\(\)/);
+    assert.match(src, /signal:\s*ctrl\.signal/);
+    assert.match(src, /this\.abortCtrl\?\.abort\(\)/);
+    assert.match(src, /log10_mdust_msun/);
+    assert.match(src, /stellar_scale_height_kpc/);
+    assert.match(src, /isSelect && ev\.type !== 'change'/);
     assert.match(src, /data-export-tab="ski"/);
     assert.match(src, /data-export-tab="radmc3d_inp"/);
     assert.match(src, /data-export-tab="run_py"/);

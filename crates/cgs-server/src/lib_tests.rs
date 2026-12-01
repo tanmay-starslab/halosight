@@ -6201,7 +6201,6 @@ use std::io::Read;
     }
 
     #[tokio::test]
-<<<<<<< HEAD
     async fn test_axum_skirt_toolkit_run() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-skirt");
         let app = build_router(state);
@@ -6295,6 +6294,8 @@ use std::io::Read;
         .unwrap();
         assert_eq!(j_eng["active_engine"], "native_rust");
         assert_eq!(j_eng["recommended_skirt_command"], "skirt halosight.ski");
+        assert!(j_eng.get("skirt_cli_path").is_none());
+        assert!(j_eng.get("radmc3d_cli_path").is_none());
     }
 
     #[tokio::test]

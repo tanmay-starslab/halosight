@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Canonical BibTeX citations for SKIRT 9 and RADMC-3D.
 pub const SKIRT_RADMC3D_BIBTEX: &str = r#"@ARTICLE{Camps2020A&C....3100381C,
@@ -159,6 +161,9 @@ pub struct SkirtInclinationPoint {
 }
 
 /// Dual-engine local runtime detection for SKIRT 9 and RADMC-3D external CLIs.
+///
+/// Host filesystem paths are intentionally omitted to avoid disclosing server
+/// directory layouts over HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkirtExternalEngineStatus {
     /// Active fast preview engine (`"native_rust"`).
@@ -167,12 +172,8 @@ pub struct SkirtExternalEngineStatus {
     pub dual_engine_mode: String,
     /// Whether the `skirt` (SKIRT 9) binary was detected on `PATH`.
     pub skirt_cli_detected: bool,
-    /// Detected `skirt` binary path, if present on `PATH`.
-    pub skirt_cli_path: Option<String>,
     /// Whether the `radmc3d` (RADMC-3D) binary was detected on `PATH`.
     pub radmc3d_cli_detected: bool,
-    /// Detected `radmc3d` binary path, if present on `PATH`.
-    pub radmc3d_cli_path: Option<String>,
     /// Recommended CLI invocation for the exported SKIRT 9 XML file.
     pub recommended_skirt_command: String,
     /// Recommended CLI invocation for the exported RADMC-3D Python driver.
@@ -185,56 +186,66 @@ impl Default for SkirtExternalEngineStatus {
             active_engine: "native_rust".to_string(),
             dual_engine_mode: "native_plus_export".to_string(),
             skirt_cli_detected: false,
-            skirt_cli_path: None,
             radmc3d_cli_detected: false,
-            radmc3d_cli_path: None,
             recommended_skirt_command: "skirt halosight.ski".to_string(),
             recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
         }
     }
 }
 
-fn find_binary_on_path(binary_name: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
+/// Bounded wall-clock budget for local `PATH` binary probing (must stay <= 3 s).
+const RT_ENGINE_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+static RT_ENGINE_STATUS_CACHE: OnceLock<SkirtExternalEngineStatus> = OnceLock::new();
+
+fn has_binary_on_path_bounded(binary_name: &str, deadline: Instant) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
     for dir in std::env::split_paths(&path_var) {
+        if Instant::now() >= deadline {
+            return false;
+        }
         let candidate = dir.join(binary_name);
         if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+            return true;
         }
         #[cfg(windows)]
         {
             let exe_candidate = dir.join(format!("{binary_name}.exe"));
             if exe_candidate.is_file() {
-                return Some(exe_candidate.to_string_lossy().into_owned());
+                return true;
             }
         }
     }
-    None
+    false
 }
 
-/// Inspect `PATH` for local `skirt` (SKIRT 9) and `radmc3d` (RADMC-3D) binaries
-/// without spawning subprocesses.
+/// Inspect `PATH` once (cached in a `OnceLock` with a bounded <= 2 s budget) for
+/// local `skirt` (SKIRT 9) and `radmc3d` (RADMC-3D) binaries without spawning
+/// subprocesses or disclosing raw host filesystem paths.
 pub fn detect_local_rt_engines() -> SkirtExternalEngineStatus {
-    let skirt_cli_path = find_binary_on_path("skirt");
-    let radmc3d_cli_path = find_binary_on_path("radmc3d");
-    let skirt_cli_detected = skirt_cli_path.is_some();
-    let radmc3d_cli_detected = radmc3d_cli_path.is_some();
-    let dual_engine_mode = if skirt_cli_detected || radmc3d_cli_detected {
-        "native_plus_local_cli"
-    } else {
-        "native_plus_export"
-    };
+    RT_ENGINE_STATUS_CACHE
+        .get_or_init(|| {
+            let deadline = Instant::now() + RT_ENGINE_PROBE_BUDGET;
+            let skirt_cli_detected = has_binary_on_path_bounded("skirt", deadline);
+            let radmc3d_cli_detected = has_binary_on_path_bounded("radmc3d", deadline);
+            let dual_engine_mode = if skirt_cli_detected || radmc3d_cli_detected {
+                "native_plus_local_cli"
+            } else {
+                "native_plus_export"
+            };
 
-    SkirtExternalEngineStatus {
-        active_engine: "native_rust".to_string(),
-        dual_engine_mode: dual_engine_mode.to_string(),
-        skirt_cli_detected,
-        skirt_cli_path,
-        radmc3d_cli_detected,
-        radmc3d_cli_path,
-        recommended_skirt_command: "skirt halosight.ski".to_string(),
-        recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
-    }
+            SkirtExternalEngineStatus {
+                active_engine: "native_rust".to_string(),
+                dual_engine_mode: dual_engine_mode.to_string(),
+                skirt_cli_detected,
+                radmc3d_cli_detected,
+                recommended_skirt_command: "skirt halosight.ski".to_string(),
+                recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
+            }
+        })
+        .clone()
 }
 
 fn finite_clamp(val: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
@@ -665,6 +676,7 @@ fn synthesize_2d_maps(
     k_alma: f64,
     l_opt_lsun: f64,
     alma_flux_mjy: f64,
+    alma_rest_um: f64,
     t_dust_k: f64,
 ) -> (Vec<f64>, f64, Vec<f64>, f64, Vec<f64>, f64) {
     let n = map_size;
@@ -738,9 +750,11 @@ fn synthesize_2d_maps(
                 i_opt_acc += j_star * att * ds;
 
                 // Sub-mm thermal dust continuum emissivity (~ rho_dust * kappa_alma * B_nu(T_local)).
-                // Mild radial dust temperature gradient (warmer in center).
+                // Mild radial dust temperature gradient (warmer in center), evaluated at the
+                // rest-frame ALMA wavelength so warm-core vs outer-disk contrast tracks band selection.
                 let t_local = t_dust_k * (1.0 + 0.22 * (-r_cyl / (1.2 * r_d_kpc)).exp());
-                let b_rel = planck_nu_rel(870.0, t_local) / planck_nu_rel(870.0, t_dust_k).max(1e-30);
+                let b_rel = planck_nu_rel(alma_rest_um, t_local)
+                    / planck_nu_rel(alma_rest_um, t_dust_k).max(1e-30);
                 let d_tau_alma = d_tau_v * k_alma;
                 i_alma_acc += d_tau_alma * b_rel * (-0.5 * d_tau_alma).exp();
 
@@ -931,46 +945,86 @@ setthreads = 8
     )
 }
 
-/// Generate a reproducible RADMC-3D Python driver script (`run_radmc3d.py`).
+/// Generate a reproducible RADMC-3D Python driver script (`run_radmc3d.py`)
+/// that writes all required RADMC-3D input files (`radmc3d.inp`,
+/// `wavelength_micron.inp`, `amr_grid.inp`, `dust_density.inp`, `stars.inp`,
+/// `dustopac.inp`, and `dustkappa_halosight.inp`) before invoking `radmc3d`.
 #[allow(clippy::too_many_arguments)]
 fn build_run_radmc3d_py(
     inclination_deg: f64,
     r_d_kpc: f64,
     z_d_kpc: f64,
     mdust_msun: f64,
+    l_bol_lsun: f64,
+    dust_beta: f64,
     optical_band_um: f64,
     alma_band_um: f64,
     map_size: usize,
     fov_kpc: f64,
+    num_photons: u64,
 ) -> String {
     format!(
         r#"#!/usr/bin/env python3
 """Reproducible RADMC-3D 3D Dust Radiative Transfer Setup & Runner.
 Generated by HaloSight (Dullemond et al. 2012, ascl:1202.015).
+
+Writes all required RADMC-3D input files in the current directory:
+  - radmc3d.inp
+  - wavelength_micron.inp
+  - amr_grid.inp
+  - dust_density.inp
+  - stars.inp
+  - dustopac.inp
+  - dustkappa_halosight.inp
 """
+import os
+import shutil
 import subprocess
+import sys
 import numpy as np
 
 # Physical parameters (cgs)
 KPC_CM = 3.08567758e21
 MSUN_G = 1.98847e33
+LSUN_ERG_S = 3.828e33
+SIGMA_SB_CGS = 5.670374419e-5
 
 R_D_KPC = {r_d_kpc:.3}
 Z_D_KPC = {z_d_kpc:.3}
 M_DUST_MSUN = {mdust_msun:.4e}
+L_BOL_LSUN = {l_bol_lsun:.4e}
+T_STAR_K = 5800.0
+DUST_BETA = {dust_beta:.2}
 INCL_DEG = {inclination_deg:.2}
 FOV_KPC = {fov_kpc:.2}
 NPIX = {map_size}
 OPTICAL_UM = {optical_band_um:.3}
 ALMA_UM = {alma_band_um:.1}
+NPHOT = {num_photons}
 
 
-def write_wavelength_grid(filename: str = "wavelength_micron.inp") -> None:
-    lam = np.geomspace(0.1, 1000.0, 80)
+def write_radmc3d_inp(filename: str = "radmc3d.inp") -> None:
+    if os.path.exists(filename):
+        return
+    with open(filename, "w", encoding="utf-8") as fh:
+        fh.write(f"nphot = {{NPHOT}}\n")
+        fh.write(f"nphot_scat = {{max(NPHOT // 4, 10000)}}\n")
+        fh.write("scattering_mode_max = 2\n")
+        fh.write("modified_random_walk = 1\n")
+        fh.write("tgas_eq_tdust = 1\n")
+        fh.write("iranfreqmode = 1\n")
+        fh.write("rto_style = 3\n")
+        fh.write("setthreads = 8\n")
+
+
+def write_wavelength_grid(filename: str = "wavelength_micron.inp") -> np.ndarray:
+    lam_max = max(1000.0, ALMA_UM * 1.25)
+    lam = np.geomspace(0.1, lam_max, 96)
     with open(filename, "w", encoding="utf-8") as fh:
         fh.write(f"{{len(lam)}}\n")
         for val in lam:
             fh.write(f"{{val:.6e}}\n")
+    return lam
 
 
 def write_cartesian_grid(nx: int = 32, ny: int = 32, nz: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1005,11 +1059,64 @@ def write_dust_density(xc: np.ndarray, yc: np.ndarray, zc: np.ndarray) -> None:
             fh.write(f"{{val:.6e}}\n")
 
 
+def write_stars_inp(lam: np.ndarray, filename: str = "stars.inp") -> None:
+    # Effective radiating sphere radius matching L_bol at T_STAR_K.
+    r_eff_cm = np.sqrt(max(L_BOL_LSUN, 1e6) * LSUN_ERG_S / (4.0 * np.pi * SIGMA_SB_CGS * T_STAR_K**4))
+    with open(filename, "w", encoding="utf-8") as fh:
+        fh.write("2\n")
+        fh.write(f"1 {{len(lam)}}\n\n")
+        fh.write(f"{{r_eff_cm:.6e}} {{MSUN_G:.6e}} 0.0 0.0 0.0\n\n")
+        for val in lam:
+            fh.write(f"{{val:.6e}}\n")
+        fh.write("\n")
+        fh.write(f"{{-T_STAR_K:.2f}}\n")
+
+
+def write_dust_opacity(lam: np.ndarray) -> None:
+    # Master opacity index (RADMC-3D format 2) referencing dustkappa_halosight.inp.
+    with open("dustopac.inp", "w", encoding="utf-8") as fh:
+        fh.write("2\n1\n")
+        fh.write("============================================================================\n")
+        fh.write("1\n0\nhalosight\n")
+        fh.write("----------------------------------------------------------------------------\n")
+
+    # Analytic ISM-like opacity table (RADMC-3D format 3: lam_um, kappa_abs, kappa_sca, g_hg).
+    kappa_v_cgs = 3.2e4
+    with open("dustkappa_halosight.inp", "w", encoding="utf-8") as fh:
+        fh.write("3\n")
+        fh.write(f"{{len(lam)}}\n")
+        for val in lam:
+            if val <= 2.5:
+                k_ext = kappa_v_cgs * (0.55 / val) ** 1.15
+            else:
+                k_ext = kappa_v_cgs * (0.55 / 2.5) ** 1.15 * (2.5 / val) ** DUST_BETA
+            albedo = float(np.clip(0.62 * np.exp(-0.35 * max(val - 0.55, 0.0)), 0.01, 0.72))
+            kappa_sca = max(k_ext * albedo, 1e-6)
+            kappa_abs = max(k_ext * (1.0 - albedo), 1e-6)
+            g_hg = float(np.clip(0.55 / (1.0 + 0.4 * val), 0.0, 0.8))
+            fh.write(f"{{val:.6e}} {{kappa_abs:.6e}} {{kappa_sca:.6e}} {{g_hg:.4f}}\n")
+
+
 def main() -> None:
-    write_wavelength_grid()
+    write_radmc3d_inp()
+    lam = write_wavelength_grid()
     xc, yc, zc = write_cartesian_grid()
     write_dust_density(xc, yc, zc)
-    print("Wrote wavelength_micron.inp, amr_grid.inp, dust_density.inp.")
+    write_stars_inp(lam)
+    write_dust_opacity(lam)
+    print(
+        "Wrote radmc3d.inp, wavelength_micron.inp, amr_grid.inp, "
+        "dust_density.inp, stars.inp, dustopac.inp, and dustkappa_halosight.inp."
+    )
+
+    if shutil.which("radmc3d") is None:
+        print(
+            "radmc3d binary not found on PATH; input deck is ready. "
+            "Install RADMC-3D and re-run `python3 run_radmc3d.py`.",
+            file=sys.stderr,
+        )
+        return
+
     # Run Monte Carlo thermal equilibrium, SED, optical image, and ALMA sub-mm image:
     subprocess.run(["radmc3d", "mctherm"], check=True)
     subprocess.run(["radmc3d", "sed", "incl", f"{{INCL_DEG:.2f}}"], check=True)
@@ -1027,6 +1134,33 @@ if __name__ == "__main__":
     main()
 "#
     )
+}
+
+/// Unnormalized thermal dust + warm PDR + PAH mid-IR emission shape (`lambda L_lambda`)
+/// evaluated at a rest-frame wavelength `lam_rest_um` [um].
+fn eval_dust_shape(lam_rest_um: f64, t_dust_k: f64, t_warm_k: f64, beta: f64) -> f64 {
+    let lam = lam_rest_um.max(0.05);
+    // Modified blackbody lambda L_lambda ~ nu * kappa_nu * B_nu(T) ~ lam^-(1+beta) * B_nu(T).
+    let nu_rel = 1.0 / lam;
+    let cold = nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_dust_k);
+    let warm = 0.025 * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm_k);
+    // PAH features at 3.3, 6.2, 7.7, 8.6, 11.3, 12.7 um.
+    let pah_bands: [(f64, f64, f64); 6] = [
+        (3.3, 0.14, 0.18),
+        (6.2, 0.28, 0.55),
+        (7.7, 0.45, 1.00),
+        (8.6, 0.28, 0.42),
+        (11.3, 0.35, 0.65),
+        (12.7, 0.40, 0.35),
+    ];
+    let mut pah = 0.0;
+    for (c, sig, amp) in pah_bands {
+        pah += amp * (-0.5 * ((lam - c) / sig).powi(2)).exp();
+    }
+    // Scale PAH relative to peak cold dust emission.
+    let peak_lam = 2898.0 / t_dust_k;
+    let cold_peak = (1.0 / peak_lam) * peak_lam.powf(-beta) * planck_nu_rel(peak_lam, t_dust_k);
+    cold + warm + 0.075 * cold_peak * pah
 }
 
 /// Run the SKIRT / RADMC-3D 3D Dust Radiative Transfer preview and exporters.
@@ -1162,27 +1296,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let mut dust_integral = 0.0_f64;
     for (i, &lam) in lambdas.iter().enumerate() {
         let w = if i == 0 || i == n_sed - 1 { 0.5 } else { 1.0 } * d_ln;
-        // Modified blackbody lambda L_lambda ~ nu * kappa_nu * B_nu(T) ~ lam^-(1+beta) * B_nu(T).
-        let nu_rel = 1.0 / lam;
-        let cold = nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_dust_k);
-        let warm = 0.025 * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm_k);
-        // PAH features at 3.3, 6.2, 7.7, 8.6, 11.3, 12.7 um.
-        let pah_bands: [(f64, f64, f64); 6] = [
-            (3.3, 0.14, 0.18),
-            (6.2, 0.28, 0.55),
-            (7.7, 0.45, 1.00),
-            (8.6, 0.28, 0.42),
-            (11.3, 0.35, 0.65),
-            (12.7, 0.40, 0.35),
-        ];
-        let mut pah = 0.0;
-        for (c, sig, amp) in pah_bands {
-            pah += amp * (-0.5 * ((lam - c) / sig).powi(2)).exp();
-        }
-        // Scale PAH relative to peak cold dust emission.
-        let peak_lam = 2898.0 / t_dust_k;
-        let cold_peak = (1.0 / peak_lam) * peak_lam.powf(-beta) * planck_nu_rel(peak_lam, t_dust_k);
-        let val = cold + warm + 0.075 * cold_peak * pah;
+        let val = eval_dust_shape(lam, t_dust_k, t_warm_k, beta);
         dust_shape.push(val);
         dust_integral += val * w;
     }
@@ -1194,7 +1308,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     };
 
     // Observed-frame flux density conversion:
-    // F_nu (mJy) = (1 + z) * (lambda L_lambda) / (4 pi D_L^2 nu_rest) * 1e26
+    // F_nu (mJy) = (1 + z) * (lambda L_lambda)_rest / (4 pi D_L^2 nu_rest) * 1e26
     // Using Lsun = 3.828e33 erg/s, Mpc = 3.08567758e24 cm, c = 2.99792458e14 um/s:
     let d_l_mpc = luminosity_distance_mpc(redshift);
     let d_l_cm = d_l_mpc * 3.08567758e24;
@@ -1203,8 +1317,6 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let mut sed = Vec::with_capacity(n_sed);
     let mut l_ir_lsun = 0.0_f64;
     let mut l_dust_total = 0.0_f64;
-    let mut alma_flux_mjy = 0.0_f64;
-    let mut best_alma_diff = f64::INFINITY;
     let mut l_opt_lsun = 1e9_f64;
     let mut best_opt_diff = f64::INFINITY;
 
@@ -1220,11 +1332,6 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         let nu_rest_hz = 2.99792458e14 / lam;
         let f_nu_mjy = flux_prefactor * l_total / nu_rest_hz;
 
-        let alma_diff = (lam - alma_band_um).abs();
-        if alma_diff < best_alma_diff {
-            best_alma_diff = alma_diff;
-            alma_flux_mjy = f_nu_mjy;
-        }
         let opt_diff = (lam - optical_band_um).abs();
         if opt_diff < best_opt_diff {
             best_opt_diff = opt_diff;
@@ -1245,6 +1352,23 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         });
     }
 
+    // Evaluate observed-frame ALMA flux directly at the corresponding rest-frame wavelength
+    // lambda_rest = lambda_obs / (1 + z), avoiding >1000 um grid truncation and frame mixing.
+    let alma_rest_um = (alma_band_um / (1.0 + redshift)).max(1.0);
+    let alma_band_optics = dust_optics(alma_rest_um, dust_mix_id, beta);
+    let l_star_alma = intrinsic_stellar_sed_lsun(alma_rest_um, mstar_msun, sfr);
+    let (d_tr_alma, s_tr_alma) = slab_transmission_and_scatter(
+        tau_v_inclined * alma_band_optics.k_ext,
+        alma_band_optics.albedo,
+        alma_band_optics.g_hg,
+        inclination_deg,
+        zd_over_zstar,
+    );
+    let l_att_alma = l_star_alma * (d_tr_alma + s_tr_alma);
+    let l_dust_alma = eval_dust_shape(alma_rest_um, t_dust_k, t_warm_k, beta) * dust_norm;
+    let nu_rest_alma_hz = 2.99792458e14 / alma_rest_um;
+    let alma_flux_mjy = flux_prefactor * (l_att_alma + l_dust_alma) / nu_rest_alma_hz;
+
     let opt_v = dust_optics(0.55, dust_mix_id, beta);
     let (dir_v, sca_v) = slab_transmission_and_scatter(
         tau_v_inclined * opt_v.k_ext,
@@ -1257,7 +1381,6 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
 
     let fov_kpc = (8.0 * r_d_kpc).clamp(6.0, 80.0);
     let opt_band_optics = dust_optics(optical_band_um, dust_mix_id, beta);
-    let alma_band_optics = dust_optics(alma_band_um, dust_mix_id, beta);
 
     let (optical_map, optical_map_peak_mjy_sr, alma_map, alma_map_peak_mjy_sr, tau_v_map, tau_v_map_peak) =
         synthesize_2d_maps(
@@ -1273,6 +1396,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
             alma_band_optics.k_ext,
             l_opt_lsun,
             alma_flux_mjy,
+            alma_rest_um,
             t_dust_k,
         );
 
@@ -1295,10 +1419,13 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         r_d_kpc,
         z_d_kpc,
         mdust_msun,
+        l_bol_stellar,
+        beta,
         optical_band_um,
         alma_band_um,
         map_size,
         fov_kpc,
+        num_photons,
     );
 
     let energy_balance_ratio = if l_abs_bol > 0.0 {
@@ -1493,5 +1620,101 @@ mod tests {
         );
         assert_eq!(status.recommended_skirt_command, "skirt halosight.ski");
         assert_eq!(status.recommended_radmc3d_command, "python3 run_radmc3d.py");
+        // Verify no raw host filesystem path fields are serialized into HTTP JSON.
+        let serialized = serde_json::to_value(&status).unwrap();
+        assert!(serialized.get("skirt_cli_path").is_none());
+        assert!(serialized.get("radmc3d_cli_path").is_none());
+    }
+
+    #[test]
+    fn test_alma_flux_beyond_1000um_and_rest_frame_conversion() {
+        // At low z, 1300 um lies further down the Rayleigh-Jeans tail than 1000 um,
+        // so F_nu(1300 um) must be strictly lower than F_nu(1000 um) (no endpoint clamping).
+        let f_1000 = run_skirt_toolkit(&SkirtToolkitRequest {
+            redshift: 0.01,
+            alma_band_um: 1000.0,
+            map_size: 16,
+            ..Default::default()
+        });
+        let f_1300 = run_skirt_toolkit(&SkirtToolkitRequest {
+            redshift: 0.01,
+            alma_band_um: 1300.0,
+            map_size: 16,
+            ..Default::default()
+        });
+        assert!(
+            f_1300.alma_flux_mjy < f_1000.alma_flux_mjy * 0.6,
+            "Expected F_nu(1300 um)={} << F_nu(1000 um)={}",
+            f_1300.alma_flux_mjy,
+            f_1000.alma_flux_mjy
+        );
+
+        // At z = 2.5, observed 1300 um corresponds to rest-frame ~371 um (near dust peak),
+        // giving substantially higher flux than evaluating at rest-frame 1300 um.
+        let high_z = run_skirt_toolkit(&SkirtToolkitRequest {
+            preset: "high_z_submm".to_string(),
+            redshift: 2.5,
+            sfr_msun_yr: 280.0,
+            log10_mstar_msun: 11.1,
+            log10_mdust_msun: Some(8.9),
+            alma_band_um: 1300.0,
+            map_size: 16,
+            ..Default::default()
+        });
+        assert!(high_z.alma_flux_mjy.is_finite() && high_z.alma_flux_mjy > 0.1);
+    }
+
+    #[test]
+    fn test_alma_map_morphology_tracks_selected_wavelength() {
+        // Shorter rest-frame wavelength (450 um) is more sensitive to the warmer central dust
+        // than 1300 um, producing a higher center-to-outer brightness ratio.
+        let m450 = run_skirt_toolkit(&SkirtToolkitRequest {
+            inclination_deg: 0.0,
+            redshift: 0.0,
+            alma_band_um: 450.0,
+            map_size: 24,
+            ..Default::default()
+        });
+        let m1300 = run_skirt_toolkit(&SkirtToolkitRequest {
+            inclination_deg: 0.0,
+            redshift: 0.0,
+            alma_band_um: 1300.0,
+            map_size: 24,
+            ..Default::default()
+        });
+        let n = m450.map_size;
+        let center_idx = (n / 2) * n + (n / 2);
+        let outer_idx = (n / 2) * n + 2;
+        let ratio_450 = m450.alma_map[center_idx] / m450.alma_map[outer_idx].max(1e-30);
+        let ratio_1300 = m1300.alma_map[center_idx] / m1300.alma_map[outer_idx].max(1e-30);
+        assert!(
+            ratio_450 > ratio_1300,
+            "Expected warmer-core contrast at 450 um ({ratio_450:.4}) > 1300 um ({ratio_1300:.4})"
+        );
+    }
+
+    #[test]
+    fn test_run_radmc3d_py_writes_all_required_inputs() {
+        let resp = run_skirt_toolkit(&SkirtToolkitRequest {
+            alma_band_um: 1300.0,
+            map_size: 16,
+            ..Default::default()
+        });
+        let py = &resp.run_radmc3d_py;
+        for required in [
+            "radmc3d.inp",
+            "wavelength_micron.inp",
+            "amr_grid.inp",
+            "dust_density.inp",
+            "stars.inp",
+            "dustopac.inp",
+            "dustkappa_halosight.inp",
+            "shutil.which(\"radmc3d\")",
+        ] {
+            assert!(
+                py.contains(required),
+                "run_radmc3d.py missing required entry: {required}"
+            );
+        }
     }
 }

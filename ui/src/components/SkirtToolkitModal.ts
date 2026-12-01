@@ -49,9 +49,7 @@ interface SkirtExternalEngineStatus {
   active_engine: string;
   dual_engine_mode: string;
   skirt_cli_detected: boolean;
-  skirt_cli_path: string | null;
   radmc3d_cli_detected: boolean;
-  radmc3d_cli_path: string | null;
   recommended_skirt_command: string;
   recommended_radmc3d_command: string;
 }
@@ -476,10 +474,12 @@ export class SkirtToolkitModal {
   private preset = 'mw_spiral';
   private inclinationDeg = 60.0;
   private log10Mstar = 10.6;
+  private log10Mdust: number | null = null;
   private sfr = 2.5;
   private dustToMetal = 0.30;
   private scaleRadiusKpc = 3.2;
   private dustScaleHeightKpc = 0.22;
+  private stellarScaleHeightKpc = 0.55;
   private dustMix = 'themis';
   private dustBeta = 1.80;
   private redshift = 0.01;
@@ -488,6 +488,7 @@ export class SkirtToolkitModal {
 
   private data: SkirtToolkitResponse | null = null;
   private reqSeq = 0;
+  private abortCtrl: AbortController | null = null;
   private fetchTimer: number | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private onKeyDownBound: (ev: KeyboardEvent) => void;
@@ -546,6 +547,9 @@ export class SkirtToolkitModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
+    this.reqSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.fetchTimer !== null) {
@@ -557,6 +561,13 @@ export class SkirtToolkitModal {
   }
 
   dispose(): void {
+    this.reqSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
     document.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
@@ -799,10 +810,13 @@ export class SkirtToolkitModal {
       }
     });
 
-    const onInput = (ev: Event): void => {
+    const onControlEvent = (ev: Event): void => {
       const el = ev.target as HTMLInputElement | HTMLSelectElement | null;
       const key = el?.dataset.input;
       if (!el || !key) return;
+      const isSelect = el.tagName === 'SELECT';
+      if (isSelect && ev.type !== 'change') return;
+      if (!isSelect && ev.type !== 'input') return;
 
       if (key === 'preset') {
         this.applyPreset(el.value);
@@ -810,10 +824,19 @@ export class SkirtToolkitModal {
       }
       if (key === 'inclination_deg') this.inclinationDeg = Number(el.value);
       else if (key === 'dust_mix') this.dustMix = el.value;
-      else if (key === 'log10_mstar') this.log10Mstar = Number(el.value);
-      else if (key === 'sfr') this.sfr = Number(el.value);
-      else if (key === 'dtm') this.dustToMetal = Number(el.value);
-      else if (key === 'scale_radius_kpc') this.scaleRadiusKpc = Number(el.value);
+      else if (key === 'log10_mstar') {
+        this.log10Mstar = Number(el.value);
+        this.log10Mdust = null;
+        this.preset = 'custom';
+      } else if (key === 'sfr') {
+        this.sfr = Number(el.value);
+        this.log10Mdust = null;
+        this.preset = 'custom';
+      } else if (key === 'dtm') {
+        this.dustToMetal = Number(el.value);
+        this.log10Mdust = null;
+        this.preset = 'custom';
+      } else if (key === 'scale_radius_kpc') this.scaleRadiusKpc = Number(el.value);
       else if (key === 'dust_scale_height_kpc') this.dustScaleHeightKpc = Number(el.value);
       else if (key === 'dust_beta') this.dustBeta = Number(el.value);
       else if (key === 'alma_band_um') this.almaBandUm = Number(el.value);
@@ -822,8 +845,8 @@ export class SkirtToolkitModal {
       this.syncReadouts();
       this.scheduleRun();
     };
-    this.el.addEventListener('input', onInput);
-    this.el.addEventListener('change', onInput);
+    this.el.addEventListener('input', onControlEvent);
+    this.el.addEventListener('change', onControlEvent);
 
     for (const canvas of [this.optCanvas, this.almaCanvas, this.tauCanvas]) {
       canvas.addEventListener('mousemove', (ev) => this.handleMapHover(canvas, ev));
@@ -836,10 +859,12 @@ export class SkirtToolkitModal {
     if (found) {
       this.inclinationDeg = found.inclination_deg;
       this.log10Mstar = found.log10_mstar_msun;
+      this.log10Mdust = found.log10_mdust_msun;
       this.sfr = found.sfr_msun_yr;
       this.dustToMetal = found.dust_to_metal_ratio;
       this.scaleRadiusKpc = found.scale_radius_kpc;
       this.dustScaleHeightKpc = found.dust_scale_height_kpc;
+      this.stellarScaleHeightKpc = found.stellar_scale_height_kpc;
       this.dustMix = found.dust_mix;
       this.dustBeta = found.dust_beta;
       this.redshift = found.redshift;
@@ -898,40 +923,63 @@ export class SkirtToolkitModal {
   }
 
   private async runModel(): Promise<void> {
+    if (!this.openFlag) return;
     const seq = ++this.reqSeq;
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     this.statusEl.textContent = 'Running...';
     try {
+      const payload: Record<string, unknown> = {
+        preset: this.preset,
+        inclination_deg: this.inclinationDeg,
+        log10_mstar_msun: this.log10Mstar,
+        sfr_msun_yr: this.sfr,
+        dust_to_metal_ratio: this.dustToMetal,
+        scale_radius_kpc: this.scaleRadiusKpc,
+        dust_scale_height_kpc: this.dustScaleHeightKpc,
+        stellar_scale_height_kpc: this.stellarScaleHeightKpc,
+        dust_mix: this.dustMix,
+        dust_beta: this.dustBeta,
+        redshift: this.redshift,
+        alma_band_um: this.almaBandUm,
+        map_size: 48,
+        num_photons: this.numPhotons,
+      };
+      if (this.log10Mdust !== null) {
+        payload.log10_mdust_msun = this.log10Mdust;
+      }
       const resp = await fetch(`${API_BASE}/api/toolkits/skirt/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          preset: this.preset,
-          inclination_deg: this.inclinationDeg,
-          log10_mstar_msun: this.log10Mstar,
-          sfr_msun_yr: this.sfr,
-          dust_to_metal_ratio: this.dustToMetal,
-          scale_radius_kpc: this.scaleRadiusKpc,
-          dust_scale_height_kpc: this.dustScaleHeightKpc,
-          dust_mix: this.dustMix,
-          dust_beta: this.dustBeta,
-          redshift: this.redshift,
-          alma_band_um: this.almaBandUm,
-          map_size: 48,
-          num_photons: this.numPhotons,
-        }),
+        signal: ctrl.signal,
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as SkirtToolkitResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || !this.openFlag || ctrl.signal.aborted) return;
       this.data = json;
       this.statusEl.textContent = json.dust_mix_label;
       this.renderKpis();
       this.renderCodePreview();
-      requestAnimationFrame(() => this.redrawAll());
+      requestAnimationFrame(() => {
+        if (this.openFlag && seq === this.reqSeq) this.redrawAll();
+      });
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (
+        seq !== this.reqSeq ||
+        !this.openFlag ||
+        ctrl.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('SKIRT preview failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+      }
     }
   }
 
@@ -1152,13 +1200,33 @@ export class SkirtToolkitModal {
       ctx.stroke();
       ctx.fillText(`${lamTick} μm`, x - 14, padT + ph + 14);
     }
+    const fmtPow10 = (exp: number): string => {
+      const supMap: Record<string, string> = {
+        '-': '⁻',
+        '0': '⁰',
+        '1': '¹',
+        '2': '²',
+        '3': '³',
+        '4': '⁴',
+        '5': '⁵',
+        '6': '⁶',
+        '7': '⁷',
+        '8': '⁸',
+        '9': '⁹',
+      };
+      const sup = String(exp)
+        .split('')
+        .map((ch) => supMap[ch] ?? ch)
+        .join('');
+      return `10${sup}`;
+    };
     for (let ly = Math.ceil(yMin); ly <= Math.floor(yMax); ly++) {
       const y = padT + (1 - (ly - yMin) / (yMax - yMin)) * ph;
       ctx.beginPath();
       ctx.moveTo(padL, y);
       ctx.lineTo(padL + pw, y);
       ctx.stroke();
-      ctx.fillText(`10^${ly}`, 6, y + 3);
+      ctx.fillText(fmtPow10(ly), 6, y + 3);
     }
 
     const drawCurve = (

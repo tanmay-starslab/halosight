@@ -2404,6 +2404,13 @@ function bootstrap(): void {
       case 'dust-pol':
         openDustPolarization();
         return true;
+      case 'skirt':
+      case 'skirt-toolkit':
+      case 'skirt-radmc3d':
+      case 'skirt-radmc3d-toolkit':
+      case 'radmc3d':
+        openSkirtToolkit();
+        return true;
       case 'mhd-topology':
       case 'mhd':
         openMhdTopology();
