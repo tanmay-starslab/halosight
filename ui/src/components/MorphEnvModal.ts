@@ -1857,7 +1857,7 @@ export class MorphEnvModal {
     const mt = m.metrics;
     const ph = m.photometry;
     const lines = [
-      '# Cosmic Gas Studio Optical Morphology, Photometry & Cosmic Web Export',
+      '# HaloSight Optical Morphology, Photometry & Cosmic Web Export',
       `# Source: ${m.source_label}`,
       'metric,value,unit',
       `sersic_n,${mt.sersic.sersic_n.toFixed(4)},dimensionless`,
@@ -1914,7 +1914,7 @@ export class MorphEnvModal {
     ctx.fillStyle = pal.text;
     ctx.font = '600 15px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
-      `Cosmic Gas Studio — Optical Morphology, UVJ & Cosmic Web (${this.morphData?.source_label ?? this.preset})`,
+      `HaloSight — Optical Morphology, UVJ & Cosmic Web (${this.morphData?.source_label ?? this.preset})`,
       18,
       26,
     );

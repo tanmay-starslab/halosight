@@ -1,18 +1,26 @@
-# Cosmic Gas Studio
+<p align="center">
+  <img src="docs/media/halosight-icon.png" alt="HaloSight Prismatic Halo app icon" width="112" height="112">
+</p>
 
-**Real-time 3D volumetric visualization, synthetic quasar absorption spectroscopy, and multiphase gas analysis for cosmological hydrodynamical simulations.**
+<h1 align="center">HaloSight</h1>
 
-Written in Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0.
+<p align="center">
+  <strong>Real-time 3D volumetric visualization, synthetic quasar absorption spectroscopy, and multiphase gas analysis for cosmological hydrodynamical simulations.</strong>
+</p>
 
-![Cosmic Gas Studio Research Mode showing 3D volumetric TNG50-1 halo rendering, live 12-ion Voigt absorption spectra across quasar sightlines, and high-resolution Ion Zoom component decomposition](docs/readme/media/research_hero.gif)
+<p align="center">
+  Written in Rust (<code>cgs-core</code>, <code>cgs-server</code>, <code>cgs-cli</code>), TypeScript/WebGL2 (<code>ui/</code>), and Tauri 2.0.
+</p>
 
-*Research Mode on TNG50-1 Subhalo 488530: real-time 3D volumetric gas rendering linked to 12-ion FP64 Voigt absorption spectra, interactive quasar sightline stepping, and component-level Ion Zoom.*
+![HaloSight Research Mode showing 3D volumetric TNG50-1 halo rendering, live 12-ion Voigt absorption spectra across quasar sightlines, and high-resolution Ion Zoom component decomposition](docs/media/halosight-hero.gif)
+
+*HaloSight Research Mode on TNG50-1 Subhalo 488530: real-time 3D volumetric gas rendering linked to 12-ion FP64 Voigt absorption spectra, interactive quasar sightline stepping, and component-level Ion Zoom.*
 
 ---
 
 ## Overview
 
-Cosmic Gas Studio loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIRE-2/GIZMO, SWIFT/EAGLE, SIMBA, RAMSES, Enzo/FOGGIE, Tipsy, and FITS cubes) into a local Rust engine and links 3D volumetric rendering directly to synthetic absorption spectra, 2D projected field maps, and phase-space diagnostics.
+HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIRE-2/GIZMO, SWIFT/EAGLE, SIMBA, RAMSES, Enzo/FOGGIE, Tipsy, and FITS cubes) into a local Rust engine and links 3D volumetric rendering directly to synthetic absorption spectra, 2D projected field maps, and phase-space diagnostics.
 
 - **Volumetric 3D & Sightline Ray-Casting:** Interactive WebGL2 raymarching over nested `256^3` grids alongside exact SALSA Voronoi ray-stepping through unstructured gas cells in `cgs-core`.
 - **Multi-Ion Absorption Spectroscopy:** 16-ion UV/EUV/X-ray Voigt synthesis using FP64 Weideman quadrature, instrumental LSF convolution (e.g., HST/COS, Keck/HIRES, XRISM), component decomposition, apparent optical depth (AOD), and `Δv_90` kinematics.
@@ -37,7 +45,7 @@ All screenshots below are un-retouched captures from Research Mode and adapt to 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/studio-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/readme/studio-light.png">
-  <img src="docs/readme/studio-dark.png" alt="Cosmic Gas Studio Research Mode showing the Atlas catalog sidebar, 3D WebGL2 TNG50-1 halo, and 12-ion absorption spectra grid" width="100%">
+  <img src="docs/readme/studio-dark.png" alt="HaloSight Research Mode showing the Atlas catalog sidebar, 3D WebGL2 TNG50-1 halo, and 12-ion absorption spectra grid" width="100%">
 </picture>
 
 *Split Research workspace: simulation Atlas (left), 3D volumetric gas density with active quasar sightline (center), and 12-ion synthetic absorption grid with column density readouts and instrument LSF controls (right).*
@@ -122,9 +130,9 @@ See [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make des
 
 ## Architecture
 
-Cosmic Gas Studio separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum HTTP + WebSocket workstation server (`cgs-server`) and the lazy code-split TypeScript + WebGL2 frontend (`ui/`), with off-thread WebWorker binary volume decoding. See [ARCHITECTURE.md](ARCHITECTURE.md) for system invariants (C1–C6), binary wire formats (`CGS1`, `CGS3`, `TNGS`), and ADRs.
+HaloSight separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum HTTP + WebSocket workstation server (`cgs-server`) and the lazy code-split TypeScript + WebGL2 frontend (`ui/`), with off-thread WebWorker binary volume decoding. See [ARCHITECTURE.md](ARCHITECTURE.md) for system invariants (C1–C6), binary wire formats (`CGS1`, `CGS3`, `TNGS`), and ADRs.
 
-<img src="assets/diagrams/architecture.svg" alt="Cosmic Gas Studio four-tier architecture diagram" width="900">
+<img src="assets/diagrams/architecture.svg" alt="HaloSight four-tier architecture diagram" width="900">
 
 <details>
 <summary><b>Radiative-Transfer Physics Pipeline</b></summary>
@@ -155,7 +163,7 @@ Release builds (`cargo build --release --workspace`) measured against `cgs-serve
 
 ## Desktop Releases
 
-Standalone desktop installers bundle `cgs-core`, the embedded `cgs-server`, and the WebGL2 UI with no Rust or Python toolchain required. Download from [GitHub Releases](https://github.com/tanmay-starslab/cosmic-gas-studio/releases).
+Standalone desktop installers bundle `cgs-core`, the embedded `cgs-server`, and the WebGL2 UI with no Rust or Python toolchain required. Download from [GitHub Releases](https://github.com/tanmay-starslab/halosight/releases).
 
 | Platform | Architecture | Installer Format |
 | :--- | :--- | :--- |
@@ -163,9 +171,9 @@ Standalone desktop installers bundle `cgs-core`, the embedded `cgs-server`, and 
 | **Windows** | 64-bit (`x86_64`) | `.msi`, `-setup.exe` |
 | **Linux** | 64-bit (`x86_64`) | `.AppImage`, `.deb`, `.rpm` |
 
-> **macOS First Launch:** Release `.dmg` builds are ad-hoc signed rather than Apple-notarized. After moving **Cosmic Gas Studio.app** to `/Applications`, run once in Terminal:
+> **macOS First Launch:** Release `.dmg` builds are ad-hoc signed rather than Apple-notarized. After moving **HaloSight.app** to `/Applications`, run once in Terminal:
 > ```bash
-> xattr -cr "/Applications/Cosmic Gas Studio.app"
+> xattr -cr "/Applications/HaloSight.app"
 > ```
 
 ---
@@ -188,16 +196,16 @@ Standalone desktop installers bundle `cgs-core`, the embedded `cgs-server`, and 
 
 ## Citation and License
 
-If Cosmic Gas Studio contributes to your research, please cite [CITATION.cff](CITATION.cff) alongside the simulation suites and CLOUDY tables documented in [USEOFDATA.md](USEOFDATA.md):
+If HaloSight contributes to your research, please cite [CITATION.cff](CITATION.cff) alongside the simulation suites and CLOUDY tables documented in [USEOFDATA.md](USEOFDATA.md):
 
 ```bibtex
-@software{Singh2026CosmicGasStudio,
+@software{Singh2026HaloSight,
   author       = {Singh, Tanmay},
-  title        = {{Cosmic Gas Studio: Real-Time Multiphase Astrophysics Engine and Native Workstation}},
+  title        = {{HaloSight: Real-Time Multiphase Astrophysics Engine and Native Workstation}},
   year         = {2026},
   version      = {0.6.0},
   institution  = {Arizona State University (StarsLab)},
-  url          = {https://github.com/tanmay-starslab/cosmic-gas-studio},
+  url          = {https://github.com/tanmay-starslab/halosight},
   license      = {MIT}
 }
 ```

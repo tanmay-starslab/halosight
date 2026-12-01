@@ -5664,7 +5664,7 @@ export class AnalysisView {
       ctx.fillStyle = pal.textPrimary;
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        `Cosmic Gas Studio — ${st.activeObject.name} (${st.activeObject.scale})  ${modeTxt}${refTxt}${activeTxt}`,
+        `HaloSight — ${st.activeObject.name} (${st.activeObject.scale})  ${modeTxt}${refTxt}${activeTxt}`,
         12,
         headerH / 2,
       );

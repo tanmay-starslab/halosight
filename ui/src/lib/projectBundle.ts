@@ -319,7 +319,7 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
   const bundle: CgsProjectBundle = {
     schema_version: cleanText(obj.schema_version, CGS_PROJECT_SCHEMA_VERSION, 24),
     app_version: cleanText(obj.app_version, '0.6.0', 24),
-    title: cleanText(obj.title, 'Untitled Cosmic Gas Studio Project', 120),
+    title: cleanText(obj.title, 'Untitled HaloSight Project', 120),
     author: cleanText(obj.author, '', 80),
     notes: cleanText(obj.notes, '', 1000),
     created_utc: cleanText(obj.created_utc, new Date(0).toISOString(), 40),

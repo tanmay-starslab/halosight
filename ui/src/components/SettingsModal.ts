@@ -10,6 +10,7 @@ import {
   AI_PROVIDER_DEFAULTS,
   AI_PROVIDER_ORDER,
   AI_TOOL_CATALOG,
+  BRAND_LOGO_OPTIONS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
   getAiProviderApiKey,
@@ -23,6 +24,7 @@ import {
   type AiReasoningEffort,
   type AiToolId,
   type AiToolPolicy,
+  type BrandLogoId,
   type CacheQuotaMb,
   type CameraProjectionMode,
   type ContinuumOrder,
@@ -529,6 +531,38 @@ export class SettingsModal {
                     <button type="button" class="segmented-btn active" data-setting-seg="themePreference" data-value="dark">Dark</button>
                     <button type="button" class="segmented-btn" data-setting-seg="themePreference" data-value="light">Light</button>
                     <button type="button" class="segmented-btn" data-setting-seg="themePreference" data-value="system">System</button>
+                  </div>
+                </div>
+
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="app logo brand icon halosight solar sapphire liquid crystal obsidian gloss chromatic glass favicon">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">App Logo</div>
+                    <div class="settings-row-sub">Choose your Prismatic Halo mark for the header and browser tab icon.</div>
+                  </div>
+                  <div class="settings-logo-grid" role="group" aria-label="HaloSight app logo">
+                    ${BRAND_LOGO_OPTIONS.map(
+                      (opt) => `
+                        <button
+                          type="button"
+                          class="settings-logo-tile${opt.id === 'solar_sapphire' ? ' active' : ''}"
+                          data-setting-seg="brandLogo"
+                          data-value="${opt.id}"
+                          aria-pressed="${opt.id === 'solar_sapphire' ? 'true' : 'false'}"
+                        >
+                          <img
+                            class="settings-logo-tile-img"
+                            src="${opt.src}"
+                            alt=""
+                            width="44"
+                            height="44"
+                            loading="lazy"
+                            decoding="async"
+                          />
+                          <span class="settings-logo-tile-label">${escapeHtml(opt.label)}</span>
+                          <span class="settings-logo-tile-sub">${escapeHtml(opt.subtitle)}</span>
+                        </button>
+                      `,
+                    ).join('')}
                   </div>
                 </div>
 
@@ -1462,6 +1496,9 @@ export class SettingsModal {
           case 'themePreference':
             settingsStore.update({ themePreference: val as ThemePreference });
             break;
+          case 'brandLogo':
+            settingsStore.update({ brandLogo: val as BrandLogoId });
+            break;
           case 'mathTypography':
             settingsStore.update({ mathTypography: val as MathTypographyMode });
             break;
@@ -1811,7 +1848,7 @@ export class SettingsModal {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'cosmic-gas-studio-settings.json';
+      a.download = 'halosight-settings.json';
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -2157,6 +2194,7 @@ export class SettingsModal {
 
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
     syncSeg('themePreference', settings.themePreference);
+    syncSeg('brandLogo', settings.brandLogo);
     syncSeg('mathTypography', settings.mathTypography);
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('fontScale', String(settings.fontScale));

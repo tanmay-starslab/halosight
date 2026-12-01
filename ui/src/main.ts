@@ -2416,7 +2416,7 @@ function bootstrap(): void {
       app_version: APP_VERSION,
       title: `${obj.name} (${obj.scale}) Session`,
       author: '',
-      notes: `Captured from Cosmic Gas Studio v${APP_VERSION} in ${st.uiMode} mode.`,
+      notes: `Captured from HaloSight v${APP_VERSION} in ${st.uiMode} mode.`,
       created_utc: new Date().toISOString(),
       ui_mode: st.uiMode,
       theme: st.theme,
@@ -3244,7 +3244,7 @@ function bootstrap(): void {
       };
     }
 
-    return { ok: false, error: `Tool '${name}' is not supported in this Cosmic Gas Studio view.` };
+    return { ok: false, error: `Tool '${name}' is not supported in this HaloSight view.` };
   };
 
   const agentDashboardModal = createLazyModal(

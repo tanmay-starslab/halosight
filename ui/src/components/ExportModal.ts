@@ -2299,7 +2299,7 @@ export class ExportModal {
     g.font = `600 18px ${SANS_FONT}`;
     g.textBaseline = 'alphabetic';
     g.textAlign = 'left';
-    const headline = `Cosmic Gas Studio  |  ${ctx.scale}  |  ${ctx.galaxyLabel}`;
+    const headline = `HaloSight  |  ${ctx.scale}  |  ${ctx.galaxyLabel}`;
     g.fillText(headline, padX, 29);
 
     g.fillStyle = pal.inkMuted;
@@ -2455,7 +2455,7 @@ export class ExportModal {
     g.lineTo(W - padX, footerTop);
     g.stroke();
 
-    const bannerText = `Cosmic Gas Studio  |  ${ctx.scale}  |  ${ctx.galaxyLabel}  |  b = ${bStr} kpc  |  CLOUDY c17.03`;
+    const bannerText = `HaloSight  |  ${ctx.scale}  |  ${ctx.galaxyLabel}  |  b = ${bStr} kpc  |  CLOUDY c17.03`;
     g.fillStyle = pal.ink;
     g.font = `500 11.5px ${MONO_FONT}`;
     g.textAlign = 'left';
@@ -2700,7 +2700,7 @@ export class ExportModal {
 
     const python = [
       '#!/usr/bin/env python3',
-      `"""Reproducible Cosmic Gas Studio script — ${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale})."""`,
+      `"""Reproducible HaloSight script — ${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale})."""`,
       'from cgs_client import CgsClient',
       '',
       `with CgsClient("${baseUrl}") as cgs:`,

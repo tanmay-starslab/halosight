@@ -1418,7 +1418,7 @@ export class DiskIsmModal {
     ctx.fillStyle = c.text;
     ctx.font = '600 18px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
     ctx.fillText(
-      `Cosmic Gas Studio — Disk Kinematics & HI/H2 Lab (${this.kinematics.snapshot_name})`,
+      `HaloSight — Disk Kinematics & HI/H2 Lab (${this.kinematics.snapshot_name})`,
       gap,
       26,
     );

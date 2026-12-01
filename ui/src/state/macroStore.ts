@@ -1,7 +1,7 @@
 /**
  * Wave 46A — Reactive ParaView-Style Python Pipeline Macro Recording Store.
  *
- * Tracks interactive Cosmic Gas Studio observatory operations into a deterministic
+ * Tracks interactive HaloSight observatory operations into a deterministic
  * `MacroPipeline` AST (`schema_version: "1.0"`) compatible with the pure-Rust
  * Python (`.py`), Jupyter Notebook (`.ipynb`, nbformat 4.5), and Batch Sweep compilers.
  */
@@ -398,8 +398,8 @@ export class MacroStore {
   constructor() {
     this.state = {
       isRecording: false,
-      title: 'Cosmic Gas Studio Analysis Pipeline',
-      description: 'Reproducible multi-ion CGM/ICM pipeline recorded from Cosmic Gas Studio.',
+      title: 'HaloSight Analysis Pipeline',
+      description: 'Reproducible multi-ion CGM/ICM pipeline recorded from HaloSight.',
       activeObjectSummary: 'TNG50-1 #472 (CGM)',
       steps: [],
       paramOverrides: {},
@@ -635,7 +635,7 @@ export class MacroStore {
   buildPipelinePayload(): MacroPipeline {
     return {
       schema_version: '1.0',
-      title: this.state.title.trim() || 'Cosmic Gas Studio Pipeline',
+      title: this.state.title.trim() || 'HaloSight Pipeline',
       description: this.state.description,
       cgs_version: APP_VERSION,
       created_at_iso: this.createdAtIso,

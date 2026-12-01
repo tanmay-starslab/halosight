@@ -1971,7 +1971,7 @@ export class ScalingExplorerModal {
       ctx.font = '600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`Cosmic Gas Studio | ${preset.title}`, bounds.left, 22);
+      ctx.fillText(`HaloSight | ${preset.title}`, bounds.left, 22);
       ctx.fillStyle = tickColor;
       ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'right';
@@ -2441,7 +2441,7 @@ export class ScalingExplorerModal {
       ctx.font = '600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`Cosmic Gas Studio | ${q.y_meta.label} vs. ${q.x_meta.label}`, left, 22);
+      ctx.fillText(`HaloSight | ${q.y_meta.label} vs. ${q.x_meta.label}`, left, 22);
       ctx.fillStyle = tickColor;
       ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'right';
@@ -3032,7 +3032,7 @@ export class ScalingExplorerModal {
       const rTxt = q.pearson_r !== null ? `, Pearson $r = ${q.pearson_r.toFixed(3)}$` : '';
       const rhoTxt = q.spearman_rho !== null ? `, Spearman $\\rho = ${q.spearman_rho.toFixed(3)}$` : '';
       lines.push(
-        `\\tablecomments{Cosmic Gas Studio Supplementary Catalog Auto-Joiner ($N = ${q.total_matched}$${rTxt}${rhoTxt}).}`,
+        `\\tablecomments{HaloSight Supplementary Catalog Auto-Joiner ($N = ${q.total_matched}$${rTxt}${rhoTxt}).}`,
       );
       lines.push('\\end{deluxetable*}');
       const ok = await copyTextSafe(`${lines.join('\n')}\n`);
@@ -3054,7 +3054,7 @@ export class ScalingExplorerModal {
 
     const lines: string[] = [
       '\\begin{deluxetable*}{lrrrrrr}',
-      '\\tablecaption{Cosmic Gas Studio Cross-Suite Sample Summary (' +
+      '\\tablecaption{HaloSight Cross-Suite Sample Summary (' +
         escapeLatex(preset.title) +
         '; Scale: ' +
         escapeLatex(this.scaleFilter) +
@@ -3090,7 +3090,7 @@ export class ScalingExplorerModal {
 
     lines.push('\\enddata');
     lines.push(
-      `\\tablecomments{Exported from Cosmic Gas Studio Catalog Scaling Explorer ($N = ${this.plottedPoints.length}$ plotted / ${this.filteredCount} filtered).}`,
+      `\\tablecomments{Exported from HaloSight Catalog Scaling Explorer ($N = ${this.plottedPoints.length}$ plotted / ${this.filteredCount} filtered).}`,
     );
     lines.push('\\end{deluxetable*}');
 

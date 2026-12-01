@@ -267,7 +267,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
         latest_version: json.latest_version || APP_VERSION,
         update_available: Boolean(json.update_available),
         release_url:
-          json.release_url || 'https://github.com/tanmay-starslab/cosmic-gas-studio/releases',
+          json.release_url || 'https://github.com/tanmay-starslab/halosight/releases',
         notes: json.notes || '',
         assets: Array.isArray(json.assets) ? json.assets : [],
         platform: json.platform || 'desktop',
@@ -284,7 +284,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     current_version: APP_VERSION,
     latest_version: APP_VERSION,
     update_available: false,
-    release_url: 'https://github.com/tanmay-starslab/cosmic-gas-studio/releases',
+    release_url: 'https://github.com/tanmay-starslab/halosight/releases',
     notes: '',
     assets: [],
     platform: 'desktop',

@@ -1675,7 +1675,7 @@ export class IfuViewerModal {
 
     ctx.fillStyle = isLight ? '#111318' : '#f1f5f9';
     ctx.font = '600 15px system-ui, sans-serif';
-    ctx.fillText(`Cosmic Gas Studio | 3D FITS IFU: ${this.meta.name}`, 20, 28);
+    ctx.fillText(`HaloSight | 3D FITS IFU: ${this.meta.name}`, 20, 28);
 
     const mapSize = 270;
     const labels = ['Moment 0 (Flux)', 'Moment 1 (Velocity km/s)', 'Moment 2 (Dispersion km/s)'];

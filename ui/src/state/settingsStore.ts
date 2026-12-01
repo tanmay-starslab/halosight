@@ -7,6 +7,54 @@ export type MathTypographyMode = 'latex' | 'plain';
 export type UiDensityMode = 'compact' | 'standard';
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type FontScalePct = 90 | 100 | 110 | 120;
+export type BrandLogoId =
+  | 'solar_sapphire'
+  | 'liquid_crystal'
+  | 'obsidian_gloss'
+  | 'chromatic_glass';
+
+export interface BrandLogoOption {
+  id: BrandLogoId;
+  label: string;
+  subtitle: string;
+  src: string;
+  faviconSrc: string;
+}
+
+export const BRAND_LOGO_OPTIONS: readonly BrandLogoOption[] = [
+  {
+    id: 'solar_sapphire',
+    label: 'Solar Sapphire',
+    subtitle: 'Gold & sapphire',
+    src: '/brand/halosight-solar-sapphire.png',
+    faviconSrc: '/brand/halosight-solar-sapphire-64.png',
+  },
+  {
+    id: 'liquid_crystal',
+    label: 'Liquid Crystal',
+    subtitle: 'Ice silver & blue',
+    src: '/brand/halosight-liquid-crystal.png',
+    faviconSrc: '/brand/halosight-liquid-crystal-64.png',
+  },
+  {
+    id: 'obsidian_gloss',
+    label: 'Obsidian Gloss',
+    subtitle: 'Smoked chrome',
+    src: '/brand/halosight-obsidian-gloss.png',
+    faviconSrc: '/brand/halosight-obsidian-gloss-64.png',
+  },
+  {
+    id: 'chromatic_glass',
+    label: 'Chromatic Glass',
+    subtitle: 'Prismatic violet',
+    src: '/brand/halosight-chromatic-glass.png',
+    faviconSrc: '/brand/halosight-chromatic-glass-64.png',
+  },
+];
+
+export function getBrandLogoOption(id: BrandLogoId): BrandLogoOption {
+  return BRAND_LOGO_OPTIONS.find((opt) => opt.id === id) ?? BRAND_LOGO_OPTIONS[0];
+}
 
 export type RendererPreference = 'auto' | 'webgpu' | 'webgl2' | 'cpu';
 export type SvoBrickBudgetMb = 256 | 512 | 1024 | 2048;
@@ -97,6 +145,7 @@ export interface StudioSettings {
   // Appearance & Workspace
   theme: ThemeMode;
   themePreference: ThemePreference;
+  brandLogo: BrandLogoId;
   colorblindSafe: boolean;
   mathTypography: MathTypographyMode;
   uiDensity: UiDensityMode;
@@ -526,6 +575,15 @@ function isValidThemePref(v: unknown): v is ThemePreference {
   return v === 'dark' || v === 'light' || v === 'system';
 }
 
+function isValidBrandLogo(v: unknown): v is BrandLogoId {
+  return (
+    v === 'solar_sapphire' ||
+    v === 'liquid_crystal' ||
+    v === 'obsidian_gloss' ||
+    v === 'chromatic_glass'
+  );
+}
+
 function isValidMathMode(v: unknown): v is MathTypographyMode {
   return v === 'latex' || v === 'plain';
 }
@@ -846,6 +904,7 @@ export function getDefaultSettings(): StudioSettings {
 
     theme: 'dark',
     themePreference: 'dark',
+    brandLogo: 'solar_sapphire',
     colorblindSafe: false,
     mathTypography: 'latex',
     uiDensity: 'standard',
@@ -908,6 +967,8 @@ export function sanitizeSettingsPatch(
     out.theme = raw.theme;
     out.themePreference = raw.theme;
   }
+
+  if (isValidBrandLogo(raw.brandLogo)) out.brandLogo = raw.brandLogo;
 
   if (typeof raw.colorblindSafe === 'boolean') out.colorblindSafe = raw.colorblindSafe;
   if (isValidMathMode(raw.mathTypography)) out.mathTypography = raw.mathTypography;
@@ -1333,8 +1394,10 @@ export class SettingsStore {
   private applyDomAttributes(): void {
     if (typeof document === 'undefined') return;
     const s = this.state;
+    const logoOpt = getBrandLogoOption(s.brandLogo);
     const apply = (el: HTMLElement | null) => {
       if (!el) return;
+      el.dataset.brandLogo = s.brandLogo;
       el.dataset.mathMode = s.mathTypography;
       el.dataset.density = s.uiDensity;
       el.dataset.fontScale = String(s.fontScale);
@@ -1352,6 +1415,29 @@ export class SettingsStore {
       apply(document.body);
     } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('DOMContentLoaded', () => apply(document.body), { once: true });
+    }
+
+    if (typeof document.querySelector === 'function') {
+      let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      if (!link && document.head && typeof document.createElement === 'function') {
+        link = document.createElement('link');
+        link.rel = 'icon';
+        document.head.appendChild(link);
+      }
+      if (link) {
+        link.type = 'image/png';
+        link.href = logoOpt.faviconSrc;
+      }
+    }
+
+    if (typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll<HTMLImageElement>('.brand-logo-img').forEach((img) => {
+        const desiredSrc = img.dataset.logoSize === 'lg' ? logoOpt.src : logoOpt.faviconSrc;
+        if (img.getAttribute('src') !== desiredSrc) {
+          img.src = desiredSrc;
+        }
+        img.alt = `HaloSight (${logoOpt.label})`;
+      });
     }
   }
 

@@ -363,7 +363,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Ask Cosmic Gas Studio (Chat)',
+      'Ask HaloSight (Chat)',
       'A — Context-aware astrophysics assistant (ISM/CGM/ICM/IGM & CLOUDY)',
       'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
       29,
@@ -916,7 +916,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Export Macro Pipeline as Python (.py) Script',
-      'Compile recorded Cosmic Gas Studio workflow into standalone PEP 8 cgs_client Python',
+      'Compile recorded HaloSight workflow into standalone PEP 8 cgs_client Python',
       'python script export py cgs_client macro pipeline reproducible',
       30,
       () => this.extraActions.onOpenMacroRecorder?.('python'),
