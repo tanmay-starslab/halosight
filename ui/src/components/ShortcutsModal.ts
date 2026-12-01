@@ -22,6 +22,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Navigation',
     items: [
       { keys: ['⌘K', 'Ctrl+K'], description: 'Command Palette' },
+      { keys: ['Alt+Shift+1..4'], description: 'Switch Workspace (3D / 2D Maps / Spectra / Studio)' },
       { keys: ['\\', '⌘B'], description: 'Toggle Object Sidebar' },
       { keys: ['Alt+1', 'Alt+2', 'Alt+3'], description: 'Split / 3D / Spectra Layout' },
       { keys: ['Alt+S'], description: 'Swap 3D / Spectra Sides' },
@@ -37,6 +38,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     id: 'camera',
     title: '3D Camera & Ray',
     items: [
+      { keys: ['Space'], description: 'Cast Sightline Ray' },
       { keys: ['1', '2', '3', '0'], description: '3D Camera Presets (Face/Edge/Iso/Reset)' },
       { keys: ['R'], description: 'Re-center 3D Camera' },
       { keys: ['O'], description: 'Toggle Auto-Orbit' },
@@ -51,6 +53,8 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Spectra & Analysis',
     items: [
       { keys: ['V'], description: 'Grid / Stack Spectra' },
+      { keys: ['Shift+C'], description: 'Toggle Spectra Controls Bar' },
+      { keys: ['Shift+B'], description: 'Cycle Comparison Mode (Overlay / Diff / Blink)' },
       { keys: ['Shift+Drag'], description: 'EW Caliper in Ion Zoom' },
       { keys: ['←', '→'], description: 'Blink Ions in Ion Zoom' },
       { keys: ['P'], description: 'Pin / Clear Comparison Ref' },
@@ -63,8 +67,13 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Studio & Export',
     items: [
       { keys: ['Shift+E'], description: 'Toggle Explorer / Research Mode' },
+      { keys: ['⌘Z', '⌘⇧Z'], description: 'Undo / Redo' },
       { keys: ['A'], description: 'Ask HaloSight (Chat)' },
-      { keys: ['E'], description: 'Export Studio & Session' },
+      { keys: ['E', '⌘⇧E'], description: 'Export Figure (Publication Studio)' },
+      { keys: ['⌘S', 'Ctrl+S'], description: 'Export Session Bundle' },
+      { keys: ['⌘⇧L'], description: 'Open Labs Hub' },
+      { keys: ['⌘⇧J'], description: 'Toggle Python Notebook Console' },
+      { keys: ['Ctrl+`'], description: 'Toggle Terminal Drawer' },
       { keys: ['T'], description: 'Dark / Light Theme' },
       { keys: ['L'], description: 'Copy Shareable Link' },
       { keys: ['⌘O'], description: 'Open Local HDF5 Snapshot' },

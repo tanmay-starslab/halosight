@@ -36,6 +36,48 @@ MAX_NOTIFICATIONS = 1000
 _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
+CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "arepo-sublink",
+    "athena",
+    "bagpipes",
+    "camb-class",
+    "cigale",
+    "cloudy",
+    "colossus",
+    "eazy-sextractor",
+    "emcee-dynesty",
+    "enzo-grackle",
+    "galfit",
+    "galpy-gala",
+    "gizmo-fire",
+    "halotools",
+    "lenstronomy",
+    "mesa",
+    "phoebe",
+    "ppxf",
+    "prospector",
+    "pynbody-tangos",
+    "pyneb",
+    "radex",
+    "ramses",
+    "rebound",
+    "rockstar",
+    "skirt",
+    "swift",
+    "trident-yt",
+    "vpfit",
+    "xspec",
+)
+
+# Toolkits whose server status/capability handler is canonically mounted under
+# `/bridge` or `/engines` (in addition to the `/status` alias).
+TOOLKIT_STATUS_SUBPATH: dict[str, str] = {
+    "prospector": "bridge",
+    "vpfit": "bridge",
+    "skirt": "engines",
+    "eazy-sextractor": "engines",
+}
+
 
 def validate_base_url(raw_url: str) -> str:
     """Validate that a HaloSight URL uses http:// or https:// with a non-empty host."""
@@ -440,6 +482,47 @@ class CgsClient:
         except json.JSONDecodeError as exc:
             raise CgsError(0, f"Invalid JSON response from HaloSight at {url}: {exc}") from exc
 
+    def _request_bytes(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+        accept: str = "application/octet-stream",
+    ) -> bytes:
+        url = f"{self.base_url}{path}"
+        if query:
+            clean_q = {k: str(v) for k, v in query.items() if v is not None}
+            if clean_q:
+                url = f"{url}?{urllib.parse.urlencode(clean_q)}"
+
+        headers = {"Accept": accept}
+        data: bytes | None = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                return _read_bounded(resp, MAX_RESPONSE_BYTES)
+        except urllib.error.HTTPError as exc:
+            raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
+            raw_err = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                err_payload = json.loads(raw_err)
+                msg = str(err_payload.get("error", raw_err))
+            except Exception:  # noqa: BLE001
+                err_payload = raw_err
+                msg = raw_err or str(exc.reason)
+            raise CgsError(exc.code, msg, err_payload) from exc
+        except urllib.error.URLError as exc:
+            raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
+
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
         if self._ws is None:
             ws = _StdlibWebSocket(self._ws_url(), token=self.token, timeout=self.timeout)
@@ -488,27 +571,45 @@ class CgsClient:
     def list_objects(self, scale: str | None = None) -> dict[str, Any]:
         """List available catalog objects from `/api/catalogs` (optionally filtered by scale)."""
         data = self._request_json("GET", "/api/catalogs")
-        if scale is None:
+        if scale is None or not isinstance(data, dict):
             return data
         target = scale.strip().upper()
-        if isinstance(data, dict) and isinstance(data.get("entries"), list):
-            filtered = [
-                e for e in data["entries"] if str(e.get("scale", "")).upper() == target
+        result = dict(data)
+        if isinstance(data.get("atlases"), list):
+            result["atlases"] = [
+                a for a in data["atlases"]
+                if isinstance(a, dict) and str(a.get("scale", "")).upper() == target
             ]
-            return {**data, "entries": filtered, "count": len(filtered)}
-        return data
+        if isinstance(data.get("demo_presets"), list):
+            result["demo_presets"] = [
+                p for p in data["demo_presets"]
+                if isinstance(p, dict) and str(p.get("scale", "")).upper() == target
+            ]
+        if isinstance(data.get("entries"), list):
+            filtered = [
+                e for e in data["entries"]
+                if isinstance(e, dict) and str(e.get("scale", "")).upper() == target
+            ]
+            result["entries"] = filtered
+            result["count"] = len(filtered)
+        return result
 
     def load_snapshot(
         self,
-        path: str,
+        path: str | None = None,
         *,
         max_cells: int | None = None,
         demo: str | None = None,
     ) -> dict[str, Any]:
         """Load a local simulation snapshot (`.hdf5`, `.fits`, `.npz`, `.cgs-snap`) or demo."""
         if demo is not None:
-            return self._request_json("POST", "/api/snapshot/open", {"demo": demo})
-        payload: dict[str, Any] = {"path": path}
+            payload: dict[str, Any] = {"path_or_preset": demo}
+            if max_cells is not None:
+                payload["max_cells"] = int(max_cells)
+            return self._request_json("POST", "/api/snapshot/open", payload)
+        if path is None:
+            raise ValueError("load_snapshot() requires either 'path' or 'demo'")
+        payload = {"path": path}
         if max_cells is not None:
             payload["max_cells"] = int(max_cells)
         return self._request_json("POST", "/api/simulation/open", payload)
@@ -569,41 +670,71 @@ class CgsClient:
     def radial_profiles(
         self,
         *,
-        object_id: str | None = None,
-        scale: str | None = None,
-        suite: str | None = None,
         n_bins: int = 24,
         r_min_kpc: float | None = None,
         r_max_kpc: float | None = None,
+        demo_scale: str | None = None,
+        scale: str | None = None,
+        sector: dict[str, Any] | None = None,
+        r200c_kpc: float | None = None,
+        r500c_kpc: float | None = None,
+        m200c_msun: float | None = None,
+        mstar_msun: float | None = None,
+        engine_mode: str | None = None,
+        halo_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compute thermodynamic & metallic radial shell profiles (`POST /api/analysis/radial-profiles`)."""
         body: dict[str, Any] = {"n_bins": int(n_bins)}
-        if object_id is not None:
-            body["object_id"] = object_id
-        if scale is not None:
-            body["scale"] = scale
-        if suite is not None:
-            body["suite"] = suite
+        resolved_demo_scale = demo_scale if demo_scale is not None else scale
+        if resolved_demo_scale is not None:
+            body["demo_scale"] = resolved_demo_scale
         if r_min_kpc is not None:
             body["r_min_kpc"] = float(r_min_kpc)
         if r_max_kpc is not None:
             body["r_max_kpc"] = float(r_max_kpc)
+        if sector is not None:
+            body["sector"] = sector
+        if r200c_kpc is not None:
+            body["r200c_kpc"] = float(r200c_kpc)
+        if r500c_kpc is not None:
+            body["r500c_kpc"] = float(r500c_kpc)
+        if m200c_msun is not None:
+            body["m200c_msun"] = float(m200c_msun)
+        if mstar_msun is not None:
+            body["mstar_msun"] = float(mstar_msun)
+        if engine_mode is not None:
+            body["engine_mode"] = engine_mode
+        if halo_meta is not None:
+            body["halo_meta"] = halo_meta
         return self._request_json("POST", "/api/analysis/radial-profiles", body)
 
     def load_catalog(
         self,
-        path: str,
+        path: str | Sequence[str] | None = None,
         *,
         snapshot: int | None = None,
         group: str | None = None,
         max_rows: int = 100_000,
+        demo_bundle: str | None = None,
+        join_mode: str | None = None,
+        append: bool = False,
     ) -> dict[str, Any]:
         """Load a supplementary TNG / CAESAR / SIMBA HDF5 catalog (`POST /api/catalog/load`)."""
-        body: dict[str, Any] = {"path": path, "max_rows": int(max_rows)}
+        if path is None and demo_bundle is None:
+            raise ValueError("load_catalog() requires 'path' (str or sequence of paths) or 'demo_bundle'")
+        body: dict[str, Any] = {"max_rows": int(max_rows)}
+        if path is not None:
+            body["paths"] = [path] if isinstance(path, str) else [str(p) for p in path]
+        if demo_bundle is not None:
+            body["demo_bundle"] = demo_bundle
         if snapshot is not None:
             body["snapshot"] = int(snapshot)
         if group is not None:
             body["group"] = group
+        if join_mode is not None:
+            body["join_mode"] = join_mode
+        if append:
+            body["append"] = True
         return self._request_json("POST", "/api/catalog/load", body)
 
     # ── Wave 33 Interop: Trident LightRay, 3D FITS IFU, NumPy Volume Push ──
@@ -727,6 +858,23 @@ class CgsClient:
         """Fetch live session state via `/ws/live` JSON-RPC 2.0."""
         return self._rpc("get_state")
 
+    def set_projection_bounds(
+        self,
+        *,
+        start_dist: float | None = None,
+        dist_max: float | None = None,
+        sequence: int | None = None,
+    ) -> dict[str, Any]:
+        """Update live 3D raymarch projection depth bounds over `/ws/live` JSON-RPC 2.0."""
+        params: dict[str, Any] = {}
+        if start_dist is not None:
+            params["start_dist"] = float(start_dist)
+        if dist_max is not None:
+            params["dist_max"] = float(dist_max)
+        if sequence is not None:
+            params["sequence"] = int(sequence)
+        return self._rpc("set_projection_bounds", params)
+
     def set_camera(
         self,
         *,
@@ -740,7 +888,11 @@ class CgsClient:
         dist_max: float | None = None,
         sequence: int | None = None,
     ) -> dict[str, Any]:
-        """Update the live 3D camera over `/ws/live` JSON-RPC 2.0."""
+        """Update the live 3D camera over `/ws/live` JSON-RPC 2.0.
+
+        `start_dist` / `dist_max` are routed to `set_projection_bounds` because the
+        server's `set_camera` RPC does not accept projection-bounds fields.
+        """
         params: dict[str, Any] = {}
         if preset is not None:
             params["preset"] = preset
@@ -754,13 +906,26 @@ class CgsClient:
             params["elevation"] = float(elevation)
         if distance is not None:
             params["distance"] = float(distance)
-        if start_dist is not None:
-            params["start_dist"] = float(start_dist)
-        if dist_max is not None:
-            params["dist_max"] = float(dist_max)
+        has_camera_params = bool(params)
+        has_bounds_params = start_dist is not None or dist_max is not None
         if sequence is not None:
             params["sequence"] = int(sequence)
-        return self._rpc("set_camera", params)
+        if has_camera_params or not has_bounds_params:
+            res = self._rpc("set_camera", params)
+            if has_bounds_params:
+                # Do not reuse `sequence`: the preceding `set_camera` RPC already
+                # validated and advanced the server's monotonic sequence guard, so
+                # reusing the same `sequence` would be rejected as Superseded (-32001).
+                res = self.set_projection_bounds(
+                    start_dist=start_dist,
+                    dist_max=dist_max,
+                )
+            return res
+        return self.set_projection_bounds(
+            start_dist=start_dist,
+            dist_max=dist_max,
+            sequence=sequence,
+        )
 
     def get_frame(
         self,
@@ -903,6 +1068,10 @@ class CgsClient:
             body["url"] = url
         return self._request_json("POST", "/api/obs-archive/fetch", body)
 
+    def jwst_nebular_presets(self) -> dict[str, Any]:
+        """List curated JWST nebular diagnostic presets (`GET /api/jwst-nebular/presets`)."""
+        return self._request_json("GET", "/api/jwst-nebular/presets")
+
     def jwst_nebular_analyze(
         self,
         payload: dict[str, Any] | None = None,
@@ -913,10 +1082,41 @@ class CgsClient:
         body.update(kwargs)
         return self._request_json("POST", "/api/jwst-nebular/analyze", body)
 
+    def maps_render(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Render a 2D temet-style field map (`POST /api/maps/render`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/maps/render", body)
+
+    def maps_fits(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> bytes:
+        """Render a 2D field map and return raw FITS/WCS bytes (`POST /api/maps/fits`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_bytes("POST", "/api/maps/fits", body, accept="application/fits")
+
+    def maps_panel_grid(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self._request_json("POST", "/api/maps/panel-grid", body)
+
     def toolkit_status(self, toolkit_id: str) -> dict[str, Any]:
-        """Query dual-engine toolkit availability and status (`GET /api/toolkits/{toolkit_id}/status`)."""
+        """Query dual-engine toolkit availability and status."""
         slug = validate_toolkit_id(toolkit_id)
-        return self._request_json("GET", f"/api/toolkits/{slug}/status")
+        subpath = TOOLKIT_STATUS_SUBPATH.get(slug, "status")
+        return self._request_json("GET", f"/api/toolkits/{slug}/{subpath}")
 
     def toolkit_run(
         self,

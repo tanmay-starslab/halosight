@@ -997,8 +997,20 @@ fn synthesize_reference_los(snap: &GasSnapshot) -> Vec<LosParcelInput> {
     }
     let center = snap.effective_center_kpc();
     let [cx, cy, cz] = center;
-    let hw = (snap.meta.box_size_kpc * 0.5).max(1.0);
-    let target_b = (snap.meta.rvir_kpc * 0.25).clamp(1.0, hw * 0.7);
+    let box_size = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
+        snap.meta.box_size_kpc
+    } else {
+        2.0
+    };
+    let hw = (box_size * 0.5).max(1.0);
+    let max_b = (hw * 0.7).max(0.05);
+    let min_b = 1.0_f64.min(max_b);
+    let rvir_quarter = if snap.meta.rvir_kpc.is_finite() {
+        snap.meta.rvir_kpc * 0.25
+    } else {
+        min_b
+    };
+    let target_b = rvir_quarter.clamp(min_b, max_b);
     let tube_r = (hw * 0.14).max(2.0);
     let tube_r2 = tube_r * tube_r;
 
@@ -2177,5 +2189,23 @@ mod tests {
             max_diff <= 1,
             "voxelize_subset_mask quantized voxel diff exceeded 1 LSB: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    fn synthesize_reference_los_handles_small_box_and_non_finite_meta() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(32, 42);
+        // Simulate ISM preset / small box (box_size_kpc < 2.857 where hw * 0.7 < 1.0)
+        snap.meta.box_size_kpc = 1.0;
+        snap.meta.rvir_kpc = 0.5;
+        let los = synthesize_reference_los(&snap);
+        assert!(!los.is_empty(), "small-box snapshot should still produce LOS parcels");
+        assert!(los.iter().all(|p| p.dl_kpc.is_finite() && p.dl_kpc > 0.0));
+
+        // Non-finite metadata must not panic in clamp
+        snap.meta.box_size_kpc = f64::NAN;
+        snap.meta.rvir_kpc = f64::INFINITY;
+        let los_nan = synthesize_reference_los(&snap);
+        assert!(!los_nan.is_empty());
+        assert!(los_nan.iter().all(|p| p.dl_kpc.is_finite() && p.dl_kpc > 0.0));
     }
 }

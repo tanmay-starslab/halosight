@@ -2620,6 +2620,21 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   display: none;
 }
 
+.modal-card {
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+
+.modal-card > .modal-header {
+  background: var(--bg-chrome);
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
 .modal-backdrop.open .palette-card,
 .modal-backdrop.open .help-card {
   animation: modal-glass-in 150ms var(--ease-crisp) both;
@@ -8029,10 +8044,23 @@ input[type='range'].studio-range:focus-visible {
     padding: 7px 10px;
   }
 
+  .studio-shell .spectra-row-primary {
+    gap: 4px 5px;
+    min-height: 26px;
+  }
+
   .studio-shell .spectra-view-tabs .segmented-btn {
-    height: 28px;
-    padding: 0 9px;
-    font-size: 12.5px;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+
+  .studio-shell .spectra-bar-toggle {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    gap: 3px;
   }
 
   .studio-shell .sightline-scrubber {
@@ -11816,8 +11844,16 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .se-axis-select:focus {
-  outline: none;
   border-color: var(--accent-border);
+}
+
+.se-axis-select:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.se-axis-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .se-log-pill {
@@ -23105,8 +23141,18 @@ html[data-font-scale='120'] {
 
 .uimp-select:focus,
 .uimp-num-input:focus {
-  outline: none;
   border-color: var(--gold);
+}
+
+.uimp-select:focus:not(:focus-visible),
+.uimp-num-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.uimp-select:focus-visible,
+.uimp-num-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .uimp-checks-row {

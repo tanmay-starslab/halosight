@@ -312,6 +312,156 @@ class TestCgsClientV2(unittest.TestCase):
         with self.assertRaises(ValueError):
             ws_frame.recv_text()
 
+    def test_tng_search_multi_messenger_and_xray_microcalorimeter_schemas(self) -> None:
+        # 1. tng_search sends sim, snap, filters: list (never simulation/snapshot/filters:{})
+        res_tng = self.client.tng_search(
+            simulation="TNG50-1",
+            snapshot=99,
+            filters=[{"field": "log_mstar", "min": 10.0, "max": 11.5}],
+            limit=5,
+            offset=2,
+            order_by="-mass_stars",
+        )
+        echo_tng = res_tng["echo"]
+        self.assertEqual(echo_tng["sim"], "TNG50-1")
+        self.assertEqual(echo_tng["snap"], 99)
+        self.assertEqual(echo_tng["filters"], [{"field": "log_mstar", "min": 10.0, "max": 11.5}])
+        self.assertEqual(echo_tng["limit"], 5)
+        self.assertEqual(echo_tng["offset"], 2)
+        self.assertEqual(echo_tng["order_by"], "-mass_stars")
+        self.assertNotIn("simulation", echo_tng)
+        self.assertNotIn("snapshot", echo_tng)
+
+        with self.assertRaises(TypeError):
+            self.client.tng_search(filters={"log_mstar": 10.0})  # type: ignore[arg-type]
+
+        # 2. multi_messenger sends canonical ProjectionMapRequest fields (never preset/nx/ny)
+        res_mm = self.client.multi_messenger(
+            maps=["xray_sb", "compton_y"],
+            size=128,
+            view="edge-on",
+            half_extent_kpc=500.0,
+            demo_scale="icm",
+        )
+        echo_mm = res_mm["echo"]
+        self.assertEqual(
+            echo_mm,
+            {
+                "maps": ["xray_sb", "compton_y"],
+                "size": 128,
+                "view": "edge-on",
+                "half_extent_kpc": 500.0,
+                "demo_scale": "icm",
+            },
+        )
+        # Legacy aliases nx/ny/preset map cleanly to size/demo_scale
+        res_mm_legacy = self.client.multi_messenger(preset="cgm", nx=64, ny=96)
+        echo_mm_legacy = res_mm_legacy["echo"]
+        self.assertEqual(echo_mm_legacy, {"size": 96, "demo_scale": "cgm"})
+        self.assertNotIn("preset", echo_mm_legacy)
+        self.assertNotIn("nx", echo_mm_legacy)
+        self.assertNotIn("ny", echo_mm_legacy)
+
+        # 3. xray_microcalorimeter sends canonical XrayMicrocalorimeterRequest fields (no exposure_ks)
+        res_xr = self.client.xray_microcalorimeter(
+            instrument="XRISM",
+            line_complex="fe_k",
+            x_kpc=10.0,
+            y_kpc=-5.0,
+            aperture_kpc=30.0,
+            view="xy",
+            demo_scale="icm",
+        )
+        echo_xr = res_xr["echo"]
+        self.assertEqual(echo_xr["instrument"], "XRISM")
+        self.assertEqual(echo_xr["line_complex"], "fe_k")
+        self.assertEqual(echo_xr["aperture_kpc"], 30.0)
+        self.assertNotIn("exposure_ks", echo_xr)
+
+    def test_parity_wrappers_toolkits_ai_maps_camels_obs_jwst_and_waves_59b_65b(self) -> None:
+        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 30)
+
+        # Toolkit status routing for /bridge, /engines, and /status
+        self.assertEqual(self.client.toolkit_status("prospector")["path"], "/api/toolkits/prospector/bridge")
+        self.assertEqual(self.client.toolkit_status("vpfit")["path"], "/api/toolkits/vpfit/bridge")
+        self.assertEqual(self.client.toolkit_status("skirt")["path"], "/api/toolkits/skirt/engines")
+        self.assertEqual(self.client.toolkit_status("eazy-sextractor")["path"], "/api/toolkits/eazy-sextractor/engines")
+        self.assertEqual(self.client.toolkit_status("cloudy")["path"], "/api/toolkits/cloudy/status")
+        self.assertEqual(self.client.toolkit_run("cloudy", {"log_nh": -3.0})["path"], "/api/toolkits/cloudy/run")
+
+        with self.assertRaises(ValueError):
+            self.client.toolkit_status("../health")
+        with self.assertRaises(ValueError):
+            self.client.cancel_ai_task("../admin")
+
+        # AI workspace, CAMELS, Obs Archive, JWST Nebular, 2D Field Maps, and Waves 59B-65B labs
+        endpoint_checks = [
+            (self.client.ai_tools(), "GET", "/api/ai/tools"),
+            (self.client.ai_execute("raycast", {"impact_kpc": 40.0}), "POST", "/api/ai/execute"),
+            (self.client.agent_plan_and_run("Measure OVI"), "POST", "/api/ai/agent/plan-and-run"),
+            (self.client.ai_tasks(), "GET", "/api/ai/tasks"),
+            (self.client.cancel_ai_task("task-42"), "POST", "/api/ai/tasks/task-42/cancel"),
+            (self.client.camels_analyze(set_kind="LH"), "POST", "/api/camels/analyze"),
+            (self.client.camels_export(format="csv"), "POST", "/api/camels/export"),
+            (self.client.obs_archive_catalog(), "GET", "/api/obs-archive/catalog"),
+            (self.client.obs_archive_fetch(target_id="cos-halos-01"), "POST", "/api/obs-archive/fetch"),
+            (self.client.jwst_nebular_presets(), "GET", "/api/jwst-nebular/presets"),
+            (self.client.jwst_nebular_analyze(preset="ceers_z8"), "POST", "/api/jwst-nebular/analyze"),
+            (self.client.maps_render(field="nH", n_pix=64), "POST", "/api/maps/render"),
+            (self.client.maps_panel_grid(panels=["nH", "T"]), "POST", "/api/maps/panel-grid"),
+            (self.client.reionization_analyze(), "POST", "/api/reionization/analyze"),
+            (self.client.reionization_benchmarks(), "GET", "/api/reionization/benchmarks"),
+            (self.client.reionization_export(), "POST", "/api/reionization/export"),
+            (self.client.neutron_star_analyze(), "POST", "/api/neutron-star/analyze"),
+            (self.client.neutron_star_benchmarks(), "GET", "/api/neutron-star/benchmarks"),
+            (self.client.neutron_star_export(), "POST", "/api/neutron-star/export"),
+            (self.client.stellar_evo_analyze(), "POST", "/api/stellar-evo/analyze"),
+            (self.client.stellar_evo_benchmarks(), "GET", "/api/stellar-evo/benchmarks"),
+            (self.client.stellar_evo_export(), "POST", "/api/stellar-evo/export"),
+            (self.client.cmb_analyze(), "POST", "/api/cmb/analyze"),
+            (self.client.cmb_benchmarks(), "GET", "/api/cmb/benchmarks"),
+            (self.client.cmb_export(), "POST", "/api/cmb/export"),
+            (self.client.cosmo_evo_analyze(), "POST", "/api/cosmo-evo/analyze"),
+            (self.client.cosmo_evo_benchmarks(), "GET", "/api/cosmo-evo/benchmarks"),
+            (self.client.cosmo_evo_scan_dir(), "POST", "/api/cosmo-evo/scan-dir"),
+            (self.client.cosmo_evo_export(), "POST", "/api/cosmo-evo/export"),
+            (self.client.galactic_dynamics_integrate(), "POST", "/api/galactic-dynamics/integrate"),
+            (self.client.galactic_dynamics_benchmarks(), "GET", "/api/galactic-dynamics/benchmarks"),
+            (self.client.galactic_dynamics_export(), "POST", "/api/galactic-dynamics/export"),
+            (self.client.xray_binary_analyze(), "POST", "/api/xray-binary/analyze"),
+            (self.client.xray_binary_benchmarks(), "GET", "/api/xray-binary/benchmarks"),
+            (self.client.xray_binary_export(), "POST", "/api/xray-binary/export"),
+            (self.client.grb_analyze(), "POST", "/api/grb/analyze"),
+            (self.client.grb_benchmarks(), "GET", "/api/grb/benchmarks"),
+            (self.client.grb_export(), "POST", "/api/grb/export"),
+            (self.client.stellar_wind_analyze(), "POST", "/api/stellar-wind/analyze"),
+            (self.client.stellar_wind_benchmarks(), "GET", "/api/stellar-wind/benchmarks"),
+            (self.client.stellar_wind_export(), "POST", "/api/stellar-wind/export"),
+            (self.client.blazar_neutrino_analyze(), "POST", "/api/blazar-neutrino/analyze"),
+            (self.client.blazar_neutrino_benchmarks(), "GET", "/api/blazar-neutrino/benchmarks"),
+            (self.client.blazar_neutrino_export(), "POST", "/api/blazar-neutrino/export"),
+            (self.client.pdr_analyze(), "POST", "/api/pdr/analyze"),
+            (self.client.pdr_benchmarks(), "GET", "/api/pdr/benchmarks"),
+            (self.client.pdr_export(), "POST", "/api/pdr/export"),
+            (self.client.habitability_analyze(), "POST", "/api/habitability/analyze"),
+            (self.client.habitability_benchmarks(), "GET", "/api/habitability/benchmarks"),
+            (self.client.habitability_export(), "POST", "/api/habitability/export"),
+        ]
+        for res, expected_method, expected_path in endpoint_checks:
+            self.assertEqual(res["method"], expected_method)
+            self.assertEqual(res["path"], expected_path)
+
+        # Binary FITS endpoints return bytes
+        raw_maps_fits = self.client.maps_fits(field="nH", n_pix=32)
+        raw_2d = self.client.export_fits_2d(field="nH", size=32)
+        raw_cube = self.client.export_fits_cube(field="nH", grid_n=16)
+        self.assertIsInstance(raw_maps_fits, bytes)
+        self.assertIsInstance(raw_2d, bytes)
+        self.assertIsInstance(raw_cube, bytes)
+        self.assertEqual(json.loads(raw_maps_fits.decode("utf-8"))["path"], "/api/maps/fits")
+        self.assertEqual(json.loads(raw_2d.decode("utf-8"))["path"], "/api/export/fits-2d")
+        self.assertEqual(json.loads(raw_cube.decode("utf-8"))["path"], "/api/export/fits-cube")
+
 
 if __name__ == "__main__":
     unittest.main()

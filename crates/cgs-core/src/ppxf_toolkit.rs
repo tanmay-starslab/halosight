@@ -13,6 +13,7 @@
 //!   non-negative template weights, formal $1\sigma$ covariance uncertainties, and reduced $\chi^2$
 //! - Canonical `run_ppxf.py` script generator and ADS BibTeX (`Cappellari2023MNRAS.526.3273C`).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -900,96 +901,199 @@ fn invert_matrix(mat: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     Some(inv)
 }
 
+/// Solve a small dense linear system $A x = b$ in-place on flat row-major storage `a` (`n x n`)
+/// and `b` (`n`), writing the solution into `x` (`n`). Zero heap allocations.
+fn solve_linear_flat(a: &mut [f64], b: &mut [f64], n: usize, x: &mut [f64]) -> bool {
+    if n == 0 {
+        return true;
+    }
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut max_val = a[col * n + col].abs();
+        if !max_val.is_finite() {
+            return false;
+        }
+        for r in (col + 1)..n {
+            let v = a[r * n + col].abs();
+            if !v.is_finite() {
+                return false;
+            }
+            if v > max_val {
+                max_val = v;
+                pivot_row = r;
+            }
+        }
+        if max_val < 1e-14 || !max_val.is_finite() {
+            return false;
+        }
+        if pivot_row != col {
+            for c in col..n {
+                a.swap(col * n + c, pivot_row * n + c);
+            }
+            b.swap(col, pivot_row);
+        }
+        let pivot = a[col * n + col];
+        for r in (col + 1)..n {
+            let factor = a[r * n + col] / pivot;
+            if !factor.is_finite() {
+                return false;
+            }
+            if factor.abs() > 0.0 {
+                let r_off = r * n;
+                let c_off = col * n;
+                for c in col..n {
+                    a[r_off + c] -= factor * a[c_off + c];
+                }
+                b[r] -= factor * b[col];
+            }
+        }
+    }
+    for r in (0..n).rev() {
+        let mut sum = b[r];
+        let r_off = r * n;
+        for c in (r + 1)..n {
+            sum -= a[r_off + c] * x[c];
+        }
+        let val = sum / a[r_off + r];
+        if !val.is_finite() {
+            return false;
+        }
+        x[r] = val;
+    }
+    true
+}
+
+/// Reusable scratch buffers for `solve_bounded_wls_slices` to eliminate per-call allocations.
+#[derive(Default)]
+struct WlsScratch {
+    h: Vec<f64>,
+    g: Vec<f64>,
+    sub_h: Vec<f64>,
+    sub_g: Vec<f64>,
+    sol: Vec<f64>,
+    active: Vec<bool>,
+    free_idx: Vec<usize>,
+}
+
 /// Solve weighted linear least squares $\min_w \|W^{1/2}(A w - y)\|_2^2$ subject to
-/// $w_j \ge 0$ for columns where `non_neg[j] == true` (active-set projection on normal equations).
-fn solve_bounded_wls(
-    cols: &[Vec<f64>],
+/// $w_j \ge 0$ for columns where `non_neg[j] == true` using borrowed column slices `&[&[f64]]`,
+/// precomputed `inv_var` (`inv_err[i]^2`), and reusable flat scratch storage.
+fn solve_bounded_wls_slices(
+    cols: &[&[f64]],
     y: &[f64],
-    inv_err: &[f64],
+    inv_var: &[f64],
     non_neg: &[bool],
-) -> Vec<f64> {
+    scratch: &mut WlsScratch,
+    weights: &mut Vec<f64>,
+) {
     let m = cols.len();
+    weights.clear();
+    weights.resize(m, 0.0);
     if m == 0 {
-        return Vec::new();
+        return;
     }
     let n = y.len();
 
-    // Precompute normal matrix H = A^T W A and RHS g = A^T W y
-    let mut h = vec![vec![0.0_f64; m]; m];
-    let mut g = vec![0.0_f64; m];
+    scratch.h.clear();
+    scratch.h.resize(m * m, 0.0);
+    scratch.g.clear();
+    scratch.g.resize(m, 0.0);
+
+    // Precompute normal matrix H = A^T W A and RHS g = A^T W y using precomputed inv_var
     for j in 0..m {
-        let cj = &cols[j];
+        let cj = cols[j];
         let mut gj = 0.0;
         for i in 0..n {
-            let w2 = inv_err[i] * inv_err[i];
-            gj += cj[i] * y[i] * w2;
+            gj += cj[i] * y[i] * inv_var[i];
         }
-        g[j] = gj;
+        scratch.g[j] = gj;
         for k in j..m {
-            let ck = &cols[k];
+            let ck = cols[k];
             let mut hjk = 0.0;
             for i in 0..n {
-                let w2 = inv_err[i] * inv_err[i];
-                hjk += cj[i] * ck[i] * w2;
+                hjk += cj[i] * ck[i] * inv_var[i];
             }
-            h[j][k] = hjk;
-            h[k][j] = hjk;
+            scratch.h[j * m + k] = hjk;
+            scratch.h[k * m + j] = hjk;
         }
         // Tiny Tikhonov floor for numerical stability
-        h[j][j] += 1e-12;
+        scratch.h[j * m + j] += 1e-12;
     }
 
-    let mut active = vec![true; m];
-    let mut weights = vec![0.0_f64; m];
+    scratch.active.clear();
+    scratch.active.resize(m, true);
 
     for _iter in 0..(2 * m + 4) {
-        let free_idx: Vec<usize> = (0..m).filter(|&j| active[j]).collect();
-        if free_idx.is_empty() {
+        scratch.free_idx.clear();
+        for j in 0..m {
+            if scratch.active[j] {
+                scratch.free_idx.push(j);
+            }
+        }
+        if scratch.free_idx.is_empty() {
             weights.fill(0.0);
             break;
         }
-        let nf = free_idx.len();
-        let mut sub_h = vec![vec![0.0_f64; nf]; nf];
-        let mut sub_g = vec![0.0_f64; nf];
-        for (ri, &r) in free_idx.iter().enumerate() {
-            sub_g[ri] = g[r];
-            for (ci, &c) in free_idx.iter().enumerate() {
-                sub_h[ri][ci] = h[r][c];
+        let nf = scratch.free_idx.len();
+        scratch.sub_h.clear();
+        scratch.sub_h.resize(nf * nf, 0.0);
+        scratch.sub_g.clear();
+        scratch.sub_g.resize(nf, 0.0);
+        scratch.sol.clear();
+        scratch.sol.resize(nf, 0.0);
+
+        for (ri, &r) in scratch.free_idx.iter().enumerate() {
+            scratch.sub_g[ri] = scratch.g[r];
+            let r_off = ri * nf;
+            let hr_off = r * m;
+            for (ci, &c) in scratch.free_idx.iter().enumerate() {
+                scratch.sub_h[r_off + ci] = scratch.h[hr_off + c];
             }
         }
 
-        let sol = match solve_linear_system(sub_h, sub_g) {
-            Some(s) => s,
-            None => {
-                // Retry with stronger ridge regularization
-                let mut reg_h = vec![vec![0.0_f64; nf]; nf];
-                let mut reg_g = vec![0.0_f64; nf];
-                for (ri, &r) in free_idx.iter().enumerate() {
-                    reg_g[ri] = g[r];
-                    for (ci, &c) in free_idx.iter().enumerate() {
-                        reg_h[ri][ci] = h[r][c] + if ri == ci { 1e-6 } else { 0.0 };
-                    }
+        let solved = solve_linear_flat(
+            &mut scratch.sub_h,
+            &mut scratch.sub_g,
+            nf,
+            &mut scratch.sol,
+        );
+        if !solved {
+            // Retry with stronger ridge regularization
+            for (ri, &r) in scratch.free_idx.iter().enumerate() {
+                scratch.sub_g[ri] = scratch.g[r];
+                let r_off = ri * nf;
+                let hr_off = r * m;
+                for (ci, &c) in scratch.free_idx.iter().enumerate() {
+                    scratch.sub_h[r_off + ci] =
+                        scratch.h[hr_off + c] + if ri == ci { 1e-6 } else { 0.0 };
                 }
-                solve_linear_system(reg_h, reg_g).unwrap_or_else(|| vec![0.0; nf])
             }
-        };
+            if !solve_linear_flat(
+                &mut scratch.sub_h,
+                &mut scratch.sub_g,
+                nf,
+                &mut scratch.sol,
+            ) {
+                scratch.sol.fill(0.0);
+            }
+        }
 
         weights.fill(0.0);
-        for (&idx, &val) in free_idx.iter().zip(sol.iter()) {
+        for (&idx, &val) in scratch.free_idx.iter().zip(scratch.sol.iter()) {
             weights[idx] = val;
         }
 
         // Check for violated non-negativity constraints; clamp the most negative variable
         let mut worst_idx = None;
         let mut worst_val = -1e-12;
-        for &idx in &free_idx {
+        for &idx in &scratch.free_idx {
             if non_neg[idx] && weights[idx] < worst_val {
                 worst_val = weights[idx];
                 worst_idx = Some(idx);
             }
         }
         if let Some(bad) = worst_idx {
-            active[bad] = false;
+            scratch.active[bad] = false;
             weights[bad] = 0.0;
         } else {
             break;
@@ -1001,7 +1105,6 @@ fn solve_bounded_wls(
             weights[j] = 0.0;
         }
     }
-    weights
 }
 
 /// Output of evaluating the Variable-Projection linear subproblem at given nonlinear parameters.
@@ -1020,11 +1123,173 @@ struct LinearEvalContext<'a> {
     wavelength_a: &'a [f64],
     data_flux: &'a [f64],
     inv_err: &'a [f64],
+    inv_var: &'a [f64],
     stellar_templates: &'a [Vec<f64>],
     add_basis: &'a [Vec<f64>],
     mult_basis: &'a [Vec<f64>],
     velscale_kms: f64,
     fit_gas: bool,
+}
+
+/// Reusable per-thread scratch storage for lightweight VarPro evaluations.
+#[derive(Default)]
+struct VarProScratch {
+    mult_poly: Vec<f64>,
+    scaled_stars: Vec<f64>,
+    non_neg: Vec<bool>,
+    weights: Vec<f64>,
+    wls: WlsScratch,
+}
+
+/// Build convolved stellar templates for given LOSVD kinematics.
+fn build_conv_stars(
+    ctx: &LinearEvalContext<'_>,
+    vel: f64,
+    sigma: f64,
+    h3: f64,
+    h4: f64,
+) -> Vec<Vec<f64>> {
+    let (kernel, half_px) = build_losvd_kernel(ctx.velscale_kms, vel, sigma, h3, h4);
+    ctx.stellar_templates
+        .iter()
+        .map(|t| convolve_losvd(t, &kernel, half_px))
+        .collect()
+}
+
+/// Lightweight VarPro evaluation returning only `chi2` (and optionally writing `weighted_residuals`
+/// into `out_residuals`). Reuses `cached_conv_stars` and `cached_gas_templates` when provided and
+/// avoids cloning templates or allocating output component vectors.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_varpro_light(
+    ctx: &LinearEvalContext<'_>,
+    vel: f64,
+    sigma: f64,
+    h3: f64,
+    h4: f64,
+    gas_v: f64,
+    gas_sigma: f64,
+    mult_coeffs: &[f64],
+    cached_conv_stars: Option<&[Vec<f64>]>,
+    cached_gas_templates: Option<&[Vec<f64>]>,
+    scratch: &mut VarProScratch,
+    out_residuals: Option<&mut [f64]>,
+) -> f64 {
+    let n = ctx.wavelength_a.len();
+    let n_star = ctx.stellar_templates.len();
+    let n_add = ctx.add_basis.len();
+
+    let owned_stars: Vec<Vec<f64>>;
+    let conv_stars: &[Vec<f64>] = match cached_conv_stars {
+        Some(cs) => cs,
+        None => {
+            owned_stars = build_conv_stars(ctx, vel, sigma, h3, h4);
+            &owned_stars
+        }
+    };
+
+    let owned_gas: Vec<Vec<f64>>;
+    let gas_templates: &[Vec<f64>] = if ctx.fit_gas {
+        match cached_gas_templates {
+            Some(gt) => gt,
+            None => {
+                owned_gas = build_gas_templates(ctx.wavelength_a, gas_v, gas_sigma, ctx.velscale_kms);
+                &owned_gas
+            }
+        }
+    } else {
+        &[]
+    };
+    let n_gas = gas_templates.len();
+
+    scratch.mult_poly.clear();
+    scratch.mult_poly.resize(n, 1.0);
+    let mut has_mult = false;
+    for (l, &b) in mult_coeffs.iter().enumerate() {
+        if b.abs() > 0.0 {
+            if let Some(mb) = ctx.mult_basis.get(l) {
+                has_mult = true;
+                for i in 0..n {
+                    scratch.mult_poly[i] += b * mb[i];
+                }
+            }
+        }
+    }
+    if has_mult {
+        for m in &mut scratch.mult_poly {
+            *m = m.clamp(0.2, 3.0);
+        }
+    }
+
+    let total_cols = n_star + n_gas + n_add;
+    scratch.non_neg.clear();
+    scratch.non_neg.reserve(total_cols);
+    let mut cols: Vec<&[f64]> = Vec::with_capacity(total_cols);
+
+    if has_mult {
+        scratch.scaled_stars.clear();
+        scratch.scaled_stars.resize(n_star * n, 0.0);
+        for (k, s_col) in conv_stars.iter().enumerate() {
+            let dst = &mut scratch.scaled_stars[k * n..(k + 1) * n];
+            for i in 0..n {
+                dst[i] = s_col[i] * scratch.mult_poly[i];
+            }
+            scratch.non_neg.push(true);
+        }
+        for k in 0..n_star {
+            cols.push(&scratch.scaled_stars[k * n..(k + 1) * n]);
+        }
+    } else {
+        for s_col in conv_stars {
+            cols.push(s_col.as_slice());
+            scratch.non_neg.push(true);
+        }
+    }
+    for g_col in gas_templates {
+        cols.push(g_col.as_slice());
+        scratch.non_neg.push(true);
+    }
+    for a_col in ctx.add_basis {
+        cols.push(a_col.as_slice());
+        scratch.non_neg.push(false);
+    }
+
+    solve_bounded_wls_slices(
+        &cols,
+        ctx.data_flux,
+        ctx.inv_var,
+        &scratch.non_neg,
+        &mut scratch.wls,
+        &mut scratch.weights,
+    );
+
+    let mut chi2 = 0.0;
+    if let Some(res_out) = out_residuals {
+        for i in 0..n {
+            let mut m = 0.0;
+            for (c_idx, col) in cols.iter().enumerate() {
+                let w = scratch.weights[c_idx];
+                if w != 0.0 {
+                    m += w * col[i];
+                }
+            }
+            let r = (ctx.data_flux[i] - m) * ctx.inv_err[i];
+            res_out[i] = r;
+            chi2 += r * r;
+        }
+    } else {
+        for i in 0..n {
+            let mut m = 0.0;
+            for (c_idx, col) in cols.iter().enumerate() {
+                let w = scratch.weights[c_idx];
+                if w != 0.0 {
+                    m += w * col[i];
+                }
+            }
+            let r = (ctx.data_flux[i] - m) * ctx.inv_err[i];
+            chi2 += r * r;
+        }
+    }
+    chi2
 }
 
 /// Evaluate the linear VarPro subproblem (stellar template weights, gas line amplitudes,
@@ -1045,13 +1310,7 @@ fn evaluate_varpro(
     let n_star = ctx.stellar_templates.len();
     let n_add = ctx.add_basis.len();
 
-    let (kernel, half_px) = build_losvd_kernel(ctx.velscale_kms, vel, sigma, h3, h4);
-    let conv_stars: Vec<Vec<f64>> = ctx
-        .stellar_templates
-        .iter()
-        .map(|t| convolve_losvd(t, &kernel, half_px))
-        .collect();
-
+    let conv_stars = build_conv_stars(ctx, vel, sigma, h3, h4);
     let gas_templates = if ctx.fit_gas {
         build_gas_templates(ctx.wavelength_a, gas_v, gas_sigma, ctx.velscale_kms)
     } else {
@@ -1074,28 +1333,39 @@ fn evaluate_varpro(
     }
 
     // Single exact bounded WLS solve for [stellar_weights (>=0), gas_weights (>=0), add_weights (free)]
-    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(n_star + n_gas + n_add);
-    let mut non_neg: Vec<bool> = Vec::with_capacity(n_star + n_gas + n_add);
+    let mut scaled_stars = vec![0.0_f64; n_star * n];
+    for (k, s_col) in conv_stars.iter().enumerate() {
+        let dst = &mut scaled_stars[k * n..(k + 1) * n];
+        for i in 0..n {
+            dst[i] = s_col[i] * mult_poly[i];
+        }
+    }
 
-    for s_col in &conv_stars {
-        let scaled: Vec<f64> = s_col
-            .iter()
-            .zip(mult_poly.iter())
-            .map(|(&s, &m)| s * m)
-            .collect();
-        cols.push(scaled);
+    let mut cols: Vec<&[f64]> = Vec::with_capacity(n_star + n_gas + n_add);
+    let mut non_neg: Vec<bool> = Vec::with_capacity(n_star + n_gas + n_add);
+    for k in 0..n_star {
+        cols.push(&scaled_stars[k * n..(k + 1) * n]);
         non_neg.push(true);
     }
     for g_col in &gas_templates {
-        cols.push(g_col.clone());
+        cols.push(g_col.as_slice());
         non_neg.push(true);
     }
     for a_col in ctx.add_basis {
-        cols.push(a_col.clone());
+        cols.push(a_col.as_slice());
         non_neg.push(false);
     }
 
-    let w = solve_bounded_wls(&cols, ctx.data_flux, ctx.inv_err, &non_neg);
+    let mut wls_scratch = WlsScratch::default();
+    let mut w = Vec::new();
+    solve_bounded_wls_slices(
+        &cols,
+        ctx.data_flux,
+        ctx.inv_var,
+        &non_neg,
+        &mut wls_scratch,
+        &mut w,
+    );
     let stellar_weights = w[0..n_star].to_vec();
     let gas_weights = w[n_star..(n_star + n_gas)].to_vec();
     let add_weights = &w[(n_star + n_gas)..];
@@ -1126,8 +1396,7 @@ fn evaluate_varpro(
         let mut fisher_diag = 0.0;
         for i in 0..n {
             gas_component[i] += wg * g_col[i];
-            let gi = g_col[i] * ctx.inv_err[i];
-            fisher_diag += gi * gi;
+            fisher_diag += g_col[i] * g_col[i] * ctx.inv_var[i];
         }
         gas_weight_errs[g] = if fisher_diag > 1e-12 {
             1.0 / fisher_diag.sqrt()
@@ -1499,10 +1768,13 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         .map(|deg| x_norm.iter().map(|&x| legendre_p(deg, x)).collect())
         .collect();
 
+    let inv_var: Vec<f64> = inv_err.iter().map(|&e| e * e).collect();
+
     let ctx = LinearEvalContext {
         wavelength_a: &wavelength_a,
         data_flux: &data_flux,
         inv_err: &inv_err,
+        inv_var: &inv_var,
         stellar_templates: &stellar_templates,
         add_basis: &add_basis,
         mult_basis: &mult_basis,
@@ -1510,38 +1782,86 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         fit_gas,
     };
 
-    // Stage 1: Coarse global search over (V, sigma) to land inside the global basin
+    // Stage 1: Parallel coarse global search over (V, sigma) to land inside the global basin
+    let zero_mult = vec![0.0_f64; mdegree];
+    let v_grid = [-360.0, -240.0, -120.0, 0.0, 120.0, 240.0, 360.0];
+    let sig_grid = [90.0, 180.0, 280.0];
+    let mut vs_points: Vec<(f64, f64)> = Vec::with_capacity(v_grid.len() * sig_grid.len());
+    for &vg in &v_grid {
+        for &sg in &sig_grid {
+            vs_points.push((vg, sg));
+        }
+    }
+    let vs_chi2s: Vec<f64> = vs_points
+        .par_iter()
+        .map_init(VarProScratch::default, |scratch, &(vg, sg)| {
+            evaluate_varpro_light(
+                &ctx,
+                vg,
+                sg,
+                0.0,
+                0.0,
+                vg,
+                sg.min(140.0),
+                &zero_mult,
+                None,
+                None,
+                scratch,
+                None,
+            )
+        })
+        .collect();
+
     let mut best_v = 0.0;
     let mut best_sig = 150.0;
     let mut best_chi2 = f64::INFINITY;
-    let zero_mult = vec![0.0_f64; mdegree];
-
-    let v_grid = [-360.0, -240.0, -120.0, 0.0, 120.0, 240.0, 360.0];
-    let sig_grid = [90.0, 180.0, 280.0];
-    for &vg in &v_grid {
-        for &sg in &sig_grid {
-            let ev = evaluate_varpro(&ctx, vg, sg, 0.0, 0.0, vg, sg.min(140.0), &zero_mult);
-            if ev.chi2 < best_chi2 {
-                best_chi2 = ev.chi2;
-                best_v = vg;
-                best_sig = sg;
-            }
+    for (&(vg, sg), &c2) in vs_points.iter().zip(vs_chi2s.iter()) {
+        if c2 < best_chi2 {
+            best_chi2 = c2;
+            best_v = vg;
+            best_sig = sg;
         }
     }
 
-    // Also coarse-search gas velocity if gas is enabled and untied
+    // Also parallel coarse-search gas velocity if gas is enabled and untied,
+    // reusing the convolved stellar templates at (best_v, best_sig) across all 14 points.
     let mut best_gv = best_v;
     let mut best_gsig = 100.0;
     if fit_gas && !tie_gas {
+        let best_conv_stars = build_conv_stars(&ctx, best_v, best_sig, 0.0, 0.0);
+        let gv_grid = [-250.0, -120.0, -40.0, 0.0, 60.0, 140.0, 250.0];
+        let gs_grid = [70.0, 160.0];
+        let mut gas_points: Vec<(f64, f64)> = Vec::with_capacity(gv_grid.len() * gs_grid.len());
+        for &gv in &gv_grid {
+            for &gs in &gs_grid {
+                gas_points.push((gv, gs));
+            }
+        }
+        let gas_chi2s: Vec<f64> = gas_points
+            .par_iter()
+            .map_init(VarProScratch::default, |scratch, &(gv, gs)| {
+                evaluate_varpro_light(
+                    &ctx,
+                    best_v,
+                    best_sig,
+                    0.0,
+                    0.0,
+                    gv,
+                    gs,
+                    &zero_mult,
+                    Some(&best_conv_stars),
+                    None,
+                    scratch,
+                    None,
+                )
+            })
+            .collect();
         let mut g_best_chi2 = best_chi2;
-        for &gv in &[-250.0, -120.0, -40.0, 0.0, 60.0, 140.0, 250.0] {
-            for &gs in &[70.0, 160.0] {
-                let ev = evaluate_varpro(&ctx, best_v, best_sig, 0.0, 0.0, gv, gs, &zero_mult);
-                if ev.chi2 < g_best_chi2 {
-                    g_best_chi2 = ev.chi2;
-                    best_gv = gv;
-                    best_gsig = gs;
-                }
+        for (&(gv, gs), &c2) in gas_points.iter().zip(gas_chi2s.iter()) {
+            if c2 < g_best_chi2 {
+                g_best_chi2 = c2;
+                best_gv = gv;
+                best_gsig = gs;
             }
         }
     }
@@ -1611,6 +1931,13 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
 
     let (v0, s0, h30, h40, gv0, gs0) = unpack(&theta);
     let mut current = evaluate_varpro(&ctx, v0, s0, h30, h40, gv0, gs0, &theta[mult_offset..]);
+    let mut cur_conv_stars = build_conv_stars(&ctx, v0, s0, h30, h40);
+    let mut cur_gas_templates = if fit_gas {
+        build_gas_templates(ctx.wavelength_a, gv0, gs0, ctx.velscale_kms)
+    } else {
+        Vec::new()
+    };
+    let mut jac = vec![0.0_f64; p * n];
     let mut lambda_lm = 1e-3_f64;
     let mut converged = false;
     let mut iterations = 0usize;
@@ -1619,41 +1946,91 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
     for iter in 0..35 {
         iterations = iter + 1;
 
-        // Central finite-difference Jacobian J (n x p) of weighted residuals r(theta)
-        let mut jac = vec![vec![0.0_f64; n]; p];
-        for j in 0..p {
-            let step = fd_steps[j];
-            let mut th_plus = theta.clone();
-            let mut th_minus = theta.clone();
-            th_plus[j] += step;
-            th_minus[j] -= step;
-            clamp_theta(&mut th_plus);
-            clamp_theta(&mut th_minus);
-            let actual_step = (th_plus[j] - th_minus[j]).max(1e-9);
-            let (vp, sp, h3p, h4p, gvp, gsp) = unpack(&th_plus);
-            let (vm, sm, h3m, h4m, gvm, gsm) = unpack(&th_minus);
-            let ev_p =
-                evaluate_varpro(&ctx, vp, sp, h3p, h4p, gvp, gsp, &th_plus[mult_offset..]);
-            let ev_m =
-                evaluate_varpro(&ctx, vm, sm, h3m, h4m, gvm, gsm, &th_minus[mult_offset..]);
-            for i in 0..n {
-                jac[j][i] = (ev_p.weighted_residuals[i] - ev_m.weighted_residuals[i]) / actual_step;
-            }
-        }
+        // Central finite-difference Jacobian J (p x n, flat) evaluated in parallel with Rayon,
+        // reusing unchanged convolved stellar / gas templates across perturbations.
+        let theta_ref = &theta;
+        let fd_steps_ref = &fd_steps;
+        let cur_stars_ref = &cur_conv_stars;
+        let cur_gas_ref = &cur_gas_templates;
 
-        // Form J^T J and -J^T r
+        jac.par_chunks_mut(n)
+            .enumerate()
+            .for_each_init(
+                || (VarProScratch::default(), vec![0.0_f64; n], vec![0.0_f64; n]),
+                |(scratch, res_p, res_m), (j, col)| {
+                    let step = fd_steps_ref[j];
+                    let mut th_plus = theta_ref.to_vec();
+                    let mut th_minus = theta_ref.to_vec();
+                    th_plus[j] += step;
+                    th_minus[j] -= step;
+                    clamp_theta(&mut th_plus);
+                    clamp_theta(&mut th_minus);
+                    let actual_step = (th_plus[j] - th_minus[j]).max(1e-9);
+                    let (vp, sp, h3p, h4p, gvp, gsp) = unpack(&th_plus);
+                    let (vm, sm, h3m, h4m, gvm, gsm) = unpack(&th_minus);
+
+                    let reuse_stars = if j >= gas_offset {
+                        Some(cur_stars_ref.as_slice())
+                    } else {
+                        None
+                    };
+                    let reuse_gas =
+                        if !fit_gas || j >= mult_offset || (has_free_gas && j < gas_offset) {
+                            Some(cur_gas_ref.as_slice())
+                        } else {
+                            None
+                        };
+
+                    evaluate_varpro_light(
+                        &ctx,
+                        vp,
+                        sp,
+                        h3p,
+                        h4p,
+                        gvp,
+                        gsp,
+                        &th_plus[mult_offset..],
+                        reuse_stars,
+                        reuse_gas,
+                        scratch,
+                        Some(res_p.as_mut_slice()),
+                    );
+                    evaluate_varpro_light(
+                        &ctx,
+                        vm,
+                        sm,
+                        h3m,
+                        h4m,
+                        gvm,
+                        gsm,
+                        &th_minus[mult_offset..],
+                        reuse_stars,
+                        reuse_gas,
+                        scratch,
+                        Some(res_m.as_mut_slice()),
+                    );
+                    let inv_step = 1.0 / actual_step;
+                    for i in 0..n {
+                        col[i] = (res_p[i] - res_m[i]) * inv_step;
+                    }
+                },
+            );
+
+        // Form J^T J and -J^T r via contiguous slice dot products
         let mut jtj = vec![vec![0.0_f64; p]; p];
         let mut jtr = vec![0.0_f64; p];
         for j in 0..p {
+            let col_j = &jac[j * n..(j + 1) * n];
             let mut g = 0.0;
             for i in 0..n {
-                g += jac[j][i] * current.weighted_residuals[i];
+                g += col_j[i] * current.weighted_residuals[i];
             }
             jtr[j] = -g;
             for k in j..p {
+                let col_k = &jac[k * n..(k + 1) * n];
                 let mut h = 0.0;
                 for i in 0..n {
-                    h += jac[j][i] * jac[k][i];
+                    h += col_j[i] * col_k[i];
                 }
                 jtj[j][k] = h;
                 jtj[k][j] = h;
@@ -1667,6 +2044,7 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
 
         // Try damped LM step
         let mut accepted = false;
+        let mut step_scratch = VarProScratch::default();
         for _retry in 0..8 {
             let mut a = jtj.clone();
             for (j, row) in a.iter_mut().enumerate() {
@@ -1694,7 +2072,7 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
             clamp_theta(&mut candidate);
 
             let (vc, sc, h3c, h4c, gvc, gsc) = unpack(&candidate);
-            let ev_c = evaluate_varpro(
+            let cand_chi2 = evaluate_varpro_light(
                 &ctx,
                 vc,
                 sc,
@@ -1703,12 +2081,31 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
                 gvc,
                 gsc,
                 &candidate[mult_offset..],
+                None,
+                None,
+                &mut step_scratch,
+                None,
             );
 
-            if ev_c.chi2 < current.chi2 {
+            if cand_chi2 < current.chi2 {
+                let ev_c = evaluate_varpro(
+                    &ctx,
+                    vc,
+                    sc,
+                    h3c,
+                    h4c,
+                    gvc,
+                    gsc,
+                    &candidate[mult_offset..],
+                );
                 let rel_improv = (current.chi2 - ev_c.chi2) / current.chi2.max(1e-12);
                 theta = candidate;
                 current = ev_c;
+                cur_conv_stars = build_conv_stars(&ctx, vc, sc, h3c, h4c);
+                if fit_gas {
+                    cur_gas_templates =
+                        build_gas_templates(ctx.wavelength_a, gvc, gsc, ctx.velscale_kms);
+                }
                 lambda_lm = (lambda_lm * 0.3).max(1e-7);
                 accepted = true;
                 if (rel_improv < 1e-7 && step_norm < 0.05) || step_norm < 1e-3 {
@@ -2371,5 +2768,80 @@ mod tests {
         assert!(res.stellar.h4_err.is_finite());
         assert!(res.gas.v_err_kms.is_finite());
         assert!(res.gas.sigma_err_kms.is_finite());
+    }
+
+    #[test]
+    fn test_evaluate_varpro_light_and_flat_wls_exact_parity() {
+        let wave = build_log_wavelength_grid(4200.0, 6200.0, DEFAULT_VELSCALE_KMS);
+        let n = wave.len();
+        let stellar_templates = build_stellar_templates(&wave);
+        let x_norm: Vec<f64> = (0..n)
+            .map(|i| -1.0 + 2.0 * (i as f64) / ((n - 1).max(1) as f64))
+            .collect();
+        let add_basis: Vec<Vec<f64>> = (0..3)
+            .map(|deg| x_norm.iter().map(|&x| legendre_p(deg, x)).collect())
+            .collect();
+        let mult_basis: Vec<Vec<f64>> = (1..=3)
+            .map(|deg| x_norm.iter().map(|&x| legendre_p(deg, x)).collect())
+            .collect();
+
+        // Synthesize a clean test spectrum with non-zero kinematics + gas + multiplicative poly
+        let (k, hp) = build_losvd_kernel(DEFAULT_VELSCALE_KMS, 85.0, 165.0, 0.04, -0.02);
+        let conv = convolve_losvd(&stellar_templates[0], &k, hp);
+        let gas = build_gas_templates(&wave, -45.0, 110.0, DEFAULT_VELSCALE_KMS);
+        let data_flux: Vec<f64> = (0..n)
+            .map(|i| 1.2 * conv[i] + 0.35 * gas[0][i] + 0.05 * x_norm[i])
+            .collect();
+        let inv_err: Vec<f64> = (0..n).map(|i| 20.0 + (i % 5) as f64).collect();
+        let inv_var: Vec<f64> = inv_err.iter().map(|&e| e * e).collect();
+
+        let ctx = LinearEvalContext {
+            wavelength_a: &wave,
+            data_flux: &data_flux,
+            inv_err: &inv_err,
+            inv_var: &inv_var,
+            stellar_templates: &stellar_templates,
+            add_basis: &add_basis,
+            mult_basis: &mult_basis,
+            velscale_kms: DEFAULT_VELSCALE_KMS,
+            fit_gas: true,
+        };
+
+        let mult = [0.06, -0.03, 0.02];
+        let full = evaluate_varpro(&ctx, 70.0, 150.0, 0.03, -0.01, -40.0, 105.0, &mult);
+        let cached_stars = build_conv_stars(&ctx, 70.0, 150.0, 0.03, -0.01);
+        let cached_gas = build_gas_templates(&wave, -40.0, 105.0, DEFAULT_VELSCALE_KMS);
+
+        let mut scratch = VarProScratch::default();
+        let mut res_buf = vec![0.0_f64; n];
+        let chi2_light = evaluate_varpro_light(
+            &ctx,
+            70.0,
+            150.0,
+            0.03,
+            -0.01,
+            -40.0,
+            105.0,
+            &mult,
+            Some(&cached_stars),
+            Some(&cached_gas),
+            &mut scratch,
+            Some(&mut res_buf),
+        );
+
+        assert!(
+            (chi2_light - full.chi2).abs() <= 1e-12 * full.chi2.abs().max(1.0),
+            "chi2 mismatch: light={chi2_light}, full={}",
+            full.chi2
+        );
+        for i in 0..n {
+            assert!(
+                (res_buf[i] - full.weighted_residuals[i]).abs()
+                    <= 1e-12 * full.weighted_residuals[i].abs().max(1.0),
+                "residual mismatch at {i}: light={}, full={}",
+                res_buf[i],
+                full.weighted_residuals[i]
+            );
+        }
     }
 }

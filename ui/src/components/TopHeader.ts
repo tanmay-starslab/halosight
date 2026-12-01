@@ -1284,15 +1284,18 @@ export class TopHeader {
     this.computePillBtn.classList.toggle('is-remote', isRemote);
     if (isRemote && opts.host) {
       this.computePillLabelEl.textContent = `Remote: ${opts.host}`;
-      const details: string[] = [`Remote SSH Cluster: ${opts.host}`];
+      const details: string[] = [];
       if (opts.cpus) details.push(`${opts.cpus} CPUs`);
       if (opts.ramGb) details.push(`${opts.ramGb} GB RAM`);
       if (opts.jobId) details.push(`Job ${opts.jobId}`);
-      this.computePillBtn.title = details.join(' | ');
+      this.computePillBtn.dataset.tipTitle = `Remote SSH Cluster: ${opts.host}`;
+      this.computePillBtn.dataset.tip =
+        details.length > 0 ? details.join(' | ') : 'Connected remote compute target.';
     } else {
       this.computePillLabelEl.textContent = 'Local';
-      this.computePillBtn.title =
-        'Compute Target: Local Workstation — Connect to Remote SSH or HPC Cluster (Slurm / PBS / LSF)';
+      this.computePillBtn.dataset.tipTitle = 'Compute Target: Local Workstation';
+      this.computePillBtn.dataset.tip =
+        'Connect to Remote SSH or HPC Cluster (Slurm / PBS / LSF).';
     }
   }
 

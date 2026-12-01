@@ -6094,29 +6094,6 @@ function bootstrap(): void {
       return;
     }
 
-    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
-      if (e.code === 'Digit1') {
-        e.preventDefault();
-        activateWorkspace('cgm');
-        return;
-      }
-      if (e.code === 'Digit2') {
-        e.preventDefault();
-        activateWorkspace('fits');
-        return;
-      }
-      if (e.code === 'Digit3') {
-        e.preventDefault();
-        activateWorkspace('spectra');
-        return;
-      }
-      if (e.code === 'Digit4') {
-        e.preventDefault();
-        activateWorkspace('studio');
-        return;
-      }
-    }
-
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'l') {
       e.preventDefault();
       if (labsHubModal.isOpen()) {
@@ -6219,11 +6196,35 @@ function bootstrap(): void {
     const hasOpenOverlay = getOpenModalBackdrops().length > 0;
     if (
       isInput ||
+      isEditableShortcutTarget(e.target) ||
       modalManager.shouldSuppressGlobalShortcuts() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;
+    }
+
+    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      if (e.code === 'Digit1') {
+        e.preventDefault();
+        activateWorkspace('cgm');
+        return;
+      }
+      if (e.code === 'Digit2') {
+        e.preventDefault();
+        activateWorkspace('fits');
+        return;
+      }
+      if (e.code === 'Digit3') {
+        e.preventDefault();
+        activateWorkspace('spectra');
+        return;
+      }
+      if (e.code === 'Digit4') {
+        e.preventDefault();
+        activateWorkspace('studio');
+        return;
+      }
     }
 
     if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
@@ -6301,7 +6302,7 @@ function bootstrap(): void {
       e.preventDefault();
       uisfx.play('ray');
       void spectra.castRay();
-    } else if (noModifiers && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    } else if (noModifiers && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
       window.dispatchEvent(
