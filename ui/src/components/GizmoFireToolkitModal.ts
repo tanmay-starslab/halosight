@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { escapeHtml } from '../utils/mathFormat';
 
@@ -994,12 +995,7 @@ export class GizmoFireToolkitModal {
         const filename =
           kind === 'gizmo' ? 'run_gizmo_analysis.py' : 'run_fire_studio.py';
         const blob = new Blob([text], { type: 'text/x-python;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(url);
+        triggerBlobDownload(blob, filename);
       });
     });
 

@@ -2300,7 +2300,7 @@ export class SubstructureLabModal {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cgs_substructure_${this.preset}_${this.physicsMode}.csv`;
+    a.download = `halosight_substructure_${this.preset}_${this.physicsMode}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     this.opts.onNotify?.('Exported Substructure CSV', a.download);
@@ -2317,7 +2317,7 @@ export class SubstructureLabModal {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_substructure_${this.preset}_${this.physicsMode}.tex`;
+      a.download = `halosight_substructure_${this.preset}_${this.physicsMode}.tex`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       this.opts.onNotify?.('Downloaded ApJ LaTeX Table', a.download);

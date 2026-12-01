@@ -1,3 +1,4 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -1273,14 +1274,7 @@ export class BagpipesToolkitModal {
   private downloadTextFile(filename: string, content: string, mime: string): void {
     if (!content) return;
     const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
     this.opts.onNotify?.(`Exported ${filename}`);
   }
 }

@@ -1,5 +1,12 @@
 import { API_BASE } from '../api/client';
 import {
+  escapeCsvCell,
+  escapePythonString,
+  escapeShellSingleQuoted,
+  sanitizePythonDocstring,
+  triggerBlobDownload,
+} from '../lib/exportUtils';
+import {
   computeRadialEnsembleStats,
   copyTextToClipboard,
   formatRadialEnsembleCsv,
@@ -162,18 +169,6 @@ const CATALOG_PRIORITY_COLUMNS = [
   'inclination_deg',
 ] as const;
 
-function escapeCsvCell(value: string | number | null | undefined): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? String(value) : '';
-  }
-  const str = String(value);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
 export function buildCatalogCsv(
   rows: Array<Record<string, string | number>>,
 ): { csv: string; columns: string[] } {
@@ -209,15 +204,94 @@ export function buildCatalogCsv(
   };
 }
 
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+export function buildReproducibleScriptsForContext(
+  ctx: Pick<
+    ExportContext,
+    | 'scale'
+    | 'objectId'
+    | 'galaxyLabel'
+    | 'suite'
+    | 'bKpc'
+    | 'rVirKpc'
+    | 'redshift'
+    | 'azimuthDeg'
+    | 'rUV'
+    | 'snr'
+    | 'activeTab'
+  >,
+  baseUrlOverride?: string,
+): { python: string; cli: string } {
+  const isHttpOrigin =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+    window.location.hostname !== 'tauri.localhost';
+  const baseUrl =
+    baseUrlOverride ?? (API_BASE || (isHttpOrigin ? window.location.origin : 'http://127.0.0.1:8790'));
+  const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
+  const bKpc = Number.isFinite(ctx.bKpc) ? Number(ctx.bKpc.toFixed(2)) : 50.0;
+  const halfLen = Math.max(100, Math.round((ctx.rVirKpc || 200) * 1.25));
+  const totalLen = halfLen * 2;
+  const azRad = ((ctx.azimuthDeg ?? 0) * Math.PI) / 180;
+  const ox = Number((-halfLen).toFixed(2));
+  const oy = Number((bKpc * Math.cos(azRad)).toFixed(2));
+  const oz = Number((bKpc * Math.sin(azRad)).toFixed(2));
+  const rPower = Math.round(ctx.rUV ?? 20000);
+  const snr = Math.round(ctx.snr ?? 30);
+  const zVal = Number((ctx.redshift ?? 0).toFixed(3));
+  const tabTitle = sanitizePythonDocstring(formatActiveTabTitle(ctx.activeTab));
+  const docSummary = sanitizePythonDocstring(`${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale})`);
+
+  const pyBaseUrl = escapePythonString(baseUrl);
+  const pyObjectId = escapePythonString(objectId);
+  const pyScale = escapePythonString(ctx.scale);
+  const pySuite = escapePythonString(ctx.suite);
+
+  const python = [
+    '#!/usr/bin/env python3',
+    `"""Reproducible HaloSight script — ${docSummary}."""`,
+    'from cgs_client import CgsClient',
+    '',
+    `with CgsClient(${pyBaseUrl}) as cgs:`,
+    '    # 1. Synthesize 16-ion exact Voigt sightline matching active workstation view',
+    '    ray = cgs.cast_ray(',
+    `        object_id=${pyObjectId},`,
+    `        scale=${pyScale},`,
+    `        suite=${pySuite},`,
+    `        origin_kpc=[${ox}, ${oy}, ${oz}],  # impact parameter b = ${bKpc} kpc`,
+    '        direction=[1.0, 0.0, 0.0],',
+    `        length_kpc=${totalLen}.0,`,
+    `        redshift=${zVal},`,
+    `        resolving_power=${rPower}.0,`,
+    `        snr=${snr}.0,`,
+    '    )',
+    '    for spec in ray["spectra"]:',
+    '        if spec["log10_n_cm2"] >= 12.5:',
+    '            print(f"{spec[\'label\']:12s}  logN={spec[\'log10_n_cm2\']:.2f}  EW={spec[\'ew_angstrom\']:.3f} A")',
+    '',
+    `    # 2. Active analysis view (${tabTitle}) radial profiles`,
+    `    profiles = cgs.radial_profiles(object_id=${pyObjectId}, scale=${pyScale}, suite=${pySuite}, n_bins=24)`,
+    '    print(f"Radial profile bins: {len(profiles.get(\'shells\', []))}")',
+  ].join('\n');
+
+  const payloadJson = JSON.stringify({
+    object_id: objectId,
+    scale: ctx.scale,
+    suite: ctx.suite,
+    ray: {
+      origin_kpc: [ox, oy, oz],
+      direction: [1.0, 0.0, 0.0],
+      length_kpc: totalLen,
+      redshift: zVal,
+    },
+    synthesis: {
+      resolving_power: rPower,
+      snr,
+    },
+  });
+  const escapedEndpoint = escapeShellSingleQuoted(`${baseUrl}/api/ray/cast`);
+  const escapedPayload = escapeShellSingleQuoted(payloadJson);
+  const cli = `curl -sS -X POST '${escapedEndpoint}' -H "Content-Type: application/json" -d '${escapedPayload}' | python3 -m json.tool | head -n 40`;
+  return { python, cli };
 }
 
 function parseSchemaMajorVersion(raw: Record<string, unknown>): number | null {
@@ -1835,7 +1909,7 @@ export class ExportModal {
       const shape = res.headers.get('x-cgs-fits-shape') || (kind === '2d' ? '128x128' : '48x48x48');
       const blocks = res.headers.get('x-cgs-fits-blocks');
       const slug = sanitizeFilenameSlug(field).replace(/-/g, '');
-      const filename = kind === '2d' ? `cgs_${slug}_2d.fits` : `cgs_${slug}_3d.fits`;
+      const filename = kind === '2d' ? `halosight_${slug}_2d.fits` : `halosight_${slug}_3d.fits`;
       triggerBlobDownload(new Blob([blob], { type: 'application/fits' }), filename);
       const blkTag = blocks ? `, ${blocks} blocks` : '';
       this.setFitsStatus(`Saved ${filename} (${shape}${blkTag})`, 'ok');
@@ -2040,9 +2114,13 @@ export class ExportModal {
   private downloadEnsembleTex(): void {
     const ctx = this.opts.getContext();
     const data = this.computeEnsembleExport(ctx);
+    if (data.filteredRows.length === 0) {
+      this.setEnsembleStatus('No sightlines match the current max b filter', 'error');
+      return;
+    }
     const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
     const ionSlug = sanitizeFilenameSlug(data.ion);
-    const filename = `cosmic-gas-ensemble-${slug}-${ionSlug}.tex`;
+    const filename = `halosight-ensemble-${slug}-${ionSlug}.tex`;
     triggerBlobDownload(new Blob([`${data.latex}\n`], { type: 'application/x-tex;charset=utf-8' }), filename);
     this.setEnsembleStatus(`Saved ${filename} ✓`, 'ok');
   }
@@ -2050,9 +2128,13 @@ export class ExportModal {
   private downloadEnsembleRadialCsv(): void {
     const ctx = this.opts.getContext();
     const data = this.computeEnsembleExport(ctx);
+    if (data.filteredRows.length === 0) {
+      this.setEnsembleStatus('No sightlines match the current max b filter', 'error');
+      return;
+    }
     const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
     const ionSlug = sanitizeFilenameSlug(data.ion);
-    const filename = `cosmic-gas-radial-stats-${slug}-${ionSlug}.csv`;
+    const filename = `halosight-radial-stats-${slug}-${ionSlug}.csv`;
     triggerBlobDownload(new Blob([data.radialCsv], { type: 'text/csv;charset=utf-8' }), filename);
     this.setEnsembleStatus(`Saved ${filename} ✓`, 'ok');
   }
@@ -2067,7 +2149,7 @@ export class ExportModal {
     const { csv } = buildCatalogCsv(data.filteredRows);
     const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
     const bTag = this.ensembleMaxBKpc !== null ? `-b${Math.round(this.ensembleMaxBKpc)}kpc` : '';
-    const filename = `cosmic-gas-catalog-${slug}${bTag}.csv`;
+    const filename = `halosight-catalog-${slug}${bTag}.csv`;
     triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename);
     this.setEnsembleStatus(`Exported ${data.filteredRows.length} sightlines CSV ✓`, 'ok');
   }
@@ -2118,7 +2200,7 @@ export class ExportModal {
 
       const { csv } = buildCatalogCsv(rows);
       const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
-      const filename = `cosmic-gas-catalog-${slug}.csv`;
+      const filename = `halosight-catalog-${slug}.csv`;
       triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename);
       this.updateCatalogMeta(ctx);
       this.setCatalogStatus(`Exported ${rows.length} sightlines ✓`, 'ok');
@@ -2685,68 +2767,7 @@ export class ExportModal {
   }
 
   private buildReproducibleScripts(ctx: ExportContext): { python: string; cli: string } {
-    const isHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
-      window.location.hostname !== 'tauri.localhost';
-    const baseUrl = API_BASE || (isHttpOrigin ? window.location.origin : 'http://127.0.0.1:8790');
-    const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
-    const bKpc = Number.isFinite(ctx.bKpc) ? Number(ctx.bKpc.toFixed(2)) : 50.0;
-    const halfLen = Math.max(100, Math.round((ctx.rVirKpc || 200) * 1.25));
-    const totalLen = halfLen * 2;
-    const azRad = ((ctx.azimuthDeg ?? 0) * Math.PI) / 180;
-    const ox = Number((-halfLen).toFixed(2));
-    const oy = Number((bKpc * Math.cos(azRad)).toFixed(2));
-    const oz = Number((bKpc * Math.sin(azRad)).toFixed(2));
-    const rPower = Math.round(ctx.rUV ?? 20000);
-    const snr = Math.round(ctx.snr ?? 30);
-    const zVal = Number((ctx.redshift ?? 0).toFixed(3));
-    const tabTitle = formatActiveTabTitle(ctx.activeTab);
-
-    const python = [
-      '#!/usr/bin/env python3',
-      `"""Reproducible HaloSight script — ${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale})."""`,
-      'from cgs_client import CgsClient',
-      '',
-      `with CgsClient("${baseUrl}") as cgs:`,
-      '    # 1. Synthesize 16-ion exact Voigt sightline matching active workstation view',
-      '    ray = cgs.cast_ray(',
-      `        object_id="${objectId}",`,
-      `        scale="${ctx.scale}",`,
-      `        suite="${ctx.suite}",`,
-      `        origin_kpc=[${ox}, ${oy}, ${oz}],  # impact parameter b = ${bKpc} kpc`,
-      '        direction=[1.0, 0.0, 0.0],',
-      `        length_kpc=${totalLen}.0,`,
-      `        redshift=${zVal},`,
-      `        resolving_power=${rPower}.0,`,
-      `        snr=${snr}.0,`,
-      '    )',
-      '    for spec in ray["spectra"]:',
-      '        if spec["log10_n_cm2"] >= 12.5:',
-      '            print(f"{spec[\'label\']:12s}  logN={spec[\'log10_n_cm2\']:.2f}  EW={spec[\'ew_angstrom\']:.3f} A")',
-      '',
-      `    # 2. Active analysis view (${tabTitle}) radial profiles`,
-      `    profiles = cgs.radial_profiles(object_id="${objectId}", scale="${ctx.scale}", suite="${ctx.suite}", n_bins=24)`,
-      '    print(f"Radial profile bins: {len(profiles.get(\'shells\', []))}")',
-    ].join('\n');
-
-    const payloadJson = JSON.stringify({
-      object_id: objectId,
-      scale: ctx.scale,
-      suite: ctx.suite,
-      ray: {
-        origin_kpc: [ox, oy, oz],
-        direction: [1.0, 0.0, 0.0],
-        length_kpc: totalLen,
-        redshift: zVal,
-      },
-      synthesis: {
-        resolving_power: rPower,
-        snr,
-      },
-    });
-    const cli = `curl -sS -X POST "${baseUrl}/api/ray/cast" -H "Content-Type: application/json" -d '${payloadJson}' | python3 -m json.tool | head -n 40`;
-    return { python, cli };
+    return buildReproducibleScriptsForContext(ctx);
   }
 
   private renderScriptPanel(ctx: ExportContext): void {
@@ -2785,7 +2806,7 @@ export class ExportModal {
     const ctx = this.opts.getContext();
     const scripts = this.buildReproducibleScripts(ctx);
     const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
-    const filename = `cgs-reproduce-${slug}.py`;
+    const filename = `halosight-reproduce-${slug}.py`;
     triggerBlobDownload(new Blob([`${scripts.python}\n`], { type: 'text/x-python;charset=utf-8' }), filename);
     this.scriptStatusEl.classList.remove('error');
     this.scriptStatusEl.classList.add('ok');
@@ -2803,7 +2824,7 @@ export class ExportModal {
         ...raw,
       };
       const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
-      const filename = `cosmic-gas-session-${slug}.cgs-session.json`;
+      const filename = `halosight-session-${slug}.cgs-session.json`;
       const json = JSON.stringify(payload, null, 2);
       triggerBlobDownload(new Blob([json], { type: 'application/json' }), filename);
       this.setSessionStatus(`Saved ${filename}`, 'ok');

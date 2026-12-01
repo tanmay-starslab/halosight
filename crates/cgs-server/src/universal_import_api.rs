@@ -27,7 +27,125 @@ use cgs_core::universal_import::{
     UniversalImportError,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// Maximum local file size (128 MiB) permitted by `/api/import/inspect` and `/api/import/load`.
+const MAX_IMPORT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Supported dataset file extensions for local path imports.
+const ALLOWED_IMPORT_EXTS: &[&str] = &[
+    "hdf5", "h5", "json", "snap", "txt", "ramses", "hydro", "enzo", "hierarchy", "tipsy", "std",
+    "bin", "arrow", "ipc", "cgsarrow", "ecsv", "csv", "tsv", "tab", "ipac", "tbl", "dat",
+    "cgs-snap", "npz",
+];
+
+fn is_extensionless_enzo_param_name(path: &Path) -> bool {
+    if path.extension().is_some() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    let Some(suffix) = upper.strip_prefix("RD").or_else(|| upper.strip_prefix("DD")) else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn sanitized_file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_string()
+}
+
+/// Strictly validate a user-supplied local dataset path before reading:
+/// rejects NUL bytes and `..` traversal components, canonicalizes, verifies a regular file,
+/// enforces the supported dataset extension allowlist and `MAX_IMPORT_FILE_BYTES` ceiling,
+/// and redacts filesystem paths to basename in error messages.
+fn validate_import_path(raw: &str) -> Result<PathBuf, UniversalImportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UniversalImportError::InvalidFormat(
+            "Import path cannot be empty".into(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(UniversalImportError::InvalidFormat(
+            "Invalid import path: contains NUL byte".into(),
+        ));
+    }
+
+    let expanded = if trimmed == "~" {
+        let home = std::env::var("HOME").map_err(|_| {
+            UniversalImportError::InvalidFormat("HOME environment variable is not set".into())
+        })?;
+        PathBuf::from(home)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").map_err(|_| {
+            UniversalImportError::InvalidFormat("HOME environment variable is not set".into())
+        })?;
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    for comp in expanded.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(UniversalImportError::InvalidFormat(
+                "Path traversal ('..') is not permitted in import paths".into(),
+            ));
+        }
+    }
+
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
+        UniversalImportError::InvalidFormat(format!(
+            "Import file '{}' not found: {e}",
+            sanitized_file_label(&expanded)
+        ))
+    })?;
+
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        UniversalImportError::InvalidFormat(format!(
+            "Cannot inspect import file '{}': {e}",
+            sanitized_file_label(&canonical)
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Import path '{}' must be a regular file",
+            sanitized_file_label(&canonical)
+        )));
+    }
+
+    let ext = canonical
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ALLOWED_IMPORT_EXTS.contains(&ext.as_str()) && !is_extensionless_enzo_param_name(&canonical) {
+        let ext_desc = if ext.is_empty() {
+            "(none)".to_string()
+        } else {
+            format!(".{ext}")
+        };
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Unsupported import file extension '{ext_desc}' for '{}'",
+            sanitized_file_label(&canonical)
+        )));
+    }
+
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Import file '{}' exceeds maximum allowed size ({MAX_IMPORT_FILE_BYTES} bytes)",
+            sanitized_file_label(&canonical)
+        )));
+    }
+
+    Ok(canonical)
+}
 
 /// Request payload for `POST /api/import/inspect`.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -145,9 +263,9 @@ fn resolve_raw_dataset(
         ));
     }
     if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
-        let pb = PathBuf::from(p);
-        let raw = parse_dataset_path(&pb)?;
-        return Ok((raw, p.to_string()));
+        let canonical = validate_import_path(p)?;
+        let raw = parse_dataset_path(&canonical)?;
+        return Ok((raw, sanitized_file_label(&canonical)));
     }
     Err(UniversalImportError::InvalidFormat(
         "Provide one of demo_id, path, content_text, or content_base64".into(),
@@ -652,5 +770,135 @@ mod tests {
                 "{demo_id} AMR demo must have zero eEOS cold fraction"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_universal_import_path_validation_and_redaction() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-w57-import-path-test"),
+        );
+        let app = build_router(state);
+
+        // 1. Reject '..' traversal
+        let resp_trav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/import/inspect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"path":"../etc/passwd.csv"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_trav.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Reject NUL byte
+        let resp_nul = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/import/inspect")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"path\":\"/tmp/bad\\u0000file.csv\"}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_nul.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Reject unsupported extension and redact full host path
+        let tmp_dir = std::env::temp_dir().join("cgs-w57-import-secret-dir");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let bad_ext_file = tmp_dir.join("probe.secret");
+        std::fs::write(&bad_ext_file, "hello").unwrap();
+        let body = serde_json::json!({ "path": bad_ext_file.to_string_lossy() });
+        let resp_ext = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/import/inspect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ext.status(), StatusCode::BAD_REQUEST);
+        let err_txt = String::from_utf8(
+            resp_ext.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !err_txt.contains("cgs-w57-import-secret-dir"),
+            "error must not leak host directory path: {err_txt}"
+        );
+
+        // 4. Reject non-regular file (directory) and redact host path
+        let dir_body = serde_json::json!({ "path": tmp_dir.to_string_lossy() });
+        let resp_dir = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/import/inspect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(dir_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_dir.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Reject missing path and redact host directory prefix
+        let missing = tmp_dir.join("missing_snap.csv");
+        let miss_body = serde_json::json!({ "path": missing.to_string_lossy() });
+        let resp_miss = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/import/inspect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(miss_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_miss.status(), StatusCode::BAD_REQUEST);
+        let miss_txt = String::from_utf8(
+            resp_miss.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !miss_txt.contains("cgs-w57-import-secret-dir"),
+            "missing file error must not leak parent directory: {miss_txt}"
+        );
+        assert!(miss_txt.contains("missing_snap.csv"));
+
+        // 6. Accept advertised extensionless Enzo parameter files (RD00XX / DD00XX), reject arbitrary extensionless files
+        let enzo_rd = tmp_dir.join("RD0042");
+        let enzo_dd = tmp_dir.join("DD0046");
+        let plain_no_ext = tmp_dir.join("README");
+        std::fs::write(&enzo_rd, "InitialTime = 1.0\n").unwrap();
+        std::fs::write(&enzo_dd, "InitialTime = 2.0\n").unwrap();
+        std::fs::write(&plain_no_ext, "not an enzo file\n").unwrap();
+        assert!(
+            super::validate_import_path(&enzo_rd.to_string_lossy()).is_ok(),
+            "RD0042 Enzo parameter file must be accepted"
+        );
+        assert!(
+            super::validate_import_path(&enzo_dd.to_string_lossy()).is_ok(),
+            "DD0046 Enzo parameter file must be accepted"
+        );
+        assert!(
+            super::validate_import_path(&plain_no_ext.to_string_lossy()).is_err(),
+            "arbitrary extensionless file must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

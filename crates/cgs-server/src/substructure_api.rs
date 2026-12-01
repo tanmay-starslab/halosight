@@ -79,7 +79,17 @@ pub struct SubstructurePlanesResponse {
     pub elapsed_ms: f64,
 }
 
+const MAX_CUSTOM_SUBHALOS: usize = 2_000;
+
 fn parse_core_request(req: &SubstructureApiRequest) -> Result<SubstructureRequest, String> {
+    if let Some(ref subs) = req.custom_subhalos {
+        if subs.len() > MAX_CUSTOM_SUBHALOS {
+            return Err(format!(
+                "Too many custom_subhalos: {} (maximum {MAX_CUSTOM_SUBHALOS})",
+                subs.len()
+            ));
+        }
+    }
     let preset = match req.preset.as_deref() {
         Some(raw) if !raw.trim().is_empty() => SubstructurePreset::from_name(raw)
             .ok_or_else(|| format!("Unsupported substructure preset '{raw}'"))?,
@@ -349,7 +359,36 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"preset":"not_a_real_preset"}"#))
             .unwrap();
-        let resp_bad = app.oneshot(req_bad).await.unwrap();
+        let resp_bad = app.clone().oneshot(req_bad).await.unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 5. > 2000 custom_subhalos returns 400
+        let too_many_subs: Vec<serde_json::Value> = (0..2_001_u32)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "name": format!("sub_{i}"),
+                    "m_sub_msun": 1e8,
+                    "m_star_msun": 1e5,
+                    "v_max_kms": 20.0,
+                    "r_max_kpc": 1.0,
+                    "pos_kpc": [50.0, 0.0, 0.0]
+                })
+            })
+            .collect();
+        let req_cap = Request::builder()
+            .method("POST")
+            .uri("/api/substructure/analyze")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset": "milky_way_tng50",
+                    "custom_subhalos": too_many_subs
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_cap = app.oneshot(req_cap).await.unwrap();
+        assert_eq!(resp_cap.status(), StatusCode::BAD_REQUEST);
     }
 }

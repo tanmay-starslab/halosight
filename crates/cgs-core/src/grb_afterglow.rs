@@ -807,7 +807,8 @@ pub fn compute_synchrotron_state(
         } else {
             (nu_m / nu_c_iter).powf(0.5 * (p - 2.0)).clamp(1.0e-6, 1.0)
         };
-        let y_next = 0.5 * (-1.0 + (1.0 + 4.0 * eta_c * ratio_eb).sqrt());
+        let x = eta_c * ratio_eb;
+        let y_next = 2.0 * x / (1.0 + (1.0 + 4.0 * x).sqrt());
         // Smooth damping to guarantee fast convergence
         y = 0.5 * y + 0.5 * y_next.clamp(0.0, 40.0);
     }
@@ -998,8 +999,8 @@ fn solve_eats_ratio(u: f64, medium: MediumKind) -> f64 {
     }
     match medium {
         MediumKind::Wind => {
-            // Exact quadratic in y = sqrt(x): y^2 + u y - 1 = 0 => y = (-u + sqrt(u^2 + 4)) / 2
-            let y = 0.5 * (-u + (u * u + 4.0).sqrt());
+            // Rationalized Citardauq root of y^2 + u y - 1 = 0 avoids cancellation and u^2 overflow
+            let y = 2.0 / (u + u.hypot(2.0));
             (y * y).clamp(1.0e-10, 1.0)
         }
         MediumKind::Ism => {
@@ -2475,5 +2476,44 @@ mod tests {
             ssc_off[0],
             buggy_patch_off[0]
         );
+    }
+
+    #[test]
+    fn test_wind_eats_ratio_and_compton_y_cancellation_free() {
+        // For u = 1e4, exact root y = 2 / (u + hypot(u, 2)) ~ 1e-4, so x = y^2 ~ 1e-8 (above 1e-10 clamp).
+        // Naive 0.5 * (-u + sqrt(u^2 + 4)) loses ~8 digits here and collapses to 0 for u >= 1e8.
+        let u = 1.0e4_f64;
+        let x = solve_eats_ratio(u, MediumKind::Wind);
+        // Verify exact residual: x + u * sqrt(x) - 1 == 0 to near machine precision
+        let resid = (x + u * x.sqrt() - 1.0).abs();
+        assert!(
+            resid < 1.0e-14,
+            "Wind EATS residual too large at u={u:e}: x={x:.16e}, resid={resid:.3e}"
+        );
+
+        // Huge u > 1.34e154 previously overflowed u * u to Inf and produced Inf - Inf = NaN
+        for &u_huge in &[1.0e8_f64, 1.0e100, 1.0e200] {
+            let x_huge = solve_eats_ratio(u_huge, MediumKind::Wind);
+            assert!(
+                x_huge.is_finite() && (x_huge - 1.0e-10).abs() <= 1.0e-18,
+                "Wind EATS at u={u_huge:e} must clamp cleanly to 1e-10, got {x_huge}"
+            );
+        }
+
+        // Low-Compton-Y regime (eps_e << eps_b): compute_synchrotron_state must stay finite and well-behaved
+        let st = compute_synchrotron_state(
+            1.0e52,
+            1.0,
+            MediumKind::Ism,
+            2.3,
+            1.0e-4,
+            0.5,
+            100.0,
+            0.1,
+            450.0,
+            1.0,
+        );
+        assert!(st.nu_c_hz.is_finite() && st.nu_c_hz > 0.0);
+        assert!(st.compton_y.is_finite() && st.compton_y >= 0.0);
     }
 }
