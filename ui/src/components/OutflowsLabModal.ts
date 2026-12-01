@@ -1027,7 +1027,7 @@ export class OutflowsLabModal {
         <span class="of-kpi-val">${fmtCompact(loading.peak_eta_z)} (${formatMathHtml('$Z_{\\rm ISM}$')} ${loading.z_ism_zsun.toFixed(2)} ${formatMathHtml('$Z_\\odot$')})</span>
         <span class="of-kpi-sub">SFR ${loading.sfr_msun_yr.toFixed(1)} ${formatMathHtml('$M_\\odot\\,{\\rm yr}^{-1}$')}</span>
       </div>
-      <div class="of-kpi-card" title="Bernoulli escape fraction (v_B > v_esc) vs bound galactic fountain (v_B <= v_esc)">
+      <div class="of-kpi-card" title="Bernoulli escape fraction (vB > v(esc)) vs bound galactic fountain (vB ≤ v(esc))">
         <span class="of-kpi-label">${formatMathHtml('Bernoulli Escape ($v_B > v_{\\rm esc}$)')}</span>
         <span class="of-kpi-val">${escPct}% Escape / ${fntPct}% Fountain</span>
         <span class="of-kpi-sub">Hot ${Math.round(bernoulli.hot_f_escape_mass * 100)}% / Cold ${Math.round(bernoulli.cold_f_escape_mass * 100)}% unbound</span>
@@ -1561,9 +1561,9 @@ export class OutflowsLabModal {
       ctx.font = `600 10px ${UI_SANS}`;
       ctx.fillStyle = p.emerald;
       ctx.textAlign = 'left';
-      ctx.fillText('ESCAPING WIND (v_B > 0)', ox + 6, oy + 13);
+      drawMathText(ctx, 'ESCAPING WIND (v_{B} > 0)', ox + 6, oy + 13, { align: 'left', size: 10, weight: 600, color: p.emerald });
       ctx.fillStyle = p.inflow;
-      ctx.fillText('GALACTIC FOUNTAIN (v_B < 0)', ox + 6, oy + boxH - 6);
+      drawMathText(ctx, 'GALACTIC FOUNTAIN (v_{B} < 0)', ox + 6, oy + boxH - 6, { align: 'left', size: 10, weight: 600, color: p.inflow });
 
       // Ticks
       for (let lt = 3; lt <= 7; lt++) {

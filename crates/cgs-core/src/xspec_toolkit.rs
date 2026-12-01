@@ -22,7 +22,10 @@
 //!   (`Arnaud1996ASPC..101...17A`, `Freeman2001SPIE.4477...76F`, `Cash1979ApJ...228..939C`).
 
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Conversion factor from keV to erg (`1 keV = 1.602176634e-9 erg`).
 pub const KEV_TO_ERG: f64 = 1.602_176_634e-9;
@@ -46,60 +49,98 @@ fn finite_clamp(val: f64, default: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
+/// Maximum duration allowed for local external-tool availability probes (`<= 3s`).
+const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Cached local external-tool bridge availability report.
+static BRIDGE_STATUS_CACHE: OnceLock<XspecBridgeStatus> = OnceLock::new();
+
 /// Dual-Engine local external-tool availability report for XSPEC / Sherpa.
+///
+/// Raw host filesystem paths are intentionally omitted from the public payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XspecBridgeStatus {
     pub native_engine: String,
     pub native_available: bool,
     pub xspec_available: bool,
-    pub xspec_path: Option<String>,
     pub sherpa_available: bool,
     pub sherpa_version: Option<String>,
     pub active_mode: String,
     pub export_formats: Vec<String>,
 }
 
-fn find_executable_on_path(binary: &str) -> Option<String> {
+fn has_executable_on_path(binary: &str) -> bool {
     if let Ok(headas) = std::env::var("HEADAS") {
         let candidate = std::path::Path::new(&headas).join("bin").join(binary);
         if candidate.is_file() {
-            return Some(candidate.display().to_string());
+            return true;
         }
     }
-    let path_var = std::env::var_os("PATH")?;
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(binary);
         if candidate.is_file() {
-            return Some(candidate.display().to_string());
+            return true;
         }
     }
-    None
+    false
+}
+
+fn run_bounded_stdout_probe(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.by_ref().take(256).read_to_string(&mut buf);
+                }
+                let trimmed = buf.trim().to_string();
+                return if trimmed.is_empty() { None } else { Some(trimmed) };
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 fn detect_python_sherpa() -> (bool, Option<String>) {
-    let output = std::process::Command::new("python3")
-        .args([
-            "-c",
-            "import importlib.metadata, importlib.util; spec = importlib.util.find_spec('sherpa'); print(importlib.metadata.version('sherpa') if spec else '')",
-        ])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if ver.is_empty() {
-                (false, None)
-            } else {
-                (true, Some(ver))
-            }
-        }
-        _ => (false, None),
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-c",
+        "import importlib.metadata, importlib.util; spec = importlib.util.find_spec('sherpa'); print(importlib.metadata.version('sherpa') if spec else '')",
+    ]);
+    match run_bounded_stdout_probe(&mut cmd, BRIDGE_PROBE_TIMEOUT) {
+        Some(ver) => (true, Some(ver)),
+        None => (false, None),
     }
 }
 
-/// Detect local HEASoft `xspec` and CIAO/Python `sherpa` installations without shell interpolation.
-pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
-    let xspec_path = find_executable_on_path("xspec");
-    let xspec_available = xspec_path.is_some();
+fn probe_external_xspec_bridge() -> XspecBridgeStatus {
+    let xspec_available = has_executable_on_path("xspec");
     let (sherpa_available, sherpa_version) = detect_python_sherpa();
     let active_mode = if xspec_available {
         "dual_engine_xspec".to_string()
@@ -113,7 +154,6 @@ pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
         native_engine: "cgs-core::xspec_toolkit".to_string(),
         native_available: true,
         xspec_available,
-        xspec_path,
         sherpa_available,
         sherpa_version,
         active_mode,
@@ -123,6 +163,15 @@ pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
             "xspec_sherpa_refs.bib".to_string(),
         ],
     }
+}
+
+/// Detect local HEASoft `xspec` and CIAO/Python `sherpa` installations without shell interpolation.
+///
+/// The probe is bounded to `<= 2 s` and memoized in a process-wide `OnceLock`.
+pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
+    BRIDGE_STATUS_CACHE
+        .get_or_init(probe_external_xspec_bridge)
+        .clone()
 }
 
 /// Supported X-ray observatory response matrices.
@@ -813,7 +862,8 @@ pub fn compute_statistics(obs_counts: &[f64], model_counts: &[f64]) -> (f64, f64
         } else {
             c_stat += 2.0 * m;
         }
-        let var = d_pos.max(1.0);
+        // Pearson chi-squared uses the model expectation M_i as the Poisson variance.
+        let var = m.max(1.0e-12);
         let diff = d_pos - m;
         chi2 += (diff * diff) / var;
     }
@@ -1172,28 +1222,32 @@ pub fn format_sherpa_py(
     instrument: XrayInstrument,
     statistic: FitStatistic,
 ) -> String {
-    let mut comp_exprs = Vec::new();
+    let mut binding_lines = vec!["abs1 = ui.xsphabs.abs1".to_string()];
+    let mut comp_vars = Vec::new();
     let mut param_lines = vec![format!("abs1.nH = {:.5}", params.nh_1e22)];
 
     if params.apec_norm > 0.0 {
-        comp_exprs.push("ui.xsapec.apec1");
+        binding_lines.push("apec1 = ui.xsapec.apec1".to_string());
+        comp_vars.push("apec1");
         param_lines.push(format!("apec1.kT = {:.4}", params.apec_kt_kev));
         param_lines.push(format!("apec1.Abundanc = {:.4}", params.apec_z_solar));
         param_lines.push("apec1.Redshift = 0.0".to_string());
         param_lines.push(format!("apec1.norm = {:.6e}", params.apec_norm));
     }
     if params.pl_norm > 0.0 || (params.apec_norm <= 0.0 && params.diskbb_norm <= 0.0) {
-        comp_exprs.push("ui.xspowerlaw.pl1");
+        binding_lines.push("pl1 = ui.xspowerlaw.pl1".to_string());
+        comp_vars.push("pl1");
         param_lines.push(format!("pl1.PhoIndex = {:.4}", params.pl_gamma));
         param_lines.push(format!("pl1.norm = {:.6e}", params.pl_norm));
     }
     if params.diskbb_norm > 0.0 {
-        comp_exprs.push("ui.xsdiskbb.dbb1");
+        binding_lines.push("dbb1 = ui.xsdiskbb.dbb1".to_string());
+        comp_vars.push("dbb1");
         param_lines.push(format!("dbb1.Tin = {:.4}", params.diskbb_tin_kev));
         param_lines.push(format!("dbb1.norm = {:.6e}", params.diskbb_norm));
     }
 
-    let additive = comp_exprs.join(" + ");
+    let additive = comp_vars.join(" + ");
     let mut lines = vec![
         "\"\"\"Canonical CIAO Sherpa X-ray spectral fitting script (Freeman et al. 2001).\"\"\"".to_string(),
         "from sherpa.astro import ui".to_string(),
@@ -1207,8 +1261,9 @@ pub fn format_sherpa_py(
         format!("ui.set_stat(\"{}\")", statistic.sherpa_name()),
         "ui.set_method(\"neldermead\")".to_string(),
         String::new(),
-        format!("ui.set_source(1, ui.xsphabs.abs1 * ({}))", additive),
     ];
+    lines.extend(binding_lines);
+    lines.push(format!("ui.set_source(1, abs1 * ({}))", additive));
     lines.extend(param_lines);
     lines.extend([
         String::new(),
@@ -1249,7 +1304,10 @@ pub fn xspec_bibtex_refs() -> Vec<XspecBibtexRef> {
 }
 
 /// Run the XSPEC / Sherpa X-Ray Spectral Fitting Studio end-to-end.
-pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> XspecToolkitResponse {
+///
+/// Returns `Err(...)` if `observed_counts_per_s_kev` is provided with a length that does not
+/// match the resolved `num_bins` grid.
+pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> Result<XspecToolkitResponse, String> {
     let t0 = Instant::now();
     let preset = req.preset.unwrap_or(XspecPreset::SeyfertAgn);
     let instrument = req.instrument.unwrap_or_else(|| preset.default_instrument());
@@ -1259,6 +1317,15 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> XspecToolkitResponse {
     let num_bins = req.num_bins.unwrap_or(140).clamp(MIN_NUM_BINS, MAX_NUM_BINS);
     let noise_seed = req.noise_seed.unwrap_or(42);
     let run_fit = req.run_fit.unwrap_or(true);
+
+    if let Some(ref user_rates) = req.observed_counts_per_s_kev {
+        if user_rates.len() != num_bins {
+            return Err(format!(
+                "observed_counts_per_s_kev length ({}) does not match num_bins ({num_bins})",
+                user_rates.len()
+            ));
+        }
+    }
 
     let input_params = req
         .params
@@ -1273,18 +1340,14 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> XspecToolkitResponse {
 
     // Generate or ingest observed spectrum (counts per bin), strictly sanitizing NaN/Inf
     let obs_counts: Vec<f64> = if let Some(ref user_rates) = req.observed_counts_per_s_kev {
-        if user_rates.len() == num_bins {
-            user_rates
-                .iter()
-                .zip(widths.iter())
-                .map(|(&r, &de)| {
-                    let safe_rate = finite_clamp(r, 0.0, 0.0, 1.0e10);
-                    safe_rate * de * exposure_s
-                })
-                .collect()
-        } else {
-            synthesize_obs_counts(input_params, instrument, &energies, &widths, &arf, exposure_s, noise_seed)
-        }
+        user_rates
+            .iter()
+            .zip(widths.iter())
+            .map(|(&r, &de)| {
+                let safe_rate = finite_clamp(r, 0.0, 0.0, 1.0e10);
+                safe_rate * de * exposure_s
+            })
+            .collect()
     } else {
         synthesize_obs_counts(input_params, instrument, &energies, &widths, &arf, exposure_s, noise_seed)
     };
@@ -1379,7 +1442,7 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> XspecToolkitResponse {
     let sherpa_py = format_sherpa_py(fitted_params, instrument, statistic);
     let bibtex_refs = xspec_bibtex_refs();
 
-    XspecToolkitResponse {
+    Ok(XspecToolkitResponse {
         preset,
         preset_name: preset.display_name().to_string(),
         instrument,
@@ -1407,7 +1470,7 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> XspecToolkitResponse {
         sherpa_py,
         bibtex_refs,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }
+    })
 }
 
 fn synthesize_obs_counts(
@@ -1549,7 +1612,7 @@ mod tests {
                 params: None,
                 observed_counts_per_s_kev: None,
             };
-            let resp = run_xspec_toolkit(&req);
+            let resp = run_xspec_toolkit(&req).expect("valid preset request should succeed");
             assert_eq!(resp.spectrum.len(), 100);
             assert!(resp.fluxes.unabsorbed_05_2_cgs > 0.0);
             assert!(resp.fluxes.unabsorbed_2_10_cgs > 0.0);
@@ -1559,7 +1622,7 @@ mod tests {
             assert!(resp.xspec_xcm.contains("flux 0.5 2.0"));
             assert!(resp.xspec_xcm.contains("flux 2.0 10.0"));
             assert!(resp.sherpa_py.contains("from sherpa.astro import ui"));
-            assert!(resp.sherpa_py.contains("ui.xsphabs.abs1"));
+            assert!(resp.sherpa_py.contains("abs1 = ui.xsphabs.abs1"));
             assert!(
                 resp.bibtex_refs
                     .iter()
@@ -1599,7 +1662,7 @@ mod tests {
             observed_counts_per_s_kev: Some(obs),
         };
 
-        let resp = run_xspec_toolkit(&req);
+        let resp = run_xspec_toolkit(&req).expect("matching-length observed spectrum should succeed");
         assert!(resp.exposure_ks.is_finite() && resp.exposure_ks >= 1.0);
         assert!(resp.fit_stats.c_stat.is_finite());
         assert!(resp.fit_stats.chi2.is_finite());
@@ -1612,6 +1675,65 @@ mod tests {
     }
 
     #[test]
+    fn test_reject_mismatched_observed_spectrum() {
+        let req = XspecToolkitRequest {
+            preset: Some(XspecPreset::SeyfertAgn),
+            instrument: Some(XrayInstrument::XmmEpic),
+            statistic: Some(FitStatistic::Cstat),
+            exposure_ks: Some(50.0),
+            num_bins: Some(100),
+            noise_seed: Some(42),
+            run_fit: Some(false),
+            params: None,
+            observed_counts_per_s_kev: Some(vec![1.0; 55]),
+        };
+        let err = run_xspec_toolkit(&req).expect_err("mismatched observed spectrum must fail");
+        assert!(err.contains("55") && err.contains("100"));
+    }
+
+    #[test]
+    fn test_pearson_chi2_uses_model_variance() {
+        // Pearson chi^2 = sum((D_i - M_i)^2 / M_i), NOT Neyman sum((D_i - M_i)^2 / D_i).
+        let obs = vec![4.0, 0.0, 16.0];
+        let model = vec![9.0, 2.0, 10.0];
+        let (_c_stat, chi2) = compute_statistics(&obs, &model);
+        let expected = (4.0 - 9.0_f64).powi(2) / 9.0
+            + (0.0 - 2.0_f64).powi(2) / 2.0
+            + (16.0 - 10.0_f64).powi(2) / 10.0;
+        assert!(
+            (chi2 - expected).abs() < 1.0e-12,
+            "Expected Pearson chi2 = {expected}, got {chi2}"
+        );
+    }
+
+    #[test]
+    fn test_sherpa_script_binds_all_components_before_use() {
+        let params = XspecModelParams {
+            nh_1e22: 0.2,
+            apec_kt_kev: 1.5,
+            apec_z_solar: 0.8,
+            apec_norm: 0.01,
+            pl_gamma: 1.9,
+            pl_norm: 0.02,
+            diskbb_tin_kev: 0.7,
+            diskbb_norm: 5.0,
+        };
+        let py = format_sherpa_py(params, XrayInstrument::XmmEpic, FitStatistic::Cstat);
+        let set_source_idx = py.find("ui.set_source(1, abs1 * (apec1 + pl1 + dbb1))").expect("set_source missing");
+        for (binding, usage) in [
+            ("abs1 = ui.xsphabs.abs1", "abs1.nH ="),
+            ("apec1 = ui.xsapec.apec1", "apec1.kT ="),
+            ("pl1 = ui.xspowerlaw.pl1", "pl1.PhoIndex ="),
+            ("dbb1 = ui.xsdiskbb.dbb1", "dbb1.Tin ="),
+        ] {
+            let bind_idx = py.find(binding).unwrap_or_else(|| panic!("Missing binding: {binding}"));
+            let use_idx = py.find(usage).unwrap_or_else(|| panic!("Missing usage: {usage}"));
+            assert!(bind_idx < set_source_idx, "{binding} must appear before ui.set_source");
+            assert!(set_source_idx < use_idx, "ui.set_source must appear before {usage}");
+        }
+    }
+
+    #[test]
     fn test_detect_external_xspec_bridge_reports_native_engine() {
         let status = detect_external_xspec_bridge();
         assert!(status.native_available);
@@ -1619,6 +1741,9 @@ mod tests {
         assert!(status.export_formats.iter().any(|f| f == "xspec_fit.xcm"));
         assert!(status.export_formats.iter().any(|f| f == "run_sherpa.py"));
         assert!(!status.active_mode.is_empty());
+        // Verify JSON serialization never leaks host paths like `xspec_path`
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json.get("xspec_path").is_none());
     }
 
     #[test]

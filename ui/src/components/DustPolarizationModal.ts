@@ -592,11 +592,11 @@ export class DustPolarizationModal {
                 <span>Map Layer</span>
                 <select class="dustpol-select dustpol-select-full" data-slot="layer-select" aria-label="Displayed polarimetric layer">
                   <option value="stokes_i">Stokes I</option>
-                  <option value="nh_col">Column N_H</option>
+                  <option value="nh_col">Column Nₕ</option>
                   <option value="pol_frac">Pol. p (%)</option>
                   <option value="stokes_q">Stokes Q</option>
                   <option value="stokes_u">Stokes U</option>
-                  <option value="b_los">Zeeman B_LOS</option>
+                  <option value="b_los">Zeeman B(LOS)</option>
                 </select>
               </label>
             </div>
@@ -1299,14 +1299,14 @@ export class DustPolarizationModal {
       const hi = Math.log10(Math.max(s.i_max_mjy_sr, 1e-5));
       minVal = lo;
       maxVal = hi;
-      cbLabel = 'log_10 I_ν [MJy sr^-1]';
+      cbLabel = 'log₁₀ I_ν [MJy sr⁻¹]';
       for (let i = 0; i < n * n; i++) {
         layerVals[i] = Math.log10(Math.max(s.stokes_i_mjy_sr[i], Math.pow(10, lo)));
       }
     } else if (this.mapLayer === 'nh_col') {
       minVal = s.log10_nh_min;
       maxVal = s.log10_nh_max;
-      cbLabel = 'log_10 N_H [cm^-2]';
+      cbLabel = 'log₁₀ N_H [cm⁻²]';
       for (let i = 0; i < n * n; i++) layerVals[i] = s.log10_nh_cm2[i];
     } else if (this.mapLayer === 'pol_frac') {
       minVal = 0;
@@ -1318,14 +1318,14 @@ export class DustPolarizationModal {
       const m = Math.max(s.q_abs_max_mjy_sr, 1e-4);
       minVal = -m;
       maxVal = m;
-      cbLabel = 'Stokes Q [MJy sr^-1]';
+      cbLabel = 'Stokes Q [MJy sr⁻¹]';
       for (let i = 0; i < n * n; i++) layerVals[i] = s.stokes_q_mjy_sr[i];
     } else if (this.mapLayer === 'stokes_u') {
       isDiverging = true;
       const m = Math.max(s.u_abs_max_mjy_sr, 1e-4);
       minVal = -m;
       maxVal = m;
-      cbLabel = 'Stokes U [MJy sr^-1]';
+      cbLabel = 'Stokes U [MJy sr⁻¹]';
       for (let i = 0; i < n * n; i++) layerVals[i] = s.stokes_u_mjy_sr[i];
     } else {
       isDiverging = true;
@@ -1914,13 +1914,18 @@ export class DustPolarizationModal {
     ctx.strokeStyle = th.border;
     ctx.strokeRect(padL, padT, pw, ph);
 
-    ctx.font = `10px ${UI_SANS}`;
-    ctx.fillStyle = th.emerald;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText('Low N_H (Diffuse Striations)', padL + 8, padT + 6);
-    ctx.fillStyle = th.rose;
-    ctx.fillText('High N_H (Dense Filament)', padL + 178, padT + 6);
+    drawMathText(ctx, 'Low N_{H} (Diffuse Striations)', padL + 8, padT + 6, {
+      align: 'left',
+      baseline: 'top',
+      size: 10,
+      color: th.emerald,
+    });
+    drawMathText(ctx, 'High N_{H} (Dense Filament)', padL + 178, padT + 6, {
+      align: 'left',
+      baseline: 'top',
+      size: 10,
+      color: th.rose,
+    });
 
     ctx.fillStyle = th.text;
     ctx.font = `10.5px ${UI_SANS}`;
@@ -2021,9 +2026,13 @@ export class DustPolarizationModal {
       ctx.fillText(x.toFixed(1), toX(x), padT + ph + 5);
     }
     for (let ly = Math.ceil(yMin); ly <= Math.floor(yMax); ly += 1) {
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`10^${ly}`, padL - 6, toY(Math.pow(10, ly)));
+      drawMathText(ctx, `10^{${ly}}`, padL - 6, toY(Math.pow(10, ly)), {
+        align: 'right',
+        baseline: 'middle',
+        size: 10,
+        color: th.textSec,
+        family: UI_MONO,
+      });
     }
 
     // Legend
@@ -2323,17 +2332,23 @@ export class DustPolarizationModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, pw, ph);
 
-    ctx.fillStyle = th.textSec;
-    ctx.font = `10px ${UI_MONO}`;
     for (let x = 0; x <= 6; x++) {
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.fillText(`10^${x}`, toX(x), padT + ph + 5);
+      drawMathText(ctx, `10^{${x}}`, toX(x), padT + ph + 5, {
+        align: 'center',
+        baseline: 'top',
+        size: 10,
+        color: th.textSec,
+        family: UI_MONO,
+      });
     }
     for (let y = 0; y <= 3; y++) {
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`10^${y}`, padL - 7, toY(Math.pow(10, y)));
+      drawMathText(ctx, `10^{${y}}`, padL - 7, toY(Math.pow(10, y)), {
+        align: 'right',
+        baseline: 'middle',
+        size: 10,
+        color: th.textSec,
+        family: UI_MONO,
+      });
     }
 
     // Legend

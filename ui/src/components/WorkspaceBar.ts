@@ -1,13 +1,24 @@
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { getBrandLogoOption, settingsStore } from '../state/settings';
+import { store } from '../state/store';
 import { WORKSPACES, type WorkspaceId, workspaceRouter } from '../state/workspaceRouter';
+import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export interface WorkspaceBarActions {
   onSelectWorkspace: (ws: WorkspaceId) => void;
   onPopOutWorkspace: (ws: WorkspaceId) => void;
 }
 
-const POPOUT_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7.5 8.5"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg>`;
+export interface PopoutToolbarActions {
+  onReturnToMain: () => void;
+}
+
+const POPOUT_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5L7.5 8.5"/><path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3"/></svg>`;
+const RETURN_MAIN_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4L2.5 8l4 4"/><path d="M3 8h7.5a3 3 0 0 1 3 3v1.5"/></svg>`;
+const THEME_SUN_SVG = iconSvg('sun', 13);
+const THEME_MOON_SVG = iconSvg('moon', 13);
 
 let workspaceBarStylesInjected = false;
 function ensureWorkspaceBarStyles(): void {
@@ -17,33 +28,23 @@ function ensureWorkspaceBarStyles(): void {
   const style = document.createElement('style');
   style.id = 'cgs-workspace-bar-styles';
   style.textContent = `
-    .cgs-workspace-bar {
-      height: 30px;
-      display: flex;
+    /* Unified inline workspace switcher inside TopHeader */
+    .cgs-ws-nav {
+      display: inline-flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 0 12px;
-      background: var(--bg-surface);
-      border-bottom: 1px solid var(--border-hairline);
-      z-index: 35;
+      gap: 6px;
       min-width: 0;
+      flex-shrink: 0;
     }
-    [data-ui-mode='explorer'] .cgs-workspace-bar {
+    [data-ui-mode='explorer'] .cgs-ws-nav {
       display: none !important;
-    }
-    .cgs-ws-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
     }
     .cgs-ws-tabs {
       display: inline-flex;
       align-items: center;
       gap: 2px;
       padding: 2px;
-      border-radius: 6px;
+      border-radius: 7px;
       background: var(--bg-canvas);
       border: 1px solid var(--border-hairline);
     }
@@ -53,52 +54,56 @@ function ensureWorkspaceBarStyles(): void {
       background: transparent;
       color: var(--text-secondary);
       font-family: inherit;
-      font-size: 11.5px;
+      font-size: 12px;
       font-weight: 500;
       line-height: 1;
-      height: 20px;
+      height: 24px;
+      min-width: 24px;
       padding: 0 9px;
-      border-radius: 4px;
+      border-radius: 5px;
       cursor: pointer;
       white-space: nowrap;
-      transition: background-color 120ms ease, color 120ms ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
     }
     .cgs-ws-tab:hover {
       color: var(--text-primary);
       background: var(--bg-hover);
     }
     .cgs-ws-tab[aria-selected='true'] {
-      background: var(--accent-soft, rgba(56, 189, 248, 0.16));
+      background: var(--bg-surface-2);
       color: var(--text-primary);
       font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), var(--glass-specular);
     }
     [data-theme='light'] .cgs-ws-tab[aria-selected='true'] {
       background: #0f4c81;
       color: #ffffff;
+      box-shadow: 0 1px 2px rgba(15, 76, 129, 0.22);
     }
     .cgs-ws-tab:focus-visible,
-    .cgs-ws-popout-btn:focus-visible {
+    .cgs-ws-popout-btn:focus-visible,
+    .cgs-popout-return-btn:focus-visible,
+    .cgs-popout-icon-btn:focus-visible {
       outline: 2px solid var(--accent, #38bdf8);
       outline-offset: 1px;
-    }
-    .cgs-ws-right {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
     }
     .cgs-ws-sync-badge {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       font-size: 11px;
+      font-weight: 500;
       color: var(--text-secondary);
       padding: 0 7px;
-      height: 20px;
-      border-radius: 4px;
+      height: 24px;
+      border-radius: 5px;
       border: 1px solid var(--border-hairline);
       background: var(--bg-canvas);
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .cgs-ws-sync-badge[hidden] {
       display: none;
@@ -114,32 +119,226 @@ function ensureWorkspaceBarStyles(): void {
       appearance: none;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 5px;
-      height: 22px;
-      padding: 0 8px;
-      border-radius: 5px;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-canvas);
+      height: 26px;
+      min-width: 26px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
       color: var(--text-secondary);
       font-family: inherit;
       font-size: 11.5px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
-      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
     }
     .cgs-ws-popout-btn:hover {
       color: var(--text-primary);
       background: var(--bg-hover);
-      border-color: var(--border-strong, var(--border-hairline));
+      border-color: var(--border-hairline);
     }
-    @media (max-width: 720px) {
+    @media (max-width: 1280px) {
       .cgs-ws-popout-label {
         display: none;
       }
+      .cgs-ws-popout-btn {
+        padding: 0;
+        width: 26px;
+      }
+    }
+    @media (max-width: 1080px) {
       .cgs-ws-tab {
         padding: 0 7px;
+        font-size: 11.5px;
+      }
+      .cgs-ws-sync-badge {
+        display: none;
+      }
+    }
+    @media (max-width: 720px) {
+      .cgs-ws-tab {
+        padding: 0 6px;
         font-size: 11px;
+      }
+      .cgs-ws-popout-btn {
+        display: none;
+      }
+    }
+
+    /* Native-app-like compact toolbar for popped-out companion windows */
+    .cgs-popout-bar {
+      display: none;
+      height: 36px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 12px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border-hairline);
+      z-index: 45;
+      min-width: 0;
+    }
+    [data-popout='true'] .cgs-popout-bar {
+      display: flex;
+    }
+    .cgs-popout-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .cgs-popout-brand {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+    .cgs-popout-logo-img {
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      display: block;
+      object-fit: cover;
+    }
+    .cgs-popout-ws-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    [data-theme='light'] .cgs-popout-ws-badge {
+      background: #0f4c81;
+      color: #ffffff;
+      border-color: #0f4c81;
+    }
+    .cgs-popout-sep {
+      display: inline-block;
+      width: 1px;
+      height: 13px;
+      background: var(--border-strong);
+      opacity: 0.7;
+      flex-shrink: 0;
+    }
+    .cgs-popout-object {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .cgs-popout-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .cgs-popout-sync {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .cgs-popout-sync-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .cgs-popout-sync.is-synced {
+      color: var(--text-primary);
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+    .cgs-popout-sync.is-synced .cgs-popout-sync-dot {
+      background: #22c55e;
+      box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
+    }
+    [data-theme='light'] .cgs-popout-sync.is-synced {
+      border-color: rgba(21, 128, 61, 0.35);
+    }
+    [data-theme='light'] .cgs-popout-sync.is-synced .cgs-popout-sync-dot {
+      background: #15803d;
+      box-shadow: 0 0 0 2px rgba(21, 128, 61, 0.18);
+    }
+    .cgs-popout-icon-btn {
+      appearance: none;
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-grid;
+      place-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .cgs-popout-icon-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+      border-color: var(--border-hairline);
+    }
+    .cgs-popout-return-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .cgs-popout-return-btn:hover {
+      background: var(--bg-active);
+      border-color: var(--accent, var(--border-strong));
+    }
+    [data-theme='light'] .cgs-popout-return-btn {
+      background: #ffffff;
+      color: #0f172a;
+      border-color: rgba(15, 23, 42, 0.22);
+    }
+    [data-theme='light'] .cgs-popout-return-btn:hover {
+      background: #f1f5f9;
+      border-color: #0f4c81;
+    }
+    @media (max-width: 640px) {
+      .cgs-popout-object,
+      .cgs-popout-sep {
+        display: none;
+      }
+      .cgs-popout-return-label {
+        display: none;
       }
     }
   `;
@@ -162,7 +361,7 @@ export class WorkspaceBar {
     ensureWorkspaceBarStyles();
     this.actions = actions;
     this.el = document.createElement('div');
-    this.el.className = 'cgs-workspace-bar';
+    this.el.className = 'cgs-ws-nav';
     this.el.setAttribute('data-workspace-bar', 'true');
     this.render();
     this.syncActive(workspaceRouter.getActive());
@@ -190,28 +389,24 @@ export class WorkspaceBar {
     ).join('');
 
     this.el.innerHTML = `
-      <div class="cgs-ws-left">
-        <div class="cgs-ws-tabs" role="tablist" aria-label="Workspaces">
-          ${tabsHtml}
-        </div>
+      <div class="cgs-ws-tabs" role="tablist" aria-label="Workspaces">
+        ${tabsHtml}
       </div>
-      <div class="cgs-ws-right">
-        <span class="cgs-ws-sync-badge" data-slot="sync-badge" hidden>
-          <span class="cgs-ws-sync-dot" aria-hidden="true"></span>
-          <span data-slot="sync-count">Synced</span>
-        </span>
-        <button
-          type="button"
-          class="cgs-ws-popout-btn"
-          data-action="popout-workspace"
-          data-tip-title="Open Workspace in New Window"
-          data-tip="Pop out the active workspace into a synced browser window."
-          aria-label="Open Workspace in New Window"
-        >
-          ${POPOUT_ICON_SVG}
-          <span class="cgs-ws-popout-label">Pop Out</span>
-        </button>
-      </div>
+      <span class="cgs-ws-sync-badge" data-slot="sync-badge" hidden>
+        <span class="cgs-ws-sync-dot" aria-hidden="true"></span>
+        <span data-slot="sync-count">Synced</span>
+      </span>
+      <button
+        type="button"
+        class="cgs-ws-popout-btn"
+        data-action="popout-workspace"
+        data-tip-title="Pop Out Workspace"
+        data-tip="Open the active workspace in a synced companion window."
+        aria-label="Pop Out Workspace"
+      >
+        ${POPOUT_ICON_SVG}
+        <span class="cgs-ws-popout-label">Pop Out</span>
+      </button>
     `;
 
     this.tablistEl = this.el.querySelector('.cgs-ws-tabs')!;
@@ -246,7 +441,7 @@ export class WorkspaceBar {
   private syncPeers(count: number): void {
     this.syncBadgeEl.hidden = count <= 0;
     if (count > 0) {
-      this.syncCountEl.textContent = count === 1 ? 'Synced (1 window)' : `Synced (${count} windows)`;
+      this.syncCountEl.textContent = count === 1 ? '1 synced' : `${count} synced`;
     }
   }
 
@@ -254,5 +449,138 @@ export class WorkspaceBar {
     this.unsubWs?.();
     this.unsubPeers?.();
     this.unbindRoving?.();
+  }
+}
+
+export class PopoutToolbar {
+  readonly el: HTMLElement;
+  private wsLabelEl!: HTMLElement;
+  private objectEl!: HTMLElement;
+  private syncEl!: HTMLElement;
+  private syncLabelEl!: HTMLElement;
+  private themeBtn!: HTMLButtonElement;
+  private returnBtn!: HTMLButtonElement;
+  private readonly actions: PopoutToolbarActions;
+  private unsubWs: (() => void) | null = null;
+  private unsubPeers: (() => void) | null = null;
+  private unsubStore: (() => void) | null = null;
+  private unsubSettings: (() => void) | null = null;
+
+  constructor(actions: PopoutToolbarActions) {
+    ensureWorkspaceBarStyles();
+    this.actions = actions;
+    this.el = document.createElement('header');
+    this.el.className = 'cgs-popout-bar';
+    this.el.setAttribute('data-popout-toolbar', 'true');
+    this.render();
+    this.syncWorkspace(workspaceRouter.getActive());
+    this.syncPeers(workspaceRouter.getPeerCount());
+    this.syncStore(store.get());
+    this.syncSettings();
+
+    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncWorkspace(ws));
+    this.unsubPeers = workspaceRouter.onPeerCountChange((count) => this.syncPeers(count));
+    this.unsubStore = store.subscribe((st) => this.syncStore(st));
+    this.unsubSettings = settingsStore.subscribe(() => this.syncSettings());
+  }
+
+  private render(): void {
+    const initialLogo = getBrandLogoOption(settingsStore.get().brandLogo);
+    this.el.innerHTML = `
+      <div class="cgs-popout-left">
+        <span class="cgs-popout-brand">
+          <img
+            class="cgs-popout-logo-img"
+            src="${initialLogo.faviconSrc}"
+            alt="HaloSight"
+            width="18"
+            height="18"
+            decoding="async"
+          />
+        </span>
+        <span class="cgs-popout-ws-badge" data-slot="popout-ws-label">CGM &amp; 3D</span>
+        <span class="cgs-popout-sep" aria-hidden="true"></span>
+        <span class="cgs-popout-object" data-slot="popout-object-name"></span>
+      </div>
+      <div class="cgs-popout-right">
+        <span class="cgs-popout-sync" data-slot="popout-sync" role="status" aria-live="polite">
+          <span class="cgs-popout-sync-dot" aria-hidden="true"></span>
+          <span data-slot="popout-sync-label">Standalone</span>
+        </span>
+        <button
+          type="button"
+          class="cgs-popout-icon-btn"
+          data-action="popout-toggle-theme"
+          data-tip-title="Switch to light theme"
+          data-tip-shortcut="T"
+          aria-label="Switch to light theme"
+        >
+          ${THEME_SUN_SVG}
+        </button>
+        <button
+          type="button"
+          class="cgs-popout-return-btn"
+          data-action="return-main-window"
+          data-tip-title="Return to Main Window"
+          aria-label="Return to Main Window"
+        >
+          ${RETURN_MAIN_ICON_SVG}
+          <span class="cgs-popout-return-label">Return to Main Window</span>
+        </button>
+      </div>
+    `;
+
+    this.wsLabelEl = this.el.querySelector('[data-slot="popout-ws-label"]')!;
+    this.objectEl = this.el.querySelector('[data-slot="popout-object-name"]')!;
+    this.syncEl = this.el.querySelector('[data-slot="popout-sync"]')!;
+    this.syncLabelEl = this.el.querySelector('[data-slot="popout-sync-label"]')!;
+    this.themeBtn = this.el.querySelector('[data-action="popout-toggle-theme"]')!;
+    this.returnBtn = this.el.querySelector('[data-action="return-main-window"]')!;
+
+    this.themeBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      const cur = store.get().theme;
+      store.patch({ theme: cur === 'dark' ? 'light' : 'dark' });
+    });
+
+    this.returnBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.actions.onReturnToMain();
+    });
+  }
+
+  private syncWorkspace(ws: WorkspaceId): void {
+    const meta = WORKSPACES.find((w) => w.id === ws);
+    this.wsLabelEl.textContent = meta?.label ?? ws;
+  }
+
+  private syncPeers(count: number): void {
+    const synced = count > 0;
+    this.syncEl.classList.toggle('is-synced', synced);
+    this.syncLabelEl.textContent =
+      count <= 0 ? 'Standalone' : count === 1 ? 'Live sync' : `Live sync (${count})`;
+  }
+
+  private syncStore(state: StudioState): void {
+    this.objectEl.textContent = state.activeObject.name;
+    const nextThemeLabel = state.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+    this.themeBtn.innerHTML = state.theme === 'dark' ? THEME_SUN_SVG : THEME_MOON_SVG;
+    this.themeBtn.dataset.tipTitle = nextThemeLabel;
+    this.themeBtn.setAttribute('aria-label', nextThemeLabel);
+  }
+
+  private syncSettings(): void {
+    const logoOpt = getBrandLogoOption(settingsStore.get().brandLogo);
+    const logoImg = this.el.querySelector<HTMLImageElement>('.cgs-popout-logo-img');
+    if (logoImg && logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
+      logoImg.src = logoOpt.faviconSrc;
+    }
+  }
+
+  destroy(): void {
+    this.unsubWs?.();
+    this.unsubPeers?.();
+    this.unsubStore?.();
+    this.unsubSettings?.();
   }
 }

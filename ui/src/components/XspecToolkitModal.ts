@@ -66,7 +66,6 @@ interface XspecBridgeStatus {
   native_engine: string;
   native_available: boolean;
   xspec_available: boolean;
-  xspec_path: string | null;
   sherpa_available: boolean;
   sherpa_version: string | null;
   active_mode: string;
@@ -486,7 +485,9 @@ export class XspecToolkitModal {
   private lastResult: XspecToolkitResponse | null = null;
   private bridgeChecked = false;
   private openState = false;
-  private loading = false;
+  private runAbortController: AbortController | null = null;
+  private bridgeAbortController: AbortController | null = null;
+  private requestGen = 0;
 
   constructor(options: XspecToolkitModalOptions = {}) {
     this.options = options;
@@ -532,7 +533,6 @@ export class XspecToolkitModal {
     this.backdrop.classList.add('open');
     uisfx.play('popover-open');
     if (!this.bridgeChecked) {
-      this.bridgeChecked = true;
       void this.fetchBridgeStatus();
     }
     if (!this.lastResult) {
@@ -545,12 +545,23 @@ export class XspecToolkitModal {
   public close(): void {
     if (!this.openState) return;
     this.openState = false;
+    this.requestGen += 1;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.bridgeAbortController?.abort();
+    this.bridgeAbortController = null;
     this.backdrop.classList.remove('open');
     uisfx.play('popover-close');
     this.options.onClose?.();
   }
 
   public destroy(): void {
+    this.openState = false;
+    this.requestGen += 1;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.bridgeAbortController?.abort();
+    this.bridgeAbortController = null;
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('resize', this.onResize);
     this.resizeObserver?.disconnect();
@@ -702,12 +713,14 @@ export class XspecToolkitModal {
 
     const instSel = this.backdrop.querySelector<HTMLSelectElement>('#xspec-instrument');
     instSel?.addEventListener('change', () => {
+      this.readInputsIntoState();
       this.instrument = instSel.value as XspecInstrumentId;
       void this.runModel(this.runFit);
     });
 
     const statSel = this.backdrop.querySelector<HTMLSelectElement>('#xspec-stat');
     statSel?.addEventListener('change', () => {
+      this.readInputsIntoState();
       this.statistic = statSel.value as XspecStatisticId;
       void this.runModel(this.runFit);
     });
@@ -810,10 +823,18 @@ export class XspecToolkitModal {
   private async fetchBridgeStatus(): Promise<void> {
     const badge = this.backdrop.querySelector<HTMLElement>('[data-xspec-engine]');
     if (!badge) return;
+    this.bridgeAbortController?.abort();
+    const controller = new AbortController();
+    this.bridgeAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/xspec/status`);
+      const resp = await fetch(`${API_BASE}/api/toolkits/xspec/status`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || !this.openState) return;
       if (!resp.ok) return;
       const status = (await resp.json()) as XspecBridgeStatus;
+      if (controller.signal.aborted || !this.openState) return;
+      this.bridgeChecked = true;
       if (status.xspec_available && status.sherpa_available) {
         badge.textContent = 'Engine: Native Rust + XSPEC + Sherpa';
       } else if (status.xspec_available) {
@@ -824,13 +845,19 @@ export class XspecToolkitModal {
         badge.textContent = 'Engine: Native Rust (script export ready)';
       }
     } catch {
-      // Keep default Native Rust badge if status endpoint is unreachable
+      // Keep default Native Rust badge if status endpoint is aborted or unreachable
+    } finally {
+      if (this.bridgeAbortController === controller) {
+        this.bridgeAbortController = null;
+      }
     }
   }
 
   private async runModel(runFit: boolean): Promise<void> {
-    if (this.loading) return;
-    this.loading = true;
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
+    const gen = ++this.requestGen;
     this.runFit = runFit;
     const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
     if (statusEl) statusEl.textContent = runFit ? 'Fitting spectrum...' : 'Evaluating model...';
@@ -839,6 +866,7 @@ export class XspecToolkitModal {
       const resp = await fetch(`${API_BASE}/api/toolkits/xspec/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           preset: this.preset,
           instrument: this.instrument,
@@ -850,10 +878,12 @@ export class XspecToolkitModal {
           params: this.params,
         }),
       });
+      if (gen !== this.requestGen || controller.signal.aborted || !this.openState) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as XspecToolkitResponse;
+      if (gen !== this.requestGen || controller.signal.aborted || !this.openState) return;
       this.lastResult = data;
       this.renderKpis(data);
       this.renderScriptPreview();
@@ -862,10 +892,19 @@ export class XspecToolkitModal {
         statusEl.textContent = `${data.instrument_name} (${safeFixed(data.elapsed_ms, 1)} ms, ${data.fit_stats.fit_iterations} iters)`;
       }
     } catch (err) {
+      if (
+        gen !== this.requestGen ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Request failed';
       if (statusEl) statusEl.textContent = `Error: ${msg}`;
     } finally {
-      this.loading = false;
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
     }
   }
 

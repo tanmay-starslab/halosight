@@ -492,7 +492,7 @@ export class DiskIsmModal {
           <section class="diskism-panel" data-panel="rotation">
             <div class="diskism-panel-head">
               <span class="diskism-panel-title">2. Rotation Curve v(R) &amp; Dispersion σ(R)</span>
-              <span class="diskism-panel-sub" data-slot="rot-sub">v_circ | Stars | Cold Gas</span>
+              <span class="diskism-panel-sub" data-slot="rot-sub">${formatMathHtml('v_circ | Stars | Cold Gas')}</span>
             </div>
             <div class="diskism-canvas-wrap"><canvas data-canvas="rot"></canvas></div>
             <div class="diskism-pills" data-slot="rot-pills"></div>
@@ -1424,10 +1424,12 @@ export class DiskIsmModal {
     );
     ctx.fillStyle = c.muted;
     ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(
-      `Model: ${this.hih2.model_name} | f_disk=${this.kinematics.circ_above_07_frac.toFixed(2)} | f_bulge=${this.kinematics.circ_twice_below_0_frac.toFixed(2)} | kappa_rot=${this.kinematics.kappa_rot.toFixed(2)} | c/a=${this.kinematics.c_over_a.toFixed(2)} | f_H2=${this.hih2.f_h2.toFixed(2)}`,
+    drawMathText(
+      ctx,
+      `Model: ${this.hih2.model_name} | f_{disk}=${this.kinematics.circ_above_07_frac.toFixed(2)} | f_{bulge}=${this.kinematics.circ_twice_below_0_frac.toFixed(2)} | κ_{rot}=${this.kinematics.kappa_rot.toFixed(2)} | c/a=${this.kinematics.c_over_a.toFixed(2)} | f_{H2}=${this.hih2.f_h2.toFixed(2)}`,
       gap,
       46,
+      { align: 'left', size: 12, color: c.muted, family: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
     );
 
     const panels: Array<[HTMLCanvasElement, number, number]> = [

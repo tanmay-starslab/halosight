@@ -79,7 +79,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 1,
     shortLabel: 'Exoplanets',
     title: 'Exoplanet Atmospheres',
-    scaleRangeLabel: '10^4 km  |  10^-9 pc',
+    scaleRangeLabel: '10⁴ km  |  10⁻⁹ pc',
     parsecTag: '10⁻⁹ pc',
     log10Pc: -9.0,
     log10PcMin: -9.5,
@@ -122,7 +122,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 2,
     shortLabel: 'Proto-Disks',
     title: 'Protoplanetary Disks',
-    scaleRangeLabel: '10–300 AU  |  10^-4 pc',
+    scaleRangeLabel: '10–300 AU  |  10⁻⁴ pc',
     parsecTag: '10⁻⁴ pc',
     log10Pc: -3.5,
     log10PcMin: -4.4,
@@ -165,7 +165,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 3,
     shortLabel: 'GMCs',
     title: 'Giant Molecular Clouds & Protostars',
-    scaleRangeLabel: '0.01–20 pc  |  10^0 pc',
+    scaleRangeLabel: '0.01–20 pc  |  10⁰ pc',
     parsecTag: '10⁰ pc',
     log10Pc: 0.0,
     log10PcMin: -2.0,
@@ -212,7 +212,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 4,
     shortLabel: 'ISM & Transients',
     title: 'Stellar Remnants, Transients & Galactic ISM',
-    scaleRangeLabel: '0.1–10 kpc  |  10^3 pc',
+    scaleRangeLabel: '0.1–10 kpc  |  10³ pc',
     parsecTag: '10³ pc',
     log10Pc: 2.7,
     log10PcMin: 1.8,
@@ -263,7 +263,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 5,
     shortLabel: 'SMBH & AGN',
     title: 'Supermassive Black Holes & Active Nuclei',
-    scaleRangeLabel: '10^-4–1 kpc  |  Nucleus',
+    scaleRangeLabel: '10⁻⁴–1 kpc  |  Nucleus',
     parsecTag: '10⁻⁴–1 kpc',
     log10Pc: 3.9,
     log10PcMin: 3.3,
@@ -310,7 +310,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 6,
     shortLabel: 'CGM Halos',
     title: 'Circumgalactic Medium (CGM) Halos',
-    scaleRangeLabel: '10–350 kpc  |  10^5 pc',
+    scaleRangeLabel: '10–350 kpc  |  10⁵ pc',
     parsecTag: '10⁵ pc',
     log10Pc: 5.2,
     log10PcMin: 4.5,
@@ -365,7 +365,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 7,
     shortLabel: 'Clusters / ICM',
     title: 'Galaxy Clusters & Intracluster Medium (ICM)',
-    scaleRangeLabel: '0.5–5 Mpc  |  10^6 pc',
+    scaleRangeLabel: '0.5–5 Mpc  |  10⁶ pc',
     parsecTag: '10⁶ pc',
     log10Pc: 6.5,
     log10PcMin: 5.9,
@@ -412,7 +412,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 8,
     shortLabel: 'Cosmic Web',
     title: 'Cosmic Web, IGM & Large-Scale Structure',
-    scaleRangeLabel: '10 Mpc–1 Gpc  |  10^8–10^9 pc',
+    scaleRangeLabel: '10 Mpc–1 Gpc  |  10⁸–10⁹ pc',
     parsecTag: '10⁸–10⁹ pc',
     log10Pc: 8.6,
     log10PcMin: 7.4,
@@ -1266,7 +1266,7 @@ export class ScaleLadderModal {
             <div class="sl-ruler-readout">
               <span>Current Scale:</span>
               <span class="sl-ruler-primary mono" data-slot="readout-primary">158 kpc</span>
-              <span class="mono" data-slot="readout-secondary">10^5.2 pc | Light travel: 517 kyr</span>
+              <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
               <button type="button" class="sl-step-btn" data-action="prev-rung" title="Zoom inward one cosmic rung">← Zoom In</button>
@@ -1287,7 +1287,7 @@ export class ScaleLadderModal {
               max="${LOG_MAX}"
               step="0.05"
               value="${this.currentLogPc}"
-              aria-label="Logarithmic cosmic scale scrubber from 10^-9 parsec to 10^9 parsec"
+              aria-label="Logarithmic cosmic scale scrubber from 10⁻⁹ parsec to 10⁹ parsec"
             />
             <div class="sl-decade-ticks mono" aria-hidden="true">
               <span>10⁻⁹ pc (10⁴ km)</span>
