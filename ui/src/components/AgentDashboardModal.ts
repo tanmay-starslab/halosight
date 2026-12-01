@@ -996,18 +996,35 @@ export class AgentDashboardModal {
       ]);
       if (!isCurrent()) return;
 
+      const endpointResponses: Array<{ label: string; res: Response }> = [
+        { label: 'tasks', res: tasksRes },
+        { label: 'artifacts', res: artRes },
+        { label: 'skills', res: skillsRes },
+        { label: 'automations', res: autoRes },
+        { label: 'tools', res: toolsRes },
+      ];
+      const failedEndpoints = endpointResponses
+        .filter((e) => !e.res.ok)
+        .map((e) => `${e.label} (HTTP ${e.res.status})`);
+
       const [tasksData, artData, skillsData, autoData, manifestData] = await Promise.all([
-        tasksRes.ok ? (tasksRes.json() as Promise<{ tasks?: AiTask[] }>) : Promise.resolve(null),
-        artRes.ok ? (artRes.json() as Promise<{ artifacts?: AiArtifact[] }>) : Promise.resolve(null),
+        tasksRes.ok ? (tasksRes.json().catch(() => null) as Promise<{ tasks?: AiTask[] } | null>) : Promise.resolve(null),
+        artRes.ok ? (artRes.json().catch(() => null) as Promise<{ artifacts?: AiArtifact[] } | null>) : Promise.resolve(null),
         skillsRes.ok
-          ? (skillsRes.json() as Promise<{ skills?: AiSkill[]; skills_dir?: string }>)
+          ? (skillsRes.json().catch(() => null) as Promise<{ skills?: AiSkill[]; skills_dir?: string } | null>)
           : Promise.resolve(null),
         autoRes.ok
-          ? (autoRes.json() as Promise<{ automations?: AiAutomation[] }>)
+          ? (autoRes.json().catch(() => null) as Promise<{ automations?: AiAutomation[] } | null>)
           : Promise.resolve(null),
-        toolsRes.ok ? (toolsRes.json() as Promise<AiToolsManifest>) : Promise.resolve(null),
+        toolsRes.ok ? (toolsRes.json().catch(() => null) as Promise<AiToolsManifest | null>) : Promise.resolve(null),
       ]);
       if (!isCurrent()) return;
+
+      if (failedEndpoints.length === endpointResponses.length) {
+        this.errorBanner = `Workspace API request failed (${failedEndpoints.join(', ')}). Showing cached state.`;
+      } else if (failedEndpoints.length > 0) {
+        this.errorBanner = `Some workspace endpoints failed (${failedEndpoints.join(', ')}). Showing partial/cached state.`;
+      }
 
       if (detected) {
         this.detectedProviders = detected;

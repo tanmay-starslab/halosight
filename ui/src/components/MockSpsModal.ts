@@ -358,6 +358,8 @@ export class MockSpsModal {
   private fetchTimer: number | null = null;
   private sspTimer: number | null = null;
   private reqSeq = 0;
+  private sspReqSeq = 0;
+  private sspAbortCtrl: AbortController | null = null;
 
   private statusEl!: HTMLElement;
   private presetSelect!: HTMLSelectElement;
@@ -412,6 +414,13 @@ export class MockSpsModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.sspAbortCtrl?.abort();
+    this.sspAbortCtrl = null;
+    this.sspReqSeq++;
+    if (this.sspTimer !== null) {
+      window.clearTimeout(this.sspTimer);
+      this.sspTimer = null;
+    }
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -976,6 +985,12 @@ export class MockSpsModal {
   }
 
   private async refreshSspComparator(): Promise<void> {
+    this.sspAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.sspAbortCtrl = ctrl;
+    const seq = ++this.sspReqSeq;
+    const isCurrent = () => seq === this.sspReqSeq && !ctrl.signal.aborted;
+
     try {
       const resp = await fetch(`${API_BASE}/api/sps/indices`, {
         method: 'POST',
@@ -988,15 +1003,26 @@ export class MockSpsModal {
           include_nebular: this.includeNebular,
           n_wave: 420,
         }),
+        signal: ctrl.signal,
       });
-      if (!resp.ok) return;
-      this.sspData = (await resp.json()) as SpsIndicesResult;
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(errBody?.error ?? `HTTP ${resp.status}`);
+      }
+      const result = (await resp.json()) as SpsIndicesResult;
+      if (!isCurrent()) return;
+      this.sspData = result;
       this.renderLickTable();
       if (this.openFlag && this.activeTab === 'spectrum') {
         requestAnimationFrame(() => this.drawSpectrumCanvas());
       }
-    } catch {
-      // Ignore transient comparator fetch errors
+    } catch (err) {
+      if (!isCurrent()) return;
+      this.statusEl.textContent = `SSP comparator error: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (this.sspAbortCtrl === ctrl) this.sspAbortCtrl = null;
     }
   }
 

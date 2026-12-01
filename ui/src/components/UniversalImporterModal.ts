@@ -334,6 +334,10 @@ export class UniversalImporterModal {
   private currentUnits: UnitConversionSpec | null = null;
   private busy = false;
   private loadingSnapshot = false;
+  private inspectReqSeq = 0;
+  private inspectAbortCtrl: AbortController | null = null;
+  private loadReqSeq = 0;
+  private loadAbortCtrl: AbortController | null = null;
 
   private demoRowEl!: HTMLElement;
   private pathInputEl!: HTMLInputElement;
@@ -389,6 +393,18 @@ export class UniversalImporterModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.inspectAbortCtrl?.abort();
+    this.inspectAbortCtrl = null;
+    this.inspectReqSeq++;
+    this.loadAbortCtrl?.abort();
+    this.loadAbortCtrl = null;
+    this.loadReqSeq++;
+    this.busy = false;
+    this.loadingSnapshot = false;
+    if (this.loadBtnEl) {
+      this.loadBtnEl.disabled = !this.report;
+      this.loadBtnEl.textContent = 'Load into 3D Studio';
+    }
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -791,7 +807,12 @@ export class UniversalImporterModal {
   }
 
   private async runInspect(useOverrides: boolean): Promise<void> {
-    if (this.busy) return;
+    this.inspectAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.inspectAbortCtrl = ctrl;
+    const seq = ++this.inspectReqSeq;
+    const isCurrent = () => seq === this.inspectReqSeq && !ctrl.signal.aborted;
+
     this.busy = true;
     this.loadBtnEl.disabled = true;
     this.setStatus('Fingerprinting format & computing pre-load diagnostics...', false);
@@ -807,27 +828,35 @@ export class UniversalImporterModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
-      const data = await resp.json();
+      if (!isCurrent()) return;
       if (!resp.ok) {
-        throw new Error(data?.error || `HTTP ${resp.status}`);
+        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(errBody?.error || `HTTP ${resp.status}`);
       }
 
-      const report = data as ImportInspectionReport;
+      const report = (await resp.json()) as ImportInspectionReport;
+      if (!isCurrent()) return;
       this.report = report;
       this.currentMapping = { ...report.suggested_mapping };
       this.currentUnits = { ...report.suggested_units };
 
       this.renderReport(report);
-      this.loadBtnEl.disabled = false;
       this.setStatus(
         `Inspected ${report.dataset_name} (${report.diagnostics.num_gas_cells.toLocaleString()} gas cells) in ${report.diagnostics.elapsed_ms.toFixed(1)} ms`,
         false,
       );
     } catch (err) {
+      if (!isCurrent()) return;
       this.setStatus(`Inspect failed: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
-      this.busy = false;
+      if (seq === this.inspectReqSeq) {
+        if (this.inspectAbortCtrl === ctrl) this.inspectAbortCtrl = null;
+        this.busy = false;
+        this.loadBtnEl.disabled = !this.report || this.loadingSnapshot;
+      }
     }
   }
 
@@ -1134,6 +1163,13 @@ export class UniversalImporterModal {
 
   private async loadIntoStudio(): Promise<void> {
     if (this.loadingSnapshot || !this.report) return;
+    const activeReport = this.report;
+    this.loadAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.loadAbortCtrl = ctrl;
+    const seq = ++this.loadReqSeq;
+    const isCurrent = () => seq === this.loadReqSeq && !ctrl.signal.aborted;
+
     this.loadingSnapshot = true;
     this.loadBtnEl.disabled = true;
     this.loadBtnEl.textContent = 'Loading into 3D Studio...';
@@ -1144,24 +1180,28 @@ export class UniversalImporterModal {
         ...this.buildSourceBody(),
         mapping: this.currentMapping,
         units: this.currentUnits,
-        dataset_name: this.report.dataset_name,
+        dataset_name: activeReport.dataset_name,
       };
       const resp = await fetch(`${API_BASE}/api/import/load`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
-      const data = await resp.json();
+      if (!isCurrent()) return;
       if (!resp.ok) {
-        throw new Error(data?.error || `HTTP ${resp.status}`);
+        const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(errBody?.error || `HTTP ${resp.status}`);
       }
-      const loaded = data as ImportLoadResponse;
+      const loaded = (await resp.json()) as ImportLoadResponse;
+      if (!isCurrent()) return;
       const scale = normalizeScale(loaded.inferred_scale);
       const boxKpc = Math.max(1.0, loaded.meta.box_size_kpc || 200.0);
       const useMpc = scale === 'IGM' && boxKpc >= 1500.0;
       const obj: CosmicObject = {
         id: `native-uimp-${loaded.diagnostics.format_id}-${Date.now()}`,
-        name: loaded.meta.name || this.report.dataset_name,
+        name: loaded.meta.name || activeReport.dataset_name,
         scale,
         suite: loaded.diagnostics.format_label,
         redshift: loaded.meta.redshift,
@@ -1191,11 +1231,15 @@ export class UniversalImporterModal {
       );
       this.close({ silent: true });
     } catch (err) {
+      if (!isCurrent()) return;
       this.setStatus(`Load failed: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
-      this.loadingSnapshot = false;
-      this.loadBtnEl.disabled = false;
-      this.loadBtnEl.textContent = 'Load into 3D Studio';
+      if (seq === this.loadReqSeq) {
+        if (this.loadAbortCtrl === ctrl) this.loadAbortCtrl = null;
+        this.loadingSnapshot = false;
+        this.loadBtnEl.disabled = !this.report || this.busy;
+        this.loadBtnEl.textContent = 'Load into 3D Studio';
+      }
     }
   }
 

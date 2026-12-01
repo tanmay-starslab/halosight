@@ -3464,8 +3464,8 @@ export async function queryCatalogScatter(
   return (await res.json()) as CatalogScatterQueryResponse;
 }
 
-export async function fetchSubhaloDossier(subhaloId: number): Promise<SubhaloDossier> {
-  const res = await fetch(`${API_BASE}/api/catalog/subhalo/${encodeURIComponent(String(subhaloId))}`);
+export async function fetchSubhaloDossier(subhaloId: number, signal?: AbortSignal): Promise<SubhaloDossier> {
+  const res = await fetch(`${API_BASE}/api/catalog/subhalo/${encodeURIComponent(String(subhaloId))}`, { signal });
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
