@@ -98,7 +98,7 @@ export interface HalotoolsResultPayload {
 export interface HalotoolsEngineStatus {
   native_engine: string;
   native_available: boolean;
-  python_executable: string | null;
+  python_available: boolean;
   halotools_available: boolean;
   halotools_version: string | null;
   halomod_available: boolean;

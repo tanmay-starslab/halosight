@@ -488,7 +488,7 @@ export function generateCanonicalDeckPreview(
         `    "logMmin": 12.78, "sigma_logM": 0.68,`,
         `    "logM0": 12.71, "logM1": 13.76, "alpha": 1.15,`,
         `})`,
-        `hm = TracerHaloModel(z=${z.toFixed(4)}, hod_model="Zheng07")`,
+        `hm = TracerHaloModel(z=${z.toFixed(4)}, hod_model="Zheng05")`,
       ].join('\n');
 
     default:

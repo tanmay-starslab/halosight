@@ -50,6 +50,14 @@ describe('HalotoolsToolkitModal configuration, registration, and UI invariants',
     assert.match(modalSrc, /statusRequestGen/);
     assert.match(modalSrc, /abortPendingRequests\(\)/);
     assert.match(modalSrc, /workspaceRouter\.popOutToolkit\('halotools'\)/);
+    assert.match(modalSrc, /python_available:\s*boolean/);
+    assert.doesNotMatch(modalSrc, /python_executable/);
+  });
+
+  it('uses halomod Zheng05 model name in the external deck snippet', () => {
+    const registrySrc = src('lib/toolkitRegistry.ts');
+    assert.match(registrySrc, /TracerHaloModel\(z=\$\{z\.toFixed\(4\)\}, hod_model="Zheng05"\)/);
+    assert.doesNotMatch(registrySrc, /hod_model="Zheng07"/);
   });
 
   it('is registered in LabsHubModal, toolkitRegistry, and main.ts with pop-out parity', () => {

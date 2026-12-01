@@ -765,14 +765,14 @@ def run_halomod_analytic():
         n=N_S,
         hmf_model="{hmf_name}",
         bias_model="{bias_name}",
-        hod_model="Zheng07",
+        hod_model="Zheng05",
         hod_params={{
             "M_min": HOD_PARAMS["logMmin"],
             "sig_logm": HOD_PARAMS["sigma_logM"],
             "M_0": HOD_PARAMS["logM0"],
             "M_1": HOD_PARAMS["logM1"],
             "alpha": HOD_PARAMS["alpha"],
-            "central_condition_inherent": MODULATE_WITH_CEN,
+            "central": MODULATE_WITH_CEN,
         }},
     )
     print(f"[halomod] n_gal = {{hm.mean_tracer_den:.4e}} h^3 Mpc^-3")
@@ -865,6 +865,7 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     }
 
     let mut n_cen_arr = Vec::with_capacity(n_m);
+    let mut sat_cond_arr = Vec::with_capacity(n_m);
     let mut n_sat_arr = Vec::with_capacity(n_m);
     let mut dndlnm_arr = Vec::with_capacity(n_m);
     let mut bias_arr = Vec::with_capacity(n_m);
@@ -883,18 +884,24 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         let (f_sig, bh) = hmf_and_bias(sigma_arr[i], req.redshift, req.halo_model);
         let dndlnm = (f_sig * (rho_m0 / m_arr[i]) * d_ln_sig_inv).max(0.0);
         let nc = zheng07_n_cen(log_m_arr[i], req.log_m_min, req.sigma_log_m);
-        let ns = zheng07_n_sat(
+        let sat_cond = zheng07_n_sat(
             log_m_arr[i],
             req.log_m_min,
             req.sigma_log_m,
             req.log_m0,
             req.log_m1,
             req.alpha,
-            req.modulate_with_cen,
+            false,
         );
+        let ns = if req.modulate_with_cen {
+            nc * sat_cond
+        } else {
+            sat_cond
+        };
         let c200 = dutton_maccio_c200(m_arr[i], req.redshift) * req.sat_conc_ratio;
 
         n_cen_arr.push(nc);
+        sat_cond_arr.push(sat_cond);
         n_sat_arr.push(ns);
         dndlnm_arr.push(dndlnm);
         bias_arr.push(bh);
@@ -963,8 +970,18 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
                 continue;
             }
             let u = nfw_fourier_u(kv, r200_arr[im], c200_arr[im]);
-            i_cs += w * dn * nc * ns * u;
-            i_ss += w * dn * ns * ns * u * u;
+            let (n_cs_pair, n_ss_pair) = if req.modulate_with_cen {
+                let lambda = sat_cond_arr[im];
+                // Enforced central condition: <N_cen N_sat> = n_c * lambda = n_s,
+                // <N_sat (N_sat - 1)> = n_c * lambda^2.
+                (ns, nc * lambda * lambda)
+            } else {
+                // Independent occupations: <N_cen N_sat> = n_c * n_s,
+                // <N_sat (N_sat - 1)> = n_s^2.
+                (nc * ns, ns * ns)
+            };
+            i_cs += w * dn * n_cs_pair * u;
+            i_ss += w * dn * n_ss_pair * u * u;
             i_2h += w * dn * bias_arr[im] * (nc + ns * u);
         }
 
@@ -1024,7 +1041,7 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
             xi_1h += fac * pt.p_1h;
             xi_2h += fac * pt.p_2h;
         }
-        (xi_1h.max(0.0), xi_2h.max(0.0))
+        (xi_1h, xi_2h)
     };
 
     // Precompute xi_1h(r), xi_2h(r) on a dense 3D r grid for fast, smooth Abel/pi quadrature
@@ -1099,10 +1116,10 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         let xi_tot = interp_xi(rp, &xi_1h_grid) + interp_xi(rp, &xi_2h_grid);
         projected_corr.push(ProjectedCorrPoint {
             rp_mpc_h: rp,
-            wp_1h: wp_1h.max(0.0),
-            wp_2h: wp_2h.max(0.0),
-            wp_tot: (wp_1h + wp_2h).max(0.0),
-            xi_tot: xi_tot.max(0.0),
+            wp_1h,
+            wp_2h,
+            wp_tot: wp_1h + wp_2h,
+            xi_tot,
         });
     }
 
@@ -1280,9 +1297,85 @@ mod tests {
         let res = run_halotools_toolkit(&req).unwrap();
         assert!(res.run_halotools_py.contains("PrebuiltHodModelFactory"));
         assert!(res.run_halotools_py.contains("TracerHaloModel"));
+        assert!(res.run_halotools_py.contains("hod_model=\"Zheng05\""));
+        assert!(res.run_halotools_py.contains("\"central\": MODULATE_WITH_CEN"));
+        assert!(!res.run_halotools_py.contains("hod_model=\"Zheng07\""));
+        assert!(!res.run_halotools_py.contains("central_condition_inherent"));
         assert!(res.run_halotools_py.contains("12.7800"));
         assert!(res.bibtex.contains("Hearin2017Halotools"));
         assert!(res.bibtex.contains("Murray2021Halomod"));
         assert!(res.bibtex.contains("Zheng2007HOD"));
+    }
+
+    #[test]
+    fn central_modulated_1h_moments_do_not_double_count_ncen() {
+        // Broad central transition where 0 < <N_cen> < 1 overlaps strongly with satellites.
+        let modulated_req = HalotoolsRequest {
+            log_m_min: 12.80,
+            sigma_log_m: 0.80,
+            log_m0: 12.10,
+            log_m1: 13.50,
+            alpha: 1.10,
+            modulate_with_cen: true,
+            ..HalotoolsRequest::default()
+        };
+        let res_mod = run_halotools_toolkit(&modulated_req).unwrap();
+        // Under the enforced central condition, <N_cen N_sat> = <N_sat>, so as k -> 0 (u -> 1):
+        // P_1h_cs(k -> 0) == 2 * n_sat / n_gal^2.
+        let expected_p1h_cs_k0 =
+            2.0 * res_mod.summary.n_sat_h3_mpc3 / (res_mod.summary.n_gal_h3_mpc3.powi(2));
+        let actual_p1h_cs_k0 = res_mod.power_spectrum[0].p_1h_cs;
+        let rel_err = (actual_p1h_cs_k0 - expected_p1h_cs_k0).abs() / expected_p1h_cs_k0;
+        assert!(
+            rel_err < 1e-3,
+            "Modulated P_1h_cs(k->0) must match 2*n_sat/n_gal^2 without double-counting N_cen \
+             (actual={actual_p1h_cs_k0}, expected={expected_p1h_cs_k0}, rel_err={rel_err})"
+        );
+
+        // Without central modulation, <N_cen N_sat> = n_c * lambda < lambda = <N_sat> where n_c < 1.
+        let unmodulated_req = HalotoolsRequest {
+            modulate_with_cen: false,
+            ..modulated_req
+        };
+        let res_unmod = run_halotools_toolkit(&unmodulated_req).unwrap();
+        let upper_bound =
+            2.0 * res_unmod.summary.n_sat_h3_mpc3 / (res_unmod.summary.n_gal_h3_mpc3.powi(2));
+        assert!(
+            res_unmod.power_spectrum[0].p_1h_cs < upper_bound * 0.99,
+            "Unmodulated P_1h_cs(k->0) should be strictly below 2*n_sat/n_gal^2 when M_0 < M_min"
+        );
+    }
+
+    #[test]
+    fn projected_correlation_preserves_signed_large_scale_anticorrelation() {
+        let req_100 = HalotoolsRequest {
+            pi_max_mpc_h: 100.0,
+            ..HalotoolsRequest::default()
+        };
+        let req_200 = HalotoolsRequest {
+            pi_max_mpc_h: 200.0,
+            ..HalotoolsRequest::default()
+        };
+        let res_100 = run_halotools_toolkit(&req_100).unwrap();
+        let res_200 = run_halotools_toolkit(&req_200).unwrap();
+
+        // Exact signed additivity: wp_tot == wp_1h + wp_2h everywhere (no premature clamping).
+        for pt in &res_200.projected_corr {
+            assert!(
+                (pt.wp_tot - (pt.wp_1h + pt.wp_2h)).abs() < 1e-12,
+                "wp_tot must equal signed wp_1h + wp_2h"
+            );
+        }
+
+        // At large r_p (~40 h^-1 Mpc), integrating pi from 100 to 200 h^-1 Mpc crosses into
+        // the physically negative large-scale two-halo anticorrelation regime (r > ~130 h^-1 Mpc),
+        // reducing wp_2h compared to pi_max = 100 h^-1 Mpc.
+        let wp2h_100 = res_100.projected_corr.last().unwrap().wp_2h;
+        let wp2h_200 = res_200.projected_corr.last().unwrap().wp_2h;
+        assert!(
+            wp2h_200 < wp2h_100,
+            "Signed projection through large-scale negative xi_2h must reduce wp_2h at pi_max=200 \
+             relative to pi_max=100 (wp2h_200={wp2h_200}, wp2h_100={wp2h_100})"
+        );
     }
 }

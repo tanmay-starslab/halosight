@@ -29,7 +29,7 @@ static STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, HalotoolsEngin
 pub struct HalotoolsEngineStatus {
     pub native_engine: String,
     pub native_available: bool,
-    pub python_executable: Option<String>,
+    pub python_available: bool,
     pub halotools_available: bool,
     pub halotools_version: Option<String>,
     pub halomod_available: bool,
@@ -40,7 +40,6 @@ pub struct HalotoolsEngineStatus {
 
 #[derive(Debug, Deserialize)]
 struct PyProbeOutput {
-    python: Option<String>,
     halotools: Option<String>,
     halomod: Option<String>,
 }
@@ -49,7 +48,7 @@ fn fallback_native_only_status() -> HalotoolsEngineStatus {
     HalotoolsEngineStatus {
         native_engine: "cgs-core::halotools_toolkit (Rust)".to_string(),
         native_available: true,
-        python_executable: None,
+        python_available: false,
         halotools_available: false,
         halotools_version: None,
         halomod_available: false,
@@ -84,7 +83,7 @@ async fn probe_python_with_timeout(
 /// Safely probe local Python environment for optional `halotools` and `halomod` packages
 /// with a strict subprocess timeout (`<= 3s`) and zero user-controlled shell interpolation.
 pub async fn detect_local_engine_status_async() -> HalotoolsEngineStatus {
-    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
+    const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
 def pkg_ver(name):
     if iu.find_spec(name) is None:
         return None
@@ -92,7 +91,7 @@ def pkg_ver(name):
         return md.version(name)
     except Exception:
         return "installed"
-print(json.dumps({"python": sys.executable, "halotools": pkg_ver("halotools"), "halomod": pkg_ver("halomod")}))"#;
+print(json.dumps({"halotools": pkg_ver("halotools"), "halomod": pkg_ver("halomod")}))"#;
 
     let probe = probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
 
@@ -103,7 +102,7 @@ print(json.dumps({"python": sys.executable, "halotools": pkg_ver("halotools"), "
             HalotoolsEngineStatus {
                 native_engine: "cgs-core::halotools_toolkit (Rust)".to_string(),
                 native_available: true,
-                python_executable: p.python,
+                python_available: true,
                 halotools_available,
                 halotools_version: p.halotools,
                 halomod_available,
@@ -208,6 +207,18 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("PrebuiltHodModelFactory"));
+        assert!(val["run_halotools_py"]
+            .as_str()
+            .unwrap()
+            .contains("hod_model=\"Zheng05\""));
+        assert!(val["run_halotools_py"]
+            .as_str()
+            .unwrap()
+            .contains("\"central\": MODULATE_WITH_CEN"));
+        assert!(!val["run_halotools_py"]
+            .as_str()
+            .unwrap()
+            .contains("hod_model=\"Zheng07\""));
         assert!(val["bibtex"].as_str().unwrap().contains("Hearin2017Halotools"));
 
         // Out-of-range redshift returns 400 BAD_REQUEST
@@ -222,7 +233,7 @@ mod tests {
         let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
-        // GET /api/toolkits/halotools/status returns native readiness
+        // GET /api/toolkits/halotools/status returns native readiness without leaking host paths
         let status_req = Request::builder()
             .method("GET")
             .uri("/api/toolkits/halotools/status")
@@ -233,6 +244,11 @@ mod tests {
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["native_available"], true);
+        assert!(status_val["python_available"].is_boolean());
+        assert!(
+            status_val.get("python_executable").is_none(),
+            "status payload must not expose raw host python_executable path"
+        );
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()
