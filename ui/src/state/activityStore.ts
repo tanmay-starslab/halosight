@@ -50,7 +50,8 @@ export interface ArchiveDownloadActivity {
   jobId: string;
   filename: string;
   sim: string;
-  snapshot: number;
+  snapshot: number | null;
+  zTag: string | null;
   status: ArchiveJobStatus;
   bytesDownloaded: number;
   totalBytes: number | null;
@@ -293,11 +294,15 @@ function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
       progressPct = Math.max(0, Math.min(100, Math.round((bytesDownloaded / totalBytes) * 100)));
     }
     const updatedUnixS = finiteNum(rec.updated_unix_s);
+    const snapshot =
+      rec.snapshot !== null && rec.snapshot !== undefined ? nullableFiniteNum(rec.snapshot) : null;
+    const zTag = typeof rec.z_tag === 'string' && rec.z_tag.trim() ? rec.z_tag.trim() : null;
     parsed.push({
       jobId,
       filename: typeof rec.filename === 'string' ? rec.filename : jobId,
       sim: typeof rec.sim === 'string' ? rec.sim : 'TNG',
-      snapshot: finiteNum(rec.snapshot),
+      snapshot,
+      zTag,
       status,
       bytesDownloaded,
       totalBytes,
@@ -463,7 +468,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
         timedJsonFetch('/api/ai/tasks', controller.signal),
       ]);
 
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || inFlightAbort !== controller) {
         return;
       }
 
@@ -512,11 +517,11 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     } finally {
       if (inFlightAbort === controller) {
         inFlightAbort = null;
-      }
-      pollInFlight = false;
-      if (state.isPolling) {
-        state = { ...state, isPolling: false };
-        emit();
+        pollInFlight = false;
+        if (state.isPolling) {
+          state = { ...state, isPolling: false };
+          emit();
+        }
       }
     }
   };

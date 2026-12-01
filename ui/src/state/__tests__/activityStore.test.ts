@@ -237,4 +237,162 @@ describe('activityStore lifecycle and polling', () => {
 
     store.dispose();
   });
+
+  it('aborts in-flight fetches on close() and prevents stale poll finally from clobbering a reopened poll', async () => {
+    interface DeferredFetch {
+      url: string;
+      signal: AbortSignal | null | undefined;
+      resolve: (res: Response) => void;
+      reject: (err: unknown) => void;
+    }
+
+    const pending: DeferredFetch[] = [];
+    let timerCallback: (() => void) | null = null;
+
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      pollIntervalMs: 2500,
+      setIntervalImpl: (fn) => {
+        timerCallback = fn;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalImpl: () => {
+        timerCallback = null;
+      },
+      fetchImpl: (input, init) =>
+        new Promise<Response>((resolve, reject) => {
+          pending.push({
+            url: String(input),
+            signal: init?.signal,
+            resolve,
+            reject,
+          });
+        }),
+    });
+
+    // Poll #1 starts on open()
+    store.open();
+    assert.equal(store.get().isPolling, true);
+    assert.equal(pending.length, 3);
+    const poll1 = pending.slice(0, 3);
+    assert.equal(poll1.every((req) => req.signal && !req.signal.aborted), true);
+
+    // Close immediately aborts poll #1's AbortSignal
+    store.close();
+    assert.equal(store.get().isOpen, false);
+    assert.equal(store.get().isPolling, false);
+    assert.equal(poll1.every((req) => req.signal?.aborted === true), true);
+
+    // Rapid reopen before poll #1's aborted fetches settle starts poll #2
+    store.open();
+    assert.equal(store.get().isOpen, true);
+    assert.equal(store.get().isPolling, true);
+    assert.equal(pending.length, 6);
+    const poll2 = pending.slice(3, 6);
+    assert.equal(poll2.every((req) => req.signal && !req.signal.aborted), true);
+
+    // Now settle poll #1's aborted fetches; its finally block must NOT clobber poll #2
+    for (const req of poll1) {
+      req.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(store.get().isPolling, true);
+    assert.equal(store.get().online, false);
+
+    // An interval tick while poll #2 is still in flight must NOT launch overlapping poll #3
+    assert.ok(timerCallback, 'expected active polling interval');
+    (timerCallback as () => void)();
+    assert.equal(pending.length, 6);
+
+    // Now resolve poll #2 cleanly
+    for (const req of poll2) {
+      if (req.url.endsWith('/api/telemetry')) {
+        req.resolve(mockJsonResponse({ engine_mode: 'reopened-ok', cpu_cores: 8 }));
+      } else if (req.url.endsWith('/api/tng/spectra/archive/status')) {
+        req.resolve(mockJsonResponse({ jobs: [] }));
+      } else {
+        req.resolve(mockJsonResponse({ tasks: [] }));
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(store.get().isPolling, false);
+    assert.equal(store.get().online, true);
+    assert.equal(store.get().telemetry.engineMode, 'reopened-ok');
+    assert.equal(store.get().telemetry.cpuCores, 8);
+
+    store.dispose();
+  });
+
+  it('preserves snapshot: null and z_tag for non-catalog archive downloads instead of coercing to 0', async () => {
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: [
+              {
+                job_id: 'tng-ztag-1',
+                filename: 'tng50_z2.0_salsa.hdf5',
+                sim: 'TNG50-1',
+                snapshot: null,
+                z_tag: 'z2.0',
+                status: 'downloading',
+                bytes_downloaded: 1024,
+                total_bytes: 4096,
+                cache_hit: false,
+                error: null,
+                updated_unix_s: 1_700_000_000,
+              },
+              {
+                job_id: 'tng-missing-snap',
+                filename: 'tng100_custom.hdf5',
+                sim: 'TNG100-1',
+                status: 'pending',
+                bytes_downloaded: 0,
+                total_bytes: null,
+                cache_hit: false,
+                error: null,
+                updated_unix_s: 1_700_000_010,
+              },
+              {
+                job_id: 'tng-snap-zero',
+                filename: 'tng50_snap0.hdf5',
+                sim: 'TNG50-1',
+                snapshot: 0,
+                z_tag: 'z20.0',
+                status: 'completed',
+                bytes_downloaded: 2048,
+                total_bytes: 2048,
+                cache_hit: true,
+                error: null,
+                updated_unix_s: 1_700_000_020,
+              },
+            ],
+          });
+        }
+        return mockJsonResponse({});
+      },
+    });
+
+    await store.pollNow();
+    const jobs = store.get().archiveDownloads;
+    assert.equal(jobs.length, 3);
+
+    assert.equal(jobs[0].jobId, 'tng-ztag-1');
+    assert.equal(jobs[0].snapshot, null);
+    assert.equal(jobs[0].zTag, 'z2.0');
+
+    assert.equal(jobs[1].jobId, 'tng-missing-snap');
+    assert.equal(jobs[1].snapshot, null);
+    assert.equal(jobs[1].zTag, null);
+
+    assert.equal(jobs[2].jobId, 'tng-snap-zero');
+    assert.equal(jobs[2].snapshot, 0);
+    assert.equal(jobs[2].zTag, 'z20.0');
+
+    store.dispose();
+  });
 });

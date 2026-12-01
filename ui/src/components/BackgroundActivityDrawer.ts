@@ -15,7 +15,8 @@ function escapeHtml(raw: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 let drawerStylesInjected = false;
@@ -487,6 +488,12 @@ export class BackgroundActivityDrawer {
                 : job.status === 'completed'
                   ? 'bg-act-status ok'
                   : 'bg-act-status';
+              const epochLabel =
+                job.snapshot !== null
+                  ? `${job.sim} snap ${job.snapshot}`
+                  : job.zTag
+                    ? `${job.sim} ${job.zTag}`
+                    : job.sim;
               return `
                 <div class="bg-act-row">
                   <div class="bg-act-row-top">
@@ -497,7 +504,7 @@ export class BackgroundActivityDrawer {
                     <div class="bg-act-bar-fill ${job.status === 'completed' ? 'ok' : ''}" style="width:${pct}%"></div>
                   </div>
                   <div class="bg-act-row-sub">
-                    <span>${escapeHtml(job.sim)} snap ${job.snapshot}</span>
+                    <span>${escapeHtml(epochLabel)}</span>
                     <span>${escapeHtml(bytesText)}</span>
                     <span>${formatTimestamp(job.updatedAtMs)}</span>
                   </div>
