@@ -1438,8 +1438,8 @@ fn step_megno_variational(
 }
 
 /// Update Cincotta-Simo MEGNO integrals from a fused WHFast shadow trajectory
-/// directly in Jacobi coordinates (keeping both main and shadow fused without
-/// per-step Cartesian roundtrips).
+/// directly in Jacobi coordinates at a consistent unsynchronized post-kick phase
+/// on every step (independent of snapshot output cadence).
 #[allow(clippy::too_many_arguments)]
 fn step_megno_whfast_fused(
     main_scratch: &WhfastScratch,
@@ -1448,7 +1448,6 @@ fn step_megno_whfast_fused(
     eps2: f64,
     dt: f64,
     t_start: f64,
-    sync: bool,
     state: &mut MegnoState,
 ) {
     const EPS_SHADOW: f64 = 1.0e-7;
@@ -1459,7 +1458,7 @@ fn step_megno_whfast_fused(
         eps2,
         dt,
         shadow_scratch,
-        sync,
+        false,
     );
 
     let n = main_scratch.jac_r.len();
@@ -1800,7 +1799,7 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
                     eps2,
                     dt_code,
                     &mut whfast_scratch,
-                    is_snapshot,
+                    false,
                 );
             }
             ReboundIntegrator::VelocityVerlet => {
@@ -1825,7 +1824,6 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
                         eps2,
                         dt_code,
                         t_start,
-                        is_snapshot,
                         &mut megno_state,
                     );
                 }
@@ -1844,6 +1842,13 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
         }
 
         if is_snapshot {
+            if matches!(req.integrator, ReboundIntegrator::Whfast) {
+                whfast_sync(&mut pos, &mut vel, &masses, dt_code, &mut whfast_scratch);
+                if req.enable_megno && n_bodies >= 2 && shadow_scratch.half_drifted {
+                    whfast_drift(&mut shadow_scratch, 0.5 * dt_code);
+                    shadow_scratch.half_drifted = false;
+                }
+            }
             record_snapshot(
                 (step as f64) * dt_code,
                 &pos,
@@ -2409,5 +2414,41 @@ mod tests {
                 "MEGNO variational FSAL tangent mismatch at body {i}: dr_rel={dr_rel:.3e}, dv_rel={dv_rel:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn test_whfast_megno_invariant_to_sample_cadence() {
+        let req_coarse = ReboundToolkitRequest {
+            preset: ReboundPresetId::ExoplanetResonant,
+            integrator: ReboundIntegrator::Whfast,
+            t_end: 25.0,
+            dt: 0.02,
+            n_samples: 32,
+            enable_megno: true,
+            ..Default::default()
+        };
+        let req_fine = ReboundToolkitRequest {
+            n_samples: 200,
+            ..req_coarse.clone()
+        };
+        let r_coarse = run_rebound_toolkit(&req_coarse);
+        let r_fine = run_rebound_toolkit(&req_fine);
+        let y_rel = (r_coarse.diagnostics.megno_final - r_fine.diagnostics.megno_final).abs()
+            / r_fine.diagnostics.megno_final.abs().max(1.0);
+        let ym_rel =
+            (r_coarse.diagnostics.megno_mean_final - r_fine.diagnostics.megno_mean_final).abs()
+                / r_fine.diagnostics.megno_mean_final.abs().max(1.0);
+        // Modulo ~1e-13 Kepler Newton tolerance / EPS_SHADOW (1e-7) = ~1e-6 drift-splitting rounding,
+        // WHFast MEGNO must be invariant to output snapshot cadence (n_samples).
+        assert!(
+            y_rel <= 1e-5 && ym_rel <= 1e-5,
+            "WHFast MEGNO must be invariant to n_samples: coarse=({}, {}) vs fine=({}, {}) (rel={:.3e}, {:.3e})",
+            r_coarse.diagnostics.megno_final,
+            r_coarse.diagnostics.megno_mean_final,
+            r_fine.diagnostics.megno_final,
+            r_fine.diagnostics.megno_mean_final,
+            y_rel,
+            ym_rel
+        );
     }
 }
