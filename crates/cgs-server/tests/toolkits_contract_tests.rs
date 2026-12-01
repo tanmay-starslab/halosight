@@ -1,0 +1,646 @@
+//! Wave 47-Tests — Comprehensive Dual-Engine Toolkits Server Integration Contract Test Suite
+//! (`Closes #683`).
+//!
+//! Boots the real Axum `Router` via `cgs_server::build_router(AppState)` in-process and exercises
+//! ALL 25 merged Dual-Engine toolkit API route pairs (`/status` | `/bridge` | `/engines` and `/run`)
+//! via `tower::ServiceExt::oneshot`, verifying:
+//! 1. Discovery endpoints return HTTP 200 JSON and NEVER leak raw host filesystem paths
+//!    (`/home/`, `/Users/`, `/usr/bin/`, `C:\`, `sys.executable`).
+//! 2. Default/preset `/run` requests return HTTP 200 JSON with valid finite scientific outputs
+//!    (no `NaN`/`Infinity` tokens, no `null` elements inside numeric arrays, and non-zero finite
+//!    numeric fields present).
+//! 3. Malformed, empty, wrong-type, and missing-content-type requests to every `/run` route return
+//!    clean 4xx responses (never HTTP 500 or panic).
+//! 4. Auth middleware enforcement when `AppState::with_auth_token(...)` is configured: every
+//!    discovery and `/run` route returns HTTP 401 without a valid `Authorization: Bearer` token,
+//!    and succeeds with the valid Bearer token.
+
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use cgs_server::{build_router, AppState};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tower::ServiceExt;
+
+/// Specification for a merged Dual-Engine toolkit API route pair.
+struct ToolkitContractSpec {
+    name: &'static str,
+    discovery_route: &'static str,
+    run_route: &'static str,
+    default_payload: fn() -> Value,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+/// All 25 merged Dual-Engine toolkits mounted under `/api/toolkits/*`.
+fn all_toolkits() -> Vec<ToolkitContractSpec> {
+    vec![
+        ToolkitContractSpec {
+            name: "athena",
+            discovery_route: "/api/toolkits/athena/status",
+            run_route: "/api/toolkits/athena/run",
+            default_payload: || json!({ "preset": "brio_wu_mhd", "riemann_solver": "hlld", "nx": 64 }),
+        },
+        ToolkitContractSpec {
+            name: "bagpipes",
+            discovery_route: "/api/toolkits/bagpipes/status",
+            run_route: "/api/toolkits/bagpipes/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "cigale",
+            discovery_route: "/api/toolkits/cigale/status",
+            run_route: "/api/toolkits/cigale/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "cloudy",
+            discovery_route: "/api/toolkits/cloudy/status",
+            run_route: "/api/toolkits/cloudy/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "colossus",
+            discovery_route: "/api/toolkits/colossus/status",
+            run_route: "/api/toolkits/colossus/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "eazy-sextractor",
+            discovery_route: "/api/toolkits/eazy-sextractor/engines",
+            run_route: "/api/toolkits/eazy-sextractor/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "emcee-dynesty",
+            discovery_route: "/api/toolkits/emcee-dynesty/status",
+            run_route: "/api/toolkits/emcee-dynesty/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "galfit",
+            discovery_route: "/api/toolkits/galfit/status",
+            run_route: "/api/toolkits/galfit/run",
+            default_payload: || json!({ "preset": "exp_disk_n1", "width": 32, "height": 32, "max_iter": 20 }),
+        },
+        ToolkitContractSpec {
+            name: "galpy-gala",
+            discovery_route: "/api/toolkits/galpy-gala/status",
+            run_route: "/api/toolkits/galpy-gala/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "gizmo-fire",
+            discovery_route: "/api/toolkits/gizmo-fire/status",
+            run_route: "/api/toolkits/gizmo-fire/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "halotools",
+            discovery_route: "/api/toolkits/halotools/status",
+            run_route: "/api/toolkits/halotools/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "mesa",
+            discovery_route: "/api/toolkits/mesa/status",
+            run_route: "/api/toolkits/mesa/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "phoebe",
+            discovery_route: "/api/toolkits/phoebe/status",
+            run_route: "/api/toolkits/phoebe/run",
+            default_payload: || json!({ "preset": "eccentric_eb", "n_phases": 64 }),
+        },
+        ToolkitContractSpec {
+            name: "ppxf",
+            discovery_route: "/api/toolkits/ppxf/status",
+            run_route: "/api/toolkits/ppxf/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "prospector",
+            discovery_route: "/api/toolkits/prospector/bridge",
+            run_route: "/api/toolkits/prospector/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "pynbody-tangos",
+            discovery_route: "/api/toolkits/pynbody-tangos/status",
+            run_route: "/api/toolkits/pynbody-tangos/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "pyneb",
+            discovery_route: "/api/toolkits/pyneb/status",
+            run_route: "/api/toolkits/pyneb/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "radex",
+            discovery_route: "/api/toolkits/radex/status",
+            run_route: "/api/toolkits/radex/run",
+            default_payload: || json!({ "preset": "starburst_ulirg" }),
+        },
+        ToolkitContractSpec {
+            name: "rebound",
+            discovery_route: "/api/toolkits/rebound/status",
+            run_route: "/api/toolkits/rebound/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "rockstar",
+            discovery_route: "/api/toolkits/rockstar/status",
+            run_route: "/api/toolkits/rockstar/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "skirt",
+            discovery_route: "/api/toolkits/skirt/engines",
+            run_route: "/api/toolkits/skirt/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "swift",
+            discovery_route: "/api/toolkits/swift/status",
+            run_route: "/api/toolkits/swift/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "trident-yt",
+            discovery_route: "/api/toolkits/trident-yt/status",
+            run_route: "/api/toolkits/trident-yt/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "vpfit",
+            discovery_route: "/api/toolkits/vpfit/bridge",
+            run_route: "/api/toolkits/vpfit/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "xspec",
+            discovery_route: "/api/toolkits/xspec/status",
+            run_route: "/api/toolkits/xspec/run",
+            default_payload: empty_object,
+        },
+    ]
+}
+
+const FORBIDDEN_HOST_PATH_MARKERS: &[&str] = &[
+    "/home/",
+    "/Users/",
+    "/usr/bin/",
+    "C:\\",
+    "sys.executable",
+];
+
+fn unique_temp_cache_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "cgs_w47_toolkits_contract_{label}_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp toolkits contract cache dir");
+    dir
+}
+
+fn build_test_app(label: &str, auth_token: Option<&str>) -> (Router, PathBuf) {
+    let cache_dir = unique_temp_cache_dir(label);
+    let mut state = AppState::new("nonexistent-ui-dir", &cache_dir);
+    if let Some(token) = auth_token {
+        state = state.with_auth_token(token);
+    }
+    (build_router(state), cache_dir)
+}
+
+async fn send_raw_request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    content_type: Option<&str>,
+    auth_header: Option<&str>,
+    body: Body,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method(method.clone()).uri(uri);
+    if let Some(ct) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(auth) = auth_header {
+        builder = builder.header(header::AUTHORIZATION, auth);
+    }
+    let req = builder
+        .body(body)
+        .unwrap_or_else(|e| panic!("failed to build request {method} {uri}: {e}"));
+
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot failed for {method} {uri}: {e}"));
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("failed to collect response body for {method} {uri}: {e}"))
+        .to_bytes();
+    let text = std::str::from_utf8(&bytes)
+        .unwrap_or_else(|e| panic!("non-UTF-8 response from {method} {uri} ({status}): {e}"))
+        .to_string();
+    (status, text)
+}
+
+/// Recursively audit a JSON value for host filesystem path leaks.
+fn assert_no_host_path_leaks(route: &str, value: &Value, path: &str) {
+    match value {
+        Value::String(s) => {
+            for marker in FORBIDDEN_HOST_PATH_MARKERS {
+                assert!(
+                    !s.contains(marker),
+                    "route {route} leaked forbidden host path marker {marker:?} at {path}: {s:?}"
+                );
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                assert_no_host_path_leaks(route, item, &format!("{path}[{idx}]"));
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                assert_no_host_path_leaks(route, v, &format!("{path}.{k}"));
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Recursively audit a JSON value for finite scientific numeric integrity:
+/// - No non-finite numbers (`NaN` / `Infinity`).
+/// - No non-finite numeric sentinel strings (`"NaN"`, `"Infinity"`, etc.).
+/// - No `null` holes inside numeric arrays (e.g. `[1.0, null, 2.0]` where a NaN was serialized as null).
+///
+/// Returns the total count of finite numeric values observed.
+fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize {
+    match value {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                assert!(
+                    f.is_finite(),
+                    "route {route} emitted non-finite number at {path}: {n}"
+                );
+            }
+            1
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            assert!(
+                !matches!(
+                    trimmed,
+                    "NaN" | "-NaN" | "Infinity" | "-Infinity" | "inf" | "-inf"
+                ),
+                "route {route} emitted non-finite sentinel string at {path}: {s:?}"
+            );
+            0
+        }
+        Value::Array(items) => {
+            let has_number = items.iter().any(Value::is_number);
+            let mut count = 0;
+            for (idx, item) in items.iter().enumerate() {
+                let child = format!("{path}[{idx}]");
+                if has_number {
+                    assert!(
+                        !item.is_null(),
+                        "route {route} emitted null inside numeric array at {child}"
+                    );
+                }
+                count += audit_finite_scientific_json(route, item, &child);
+            }
+            count
+        }
+        Value::Object(map) => {
+            let mut count = 0;
+            for (k, v) in map {
+                count += audit_finite_scientific_json(route, v, &format!("{path}.{k}"));
+            }
+            count
+        }
+        Value::Null | Value::Bool(_) => 0,
+    }
+}
+
+#[tokio::test]
+async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
+    let (app, cache_dir) = build_test_app("discovery", None);
+    let toolkits = all_toolkits();
+    assert_eq!(toolkits.len(), 25, "expected all 25 merged Dual-Engine toolkits");
+
+    for tk in &toolkits {
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::GET,
+            tk.discovery_route,
+            None,
+            None,
+            Body::empty(),
+        )
+        .await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "toolkit '{}' discovery route {} returned {status}: {raw}",
+            tk.name,
+            tk.discovery_route
+        );
+
+        for marker in FORBIDDEN_HOST_PATH_MARKERS {
+            assert!(
+                !raw.contains(marker),
+                "toolkit '{}' discovery route {} raw body leaked host path marker {marker:?}: {raw}",
+                tk.name,
+                tk.discovery_route
+            );
+        }
+
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            panic!(
+                "toolkit '{}' discovery route {} returned invalid JSON: {e}\nbody: {raw}",
+                tk.name, tk.discovery_route
+            )
+        });
+        assert!(
+            parsed.is_object(),
+            "toolkit '{}' discovery route {} must return a JSON object, got: {parsed}",
+            tk.name,
+            tk.discovery_route
+        );
+        assert_no_host_path_leaks(tk.discovery_route, &parsed, "$");
+        audit_finite_scientific_json(tk.discovery_route, &parsed, "$");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn toolkits_default_run_endpoints_return_200_with_valid_finite_scientific_outputs() {
+    let (app, cache_dir) = build_test_app("default_run", None);
+
+    for tk in all_toolkits() {
+        let payload = (tk.default_payload)();
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::POST,
+            tk.run_route,
+            Some("application/json"),
+            None,
+            Body::from(payload.to_string()),
+        )
+        .await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "toolkit '{}' run route {} with default payload {payload} returned {status}: {raw}",
+            tk.name,
+            tk.run_route
+        );
+        assert!(
+            !raw.contains(":NaN") && !raw.contains(":Infinity") && !raw.contains(":-Infinity"),
+            "toolkit '{}' run route {} emitted raw non-finite JSON token",
+            tk.name,
+            tk.run_route
+        );
+
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            let preview: String = raw.chars().take(300).collect();
+            panic!(
+                "toolkit '{}' run route {} returned invalid JSON: {e}\npreview: {preview}",
+                tk.name, tk.run_route
+            )
+        });
+        assert!(
+            parsed.is_object(),
+            "toolkit '{}' run route {} must return a JSON object",
+            tk.name,
+            tk.run_route
+        );
+
+        let numeric_count = audit_finite_scientific_json(tk.run_route, &parsed, "$");
+        assert!(
+            numeric_count > 0,
+            "toolkit '{}' run route {} returned zero finite numeric scientific outputs: {parsed}",
+            tk.name,
+            tk.run_route
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn toolkits_malformed_empty_and_invalid_json_return_4xx_never_500() {
+    let (app, cache_dir) = build_test_app("invalid_json", None);
+
+    // Syntactically malformed, truncated, empty, or wrong Content-Type payloads must ALWAYS
+    // return a clean 4xx client error on every toolkit `/run` endpoint.
+    let strict_4xx_cases: &[(&str, Option<&str>, &str)] = &[
+        ("malformed_json", Some("application/json"), "{invalid json"),
+        ("truncated_json", Some("application/json"), "{\"preset\":"),
+        ("empty_body", Some("application/json"), ""),
+        ("missing_content_type", None, "{}"),
+    ];
+
+    // Valid JSON with non-object top-level shape: strongly-typed handlers return 422 (4xx),
+    // while permissive `Json<Value>` preset-merging handlers may return 4xx or fall back to
+    // defaults with 200 — in all cases they must never panic or return 5xx.
+    let wrong_shape_cases: &[(&str, &str)] = &[
+        ("wrong_json_array", "[1, 2, 3]"),
+        ("wrong_json_string", "\"not-an-object\""),
+    ];
+
+    for tk in all_toolkits() {
+        for &(case_name, content_type, raw_body) in strict_4xx_cases {
+            let (status, resp_body) = send_raw_request(
+                &app,
+                Method::POST,
+                tk.run_route,
+                content_type,
+                None,
+                Body::from(raw_body.to_string()),
+            )
+            .await;
+
+            assert!(
+                status.is_client_error(),
+                "toolkit '{}' route {} case '{case_name}' expected 4xx, got {status} (body: {resp_body})",
+                tk.name,
+                tk.run_route
+            );
+            assert!(
+                !status.is_server_error(),
+                "toolkit '{}' route {} case '{case_name}' must never return 5xx (got {status})",
+                tk.name,
+                tk.run_route
+            );
+        }
+
+        for &(case_name, raw_body) in wrong_shape_cases {
+            let (status, resp_body) = send_raw_request(
+                &app,
+                Method::POST,
+                tk.run_route,
+                Some("application/json"),
+                None,
+                Body::from(raw_body.to_string()),
+            )
+            .await;
+
+            assert!(
+                status.is_client_error() || status == StatusCode::OK,
+                "toolkit '{}' route {} case '{case_name}' expected 4xx or graceful 200, got {status} (body: {resp_body})",
+                tk.name,
+                tk.run_route
+            );
+            assert!(
+                !status.is_server_error(),
+                "toolkit '{}' route {} case '{case_name}' must never return 5xx (got {status})",
+                tk.name,
+                tk.run_route
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[tokio::test]
+async fn toolkits_auth_middleware_enforces_bearer_token_when_configured() {
+    const TEST_TOKEN: &str = "w47-toolkits-contract-secret-token";
+    let (app, cache_dir) = build_test_app("auth_guard", Some(TEST_TOKEN));
+    let valid_bearer = format!("Bearer {TEST_TOKEN}");
+    let wrong_bearer = "Bearer wrong-token-value";
+
+    for tk in all_toolkits() {
+        // 1. Discovery route without auth -> 401
+        let (status, _) = send_raw_request(
+            &app,
+            Method::GET,
+            tk.discovery_route,
+            None,
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "toolkit '{}' discovery {} must reject missing Bearer token with 401",
+            tk.name,
+            tk.discovery_route
+        );
+
+        // 2. Discovery route with wrong Bearer token -> 401
+        let (status, _) = send_raw_request(
+            &app,
+            Method::GET,
+            tk.discovery_route,
+            None,
+            Some(wrong_bearer),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "toolkit '{}' discovery {} must reject invalid Bearer token with 401",
+            tk.name,
+            tk.discovery_route
+        );
+
+        // 3. Discovery route with valid Bearer token -> 200
+        let (status, raw) = send_raw_request(
+            &app,
+            Method::GET,
+            tk.discovery_route,
+            None,
+            Some(&valid_bearer),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "toolkit '{}' discovery {} must allow valid Bearer token (got {status}: {raw})",
+            tk.name,
+            tk.discovery_route
+        );
+
+        // 4. Run route without auth -> 401
+        let payload = (tk.default_payload)().to_string();
+        let (status, _) = send_raw_request(
+            &app,
+            Method::POST,
+            tk.run_route,
+            Some("application/json"),
+            None,
+            Body::from(payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "toolkit '{}' run {} must reject missing Bearer token with 401",
+            tk.name,
+            tk.run_route
+        );
+
+        // 5. Run route with wrong Bearer token -> 401
+        let (status, _) = send_raw_request(
+            &app,
+            Method::POST,
+            tk.run_route,
+            Some("application/json"),
+            Some(wrong_bearer),
+            Body::from(payload),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "toolkit '{}' run {} must reject invalid Bearer token with 401",
+            tk.name,
+            tk.run_route
+        );
+    }
+
+    // 6. Verify an authenticated POST /run succeeds with HTTP 200.
+    let (status, raw) = send_raw_request(
+        &app,
+        Method::POST,
+        "/api/toolkits/cloudy/run",
+        Some("application/json"),
+        Some(&valid_bearer),
+        Body::from("{}"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "authenticated POST /api/toolkits/cloudy/run must return 200 (got {status}: {raw})"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
