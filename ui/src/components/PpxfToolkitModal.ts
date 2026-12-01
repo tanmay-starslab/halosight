@@ -1,0 +1,1416 @@
+import { API_BASE } from '../api/client';
+import {
+  handleRovingTablistKeydown,
+  syncRovingTablistState,
+} from '../lib/rovingTablist';
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
+export type PpxfPresetId =
+  | 'early_type_elliptical'
+  | 'star_forming_spiral'
+  | 'seyfert_agn'
+  | 'post_starburst_ea';
+
+export interface PpxfBridgeStatus {
+  native_engine: string;
+  external_code: string;
+  external_available: boolean;
+  external_version: string | null;
+  python_bin: string | null;
+  install_cmd: string;
+  citation: string;
+}
+
+function fmtFinite(val: number, digits: number, signed = false): string {
+  if (!Number.isFinite(val)) return '&mdash;';
+  const prefix = signed && val >= 0 ? '+' : '';
+  return `${prefix}${val.toFixed(digits)}`;
+}
+
+interface PpxfStellarKinematics {
+  v_kms: number;
+  v_err_kms: number;
+  sigma_kms: number;
+  sigma_err_kms: number;
+  h3: number;
+  h3_err: number;
+  h4: number;
+  h4_err: number;
+}
+
+interface PpxfGasKinematics {
+  v_kms: number;
+  v_err_kms: number;
+  sigma_kms: number;
+  sigma_err_kms: number;
+  tied_to_stars: boolean;
+}
+
+interface PpxfEmissionLineResult {
+  id: string;
+  label: string;
+  rest_wavelength_a: number;
+  amplitude: number;
+  integrated_flux: number;
+  flux_err: number;
+  snr: number;
+  equivalent_width_a: number;
+}
+
+interface PpxfTemplateWeight {
+  id: string;
+  label: string;
+  age_gyr: number;
+  metallicity_mh: number;
+  weight: number;
+  light_fraction: number;
+}
+
+interface LosvdSample {
+  v_kms: number;
+  losvd: number;
+  gaussian_ref: number;
+}
+
+interface AbsorptionFeatureSpec {
+  id: string;
+  label: string;
+  wavelength_a: number;
+}
+
+interface PpxfFitResult {
+  preset_id: string;
+  preset_label: string;
+  velscale_kms: number;
+  n_pixels: number;
+  degree: number;
+  mdegree: number;
+  fit_gas: boolean;
+  stellar: PpxfStellarKinematics;
+  gas: PpxfGasKinematics;
+  chi2: number;
+  dof: number;
+  reduced_chi2: number;
+  rms_residual: number;
+  iterations: number;
+  converged: boolean;
+  wavelength_a: number[];
+  data_flux: number[];
+  flux_err: number[];
+  best_fit: number[];
+  stellar_component: number[];
+  gas_component: number[];
+  residual: number[];
+  emission_lines: PpxfEmissionLineResult[];
+  template_weights: PpxfTemplateWeight[];
+  losvd_profile: LosvdSample[];
+  features: AbsorptionFeatureSpec[];
+  run_ppxf_py: string;
+  bibtex: string;
+  elapsed_ms: number;
+}
+
+interface PresetDefaults {
+  id: PpxfPresetId;
+  label: string;
+  v_kms: number;
+  sigma_kms: number;
+  h3: number;
+  h4: number;
+}
+
+export const PPXF_PRESETS: readonly PresetDefaults[] = [
+  {
+    id: 'star_forming_spiral',
+    label: 'Star-Forming Spiral',
+    v_kms: -85,
+    sigma_kms: 115,
+    h3: 0.05,
+    h4: -0.02,
+  },
+  {
+    id: 'early_type_elliptical',
+    label: 'Early-Type Elliptical (ETG)',
+    v_kms: 120,
+    sigma_kms: 245,
+    h3: -0.04,
+    h4: 0.05,
+  },
+  {
+    id: 'seyfert_agn',
+    label: 'Seyfert 2 AGN Host',
+    v_kms: 45,
+    sigma_kms: 185,
+    h3: -0.02,
+    h4: 0.03,
+  },
+  {
+    id: 'post_starburst_ea',
+    label: 'Post-Starburst (E+A)',
+    v_kms: 190,
+    sigma_kms: 155,
+    h3: 0.01,
+    h4: 0.02,
+  },
+];
+
+interface PlotTheme {
+  isLight: boolean;
+  bg: string;
+  panelBg: string;
+  border: string;
+  grid: string;
+  text: string;
+  textSec: string;
+  textMuted: string;
+  data: string;
+  bestFit: string;
+  gas: string;
+  residual: string;
+  band: string;
+  feature: string;
+  losvd: string;
+  gaussRef: string;
+}
+
+function getPlotTheme(): PlotTheme {
+  const isLight = store.get().theme === 'light';
+  if (isLight) {
+    return {
+      isLight: true,
+      bg: '#f7f7f4',
+      panelBg: '#ffffff',
+      border: 'rgba(17, 19, 24, 0.22)',
+      grid: 'rgba(17, 19, 24, 0.09)',
+      text: '#111318',
+      textSec: '#2c313c',
+      textMuted: '#4b515e',
+      data: '#334155',
+      bestFit: '#b45309',
+      gas: '#0f766e',
+      residual: '#1d4ed8',
+      band: 'rgba(29, 78, 216, 0.12)',
+      feature: 'rgba(109, 40, 217, 0.55)',
+      losvd: '#b45309',
+      gaussRef: '#64748b',
+    };
+  }
+  return {
+    isLight: false,
+    bg: '#090b10',
+    panelBg: '#0e1118',
+    border: 'rgba(255, 255, 255, 0.16)',
+    grid: 'rgba(255, 255, 255, 0.08)',
+    text: '#f4f5f7',
+    textSec: '#c4cbd8',
+    textMuted: '#9299a8',
+    data: '#cbd5e1',
+    bestFit: '#f59e0b',
+    gas: '#2dd4bf',
+    residual: '#38bdf8',
+    band: 'rgba(56, 189, 248, 0.16)',
+    feature: 'rgba(167, 139, 250, 0.65)',
+    losvd: '#fbbf24',
+    gaussRef: '#94a3b8',
+  };
+}
+
+export interface PpxfToolkitModalOptions {
+  onNotify?: (msg: string, sub?: string) => void;
+}
+
+export class PpxfToolkitModal {
+  public readonly el: HTMLElement;
+  private readonly opts: PpxfToolkitModalOptions;
+  private openState = false;
+  private fullWindowMode = false;
+  private activeTab: PpxfTabId = 'spectrum';
+  private loading = false;
+  private errorMsg: string | null = null;
+  private result: PpxfFitResult | null = null;
+  private bridgeStatus: PpxfBridgeStatus | null = null;
+
+  // Controls state
+  private preset: PpxfPresetId = 'star_forming_spiral';
+  private trueV = -85;
+  private trueSigma = 115;
+  private trueH3 = 0.05;
+  private trueH4 = -0.02;
+  private snr = 45;
+  private degree = 2;
+  private mdegree = 2;
+  private fitGas = true;
+  private tieGas = false;
+
+  // Plot layer visibility
+  private showData = true;
+  private showBestFit = true;
+  private showGas = true;
+
+  private unsubscribeTheme: (() => void) | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private styleInjected = false;
+
+  constructor(opts: PpxfToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.injectStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'cgs-modal-backdrop ppxf-toolkit-backdrop';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-label', 'pPXF Full-Spectrum Stellar Kinematics & Gas Studio');
+    this.el.hidden = true;
+
+    this.el.addEventListener('click', (ev) => {
+      if (ev.target === this.el && !this.fullWindowMode) {
+        this.close();
+      }
+    });
+
+    this.renderShell();
+    document.body.appendChild(this.el);
+
+    let lastTheme = store.get().theme;
+    this.unsubscribeTheme = store.subscribe(() => {
+      const nextTheme = store.get().theme;
+      if (nextTheme !== lastTheme) {
+        lastTheme = nextTheme;
+        if (this.openState) {
+          this.drawActiveCanvas();
+        }
+      }
+    });
+  }
+
+  public isOpen(): boolean {
+    return this.openState;
+  }
+
+  public open(options?: { fullWindow?: boolean; preset?: string }): void {
+    if (options?.fullWindow) {
+      this.fullWindowMode = true;
+      this.el.classList.add('ppxf-full-window');
+    } else {
+      this.fullWindowMode = false;
+      this.el.classList.remove('ppxf-full-window');
+    }
+
+    if (options?.preset) {
+      const found = PPXF_PRESETS.find((p) => p.id === options.preset);
+      if (found) {
+        this.applyPreset(found.id);
+      }
+    }
+
+    this.openState = true;
+    this.el.hidden = false;
+    uisfx.play('popover-open');
+    if (!this.bridgeStatus) {
+      void this.probeBridgeStatus();
+    }
+    if (!this.result && !this.loading) {
+      void this.runFit();
+    } else {
+      requestAnimationFrame(() => this.drawActiveCanvas());
+    }
+  }
+
+  public close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.hidden = true;
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+    }
+  }
+
+  public destroy(): void {
+    this.unsubscribeTheme?.();
+    this.resizeObserver?.disconnect();
+    this.el.remove();
+  }
+
+  private applyPreset(id: PpxfPresetId): void {
+    const found = PPXF_PRESETS.find((p) => p.id === id);
+    if (!found) return;
+    this.preset = found.id;
+    this.trueV = found.v_kms;
+    this.trueSigma = found.sigma_kms;
+    this.trueH3 = found.h3;
+    this.trueH4 = found.h4;
+    this.syncControlsFromState();
+  }
+
+  private injectStyles(): void {
+    if (this.styleInjected || document.getElementById('ppxf-toolkit-styles')) return;
+    this.styleInjected = true;
+    const style = document.createElement('style');
+    style.id = 'ppxf-toolkit-styles';
+    style.textContent = `
+      .ppxf-toolkit-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 1200;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+        background: var(--modal-scrim, rgba(6, 7, 10, 0.68));
+        backdrop-filter: blur(8px);
+      }
+      .ppxf-toolkit-backdrop.ppxf-full-window {
+        padding: 0;
+        background: var(--bg-canvas, #090a0d);
+      }
+      .ppxf-dialog {
+        width: min(1240px, 96vw);
+        max-height: 92vh;
+        display: flex;
+        flex-direction: column;
+        background: var(--bg-surface-solid, #111216);
+        color: var(--text-primary, #f4f5f7);
+        border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.18));
+        border-radius: 12px;
+        box-shadow: var(--shadow-modal);
+        overflow: hidden;
+      }
+      .ppxf-full-window .ppxf-dialog {
+        width: 100vw;
+        height: 100vh;
+        max-height: 100vh;
+        border-radius: 0;
+        border: none;
+      }
+      .ppxf-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border-hairline);
+        background: var(--bg-chrome);
+      }
+      .ppxf-title-group {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .ppxf-title {
+        margin: 0;
+        font-size: var(--fs-lg, 15px);
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+      .ppxf-ref {
+        font-size: var(--fs-xs, 11.5px);
+        color: var(--text-muted);
+      }
+      .ppxf-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .ppxf-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 11px;
+        font-size: var(--fs-sm, 12px);
+        font-weight: 500;
+        color: var(--text-primary);
+        background: var(--bg-surface-2);
+        border: 1px solid var(--border-strong);
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .ppxf-btn:hover {
+        background: var(--bg-hover);
+      }
+      .ppxf-btn:focus-visible,
+      .ppxf-tab:focus-visible,
+      .ppxf-field input:focus-visible,
+      .ppxf-field select:focus-visible {
+        outline: 2px solid var(--gold, #dca843);
+        outline-offset: 2px;
+      }
+      .ppxf-engine-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: var(--fs-2xs, 11px);
+        color: var(--text-secondary);
+        background: var(--bg-surface-2);
+        border: 1px solid var(--border-hairline);
+      }
+      .ppxf-btn-primary {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        color: var(--accent-text);
+      }
+      .ppxf-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        gap: 10px 14px;
+        padding: 10px 16px;
+        border-bottom: 1px solid var(--border-hairline);
+        background: var(--bg-surface);
+      }
+      .ppxf-field {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        font-size: var(--fs-2xs, 11px);
+        color: var(--text-secondary);
+      }
+      .ppxf-field input[type="number"],
+      .ppxf-field select {
+        height: 28px;
+        padding: 2px 7px;
+        font-size: var(--fs-sm, 12px);
+        font-family: var(--font-mono);
+        color: var(--text-primary);
+        background: var(--bg-surface-solid);
+        border: 1px solid var(--border-strong);
+        border-radius: 5px;
+      }
+      .ppxf-field input[type="number"] {
+        width: 74px;
+      }
+      .ppxf-check {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 28px;
+        font-size: var(--fs-sm, 12px);
+        color: var(--text-secondary);
+        cursor: pointer;
+      }
+      .ppxf-kpis {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 8px;
+        padding: 10px 16px;
+        border-bottom: 1px solid var(--border-hairline);
+        background: var(--bg-surface-solid);
+      }
+      @media (max-width: 900px) {
+        .ppxf-kpis {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+      .ppxf-kpi {
+        padding: 7px 10px;
+        border: 1px solid var(--border-hairline);
+        border-radius: 7px;
+        background: var(--bg-surface);
+      }
+      .ppxf-kpi-label {
+        font-size: var(--fs-2xs, 11px);
+        color: var(--text-muted);
+      }
+      .ppxf-kpi-val {
+        margin-top: 2px;
+        font-family: var(--font-mono);
+        font-size: var(--fs-base, 13.5px);
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+      .ppxf-kpi-sub {
+        font-family: var(--font-mono);
+        font-size: var(--fs-2xs, 11px);
+        color: var(--text-secondary);
+      }
+      .ppxf-tabs {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 16px 0;
+        border-bottom: 1px solid var(--border-hairline);
+      }
+      .ppxf-tablist {
+        display: flex;
+        gap: 4px;
+      }
+      .ppxf-tab {
+        padding: 7px 12px;
+        font-size: var(--fs-sm, 12px);
+        font-weight: 500;
+        color: var(--text-secondary);
+        background: transparent;
+        border: none;
+        border-bottom: 2px solid transparent;
+        cursor: pointer;
+      }
+      .ppxf-tab[aria-selected="true"] {
+        color: var(--text-primary);
+        border-bottom-color: var(--gold, #dca843);
+      }
+      .ppxf-layer-toggles {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding-bottom: 6px;
+        font-size: var(--fs-xs, 11.5px);
+        color: var(--text-secondary);
+      }
+      .ppxf-body {
+        flex: 1 1 auto;
+        min-height: 360px;
+        overflow: auto;
+        padding: 12px 16px 16px;
+      }
+      .ppxf-canvas-wrap {
+        width: 100%;
+        height: 410px;
+        position: relative;
+      }
+      .ppxf-full-window .ppxf-canvas-wrap {
+        height: calc(100vh - 280px);
+        min-height: 380px;
+      }
+      .ppxf-canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+        border-radius: 8px;
+        border: 1px solid var(--border-hairline);
+      }
+      .ppxf-split {
+        display: grid;
+        grid-template-columns: 1fr 1.15fr;
+        gap: 14px;
+      }
+      @media (max-width: 900px) {
+        .ppxf-split {
+          grid-template-columns: 1fr;
+        }
+      }
+      .ppxf-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: var(--fs-sm, 12px);
+      }
+      .ppxf-table th,
+      .ppxf-table td {
+        padding: 6px 8px;
+        text-align: right;
+        border-bottom: 1px solid var(--border-hairline);
+        font-family: var(--font-mono);
+      }
+      .ppxf-table th:first-child,
+      .ppxf-table td:first-child {
+        text-align: left;
+        font-family: var(--font-sans);
+      }
+      .ppxf-table th {
+        color: var(--text-muted);
+        font-weight: 500;
+      }
+      .ppxf-code-card {
+        margin-bottom: 14px;
+        border: 1px solid var(--border-hairline);
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      .ppxf-code-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 12px;
+        background: var(--bg-surface-2);
+        border-bottom: 1px solid var(--border-hairline);
+        font-size: var(--fs-sm, 12px);
+        font-weight: 600;
+      }
+      .ppxf-code-pre {
+        margin: 0;
+        padding: 12px;
+        max-height: 280px;
+        overflow: auto;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        line-height: 1.48;
+        background: var(--bg-canvas);
+        color: var(--text-primary);
+      }
+      .ppxf-status {
+        font-size: var(--fs-xs, 11.5px);
+        color: var(--text-muted);
+      }
+      .ppxf-error {
+        padding: 10px 12px;
+        margin-bottom: 10px;
+        border-radius: 6px;
+        border: 1px solid #ef4444;
+        color: #ef4444;
+        font-size: var(--fs-sm, 12px);
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  private renderShell(): void {
+    const presetOpts = PPXF_PRESETS.map(
+      (p) =>
+        `<option value="${p.id}"${p.id === this.preset ? ' selected' : ''}>${escapeHtml(p.label)}</option>`,
+    ).join('');
+
+    this.el.innerHTML = `
+      <div class="ppxf-dialog">
+        <div class="ppxf-header">
+          <div class="ppxf-title-group">
+            <h2 class="ppxf-title">pPXF Full-Spectrum Kinematics Studio</h2>
+            <span class="ppxf-ref">Cappellari (2017, 2023)</span>
+            <span class="ppxf-engine-badge" data-ppxf-bridge>Native Rust Engine</span>
+            <span class="ppxf-status" data-ppxf-status></span>
+          </div>
+          <div class="ppxf-header-actions">
+            <button type="button" class="ppxf-btn" data-ppxf-popout title="Open full-window toolkit">
+              ${iconSvg('fullscreen', 14)}
+              <span>Pop out</span>
+            </button>
+            <button type="button" class="ppxf-btn ppxf-btn-primary" data-ppxf-run>
+              ${iconSvg('refresh', 14)}
+              <span>Fit Spectrum</span>
+            </button>
+            <button type="button" class="ppxf-btn" data-ppxf-close aria-label="Close">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </div>
+
+        <div class="ppxf-controls">
+          <label class="ppxf-field">
+            <span>Galaxy Preset</span>
+            <select data-ppxf-preset>${presetOpts}</select>
+          </label>
+          <label class="ppxf-field">
+            <span><i>V</i> (km s<sup>&minus;1</sup>)</span>
+            <input type="number" step="5" min="-600" max="600" value="${this.trueV}" data-ppxf-v />
+          </label>
+          <label class="ppxf-field">
+            <span><i>&sigma;</i> (km s<sup>&minus;1</sup>)</span>
+            <input type="number" step="5" min="30" max="450" value="${this.trueSigma}" data-ppxf-sigma />
+          </label>
+          <label class="ppxf-field">
+            <span><i>h</i><sub>3</sub></span>
+            <input type="number" step="0.01" min="-0.25" max="0.25" value="${this.trueH3}" data-ppxf-h3 />
+          </label>
+          <label class="ppxf-field">
+            <span><i>h</i><sub>4</sub></span>
+            <input type="number" step="0.01" min="-0.25" max="0.25" value="${this.trueH4}" data-ppxf-h4 />
+          </label>
+          <label class="ppxf-field">
+            <span>S/N</span>
+            <input type="number" step="5" min="0" max="500" value="${this.snr}" data-ppxf-snr />
+          </label>
+          <label class="ppxf-field">
+            <span>Add deg</span>
+            <input type="number" step="1" min="-1" max="6" value="${this.degree}" data-ppxf-deg />
+          </label>
+          <label class="ppxf-field">
+            <span>Mult deg</span>
+            <input type="number" step="1" min="0" max="6" value="${this.mdegree}" data-ppxf-mdeg />
+          </label>
+          <label class="ppxf-check">
+            <input type="checkbox" ${this.fitGas ? 'checked' : ''} data-ppxf-fit-gas />
+            <span>Fit Gas</span>
+          </label>
+          <label class="ppxf-check">
+            <input type="checkbox" ${this.tieGas ? 'checked' : ''} data-ppxf-tie-gas />
+            <span>Tie Gas</span>
+          </label>
+        </div>
+
+        <div class="ppxf-kpis" data-ppxf-kpis></div>
+
+        <div class="ppxf-tabs">
+          <div class="ppxf-tablist" role="tablist">
+            <button type="button" class="ppxf-tab" role="tab" data-ppxf-tab="spectrum" aria-selected="true">Spectrum &amp; Residuals</button>
+            <button type="button" class="ppxf-tab" role="tab" data-ppxf-tab="losvd-gas" aria-selected="false">LOSVD &amp; Gas Lines</button>
+            <button type="button" class="ppxf-tab" role="tab" data-ppxf-tab="export" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
+          </div>
+          <div class="ppxf-layer-toggles" data-ppxf-layers>
+            <label class="ppxf-check"><input type="checkbox" checked data-layer="data" /><span>Data</span></label>
+            <label class="ppxf-check"><input type="checkbox" checked data-layer="bestfit" /><span>Best-Fit</span></label>
+            <label class="ppxf-check"><input type="checkbox" checked data-layer="gas" /><span>Gas-Only</span></label>
+          </div>
+        </div>
+
+        <div class="ppxf-body" data-ppxf-body></div>
+      </div>
+    `;
+
+    this.bindEvents();
+    this.renderKpis();
+    this.renderTabBody();
+  }
+
+  private bindEvents(): void {
+    this.el.querySelector('[data-ppxf-close]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-ppxf-run]')?.addEventListener('click', () => {
+      this.readControlsToState();
+      void this.runFit();
+    });
+    this.el.querySelector('[data-ppxf-popout]')?.addEventListener('click', () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('toolkit', 'ppxf');
+      url.searchParams.set('preset', this.preset);
+      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+    });
+
+    this.el.querySelector('[data-ppxf-preset]')?.addEventListener('change', (ev) => {
+      const val = (ev.target as HTMLSelectElement).value as PpxfPresetId;
+      this.applyPreset(val);
+      void this.runFit();
+    });
+
+    const tabButtons = Array.from(
+      this.el.querySelectorAll<HTMLButtonElement>('[data-ppxf-tab]'),
+    );
+    syncRovingTablistState(tabButtons, (b) => b.dataset.ppxfTab === this.activeTab);
+
+    const tablist = this.el.querySelector<HTMLElement>('[role="tablist"]');
+    tablist?.addEventListener('keydown', (ev) => {
+      const currentTab =
+        (ev.target instanceof HTMLElement
+          ? ev.target.closest<HTMLButtonElement>('[data-ppxf-tab]')
+          : null) ?? tabButtons.find((b) => b.dataset.ppxfTab === this.activeTab) ?? null;
+      handleRovingTablistKeydown(tabButtons, currentTab, ev);
+    });
+
+    tabButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.ppxfTab as PpxfTabId;
+        if (!next || next === this.activeTab) return;
+        this.activeTab = next;
+        syncRovingTablistState(tabButtons, (b) => b.dataset.ppxfTab === next);
+        const layers = this.el.querySelector<HTMLElement>('[data-ppxf-layers]');
+        if (layers) layers.hidden = next !== 'spectrum';
+        this.renderTabBody();
+      });
+    });
+
+    this.el.querySelectorAll<HTMLInputElement>('[data-layer]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const key = chk.dataset.layer;
+        if (key === 'data') this.showData = chk.checked;
+        if (key === 'bestfit') this.showBestFit = chk.checked;
+        if (key === 'gas') this.showGas = chk.checked;
+        this.drawActiveCanvas();
+      });
+    });
+  }
+
+  private syncControlsFromState(): void {
+    const setVal = (sel: string, v: string | number) => {
+      const el = this.el.querySelector<HTMLInputElement | HTMLSelectElement>(sel);
+      if (el) el.value = String(v);
+    };
+    setVal('[data-ppxf-preset]', this.preset);
+    setVal('[data-ppxf-v]', this.trueV);
+    setVal('[data-ppxf-sigma]', this.trueSigma);
+    setVal('[data-ppxf-h3]', this.trueH3);
+    setVal('[data-ppxf-h4]', this.trueH4);
+    setVal('[data-ppxf-snr]', this.snr);
+    setVal('[data-ppxf-deg]', this.degree);
+    setVal('[data-ppxf-mdeg]', this.mdegree);
+  }
+
+  private readControlsToState(): void {
+    const num = (sel: string, fallback: number): number => {
+      const el = this.el.querySelector<HTMLInputElement>(sel);
+      const parsed = el ? Number(el.value) : NaN;
+      return Number.isFinite(parsed) ? parsed : fallback;
+    };
+    const presetEl = this.el.querySelector<HTMLSelectElement>('[data-ppxf-preset]');
+    if (presetEl) this.preset = presetEl.value as PpxfPresetId;
+    this.trueV = num('[data-ppxf-v]', this.trueV);
+    this.trueSigma = num('[data-ppxf-sigma]', this.trueSigma);
+    this.trueH3 = num('[data-ppxf-h3]', this.trueH3);
+    this.trueH4 = num('[data-ppxf-h4]', this.trueH4);
+    this.snr = num('[data-ppxf-snr]', this.snr);
+    this.degree = Math.round(num('[data-ppxf-deg]', this.degree));
+    this.mdegree = Math.max(0, Math.round(num('[data-ppxf-mdeg]', this.mdegree)));
+    const gasEl = this.el.querySelector<HTMLInputElement>('[data-ppxf-fit-gas]');
+    if (gasEl) this.fitGas = gasEl.checked;
+    const tieEl = this.el.querySelector<HTMLInputElement>('[data-ppxf-tie-gas]');
+    if (tieEl) this.tieGas = tieEl.checked;
+  }
+
+  private async probeBridgeStatus(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/ppxf/status`);
+      if (!resp.ok) return;
+      this.bridgeStatus = (await resp.json()) as PpxfBridgeStatus;
+      const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
+      if (badge && this.bridgeStatus) {
+        badge.textContent = this.bridgeStatus.external_available
+          ? `Native Rust Engine + Python ppxf ${this.bridgeStatus.external_version ?? ''}`.trim()
+          : 'Native Rust Engine (External ppxf optional)';
+      }
+      if (this.activeTab === 'export') {
+        this.renderTabBody();
+      }
+    } catch {
+      // Non-fatal: native Rust engine remains available
+    }
+  }
+
+  private async runFit(): Promise<void> {
+    this.loading = true;
+    this.errorMsg = null;
+    this.updateStatus('Fitting...');
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/ppxf/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preset: this.preset,
+          true_v_kms: this.trueV,
+          true_sigma_kms: this.trueSigma,
+          true_h3: this.trueH3,
+          true_h4: this.trueH4,
+          snr: this.snr,
+          degree: this.degree,
+          mdegree: this.mdegree,
+          fit_gas: this.fitGas,
+          tie_gas_kinematics: this.tieGas,
+          fit_moments_4: true,
+        }),
+      });
+      const payload = await resp.json();
+      if (!resp.ok) {
+        throw new Error(payload?.error || `HTTP ${resp.status}`);
+      }
+      this.result = payload as PpxfFitResult;
+      this.updateStatus(
+        `${this.result.n_pixels} px, ${this.result.iterations} iter (${this.result.elapsed_ms.toFixed(1)} ms)`,
+      );
+      this.renderKpis();
+      this.renderTabBody();
+    } catch (err) {
+      this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.updateStatus('Fit failed');
+      this.renderTabBody();
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  private updateStatus(text: string): void {
+    const el = this.el.querySelector<HTMLElement>('[data-ppxf-status]');
+    if (el) el.textContent = text;
+  }
+
+  private renderKpis(): void {
+    const container = this.el.querySelector<HTMLElement>('[data-ppxf-kpis]');
+    if (!container) return;
+    const r = this.result;
+    if (!r) {
+      container.innerHTML = `
+        <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>V</i></div><div class="ppxf-kpi-val">&mdash;</div></div>
+        <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>&sigma;</i></div><div class="ppxf-kpi-val">&mdash;</div></div>
+        <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>h</i><sub>3</sub></div><div class="ppxf-kpi-val">&mdash;</div></div>
+        <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>h</i><sub>4</sub></div><div class="ppxf-kpi-val">&mdash;</div></div>
+        <div class="ppxf-kpi"><div class="ppxf-kpi-label"><i>&chi;</i><sup>2</sup><sub>&nu;</sub></div><div class="ppxf-kpi-val">&mdash;</div></div>
+        <div class="ppxf-kpi"><div class="ppxf-kpi-label">Gas <i>V</i> / <i>&sigma;</i></div><div class="ppxf-kpi-val">&mdash;</div></div>
+      `;
+      return;
+    }
+
+    const s = r.stellar;
+    const g = r.gas;
+    container.innerHTML = `
+      <div class="ppxf-kpi">
+        <div class="ppxf-kpi-label">Stellar <i>V</i> (km s<sup>&minus;1</sup>)</div>
+        <div class="ppxf-kpi-val">${fmtFinite(s.v_kms, 1)}</div>
+        <div class="ppxf-kpi-sub">&plusmn; ${fmtFinite(s.v_err_kms, 2)}</div>
+      </div>
+      <div class="ppxf-kpi">
+        <div class="ppxf-kpi-label">Dispersion <i>&sigma;</i> (km s<sup>&minus;1</sup>)</div>
+        <div class="ppxf-kpi-val">${fmtFinite(s.sigma_kms, 1)}</div>
+        <div class="ppxf-kpi-sub">&plusmn; ${fmtFinite(s.sigma_err_kms, 2)}</div>
+      </div>
+      <div class="ppxf-kpi">
+        <div class="ppxf-kpi-label">Skewness <i>h</i><sub>3</sub></div>
+        <div class="ppxf-kpi-val">${fmtFinite(s.h3, 4, true)}</div>
+        <div class="ppxf-kpi-sub">&plusmn; ${fmtFinite(s.h3_err, 4)}</div>
+      </div>
+      <div class="ppxf-kpi">
+        <div class="ppxf-kpi-label">Kurtosis <i>h</i><sub>4</sub></div>
+        <div class="ppxf-kpi-val">${fmtFinite(s.h4, 4, true)}</div>
+        <div class="ppxf-kpi-sub">&plusmn; ${fmtFinite(s.h4_err, 4)}</div>
+      </div>
+      <div class="ppxf-kpi">
+        <div class="ppxf-kpi-label">Reduced <i>&chi;</i><sup>2</sup><sub>&nu;</sub></div>
+        <div class="ppxf-kpi-val">${fmtFinite(r.reduced_chi2, 3)}</div>
+        <div class="ppxf-kpi-sub">RMS ${fmtFinite(r.rms_residual, 4)}</div>
+      </div>
+      <div class="ppxf-kpi">
+        <div class="ppxf-kpi-label">Gas <i>V</i> / <i>&sigma;</i> (km s<sup>&minus;1</sup>)</div>
+        <div class="ppxf-kpi-val">${r.fit_gas ? `${fmtFinite(g.v_kms, 1)} / ${fmtFinite(g.sigma_kms, 1)}` : 'Off'}</div>
+        <div class="ppxf-kpi-sub">${r.fit_gas ? (g.tied_to_stars ? 'Tied to stars' : 'Free kinematics') : 'Stellar only'}</div>
+      </div>
+    `;
+  }
+
+  private renderTabBody(): void {
+    const body = this.el.querySelector<HTMLElement>('[data-ppxf-body]');
+    if (!body) return;
+
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+
+    const errBanner = this.errorMsg
+      ? `<div class="ppxf-error">${escapeHtml(this.errorMsg)}</div>`
+      : '';
+
+    if (this.activeTab === 'spectrum') {
+      body.innerHTML = `
+        ${errBanner}
+        <div class="ppxf-canvas-wrap">
+          <canvas class="ppxf-canvas" data-ppxf-spec-canvas></canvas>
+        </div>
+      `;
+      const canvas = body.querySelector<HTMLCanvasElement>('[data-ppxf-spec-canvas]');
+      if (canvas) {
+        this.observeCanvas(canvas);
+        this.drawSpectrumCanvas(canvas);
+      }
+      return;
+    }
+
+    if (this.activeTab === 'losvd-gas') {
+      const r = this.result;
+      const gasRows = r
+        ? r.emission_lines
+            .map(
+              (line) => `
+          <tr>
+            <td>${escapeHtml(line.label)}</td>
+            <td>${line.rest_wavelength_a.toFixed(1)}</td>
+            <td>${line.integrated_flux.toFixed(3)}</td>
+            <td>&plusmn; ${line.flux_err.toFixed(3)}</td>
+            <td>${line.snr.toFixed(1)}</td>
+            <td>${line.equivalent_width_a.toFixed(2)}</td>
+          </tr>
+        `,
+            )
+            .join('')
+        : '';
+
+      const tmplRows = r
+        ? r.template_weights
+            .map(
+              (tw) => `
+          <tr>
+            <td>${escapeHtml(tw.label)}</td>
+            <td>${tw.age_gyr.toFixed(1)}</td>
+            <td>${tw.metallicity_mh >= 0 ? '+' : ''}${tw.metallicity_mh.toFixed(1)}</td>
+            <td>${(tw.light_fraction * 100).toFixed(1)}%</td>
+          </tr>
+        `,
+            )
+            .join('')
+        : '';
+
+      body.innerHTML = `
+        ${errBanner}
+        <div class="ppxf-split">
+          <div class="ppxf-canvas-wrap" style="height:340px;">
+            <canvas class="ppxf-canvas" data-ppxf-losvd-canvas></canvas>
+          </div>
+          <div>
+            <table class="ppxf-table">
+              <thead>
+                <tr>
+                  <th>Emission Line</th>
+                  <th>&lambda;<sub>0</sub> (&Aring;)</th>
+                  <th>Flux</th>
+                  <th>1&sigma;</th>
+                  <th>S/N</th>
+                  <th>EW (&Aring;)</th>
+                </tr>
+              </thead>
+              <tbody>${gasRows}</tbody>
+            </table>
+            <table class="ppxf-table" style="margin-top:14px;">
+              <thead>
+                <tr>
+                  <th>SSP Template</th>
+                  <th>Age (Gyr)</th>
+                  <th>[M/H]</th>
+                  <th>Light Frac</th>
+                </tr>
+              </thead>
+              <tbody>${tmplRows}</tbody>
+            </table>
+          </div>
+        </div>
+      `;
+      const canvas = body.querySelector<HTMLCanvasElement>('[data-ppxf-losvd-canvas]');
+      if (canvas) {
+        this.observeCanvas(canvas);
+        this.drawLosvdCanvas(canvas);
+      }
+      return;
+    }
+
+    // Export tab: Dual-Engine status + run_ppxf.py + BibTeX
+    const pyCode = this.result?.run_ppxf_py ?? '# Run a fit to generate run_ppxf.py';
+    const bibCode = this.result?.bibtex ?? '';
+    const bridgeInfo = this.bridgeStatus
+      ? this.bridgeStatus.external_available
+        ? `Local Python ppxf detected (${escapeHtml(this.bridgeStatus.external_version ?? 'installed')} via ${escapeHtml(this.bridgeStatus.python_bin ?? 'python3')}).`
+        : `Local Python ppxf not detected. Install with: ${escapeHtml(this.bridgeStatus.install_cmd)}`
+      : 'Checking local Python ppxf availability...';
+    body.innerHTML = `
+      ${errBanner}
+      <div class="ppxf-code-card">
+        <div class="ppxf-code-head">
+          <span>Dual-Engine Bridge Status</span>
+          <span class="ppxf-status">${bridgeInfo}</span>
+        </div>
+      </div>
+      <div class="ppxf-code-card">
+        <div class="ppxf-code-head">
+          <span>run_ppxf.py</span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="ppxf-btn" data-copy-py>Copy</button>
+            <button type="button" class="ppxf-btn ppxf-btn-primary" data-dl-py>
+              ${iconSvg('download', 13)}
+              <span>Download .py</span>
+            </button>
+          </div>
+        </div>
+        <pre class="ppxf-code-pre">${escapeHtml(pyCode)}</pre>
+      </div>
+      <div class="ppxf-code-card">
+        <div class="ppxf-code-head">
+          <span>ADS BibTeX (Cappellari 2023, 2017)</span>
+          <button type="button" class="ppxf-btn" data-copy-bib>Copy BibTeX</button>
+        </div>
+        <pre class="ppxf-code-pre">${escapeHtml(bibCode)}</pre>
+      </div>
+    `;
+
+    body.querySelector('[data-copy-py]')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(pyCode);
+      this.opts.onNotify?.('Copied run_ppxf.py', 'Ready to paste into Python');
+    });
+    body.querySelector('[data-dl-py]')?.addEventListener('click', () => {
+      const blob = new Blob([pyCode], { type: 'text/x-python;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `run_ppxf_${this.preset}.py`;
+      a.click();
+      URL.revokeObjectURL(url);
+      this.opts.onNotify?.('Downloaded run_ppxf.py');
+    });
+    body.querySelector('[data-copy-bib]')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(bibCode);
+      this.opts.onNotify?.('Copied BibTeX', 'Cappellari2023MNRAS.526.3273C');
+    });
+  }
+
+  private observeCanvas(canvas: HTMLCanvasElement): void {
+    if (typeof ResizeObserver === 'undefined') return;
+    this.resizeObserver = new ResizeObserver(() => {
+      this.drawActiveCanvas();
+    });
+    this.resizeObserver.observe(canvas);
+  }
+
+  private drawActiveCanvas(): void {
+    const specCanvas = this.el.querySelector<HTMLCanvasElement>('[data-ppxf-spec-canvas]');
+    if (specCanvas) {
+      this.drawSpectrumCanvas(specCanvas);
+      return;
+    }
+    const losvdCanvas = this.el.querySelector<HTMLCanvasElement>('[data-ppxf-losvd-canvas]');
+    if (losvdCanvas) {
+      this.drawLosvdCanvas(losvdCanvas);
+    }
+  }
+
+  private drawSpectrumCanvas(canvas: HTMLCanvasElement): void {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, Math.floor(rect.width));
+    const h = Math.max(240, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const t = getPlotTheme();
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const r = this.result;
+    if (!r || r.wavelength_a.length < 2) {
+      ctx.fillStyle = t.textMuted;
+      ctx.font = '13px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(this.loading ? 'Running pPXF fit...' : 'No spectrum loaded', w / 2, h / 2);
+      return;
+    }
+
+    const padL = 56;
+    const padR = 18;
+    const padT = 26;
+    const padB = 34;
+    const gap = 14;
+    const plotW = w - padL - padR;
+    const availH = h - padT - padB - gap;
+    const topH = Math.floor(availH * 0.68);
+    const botY = padT + topH + gap;
+    const botH = availH - topH;
+
+    const wave = r.wavelength_a;
+    const xMin = wave[0];
+    const xMax = wave[wave.length - 1];
+    const xToPx = (lam: number) => padL + ((lam - xMin) / (xMax - xMin)) * plotW;
+
+    // Top y-range
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (let i = 0; i < wave.length; i++) {
+      const vals = [r.data_flux[i], r.best_fit[i], r.gas_component[i]];
+      for (const v of vals) {
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+    }
+    const yPad = (yMax - yMin) * 0.08 || 0.2;
+    yMin -= yPad;
+    yMax += yPad;
+    const yTopToPx = (val: number) => padT + topH - ((val - yMin) / (yMax - yMin)) * topH;
+
+    // Bottom residual y-range
+    let resMax = 0.02;
+    for (let i = 0; i < r.residual.length; i++) {
+      resMax = Math.max(resMax, Math.abs(r.residual[i]), 2.5 * r.flux_err[i]);
+    }
+    resMax *= 1.15;
+    const yBotToPx = (val: number) => botY + botH * 0.5 - (val / resMax) * (botH * 0.48);
+
+    // Panel frames & grids
+    ctx.strokeStyle = t.grid;
+    ctx.lineWidth = 1;
+    for (let lam = 4000; lam <= 6500; lam += 500) {
+      const px = xToPx(lam);
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + topH);
+      ctx.moveTo(px, botY);
+      ctx.lineTo(px, botY + botH);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = t.border;
+    ctx.strokeRect(padL, padT, plotW, topH);
+    ctx.strokeRect(padL, botY, plotW, botH);
+
+    // Stellar absorption feature markers
+    ctx.save();
+    ctx.font = '10.5px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = t.feature;
+    ctx.fillStyle = t.textMuted;
+    for (const feat of r.features) {
+      if (feat.wavelength_a < xMin || feat.wavelength_a > xMax) continue;
+      const px = xToPx(feat.wavelength_a);
+      ctx.beginPath();
+      ctx.moveTo(px, padT + 14);
+      ctx.lineTo(px, padT + topH);
+      ctx.stroke();
+      ctx.fillText(feat.label, px, padT + 11);
+    }
+    ctx.restore();
+
+    const drawSeries = (arr: number[], color: string, width: number, yFn: (v: number) => number) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      for (let i = 0; i < wave.length; i++) {
+        const px = xToPx(wave[i]);
+        const py = yFn(arr[i]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    };
+
+    if (this.showData) {
+      drawSeries(r.data_flux, t.data, 1.1, yTopToPx);
+    }
+    if (this.showGas && r.fit_gas) {
+      drawSeries(r.gas_component, t.gas, 1.35, yTopToPx);
+    }
+    if (this.showBestFit) {
+      drawSeries(r.best_fit, t.bestFit, 1.6, yTopToPx);
+    }
+
+    // Residual +/- 1-sigma band
+    const meanErr = r.flux_err.reduce((a, b) => a + b, 0) / Math.max(1, r.flux_err.length);
+    const bandTop = yBotToPx(meanErr);
+    const bandBot = yBotToPx(-meanErr);
+    ctx.fillStyle = t.band;
+    ctx.fillRect(padL, bandTop, plotW, bandBot - bandTop);
+
+    // Zero line in residuals
+    ctx.strokeStyle = t.border;
+    ctx.beginPath();
+    ctx.moveTo(padL, yBotToPx(0));
+    ctx.lineTo(padL + plotW, yBotToPx(0));
+    ctx.stroke();
+
+    drawSeries(r.residual, t.residual, 1.0, yBotToPx);
+
+    // Axes labels
+    ctx.fillStyle = t.textSec;
+    ctx.font = '11px monospace';
+    ctx.textAlign = 'center';
+    for (let lam = 4000; lam <= 6500; lam += 500) {
+      ctx.fillText(`${lam}`, xToPx(lam), h - 14);
+    }
+    ctx.font = '11.5px sans-serif';
+    ctx.fillText('Rest Wavelength (Å)', padL + plotW / 2, h - 2);
+
+    ctx.save();
+    ctx.translate(14, padT + topH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('Flux (norm)', 0, 0);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(14, botY + botH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('Residual', 0, 0);
+    ctx.restore();
+
+    // Legend in top-right
+    const legendItems: Array<{ label: string; color: string }> = [
+      { label: 'Data', color: t.data },
+      { label: 'Best-Fit', color: t.bestFit },
+      { label: 'Gas-Only', color: t.gas },
+      { label: 'Residual', color: t.residual },
+    ];
+    let lx = padL + plotW - 10;
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right';
+    for (let i = legendItems.length - 1; i >= 0; i--) {
+      const item = legendItems[i];
+      ctx.fillStyle = t.textSec;
+      ctx.fillText(item.label, lx, padT - 8);
+      const tw = ctx.measureText(item.label).width;
+      ctx.fillStyle = item.color;
+      ctx.fillRect(lx - tw - 14, padT - 15, 10, 4);
+      lx -= tw + 26;
+    }
+  }
+
+  private drawLosvdCanvas(canvas: HTMLCanvasElement): void {
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(280, Math.floor(rect.width));
+    const h = Math.max(220, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const t = getPlotTheme();
+    ctx.fillStyle = t.panelBg;
+    ctx.fillRect(0, 0, w, h);
+
+    const r = this.result;
+    if (!r || r.losvd_profile.length < 2) return;
+
+    const padL = 52;
+    const padR = 16;
+    const padT = 28;
+    const padB = 36;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const pts = r.losvd_profile;
+    const vMin = pts[0].v_kms;
+    const vMax = pts[pts.length - 1].v_kms;
+    let yMax = 0;
+    for (const p of pts) {
+      yMax = Math.max(yMax, p.losvd, p.gaussian_ref);
+    }
+    yMax = Math.max(yMax * 1.15, 1e-6);
+
+    const xToPx = (v: number) => padL + ((v - vMin) / (vMax - vMin)) * plotW;
+    const yToPx = (val: number) => padT + plotH - (Math.max(0, val) / yMax) * plotH;
+
+    ctx.strokeStyle = t.border;
+    ctx.strokeRect(padL, padT, plotW, plotH);
+
+    // Gaussian reference (dashed)
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = t.gaussRef;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = xToPx(p.v_kms);
+      const py = yToPx(p.gaussian_ref);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Gauss-Hermite LOSVD (solid)
+    ctx.strokeStyle = t.losvd;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const px = xToPx(p.v_kms);
+      const py = yToPx(p.losvd);
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    // Title & axes
+    ctx.fillStyle = t.text;
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('Gauss-Hermite LOSVD L(v)', padL, padT - 10);
+
+    ctx.fillStyle = t.textSec;
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Velocity v (km s⁻¹)', padL + plotW / 2, h - 6);
+
+    ctx.font = '10.5px monospace';
+    for (let k = 0; k <= 4; k++) {
+      const v = vMin + (k / 4) * (vMax - vMin);
+      ctx.fillText(`${v.toFixed(0)}`, xToPx(v), padT + plotH + 14);
+    }
+  }
+}

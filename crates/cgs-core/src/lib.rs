@@ -77,6 +77,7 @@ pub mod outflows;
 pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
+pub mod ppxf_toolkit;
 pub mod profiles;
 pub mod project_bundle;
 pub mod projections;
