@@ -26,6 +26,7 @@ use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -580,6 +581,10 @@ pub struct DecomposedCurvePoint {
     pub v_bulge_scaled_kms: f64,
     /// Total baryonic velocity $V_{\rm bar}(R)$ [$\mathrm{km\,s^{-1}}$].
     pub v_bar_kms: f64,
+    /// Signed baryonic squared circular velocity $V_{\rm bar}^2(R)$ [$\mathrm{km^2\,s^{-2}}$]
+    /// (negative in central HI depressions where the net baryonic force is outward).
+    #[serde(default)]
+    pub v_bar2_kms2: f64,
     /// Inferred dark matter velocity $\sqrt{\max(0, V_{\rm obs}^2 - V_{\rm bar}^2)}$ [$\mathrm{km\,s^{-1}}$].
     pub v_dm_inferred_kms: f64,
     /// Baryonic mass/force fraction $f_{\rm bar}(R) = V_{\rm bar}^2 / V_{\rm obs}^2$.
@@ -799,6 +804,7 @@ pub fn decompose_rotation_curve(
                 v_disk_scaled_kms: v_disk_s,
                 v_bulge_scaled_kms: v_bulge_s,
                 v_bar_kms: v_bar,
+                v_bar2_kms2: v_bar2,
                 v_dm_inferred_kms: v_dm,
                 f_bar,
                 f_dm,
@@ -809,7 +815,8 @@ pub fn decompose_rotation_curve(
 
     out.sort_by(|a, b| a.r_kpc.partial_cmp(&b.r_kpc).unwrap_or(Ordering::Equal));
 
-    // Estimate empirical spherical DM density rho_DM(r) = (1 / (4 pi G r^2)) d(r V_DM^2)/dr
+    // Estimate empirical spherical DM density rho_DM(r) = Delta M(<r) / ((4/3) pi (r1^3 - r0^3))
+    // using the exact spherical shell volume so constant-density cores do not get a 2.33x artificial cusp.
     let n = out.len();
     if n >= 3 {
         let m_enc: Vec<f64> = out
@@ -824,12 +831,15 @@ pub fn decompose_rotation_curve(
             } else {
                 (i - 1, i + 1)
             };
-            let dr = (out[i1].r_kpc - out[i0].r_kpc).max(1e-6);
-            let dm = m_enc[i1] - m_enc[i0];
-            let r = out[i].r_kpc;
-            let rho = dm / (4.0 * PI * r * r * dr);
-            if rho.is_finite() && rho > 1.0e2 {
-                out[i].rho_dm_emp_msun_kpc3 = Some(rho);
+            let r0 = out[i0].r_kpc;
+            let r1 = out[i1].r_kpc;
+            let shell_vol = (4.0 / 3.0) * PI * (r1 * r1 * r1 - r0 * r0 * r0);
+            if shell_vol > 1e-18 {
+                let dm = m_enc[i1] - m_enc[i0];
+                let rho = dm / shell_vol;
+                if rho.is_finite() && rho > 1.0e2 {
+                    out[i].rho_dm_emp_msun_kpc3 = Some(rho);
+                }
             }
         }
     }
@@ -1822,29 +1832,29 @@ where
     }
 }
 
-/// Evaluate total model circular velocity given baryonic $V_{\rm bar}^2$ and dark matter $V_{\rm DM}$.
+/// Evaluate total model circular velocity given signed baryonic $V_{\rm bar}^2$ and dark matter $V_{\rm DM}$.
 #[inline]
-fn combine_v_tot(v_bar_kms: f64, v_dm_kms: f64) -> f64 {
-    (v_bar_kms * v_bar_kms + v_dm_kms * v_dm_kms).max(0.0).sqrt()
+fn combine_v_tot(v_bar2_kms2: f64, v_dm_kms: f64) -> f64 {
+    (v_bar2_kms2 + v_dm_kms * v_dm_kms).max(0.0).sqrt()
 }
 
-/// Compute baryonic squared velocity at any radius $r$ by linear interpolation on decomposed points.
-fn interp_v_bar(decomposed: &[DecomposedCurvePoint], r_kpc: f64) -> f64 {
+/// Compute signed baryonic squared velocity $V_{\rm bar}^2(r)$ at any radius $r$ by linear interpolation on decomposed points.
+fn interp_v_bar2(decomposed: &[DecomposedCurvePoint], r_kpc: f64) -> f64 {
     if decomposed.is_empty() {
         return 0.0;
     }
     if r_kpc <= decomposed[0].r_kpc {
-        return decomposed[0].v_bar_kms * (r_kpc / decomposed[0].r_kpc.max(1e-6)).sqrt();
+        return decomposed[0].v_bar2_kms2 * (r_kpc / decomposed[0].r_kpc.max(1e-6));
     }
     let last = decomposed.len() - 1;
     if r_kpc >= decomposed[last].r_kpc {
-        return decomposed[last].v_bar_kms * (decomposed[last].r_kpc / r_kpc).sqrt();
+        return decomposed[last].v_bar2_kms2 * (decomposed[last].r_kpc / r_kpc);
     }
     let idx = decomposed.partition_point(|p| p.r_kpc < r_kpc).clamp(1, last);
     let p0 = &decomposed[idx - 1];
     let p1 = &decomposed[idx];
     let t = ((r_kpc - p0.r_kpc) / (p1.r_kpc - p0.r_kpc).max(1e-9)).clamp(0.0, 1.0);
-    p0.v_bar_kms + t * (p1.v_bar_kms - p0.v_bar_kms)
+    p0.v_bar2_kms2 + t * (p1.v_bar2_kms2 - p0.v_bar2_kms2)
 }
 
 /// Fit one specific DM halo model via multi-start LM + Nelder-Mead polish.
@@ -1948,7 +1958,7 @@ fn fit_single_dm_model(
             .iter()
             .map(|p| {
                 let v_dm = eval_v_dm(p.r_kpc, th);
-                let v_mod = combine_v_tot(p.v_bar_kms, v_dm);
+                let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
                 (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5)
             })
             .collect()
@@ -2157,7 +2167,7 @@ fn fit_single_dm_model(
     let mut v_res_at_data = Vec::with_capacity(n_data);
     for p in decomposed {
         let v_dm = eval_v_dm(p.r_kpc, &best_theta);
-        let v_tot = combine_v_tot(p.v_bar_kms, v_dm);
+        let v_tot = combine_v_tot(p.v_bar2_kms2, v_dm);
         v_dm_at_data.push(v_dm);
         v_tot_at_data.push(v_tot);
         v_res_at_data.push(p.v_obs_kms - v_tot);
@@ -2169,18 +2179,18 @@ fn fit_single_dm_model(
     let mut v_max_dm = 0.0_f64;
     for &r in r_grid_kpc {
         let v_dm = eval_v_dm(r, &best_theta);
-        let v_bar = interp_v_bar(decomposed, r);
+        let v_bar2 = interp_v_bar2(decomposed, r);
         v_max_dm = v_max_dm.max(v_dm);
         v_dm_grid.push(v_dm);
-        v_tot_grid.push(combine_v_tot(v_bar, v_dm));
+        v_tot_grid.push(combine_v_tot(v_bar2, v_dm));
         rho_dm_grid.push(eval_rho_dm(r));
     }
 
     // f_DM(< R_e)
     let r_e = r_eff_kpc.max(0.2);
     let v_dm_re = eval_v_dm(r_e, &best_theta);
-    let v_bar_re = interp_v_bar(decomposed, r_e);
-    let f_dm_re = (v_dm_re * v_dm_re / (v_dm_re * v_dm_re + v_bar_re * v_bar_re).max(1e-6)).clamp(0.0, 1.0);
+    let v_bar2_re = interp_v_bar2(decomposed, r_e);
+    let f_dm_re = (v_dm_re * v_dm_re / (v_dm_re * v_dm_re + v_bar2_re).max(1e-6)).clamp(0.0, 1.0);
 
     let c200_dm14 = dutton_maccio14_c200c(m200c_msun, redshift);
     let c200_offset_dex = (c200c.max(1e-3) / c200_dm14.max(1e-3)).log10();
@@ -2364,12 +2374,46 @@ pub fn format_dm_halos_csv(res: &DmHaloAnalysisResult) -> String {
     }
     out.push_str("#\n# SECTION: rotation_curve_and_rar\n");
     out.push_str("r_kpc,v_obs_kms,v_err_kms,v_gas_kms,v_disk_kms,v_bulge_kms,v_bar_kms,v_dm_inferred_kms,f_dm,log10_g_bar,log10_g_obs,rar_res_dex\n");
-    for (i, p) in res.decomposed.iter().enumerate() {
-        let (lgb, lgo, rres) = res
-            .rar
-            .points
-            .get(i)
-            .map(|r| (format!("{:.4}", r.log10_g_bar), format!("{:.4}", r.log10_g_obs), format!("{:.4}", r.residual_dex)))
+    let mut rar_by_r_bits: HashMap<u64, VecDeque<usize>> = HashMap::new();
+    for (idx, r) in res.rar.points.iter().enumerate() {
+        rar_by_r_bits.entry(r.r_kpc.to_bits()).or_default().push_back(idx);
+    }
+    let mut rar_used = vec![false; res.rar.points.len()];
+
+    for p in &res.decomposed {
+        let matched_rar = if p.r_kpc > 0.0 && p.v_obs_kms > 0.0 && p.v_bar_kms > 0.0 {
+            let exact_idx = rar_by_r_bits.get_mut(&p.r_kpc.to_bits()).and_then(|q| {
+                while let Some(idx) = q.pop_front() {
+                    if !rar_used[idx] {
+                        return Some(idx);
+                    }
+                }
+                None
+            });
+            let idx = exact_idx.or_else(|| {
+                let tol = 1e-9 * p.r_kpc.abs().max(1.0);
+                res.rar
+                    .points
+                    .iter()
+                    .enumerate()
+                    .find(|&(idx, r)| !rar_used[idx] && (r.r_kpc - p.r_kpc).abs() <= tol)
+                    .map(|(idx, _)| idx)
+            });
+            idx.map(|idx| {
+                rar_used[idx] = true;
+                &res.rar.points[idx]
+            })
+        } else {
+            None
+        };
+        let (lgb, lgo, rres) = matched_rar
+            .map(|r| {
+                (
+                    format!("{:.4}", r.log10_g_bar),
+                    format!("{:.4}", r.log10_g_obs),
+                    format!("{:.4}", r.residual_dex),
+                )
+            })
             .unwrap_or_else(|| ("".into(), "".into(), "".into()));
         out.push_str(&format!(
             "{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{},{},{}\n",
@@ -2675,5 +2719,224 @@ mod tests {
         let tex = format_dm_halos_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(tex.contains("Read+16 Core-NFW"));
+    }
+
+    #[test]
+    fn test_signed_v_bar2_preserved_in_halo_fitter() {
+        // Pure NFW halo with strong central HI depression (v_gas < 0 => v_bar^2 < 0)
+        // at inner radii, where outward baryonic force reduces V_obs^2 = V_DM^2 + V_bar^2.
+        let true_m200 = 1.0e11;
+        let true_c200 = 12.0;
+        let radii: Vec<f64> = (0..18)
+            .map(|i| 0.5 * (20.0_f64 / 0.5).powf(i as f64 / 17.0))
+            .collect();
+
+        let pts: Vec<RotationCurvePoint> = radii
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let v_dm = nfw_v_circ_kms(r, true_m200, true_c200, 0.0);
+                // Inner 4 radii have central HI hole (outward gas force, v_bar^2 < 0)
+                let (v_gas, v_disk) = if i < 4 {
+                    (-22.0 + 3.0 * i as f64, 4.0)
+                } else {
+                    (15.0 + 1.5 * (i - 4) as f64, 25.0)
+                };
+                let v_bar2 =
+                    v_gas * v_gas.abs() + DEFAULT_UPSILON_DISK * v_disk * v_disk;
+                let v_obs = (v_dm * v_dm + v_bar2).max(1.0).sqrt();
+                RotationCurvePoint {
+                    r_kpc: r,
+                    v_obs_kms: v_obs,
+                    v_err_kms: 1.0,
+                    v_gas_kms: v_gas,
+                    v_disk_kms: v_disk,
+                    v_bulge_kms: 0.0,
+                }
+            })
+            .collect();
+
+        let decomposed = decompose_rotation_curve(&pts, DEFAULT_UPSILON_DISK, DEFAULT_UPSILON_BULGE);
+        for p in &decomposed[..4] {
+            assert!(
+                p.v_bar2_kms2 < 0.0,
+                "Expected negative v_bar2 in central HI depression at r={}, got {}",
+                p.r_kpc,
+                p.v_bar2_kms2
+            );
+            assert_eq!(p.v_bar_kms, 0.0);
+            let v_dm_true = nfw_v_circ_kms(p.r_kpc, true_m200, true_c200, 0.0);
+            assert!(
+                (p.v_dm_inferred_kms - v_dm_true).abs() < 1e-10,
+                "v_dm_inferred should equal true V_DM when v_bar2 < 0"
+            );
+            assert!(
+                (combine_v_tot(p.v_bar2_kms2, v_dm_true) - p.v_obs_kms).abs() < 1e-10,
+                "combine_v_tot must subtract outward baryonic force |v_bar2|"
+            );
+        }
+        // Interpolation between negative v_bar2 points must remain negative
+        let r_mid = 0.5 * (decomposed[0].r_kpc + decomposed[1].r_kpc);
+        assert!(interp_v_bar2(&decomposed, r_mid) < 0.0);
+
+        let req = DmHaloAnalysisRequest {
+            source_id: "test_hi_hole".into(),
+            name: "Synthetic HI-Hole NFW".into(),
+            redshift: 0.0,
+            upsilon_disk: DEFAULT_UPSILON_DISK,
+            upsilon_bulge: DEFAULT_UPSILON_BULGE,
+            r_eff_kpc: 2.5,
+            m_star_msun: Some(5.0e8),
+            points: pts,
+        };
+        let res = analyze_dm_halos(&req).expect("analysis should succeed");
+        let nfw = res.models.iter().find(|m| m.kind == DmProfileKind::Nfw).unwrap();
+        let m_rel_err = ((nfw.m200c_msun - true_m200) / true_m200).abs();
+        let c_rel_err = ((nfw.c200c - true_c200) / true_c200).abs();
+        assert!(
+            m_rel_err < 0.02,
+            "NFW M200c rel err {m_rel_err} exceeded 2% with signed v_bar2"
+        );
+        assert!(
+            c_rel_err < 0.02,
+            "NFW c200c rel err {c_rel_err} exceeded 2% with signed v_bar2"
+        );
+        assert!(
+            nfw.chi2 < 1e-3,
+            "Expected near-zero chi2 on noiseless HI-hole NFW, got {}",
+            nfw.chi2
+        );
+        for (i, p) in res.decomposed.iter().enumerate().take(4) {
+            assert!(
+                (nfw.v_tot_at_data_kms[i] - p.v_obs_kms).abs() < 0.05,
+                "Model v_tot at negative-v_bar2 point {i} mismatch: {} vs {}",
+                nfw.v_tot_at_data_kms[i],
+                p.v_obs_kms
+            );
+        }
+    }
+
+    #[test]
+    fn test_empirical_dm_density_exact_on_constant_density_core() {
+        // Constant-density sphere: M(<r) = (4/3) pi rho0 r^3 => V_DM(r) = r sqrt((4/3) pi G rho0).
+        // Using exact spherical shell volume (4/3) pi (r1^3 - r0^3) must recover rho0 identically
+        // at every radius (including i=0, where 4 pi r^2 dr produced a 7/3 = 2.333x artificial cusp).
+        let rho0 = 5.0e7_f64; // Msun / kpc^3
+        let pts: Vec<RotationCurvePoint> = (1..=10)
+            .map(|k| {
+                let r = 0.5 * k as f64;
+                let m_enc = (4.0 / 3.0) * PI * rho0 * r * r * r;
+                let v_dm = (G_KPC_KMS2_PER_MSUN * m_enc / r).sqrt();
+                RotationCurvePoint {
+                    r_kpc: r,
+                    v_obs_kms: v_dm,
+                    v_err_kms: 1.0,
+                    v_gas_kms: 0.0,
+                    v_disk_kms: 0.0,
+                    v_bulge_kms: 0.0,
+                }
+            })
+            .collect();
+
+        let decomposed = decompose_rotation_curve(&pts, DEFAULT_UPSILON_DISK, DEFAULT_UPSILON_BULGE);
+        assert_eq!(decomposed.len(), 10);
+        for (i, p) in decomposed.iter().enumerate() {
+            let rho = p
+                .rho_dm_emp_msun_kpc3
+                .unwrap_or_else(|| panic!("Missing empirical density at index {i}"));
+            let rel_err = ((rho - rho0) / rho0).abs();
+            assert!(
+                rel_err < 1e-12,
+                "Constant-density core mismatch at i={i} (r={}): got {rho}, expected {rho0} (rel_err={rel_err})",
+                p.r_kpc
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_dm_halos_csv_aligns_rar_when_v_bar_nonpositive_skipped() {
+        // Inner points (indices 0, 1) and an interior point (index 4) have v_bar_kms == 0
+        // (via negative v_gas_kms), so compute_rar skips them. CSV export must align RAR
+        // columns by radius rather than zipping by raw index.
+        let true_m200 = 8.0e10;
+        let true_c200 = 11.0;
+        let radii: Vec<f64> = (1..=10).map(|k| 0.5 * k as f64).collect();
+        let pts: Vec<RotationCurvePoint> = radii
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                let v_dm = nfw_v_circ_kms(r, true_m200, true_c200, 0.0);
+                let (v_gas, v_disk) = if i == 0 || i == 1 || i == 4 {
+                    (-18.0, 0.0) // v_bar2 < 0 => v_bar_kms == 0.0 => skipped by compute_rar
+                } else {
+                    (12.0 + 2.0 * i as f64, 20.0)
+                };
+                let v_bar2 = v_gas * v_gas.abs() + DEFAULT_UPSILON_DISK * v_disk * v_disk;
+                let v_obs = (v_dm * v_dm + v_bar2).max(5.0).sqrt();
+                RotationCurvePoint {
+                    r_kpc: r,
+                    v_obs_kms: v_obs,
+                    v_err_kms: 1.5,
+                    v_gas_kms: v_gas,
+                    v_disk_kms: v_disk,
+                    v_bulge_kms: 0.0,
+                }
+            })
+            .collect();
+
+        let req = DmHaloAnalysisRequest {
+            source_id: "test_csv_rar_align".into(),
+            name: "CSV RAR Alignment Test".into(),
+            redshift: 0.0,
+            upsilon_disk: DEFAULT_UPSILON_DISK,
+            upsilon_bulge: DEFAULT_UPSILON_BULGE,
+            r_eff_kpc: 2.0,
+            m_star_msun: Some(3.0e8),
+            points: pts,
+        };
+        let res = analyze_dm_halos(&req).expect("analysis should succeed");
+        assert_eq!(res.decomposed.len(), 10);
+        assert_eq!(res.rar.points.len(), 7);
+
+        let csv = format_dm_halos_csv(&res);
+        let section_start = csv
+            .lines()
+            .position(|l| l == "# SECTION: rotation_curve_and_rar")
+            .expect("rotation_curve_and_rar section");
+        let rows: Vec<&str> = csv.lines().skip(section_start + 2).collect();
+        assert_eq!(rows.len(), 10);
+
+        for (i, row) in rows.iter().enumerate() {
+            let cols: Vec<&str> = row.split(',').collect();
+            assert_eq!(cols.len(), 12, "row {i} should have 12 columns");
+            let p = &res.decomposed[i];
+            if i == 0 || i == 1 || i == 4 {
+                assert_eq!(cols[9], "", "skipped row {i} must have empty log10_g_bar");
+                assert_eq!(cols[10], "", "skipped row {i} must have empty log10_g_obs");
+                assert_eq!(cols[11], "", "skipped row {i} must have empty rar_res_dex");
+            } else {
+                let expected_lgb =
+                    ((p.v_bar_kms * p.v_bar_kms / p.r_kpc) * KMS2_PER_KPC_TO_MS2).log10();
+                let expected_lgo =
+                    ((p.v_obs_kms * p.v_obs_kms / p.r_kpc) * KMS2_PER_KPC_TO_MS2).log10();
+                let csv_lgb: f64 = cols[9]
+                    .parse()
+                    .unwrap_or_else(|_| panic!("row {i} missing log10_g_bar"));
+                let csv_lgo: f64 = cols[10]
+                    .parse()
+                    .unwrap_or_else(|_| panic!("row {i} missing log10_g_obs"));
+                assert!(
+                    (csv_lgb - expected_lgb).abs() < 2e-4,
+                    "row {i} (r={}) log10_g_bar misaligned: csv={csv_lgb}, expected={expected_lgb}",
+                    p.r_kpc
+                );
+                assert!(
+                    (csv_lgo - expected_lgo).abs() < 2e-4,
+                    "row {i} (r={}) log10_g_obs misaligned: csv={csv_lgo}, expected={expected_lgo}",
+                    p.r_kpc
+                );
+                assert!(!cols[11].is_empty(), "row {i} missing rar_res_dex");
+            }
+        }
     }
 }
