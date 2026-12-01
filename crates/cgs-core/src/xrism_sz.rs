@@ -694,16 +694,30 @@ pub fn compute_hse_mass_profile(
         .map(|i| (ne_cm3[i].max(1e-30) * kt_kev[i].max(1e-30)).ln())
         .collect();
 
-    // Evaluate exact Lagrange polynomial derivative at x_eval using stencil indices `idx`
-    let lagrange_deriv = |idx: &[usize], x_eval: f64| -> f64 {
+    // Evaluate exact Lagrange polynomial derivative at x_eval using stencil indices `idx`.
+    // Returns `None` if the stencil is singular (duplicate or non-finite nodes).
+    let lagrange_deriv = |idx: &[usize], x_eval: f64| -> Option<f64> {
+        if idx.len() < 2 || !x_eval.is_finite() {
+            return None;
+        }
         let mut deriv = 0.0;
         for &j in idx {
             let xj = ln_r[j];
+            if !xj.is_finite() || !ln_p[j].is_finite() {
+                return None;
+            }
             let mut denom = 1.0;
             for &m in idx {
                 if m != j {
-                    denom *= xj - ln_r[m];
+                    let diff = xj - ln_r[m];
+                    if !diff.is_finite() || diff.abs() < 1e-12 {
+                        return None;
+                    }
+                    denom *= diff;
                 }
+            }
+            if !denom.is_finite() || denom.abs() < 1e-30 {
+                return None;
             }
             let mut num = 0.0;
             for &k in idx {
@@ -720,12 +734,47 @@ pub fn compute_hse_mass_profile(
             }
             deriv += ln_p[j] * (num / denom);
         }
-        deriv
+        if deriv.is_finite() { Some(deriv) } else { None }
+    };
+
+    // Fallback stencil builder when the default window contains duplicate or invalid radii:
+    // collect up to `max_pts` nearest indices with distinct finite positive radii around `i`.
+    let build_unique_stencil = |i: usize, max_pts: usize| -> Vec<usize> {
+        if !r_kpc[i].is_finite() || r_kpc[i] <= 0.0 || !ln_r[i].is_finite() || !ln_p[i].is_finite() {
+            return Vec::new();
+        }
+        let mut unique = Vec::with_capacity(max_pts);
+        unique.push(i);
+        let try_add = |k: usize, unique: &mut Vec<usize>| {
+            if unique.len() >= max_pts {
+                return;
+            }
+            if !r_kpc[k].is_finite() || r_kpc[k] <= 0.0 || !ln_r[k].is_finite() || !ln_p[k].is_finite() {
+                return;
+            }
+            if unique.iter().all(|&u| (ln_r[k] - ln_r[u]).abs() >= 1e-12) {
+                unique.push(k);
+            }
+        };
+        for d in 1..n {
+            if unique.len() >= max_pts {
+                break;
+            }
+            if i >= d {
+                try_add(i - d, &mut unique);
+            }
+            if i + d < n {
+                try_add(i + d, &mut unique);
+            }
+        }
+        unique
     };
 
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let dln_p = if n >= 5 {
+        let dln_p = if !r_kpc[i].is_finite() || r_kpc[i] <= 0.0 {
+            0.0
+        } else if n >= 5 {
             let stencil: [usize; 5] = if i < 2 {
                 [0, 1, 2, 3, 4]
             } else if i + 2 >= n {
@@ -733,7 +782,10 @@ pub fn compute_hse_mass_profile(
             } else {
                 [i - 2, i - 1, i, i + 1, i + 2]
             };
-            lagrange_deriv(&stencil, ln_r[i])
+            lagrange_deriv(&stencil, ln_r[i]).unwrap_or_else(|| {
+                let unique = build_unique_stencil(i, 5);
+                lagrange_deriv(&unique, ln_r[i]).unwrap_or(0.0)
+            })
         } else if n >= 3 {
             let stencil: [usize; 3] = if i == 0 {
                 [0, 1, 2]
@@ -742,15 +794,24 @@ pub fn compute_hse_mass_profile(
             } else {
                 [i - 1, i, i + 1]
             };
-            lagrange_deriv(&stencil, ln_r[i])
+            lagrange_deriv(&stencil, ln_r[i]).unwrap_or_else(|| {
+                let unique = build_unique_stencil(i, 3);
+                lagrange_deriv(&unique, ln_r[i]).unwrap_or(0.0)
+            })
         } else {
-            (ln_p[1] - ln_p[0]) / (ln_r[1] - ln_r[0])
+            let dr = ln_r[1] - ln_r[0];
+            if !dr.is_finite() || dr.abs() < 1e-12 {
+                0.0
+            } else {
+                (ln_p[1] - ln_p[0]) / dr
+            }
         };
 
-        let r_cm = r_kpc[i] * XRISM_KPC_TO_CM;
-        let kt_erg = kt_kev[i] * XRISM_KEV_TO_ERG;
+        let r_cm = if r_kpc[i].is_finite() { r_kpc[i].max(0.0) } else { 0.0 } * XRISM_KPC_TO_CM;
+        let kt_erg = if kt_kev[i].is_finite() { kt_kev[i].max(0.0) } else { 0.0 } * XRISM_KEV_TO_ERG;
         let m_g = -(r_cm * kt_erg / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G)) * dln_p;
-        out.push((m_g / XRISM_MSUN_G).max(0.0));
+        let m_msun = m_g / XRISM_MSUN_G;
+        out.push(if m_msun.is_finite() { m_msun.max(0.0) } else { 0.0 });
     }
     out
 }
@@ -1339,22 +1400,31 @@ pub fn synthesize_xrism_fe_k_spectrum(
         req.preset.spec()
     };
 
-    let kt_kev = req.kt_kev.unwrap_or(spec.kt_kev).clamp(0.8, 18.0);
+    let sanitize_f64 = |val: f64, default: f64, lo: f64, hi: f64| -> f64 {
+        if val.is_finite() {
+            val.clamp(lo, hi)
+        } else {
+            default.clamp(lo, hi)
+        }
+    };
+    let kt_kev = req.kt_kev.filter(|v| v.is_finite()).unwrap_or(spec.kt_kev).clamp(0.8, 18.0);
     let sigma_turb_kms = req
         .sigma_turb_kms
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.sigma_turb_kms)
         .clamp(0.0, 900.0);
     let v_bulk_kms = req
         .v_bulk_kms
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.v_bulk_kms)
         .clamp(-1500.0, 1500.0);
-    let z_fe_solar = req.z_fe_solar.unwrap_or(spec.z_fe_solar).clamp(0.05, 2.5);
-    let tau_w = req.tau_w.unwrap_or(spec.tau_w).clamp(0.0, 6.0);
-    let redshift = req.redshift.unwrap_or(spec.redshift).clamp(0.0, 2.0);
-    let exposure_ks = req.exposure_ks.clamp(1.0, 2000.0);
-    let fwhm_lsf_ev = req.fwhm_lsf_ev.clamp(0.5, 150.0);
-    let e_min = req.e_min_kev.clamp(6.0, 6.60);
-    let e_max = req.e_max_kev.clamp(6.80, 7.40).max(e_min + 0.15);
+    let z_fe_solar = req.z_fe_solar.filter(|v| v.is_finite()).unwrap_or(spec.z_fe_solar).clamp(0.05, 2.5);
+    let tau_w = req.tau_w.filter(|v| v.is_finite()).unwrap_or(spec.tau_w).clamp(0.0, 6.0);
+    let redshift = req.redshift.filter(|v| v.is_finite()).unwrap_or(spec.redshift).clamp(0.0, 2.0);
+    let exposure_ks = sanitize_f64(req.exposure_ks, 250.0, 1.0, 2000.0);
+    let fwhm_lsf_ev = sanitize_f64(req.fwhm_lsf_ev, 5.0, 0.5, 150.0);
+    let e_min = sanitize_f64(req.e_min_kev, 6.45, 6.0, 6.60);
+    let e_max = sanitize_f64(req.e_max_kev, 7.05, 6.80, 7.40).max(e_min + 0.15);
     let n_bins = req.num_bins.clamp(128, 2048);
 
     let de_kev = (e_max - e_min) / ((n_bins - 1) as f64);
@@ -1655,18 +1725,20 @@ pub fn compute_xrism_sz_hydrostatic(
         req.preset.spec()
     };
 
-    let kt_core_kev = req.kt_kev.unwrap_or(spec.kt_kev).clamp(0.8, 18.0);
+    let kt_core_kev = req.kt_kev.filter(|v| v.is_finite()).unwrap_or(spec.kt_kev).clamp(0.8, 18.0);
     let sigma_turb_0 = req
         .sigma_turb_kms
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.sigma_turb_kms)
         .clamp(0.0, 900.0);
     let v_bulk_kms = req
         .v_bulk_kms
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.v_bulk_kms)
         .clamp(-1500.0, 1500.0);
-    let ne0 = req.ne0_cm3.unwrap_or(spec.ne0_cm3).clamp(5e-4, 0.25);
-    let rc_kpc = req.rc_kpc.unwrap_or(spec.rc_kpc).clamp(8.0, 600.0);
-    let beta = req.beta.unwrap_or(spec.beta).clamp(0.42, 1.10);
+    let ne0 = req.ne0_cm3.filter(|v| v.is_finite()).unwrap_or(spec.ne0_cm3).clamp(5e-4, 0.25);
+    let rc_kpc = req.rc_kpc.filter(|v| v.is_finite()).unwrap_or(spec.rc_kpc).clamp(8.0, 600.0);
+    let beta = req.beta.filter(|v| v.is_finite()).unwrap_or(spec.beta).clamp(0.42, 1.10);
     let r500_kpc = spec.r500_kpc.max(400.0);
     let cool_core = spec.cool_core;
     let alpha_nt = spec.alpha_nt_radial;
@@ -2442,20 +2514,23 @@ pub fn format_xrism_sz_apj_latex(
     }
     if let Some(h) = sz {
         out.push_str("\\hline\n");
-        let indices = [0usize, h.radial_bins.len() / 4, h.radial_bins.len() / 2, (3 * h.radial_bins.len()) / 4, h.radial_bins.len() - 1];
-        for &idx in &indices {
-            if let Some(b) = h.radial_bins.get(idx) {
-                out.push_str(&format!(
-                    "$r = {:.2}\\,R_{{500}}$ ({:.0}\\,kpc) & {:.2} & {:.1} & {:.3} & {:.3} & ${:.2e}$ & {:+.1} \\\\\n",
-                    b.r_over_r500,
-                    b.r_kpc,
-                    b.kt_kev,
-                    b.sigma_turb_kms,
-                    b.p_nt_over_p_tot,
-                    b.one_minus_b,
-                    b.compton_y,
-                    b.ksz_dt_uk
-                ));
+        if !h.radial_bins.is_empty() {
+            let n_bins = h.radial_bins.len();
+            let indices = [0usize, n_bins / 4, n_bins / 2, (3 * n_bins) / 4, n_bins - 1];
+            for &idx in &indices {
+                if let Some(b) = h.radial_bins.get(idx) {
+                    out.push_str(&format!(
+                        "$r = {:.2}\\,R_{{500}}$ ({:.0}\\,kpc) & {:.2} & {:.1} & {:.3} & {:.3} & ${:.2e}$ & {:+.1} \\\\\n",
+                        b.r_over_r500,
+                        b.r_kpc,
+                        b.kt_kev,
+                        b.sigma_turb_kms,
+                        b.p_nt_over_p_tot,
+                        b.one_minus_b,
+                        b.compton_y,
+                        b.ksz_dt_uk
+                    ));
+                }
             }
         }
         out.push_str("\\hline\n");
@@ -3120,5 +3195,67 @@ mod tests {
             "High-res XRISM free-amplitude FWHM off: got {hres_rec_fwhm:.3} vs {:.3} eV",
             hres.true_total_fwhm_ev
         );
+    }
+
+    #[test]
+    fn format_xrism_sz_apj_latex_handles_empty_radial_bins() {
+        let mut sz = compute_xrism_sz_hydrostatic(None, &XrismSzHydrostaticRequest::default());
+        sz.radial_bins.clear();
+        let tex = format_xrism_sz_apj_latex(None, Some(&sz));
+        assert!(tex.contains("\\begin{deluxetable*}"));
+        assert!(tex.contains("Integrated $R_{500}"));
+    }
+
+    #[test]
+    fn compute_hse_mass_profile_handles_duplicate_and_nonpositive_radii() {
+        // 5-point stencil with duplicate radii: fallback to unique-radius stencil preserves positive masses
+        let m5 = compute_hse_mass_profile(
+            &[10.0, 20.0, 20.0, 50.0, 100.0],
+            &[1e-2, 5e-3, 4e-3, 1e-3, 2e-4],
+            &[5.0, 5.5, 5.5, 6.0, 4.5],
+        );
+        assert_eq!(m5.len(), 5);
+        assert!(m5.iter().all(|v| v.is_finite() && *v > 0.0), "expected positive masses with unique-radius fallback, got {m5:?}");
+
+        // 3-point stencil with non-positive radii (only 1 valid positive radius -> safe zeros)
+        let m3 = compute_hse_mass_profile(&[0.0, -5.0, 10.0], &[1e-2, 8e-3, 3e-3], &[4.0, 4.0, 4.0]);
+        assert_eq!(m3.len(), 3);
+        assert!(m3.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // 2-point stencil with identical radii
+        let m2 = compute_hse_mass_profile(&[15.0, 15.0], &[1e-2, 5e-3], &[5.0, 4.0]);
+        assert_eq!(m2, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn xrism_sanitizes_nan_request_fields() {
+        let spec_req = XrismSpectrumRequest {
+            kt_kev: Some(f64::NAN),
+            sigma_turb_kms: Some(f64::NAN),
+            v_bulk_kms: Some(f64::INFINITY),
+            z_fe_solar: Some(f64::NAN),
+            tau_w: Some(f64::NAN),
+            redshift: Some(f64::NAN),
+            exposure_ks: f64::NAN,
+            fwhm_lsf_ev: f64::NAN,
+            e_min_kev: f64::NAN,
+            e_max_kev: f64::NAN,
+            ..Default::default()
+        };
+        let s = synthesize_xrism_fe_k_spectrum(None, &spec_req);
+        assert!(s.kt_kev.is_finite() && s.sigma_turb_kms.is_finite());
+        assert!(s.counts_model.iter().all(|v| v.is_finite()));
+
+        let sz_req = XrismSzHydrostaticRequest {
+            kt_kev: Some(f64::NAN),
+            sigma_turb_kms: Some(f64::NAN),
+            v_bulk_kms: Some(f64::NAN),
+            ne0_cm3: Some(f64::NAN),
+            rc_kpc: Some(f64::NAN),
+            beta: Some(f64::NAN),
+            ..Default::default()
+        };
+        let h = compute_xrism_sz_hydrostatic(None, &sz_req);
+        assert!(h.y500_mpc2.is_finite() && h.one_minus_b_500.is_finite());
     }
 }

@@ -463,6 +463,21 @@ pub fn infer_m200c_from_rvir(rvir_kpc: f64, redshift: f64) -> f64 {
     (4.0 / 3.0) * std::f64::consts::PI * rvir_kpc.powi(3) * 200.0 * rho_crit
 }
 
+/// Invert `infer_m200c_from_rvir`: compute $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and $z$
+/// using Planck 2015 cosmology ($H_0 = 67.74\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3089$).
+pub fn infer_rvir_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
+    if !m200c_msun.is_finite() || m200c_msun <= 0.0 {
+        return 0.0;
+    }
+    let z = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+    let h0_kms_kpc = 67.74e-3; // km/s/kpc
+    let ez2 = 0.3089 * (1.0 + z).powi(3) + 0.6911;
+    let hz = h0_kms_kpc * ez2.sqrt();
+    // rho_crit = 3 H(z)^2 / (8 pi G) in Msun / kpc^3
+    let rho_crit = (3.0 * hz * hz) / (8.0 * std::f64::consts::PI * G_KPC_KMS2_PER_MSUN);
+    ((3.0 * m200c_msun) / (4.0 * std::f64::consts::PI * 200.0 * rho_crit)).cbrt()
+}
+
 /// Analytic NFW dark-matter enclosed mass $M_{\rm NFW}(<r)$ [$M_\odot$].
 #[inline]
 pub fn nfw_enclosed_mass(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
@@ -800,18 +815,21 @@ pub fn compute_galaxy_kinematics(
     let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(l_raw);
 
     // 5. Enclosed total mass profile M_enc(<r) = M_baryons(<r) + M_DM_NFW(<r)
-    let dm_m200c_used_msun = match req.m200c_msun {
-        Some(m) if m.is_finite() && m >= 0.0 => m,
+    let (dm_m200c_used_msun, dm_r200c_kpc) = match req.m200c_msun {
+        Some(m) if m.is_finite() && m > 0.0 => (m, infer_rvir_from_m200c(m, snap.meta.redshift)),
+        Some(m) if m.is_finite() && m == 0.0 => (0.0, snap.meta.rvir_kpc.max(50.0)),
         _ => {
             if snap.meta.rvir_kpc > 15.0 && !snap.is_empty() {
                 // Infer halo virial mass from R200c minus baryonic fraction (f_b = 0.157)
-                infer_m200c_from_rvir(snap.meta.rvir_kpc, snap.meta.redshift) * (1.0 - 0.157)
+                (
+                    infer_m200c_from_rvir(snap.meta.rvir_kpc, snap.meta.redshift) * (1.0 - 0.157),
+                    snap.meta.rvir_kpc.max(50.0),
+                )
             } else {
-                0.0
+                (0.0, snap.meta.rvir_kpc.max(50.0))
             }
         }
     };
-    let dm_r200c_kpc = snap.meta.rvir_kpc.max(50.0);
     let mass_profile = EnclosedMassProfile::build(snap, stars, center, dm_m200c_used_msun, dm_r200c_kpc);
 
     // 6. Parallel per-star circularities, kappa_rot, histogram, and reduced inertia tensor
@@ -1504,5 +1522,40 @@ mod tests {
         assert!(res.kappa_rot > 0.35);
         assert!(res.c_over_a > 0.05 && res.c_over_a < 0.9);
         assert!(!res.rotation_curve.is_empty());
+    }
+
+    #[test]
+    fn explicit_m200c_derives_consistent_r200c() {
+        for &z in &[0.0_f64, 0.5, 2.0] {
+            let r_in = 220.0;
+            let m = infer_m200c_from_rvir(r_in, z);
+            let r_back = infer_rvir_from_m200c(m, z);
+            assert!(
+                (r_back - r_in).abs() < 1e-10,
+                "round-trip rvir mismatch at z={z}: {r_back} vs {r_in}"
+            );
+        }
+
+        let mut snap_a = GasSnapshot::load_preset("demo-cgm", Some(6_000)).unwrap();
+        let mut snap_b = snap_a.clone();
+        snap_a.meta.rvir_kpc = 220.0;
+        snap_b.meta.rvir_kpc = 0.0; // previously fell back to 50.0 kpc even with explicit m200c_msun
+
+        let req = GalaxyKinematicsRequest {
+            m200c_msun: Some(1.0e12),
+            ..Default::default()
+        };
+        let res_a = compute_galaxy_kinematics(&snap_a, &req);
+        let res_b = compute_galaxy_kinematics(&snap_b, &req);
+        assert_eq!(res_a.rotation_curve.len(), res_b.rotation_curve.len());
+        for (pa, pb) in res_a.rotation_curve.iter().zip(res_b.rotation_curve.iter()) {
+            assert!(
+                (pa.v_circ_kms - pb.v_circ_kms).abs() < 1e-9,
+                "v_circ mismatch when explicit m200c_msun is supplied: {} vs {}",
+                pa.v_circ_kms,
+                pb.v_circ_kms
+            );
+        }
+        assert!((res_a.circ_above_07_frac - res_b.circ_above_07_frac).abs() < 1e-12);
     }
 }

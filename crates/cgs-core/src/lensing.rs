@@ -1485,6 +1485,22 @@ pub fn compute_lensing_from_sigma(
     if sigma_msun_kpc2.len() != grid_n * grid_n {
         return Err("sigma_msun_kpc2 length mismatch".to_string());
     }
+    if !half_extent_kpc.is_finite() || half_extent_kpc <= 0.0 {
+        return Err(format!(
+            "half_extent_kpc must be finite and > 0, got {half_extent_kpc}"
+        ));
+    }
+    if !m200c_msun.is_finite() || m200c_msun <= 0.0 {
+        return Err(format!(
+            "m200c_msun must be finite and > 0, got {m200c_msun}"
+        ));
+    }
+    if !c200c.is_finite() || c200c <= 0.0 {
+        return Err(format!("c200c must be finite and > 0, got {c200c}"));
+    }
+    if sigma_msun_kpc2.iter().any(|v| !v.is_finite()) {
+        return Err("sigma_msun_kpc2 contains non-finite values".to_string());
+    }
     let cosmo = compute_lensing_cosmology(z_l, z_s)?;
     let (_, _, r200c) = nfw_scale_params(m200c_msun, c200c, z_l);
     let field = SurfaceDensityField {
@@ -2298,5 +2314,26 @@ mod tests {
         assert!(max_err_ay < 1e-11, "alpha_y max err = {max_err_ay:.3e}");
         assert!(max_err_g1 < 1e-11, "gamma_1 max err = {max_err_g1:.3e}");
         assert!(max_err_g2 < 1e-11, "gamma_2 max err = {max_err_g2:.3e}");
+    }
+
+    #[test]
+    fn compute_lensing_from_sigma_rejects_invalid_inputs() {
+        let valid_sigma = vec![1.0e8_f64; 32 * 32];
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, 0.0, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, -100.0, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, f64::NAN, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, f64::INFINITY, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, 500.0, 0.3, 1.0, 0.0, 4.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, 500.0, 0.3, 1.0, f64::NAN, 4.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, 500.0, 0.3, 1.0, 1e14, 0.0, "bad").is_err());
+        assert!(compute_lensing_from_sigma(valid_sigma.clone(), 32, 500.0, 0.3, 1.0, 1e14, f64::NAN, "bad").is_err());
+
+        let mut nan_sigma = valid_sigma.clone();
+        nan_sigma[10] = f64::NAN;
+        assert!(compute_lensing_from_sigma(nan_sigma, 32, 500.0, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
+
+        let mut inf_sigma = valid_sigma;
+        inf_sigma[10] = f64::INFINITY;
+        assert!(compute_lensing_from_sigma(inf_sigma, 32, 500.0, 0.3, 1.0, 1e14, 4.0, "bad").is_err());
     }
 }

@@ -1343,8 +1343,9 @@ pub fn raytrace_snapshot_halo_profile(
                 let rm_abs = if has_b {
                     res.rm_rad_m2.abs()
                 } else {
-                    // Graceful equipartition B ~ 0.5 uG fallback if snapshot lacks MHD B-field
-                    RM_PREFACTOR * res.dm_pc_cm3 * 0.45
+                    // Graceful equipartition B ~ 0.5 uG fallback if snapshot lacks MHD B-field.
+                    // res.dm_pc_cm3 is already in observer frame (1/(1+z)); RM scales as (1+z)^(-2).
+                    RM_PREFACTOR * res.dm_pc_cm3 * 0.45 / (1.0 + z_halo)
                 };
                 rms.push(rm_abs);
                 sms.push(emission_measure_to_sm(res.em_pc_cm6, 2.2e-3));
@@ -2591,5 +2592,41 @@ mod tests {
             "Unexpected tau_sc ratio {tau_ratio}"
         );
         assert!(tau_ratio > 16.0 && tau_ratio < 16.3);
+    }
+
+    #[test]
+    fn raytrace_snapshot_no_bfield_rm_fallback_scales_as_inv_1pz_squared() {
+        let mut snap_z0 = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        snap_z0.bx_ug.clear();
+        snap_z0.by_ug.clear();
+        snap_z0.bz_ug.clear();
+        snap_z0.meta.redshift = 0.0;
+        assert!(!snap_z0.has_bfield());
+
+        let mut snap_z1 = snap_z0.clone();
+        snap_z1.meta.redshift = 1.0;
+
+        let idx_z0 = SpatialIndex::build(&snap_z0);
+        let idx_z1 = SpatialIndex::build(&snap_z1);
+
+        let grid = [0.25, 0.5];
+        let prof_z0 = raytrace_snapshot_halo_profile(&snap_z0, &idx_z0, "z0", &grid, 4, 1.0);
+        let prof_z1 = raytrace_snapshot_halo_profile(&snap_z1, &idx_z1, "z1", &grid, 4, 1.0);
+
+        for (b0, b1) in prof_z0.bins.iter().zip(prof_z1.bins.iter()) {
+            assert!(b0.dm_pc_cm3 > 0.0 && b1.dm_pc_cm3 > 0.0);
+            let expected_rm_z1 = RM_PREFACTOR * b1.dm_pc_cm3 * 0.45 / 2.0;
+            assert!(
+                (b1.rm_abs_rad_m2 - expected_rm_z1).abs() < 1e-10 * expected_rm_z1.max(1.0),
+                "RM fallback at z=1 missing 1/(1+z): got {}, expected {}",
+                b1.rm_abs_rad_m2,
+                expected_rm_z1
+            );
+            let ratio = b1.rm_abs_rad_m2 / b0.rm_abs_rad_m2;
+            assert!(
+                (ratio - 0.25).abs() < 1e-10,
+                "Expected RM(z=1)/RM(z=0) = 1/(1+1)^2 = 0.25, got {ratio}"
+            );
+        }
     }
 }
