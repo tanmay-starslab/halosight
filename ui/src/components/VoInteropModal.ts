@@ -6,6 +6,7 @@ import { formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type VoInteropTabId = 'votable' | 'samp' | 'session' | 'bibtex';
 export type VoTableKind = 'components' | 'absorber_summary' | 'radial_profiles' | 'catalog';
 
@@ -598,6 +599,7 @@ const MODULE_TOGGLES = [
 ] as const;
 
 export class VoInteropModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private openerEl: HTMLElement | null = null;
@@ -659,6 +661,7 @@ export class VoInteropModal {
     if (!wasOpen) {
       this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -673,6 +676,7 @@ export class VoInteropModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.abortAllRequests();
@@ -688,6 +692,8 @@ export class VoInteropModal {
   }
 
   dispose(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openState = false;
     this.abortAllRequests();
   }
@@ -1852,5 +1858,12 @@ export class VoInteropModal {
     uisfx.play('select');
     this.setFooterStatus('Downloaded cosmic_gas_studio.bib', 'ok');
     this.opts.onNotify?.('Downloaded Auto-BibTeX', 'cosmic_gas_studio.bib');
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.el.remove();
   }
 }

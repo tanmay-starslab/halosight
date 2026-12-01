@@ -935,222 +935,257 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     }
 
     let n_cells = snap.len();
-    let accum = (0..n_cells)
-        .into_par_iter()
-        .fold(
-            || SpaxelAccum::new(n_pix),
-            |mut acc, i| {
-                let dx = snap.x_kpc[i] as f64 - cx;
-                let dy = snap.y_kpc[i] as f64 - cy;
-                let dz = snap.z_kpc[i] as f64 - cz;
+    let accum = if n_cells == 0 {
+        SpaxelAccum::new(n_pix)
+    } else {
+        let num_threads = rayon::current_num_threads().max(1);
+        let num_chunks = num_threads.min(n_cells.div_ceil(256).max(1));
+        let chunk_len = n_cells.div_ceil(num_chunks);
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start = chunk_idx * chunk_len;
+                let end = ((chunk_idx + 1) * chunk_len).min(n_cells);
+                let mut acc = SpaxelAccum::new(n_pix);
+                let mut wx = [0.0_f64; 24];
+                let mut wy = [0.0_f64; 24];
 
-                let px = dx * right[0] + dy * right[1] + dz * right[2];
-                let py = dx * up[0] + dy * up[1] + dz * up[2];
-                let _pz = dx * los[0] + dy * los[1] + dz * los[2];
+                for i in start..end {
+                    let dx = snap.x_kpc[i] as f64 - cx;
+                    let dy = snap.y_kpc[i] as f64 - cy;
+                    let dz = snap.z_kpc[i] as f64 - cz;
 
-                if px.abs() > half_extent_kpc * 1.12 || py.abs() > half_extent_kpc * 1.12 {
-                    return acc;
-                }
+                    let px = dx * right[0] + dy * right[1] + dz * right[2];
+                    let py = dx * up[0] + dy * up[1] + dz * up[2];
+                    let _pz = dx * los[0] + dy * los[1] + dz * los[2];
 
-                let nh = (snap.nh_cm3[i] as f64).max(1e-7);
-                let temp = (snap.temp_k[i] as f64).max(10.0);
-                let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(0.02, 5.0);
-                let mass = (snap.mass_msun[i] as f64).max(0.0);
-                let hsml = (snap.hsml_kpc[i] as f64).clamp(pixel_scale_kpc * 0.6, half_extent_kpc * 0.14);
-
-                // Local gas-phase oxygen abundance 12 + log(O/H)
-                let oh_cell = (SOLAR_OH + z_zsun.log10()).clamp(7.3, 9.25);
-
-                // Cell star-formation rate [Msun/yr]
-                let sfr_cell = if has_sfr {
-                    (snap.sfr_msun_yr[i] as f64).max(0.0)
-                } else if nh > 0.08 && temp < 3.5e4 {
-                    // Kennicutt-Schmidt dynamical time proxy for snapshots lacking PartType0/SFR
-                    let t_ff_yr = 5.15e7 / nh.sqrt();
-                    0.02 * mass / t_ff_yr
-                } else {
-                    0.0
-                };
-
-                // Local dust mass [Msun] (dust-to-metals ratio ~0.40 when DustMass column absent)
-                let dust_cell = if has_dust {
-                    (snap.dust_msun[i] as f64).max(0.0)
-                } else if temp < 8.0e4 {
-                    // DTM = 0.4 * Z_solar_mass_frac (0.0134) * (Z / Zsun) * M_gas
-                    0.40 * 0.0134 * z_zsun * mass * (1.0 / (1.0 + (temp / 3.0e4).powi(2)))
-                } else {
-                    0.0
-                };
-
-                // Distance from SMBH for AGN Narrow-Line Region photoionization
-                let r_bh_x = dx - bh_pos[0];
-                let r_bh_y = dy - bh_pos[1];
-                let r_bh_z = dz - bh_pos[2];
-                let r_bh_kpc = (r_bh_x * r_bh_x + r_bh_y * r_bh_y + r_bh_z * r_bh_z).sqrt().max(0.08);
-                let r_bh_cm = r_bh_kpc * KPC_CM;
-
-                // Ionizing photon rate Q_H ~ 0.12 * L_bol / (2.18e-11 erg)
-                // Biconical + isotropic NLR illumination with r^-2 dilution + radial dust extinction
-                let agn_atten = (-r_bh_kpc / 3.2).exp();
-                let u_agn = if l_agn_bol > 1.0e40 && r_bh_kpc < 7.5 && temp < 1.2e5 {
-                    let q_h = 0.12 * l_agn_bol / 2.18e-11;
-                    let n_eff = nh.clamp(1.0, 500.0);
-                    (q_h * agn_atten / (4.0 * PI * r_bh_cm * r_bh_cm * n_eff * C_CGS)).clamp(1e-6, 0.25)
-                } else {
-                    0.0
-                };
-
-                // 1) H II region (Star-Forming) nebular line luminosity [erg/s]
-                // CLOUDY / Levesque+10 / Kewley+13 empirical metallicity + ionization parameter grid
-                let mut l_ha = 0.0;
-                let mut l_hb = 0.0;
-                let mut l_oiii = 0.0;
-                let mut l_nii = 0.0;
-                let mut l_sii = 0.0;
-                let mut l_oii = 0.0;
-                let mut l_oi = 0.0;
-
-                if sfr_cell > 0.0 {
-                    let l_ha_sf = sfr_cell * L_HA_PER_SFR_CGS;
-                    let l_hb_sf = l_ha_sf / CASE_B_HA_HB_RATIO;
-                    // Ionization parameter log U for H II regions anti-correlates mildly with Z,
-                    // with physical cloud-to-cloud H II region scatter driven by density & temperature
-                    let scatter_u = ((temp - 9_500.0) / 14_000.0).clamp(-0.35, 0.35);
-                    let log_u_sf = (-2.95 - 0.35 * z_zsun.log10()
-                        + 0.18 * (nh.clamp(0.1, 100.0)).log10()
-                        + scatter_u)
-                        .clamp(-3.7, -2.0);
-                    // Calibrated CLOUDY strong-line ratios on the Kauffmann+03 SF locus
-                    // Ensuring N2 & O3N2 track true 12 + log(O/H) closely!
-                    let log_nii_ha_sf = ((oh_cell - 8.90) / 0.57 + 0.08 * scatter_u).clamp(-1.85, -0.22);
-                    // Anti-correlated O3/Hb vs Z (strong cooling at high Z suppresses [O III] 5007)
-                    let log_oiii_hb_sf = (0.32 - 1.45 * (oh_cell - 8.40) + 0.65 * (log_u_sf + 3.0))
-                        .clamp(-1.15, 0.85);
-                    let log_sii_ha_sf = (log_nii_ha_sf - 0.14 - 0.12 * (log_u_sf + 3.0)).clamp(-1.45, -0.35);
-                    let log_oi_ha_sf = (log_nii_ha_sf - 1.18 - 0.18 * (log_u_sf + 3.0)).clamp(-2.40, -1.25);
-                    let log_oii_hb_sf =
-                        (0.32 + 0.40 * (oh_cell - 8.4) - 0.75 * (oh_cell - 8.4).powi(2) - 0.25 * (log_u_sf + 3.0))
-                            .clamp(-0.6, 0.75);
-
-                    l_ha += l_ha_sf;
-                    l_hb += l_hb_sf;
-                    l_nii += l_ha_sf * 10.0_f64.powf(log_nii_ha_sf);
-                    l_oiii += l_hb_sf * 10.0_f64.powf(log_oiii_hb_sf);
-                    l_sii += l_ha_sf * 10.0_f64.powf(log_sii_ha_sf);
-                    l_oi += l_ha_sf * 10.0_f64.powf(log_oi_ha_sf);
-                    l_oii += l_hb_sf * 10.0_f64.powf(log_oii_hb_sf);
-                }
-
-                // 2) AGN Narrow-Line Region (NLR) photoionization contribution
-                if u_agn > 2.0e-5 && mass > 0.0 && nh > 0.015 {
-                    let log_u = u_agn.log10().clamp(-4.2, -1.3);
-                    // Recombination-limited NLR Hα luminosity proportional to ionizing flux intercepted
-                    let l_ha_agn = 1.6e36
-                        * (l_agn_bol / 1.0e44)
-                        * (nh / (1.0 + nh))
-                        * (mass / 1.0e5)
-                        * agn_atten
-                        / (r_bh_kpc * r_bh_kpc + 0.18);
-                    let l_hb_agn = l_ha_agn / CASE_B_HA_HB_RATIO;
-                    // High log U -> Seyfert (high [O III]/Hβ ~ 0.7..1.15)
-                    // Lower log U -> LINER (moderate [O III]/Hβ ~ 0.0..0.35, elevated [N II], [S II], [O I])
-                    let log_oiii_hb_agn = (0.88 + 0.42 * (log_u + 2.4)).clamp(-0.05, 1.18);
-                    let log_nii_ha_agn = (0.04 + 0.28 * z_zsun.log10() - 0.08 * (log_u + 2.5)).clamp(-0.22, 0.36);
-                    let log_sii_ha_agn = (-0.08 - 0.22 * (log_u + 2.6)).clamp(-0.35, 0.26);
-                    let log_oi_ha_agn = (-0.76 - 0.28 * (log_u + 2.6)).clamp(-1.15, -0.25);
-                    let log_oii_hb_agn = (0.35 - 0.25 * (log_u + 2.5)).clamp(-0.1, 0.85);
-
-                    l_ha += l_ha_agn;
-                    l_hb += l_hb_agn;
-                    l_nii += l_ha_agn * 10.0_f64.powf(log_nii_ha_agn);
-                    l_oiii += l_hb_agn * 10.0_f64.powf(log_oiii_hb_agn);
-                    l_sii += l_ha_agn * 10.0_f64.powf(log_sii_ha_agn);
-                    l_oi += l_ha_agn * 10.0_f64.powf(log_oi_ha_agn);
-                    l_oii += l_hb_agn * 10.0_f64.powf(log_oii_hb_agn);
-                }
-
-                // 3) Fast Radiative Shocks / DIG / LIER component (Allen et al. 2008 MAPPINGS III)
-                let v2 = (snap.vx_kms[i] as f64).powi(2)
-                    + (snap.vy_kms[i] as f64).powi(2)
-                    + (snap.vz_kms[i] as f64).powi(2);
-                let v_mag = v2.sqrt();
-                if (1.5e4..=4.0e5).contains(&temp) && nh > 0.005 && v_mag > 160.0 {
-                    let shock_factor = ((v_mag - 160.0) / 220.0).clamp(0.0, 2.2);
-                    let l_ha_sh = 1.6e36 * shock_factor * (mass / 1.0e5) * nh.sqrt();
-                    let l_hb_sh = l_ha_sh / CASE_B_HA_HB_RATIO;
-                    // Shock/LINER line ratios (MAPPINGS III v_s ~ 200-400 km/s)
-                    let log_oiii_hb_sh = (0.02 + 0.20 * shock_factor.min(1.4)).clamp(-0.15, 0.38);
-                    let log_nii_ha_sh = (0.14 + 0.18 * z_zsun.log10()).clamp(-0.08, 0.38);
-                    let log_sii_ha_sh = 0.08;
-                    let log_oi_ha_sh = -0.54;
-                    let log_oii_hb_sh = 0.55;
-
-                    l_ha += l_ha_sh;
-                    l_hb += l_hb_sh;
-                    l_nii += l_ha_sh * 10.0_f64.powf(log_nii_ha_sh);
-                    l_oiii += l_hb_sh * 10.0_f64.powf(log_oiii_hb_sh);
-                    l_sii += l_ha_sh * 10.0_f64.powf(log_sii_ha_sh);
-                    l_oi += l_ha_sh * 10.0_f64.powf(log_oi_ha_sh);
-                    l_oii += l_hb_sh * 10.0_f64.powf(log_oii_hb_sh);
-                }
-
-                // Deposit onto 2D grid with normalized 2D Gaussian SPH kernel
-                let fx = (px + half_extent_kpc) / pixel_scale_kpc - 0.5;
-                let fy = (py + half_extent_kpc) / pixel_scale_kpc - 0.5;
-                let sigma_pix = (hsml / pixel_scale_kpc).clamp(0.65, 3.8);
-                let rad = (sigma_pix * 2.2).ceil() as isize;
-                let ix0 = (fx.floor() as isize - rad).max(0) as usize;
-                let ix1 = (fx.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
-                let iy0 = (fy.floor() as isize - rad).max(0) as usize;
-                let iy1 = (fy.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
-                if ix0 > ix1 || iy0 > iy1 {
-                    return acc;
-                }
-
-                let inv_2s2 = 0.5 / (sigma_pix * sigma_pix);
-                let mut w_sum = 0.0;
-                for iy in iy0..=iy1 {
-                    let dy_p = iy as f64 - fy;
-                    for ix in ix0..=ix1 {
-                        let dx_p = ix as f64 - fx;
-                        w_sum += (-(dx_p * dx_p + dy_p * dy_p) * inv_2s2).exp();
+                    if px.abs() > half_extent_kpc * 1.12 || py.abs() > half_extent_kpc * 1.12 {
+                        continue;
                     }
-                }
-                if w_sum <= 1e-18 {
-                    return acc;
-                }
 
-                // Underlying stellar optical continuum proxy at 6563 A [erg s^-1 A^-1]
-                // Scales with baryonic density so EW(Hα) naturally separates SF/AGN from retired outer/bulge regions
-                let cont_cell = 2.6e33 * (mass / 1.0e5) + 0.008 * l_ha;
+                    let nh = (snap.nh_cm3[i] as f64).max(1e-7);
+                    let temp = (snap.temp_k[i] as f64).max(10.0);
+                    let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(0.02, 5.0);
+                    let mass = (snap.mass_msun[i] as f64).max(0.0);
+                    let hsml = (snap.hsml_kpc[i] as f64).clamp(pixel_scale_kpc * 0.6, half_extent_kpc * 0.14);
 
-                for iy in iy0..=iy1 {
-                    let dy_p = iy as f64 - fy;
-                    let row = iy * size;
-                    for ix in ix0..=ix1 {
+                    // Local gas-phase oxygen abundance 12 + log(O/H)
+                    let oh_cell = (SOLAR_OH + z_zsun.log10()).clamp(7.3, 9.25);
+
+                    // Cell star-formation rate [Msun/yr]
+                    let sfr_cell = if has_sfr {
+                        (snap.sfr_msun_yr[i] as f64).max(0.0)
+                    } else if nh > 0.08 && temp < 3.5e4 {
+                        // Kennicutt-Schmidt dynamical time proxy for snapshots lacking PartType0/SFR
+                        let t_ff_yr = 5.15e7 / nh.sqrt();
+                        0.02 * mass / t_ff_yr
+                    } else {
+                        0.0
+                    };
+
+                    // Local dust mass [Msun] (dust-to-metals ratio ~0.40 when DustMass column absent)
+                    let dust_cell = if has_dust {
+                        (snap.dust_msun[i] as f64).max(0.0)
+                    } else if temp < 8.0e4 {
+                        // DTM = 0.4 * Z_solar_mass_frac (0.0134) * (Z / Zsun) * M_gas
+                        0.40 * 0.0134 * z_zsun * mass * (1.0 / (1.0 + (temp / 3.0e4).powi(2)))
+                    } else {
+                        0.0
+                    };
+
+                    // Distance from SMBH for AGN Narrow-Line Region photoionization
+                    let r_bh_x = dx - bh_pos[0];
+                    let r_bh_y = dy - bh_pos[1];
+                    let r_bh_z = dz - bh_pos[2];
+                    let r_bh_kpc = (r_bh_x * r_bh_x + r_bh_y * r_bh_y + r_bh_z * r_bh_z).sqrt().max(0.08);
+                    let r_bh_cm = r_bh_kpc * KPC_CM;
+
+                    // Ionizing photon rate Q_H ~ 0.12 * L_bol / (2.18e-11 erg)
+                    // Biconical + isotropic NLR illumination with r^-2 dilution + radial dust extinction
+                    let agn_atten = (-r_bh_kpc / 3.2).exp();
+                    let u_agn = if l_agn_bol > 1.0e40 && r_bh_kpc < 7.5 && temp < 1.2e5 {
+                        let q_h = 0.12 * l_agn_bol / 2.18e-11;
+                        let n_eff = nh.clamp(1.0, 500.0);
+                        (q_h * agn_atten / (4.0 * PI * r_bh_cm * r_bh_cm * n_eff * C_CGS)).clamp(1e-6, 0.25)
+                    } else {
+                        0.0
+                    };
+
+                    // 1) H II region (Star-Forming) nebular line luminosity [erg/s]
+                    // CLOUDY / Levesque+10 / Kewley+13 empirical metallicity + ionization parameter grid
+                    let mut l_ha = 0.0;
+                    let mut l_hb = 0.0;
+                    let mut l_oiii = 0.0;
+                    let mut l_nii = 0.0;
+                    let mut l_sii = 0.0;
+                    let mut l_oii = 0.0;
+                    let mut l_oi = 0.0;
+
+                    if sfr_cell > 0.0 {
+                        let l_ha_sf = sfr_cell * L_HA_PER_SFR_CGS;
+                        let l_hb_sf = l_ha_sf / CASE_B_HA_HB_RATIO;
+                        // Ionization parameter log U for H II regions anti-correlates mildly with Z,
+                        // with physical cloud-to-cloud H II region scatter driven by density & temperature
+                        let scatter_u = ((temp - 9_500.0) / 14_000.0).clamp(-0.35, 0.35);
+                        let log_u_sf = (-2.95 - 0.35 * z_zsun.log10()
+                            + 0.18 * (nh.clamp(0.1, 100.0)).log10()
+                            + scatter_u)
+                            .clamp(-3.7, -2.0);
+                        // Calibrated CLOUDY strong-line ratios on the Kauffmann+03 SF locus
+                        // Ensuring N2 & O3N2 track true 12 + log(O/H) closely!
+                        let log_nii_ha_sf = ((oh_cell - 8.90) / 0.57 + 0.08 * scatter_u).clamp(-1.85, -0.22);
+                        // Anti-correlated O3/Hb vs Z (strong cooling at high Z suppresses [O III] 5007)
+                        let log_oiii_hb_sf = (0.32 - 1.45 * (oh_cell - 8.40) + 0.65 * (log_u_sf + 3.0))
+                            .clamp(-1.15, 0.85);
+                        let log_sii_ha_sf = (log_nii_ha_sf - 0.14 - 0.12 * (log_u_sf + 3.0)).clamp(-1.45, -0.35);
+                        let log_oi_ha_sf = (log_nii_ha_sf - 1.18 - 0.18 * (log_u_sf + 3.0)).clamp(-2.40, -1.25);
+                        let log_oii_hb_sf =
+                            (0.32 + 0.40 * (oh_cell - 8.4) - 0.75 * (oh_cell - 8.4).powi(2) - 0.25 * (log_u_sf + 3.0))
+                                .clamp(-0.6, 0.75);
+
+                        l_ha += l_ha_sf;
+                        l_hb += l_hb_sf;
+                        l_nii += l_ha_sf * 10.0_f64.powf(log_nii_ha_sf);
+                        l_oiii += l_hb_sf * 10.0_f64.powf(log_oiii_hb_sf);
+                        l_sii += l_ha_sf * 10.0_f64.powf(log_sii_ha_sf);
+                        l_oi += l_ha_sf * 10.0_f64.powf(log_oi_ha_sf);
+                        l_oii += l_hb_sf * 10.0_f64.powf(log_oii_hb_sf);
+                    }
+
+                    // 2) AGN Narrow-Line Region (NLR) photoionization contribution
+                    if u_agn > 2.0e-5 && mass > 0.0 && nh > 0.015 {
+                        let log_u = u_agn.log10().clamp(-4.2, -1.3);
+                        // Recombination-limited NLR Hα luminosity proportional to ionizing flux intercepted
+                        let l_ha_agn = 1.6e36
+                            * (l_agn_bol / 1.0e44)
+                            * (nh / (1.0 + nh))
+                            * (mass / 1.0e5)
+                            * agn_atten
+                            / (r_bh_kpc * r_bh_kpc + 0.18);
+                        let l_hb_agn = l_ha_agn / CASE_B_HA_HB_RATIO;
+                        // High log U -> Seyfert (high [O III]/Hβ ~ 0.7..1.15)
+                        // Lower log U -> LINER (moderate [O III]/Hβ ~ 0.0..0.35, elevated [N II], [S II], [O I])
+                        let log_oiii_hb_agn = (0.88 + 0.42 * (log_u + 2.4)).clamp(-0.05, 1.18);
+                        let log_nii_ha_agn = (0.04 + 0.28 * z_zsun.log10() - 0.08 * (log_u + 2.5)).clamp(-0.22, 0.36);
+                        let log_sii_ha_agn = (-0.08 - 0.22 * (log_u + 2.6)).clamp(-0.35, 0.26);
+                        let log_oi_ha_agn = (-0.76 - 0.28 * (log_u + 2.6)).clamp(-1.15, -0.25);
+                        let log_oii_hb_agn = (0.35 - 0.25 * (log_u + 2.5)).clamp(-0.1, 0.85);
+
+                        l_ha += l_ha_agn;
+                        l_hb += l_hb_agn;
+                        l_nii += l_ha_agn * 10.0_f64.powf(log_nii_ha_agn);
+                        l_oiii += l_hb_agn * 10.0_f64.powf(log_oiii_hb_agn);
+                        l_sii += l_ha_agn * 10.0_f64.powf(log_sii_ha_agn);
+                        l_oi += l_ha_agn * 10.0_f64.powf(log_oi_ha_agn);
+                        l_oii += l_hb_agn * 10.0_f64.powf(log_oii_hb_agn);
+                    }
+
+                    // 3) Fast Radiative Shocks / DIG / LIER component (Allen et al. 2008 MAPPINGS III)
+                    let v2 = (snap.vx_kms[i] as f64).powi(2)
+                        + (snap.vy_kms[i] as f64).powi(2)
+                        + (snap.vz_kms[i] as f64).powi(2);
+                    let v_mag = v2.sqrt();
+                    if (1.5e4..=4.0e5).contains(&temp) && nh > 0.005 && v_mag > 160.0 {
+                        let shock_factor = ((v_mag - 160.0) / 220.0).clamp(0.0, 2.2);
+                        let l_ha_sh = 1.6e36 * shock_factor * (mass / 1.0e5) * nh.sqrt();
+                        let l_hb_sh = l_ha_sh / CASE_B_HA_HB_RATIO;
+                        // Shock/LINER line ratios (MAPPINGS III v_s ~ 200-400 km/s)
+                        let log_oiii_hb_sh = (0.02 + 0.20 * shock_factor.min(1.4)).clamp(-0.15, 0.38);
+                        let log_nii_ha_sh = (0.14 + 0.18 * z_zsun.log10()).clamp(-0.08, 0.38);
+                        let log_sii_ha_sh = 0.08;
+                        let log_oi_ha_sh = -0.54;
+                        let log_oii_hb_sh = 0.55;
+
+                        l_ha += l_ha_sh;
+                        l_hb += l_hb_sh;
+                        l_nii += l_ha_sh * 10.0_f64.powf(log_nii_ha_sh);
+                        l_oiii += l_hb_sh * 10.0_f64.powf(log_oiii_hb_sh);
+                        l_sii += l_ha_sh * 10.0_f64.powf(log_sii_ha_sh);
+                        l_oi += l_ha_sh * 10.0_f64.powf(log_oi_ha_sh);
+                        l_oii += l_hb_sh * 10.0_f64.powf(log_oii_hb_sh);
+                    }
+
+                    // Deposit onto 2D grid with normalized separable 2D Gaussian SPH kernel
+                    let fx = (px + half_extent_kpc) / pixel_scale_kpc - 0.5;
+                    let fy = (py + half_extent_kpc) / pixel_scale_kpc - 0.5;
+                    let sigma_pix = (hsml / pixel_scale_kpc).clamp(0.65, 3.8);
+                    let rad = (sigma_pix * 2.2).ceil() as isize;
+                    let ix0 = (fx.floor() as isize - rad).max(0) as usize;
+                    let ix1 = (fx.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
+                    let iy0 = (fy.floor() as isize - rad).max(0) as usize;
+                    let iy1 = (fy.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
+                    if ix0 > ix1 || iy0 > iy1 {
+                        continue;
+                    }
+
+                    let nx = ix1 - ix0 + 1;
+                    let ny = iy1 - iy0 + 1;
+                    let inv_2s2 = 0.5 / (sigma_pix * sigma_pix);
+                    let mut wx_sum = 0.0;
+                    for (kx, ix) in (ix0..=ix1).enumerate() {
                         let dx_p = ix as f64 - fx;
-                        let w = (-(dx_p * dx_p + dy_p * dy_p) * inv_2s2).exp() / w_sum;
-                        let idx = row + ix;
-                        acc.ha_int[idx] += w * l_ha;
-                        acc.hb_int[idx] += w * l_hb;
-                        acc.oiii_int[idx] += w * l_oiii;
-                        acc.nii_int[idx] += w * l_nii;
-                        acc.sii_int[idx] += w * l_sii;
-                        acc.oii_int[idx] += w * l_oii;
-                        acc.oi_int[idx] += w * l_oi;
-                        acc.dust_msun[idx] += w * dust_cell;
-                        acc.gas_mass_msun[idx] += w * mass;
-                        if l_ha > 0.0 {
-                            acc.oh_weighted[idx] += w * l_ha * oh_cell;
-                            acc.oh_weight[idx] += w * l_ha;
+                        let val = (-dx_p * dx_p * inv_2s2).exp();
+                        wx[kx] = val;
+                        wx_sum += val;
+                    }
+                    let mut wy_sum = 0.0;
+                    for (ky, iy) in (iy0..=iy1).enumerate() {
+                        let dy_p = iy as f64 - fy;
+                        let val = (-dy_p * dy_p * inv_2s2).exp();
+                        wy[ky] = val;
+                        wy_sum += val;
+                    }
+                    let w_sum = wx_sum * wy_sum;
+                    if w_sum <= 1e-18 {
+                        continue;
+                    }
+                    let inv_w_sum = 1.0 / w_sum;
+
+                    // Underlying stellar optical continuum proxy at 6563 A [erg s^-1 A^-1]
+                    // Scales with baryonic density so EW(Hα) naturally separates SF/AGN from retired outer/bulge regions
+                    let cont_cell = 2.6e33 * (mass / 1.0e5) + 0.008 * l_ha;
+
+                    if l_ha > 0.0 {
+                        let oh_l_ha = l_ha * oh_cell;
+                        for (ky, &wy_val) in wy.iter().enumerate().take(ny) {
+                            let wy_norm = wy_val * inv_w_sum;
+                            let row = (iy0 + ky) * size;
+                            for (kx, &wx_val) in wx.iter().enumerate().take(nx) {
+                                let w = wy_norm * wx_val;
+                                let idx = row + ix0 + kx;
+                                acc.ha_int[idx] += w * l_ha;
+                                acc.hb_int[idx] += w * l_hb;
+                                acc.oiii_int[idx] += w * l_oiii;
+                                acc.nii_int[idx] += w * l_nii;
+                                acc.sii_int[idx] += w * l_sii;
+                                acc.oii_int[idx] += w * l_oii;
+                                acc.oi_int[idx] += w * l_oi;
+                                acc.dust_msun[idx] += w * dust_cell;
+                                acc.gas_mass_msun[idx] += w * mass;
+                                acc.oh_weighted[idx] += w * oh_l_ha;
+                                acc.oh_weight[idx] += w * l_ha;
+                                acc.cont_6563[idx] += w * cont_cell;
+                            }
                         }
-                        acc.cont_6563[idx] += w * cont_cell;
+                    } else {
+                        for (ky, &wy_val) in wy.iter().enumerate().take(ny) {
+                            let wy_norm = wy_val * inv_w_sum;
+                            let row = (iy0 + ky) * size;
+                            for (kx, &wx_val) in wx.iter().enumerate().take(nx) {
+                                let w = wy_norm * wx_val;
+                                let idx = row + ix0 + kx;
+                                acc.dust_msun[idx] += w * dust_cell;
+                                acc.gas_mass_msun[idx] += w * mass;
+                                acc.cont_6563[idx] += w * cont_cell;
+                            }
+                        }
                     }
                 }
                 acc
-            },
-        )
-        .reduce(|| SpaxelAccum::new(n_pix), SpaxelAccum::merge);
+            })
+            .reduce_with(SpaxelAccum::merge)
+            .unwrap_or_else(|| SpaxelAccum::new(n_pix))
+    };
 
     // Add PartType4 stellar continuum contribution to cont_6563 if stars exist (for accurate WHAN EW(Hα))
     let mut cont_6563 = accum.cont_6563;
@@ -2710,5 +2745,85 @@ mod tests {
                 f.ab_mag
             );
         }
+    }
+
+    #[test]
+    fn test_compute_nebular_bpt_separable_gaussian_and_chunked_parity() {
+        // 1. Direct mathematical parity of separable 1D Gaussian weights vs 2D exp(-(dx^2+dy^2)*inv_2s2)
+        for &(sigma_pix, fx, fy) in &[
+            (0.65_f64, 12.3_f64, 19.7_f64),
+            (2.15, 31.4, 28.9),
+            (3.8, 16.0, 16.0),
+        ] {
+            let size = 64usize;
+            let rad = (sigma_pix * 2.2).ceil() as isize;
+            let ix0 = (fx.floor() as isize - rad).max(0) as usize;
+            let ix1 = (fx.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
+            let iy0 = (fy.floor() as isize - rad).max(0) as usize;
+            let iy1 = (fy.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
+            let inv_2s2 = 0.5 / (sigma_pix * sigma_pix);
+
+            let mut ref_sum = 0.0;
+            for iy in iy0..=iy1 {
+                let dy = iy as f64 - fy;
+                for ix in ix0..=ix1 {
+                    let dx = ix as f64 - fx;
+                    ref_sum += (-(dx * dx + dy * dy) * inv_2s2).exp();
+                }
+            }
+
+            let mut wx = [0.0_f64; 24];
+            let mut wy = [0.0_f64; 24];
+            let mut wx_sum = 0.0;
+            for (kx, ix) in (ix0..=ix1).enumerate() {
+                let dx = ix as f64 - fx;
+                let v = (-dx * dx * inv_2s2).exp();
+                wx[kx] = v;
+                wx_sum += v;
+            }
+            let mut wy_sum = 0.0;
+            for (ky, iy) in (iy0..=iy1).enumerate() {
+                let dy = iy as f64 - fy;
+                let v = (-dy * dy * inv_2s2).exp();
+                wy[ky] = v;
+                wy_sum += v;
+            }
+            let sep_sum = wx_sum * wy_sum;
+            assert!(
+                ((sep_sum - ref_sum) / ref_sum).abs() <= 1e-12,
+                "w_sum mismatch: sep={sep_sum} ref={ref_sum}"
+            );
+            for (ky, iy) in (iy0..=iy1).enumerate() {
+                let dy = iy as f64 - fy;
+                for (kx, ix) in (ix0..=ix1).enumerate() {
+                    let dx = ix as f64 - fx;
+                    let w_ref = (-(dx * dx + dy * dy) * inv_2s2).exp() / ref_sum;
+                    let w_sep = (wy[ky] * wx[kx]) / sep_sum;
+                    let rel = (w_sep - w_ref).abs() / w_ref.abs().max(1e-30);
+                    assert!(rel <= 1e-12, "kernel weight mismatch: sep={w_sep} ref={w_ref}");
+                }
+            }
+        }
+
+        // 2. Full compute_nebular_bpt determinism and non-zero/zero l_ha handling
+        let snap = GasSnapshot::generate_synthetic_cgm(1_500, 4242);
+        let req = NebularSedRequest {
+            size: 48,
+            ..Default::default()
+        };
+        let bpt_a = compute_nebular_bpt(&snap, &req);
+        let bpt_b = compute_nebular_bpt(&snap, &req);
+        assert_eq!(bpt_a.size, 48);
+        assert_eq!(bpt_a.map_ha.len(), 48 * 48);
+        for (a, b) in bpt_a.map_ha.iter().zip(bpt_b.map_ha.iter()) {
+            let rel = ((*a as f64) - (*b as f64)).abs() / (*a as f64).abs().max(1e-30);
+            assert!(rel <= 1e-6, "non-deterministic Halpha map: {a} vs {b}");
+        }
+        assert!(
+            ((bpt_a.total_l_ha_obs_erg_s - bpt_b.total_l_ha_obs_erg_s)
+                / bpt_a.total_l_ha_obs_erg_s.abs().max(1e-30))
+            .abs()
+                <= 1e-12
+        );
     }
 }

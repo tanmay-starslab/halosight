@@ -6,6 +6,7 @@ import { drawMathText, escapeMathHtml, formatMathHtml } from '../utils/mathForma
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type CompareFieldId = 'nH' | 'T' | 'Z' | 'OVI' | 'HI' | 'MgII' | 'CIV' | 'K' | 'Pth';
 export type CompareScaleModeId = 'virial' | 'physical';
 export type CompareViewId = 'face_on' | 'edge_on' | 'iso';
@@ -558,6 +559,7 @@ function renderFloatMapToOffscreen(
 }
 
 export class MultiSimCompareModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: MultiSimCompareModalOptions;
 
@@ -1100,6 +1102,7 @@ export class MultiSimCompareModal {
   }
 
   open(initialPresetId?: string): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialPresetId) {
       const p = MASS_MATCHED_PRESETS.find((x) => x.id === initialPresetId);
       if (p) {
@@ -1136,6 +1139,7 @@ export class MultiSimCompareModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1151,6 +1155,8 @@ export class MultiSimCompareModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.abortCtrl?.abort();
     if (this.blinkTimer !== null) window.clearInterval(this.blinkTimer);
     this.ro?.disconnect();

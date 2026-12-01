@@ -123,11 +123,11 @@ describe('UX & Workflow modals XSS, race cancellation, listener cleanup & WCAG f
       'go-crossmatch click handler must not invoke runCrossmatch() twice after setTab("crossmatch")',
     );
     const fetchCalls = src.match(/\bfetch\s*\(/g) ?? [];
-    const signalPasses = src.match(/signal:\s*ctrl\.signal/g) ?? [];
+    const signalPasses = src.match(/signal:\s*(?:ctrl|controller)\.signal/g) ?? [];
     assert.equal(
       signalPasses.length,
       fetchCalls.length,
-      `All ${fetchCalls.length} fetch() calls in ArchiveCollectorModal must pass signal: ctrl.signal`,
+      `All ${fetchCalls.length} fetch() calls in ArchiveCollectorModal must pass an AbortController signal`,
     );
 
     const origFetch = globalThis.fetch;
@@ -147,9 +147,10 @@ describe('UX & Workflow modals XSS, race cancellation, listener cleanup & WCAG f
     try {
       const modal = Object.create(ArchiveCollectorModal.prototype) as Record<string, unknown>;
       modal.openState = true;
-      modal.abortCtrls = new Map<string, AbortController>();
-      modal.reqSeqs = new Map<string, number>();
-      modal.busySeq = 0;
+      modal.opAborts = new Map<string, AbortController>();
+      modal.opGenerations = new Map<string, number>();
+      modal.busyOps = new Set<AbortController>();
+      modal.busyGeneration = 0;
       modal.busy = false;
       modal.errorMsg = null;
       modal.selectedProviderId = 'simbad';

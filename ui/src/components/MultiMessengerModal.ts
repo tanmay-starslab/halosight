@@ -3,6 +3,7 @@ import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
   evalStretchValue,
   Observatory2DInspector,
@@ -232,6 +233,7 @@ function formatSignedVel(val: number): string {
 }
 
 export class MultiMessengerModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: MultiMessengerModalOptions;
 
@@ -735,6 +737,7 @@ export class MultiMessengerModal {
   }
 
   open(initialSource?: DemoSourceId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialSource) {
       this.source = initialSource;
       const sel = this.el.querySelector<HTMLSelectElement>('[data-slot="mm-source"]');
@@ -752,6 +755,7 @@ export class MultiMessengerModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1480,6 +1484,8 @@ export class MultiMessengerModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     window.removeEventListener('keydown', this.onWindowKeyDown);
     this.detachCanvases.forEach((fn) => fn());
     this.detachCanvases = [];

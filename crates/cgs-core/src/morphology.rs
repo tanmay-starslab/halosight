@@ -4,6 +4,7 @@
 
 use crate::catalog::JoinedCatalogStore;
 use crate::snapshot::GasSnapshot;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Exact Williams et al. (2009) rest-frame $UVJ$ quiescent classification:
@@ -1110,121 +1111,221 @@ fn project_snapshot_gri_cutout(
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
     // Estimate 2D dust optical depth map tau_V(x, y) from gas dust_msun or metal mass
-    let mut tau_v_map = vec![0.0f64; size * size];
+    let n_pix = size * size;
     let has_dust = snap.has_dust();
     let px_area_pc2 = (px_scale * 1000.0).powi(2);
-    for idx in 0..snap.len() {
-        let p = [snap.x_kpc[idx] as f64, snap.y_kpc[idx] as f64, snap.z_kpc[idx] as f64];
-        let pu = dot(p, u_hat);
-        let pv = dot(p, v_hat);
-        if pu.abs() > half_fov || pv.abs() > half_fov {
-            continue;
-        }
-        let ix = (((pu + half_fov) / fov_kpc) * (size as f64)).floor() as isize;
-        let iy = (((pv + half_fov) / fov_kpc) * (size as f64)).floor() as isize;
-        if ix < 0 || iy < 0 || ix >= size as isize || iy >= size as isize {
-            continue;
-        }
-        let dust_m = if has_dust {
-            (snap.dust_msun[idx] as f64).max(0.0)
-        } else if snap.temp_k[idx] < 3.0e4 {
-            (snap.mass_msun[idx] as f64).max(0.0)
-                * (snap.metallicity_zsun[idx] as f64).clamp(0.01, 4.0)
-                * 0.006
-        } else {
-            0.0
-        };
-        if dust_m > 0.0 {
-            // MW R_V = 3.1 dust: kappa_{V,ext} ~ 2.8e4 cm^2/g, 1 Msun/pc^2 = 2.0885e-4 g/cm^2
-            // => tau_V = 5.85 * Sigma_dust [Msun / pc^2] (A_V ~ 6.35 * Sigma_dust)
-            tau_v_map[(iy as usize) * size + (ix as usize)] +=
-                TAU_V_PER_SIGMA_DUST_MSUN_PC2 * (dust_m / px_area_pc2);
-        }
-    }
-
-    let mut g_img = vec![0.0f32; size * size];
-    let mut r_img = vec![0.0f32; size * size];
-    let mut i_img = vec![0.0f32; size * size];
-
-    let mut tot_lg = 0.0f64;
-    let mut tot_lr = 0.0f64;
-    let mut tot_li = 0.0f64;
-    let mut tot_lr_unatt = 0.0f64;
-    let mut age_wsum = 0.0f64;
-    let mut age_wt = 0.0f64;
-    let has_kin = stars.has_kinematics();
-
-    for s in 0..stars.len() {
-        let p = [stars.x_kpc[s] as f64, stars.y_kpc[s] as f64, stars.z_kpc[s] as f64];
-        let pu = dot(p, u_hat);
-        let pv = dot(p, v_hat);
-        let plos = dot(p, los_hat);
-        if pu.abs() > half_fov || pv.abs() > half_fov {
-            continue;
-        }
-        let fx = ((pu + half_fov) / fov_kpc) * (size as f64 - 1.0);
-        let fy = ((pv + half_fov) / fov_kpc) * (size as f64 - 1.0);
-        let cx_i = fx.round().clamp(0.0, (size - 1) as f64) as usize;
-        let cy_i = fy.round().clamp(0.0, (size - 1) as f64) as usize;
-
-        // Foreground half-screen dust attenuation (stars behind midplane see more dust)
-        let depth_frac = if plos < 0.0 { 0.72 } else { 0.28 };
-        let tau_v = (tau_v_map[cy_i * size + cx_i] * depth_frac).clamp(0.0, 2.8);
-        let ext_g = (-1.21 * tau_v).exp();
-        let ext_r = (-0.87 * tau_v).exp();
-        let ext_i = (-0.67 * tau_v).exp();
-
-        let lg_raw = (stars.lum_g[s] as f64).max(0.0);
-        let lr_raw = (stars.lum_r[s] as f64).max(0.0);
-        let li_raw = (stars.lum_i[s] as f64).max(0.0);
-        if lr_raw <= 0.0 {
-            continue;
-        }
-        let lg = lg_raw * ext_g;
-        let lr = lr_raw * ext_r;
-        let li = li_raw * ext_i;
-
-        tot_lg += lg;
-        tot_lr += lr;
-        tot_li += li;
-        tot_lr_unatt += lr_raw;
-        if has_kin {
-            let age = (stars.age_gyr[s] as f64).clamp(0.01, 13.8);
-            age_wsum += age * lr;
-            age_wt += lr;
-        }
-
-        let sig_px = ((stars.hsml_kpc[s] as f64) / px_scale).clamp(0.75, 3.2);
-        let rad = (sig_px * 2.2).ceil() as isize;
-        let x0 = (cx_i as isize - rad).max(0) as usize;
-        let x1 = (cx_i as isize + rad).min((size - 1) as isize) as usize;
-        let y0 = (cy_i as isize - rad).max(0) as usize;
-        let y1 = (cy_i as isize + rad).min((size - 1) as isize) as usize;
-
-        let inv_2s2 = 0.5 / (sig_px * sig_px);
-        let mut wsum = 0.0;
-        for yy in y0..=y1 {
-            let dy = yy as f64 - fy;
-            for xx in x0..=x1 {
-                let dx = xx as f64 - fx;
-                wsum += (-(dx * dx + dy * dy) * inv_2s2).exp();
-            }
-        }
-        if wsum > 0.0 {
-            let inv_w = 1.0 / wsum;
-            for yy in y0..=y1 {
-                let dy = yy as f64 - fy;
-                for xx in x0..=x1 {
-                    let dx = xx as f64 - fx;
-                    let w = (-(dx * dx + dy * dy) * inv_2s2).exp() * inv_w;
-                    let pix = yy * size + xx;
-                    g_img[pix] += (lg * w) as f32;
-                    r_img[pix] += (lr * w) as f32;
-                    i_img[pix] += (li * w) as f32;
+    let num_threads = rayon::current_num_threads().max(1);
+    let n_gas = snap.len();
+    let tau_v_map = if n_gas == 0 {
+        vec![0.0f64; n_pix]
+    } else {
+        let gas_chunks = num_threads.min(n_gas.div_ceil(1024).max(1));
+        let gas_chunk_len = n_gas.div_ceil(gas_chunks);
+        (0..gas_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let start = c * gas_chunk_len;
+                let end = ((c + 1) * gas_chunk_len).min(n_gas);
+                let mut local_tau = vec![0.0f64; n_pix];
+                for idx in start..end {
+                    let p = [
+                        snap.x_kpc[idx] as f64,
+                        snap.y_kpc[idx] as f64,
+                        snap.z_kpc[idx] as f64,
+                    ];
+                    let pu = dot(p, u_hat);
+                    let pv = dot(p, v_hat);
+                    if pu.abs() > half_fov || pv.abs() > half_fov {
+                        continue;
+                    }
+                    let ix = (((pu + half_fov) / fov_kpc) * (size as f64)).floor() as isize;
+                    let iy = (((pv + half_fov) / fov_kpc) * (size as f64)).floor() as isize;
+                    if ix < 0 || iy < 0 || ix >= size as isize || iy >= size as isize {
+                        continue;
+                    }
+                    let dust_m = if has_dust {
+                        (snap.dust_msun[idx] as f64).max(0.0)
+                    } else if snap.temp_k[idx] < 3.0e4 {
+                        (snap.mass_msun[idx] as f64).max(0.0)
+                            * (snap.metallicity_zsun[idx] as f64).clamp(0.01, 4.0)
+                            * 0.006
+                    } else {
+                        0.0
+                    };
+                    if dust_m > 0.0 {
+                        // MW R_V = 3.1 dust: kappa_{V,ext} ~ 2.8e4 cm^2/g, 1 Msun/pc^2 = 2.0885e-4 g/cm^2
+                        // => tau_V = 5.85 * Sigma_dust [Msun / pc^2] (A_V ~ 6.35 * Sigma_dust)
+                        local_tau[(iy as usize) * size + (ix as usize)] +=
+                            TAU_V_PER_SIGMA_DUST_MSUN_PC2 * (dust_m / px_area_pc2);
+                    }
                 }
+                local_tau
+            })
+            .reduce_with(|mut a, b| {
+                for i in 0..n_pix {
+                    a[i] += b[i];
+                }
+                a
+            })
+            .unwrap_or_else(|| vec![0.0f64; n_pix])
+    };
+
+    struct StarSplatAcc {
+        g_img: Vec<f32>,
+        r_img: Vec<f32>,
+        i_img: Vec<f32>,
+        tot_lg: f64,
+        tot_lr: f64,
+        tot_li: f64,
+        tot_lr_unatt: f64,
+        age_wsum: f64,
+        age_wt: f64,
+    }
+    impl StarSplatAcc {
+        fn new(n_pix: usize) -> Self {
+            Self {
+                g_img: vec![0.0f32; n_pix],
+                r_img: vec![0.0f32; n_pix],
+                i_img: vec![0.0f32; n_pix],
+                tot_lg: 0.0,
+                tot_lr: 0.0,
+                tot_li: 0.0,
+                tot_lr_unatt: 0.0,
+                age_wsum: 0.0,
+                age_wt: 0.0,
             }
         }
+        fn merge(mut self, other: Self) -> Self {
+            for i in 0..self.g_img.len() {
+                self.g_img[i] += other.g_img[i];
+                self.r_img[i] += other.r_img[i];
+                self.i_img[i] += other.i_img[i];
+            }
+            self.tot_lg += other.tot_lg;
+            self.tot_lr += other.tot_lr;
+            self.tot_li += other.tot_li;
+            self.tot_lr_unatt += other.tot_lr_unatt;
+            self.age_wsum += other.age_wsum;
+            self.age_wt += other.age_wt;
+            self
+        }
     }
+
+    let has_kin = stars.has_kinematics();
+    let n_stars = stars.len();
+    let splat = if n_stars == 0 {
+        StarSplatAcc::new(n_pix)
+    } else {
+        let star_chunks = num_threads.min(n_stars.div_ceil(512).max(1));
+        let star_chunk_len = n_stars.div_ceil(star_chunks);
+        (0..star_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let start = c * star_chunk_len;
+                let end = ((c + 1) * star_chunk_len).min(n_stars);
+                let mut acc = StarSplatAcc::new(n_pix);
+                let mut wx = [0.0f64; 17];
+                let mut wy = [0.0f64; 17];
+
+                for s in start..end {
+                    let p = [
+                        stars.x_kpc[s] as f64,
+                        stars.y_kpc[s] as f64,
+                        stars.z_kpc[s] as f64,
+                    ];
+                    let pu = dot(p, u_hat);
+                    let pv = dot(p, v_hat);
+                    let plos = dot(p, los_hat);
+                    if pu.abs() > half_fov || pv.abs() > half_fov {
+                        continue;
+                    }
+                    let fx = ((pu + half_fov) / fov_kpc) * (size as f64 - 1.0);
+                    let fy = ((pv + half_fov) / fov_kpc) * (size as f64 - 1.0);
+                    let cx_i = fx.round().clamp(0.0, (size - 1) as f64) as usize;
+                    let cy_i = fy.round().clamp(0.0, (size - 1) as f64) as usize;
+
+                    // Foreground half-screen dust attenuation (stars behind midplane see more dust)
+                    let depth_frac = if plos < 0.0 { 0.72 } else { 0.28 };
+                    let tau_v = (tau_v_map[cy_i * size + cx_i] * depth_frac).clamp(0.0, 2.8);
+                    let ext_g = (-1.21 * tau_v).exp();
+                    let ext_r = (-0.87 * tau_v).exp();
+                    let ext_i = (-0.67 * tau_v).exp();
+
+                    let lg_raw = (stars.lum_g[s] as f64).max(0.0);
+                    let lr_raw = (stars.lum_r[s] as f64).max(0.0);
+                    let li_raw = (stars.lum_i[s] as f64).max(0.0);
+                    if lr_raw <= 0.0 {
+                        continue;
+                    }
+                    let lg = lg_raw * ext_g;
+                    let lr = lr_raw * ext_r;
+                    let li = li_raw * ext_i;
+
+                    acc.tot_lg += lg;
+                    acc.tot_lr += lr;
+                    acc.tot_li += li;
+                    acc.tot_lr_unatt += lr_raw;
+                    if has_kin {
+                        let age = (stars.age_gyr[s] as f64).clamp(0.01, 13.8);
+                        acc.age_wsum += age * lr;
+                        acc.age_wt += lr;
+                    }
+
+                    let sig_px = ((stars.hsml_kpc[s] as f64) / px_scale).clamp(0.75, 3.2);
+                    let rad = (sig_px * 2.2).ceil() as isize;
+                    let x0 = (cx_i as isize - rad).max(0) as usize;
+                    let x1 = (cx_i as isize + rad).min((size - 1) as isize) as usize;
+                    let y0 = (cy_i as isize - rad).max(0) as usize;
+                    let y1 = (cy_i as isize + rad).min((size - 1) as isize) as usize;
+                    let nx = x1 - x0 + 1;
+                    let ny = y1 - y0 + 1;
+
+                    let inv_2s2 = 0.5 / (sig_px * sig_px);
+                    let mut wx_sum = 0.0;
+                    for (kx, xx) in (x0..=x1).enumerate() {
+                        let dx = xx as f64 - fx;
+                        let v = (-dx * dx * inv_2s2).exp();
+                        wx[kx] = v;
+                        wx_sum += v;
+                    }
+                    let mut wy_sum = 0.0;
+                    for (ky, yy) in (y0..=y1).enumerate() {
+                        let dy = yy as f64 - fy;
+                        let v = (-dy * dy * inv_2s2).exp();
+                        wy[ky] = v;
+                        wy_sum += v;
+                    }
+                    let wsum = wx_sum * wy_sum;
+                    if wsum > 0.0 {
+                        let inv_w = 1.0 / wsum;
+                        for (ky, &wy_val) in wy.iter().enumerate().take(ny) {
+                            let wy_norm = wy_val * inv_w;
+                            let row = (y0 + ky) * size;
+                            for (kx, &wx_val) in wx.iter().enumerate().take(nx) {
+                                let w = wy_norm * wx_val;
+                                let pix = row + x0 + kx;
+                                acc.g_img[pix] += (lg * w) as f32;
+                                acc.r_img[pix] += (lr * w) as f32;
+                                acc.i_img[pix] += (li * w) as f32;
+                            }
+                        }
+                    }
+                }
+                acc
+            })
+            .reduce_with(StarSplatAcc::merge)
+            .unwrap_or_else(|| StarSplatAcc::new(n_pix))
+    };
+
+    let g_img = splat.g_img;
+    let r_img = splat.r_img;
+    let i_img = splat.i_img;
+    let tot_lg = splat.tot_lg;
+    let tot_lr = splat.tot_lr;
+    let tot_li = splat.tot_li;
+    let tot_lr_unatt = splat.tot_lr_unatt;
+    let age_wsum = splat.age_wsum;
+    let age_wt = splat.age_wt;
 
     let g_minus_r = if tot_lg > 0.0 && tot_lr > 0.0 {
         (-2.5 * (tot_lg / tot_lr).log10()).clamp(0.12, 1.15)
@@ -1814,6 +1915,80 @@ mod tests {
                 sum_i / unatt,
                 (-0.67 * expected_tau_v_eff).exp()
             );
+        }
+    }
+
+    #[test]
+    fn test_project_snapshot_gri_cutout_separable_and_parallel_parity() {
+        let snap = GasSnapshot::generate_synthetic_cgm(2_400, 31415);
+        let size = 48usize;
+        let (g_opt, r_opt, i_opt, fov_opt, phot_opt, _) =
+            project_snapshot_gri_cutout(&snap, OpticalView::FaceOn, size);
+        let (g_opt2, r_opt2, i_opt2, _, phot_opt2, _) =
+            project_snapshot_gri_cutout(&snap, OpticalView::FaceOn, size);
+
+        // Determinism check
+        assert_eq!(g_opt.len(), size * size);
+        assert_eq!(g_opt, g_opt2);
+        assert_eq!(r_opt, r_opt2);
+        assert_eq!(i_opt, i_opt2);
+        assert!((phot_opt.g_minus_r - phot_opt2.g_minus_r).abs() <= 1e-12);
+        assert!((phot_opt.u_minus_v - phot_opt2.u_minus_v).abs() <= 1e-12);
+        assert!((phot_opt.av_dust_mag - phot_opt2.av_dust_mag).abs() <= 1e-12);
+
+        // Separable 1D vs direct 2D Gaussian kernel parity across full sigma_px range [0.75, 3.2]
+        let px_scale = fov_opt / size as f64;
+        assert!(px_scale > 0.0);
+        for &(sig_px, fx, fy) in &[
+            (0.75_f64, 10.2_f64, 14.8_f64),
+            (1.9, 23.4, 24.6),
+            (3.2, 30.1, 18.9),
+        ] {
+            let cx_i = fx.round().clamp(0.0, (size - 1) as f64) as usize;
+            let cy_i = fy.round().clamp(0.0, (size - 1) as f64) as usize;
+            let rad = (sig_px * 2.2).ceil() as isize;
+            let x0 = (cx_i as isize - rad).max(0) as usize;
+            let x1 = (cx_i as isize + rad).min((size - 1) as isize) as usize;
+            let y0 = (cy_i as isize - rad).max(0) as usize;
+            let y1 = (cy_i as isize + rad).min((size - 1) as isize) as usize;
+            let inv_2s2 = 0.5 / (sig_px * sig_px);
+
+            let mut ref_wsum = 0.0;
+            for yy in y0..=y1 {
+                let dy = yy as f64 - fy;
+                for xx in x0..=x1 {
+                    let dx = xx as f64 - fx;
+                    ref_wsum += (-(dx * dx + dy * dy) * inv_2s2).exp();
+                }
+            }
+            let mut wx = [0.0f64; 17];
+            let mut wy = [0.0f64; 17];
+            let mut wx_sum = 0.0;
+            for (kx, xx) in (x0..=x1).enumerate() {
+                let dx = xx as f64 - fx;
+                let v = (-dx * dx * inv_2s2).exp();
+                wx[kx] = v;
+                wx_sum += v;
+            }
+            let mut wy_sum = 0.0;
+            for (ky, yy) in (y0..=y1).enumerate() {
+                let dy = yy as f64 - fy;
+                let v = (-dy * dy * inv_2s2).exp();
+                wy[ky] = v;
+                wy_sum += v;
+            }
+            let sep_wsum = wx_sum * wy_sum;
+            assert!(((sep_wsum - ref_wsum) / ref_wsum).abs() <= 1e-12);
+            for (ky, yy) in (y0..=y1).enumerate() {
+                let dy = yy as f64 - fy;
+                for (kx, xx) in (x0..=x1).enumerate() {
+                    let dx = xx as f64 - fx;
+                    let w_ref = (-(dx * dx + dy * dy) * inv_2s2).exp() / ref_wsum;
+                    let w_sep = (wy[ky] * wx[kx]) / sep_wsum;
+                    let rel = (w_sep - w_ref).abs() / w_ref.abs().max(1e-30);
+                    assert!(rel <= 1e-12, "star splat kernel mismatch: rel={rel:.3e}");
+                }
+            }
         }
     }
 }

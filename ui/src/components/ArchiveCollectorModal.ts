@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -711,10 +712,12 @@ export class ArchiveCollectorModal {
   private obsPreferOffline = false;
   private obsFetchedSpectrum: ObsArchiveSpectrumPayload | null = null;
   private busy = false;
+  private busyGeneration = 0;
+  private busyOps = new Set<AbortController>();
   private errorMsg: string | null = null;
-  private readonly abortCtrls = new Map<string, AbortController>();
-  private readonly reqSeqs = new Map<string, number>();
-  private busySeq = 0;
+  private opAborts = new Map<string, AbortController>();
+  private opGenerations = new Map<string, number>();
+  private focusTrap!: ModalFocusTrap;
 
   private bodyEl!: HTMLElement;
   private statusEl!: HTMLElement;
@@ -730,6 +733,8 @@ export class ArchiveCollectorModal {
     this.el.setAttribute('aria-hidden', 'true');
 
     this.renderShell();
+    const card = this.el.querySelector<HTMLElement>('.arch-card');
+    this.focusTrap = new ModalFocusTrap(card ?? this.el);
   }
 
   private renderShell(): void {
@@ -855,6 +860,7 @@ export class ArchiveCollectorModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    this.focusTrap.activate({ focusFirst: false });
     uisfx.play('popover-open');
     this.syncTabs();
     this.renderBody();
@@ -867,40 +873,92 @@ export class ArchiveCollectorModal {
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
     this.openState = false;
-    this.abortAllRequests();
+    this.abortAllOps();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this.focusTrap.deactivate({ restoreFocus: !opts.silent });
     if (!opts.silent) {
       uisfx.play('popover-close');
     }
     this.opts.onClose?.();
   }
 
-  dispose(): void {
-    this.openState = false;
-    this.abortAllRequests();
+  destroy(): void {
+    this.abortAllOps();
+    this.focusTrap.destroy();
+    this.el.remove();
   }
 
-  private beginFetch(channel: string): { ctrl: AbortController; seq: number } {
-    this.abortCtrls.get(channel)?.abort();
-    const ctrl = new AbortController();
-    this.abortCtrls.set(channel, ctrl);
-    const seq = (this.reqSeqs.get(channel) ?? 0) + 1;
-    this.reqSeqs.set(channel, seq);
-    return { ctrl, seq };
-  }
-
-  private isFetchCurrent(channel: string, ctrl: AbortController, seq: number): boolean {
-    return this.openState && !ctrl.signal.aborted && this.reqSeqs.get(channel) === seq;
-  }
-
-  private abortAllRequests(): void {
-    for (const [channel, ctrl] of this.abortCtrls) {
-      ctrl.abort();
-      this.reqSeqs.set(channel, (this.reqSeqs.get(channel) ?? 0) + 1);
+  private beginOp(
+    key: 'obsCatalog' | 'obsSpectrum' | 'providers' | 'coneSearch' | 'adql' | 'crossmatch' | 'ingest',
+    opts?: { setsBusy?: boolean; supersede?: Array<'coneSearch' | 'adql'> },
+  ): { controller: AbortController; gen: number; busyGen: number } {
+    const prevKeyCtrl = this.opAborts.get(key);
+    if (prevKeyCtrl) {
+      prevKeyCtrl.abort();
+      this.busyOps.delete(prevKeyCtrl);
     }
-    this.abortCtrls.clear();
-    this.busySeq += 1;
+    if (opts?.supersede) {
+      for (const other of opts.supersede) {
+        const prevOtherCtrl = this.opAborts.get(other);
+        if (prevOtherCtrl) {
+          prevOtherCtrl.abort();
+          this.busyOps.delete(prevOtherCtrl);
+        }
+        this.opAborts.delete(other);
+        this.opGenerations.set(other, (this.opGenerations.get(other) ?? 0) + 1);
+      }
+    }
+    const controller = new AbortController();
+    this.opAborts.set(key, controller);
+    const gen = (this.opGenerations.get(key) ?? 0) + 1;
+    this.opGenerations.set(key, gen);
+    let busyGen = this.busyGeneration;
+    if (opts?.setsBusy) {
+      busyGen = ++this.busyGeneration;
+      this.busyOps.add(controller);
+      this.busy = true;
+    }
+    return { controller, gen, busyGen };
+  }
+
+  private isOpCurrent(key: string, gen: number, controller: AbortController): boolean {
+    return this.opGenerations.get(key) === gen && !controller.signal.aborted;
+  }
+
+  private finishOp(
+    key: string,
+    controller: AbortController,
+    gen?: number,
+    busyGen?: number,
+  ): boolean {
+    if (this.opAborts.get(key) === controller) {
+      this.opAborts.delete(key);
+    }
+    const wasBusyOp = this.busyOps.delete(controller);
+    if (wasBusyOp || (busyGen !== undefined && busyGen === this.busyGeneration)) {
+      this.busy = this.busyOps.size > 0;
+    }
+    if (gen !== undefined) {
+      return this.isOpCurrent(key, gen, controller);
+    }
+    return busyGen !== undefined && busyGen === this.busyGeneration;
+  }
+
+  private isAbortErr(err: unknown, controller: AbortController): boolean {
+    return controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+  }
+
+  private abortAllOps(): void {
+    for (const ctrl of this.opAborts.values()) {
+      ctrl.abort();
+    }
+    this.opAborts.clear();
+    this.busyOps.clear();
+    for (const key of Array.from(this.opGenerations.keys())) {
+      this.opGenerations.set(key, (this.opGenerations.get(key) ?? 0) + 1);
+    }
+    this.busyGeneration += 1;
     this.busy = false;
   }
 
@@ -947,30 +1005,30 @@ export class ArchiveCollectorModal {
   }
 
   private async refreshObsCatalog(): Promise<void> {
-    const { ctrl, seq } = this.beginFetch('obs-catalog');
+    const { controller, gen } = this.beginOp('obsCatalog');
     try {
       const resp = await fetch(`${API_BASE}/api/obs-archive/catalog`, {
         cache: 'no-store',
-        signal: ctrl.signal,
+        signal: controller.signal,
       });
-      if (!this.isFetchCurrent('obs-catalog', ctrl, seq)) return;
+      if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as ObsArchiveCatalogResponse;
-      if (!this.isFetchCurrent('obs-catalog', ctrl, seq)) return;
+      if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.obsTargets = data.targets ?? [];
       this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
       this.renderBody();
     } catch (err) {
-      if (!this.isFetchCurrent('obs-catalog', ctrl, seq)) return;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/obs-archive/catalog';
       this.renderBody();
+    } finally {
+      this.finishOp('obsCatalog', controller);
     }
   }
 
   private async fetchObsSpectrum(opts: { targetId?: string; url?: string }): Promise<void> {
-    const { ctrl, seq } = this.beginFetch('obs-spectrum');
-    const busyToken = ++this.busySeq;
-    this.busy = true;
+    const { controller, gen, busyGen } = this.beginOp('obsSpectrum', { setsBusy: true });
     this.errorMsg = null;
     this.statusEl.textContent = 'Fetching observed 1D spectrum...';
     this.renderBody();
@@ -988,12 +1046,11 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/obs-archive/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
+        signal: controller.signal,
         body: JSON.stringify(body),
       });
-      if (!this.isFetchCurrent('obs-spectrum', ctrl, seq)) return;
       const data = (await resp.json()) as ObsArchiveSpectrumPayload & { error?: string };
-      if (!this.isFetchCurrent('obs-spectrum', ctrl, seq)) return;
+      if (!this.isOpCurrent('obsSpectrum', gen, controller)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1001,30 +1058,27 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = `Loaded ${data.name} (${data.spectrum.n_pixels} px, ${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       this.opts.onLoadObservedSpectrum?.(data);
     } catch (err) {
-      if (!this.isFetchCurrent('obs-spectrum', ctrl, seq)) return;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('obsSpectrum', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Observed spectrum fetch failed';
       this.statusEl.textContent = 'Spectrum fetch error';
     } finally {
-      if (this.busySeq === busyToken) {
-        this.busy = false;
-      }
-      if (this.isFetchCurrent('obs-spectrum', ctrl, seq)) {
+      if (this.finishOp('obsSpectrum', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
   }
 
   private async refreshProviders(): Promise<void> {
-    const { ctrl, seq } = this.beginFetch('providers');
+    const { controller, gen } = this.beginOp('providers');
     try {
       const resp = await fetch(`${API_BASE}/api/archive/providers`, {
         cache: 'no-store',
-        signal: ctrl.signal,
+        signal: controller.signal,
       });
-      if (!this.isFetchCurrent('providers', ctrl, seq)) return;
+      if (!this.isOpCurrent('providers', gen, controller)) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as ArchiveProvidersResponse;
-      if (!this.isFetchCurrent('providers', ctrl, seq)) return;
+      if (!this.isOpCurrent('providers', gen, controller)) return;
       this.providers = data.providers ?? [];
       this.presets = data.presets ?? [];
       this.cachedDatasets = data.cached_datasets ?? [];
@@ -1035,9 +1089,11 @@ export class ArchiveCollectorModal {
       }
       this.renderBody();
     } catch (err) {
-      if (!this.isFetchCurrent('providers', ctrl, seq)) return;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('providers', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/archive/providers';
       this.renderBody();
+    } finally {
+      this.finishOp('providers', controller);
     }
   }
 
@@ -1056,9 +1112,10 @@ export class ArchiveCollectorModal {
   }
 
   private async runConeSearch(opts?: { forceOfflineOnInitial?: boolean }): Promise<void> {
-    const { ctrl, seq } = this.beginFetch('query');
-    const busyToken = ++this.busySeq;
-    this.busy = true;
+    const { controller, gen, busyGen } = this.beginOp('coneSearch', {
+      setsBusy: true,
+      supersede: ['adql'],
+    });
     this.errorMsg = null;
     this.statusEl.textContent = 'Querying IVOA TAP archive...';
     this.renderBody();
@@ -1066,7 +1123,7 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/cone-search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
+        signal: controller.signal,
         body: JSON.stringify({
           provider_id: this.selectedProviderId,
           preset_id: this.selectedPresetId,
@@ -1077,9 +1134,8 @@ export class ArchiveCollectorModal {
           prefer_offline: this.preferOffline || Boolean(opts?.forceOfflineOnInitial),
         }),
       });
-      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       const data = (await resp.json()) as TapTableResult & { error?: string };
-      if (!this.isFetchCurrent('query', ctrl, seq)) return;
+      if (!this.isOpCurrent('coneSearch', gen, controller)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1090,23 +1146,21 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = `Loaded ${data.row_count} rows from ${data.provider_name} (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       await this.refreshProviders();
     } catch (err) {
-      if (!this.isFetchCurrent('query', ctrl, seq)) return;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('coneSearch', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Cone search failed';
       this.statusEl.textContent = 'Cone search error';
     } finally {
-      if (this.busySeq === busyToken) {
-        this.busy = false;
-      }
-      if (this.isFetchCurrent('query', ctrl, seq)) {
+      if (this.finishOp('coneSearch', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
   }
 
   private async runAdqlQuery(): Promise<void> {
-    const { ctrl, seq } = this.beginFetch('query');
-    const busyToken = ++this.busySeq;
-    this.busy = true;
+    const { controller, gen, busyGen } = this.beginOp('adql', {
+      setsBusy: true,
+      supersede: ['coneSearch'],
+    });
     this.errorMsg = null;
     this.statusEl.textContent = 'Validating and executing ADQL query...';
     this.renderBody();
@@ -1114,7 +1168,7 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/adql`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
+        signal: controller.signal,
         body: JSON.stringify({
           provider_id: this.selectedProviderId,
           preset_id: this.selectedPresetId,
@@ -1123,9 +1177,8 @@ export class ArchiveCollectorModal {
           prefer_offline: this.preferOffline,
         }),
       });
-      if (!this.isFetchCurrent('query', ctrl, seq)) return;
       const data = (await resp.json()) as TapTableResult & { error?: string };
-      if (!this.isFetchCurrent('query', ctrl, seq)) return;
+      if (!this.isOpCurrent('adql', gen, controller)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1134,23 +1187,18 @@ export class ArchiveCollectorModal {
       this.statusEl.textContent = `ADQL returned ${data.row_count} rows (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
       await this.refreshProviders();
     } catch (err) {
-      if (!this.isFetchCurrent('query', ctrl, seq)) return;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('adql', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'ADQL query blocked or failed';
       this.statusEl.textContent = 'ADQL validation / execution error';
     } finally {
-      if (this.busySeq === busyToken) {
-        this.busy = false;
-      }
-      if (this.isFetchCurrent('query', ctrl, seq)) {
+      if (this.finishOp('adql', controller, gen, busyGen)) {
         this.renderBody();
       }
     }
   }
 
   private async runCrossmatch(): Promise<void> {
-    const { ctrl, seq } = this.beginFetch('crossmatch');
-    const busyToken = ++this.busySeq;
-    this.busy = true;
+    const { controller, gen, busyGen } = this.beginOp('crossmatch', { setsBusy: true });
     this.errorMsg = null;
     this.statusEl.textContent = 'Cross-matching Galaxy–QSO pairs under Planck18 cosmology...';
     this.renderBody();
@@ -1168,26 +1216,22 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/crossmatch-pairs`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
+        signal: controller.signal,
         body: JSON.stringify(body),
       });
-      if (!this.isFetchCurrent('crossmatch', ctrl, seq)) return;
       const data = (await resp.json()) as GalaxyQsoCrossmatchResult & { error?: string };
-      if (!this.isFetchCurrent('crossmatch', ctrl, seq)) return;
+      if (!this.isOpCurrent('crossmatch', gen, controller)) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       this.crossmatchResult = data;
       this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R₂₀₀)`;
     } catch (err) {
-      if (!this.isFetchCurrent('crossmatch', ctrl, seq)) return;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('crossmatch', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Cross-match failed';
       this.statusEl.textContent = 'Cross-match requires both galaxies and background QSOs';
     } finally {
-      if (this.busySeq === busyToken) {
-        this.busy = false;
-      }
-      if (this.isFetchCurrent('crossmatch', ctrl, seq)) {
+      if (this.finishOp('crossmatch', controller, gen, busyGen)) {
         this.renderBody();
         requestAnimationFrame(() => this.drawCrossmatchCanvases());
       }
@@ -1195,9 +1239,7 @@ export class ArchiveCollectorModal {
   }
 
   private async ingestActiveDataset(usePairs = false): Promise<ArchiveIngestResponse | null> {
-    const { ctrl, seq } = this.beginFetch('ingest');
-    const busyToken = ++this.busySeq;
-    this.busy = true;
+    const { controller, gen, busyGen } = this.beginOp('ingest', { setsBusy: true });
     this.errorMsg = null;
     this.statusEl.textContent = 'Ingesting dataset into HaloSight...';
     this.renderBody();
@@ -1221,12 +1263,11 @@ export class ArchiveCollectorModal {
       const resp = await fetch(`${API_BASE}/api/archive/ingest`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
+        signal: controller.signal,
         body: JSON.stringify(payload),
       });
-      if (!this.isFetchCurrent('ingest', ctrl, seq)) return null;
       const data = (await resp.json()) as ArchiveIngestResponse & { error?: string };
-      if (!this.isFetchCurrent('ingest', ctrl, seq)) return null;
+      if (!this.isOpCurrent('ingest', gen, controller)) return null;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -1240,15 +1281,12 @@ export class ArchiveCollectorModal {
       this.opts.onIngested?.(data.survey_id, data.survey_name, data.points_ingested);
       return data;
     } catch (err) {
-      if (!this.isFetchCurrent('ingest', ctrl, seq)) return null;
+      if (this.isAbortErr(err, controller) || !this.isOpCurrent('ingest', gen, controller)) return null;
       this.errorMsg = err instanceof Error ? err.message : 'Ingest failed';
       this.statusEl.textContent = 'Ingest failed';
       return null;
     } finally {
-      if (this.busySeq === busyToken) {
-        this.busy = false;
-      }
-      if (this.isFetchCurrent('ingest', ctrl, seq)) {
+      if (this.finishOp('ingest', controller, gen, busyGen)) {
         this.renderBody();
       }
     }

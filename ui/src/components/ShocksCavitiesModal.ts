@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
 export type ShocksPresetId = 'active' | 'demo_icm_merger' | 'demo_cgm_outflow';
 export type RpsPresetId = 'active' | 'demo_jellyfish';
@@ -714,6 +715,7 @@ function ensureStyles(): void {
 }
 
 export class ShocksCavitiesModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: ShocksCavitiesModalOptions;
   private openState = false;
@@ -756,6 +758,7 @@ export class ShocksCavitiesModal {
     ensureStyles();
     this.opts = opts;
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop sc-backdrop';
     this.el.dataset.modal = 'shocks-cavities';
     this.renderShell();
@@ -774,6 +777,8 @@ export class ShocksCavitiesModal {
   }
 
   open(initialTab?: ShocksModalTab): void {
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (initialTab) {
       this.activeTab = initialTab;
     }
@@ -786,6 +791,8 @@ export class ShocksCavitiesModal {
   }
 
   close(options: { silent?: boolean } = {}): void {
+    this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -796,6 +803,8 @@ export class ShocksCavitiesModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     window.removeEventListener('resize', this.onWindowResize);
     this.unsubStore?.();
     this.unsubStore = null;

@@ -734,6 +734,7 @@ export class AgentDashboardModal {
     });
 
     this.el = document.createElement('div');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.id = 'agent-dashboard-modal';
     this.el.className = 'modal-backdrop agent-ws-backdrop';
     this.el.setAttribute('data-agent-dashboard', '');
@@ -911,6 +912,7 @@ export class AgentDashboardModal {
   }
 
   open(tab?: AgentDashboardTab): void {
+    this.el.setAttribute('aria-hidden', 'false');
     if (tab && AGENT_DASHBOARD_TABS.some((t) => t.id === tab)) {
       this.activeTab = tab;
     }
@@ -928,6 +930,7 @@ export class AgentDashboardModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
     this.refreshAbortCtrl?.abort();

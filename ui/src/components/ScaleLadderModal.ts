@@ -14,6 +14,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ScaleLadderLabAction =
   | 'exoplanetSpec'
   | 'protoDisk'
@@ -1151,6 +1152,8 @@ function ensureScaleLadderStyles(): void {
 }
 
 export class ScaleLadderModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private openerEl: HTMLElement | null = null;
@@ -1177,7 +1180,7 @@ export class ScaleLadderModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((state, changed) => {
+    this._unsubStore = store.subscribe((state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.renderActiveRungDetail();
         this.drawViewport();
@@ -1197,6 +1200,7 @@ export class ScaleLadderModal {
     if (!wasOpen) {
       this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openFlag = true;
     this.displayMode = store.get().uiMode;
     if (initialRungId) {
@@ -1219,6 +1223,7 @@ export class ScaleLadderModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -2038,5 +2043,14 @@ export class ScaleLadderModal {
     }
 
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

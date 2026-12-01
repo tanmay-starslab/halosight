@@ -70,6 +70,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 const C_KMS = 299792.458;
 const UI_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
 const UI_MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
@@ -2360,6 +2361,7 @@ function sliceSpectrumWindow(
 }
 
 export class IonZoomModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private cardEl!: HTMLElement;
   private titleDotEl!: HTMLElement;
@@ -3658,6 +3660,7 @@ export class IonZoomModal {
   }
 
   open(ctx: IonZoomContext, opts?: { preserveView?: boolean }): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (!this.el.isConnected) {
       document.body.appendChild(this.el);
     }
@@ -3797,6 +3800,7 @@ export class IonZoomModal {
   }
 
   close(): void {
+    this._focusTrap?.deactivate();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -8161,5 +8165,15 @@ export class IonZoomModal {
       btn.disabled = false;
       btn.classList.remove('ion-zoom-btn-busy');
     }
+  }
+
+  destroy(): void {
+    this.close();
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.unsubscribeStore?.();
+    this.el.remove();
   }
 }

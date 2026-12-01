@@ -4,6 +4,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type JwstDiagramTab = 'bpt_nii' | 'vo87_sii' | 'vo87_oi' | 'whan';
 export type DustLawId = 'cardelli89' | 'calzetti00';
 export type JwstPresetId =
@@ -550,6 +551,7 @@ function ensureStyles(): void {
 }
 
 export class JwstNebularModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private openState = false;
@@ -766,6 +768,7 @@ export class JwstNebularModal {
   }
 
   async open(): Promise<void> {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (!this.openState) {
       this.previousFocus =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -787,6 +790,7 @@ export class JwstNebularModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.runGeneration += 1;
     this.analyzeAbort?.abort();
     this.analyzeAbort = null;
@@ -1189,5 +1193,14 @@ export class JwstNebularModal {
       ctx.fillStyle = jwstColor;
       ctx.fillText('JWST z > 4', width - 102, 18);
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.unsubscribeTheme?.();
+    this.unsubscribeTheme = null;
+    this.el.remove();
   }
 }

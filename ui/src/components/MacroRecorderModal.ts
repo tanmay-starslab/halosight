@@ -26,6 +26,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
 
 export interface MacroRecorderModalOptions {
@@ -861,6 +862,7 @@ function ensureMacroRecorderStyles(): void {
 }
 
 export class MacroRecorderModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: MacroPreviewTabId = 'ipynb';
@@ -927,6 +929,7 @@ export class MacroRecorderModal {
     if (!wasOpen) {
       this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
@@ -943,6 +946,7 @@ export class MacroRecorderModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -957,6 +961,8 @@ export class MacroRecorderModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.openState = false;
     this.openerEl = null;
     this.unsubMacroStore?.();
@@ -1677,5 +1683,12 @@ export class MacroRecorderModal {
       this.replayBtn.disabled = false;
       this.replayBtn.textContent = 'Replay Pipeline';
     }
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.el.remove();
   }
 }

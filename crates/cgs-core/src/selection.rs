@@ -1328,17 +1328,20 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
         };
     }
 
-    let chunk_size = (n / rayon::current_num_threads().max(1)).clamp(2048, 32_768);
-    let (sel_grid, tot_grid) = (0..n)
+    let num_threads = rayon::current_num_threads().max(1);
+    let num_chunks = num_threads.min(n.div_ceil(2048).max(1));
+    let chunk_len = n.div_ceil(num_chunks);
+    let (sel_grid, tot_grid) = (0..num_chunks)
         .into_par_iter()
-        .chunks(chunk_size)
-        .map(|chunk| {
+        .map(|chunk_idx| {
+            let start = chunk_idx * chunk_len;
+            let end = ((chunk_idx + 1) * chunk_len).min(n);
             let mut sel = vec![0.0_f32; total_vox];
             let mut tot = vec![0.0_f32; total_vox];
             let d_isize = d as isize;
             let d2 = d * d;
 
-            for i in chunk {
+            for i in start..end {
                 let gx = (snap.x_kpc[i] as f64 - cx + half_w) * inv_span;
                 let gy = (snap.y_kpc[i] as f64 - cy + half_w) * inv_span;
                 let gz = (snap.z_kpc[i] as f64 - cz + half_w) * inv_span;
@@ -1386,16 +1389,14 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
             }
             (sel, tot)
         })
-        .reduce(
-            || (vec![0.0_f32; total_vox], vec![0.0_f32; total_vox]),
-            |(mut sa, mut ta), (sb, tb)| {
-                for idx in 0..total_vox {
-                    sa[idx] += sb[idx];
-                    ta[idx] += tb[idx];
-                }
-                (sa, ta)
-            },
-        );
+        .reduce_with(|(mut sa, mut ta), (sb, tb)| {
+            for idx in 0..total_vox {
+                sa[idx] += sb[idx];
+                ta[idx] += tb[idx];
+            }
+            (sa, ta)
+        })
+        .unwrap_or_else(|| (vec![0.0_f32; total_vox], vec![0.0_f32; total_vox]));
 
     let mut data = vec![0u8; total_vox];
     let mut selected_voxels = 0usize;
@@ -2093,5 +2094,88 @@ mod tests {
         );
         assert!(!eval_explicit.los_is_reference);
         assert_eq!(eval_explicit.subset_ion_profiles.len(), NUM_IONS);
+    }
+
+    #[test]
+    fn test_voxelize_subset_mask_chunked_parity_with_reference() {
+        let snap = GasSnapshot::generate_synthetic_cgm(5_500, 9021);
+        let mask: Vec<bool> = (0..snap.len()).map(|i| i % 3 == 0 || snap.temp_k[i] < 1.5e5).collect();
+        let dim = 32;
+        let opt = voxelize_subset_mask(&snap, &mask, dim);
+
+        // Single-threaded reference implementation
+        let d = 32usize;
+        let total_vox = d * d * d;
+        let center = snap.effective_center_kpc();
+        let [cx, cy, cz] = center;
+        let half_w = (snap.meta.box_size_kpc * 0.5).max(1e-3);
+        let inv_span = (d as f64) / (2.0 * half_w);
+        let mut sel = vec![0.0_f32; total_vox];
+        let mut tot = vec![0.0_f32; total_vox];
+        let d_isize = d as isize;
+        let d2 = d * d;
+
+        for i in 0..snap.len() {
+            let gx = (snap.x_kpc[i] as f64 - cx + half_w) * inv_span;
+            let gy = (snap.y_kpc[i] as f64 - cy + half_w) * inv_span;
+            let gz = (snap.z_kpc[i] as f64 - cz + half_w) * inv_span;
+            if gx < 0.0 || gx >= d as f64 || gy < 0.0 || gy >= d as f64 || gz < 0.0 || gz >= d as f64 {
+                continue;
+            }
+            let ix = gx as isize;
+            let iy = gy as isize;
+            let iz = gz as isize;
+            let is_sel = mask[i];
+            let rad = (((snap.hsml_kpc[i] as f64) * inv_span * 0.5).round() as isize).clamp(0, 1);
+            if rad == 0 {
+                let idx = (ix as usize) + d * (iy as usize) + d2 * (iz as usize);
+                tot[idx] += 1.0;
+                if is_sel {
+                    sel[idx] += 1.0;
+                }
+            } else {
+                for zz in (iz - rad).max(0)..=(iz + rad).min(d_isize - 1) {
+                    let dz = (zz - iz) as f32;
+                    for yy in (iy - rad).max(0)..=(iy + rad).min(d_isize - 1) {
+                        let dy = (yy - iy) as f32;
+                        for xx in (ix - rad).max(0)..=(ix + rad).min(d_isize - 1) {
+                            let dx = (xx - ix) as f32;
+                            let w = 1.0 / (1.0 + dx * dx + dy * dy + dz * dz);
+                            let idx = (xx as usize) + d * (yy as usize) + d2 * (zz as usize);
+                            tot[idx] += w;
+                            if is_sel {
+                                sel[idx] += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut ref_data = vec![0u8; total_vox];
+        let mut ref_sel_vox = 0usize;
+        for idx in 0..total_vox {
+            let s = sel[idx];
+            if s > 0.0 {
+                let t = tot[idx].max(s);
+                let frac = (s / t).clamp(0.0, 1.0);
+                ref_data[idx] = ((frac * 255.0).round() as u8).max(1);
+                ref_sel_vox += 1;
+            }
+        }
+
+        assert_eq!(opt.dim, d);
+        assert_eq!(opt.selected_voxels, ref_sel_vox);
+        assert_eq!(opt.data.len(), ref_data.len());
+        let max_diff = opt
+            .data
+            .iter()
+            .zip(ref_data.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "voxelize_subset_mask quantized voxel diff exceeded 1 LSB: max_diff={max_diff}"
+        );
     }
 }

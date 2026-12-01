@@ -6,6 +6,7 @@ import type { HelpTabId, UpdateCheckResult } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 const BIBTEX_ALL = `@article{Nelson2019TNG,
   author  = {{Nelson}, D. and {Springel}, V. and {Pillepich}, A. and {Rodriguez-Gomez}, V. and {Torrey}, P. and {Genel}, S. and {Vogelsberger}, M. and {Pakmor}, R. and {Marinacci}, F. and {Weinberger}, R. and {Kelley}, L. and {Lovell}, M. and {Diemer}, B. and {Hernquist}, L.},
   title   = "{The IllustrisTNG simulations: public data release}",
@@ -336,6 +337,8 @@ function ensureHelpModalCacheStyles(): void {
 }
 
 export class HelpModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   readonly updateEl: HTMLElement;
   private tabListEl!: HTMLElement;
@@ -365,7 +368,7 @@ export class HelpModal {
     this.renderHelp();
     this.renderUpdate();
 
-    store.subscribe((state, changed) => {
+    this._unsubStore = store.subscribe((state, changed) => {
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
         this.el.classList.toggle('open', state.helpModalOpen);
         this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
@@ -404,6 +407,7 @@ export class HelpModal {
   }
 
   open(tab?: HelpTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openingFromMethod = true;
     try {
       store.openHelp(tab ?? store.get().helpTab);
@@ -415,6 +419,7 @@ export class HelpModal {
   }
 
   close(): void {
+    this._focusTrap?.deactivate();
     this.resetClearConfirm();
     store.patch({ helpModalOpen: false });
   }
@@ -1017,5 +1022,14 @@ export class HelpModal {
       uisfx.play('popover-close');
       store.patch({ updateModalOpen: false });
     });
+  }
+
+  destroy(): void {
+    this.close();
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

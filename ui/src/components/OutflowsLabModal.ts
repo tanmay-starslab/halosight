@@ -5,6 +5,7 @@ import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type OutflowSourceId =
   | 'demo_starburst_wind'
   | 'demo_milkyway_fountain'
@@ -289,6 +290,7 @@ function fmtCompact(v: number, digits = 2): string {
 }
 
 export class OutflowsLabModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: OutflowsLabModalOptions;
 
@@ -892,6 +894,7 @@ export class OutflowsLabModal {
   }
 
   open(): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -906,6 +909,7 @@ export class OutflowsLabModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -2499,6 +2503,8 @@ export class OutflowsLabModal {
   }
 
   destroy(): void {
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.ro?.disconnect();
     this.unsubStore?.();
     this.abortCtrl?.abort();

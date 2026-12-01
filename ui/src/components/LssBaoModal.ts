@@ -4,6 +4,7 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type LssBaoTabId = 'pk' | 'rsd' | 'bao' | 'hmf';
 export type LssPresetId =
   | 'planck18_tng300'
@@ -420,6 +421,9 @@ const PRESET_LOCAL_DEFAULTS: Record<
 };
 
 export class LssBaoModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: LssBaoTabId = 'pk';
@@ -472,7 +476,7 @@ export class LssBaoModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -484,6 +488,8 @@ export class LssBaoModal {
   }
 
   open(tab?: LssBaoTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -498,6 +504,8 @@ export class LssBaoModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -951,7 +959,7 @@ export class LssBaoModal {
           this.redrawActiveTab();
         }
       });
-      this.resizeObserver.observe(card);
+      this._roTargetEl = card;
     }
   }
 
@@ -2823,5 +2831,16 @@ export class LssBaoModal {
     ctx.stroke();
     ctx.restore();
     ctx.fillText(`Active Survey Bias b₁`, lx + 30, yRow3 + 3);
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }

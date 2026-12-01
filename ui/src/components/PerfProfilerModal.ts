@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
 
 interface ActiveSnapshotPerf {
@@ -730,6 +731,7 @@ function ensurePerfProfilerStyles(): void {
 }
 
 export class PerfProfilerModal {
+  private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
 
   private openFlag = false;
@@ -789,6 +791,7 @@ export class PerfProfilerModal {
   }
 
   open(tab?: PerfTabId): void {
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) {
       this.activeTab = tab;
     }
@@ -809,6 +812,7 @@ export class PerfProfilerModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.stopAutoRefresh();
@@ -823,6 +827,8 @@ export class PerfProfilerModal {
 
   destroy(): void {
     this.openFlag = false;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.stopAutoRefresh();
     this.abortPendingRequests();
     this.unsubStore?.();
