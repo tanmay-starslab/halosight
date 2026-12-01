@@ -314,10 +314,41 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   },
 ] as const;
 
+export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
+  {
+    id: 'bagpipes',
+    name: 'Bagpipes',
+    domain: 'sed-sps',
+    domainLabel: 'SED & Stellar Populations',
+    summary: 'Spectro-photometric galaxy SED fitting with double-power-law and delayed-tau SFHs, nebular emission, and dust.',
+    citation: 'Carnall et al. (2018), MNRAS, 480, 4379',
+    bibtex: `@article{Carnall2018MNRAS.480.4379C,
+  author  = {Carnall, A. C. and McLure, R. J. and Dunlop, J. S. and Davé, R.},
+  title   = {Inferring the star formation histories of massive quiescent galaxies with BAGPIPES: evidence for multiple quenching mechanisms},
+  journal = {MNRAS},
+  year    = {2018},
+  volume  = {480},
+  number  = {4},
+  pages   = {4379--4401},
+  doi     = {10.1093/mnras/sty2169}
+}`,
+    nativeEngineLabel: 'Instant Rust Bagpipes Engine',
+    externalCodeName: 'Bagpipes',
+    installCmd: 'pip install bagpipes',
+    canonicalDeckFilename: 'run_bagpipes.py',
+    supportsPopout: true,
+    deepLinkLabId: 'bagpipes-toolkit',
+    keywords: ['bagpipes', 'sfh', 'sed', 'photometry', 'quenching', 'carnall', 'salim', 'calzetti', 'jwst'],
+  },
+] as const;
+
 const registryMap = new Map<string, ExternalToolkitSpec>();
 
 function seedFlagshipToolkits(): void {
   for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+    registryMap.set(spec.id, spec);
+  }
+  for (const spec of EXTENDED_TOOLKIT_SPECS) {
     registryMap.set(spec.id, spec);
   }
 }
@@ -328,6 +359,7 @@ const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'trident-yt': 'trident',
   tridentyt: 'trident',
   'trident-yt-toolkit': 'trident',
+  'bagpipes-toolkit': 'bagpipes',
   'pyneb-toolkit': 'pyneb',
   pyneb_toolkit: 'pyneb',
   'cigale-toolkit': 'cigale',
@@ -554,6 +586,22 @@ export function generateCanonicalDeckPreview(
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
         `    degree=4, mdegree=4, moments=4,`,
         `)`,
+      ].join('\n');
+
+    case 'bagpipes':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import bagpipes as pipes`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `fit_instructions = {`,
+        `    "redshift": ${z.toFixed(4)},`,
+        `    "dblplaw": {"tau": (0.1, 10.0), "alpha": (0.2, 100.0), "beta": (0.2, 100.0), "massformed": (7.0, 12.5), "metallicity": (0.02, 2.5)},`,
+        `    "dust": {"type": "Salim", "Av": (0.0, 4.0), "delta": (-0.6, 0.4), "B": (0.0, 5.0), "eta": 2.0},`,
+        `    "nebular": {"logU": (-4.0, -1.0)},`,
+        `}`,
+        `galaxy = pipes.galaxy(${JSON.stringify(targetStem)}, load_data, filt_list=filt_list)`,
+        `fit = pipes.fit(galaxy, fit_instructions, run=${JSON.stringify(`${targetStem}_bagpipes`)})`,
+        `fit.fit(verbose=False)`,
       ].join('\n');
 
     case 'pyneb':

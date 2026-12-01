@@ -12,6 +12,7 @@ import {
   type WorkspaceSyncPayload,
 } from '../../state/workspaceRouter';
 import {
+  EXTENDED_TOOLKIT_SPECS,
   FLAGSHIP_TOOLKIT_SPECS,
   PLANNED_TOOLKIT_CAPACITY,
   filterToolkitSpecs,
@@ -77,9 +78,10 @@ afterEach(() => {
 });
 
 describe('ExternalToolkitSpec registry', () => {
-  it('pre-populates all flagship toolkits with complete metadata and citations', () => {
-    const expectedIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale', 'xspec', 'skirt'];
-    assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedIds.length);
+  it('pre-populates all flagship toolkits and extended built-in toolkits with complete metadata and citations', () => {
+    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'vpfit', 'ppxf', 'pyneb', 'cigale', 'xspec', 'skirt'];
+    const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
+    assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
 
     const registry = getToolkitRegistry();
@@ -90,7 +92,7 @@ describe('ExternalToolkitSpec registry', () => {
 
     for (const id of expectedIds) {
       const spec = getToolkitById(id);
-      assert.ok(spec, `Missing flagship toolkit "${id}"`);
+      assert.ok(spec, `Missing built-in toolkit "${id}"`);
       assert.ok(spec.name.trim().length > 0);
       assert.ok(spec.domain.trim().length > 0);
       assert.ok(spec.domainLabel.trim().length > 0);
@@ -102,6 +104,12 @@ describe('ExternalToolkitSpec registry', () => {
       assert.ok(spec.canonicalDeckFilename.trim().length > 0);
       assert.equal(spec.supportsPopout, true);
     }
+
+    const bagpipes = getToolkitById('bagpipes');
+    assert.ok(bagpipes, 'Missing bagpipes toolkit in registry');
+    assert.equal(bagpipes.deepLinkLabId, 'bagpipes-toolkit');
+    assert.equal(bagpipes.canonicalDeckFilename, 'run_bagpipes.py');
+    assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
   it('enforces UI typography invariants (zero middle dots, zero raw ASCII math)', () => {
@@ -163,10 +171,11 @@ describe('ExternalToolkitSpec registry', () => {
   });
 
   it('filters toolkits cleanly by multi-token search query and domain', () => {
-    assert.equal(filterToolkitSpecs('').length, FLAGSHIP_TOOLKIT_SPECS.length);
+    assert.equal(filterToolkitSpecs('').length, getToolkitRegistry().length);
     assert.equal(filterToolkitSpecs('voigt absorber').map((s) => s.id).join(','), 'vpfit');
     assert.equal(filterToolkitSpecs('sersic').map((s) => s.id).join(','), 'galfit');
     assert.equal(filterToolkitSpecs('fsps sed').map((s) => s.id).join(','), 'prospector');
+    assert.equal(filterToolkitSpecs('bagpipes carnall').map((s) => s.id).join(','), 'bagpipes');
     assert.equal(filterToolkitSpecs('xspec sherpa').map((s) => s.id).join(','), 'xspec');
     assert.equal(filterToolkitSpecs('pcigale radio').map((s) => s.id).join(','), 'cigale');
     assert.equal(filterToolkitSpecs('', 'photoionization').map((s) => s.id).join(','), 'cloudy,pyneb');
@@ -174,8 +183,8 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(filterToolkitSpecs('ppxf', 'morphology').length, 0);
   });
 
-  it('generates target-synced canonical decks for every flagship toolkit', () => {
-    for (const spec of FLAGSHIP_TOOLKIT_SPECS) {
+  it('generates target-synced canonical decks for every built-in toolkit', () => {
+    for (const spec of getToolkitRegistry()) {
       const preview = generateCanonicalDeckPreview(spec, {
         objectName: 'NGC-4258',
         scale: 'CGM',

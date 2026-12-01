@@ -6201,6 +6201,81 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_bagpipes_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes");
+        let app = build_router(state);
+
+        let payload = serde_json::json!({
+            "preset_id": "star_forming_z2",
+            "redshift": 2.1,
+            "sfh_kind": "double_power_law",
+            "log10_mass_formed": 10.35,
+            "metallicity_zsun": 0.45,
+            "tau_gyr": 2.4,
+            "alpha": 1.5,
+            "beta": 3.0,
+            "include_nebular": true,
+            "log_u": -2.4,
+            "dust_law": "salim",
+            "av_mag": 0.85,
+            "salim_delta": -0.15,
+            "salim_bump": 1.2,
+            "dust_eta": 2.0,
+            "velocity_dispersion_kms": 110.0
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/bagpipes/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(json["summary"]["mass_weighted_age_gyr"].as_f64().unwrap() > 0.0);
+        assert!(json["summary"]["quenching_timescale_gyr"].as_f64().unwrap() > 0.0);
+        assert!(!json["sfh"].as_array().unwrap().is_empty());
+        assert!(!json["spectrum"].as_array().unwrap().is_empty());
+        assert_eq!(json["photometry"].as_array().unwrap().len(), 12);
+        assert!(!json["posterior"].as_array().unwrap().is_empty());
+        let script = json["python_script"].as_str().unwrap();
+        assert!(script.contains("pipes.galaxy("));
+        assert!(script.contains("pipes.fit("));
+        assert!(script.contains("fit_instructions"));
+        let bibtex = json["bibtex"].as_str().unwrap();
+        assert!(bibtex.contains("Carnall2018MNRAS.480.4379C"));
+    }
+
+    #[tokio::test]
+    async fn test_bagpipes_toolkit_status_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-bagpipes-status");
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/bagpipes/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["active_engine"].as_str().unwrap(), "native_rust");
+        assert!(json["external_available"].is_boolean());
+        assert!(!json["note"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_xspec_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-xspec");
         let app = build_router(state);

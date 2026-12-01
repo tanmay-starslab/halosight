@@ -960,6 +960,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openMockSps = (): void => {};
+  let openBagpipesToolkit = (): void => {};
   let openPpxfToolkit = (_opts?: { fullWindow?: boolean; preset?: string }): void => {};
   let openProspectorToolkit = (_opts?: { popout?: boolean; preset?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
@@ -1464,6 +1465,12 @@ function bootstrap(): void {
     'mockSps',
     () => import('./components/MockSpsModal'),
     (m) => new m.MockSpsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const bagpipesToolkitModal = createLazyModal(
+    'bagpipesToolkit',
+    () => import('./components/BagpipesToolkitModal'),
+    (m) => new m.BagpipesToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const ppxfToolkitModal = createLazyModal(
@@ -2484,6 +2491,10 @@ function bootstrap(): void {
         return true;
       case 'mock-sps':
         openMockSps();
+        return true;
+      case 'bagpipes':
+      case 'bagpipes-toolkit':
+        openBagpipesToolkit();
         return true;
       case 'ppxf':
       case 'ppxf-toolkit':
@@ -3657,6 +3668,10 @@ function bootstrap(): void {
     void mockSpsModal.open();
   };
 
+  openBagpipesToolkit = () => {
+    void bagpipesToolkitModal.open();
+  };
+
   openPpxfToolkit = (opts?: { fullWindow?: boolean; preset?: string }) => {
     void ppxfToolkitModal.open(opts);
   };
@@ -4654,6 +4669,7 @@ function bootstrap(): void {
     onOpenPdrAstrochem: () => openPdrAstrochem(),
     onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenMockSps: () => openMockSps(),
+    onOpenBagpipesToolkit: () => openBagpipesToolkit(),
     onOpenPpxfToolkit: () => openPpxfToolkit(),
     onOpenProspectorToolkit: () => openProspectorToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
