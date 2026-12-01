@@ -1579,6 +1579,48 @@ pub fn synthesize_mock_sps(
 ) -> MockSpsResult {
     let t0 = Instant::now();
     let preset_spec = req.preset.spec();
+    let half_extent_kpc = preset_spec.half_extent_kpc;
+
+    // Resolve star particles (active snapshot if requested & populated, else calibrated preset)
+    let (stars, used_active_snapshot) = if req.preset == SpsGalaxyPreset::ActiveSnapshot {
+        if let Some(snap) = active_snapshot {
+            if let Some(s) = extract_snapshot_stars(snap, half_extent_kpc) {
+                (s, true)
+            } else {
+                (
+                    generate_preset_stars(SpsGalaxyPreset::Fire2Spiral, half_extent_kpc),
+                    false,
+                )
+            }
+        } else {
+            (
+                generate_preset_stars(SpsGalaxyPreset::Fire2Spiral, half_extent_kpc),
+                false,
+            )
+        }
+    } else {
+        (generate_preset_stars(req.preset, half_extent_kpc), false)
+    };
+
+    synthesize_mock_sps_with_stars_timed(req, stars, used_active_snapshot, t0)
+}
+
+#[cfg(test)]
+fn synthesize_mock_sps_with_stars(
+    req: &MockSpsRequest,
+    stars: Vec<SpsStarParticle>,
+    used_active_snapshot: bool,
+) -> MockSpsResult {
+    synthesize_mock_sps_with_stars_timed(req, stars, used_active_snapshot, Instant::now())
+}
+
+fn synthesize_mock_sps_with_stars_timed(
+    req: &MockSpsRequest,
+    stars: Vec<SpsStarParticle>,
+    used_active_snapshot: bool,
+    t0: Instant,
+) -> MockSpsResult {
+    let preset_spec = req.preset.spec();
     let tel_spec = req.telescope.spec();
 
     let z = req
@@ -1612,27 +1654,6 @@ pub fn synthesize_mock_sps(
     let fov_arcsec = fov_kpc / kpc_per_arcsec.max(1e-6);
     let pixel_scale_arcsec = fov_arcsec / size as f64;
     let pixel_area_arcsec2 = pixel_scale_arcsec * pixel_scale_arcsec;
-
-    // Resolve star particles (active snapshot if requested & populated, else calibrated preset)
-    let (stars, used_active_snapshot) = if req.preset == SpsGalaxyPreset::ActiveSnapshot {
-        if let Some(snap) = active_snapshot {
-            if let Some(s) = extract_snapshot_stars(snap, half_extent_kpc) {
-                (s, true)
-            } else {
-                (
-                    generate_preset_stars(SpsGalaxyPreset::Fire2Spiral, half_extent_kpc),
-                    false,
-                )
-            }
-        } else {
-            (
-                generate_preset_stars(SpsGalaxyPreset::Fire2Spiral, half_extent_kpc),
-                false,
-            )
-        }
-    } else {
-        (generate_preset_stars(req.preset, half_extent_kpc), false)
-    };
 
     // 4 pi D_L^2 conversion from L_nu [erg/s/Hz] to F_nu [erg/s/cm^2/Hz]
     let dl_cm = dl_mpc * MPC_CM;
@@ -1714,6 +1735,7 @@ pub fn synthesize_mock_sps(
     let mut sum_lv = 0.0;
     let mut sum_lv_age = 0.0;
     let mut star_radii_flux: Vec<(f64, f64)> = Vec::with_capacity(stars.len());
+    let mut star_mid_obs_fnu: Vec<f64> = Vec::with_capacity(stars.len());
 
     // Bilinear CIC deposition onto pixel grid
     for st in &stars {
@@ -1731,6 +1753,7 @@ pub fn synthesize_mock_sps(
 
         let r_kpc = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
         star_radii_flux.push((r_kpc, la[1] * m));
+        star_mid_obs_fnu.push(la[1] * m * inv_4pi_dl2);
 
         let fx = (st.x_kpc + half_extent_kpc) / fov_kpc * (size as f64 - 1.0);
         let fy = (half_extent_kpc - st.y_kpc) / fov_kpc * (size as f64 - 1.0);
@@ -1907,10 +1930,17 @@ pub fn synthesize_mock_sps(
     let r_max_profile = (3.2 * re_kpc).min(half_extent_kpc);
     let dr = r_max_profile / n_rad as f64;
     let mut bin_stars: Vec<Vec<&SpsStarParticle>> = vec![Vec::new(); n_rad];
-    for st in &stars {
+    let mut bin_mid_fnu = vec![0.0_f64; n_rad];
+    let mut outer_halo_stars: Vec<&SpsStarParticle> = Vec::new();
+    for (st, &mid_fnu) in stars.iter().zip(star_mid_obs_fnu.iter()) {
         let r = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
-        let bi = ((r / dr).floor() as usize).min(n_rad - 1);
-        bin_stars[bi].push(st);
+        if r < r_max_profile {
+            let bi = ((r / dr).floor() as usize).min(n_rad - 1);
+            bin_stars[bi].push(st);
+            bin_mid_fnu[bi] += mid_fnu;
+        } else {
+            outer_halo_stars.push(st);
+        }
     }
 
     let mut radial_bins = Vec::with_capacity(n_rad);
@@ -1994,13 +2024,12 @@ pub fn synthesize_mock_sps(
         let mean_z = bin_m_feh / bin_m.max(1.0);
         let eff_av = 1.086 * tau_v_ism * (bin_tau / bin_m.max(1.0));
 
-        // Annulus surface brightness in middle band
+        // Annulus surface brightness in selected telescope's middle band
+        // (includes tel_spec.filters[1] response, (1 + z) K-correction bandwidth factor,
+        // and two-component Charlot & Fall (2000) ISM + birth-cloud dust attenuation)
         let area_kpc2 = PI * (r_out * r_out - r_in * r_in).max(0.01);
         let area_arcsec2 = area_kpc2 / (kpc_per_arcsec * kpc_per_arcsec).max(1e-8);
-        let ann_fnu = (bin_lv * L_SUN_CGS * 5500.0 * 5500.0 * 1e-8 / (880.0 * C_CGS))
-            * inv_4pi_dl2
-            * (-eff_av / 1.086).exp();
-        let mu_mid = fnu_cgs_to_ab_mag(ann_fnu / area_arcsec2);
+        let mu_mid = fnu_cgs_to_ab_mag(bin_mid_fnu[bi] / area_arcsec2);
 
         radial_bins.push(SpsRadialBin {
             r_kpc: r_mid,
@@ -2028,6 +2057,49 @@ pub fn synthesize_mock_sps(
                 age_gyr: (lw_age * (1.0 + 0.12 * spaxel_rng.normal())).clamp(0.005, 13.5),
                 fe_h: (mean_z + 0.08 * spaxel_rng.normal()).clamp(-2.0, 0.4),
             });
+        }
+    }
+
+    // Include outer-halo stars (r >= r_max_profile) in the integrated galaxy spectrum
+    // without contaminating the outermost radial profile annulus.
+    if !outer_halo_stars.is_empty() {
+        let mut sub_mass = [0.0_f64; 3];
+        let mut sub_age = [0.0_f64; 3];
+        let mut sub_feh = [0.0_f64; 3];
+        let mut sub_tau = [0.0_f64; 3];
+        for st in &outer_halo_stars {
+            let k = if st.age_gyr < 0.15 {
+                0
+            } else if st.age_gyr < 1.5 {
+                1
+            } else {
+                2
+            };
+            sub_mass[k] += st.mass_msun;
+            sub_age[k] += st.mass_msun * st.age_gyr;
+            sub_feh[k] += st.mass_msun * st.fe_h;
+            sub_tau[k] += st.mass_msun * st.tau_scale;
+        }
+        for k in 0..3 {
+            if sub_mass[k] <= 0.0 {
+                continue;
+            }
+            let mean_a = sub_age[k] / sub_mass[k];
+            let mean_z = sub_feh[k] / sub_mass[k];
+            let mean_ts = sub_tau[k] / sub_mass[k];
+            let ssp = ssp_spectrum_flambda(&wave, mean_a, mean_z, req.include_nebular);
+            for (iw, &lam) in wave.iter().enumerate() {
+                let li = ssp[iw] * sub_mass[k];
+                let tr = charlot_fall_transmission(
+                    lam,
+                    mean_a,
+                    tau_v_ism * mean_ts,
+                    tau_v_bc * mean_ts,
+                    power_n,
+                );
+                total_spec_intr[iw] += li;
+                total_spec_att[iw] += li * tr;
+            }
         }
     }
 
@@ -2582,6 +2654,414 @@ mod tests {
             "Quenched elliptical Dn4000 ({}) should exceed E+A ({})",
             etg.indices_attenuated.dn4000,
             psb.indices_attenuated.dn4000
+        );
+    }
+
+    #[test]
+    fn test_outer_halo_stars_excluded_from_outermost_radial_annulus() {
+        // Construct a controlled galaxy with >50% of flux at r = 1.0 kpc so re_kpc = 1.0 kpc
+        // and r_max_profile = 3.2 * re_kpc = 3.2 kpc identically both before and after adding
+        // outer-halo stars at r = 5.0 kpc (> 3.2 Re, < half_extent_kpc).
+        let mut base_stars = Vec::new();
+        // 60 inner stars at r = 1.0 kpc (old, solar metallicity)
+        for i in 0..60 {
+            let theta = 2.0 * PI * (i as f64 / 60.0);
+            base_stars.push(SpsStarParticle {
+                x_kpc: 1.0 * theta.cos(),
+                y_kpc: 1.0 * theta.sin(),
+                mass_msun: 1.0e8,
+                age_gyr: 5.0,
+                fe_h: 0.0,
+                tau_scale: 1.0,
+            });
+        }
+        // 20 mid-disk stars at r = 2.0 kpc
+        for i in 0..20 {
+            let theta = 2.0 * PI * (i as f64 / 20.0);
+            base_stars.push(SpsStarParticle {
+                x_kpc: 2.0 * theta.cos(),
+                y_kpc: 2.0 * theta.sin(),
+                mass_msun: 5.0e7,
+                age_gyr: 4.0,
+                fe_h: -0.2,
+                tau_scale: 1.0,
+            });
+        }
+        // 10 stars in outermost profile annulus [2.56, 3.20) kpc for n_rad = 5
+        for i in 0..10 {
+            let theta = 2.0 * PI * (i as f64 / 10.0);
+            base_stars.push(SpsStarParticle {
+                x_kpc: 2.9 * theta.cos(),
+                y_kpc: 2.9 * theta.sin(),
+                mass_msun: 2.0e7,
+                age_gyr: 6.0,
+                fe_h: -0.4,
+                tau_scale: 1.0,
+            });
+        }
+
+        let mut with_outer_halo = base_stars.clone();
+        // Add 25 young, metal-poor outer-halo stars at r = 5.0 kpc (> 3.2 Re = 3.2 kpc).
+        // Total flux at r = 1.0 kpc remains >50% of total so re_kpc stays 1.0 kpc.
+        for i in 0..25 {
+            let theta = 2.0 * PI * (i as f64 / 25.0);
+            with_outer_halo.push(SpsStarParticle {
+                x_kpc: 5.0 * theta.cos(),
+                y_kpc: 5.0 * theta.sin(),
+                mass_msun: 1.0e7,
+                age_gyr: 0.05,
+                fe_h: -1.5,
+                tau_scale: 0.2,
+            });
+        }
+
+        let req = MockSpsRequest {
+            preset: SpsGalaxyPreset::Fire2Spiral,
+            telescope: TelescopeId::JwstNircam,
+            redshift: Some(0.10),
+            tau_v_ism: Some(0.3),
+            tau_v_bc: Some(0.7),
+            n_radial_bins: 5,
+            image_size: 48,
+            apply_noise: false,
+            ..Default::default()
+        };
+
+        let res_base = synthesize_mock_sps_with_stars(&req, base_stars, false);
+        let res_halo = synthesize_mock_sps_with_stars(&req, with_outer_halo, false);
+
+        assert!(
+            (res_base.photometry.re_kpc - 1.0).abs() < 1e-12
+                && (res_halo.photometry.re_kpc - 1.0).abs() < 1e-12,
+            "Expected identical re_kpc = 1.0 kpc (got {} vs {})",
+            res_base.photometry.re_kpc,
+            res_halo.photometry.re_kpc
+        );
+
+        let last_base = res_base.radial_bins.last().unwrap();
+        let last_halo = res_halo.radial_bins.last().unwrap();
+        assert_eq!(
+            last_base.star_count, last_halo.star_count,
+            "Outer halo stars at r > 3.2 Re must not enter outermost radial bin"
+        );
+        assert!(
+            (last_base.mu_mid_mag_arcsec2 - last_halo.mu_mid_mag_arcsec2).abs() < 1e-12,
+            "Outer halo stars must not create an outer-bin SB spike: base={}, halo={}",
+            last_base.mu_mid_mag_arcsec2,
+            last_halo.mu_mid_mag_arcsec2
+        );
+        assert!(
+            (last_base.light_weighted_age_gyr - last_halo.light_weighted_age_gyr).abs() < 1e-12,
+            "Outer halo stars must not bias outermost bin age"
+        );
+        assert!(
+            (last_base.fe_h - last_halo.fe_h).abs() < 1e-12,
+            "Outer halo stars must not bias outermost bin [Fe/H]"
+        );
+
+        // Outer halo stars must still be accounted for in total stellar mass and integrated spectrum
+        assert!(res_halo.total_mstar_msun > res_base.total_mstar_msun + 2.0e8);
+        assert!(
+            res_halo.indices_attenuated.dn4000 < res_base.indices_attenuated.dn4000,
+            "Young outer halo stars must still contribute to integrated spectrum Dn4000"
+        );
+
+        // Verify Tng50Elliptical preset has no artificial brightening spike in the outermost bin
+        let etg = synthesize_mock_sps(
+            &MockSpsRequest {
+                preset: SpsGalaxyPreset::Tng50Elliptical,
+                telescope: TelescopeId::HstWfc3,
+                n_radial_bins: 8,
+                image_size: 48,
+                apply_noise: false,
+                ..Default::default()
+            },
+            None,
+        );
+        let nb = etg.radial_bins.len();
+        assert!(nb >= 4);
+        assert!(
+            etg.radial_bins[nb - 1].mu_mid_mag_arcsec2 > etg.radial_bins[nb - 2].mu_mid_mag_arcsec2,
+            "Tng50Elliptical outermost bin ({}) must be fainter than previous bin ({})",
+            etg.radial_bins[nb - 1].mu_mid_mag_arcsec2,
+            etg.radial_bins[nb - 2].mu_mid_mag_arcsec2
+        );
+    }
+
+    #[test]
+    fn test_radial_mu_mid_matches_analytical_filter_redshift_and_birth_cloud() {
+        // Pick an exact LUT grid point (ia = 10, iz = 5, tau_scale = 1.0) so bilinear LUT
+        // evaluation equals star_filter_lnu_per_msun to machine precision.
+        let age_grid = 10.0_f64.powf(-3.0 + (10.0 / 15.0) * 4.13);
+        let feh_grid = -2.0 + (5.0 / 7.0) * 2.4;
+
+        let make_two_ring_stars = |age_gyr: f64, fe_h: f64| -> Vec<SpsStarParticle> {
+            let mut stars = Vec::new();
+            // 60 stars at r = 1.0 kpc -> sets re_kpc = 1.0 kpc, r_max_profile = 3.2 kpc
+            // With n_rad = 8, dr = 0.4 kpc: r = 1.0 kpc sits in bin 2 [0.8, 1.2) kpc
+            for i in 0..60 {
+                let th = 2.0 * PI * (i as f64 / 60.0);
+                stars.push(SpsStarParticle {
+                    x_kpc: 1.0 * th.cos(),
+                    y_kpc: 1.0 * th.sin(),
+                    mass_msun: 2.0e8,
+                    age_gyr,
+                    fe_h,
+                    tau_scale: 1.0,
+                });
+            }
+            // 20 stars at r = 2.2 kpc -> sits in bin 5 [2.0, 2.4) kpc
+            for i in 0..20 {
+                let th = 2.0 * PI * (i as f64 / 20.0);
+                stars.push(SpsStarParticle {
+                    x_kpc: 2.2 * th.cos(),
+                    y_kpc: 2.2 * th.sin(),
+                    mass_msun: 1.0e8,
+                    age_gyr,
+                    fe_h,
+                    tau_scale: 1.0,
+                });
+            }
+            stars
+        };
+
+        let tau_v_ism = 0.4;
+        let tau_v_bc = 0.9;
+        let power_n = CF00_DEFAULT_POWER_N;
+
+        // 1. Exact analytical match across all 4 telescopes and low/high redshift
+        for &tel in &TelescopeId::all() {
+            for &z in &[0.05, 2.50] {
+                let req = MockSpsRequest {
+                    preset: SpsGalaxyPreset::Fire2Spiral,
+                    telescope: tel,
+                    redshift: Some(z),
+                    tau_v_ism: Some(tau_v_ism),
+                    tau_v_bc: Some(tau_v_bc),
+                    cf00_power_n: power_n,
+                    include_nebular: true,
+                    n_radial_bins: 8,
+                    image_size: 48,
+                    apply_noise: false,
+                    ..Default::default()
+                };
+                let res = synthesize_mock_sps_with_stars(
+                    &req,
+                    make_two_ring_stars(age_grid, feh_grid),
+                    false,
+                );
+
+                let tel_spec = tel.spec();
+                let dl_cm = sps_luminosity_distance_mpc(z) * MPC_CM;
+                let inv_4pi_dl2 = 1.0 / (4.0 * PI * dl_cm * dl_cm);
+                let kpc_per_arcsec = sps_kpc_per_arcsec(z);
+                let (_, lnu_obs_per_msun) = star_filter_lnu_per_msun(
+                    age_grid,
+                    feh_grid,
+                    z,
+                    &tel_spec.filters[1],
+                    DustScreenParams {
+                        tau_v_ism,
+                        tau_v_bc,
+                        power_n,
+                    },
+                    true,
+                );
+
+                // Check bin at r = 2.2 kpc (r_in = 2.0, r_out = 2.4 kpc, mass = 20 * 1e8 Msun)
+                let bin5 = res
+                    .radial_bins
+                    .iter()
+                    .find(|b| (b.r_kpc - 2.2).abs() < 1e-6)
+                    .expect("expected radial bin centered at 2.2 kpc");
+                let area_kpc2 = PI * (2.4_f64 * 2.4 - 2.0 * 2.0);
+                let area_arcsec2 = area_kpc2 / (kpc_per_arcsec * kpc_per_arcsec);
+                let expected_fnu = (20.0 * 1.0e8) * lnu_obs_per_msun * inv_4pi_dl2;
+                let expected_mu = fnu_cgs_to_ab_mag(expected_fnu / area_arcsec2);
+
+                assert!(
+                    (bin5.mu_mid_mag_arcsec2 - expected_mu).abs() < 1e-9,
+                    "mu_mid mismatch for {:?} at z={}: got {}, expected {}",
+                    tel,
+                    z,
+                    bin5.mu_mid_mag_arcsec2,
+                    expected_mu
+                );
+            }
+        }
+
+        // 2. Telescope filter sensitivity: switching Rubin r (0.62 um) -> JWST F200W (2.00 um)
+        // must shift radial mu_mid by the exact middle-band integrated AB mag difference
+        let req_rubin = MockSpsRequest {
+            preset: SpsGalaxyPreset::Fire2Spiral,
+            telescope: TelescopeId::RubinLsst,
+            redshift: Some(0.30),
+            tau_v_ism: Some(tau_v_ism),
+            tau_v_bc: Some(tau_v_bc),
+            n_radial_bins: 8,
+            image_size: 48,
+            apply_noise: false,
+            ..Default::default()
+        };
+        let req_jwst = MockSpsRequest {
+            telescope: TelescopeId::JwstNircam,
+            ..req_rubin.clone()
+        };
+        let res_rubin =
+            synthesize_mock_sps_with_stars(&req_rubin, make_two_ring_stars(age_grid, feh_grid), false);
+        let res_jwst =
+            synthesize_mock_sps_with_stars(&req_jwst, make_two_ring_stars(age_grid, feh_grid), false);
+        let d_mu = res_jwst.radial_bins[0].mu_mid_mag_arcsec2
+            - res_rubin.radial_bins[0].mu_mid_mag_arcsec2;
+        let d_mag = res_jwst.photometry.ab_mag_observed[1] - res_rubin.photometry.ab_mag_observed[1];
+        assert!(
+            d_mu.abs() > 0.25,
+            "Switching telescope middle filter (Rubin r -> JWST F200W) must change mu_mid (got d_mu={d_mu})"
+        );
+        assert!(
+            (d_mu - d_mag).abs() < 1e-6,
+            "Radial mu_mid filter shift ({d_mu}) must match integrated mid-band mag shift ({d_mag})"
+        );
+
+        // 3. Birth-cloud attenuation tau_v_bc must attenuate young (<10 Myr) stars in mu_mid
+        let young_age = 10.0_f64.powf(-3.0 + (2.0 / 15.0) * 4.13); // ~0.00355 Gyr < 0.01 Gyr
+        let req_no_bc = MockSpsRequest {
+            preset: SpsGalaxyPreset::Fire2Spiral,
+            telescope: TelescopeId::HstWfc3,
+            redshift: Some(0.10),
+            tau_v_ism: Some(0.0),
+            tau_v_bc: Some(0.0),
+            n_radial_bins: 8,
+            image_size: 48,
+            apply_noise: false,
+            ..Default::default()
+        };
+        let req_with_bc = MockSpsRequest {
+            tau_v_bc: Some(2.0),
+            ..req_no_bc.clone()
+        };
+        let res_no_bc = synthesize_mock_sps_with_stars(
+            &req_no_bc,
+            make_two_ring_stars(young_age, feh_grid),
+            false,
+        );
+        let res_with_bc = synthesize_mock_sps_with_stars(
+            &req_with_bc,
+            make_two_ring_stars(young_age, feh_grid),
+            false,
+        );
+        let d_mu_bc = res_with_bc.radial_bins[0].mu_mid_mag_arcsec2
+            - res_no_bc.radial_bins[0].mu_mid_mag_arcsec2;
+        let d_mag_bc =
+            res_with_bc.photometry.ab_mag_observed[1] - res_no_bc.photometry.ab_mag_observed[1];
+        assert!(
+            d_mu_bc > 0.5,
+            "Birth-cloud tau_v_bc=2.0 must significantly dim young-star mu_mid (got d_mu_bc={d_mu_bc})"
+        );
+        assert!(
+            (d_mu_bc - d_mag_bc).abs() < 1e-6,
+            "Birth-cloud mu_mid dimming ({d_mu_bc}) must match integrated mid-band dimming ({d_mag_bc})"
+        );
+    }
+
+    #[test]
+    fn test_radial_mu_mid_cosmological_one_plus_z_scaling() {
+        let age_grid = 10.0_f64.powf(-3.0 + (9.0 / 15.0) * 4.13);
+        let feh_grid = -2.0 + (4.0 / 7.0) * 2.4;
+        let mut stars = Vec::new();
+        for i in 0..48 {
+            let th = 2.0 * PI * (i as f64 / 48.0);
+            stars.push(SpsStarParticle {
+                x_kpc: 1.0 * th.cos(),
+                y_kpc: 1.0 * th.sin(),
+                mass_msun: 5.0e8,
+                age_gyr: age_grid,
+                fe_h: feh_grid,
+                tau_scale: 1.0,
+            });
+        }
+
+        let z1 = 0.05;
+        let z2 = 2.50;
+        let req1 = MockSpsRequest {
+            preset: SpsGalaxyPreset::JwstHighzClumpy,
+            telescope: TelescopeId::JwstNircam,
+            redshift: Some(z1),
+            tau_v_ism: Some(0.25),
+            tau_v_bc: Some(0.60),
+            n_radial_bins: 8,
+            image_size: 48,
+            apply_noise: false,
+            ..Default::default()
+        };
+        let req2 = MockSpsRequest {
+            redshift: Some(z2),
+            ..req1.clone()
+        };
+        let res1 = synthesize_mock_sps_with_stars(&req1, stars.clone(), false);
+        let res2 = synthesize_mock_sps_with_stars(&req2, stars, false);
+
+        // Compare observed surface-brightness dimming delta_mu against exact Tolman + K-correction:
+        // mu(z) = -2.5 log10( F_nu / A_arcsec2 / ZP ), where F_nu ~ (1+z) L_nu_rest / D_L^2
+        // and A_arcsec2 ~ A_kpc2 / kpc_per_arcsec^2.
+        let dust = DustScreenParams {
+            tau_v_ism: 0.25,
+            tau_v_bc: 0.60,
+            power_n: CF00_DEFAULT_POWER_N,
+        };
+        let band = &TelescopeId::JwstNircam.spec().filters[1];
+        let (_, lnu1) = star_filter_lnu_per_msun(age_grid, feh_grid, z1, band, dust, true);
+        let (_, lnu2) = star_filter_lnu_per_msun(age_grid, feh_grid, z2, band, dust, true);
+        let dl1 = sps_luminosity_distance_mpc(z1);
+        let dl2 = sps_luminosity_distance_mpc(z2);
+        let kpa1 = sps_kpc_per_arcsec(z1);
+        let kpa2 = sps_kpc_per_arcsec(z2);
+
+        let expected_delta_mu =
+            2.5 * ((dl2 * dl2 / (dl1 * dl1)) * (kpa1 * kpa1 / (kpa2 * kpa2)) * (lnu1 / lnu2))
+                .log10();
+        let actual_delta_mu =
+            res2.radial_bins[0].mu_mid_mag_arcsec2 - res1.radial_bins[0].mu_mid_mag_arcsec2;
+
+        assert!(
+            (actual_delta_mu - expected_delta_mu).abs() < 1e-9,
+            "Cosmological (1+z) SB scaling mismatch: got {actual_delta_mu}, expected {expected_delta_mu}"
+        );
+
+        // Also check JwstHighzClumpy at z = 2.50: flux-weighted mean SB within R_e should agree
+        // closely with photometry.mu_e_mag_arcsec2 (previously off by > +1.36 mag/arcsec^2).
+        let clumpy = synthesize_mock_sps(
+            &MockSpsRequest {
+                preset: SpsGalaxyPreset::JwstHighzClumpy,
+                telescope: TelescopeId::JwstNircam,
+                redshift: Some(2.50),
+                n_radial_bins: 12,
+                image_size: 64,
+                apply_noise: false,
+                ..Default::default()
+            },
+            None,
+        );
+        let dr = (3.2 * clumpy.photometry.re_kpc)
+            .min(SpsGalaxyPreset::JwstHighzClumpy.spec().half_extent_kpc)
+            / 12.0;
+        let kpa = clumpy.kpc_per_arcsec;
+        let mut fnu_within_re = 0.0;
+        let mut area_within_re = 0.0;
+        for b in &clumpy.radial_bins {
+            if b.r_kpc <= clumpy.photometry.re_kpc {
+                let r_in = (b.r_kpc - 0.5 * dr).max(0.0);
+                let r_out = b.r_kpc + 0.5 * dr;
+                let a_arcsec2 = PI * (r_out * r_out - r_in * r_in) / (kpa * kpa);
+                fnu_within_re += ab_sb_to_fnu_cgs_per_arcsec2(b.mu_mid_mag_arcsec2) * a_arcsec2;
+                area_within_re += a_arcsec2;
+            }
+        }
+        let mu_re_from_bins = fnu_cgs_to_ab_mag(fnu_within_re / area_within_re);
+        assert!(
+            (mu_re_from_bins - clumpy.photometry.mu_e_mag_arcsec2).abs() < 0.35,
+            "JwstHighzClumpy z=2.50 radial SB within R_e ({mu_re_from_bins}) must match mu_e ({})",
+            clumpy.photometry.mu_e_mag_arcsec2
         );
     }
 }
