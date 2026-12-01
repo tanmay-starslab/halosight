@@ -100,6 +100,19 @@ export interface AutomationStep {
   args?: Record<string, unknown>;
 }
 
+export interface AutomationRunRecord {
+  run_id: string;
+  task_id: string;
+  status: 'completed' | 'failed' | 'cancelled';
+  policy: 'ask' | 'auto_readonly' | 'full_auto';
+  summary: string;
+  artifact_id?: string | null;
+  artifact_name?: string | null;
+  latency_ms: number;
+  steps_executed: number;
+  ran_at_ms: number;
+}
+
 export interface AiAutomation {
   id: string;
   name: string;
@@ -109,6 +122,11 @@ export interface AiAutomation {
   description: string;
   steps: AutomationStep[];
   updated_at_ms: number;
+  last_run_at?: number | null;
+  last_run_status?: 'completed' | 'failed' | 'cancelled' | null;
+  last_run_summary?: string | null;
+  last_artifact_id?: string | null;
+  run_history?: AutomationRunRecord[];
 }
 
 export interface AgentDashboardModalOptions {
@@ -153,8 +171,22 @@ export function validateAgentTaskExecution(
   return { allowed: true };
 }
 
+const EXECUTABLE_TOOL_ALLOWLIST_MAP: Record<string, AiToolId> = {
+  tng_spectra_catalog: 'tng_spectra',
+  survey_catalog: 'survey',
+  obs_crossmatch: 'survey',
+  export_citations: 'export',
+  save_artifact: 'export',
+  list_artifacts: 'raycast',
+};
+
+function normalizeToolForAllowlist(toolName: string): string {
+  const trimmed = toolName.trim().toLowerCase();
+  return EXECUTABLE_TOOL_ALLOWLIST_MAP[trimmed] ?? trimmed;
+}
+
 /**
- * Enforce the user's AI tool allowlist before enabling or creating an active automation.
+ * Enforce the user's AI tool allowlist before enabling, creating, or running an automation.
  * Disabling an automation (`enabled === false`) is always permitted.
  */
 export function validateAgentAutomationExecution(
@@ -168,11 +200,11 @@ export function validateAgentAutomationExecution(
   const requiredTools: string[] = [];
   for (const step of payload.steps) {
     if (step.kind === 'tool' && step.target.trim()) {
-      requiredTools.push(step.target.trim());
+      requiredTools.push(normalizeToolForAllowlist(step.target));
     } else if (step.kind === 'skill' && step.target.trim()) {
       const skill = skills.find((s) => s.id === step.target.trim());
       if (skill) {
-        requiredTools.push(...skill.tools);
+        requiredTools.push(...skill.tools.map(normalizeToolForAllowlist));
       }
     }
   }
@@ -185,6 +217,45 @@ export function validateAgentAutomationExecution(
     };
   }
   return { allowed: true };
+}
+
+export function buildAutomationRunRequestPayload(input: {
+  policy?: 'ask' | 'auto_readonly' | 'full_auto';
+  confirmed?: boolean;
+  allowlist?: Record<AiToolId, boolean>;
+}): {
+  tool_policy: 'ask' | 'auto_readonly' | 'full_auto';
+  confirmed: boolean;
+  aiToolAllowlist?: Record<AiToolId, boolean>;
+} {
+  return {
+    tool_policy: input.policy ?? 'auto_readonly',
+    confirmed: Boolean(input.confirmed),
+    ...(input.allowlist ? { aiToolAllowlist: { ...input.allowlist } } : {}),
+  };
+}
+
+export function formatAutomationLastRun(
+  auto: Pick<AiAutomation, 'last_run_at' | 'last_run_status' | 'last_run_summary' | 'run_history'>,
+): string {
+  if (!auto.last_run_status && !auto.last_run_at) {
+    return 'Never run';
+  }
+  const statusLabel =
+    auto.last_run_status === 'failed'
+      ? 'Failed'
+      : auto.last_run_status === 'cancelled'
+        ? 'Cancelled'
+        : 'Completed';
+  const count = Array.isArray(auto.run_history) ? auto.run_history.length : 0;
+  const parts: string[] = [statusLabel];
+  if (auto.last_run_summary) {
+    parts.push(auto.last_run_summary);
+  }
+  if (count > 0) {
+    parts.push(`${count} ${count === 1 ? 'run' : 'runs'}`);
+  }
+  return parts.join(' — ');
 }
 
 /** Return a copy of the MCP tool manifest restricted to tools enabled in the allowlist. */
@@ -483,6 +554,8 @@ export class AgentDashboardModal {
   private execArgsText = JSON.stringify(EXECUTABLE_TOOL_PRESETS[0].defaultArgs, null, 2);
   private execBusy = false;
   private execLog: AiExecutionLogEntry[] = [];
+  private runningAutomationId: string | null = null;
+  private pendingConfirmAutomationId: string | null = null;
 
   private dialogEl!: HTMLDivElement;
   private navListEl!: HTMLDivElement;
@@ -1196,12 +1269,65 @@ export class AgentDashboardModal {
     for (const auto of this.automations) {
       const card = document.createElement('article');
       card.className = 'agent-ws-card';
+      const allowCheck = validateAgentAutomationExecution(
+        { enabled: true, steps: auto.steps },
+        this.skills,
+        this.toolAllowlist,
+      );
+      const isRunning = this.runningAutomationId === auto.id;
+      const needsConfirm = this.pendingConfirmAutomationId === auto.id;
+      const runDisabled = !auto.enabled || isRunning || !allowCheck.allowed;
+      const runLabel = isRunning
+        ? 'Running...'
+        : !allowCheck.allowed
+          ? 'Blocked'
+          : needsConfirm
+            ? 'Confirm Run'
+            : 'Run Now';
+      const runTitle = !allowCheck.allowed
+        ? allowCheck.reason
+        : !auto.enabled
+          ? 'Enable this automation before running'
+          : needsConfirm
+            ? 'Click to confirm and execute this automation'
+            : `Run ${auto.name} now`;
       const stepsHtml = auto.steps
         .map(
           (st) =>
             `<span class="agent-ws-badge">${escapeHtml(st.kind)} ${escapeHtml(st.target)}</span>`,
         )
         .join('');
+      const historyCount = Array.isArray(auto.run_history) ? auto.run_history.length : 0;
+      const lastRunStatus = auto.last_run_status ?? null;
+      const lastRunSummary = auto.last_run_summary ?? '';
+      const lastArtifactId = auto.last_artifact_id ?? '';
+      const lastRunHtml =
+        lastRunStatus || auto.last_run_at
+          ? `
+            <div class="agent-ws-meta-row" data-auto-last-run="${escapeHtml(auto.id)}">
+              ${
+                lastRunStatus
+                  ? `<span class="agent-ws-pill is-${escapeHtml(lastRunStatus)}">${escapeHtml(lastRunStatus)}</span>`
+                  : ''
+              }
+              ${
+                lastRunSummary
+                  ? `<span class="agent-ws-muted">${escapeHtml(lastRunSummary)}</span>`
+                  : ''
+              }
+              ${
+                historyCount > 0
+                  ? `<span class="agent-ws-badge">${historyCount} ${historyCount === 1 ? 'run' : 'runs'}</span>`
+                  : ''
+              }
+              ${
+                lastArtifactId
+                  ? `<button type="button" class="agent-ws-btn" data-jump-auto-artifact="${escapeHtml(lastArtifactId)}" aria-label="View Artifact for ${escapeHtml(auto.name)}">View Artifact</button>`
+                  : ''
+              }
+            </div>
+          `
+          : '';
       card.innerHTML = `
         <div class="agent-ws-card-top">
           <div class="agent-ws-card-title-row">
@@ -1210,6 +1336,9 @@ export class AgentDashboardModal {
             <span class="agent-ws-badge">${auto.require_confirmation ? 'Confirm first' : 'Auto run'}</span>
           </div>
           <div class="agent-ws-card-actions">
+            <button type="button" class="agent-ws-btn ${!runDisabled ? 'agent-ws-btn-primary' : ''}" data-run-auto="${escapeHtml(auto.id)}" aria-label="${escapeHtml(runLabel)} ${escapeHtml(auto.name)}" title="${escapeHtml(runTitle)}" ${runDisabled ? 'disabled' : ''}>
+              ${escapeHtml(runLabel)}
+            </button>
             <button type="button" class="agent-ws-btn ${auto.enabled ? 'agent-ws-btn-primary' : ''}" data-toggle-auto="${escapeHtml(auto.id)}">
               ${auto.enabled ? 'Enabled' : 'Disabled'}
             </button>
@@ -1217,8 +1346,22 @@ export class AgentDashboardModal {
         </div>
         ${auto.description ? `<p class="agent-ws-desc">${escapeHtml(auto.description)}</p>` : ''}
         <div class="agent-ws-chip-row">${stepsHtml}</div>
+        ${lastRunHtml}
       `;
+      card.querySelector<HTMLButtonElement>('[data-run-auto]')?.addEventListener('click', () => {
+        void this.runAutomation(auto, needsConfirm);
+      });
+      card
+        .querySelector<HTMLButtonElement>('[data-jump-auto-artifact]')
+        ?.addEventListener('click', () => {
+          if (!lastArtifactId) return;
+          this.expandedArtifactId = lastArtifactId;
+          this.setTab('artifacts');
+        });
       card.querySelector<HTMLButtonElement>('[data-toggle-auto]')?.addEventListener('click', () => {
+        if (this.pendingConfirmAutomationId === auto.id) {
+          this.pendingConfirmAutomationId = null;
+        }
         void this.saveAutomation({ ...auto, enabled: !auto.enabled });
       });
       list.append(card);
@@ -1714,6 +1857,94 @@ export class AgentDashboardModal {
       this.errorBanner = 'Failed to save automation';
       this.updateStatusBanner();
       return false;
+    }
+  }
+
+  private async runAutomation(auto: AiAutomation, confirmed = false): Promise<boolean> {
+    this.toolAllowlist = { ...this.getToolAllowlist() };
+    const check = validateAgentAutomationExecution(
+      { enabled: true, steps: auto.steps },
+      this.skills,
+      this.toolAllowlist,
+    );
+    if (!check.allowed) {
+      this.errorBanner = check.reason;
+      this.updateStatusBanner();
+      this.onNotify?.('Blocked by AI tool allowlist', check.blockedTools.join(', '));
+      return false;
+    }
+
+    this.runningAutomationId = auto.id;
+    this.errorBanner = '';
+    this.updateStatusBanner();
+    this.renderBody();
+
+    let restoreFocusToAutoId: string | null = null;
+    try {
+      const payload = buildAutomationRunRequestPayload({
+        policy: this.execPolicy,
+        confirmed,
+        allowlist: this.toolAllowlist,
+      });
+      const res = await this.fetchImpl(
+        this.apiUrl(`/api/ai/automations/${encodeURIComponent(auto.id)}/run`),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        requires_confirmation?: boolean;
+        error?: string;
+        run?: AutomationRunRecord;
+        artifact?: AiArtifact;
+      };
+
+      if (res.status === 409 && data.requires_confirmation) {
+        this.pendingConfirmAutomationId = auto.id;
+        restoreFocusToAutoId = auto.id;
+        this.errorBanner =
+          data.error ??
+          `Confirmation required to run ${auto.name}. Click Confirm Run to proceed.`;
+        this.onNotify?.('Confirmation required', auto.name);
+        return false;
+      }
+
+      this.pendingConfirmAutomationId = null;
+
+      if (!res.ok || data.ok === false) {
+        const capturedError = data.error ?? `Failed to run automation (HTTP ${res.status})`;
+        await this.refreshAll();
+        this.errorBanner = capturedError;
+        return false;
+      }
+
+      this.onNotify?.(
+        `Ran ${auto.name}`,
+        data.artifact
+          ? `Artifact ${data.artifact.name} v${data.artifact.version}`
+          : data.run?.summary,
+      );
+      await this.refreshAll();
+      return true;
+    } catch {
+      this.errorBanner = 'Failed to run automation';
+      return false;
+    } finally {
+      this.runningAutomationId = null;
+      this.updateStatusBanner();
+      this.renderBody();
+      if (restoreFocusToAutoId) {
+        const buttons = this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-run-auto]');
+        for (const btn of buttons) {
+          if (btn.dataset.runAuto === restoreFocusToAutoId && !btn.disabled) {
+            btn.focus();
+            break;
+          }
+        }
+      }
     }
   }
 
