@@ -6292,6 +6292,175 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_pyneb_toolkit_run_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let payload = cgs_core::pyneb_toolkit::PynebToolkitRequest::preset("orion");
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&body).unwrap();
+        assert!(parsed.te_primary_k > 7_000.0 && parsed.te_primary_k < 11_000.0);
+        assert!(parsed.ne_primary_cm3 > 200.0);
+        assert_eq!(parsed.curves.len(), 5);
+        assert_eq!(parsed.intersections.len(), 6);
+        assert_eq!(parsed.ionic_abundances.len(), 4);
+        assert!(parsed.total_abundances.log12_o_h > 7.5 && parsed.total_abundances.log12_o_h < 9.5);
+        assert!(parsed.run_pyneb_py.contains("pn.Diagnostics()"));
+        assert!(parsed.bibtex.contains("Luridiana2015A&A...573A..42L"));
+        assert_eq!(parsed.engine_used, "native_rust");
+    }
+
+    #[tokio::test]
+    async fn test_pyneb_toolkit_status_and_external_fallback_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/pyneb/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status: cgs_core::pyneb_toolkit::PynebExternalEngineStatus =
+            serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status.default_engine, "native_rust");
+        assert!(!status.message.is_empty());
+
+        let mut payload = cgs_core::pyneb_toolkit::PynebToolkitRequest::preset("izw18");
+        payload.engine_mode = cgs_core::pyneb_toolkit::PynebEngineMode::ExternalPyneb;
+        let run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_body = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+            serde_json::from_slice(&run_body).unwrap();
+        assert!(parsed.te_primary_k.is_finite());
+        assert!(parsed.ne_primary_cm3.is_finite());
+        assert!(parsed.engine_used == "native_rust" || parsed.engine_used == "external_pyneb");
+        assert!(parsed.external_engine_note.is_some());
+    }
+
+    #[tokio::test]
+    async fn ppxf_toolkit_run_endpoint_recovers_kinematics_and_rejects_bad_preset() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Valid noiseless fit via POST /api/toolkits/ppxf/run
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/ppxf/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "star_forming_spiral",
+                            "true_v_kms": 95.0,
+                            "true_sigma_kms": 165.0,
+                            "true_h3": 0.04,
+                            "true_h4": -0.02,
+                            "snr": 0.0,
+                            "degree": 2,
+                            "mdegree": 2,
+                            "fit_gas": true,
+                            "velscale_kms": 65.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(j["converged"].as_bool().unwrap());
+        let v = j["stellar"]["v_kms"].as_f64().unwrap();
+        let sig = j["stellar"]["sigma_kms"].as_f64().unwrap();
+        assert!((v - 95.0).abs() < 1.0, "expected V ~ 95, got {v}");
+        assert!((sig - 165.0).abs() < 1.0, "expected sigma ~ 165, got {sig}");
+        assert!(j["run_ppxf_py"]
+            .as_str()
+            .unwrap()
+            .contains("from ppxf.ppxf import ppxf"));
+        assert!(j["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("Cappellari2023MNRAS.526.3273C"));
+        assert_eq!(j["emission_lines"].as_array().unwrap().len(), 6);
+
+        // 2. Invalid preset returns 400 BAD_REQUEST
+        let resp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/ppxf/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": "nonexistent_galaxy_preset" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Dual-Engine bridge status endpoint returns 200 OK with metadata
+        let resp_status = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/ppxf/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_status.status(), StatusCode::OK);
+        let sj: serde_json::Value = serde_json::from_slice(
+            &resp_status.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sj["external_code"].as_str().unwrap(), "ppxf");
+        assert_eq!(sj["install_cmd"].as_str().unwrap(), "pip install ppxf");
+        assert!(sj["native_engine"].as_str().unwrap().contains("Rust"));
+    }
+
+    #[tokio::test]
     async fn test_sed_fitter_run_and_presets_axum() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-sed");
         let app = build_router(state);
@@ -6369,6 +6538,90 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_prospector_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-prospector");
+        let app = build_router(state);
+
+        // 1. Run with continuity SFH preset + explicit override
+        let payload = serde_json::json!({
+            "preset": "dusty_agn_host",
+            "dust2": 1.25,
+            "fagn": 0.30
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: cgs_core::ProspectorRunResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.toolkit_id, "prospector");
+        assert_eq!(parsed.photometry.len(), 18);
+        assert_eq!(parsed.sfh_bins.len(), 5);
+        assert_eq!(parsed.posterior.len(), 5);
+        assert!(parsed.sed.len() > 200);
+        assert!(parsed.run_prospector_py.contains("CSPSpecBasis"));
+        assert!(parsed.run_prospector_py.contains("dynesty"));
+        assert!(parsed.bibtex.contains("Johnson2021ApJS..254...22J"));
+        assert!((parsed.config.dust2 - 1.25).abs() < 1e-6);
+
+        // 2. Run with delayed_tau SFH
+        let payload_tau = serde_json::json!({
+            "sfh_model": "delayed_tau",
+            "redshift": 0.25,
+            "log_mass": 10.6,
+            "tage_gyr": 6.0,
+            "tau_gyr": 1.5
+        });
+        let resp_tau = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload_tau.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tau.status(), StatusCode::OK);
+        let bytes_tau = resp_tau.into_body().collect().await.unwrap().to_bytes();
+        let parsed_tau: cgs_core::ProspectorRunResponse =
+            serde_json::from_slice(&bytes_tau).unwrap();
+        assert_eq!(parsed_tau.sfh_model, cgs_core::ProspectorSfhModel::DelayedTau);
+        assert!(parsed_tau
+            .run_prospector_py
+            .contains("TemplateLibrary[\"parametric_sfh\"]"));
+
+        // 3. Check local external-engine bridge detection endpoint
+        let resp_bridge = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/prospector/bridge")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bridge.status(), StatusCode::OK);
+        let bytes_bridge = resp_bridge.into_body().collect().await.unwrap().to_bytes();
+        let parsed_bridge: cgs_core::ProspectorBridgeStatus =
+            serde_json::from_slice(&bytes_bridge).unwrap();
+        assert_eq!(parsed_bridge.toolkit_id, "prospector");
+        assert!(!parsed_bridge.active_mode.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_cloudy_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
         let app = build_router(state);
@@ -6441,3 +6694,98 @@ use std::io::Read;
         assert!(!j["engine_mode"].as_str().unwrap().is_empty());
         assert!(!j["install_hint"].as_str().unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn test_axum_cigale_toolkit_run_endpoint() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cigale");
+        let app = build_router(state);
+
+        // 1. Valid ULIRG request with Dale+14 dust & SKIRTOR AGN
+        let payload = serde_json::json!({
+            "preset": "ulirg_starburst",
+            "dust_model": "dale2014",
+            "agn_model": "skirtor2016",
+            "av_mag": 2.8,
+            "frac_agn": 0.25,
+            "q_ir": 2.50,
+            "num_points": 240
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let l_abs = json["summary"]["l_abs_lsun"].as_f64().unwrap();
+        let l_dust = json["summary"]["l_dust_lsun"].as_f64().unwrap();
+        let rel_err = json["summary"]["energy_balance_rel_err"].as_f64().unwrap();
+        assert!(l_abs > 0.0);
+        assert!(l_dust > 0.0);
+        assert!((l_dust - l_abs).abs() / l_abs < 1.0e-3);
+        assert!(rel_err < 1.0e-3);
+
+        let sed = json["sed"].as_array().unwrap();
+        assert_eq!(sed.len(), 240);
+        assert!((sed.first().unwrap()["lambda_rest_um"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+        assert!((sed.last().unwrap()["lambda_rest_um"].as_f64().unwrap() - 1.0e6).abs() < 1e-1);
+
+        let ini = json["pcigale_ini"].as_str().unwrap();
+        assert!(ini.contains("[[dale2014]]"));
+        assert!(ini.contains("[[skirtor2016]]"));
+        assert!(ini.contains("normalise = False"));
+        assert!(json["summary"]["m_dust_msun"].is_null());
+        assert!(json["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("Boquien2019A&A...622A.103B"));
+
+        // 2. Reject invalid dust_model with 400 Bad Request
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "dust_model": "invalid_dust" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. GET /api/toolkits/cigale/status reports Dual-Engine availability
+        let status_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/cigale/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_json["toolkit"], "cigale");
+        assert_eq!(status_json["native_available"], true);
+        assert_eq!(status_json["external_engine"], "pcigale");
+        assert_eq!(status_json["mode"], "dual_engine");
+        assert!(status_json["external_available"].is_boolean());
+        if let Some(bin) = status_json["external_binary"].as_str() {
+            assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
