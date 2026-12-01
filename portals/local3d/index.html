@@ -119,6 +119,57 @@ if (themeParam === "light" || themeParam === "dark") {
   document.documentElement.dataset.theme = themeParam;
 }
 
+function finiteParam(key, fallback) {
+  const raw = qs.get(key);
+  if (raw === null || raw.trim() === "") return fallback;
+  const val = Number(raw);
+  return Number.isFinite(val) ? val : fallback;
+}
+
+function isAllowedOrigin(origin) {
+  const expectedOrigin = window.location.origin;
+  const isLoopbackHost =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost" ||
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]";
+  const isTauriParentOrigin =
+    isLoopbackHost &&
+    (origin === "tauri://localhost" ||
+      origin === "http://tauri.localhost" ||
+      origin === "https://tauri.localhost");
+  return expectedOrigin === "null"
+    ? origin === "null"
+    : origin === expectedOrigin || isTauriParentOrigin;
+}
+
+let resolvedParentOrigin = null;
+try {
+  if (document.referrer) {
+    const refOrigin = new URL(document.referrer).origin;
+    if (isAllowedOrigin(refOrigin)) {
+      resolvedParentOrigin = refOrigin;
+    }
+  }
+} catch {
+  // Ignore malformed referrer URL
+}
+
+function resolveParentTargetOrigin() {
+  if (resolvedParentOrigin) return resolvedParentOrigin;
+  if (window.location.origin && window.location.origin !== "null") {
+    return window.location.origin;
+  }
+  return null;
+}
+
+function postToParent(payload) {
+  if (!window.parent || window.parent === window) return;
+  const targetOrigin = resolveParentTargetOrigin();
+  if (!targetOrigin) return;
+  window.parent.postMessage(payload, targetOrigin);
+}
+
 const manifestParams = new URLSearchParams();
 for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
   const v = qs.get(k);
@@ -158,9 +209,9 @@ class LocalStudioApp extends EventTarget {
     this.halfKpc = 200;
     this.selectedId = "custom-ray";
     this.customRay = {
-      impactB: Number(qs.get("impactB") ?? 0.28),
-      azimuthDeg: Number(qs.get("azimuthDeg") ?? 38),
-      inclinationDeg: Number(qs.get("inclinationDeg") ?? 64),
+      impactB: finiteParam("impactB", 0.28),
+      azimuthDeg: finiteParam("azimuthDeg", 38),
+      inclinationDeg: finiteParam("inclinationDeg", 64),
     };
     this.config = {
       viz: {
@@ -234,14 +285,14 @@ class LocalStudioApp extends EventTarget {
     };
     this.dispatchEvent(new CustomEvent("select", { detail: { id: e.id } }));
     syncPickerInputs(this.customRay);
-    if (opts.source !== "parent" && window.parent && window.parent !== window) {
-      window.parent.postMessage({
+    if (opts.source !== "parent") {
+      postToParent({
         type: "cgs-ray-selected",
         rayId: e.id,
         impactB: e.impactB,
         azimuthDeg: e.azimuthDeg,
         inclinationDeg: e.inclinationDeg,
-      }, "*");
+      });
     }
   }
 }
@@ -291,13 +342,11 @@ function attachLocalPicker() {
     syncPickerInputs(app.customRay);
     viewer?.refreshLines?.();
     viewer?.select?.("custom-ray");
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({
-        type: "cgs-ray-selected",
-        rayId: "custom-ray",
-        ...app.customRay,
-      }, "*");
-    }
+    postToParent({
+      type: "cgs-ray-selected",
+      rayId: "custom-ray",
+      ...app.customRay,
+    });
   };
   for (const id of ["lp-b", "lp-az", "lp-inc"]) {
     document.getElementById(id)?.addEventListener("input", onInput);
@@ -322,18 +371,21 @@ mount(root, app, {
   window.__local3dViewer = v;
   v.setStars?.({ on: true });
   attachLocalPicker();
-  if (window.parent && window.parent !== window) {
-    window.parent.postMessage({
-      type: "cgs-local3d-ready",
-      snapshot: v.manifest?.galaxy?.subhalo_id ?? "local-hdf5",
-      halfKpc: h0 ?? 200,
-    }, "*");
-  }
+  postToParent({
+    type: "cgs-local3d-ready",
+    snapshot: v.manifest?.galaxy?.subhalo_id ?? "local-hdf5",
+    halfKpc: h0 ?? 200,
+  });
 }).catch((err) => {
   console.error("[local3d] mount failed:", err);
 });
 
 window.addEventListener("message", (ev) => {
+  if (ev.source && ev.source !== window.parent && ev.source !== window) return;
+  if (!isAllowedOrigin(ev.origin)) return;
+  if (ev.source === window.parent && ev.origin && ev.origin !== "null") {
+    resolvedParentOrigin = ev.origin;
+  }
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {

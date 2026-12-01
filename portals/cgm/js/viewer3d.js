@@ -703,8 +703,9 @@ async function create(app, opts = {}) {
       <div class="v3c-row"><label for="v3-op">opacity</label><input id="v3-op" type="range" min="0" max="1" step="0.01" data-tip="Overall opacity of the volume rendering; volume mode only"><output id="v3-op-o" for="v3-op"></output></div></section>
     <section class="v3c-card" data-group="pick" data-tab="pick"><h2>Pick ray</h2><div class="v3c-pick"></div></section></div></div>
     <div class="v3c-lod" id="v3-lod" aria-hidden="true"></div>`;
-  ctlBox.querySelectorAll(".v3c-seg").forEach(initLiquidSeg);
-  el.querySelectorAll(".v3c-seg").forEach(initLiquidSeg);
+  const liquidSegHandles = [];
+  ctlBox.querySelectorAll(".v3c-seg").forEach(g => { const h = initLiquidSeg(g); if (h) liquidSegHandles.push(h); });
+  el.querySelectorAll(".v3c-seg").forEach(g => { const h = initLiquidSeg(g); if (h) liquidSegHandles.push(h); });
   const q = s => el.querySelector(s) || ctlBox.querySelector(s), canvas = q("canvas"), stage = q(".v3d-stage"), msgEl = q(".v3d-msg");
   /* tune1 F1: the page's range style fills the track up to --pc; keep it at each slider's value (set from code and on input) */
   const fillRanges = () => { for (const i of ctlBox.querySelectorAll('input[type=range]')) { const a = i.min === "" ? 0 : +i.min, b = i.max === "" ? 100 : +i.max;
@@ -877,7 +878,8 @@ vec3 starAt(vec3 p, int l) {`)
   const blitMat = new T.ShaderMaterial({uniforms: {uTex: {value: accRT.texture}}, depthTest: false, depthWrite: false,
     vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`, glslVersion: T.GLSL3});
-  blitScene.add(new T.Mesh(new T.PlaneGeometry(2, 2), blitMat));
+  const blitGeom = new T.PlaneGeometry(2, 2);
+  blitScene.add(new T.Mesh(blitGeom, blitMat));
   const ACC_N = 8, SUB = Array.from({length: ACC_N}, (_, i) => i ? [((0.5 + i * 0.7548776662) % 1) - 0.5, ((0.5 + i * 0.5698402910) % 1) - 0.5] : [0, 0]);   // R2 sequence, px
 
   /* ---- guides: camera-facing R200c ring + L arrow (default off) ---- */
@@ -2854,7 +2856,22 @@ vec3 starAt(vec3 p, int l) {`)
       if (smoothW) { smoothW.terminate(); smoothW = null; for (const [, p] of smoothP) p[1](new Error("viewer disposed")); smoothP.clear(); }
       ro.disconnect(); removeEventListener("tng:select", onSel); removeEventListener("tng:catalog", onCat); removeEventListener("tng:galaxy", onGal);
       document.removeEventListener("fullscreenchange", fsChanged); document.removeEventListener("webkitfullscreenchange", fsChanged); removeEventListener("keydown", onFsKey, true);
-      for (const o of TEX.values()) o.tex.dispose(); RM.lutTex.dispose(); RM.material.dispose(); accRT.dispose(); blitMat.dispose(); controls.dispose(); renderer.dispose(); el.remove(); }});
+      for (const h of liquidSegHandles) h?.dispose?.();
+      liquidSegHandles.length = 0;
+      tfEd.dispose?.();
+      macTex?.dispose(); macTex = null;
+      ring.geometry.dispose(); ring.material.dispose();
+      if (typeof arrow.dispose === "function") arrow.dispose();
+      else arrow.children.forEach(c => { c.geometry?.dispose(); c.material?.dispose(); });
+      lines.geometry.dispose(); lineMat.dispose();
+      for (const c of [...selGroup.children]) { selGroup.remove(c); c.geometry?.dispose(); }
+      selMat.dispose(); dotMat.dispose();
+      volMesh.geometry.dispose(); blitGeom.dispose();
+      for (const o of TEX.values()) o.tex.dispose();
+      TEX.clear();
+      RM.empty1?.dispose(); RM.empty4?.dispose(); tfTex?.dispose();
+      RM.lutTex.dispose(); RM.material.dispose(); accRT.dispose(); blitMat.dispose(); controls.dispose();
+      renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
   setStars({}); setGuides({ring: false, scale: true}); markMode(mode);
   stats.mountAt = Math.round(performance.now());
