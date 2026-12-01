@@ -1035,6 +1035,39 @@ mod tests {
     }
 
     #[test]
+    fn test_fits_loader_handles_multibyte_utf8_cards_without_panic() {
+        let mut payload = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 4.0] {
+            payload.extend_from_slice(&v.to_be_bytes());
+        }
+        // Build a FITS header with multi-byte UTF-8 chars straddling byte offsets 8 and 10
+        let mut header = vec![b' '; FITS_BLOCK_BYTES];
+        let cards: [&[u8]; 8] = [
+            b"SIMPLE  =                    T",
+            b"BITPIX  =                  -32",
+            b"NAXIS   =                    2",
+            b"NAXIS1  =                    2",
+            b"NAXIS2  =                    2",
+            // 7 ASCII bytes + 2-byte 'Å' (0xC3 0x85) -> straddles byte offset 8
+            "1234567Å rest of comment".as_bytes(),
+            // 9 ASCII bytes + 2-byte 'λ' (0xCE 0xBB) -> straddles byte offset 10
+            "COMMENT  λ=1215.67".as_bytes(),
+            b"END",
+        ];
+        for (i, card) in cards.iter().enumerate() {
+            let start = i * FITS_CARD_BYTES;
+            header[start..start + card.len()].copy_from_slice(card);
+        }
+        let mut fits = header;
+        fits.extend_from_slice(&payload);
+        let pad = (FITS_BLOCK_BYTES - (payload.len() % FITS_BLOCK_BYTES)) % FITS_BLOCK_BYTES;
+        fits.extend(std::iter::repeat_n(0u8, pad));
+
+        let cube = parse_fits_cube_from_bytes(&fits).unwrap();
+        assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
     fn test_fits_header_multibyte_utf8_across_card_boundaries_does_not_panic() {
         // Construct a FITS header with multi-byte UTF-8 ('é' = 0xC3 0xA9) spanning byte 8
         // and byte 10 of comment/unknown cards — previously panicked on `&card[..8]` / `&card[8..10]`.

@@ -1401,7 +1401,10 @@ fn strip_url_query_strings(raw: &str) -> String {
         }
 
         // Defense in depth: also redact bare `token=<value>` sequences even without a scheme.
-        if bytes.len().saturating_sub(i) >= 6 && raw[i..i + 6].eq_ignore_ascii_case("token=") {
+        if bytes
+            .get(i..i + 6)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"token="))
+        {
             out.push_str(&raw[i..i + 6]);
             out.push_str("<redacted>");
             i += 6;
@@ -1412,7 +1415,9 @@ fn strip_url_query_strings(raw: &str) -> String {
         }
 
         // Advance by one UTF-8 character.
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -6167,5 +6172,24 @@ with h5py.File({:?}, "w") as f:
         }
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn strip_url_query_strings_handles_multibyte_utf8_boundaries() {
+        // Multi-byte UTF-8 chars (`λ` = 2B, `Å` = 2B, `—` = 3B) straddling i + 6 must not panic.
+        let inputs = [
+            "error at λ=1215.67Å — upstream failed",
+            "abcdeλfgh token=secret123&next=1",
+            "λ=1032Å https://www.tng-project.org/api/dl?token=topsecret&foo=1 — done",
+            "12345—67890",
+        ];
+        for raw in inputs {
+            let scrubbed = strip_url_query_strings(raw);
+            assert!(!scrubbed.contains("secret123"));
+            assert!(!scrubbed.contains("topsecret"));
+        }
+        let redacted = strip_url_query_strings("λ=1215Å TOKEN=abc123&ok=1 — end");
+        assert!(redacted.contains("TOKEN=<redacted>"));
+        assert!(!redacted.contains("abc123"));
     }
 }

@@ -1705,4 +1705,19 @@ mod tests {
             .unwrap();
         assert!(xray_nan.values.iter().all(|v| v.is_finite() && *v == 0.0));
     }
+
+    #[test]
+    fn scale_invariant_percentiles_handles_out_of_range_and_nan_bounds() {
+        let vals = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        for (lo, hi) in [
+            (f64::NAN, 99.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (150.0, 50.0),
+            (f64::INFINITY, f64::NEG_INFINITY),
+        ] {
+            let (z1, z2) = scale_invariant_percentiles(&vals, lo, hi);
+            assert!(z1.is_finite() && z2.is_finite() && z1 <= z2);
+        }
+    }
 }
