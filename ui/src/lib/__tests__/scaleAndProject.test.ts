@@ -298,6 +298,7 @@ describe('.cgsproj.json project bundle round-trip & schema sanitization', () => 
       'tng50-1-subhalo-472-o-vi-analysis',
     );
     assert.equal(buildProjectSlug('!!!', 'fallback-proj'), 'fallback-proj');
+    assert.equal(buildProjectSlug('!!!'), 'halosight-project');
 
     const query = buildLocalFallbackQuery(sampleBundle);
     assert.equal(

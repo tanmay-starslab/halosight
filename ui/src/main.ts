@@ -996,6 +996,9 @@ function bootstrap(): void {
   let openMesaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openAthenaToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openCigaleToolkit = (): void => {};
+  let openRamsesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openCambClassToolkit = (_opts?: { presetId?: string | null }): void => {};
+  let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
   let openGizmoFireToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
@@ -1574,6 +1577,24 @@ function bootstrap(): void {
     'cigaleToolkit',
     () => import('./components/CigaleToolkitModal'),
     (m) => new m.CigaleToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const ramsesToolkitModal = createLazyModal(
+    'ramsesToolkit',
+    () => import('./components/RamsesToolkitModal'),
+    (m) => new m.RamsesToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const cambClassToolkitModal = createLazyModal(
+    'cambClassToolkit',
+    () => import('./components/CambClassToolkitModal'),
+    (m) => new m.CambClassToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const lenstronomyToolkitModal = createLazyModal(
+    'lenstronomyToolkit',
+    () => import('./components/LenstronomyToolkitModal'),
+    (m) => new m.LenstronomyToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const arepoSublinkToolkitModal = createLazyModal(
@@ -2783,6 +2804,22 @@ function bootstrap(): void {
       case 'pcigale':
         openCigaleToolkit();
         return true;
+      case 'ramses':
+      case 'ramses-toolkit':
+      case 'pymses':
+        openRamsesToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'camb-class':
+      case 'camb-class-toolkit':
+      case 'camb':
+      case 'class':
+      case 'classy':
+        openCambClassToolkit({ presetId: presetId ?? undefined });
+        return true;
+      case 'lenstronomy':
+      case 'lenstronomy-toolkit':
+        openLenstronomyToolkit({ presetId: presetId ?? undefined });
+        return true;
       case 'arepo-sublink':
       case 'arepo-sublink-toolkit':
       case 'arepo':
@@ -3968,6 +4005,18 @@ function bootstrap(): void {
     void cigaleToolkitModal.open();
   };
 
+  openRamsesToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void ramsesToolkitModal.open(opts);
+  };
+
+  openCambClassToolkit = (opts?: { presetId?: string | null }) => {
+    void cambClassToolkitModal.open(opts);
+  };
+
+  openLenstronomyToolkit = (opts?: { presetId?: string | null }) => {
+    void lenstronomyToolkitModal.open(opts);
+  };
+
   openArepoSublinkToolkit = (opts?: { presetId?: string | null }) => {
     void arepoSublinkToolkitModal.open(opts);
   };
@@ -4987,6 +5036,9 @@ function bootstrap(): void {
     onOpenMesaToolkit: () => openMesaToolkit(),
     onOpenAthenaToolkit: () => openAthenaToolkit(),
     onOpenCigaleToolkit: () => openCigaleToolkit(),
+    onOpenRamsesToolkit: () => openRamsesToolkit(),
+    onOpenCambClassToolkit: () => openCambClassToolkit(),
+    onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
     onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
     onOpenPhoebeToolkit: () => openPhoebeToolkit(),
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),

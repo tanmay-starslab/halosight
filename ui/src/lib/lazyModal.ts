@@ -131,9 +131,19 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
 
     modalManager.open(id, () => {
       if (instance) {
+        const cached = instance;
         pendingOpen = false;
-        void invoke(instance);
-        resolvedPromise = Promise.resolve(instance);
+        try {
+          resolvedPromise = Promise.resolve(invoke(cached))
+            .then(() => cached)
+            .catch((err) => {
+              opts.onError?.(err, id);
+              return null;
+            });
+        } catch (err) {
+          opts.onError?.(err, id);
+          resolvedPromise = Promise.resolve(null);
+        }
         return;
       }
 
@@ -144,8 +154,9 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
             return loaded;
           }
           pendingOpen = false;
-          void invoke(loaded);
-          return loaded;
+          return Promise.resolve()
+            .then(() => invoke(loaded))
+            .then(() => loaded);
         })
         .catch((err) => {
           if (token === openToken) {

@@ -1,4 +1,4 @@
-# Cosmic Gas Studio Reproducible Verification Benchmark Summary
+# HaloSight Reproducible Verification Benchmark Summary
 
 - **Software Version:** `0.6.0` (MIT License)
 - **Generated (UTC):** `2026-11-27T08:25:47Z`

@@ -1,0 +1,1506 @@
+//! Dual-Engine RAMSES / Pymses AMR Octree Hydrodynamics Studio (Teyssier 2002).
+//!
+//! Pure-Rust adaptive mesh refinement (AMR) octree physics engine with reproducible
+//! `ramses.nml` Fortran namelist, `run_pymses.py` analysis script, BibTeX citation
+//! exporters, and a cached, bounded-timeout (`<= 2.5s`), path-free local bridge probe
+//! for `ramses`, `pymses`, and `yt`.
+//!
+//! Physics modules:
+//! 1. **Octree Refinement Hierarchy (`levelmin..=levelmax`)**:
+//!    Exact physical cell resolution $\Delta x(\ell) = L_{\mathrm{phys}} / 2^\ell$,
+//!    quasi-Lagrangian + Jeans refinement cell/oct counts, strictly conserved leaf
+//!    volume & mass filling fractions, RAMSES hydro/MHD/RT memory footprint, and
+//!    CFL sub-cycling timesteps.
+//! 2. **Truelove (1997) Jeans-Length & Polytropic Pressure-Floor Diagnostics**:
+//!    Jeans length $\lambda_J(n_H, T)$, Truelove resolution number $N_J = \lambda_J / \Delta x_{\min}$,
+//!    polytropic EOS floor $T_{\mathrm{poly}}(n_H) = T_{\mathrm{floor}} (n_H / n_\star)^{\gamma_{\mathrm{poly}} - 1}$,
+//!    and minimum Jeans temperature required to prevent artificial fragmentation.
+//! 3. **RT/MHD Star-Formation Efficiency & Turbulent Mach-Number Density PDF**:
+//!    Log-normal volume- and mass-weighted density PDFs $p_V(s), p_M(s)$ with MHD
+//!    plasma-$\beta$ variance suppression (Molina+12; Federrath & Klessen 2012),
+//!    multi-freefall star-formation efficiency $\varepsilon_{\mathrm{ff}}$, and
+//!    RAMSES-RT photoionization suppression (Rosdahl+13, 15).
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// --- Exact CGS & Astrophysical Constants ---
+const G_CGS: f64 = 6.674_30e-8; // cm^3 g^-1 s^-2
+const K_B_CGS: f64 = 1.380_649e-16; // erg K^-1
+const M_P_CGS: f64 = 1.672_621_923_69e-24; // g
+const M_SUN_G: f64 = 1.988_47e33; // g
+const PC_CM: f64 = 3.085_677_581_491_367e18; // cm
+const YR_S: f64 = 3.155_76e7; // s
+const X_HYDROGEN: f64 = 0.76; // Primordial H mass fraction
+const MU_H: f64 = 1.0 / X_HYDROGEN; // ~1.3158
+const GAMMA_AD: f64 = 5.0 / 3.0; // Monatomic adiabatic index
+const H_HUBBLE: f64 = 0.6774; // Planck15/18 dimensionless Hubble parameter
+const CFL_COURANT: f64 = 0.8; // Canonical RAMSES Courant factor
+
+/// Shared total probe budget across all local candidates (`<= 2.5s`).
+const BRIDGE_PROBE_BUDGET: Duration = Duration::from_millis(2400);
+/// Cache TTL for the local bridge probe.
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Canonical BibTeX citations for RAMSES, Truelove Jeans floor, RAMSES-RT,
+/// Federrath & Klessen turbulent SF, and Pymses.
+pub const RAMSES_BIBTEX: &str = r#"@ARTICLE{Teyssier2002A&A...385..337T,
+       author = {{Teyssier}, R.},
+        title = "{Cosmological hydrodynamics with adaptive mesh refinement. A new high resolution code called RAMSES}",
+      journal = {\aap},
+         year = 2002,
+        month = apr,
+       volume = {385},
+        pages = {337-364},
+          doi = {10.1051/0004-6361:20011817}
+}
+
+@ARTICLE{Truelove1997ApJ...489L.179T,
+       author = {{Truelove}, J.~K. and {Klein}, R.~I. and {McKee}, C.~F. and {Holliman}, J.~H. and {Howell}, L.~H. and {Greenough}, J.~A.},
+        title = "{The Jeans Condition: A New Constraint on Spatial Resolution in Simulations of Isothermal Self-Gravitational Hydrodynamics}",
+      journal = {\apjl},
+         year = 1997,
+        month = nov,
+       volume = {489},
+       number = {2},
+        pages = {L179-L183},
+          doi = {10.1086/310975}
+}
+
+@ARTICLE{Rosdahl2013MNRAS.436.2188R,
+       author = {{Rosdahl}, J. and {Blaizot}, J. and {Aubert}, D. and {Stranex}, T. and {Teyssier}, R.},
+        title = "{RAMSES-RT: radiation hydrodynamics in the cosmological context}",
+      journal = {\mnras},
+         year = 2013,
+        month = dec,
+       volume = {436},
+       number = {3},
+        pages = {2188-2231},
+          doi = {10.1093/mnras/stt1722}
+}
+
+@ARTICLE{Federrath2012ApJ...761..156F,
+       author = {{Federrath}, C. and {Klessen}, R.~S.},
+        title = "{The Star Formation Rate of Turbulent Magnetized Clouds: Comparing Theory, Simulations, and Observations}",
+      journal = {\apj},
+         year = 2012,
+        month = dec,
+       volume = {761},
+       number = {2},
+          eid = {156},
+        pages = {156},
+          doi = {10.1088/0004-637X/761/2/156}
+}
+
+@INPROCEEDINGS{Labadens2012ASPC..461..837L,
+       author = {{Labadens}, M. and {Chapon}, D. and {Pomar{\`e}de}, D. and {Teyssier}, R.},
+        title = "{Visualization of Octree Adaptive Mesh Refinement (AMR) in Astrophysical Simulations}",
+    booktitle = {Astronomical Data Analysis Software and Systems XXI},
+         year = 2012,
+       series = {ASP Conference Series},
+       volume = {461},
+        pages = {837}
+}"#;
+
+/// Curated RAMSES AMR simulation presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RamsesPreset {
+    #[default]
+    CosmoZoomCgm,
+    IsolatedDiskIsm,
+    GmcTurbulentCollapse,
+    HighzRtReionization,
+    ClusterIcmMhd,
+}
+
+impl RamsesPreset {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cosmo_zoom_cgm" | "cosmo_zoom" | "cgm_zoom" | "zoom" => Some(Self::CosmoZoomCgm),
+            "isolated_disk_ism" | "disk_ism" | "isolated_disk" | "disk" => {
+                Some(Self::IsolatedDiskIsm)
+            }
+            "gmc_turbulent_collapse" | "gmc" | "turbulent_gmc" => Some(Self::GmcTurbulentCollapse),
+            "highz_rt_reionization" | "reionization" | "ramses_rt" | "rt" => {
+                Some(Self::HighzRtReionization)
+            }
+            "cluster_icm_mhd" | "cluster" | "icm_mhd" | "icm" => Some(Self::ClusterIcmMhd),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::CosmoZoomCgm => "cosmo_zoom_cgm",
+            Self::IsolatedDiskIsm => "isolated_disk_ism",
+            Self::GmcTurbulentCollapse => "gmc_turbulent_collapse",
+            Self::HighzRtReionization => "highz_rt_reionization",
+            Self::ClusterIcmMhd => "cluster_icm_mhd",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CosmoZoomCgm => "Cosmological Zoom-In CGM (z = 2.0)",
+            Self::IsolatedDiskIsm => "Isolated Disk Galaxy ISM (z = 0.0)",
+            Self::GmcTurbulentCollapse => "Turbulent GMC Collapse (100 pc)",
+            Self::HighzRtReionization => "High-z RAMSES-RT Reionization (z = 7.0)",
+            Self::ClusterIcmMhd => "Galaxy Cluster ICM MHD (z = 0.1)",
+        }
+    }
+
+    /// Whether this preset is a cosmological expansion run (`cosmo=.true.`) rather than
+    /// a non-cosmological isolated box (`cosmo=.false.`).
+    pub fn is_cosmological(self) -> bool {
+        !matches!(self, Self::IsolatedDiskIsm | Self::GmcTurbulentCollapse)
+    }
+
+    pub fn default_request(self) -> RamsesToolkitRequest {
+        match self {
+            Self::CosmoZoomCgm => RamsesToolkitRequest {
+                preset: Some(self.id().to_string()),
+                run_name: "cosmo_zoom_cgm".to_string(),
+                cosmo_enabled: Some(true),
+                box_len_mpc_h: 25.0,
+                redshift: 2.0,
+                levelmin: 8,
+                levelmax: 18,
+                m_refine: 8.0,
+                jeans_ncells: 4,
+                t_floor_k: 100.0,
+                gamma_poly: 2.0,
+                n_star_cm3: 10.0,
+                mach_number: 6.5,
+                virial_alpha: 1.6,
+                b_turb: 0.40,
+                plasma_beta: 10.0,
+                eps_star_base: 0.02,
+                rt_enabled: true,
+                mhd_enabled: true,
+            },
+            Self::IsolatedDiskIsm => RamsesToolkitRequest {
+                preset: Some(self.id().to_string()),
+                run_name: "isolated_disk_ism".to_string(),
+                cosmo_enabled: Some(false),
+                box_len_mpc_h: 0.06,
+                redshift: 0.0,
+                levelmin: 7,
+                levelmax: 15,
+                m_refine: 8.0,
+                jeans_ncells: 8,
+                t_floor_k: 50.0,
+                gamma_poly: 2.0,
+                n_star_cm3: 50.0,
+                mach_number: 10.0,
+                virial_alpha: 1.3,
+                b_turb: 0.45,
+                plasma_beta: 4.0,
+                eps_star_base: 0.02,
+                rt_enabled: true,
+                mhd_enabled: true,
+            },
+            Self::GmcTurbulentCollapse => RamsesToolkitRequest {
+                preset: Some(self.id().to_string()),
+                run_name: "gmc_turbulent_collapse".to_string(),
+                cosmo_enabled: Some(false),
+                box_len_mpc_h: 0.0001,
+                redshift: 0.0,
+                levelmin: 6,
+                levelmax: 14,
+                m_refine: 4.0,
+                jeans_ncells: 16,
+                t_floor_k: 10.0,
+                gamma_poly: 1.333,
+                n_star_cm3: 1000.0,
+                mach_number: 12.0,
+                virial_alpha: 1.1,
+                b_turb: 0.50,
+                plasma_beta: 1.5,
+                eps_star_base: 0.05,
+                rt_enabled: false,
+                mhd_enabled: true,
+            },
+            Self::HighzRtReionization => RamsesToolkitRequest {
+                preset: Some(self.id().to_string()),
+                run_name: "highz_rt_reionization".to_string(),
+                cosmo_enabled: Some(true),
+                box_len_mpc_h: 10.0,
+                redshift: 7.0,
+                levelmin: 8,
+                levelmax: 16,
+                m_refine: 8.0,
+                jeans_ncells: 4,
+                t_floor_k: 200.0,
+                gamma_poly: 2.0,
+                n_star_cm3: 5.0,
+                mach_number: 8.0,
+                virial_alpha: 2.0,
+                b_turb: 0.40,
+                plasma_beta: 20.0,
+                eps_star_base: 0.01,
+                rt_enabled: true,
+                mhd_enabled: false,
+            },
+            Self::ClusterIcmMhd => RamsesToolkitRequest {
+                preset: Some(self.id().to_string()),
+                run_name: "cluster_icm_mhd".to_string(),
+                cosmo_enabled: Some(true),
+                box_len_mpc_h: 50.0,
+                redshift: 0.1,
+                levelmin: 7,
+                levelmax: 15,
+                m_refine: 8.0,
+                jeans_ncells: 4,
+                t_floor_k: 10_000.0,
+                gamma_poly: 1.667,
+                n_star_cm3: 0.1,
+                mach_number: 1.8,
+                virial_alpha: 3.5,
+                b_turb: 0.35,
+                plasma_beta: 80.0,
+                eps_star_base: 0.01,
+                rt_enabled: false,
+                mhd_enabled: true,
+            },
+        }
+    }
+}
+
+/// Request payload for the RAMSES / Pymses AMR Octree Hydrodynamics Studio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RamsesToolkitRequest {
+    pub preset: Option<String>,
+    pub run_name: String,
+    /// Cosmological run mode (`Some(true)` -> `cosmo=.true.`, `Some(false)` -> isolated box).
+    /// When `None`, derived from `preset` (defaults to cosmological when no preset is specified).
+    #[serde(default)]
+    pub cosmo_enabled: Option<bool>,
+    /// Simulation box length (comoving Mpc/h for cosmological runs; physical Mpc for isolated runs).
+    pub box_len_mpc_h: f64,
+    /// Cosmological redshift z.
+    pub redshift: f64,
+    /// Coarsest AMR octree level (root grid 2^levelmin per side).
+    pub levelmin: u32,
+    /// Finest AMR octree level.
+    pub levelmax: u32,
+    /// Quasi-Lagrangian refinement mass threshold (cells/particles per oct).
+    pub m_refine: f64,
+    /// Target Jeans cells per Jeans length (`jeans_refine`).
+    pub jeans_ncells: u32,
+    /// Polytropic pressure-floor normalization temperature at `n_star` (K).
+    pub t_floor_k: f64,
+    /// Polytropic EOS index `g_star` (e.g. 2.0 for Jeans-safe pressure floor).
+    pub gamma_poly: f64,
+    /// Star-formation density threshold `n_star` (H cm^-3).
+    pub n_star_cm3: f64,
+    /// Turbulent 3D sonic Mach number.
+    pub mach_number: f64,
+    /// Cloud virial parameter alpha_vir.
+    pub virial_alpha: f64,
+    /// Turbulence forcing parameter b (0.33 solenoidal .. 1.0 compressive).
+    pub b_turb: f64,
+    /// Thermal-to-magnetic plasma beta (active when `mhd_enabled` is true).
+    pub plasma_beta: f64,
+    /// Baseline sub-grid star-formation efficiency per freefall time.
+    pub eps_star_base: f64,
+    /// Enable RAMSES-RT radiative transfer module.
+    pub rt_enabled: bool,
+    /// Enable constrained-transport MHD solver.
+    pub mhd_enabled: bool,
+}
+
+impl Default for RamsesToolkitRequest {
+    fn default() -> Self {
+        RamsesPreset::CosmoZoomCgm.default_request()
+    }
+}
+
+/// Per-level AMR octree statistics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamsesOctreeLevel {
+    pub level: u32,
+    pub dx_pc: f64,
+    pub dx_kpc: f64,
+    pub cell_count: u64,
+    pub oct_count: u64,
+    pub volume_fraction: f64,
+    pub mass_fraction: f64,
+    pub memory_mb: f64,
+    pub cfl_dt_kyr: f64,
+    pub subcycle_factor: u64,
+}
+
+/// Jeans-length & polytropic pressure-floor diagnostic point vs hydrogen density.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamsesJeansPoint {
+    pub log10_nh: f64,
+    pub t_eq_k: f64,
+    pub t_poly_k: f64,
+    pub t_eff_k: f64,
+    pub t_truelove_k: f64,
+    pub p_eff_k_cm3: f64,
+    pub lambda_j_pc: f64,
+    pub n_jeans: f64,
+    pub truelove_safe: bool,
+}
+
+/// Log-normal turbulent density PDF sample point in s = ln(rho / rho_0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamsesMachPdfPoint {
+    pub s: f64,
+    pub log10_rho_ratio: f64,
+    pub p_vol: f64,
+    pub p_mass: f64,
+    pub above_crit: bool,
+}
+
+/// High-level summary KPIs for the RAMSES AMR diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamsesSummary {
+    pub box_len_phys_kpc: f64,
+    pub dx_min_pc: f64,
+    pub dx_max_kpc: f64,
+    pub dynamic_range: u64,
+    pub total_cells: u64,
+    pub total_octs: u64,
+    pub total_memory_gb: f64,
+    pub peak_level: u32,
+    pub min_jeans_cells: f64,
+    pub truelove_satisfied: bool,
+    pub jeans_mass_at_nstar_msun: f64,
+    pub sigma_s: f64,
+    pub s_crit: f64,
+    pub dense_mass_fraction: f64,
+    pub eps_ff_eff: f64,
+    pub freefall_time_nstar_myr: f64,
+    pub depletion_time_myr: f64,
+    pub rt_suppression_factor: f64,
+    pub mhd_variance_factor: f64,
+}
+
+/// Full response returned by `run_ramses_toolkit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamsesToolkitResponse {
+    pub preset_id: Option<String>,
+    pub preset_label: String,
+    pub run_name: String,
+    pub cosmo_enabled: bool,
+    pub levelmin: u32,
+    pub levelmax: u32,
+    pub rt_enabled: bool,
+    pub mhd_enabled: bool,
+    pub summary: RamsesSummary,
+    pub octree_levels: Vec<RamsesOctreeLevel>,
+    pub jeans_curve: Vec<RamsesJeansPoint>,
+    pub mach_pdf: Vec<RamsesMachPdfPoint>,
+    pub ramses_nml: String,
+    pub pymses_script: String,
+    pub bibtex: String,
+}
+
+/// Path-free local external-engine bridge status for RAMSES / Pymses / yt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamsesBridgeStatus {
+    pub toolkit: String,
+    pub native_engine: String,
+    pub native_available: bool,
+    pub external_engine: String,
+    pub external_available: bool,
+    pub ramses_available: bool,
+    pub ramses_version: Option<String>,
+    pub pymses_available: bool,
+    pub pymses_version: Option<String>,
+    pub yt_available: bool,
+    pub yt_version: Option<String>,
+    pub default_engine: String,
+    pub export_format: String,
+    pub message: String,
+}
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RamsesBridgeStatus)>>> = OnceLock::new();
+
+/// Sanitize any user-supplied identifier to `[A-Za-z0-9_-]` (max 48 chars) for safe
+/// embedding in `ramses.nml` and `run_pymses.py`.
+pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitize a version string returned from an external tool (never includes path separators).
+fn sanitize_version_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    let cleaned: String = first_line
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Run a read-only subprocess with a strict deadline, killing and reaping on timeout.
+fn run_command_bounded(program: &str, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let poll_step = Duration::from_millis(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut buf = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(4096).read_to_string(&mut buf);
+                }
+                return Some((status.success(), buf));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(poll_step);
+                if !sleep_for.is_zero() {
+                    thread::sleep(sleep_for);
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Execute an uncached bounded-timeout (`<= 2.5s` shared deadline) local probe for
+/// `ramses` binary and Python `pymses` / `yt` packages. Never exposes filesystem paths.
+fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
+    let deadline = Instant::now() + BRIDGE_PROBE_BUDGET;
+
+    // 1. Check RAMSES binary candidates (shared deadline)
+    let mut ramses_available = false;
+    let mut ramses_version: Option<String> = None;
+    for candidate in ["ramses3d", "ramses"] {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some((ok, out)) = run_command_bounded(candidate, &["--version"], deadline) {
+            if ok {
+                ramses_available = true;
+                ramses_version = sanitize_version_token(&out).or_else(|| Some("detected".to_string()));
+                break;
+            }
+        }
+    }
+
+    // 2. Check Python `pymses` and `yt` in a single bounded invocation (never printing sys.executable)
+    let mut pymses_available = false;
+    let mut pymses_version: Option<String> = None;
+    let mut yt_available = false;
+    let mut yt_version: Option<String> = None;
+
+    const PY_PROBE: &str = concat!(
+        "import importlib\n",
+        "for mod in ('pymses', 'yt'):\n",
+        "    try:\n",
+        "        m = importlib.import_module(mod)\n",
+        "        v = str(getattr(m, '__version__', 'installed'))\n",
+        "        print(f'{mod}=1:{v}')\n",
+        "    except Exception:\n",
+        "        print(f'{mod}=0:')\n"
+    );
+
+    if Instant::now() < deadline {
+        if let Some((ok, out)) = run_command_bounded("python3", &["-c", PY_PROBE], deadline) {
+            if ok {
+                for line in out.lines() {
+                    if let Some(rest) = line.strip_prefix("pymses=1:") {
+                        pymses_available = true;
+                        pymses_version = sanitize_version_token(rest)
+                            .or_else(|| Some("installed".to_string()));
+                    } else if let Some(rest) = line.strip_prefix("yt=1:") {
+                        yt_available = true;
+                        yt_version = sanitize_version_token(rest)
+                            .or_else(|| Some("installed".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let external_available = ramses_available || pymses_available || yt_available;
+    let message = if external_available {
+        let mut found = Vec::new();
+        if ramses_available {
+            found.push("ramses");
+        }
+        if pymses_available {
+            found.push("pymses");
+        }
+        if yt_available {
+            found.push("yt");
+        }
+        format!(
+            "Local external bridge detected ({}); Native Rust AMR solver and script exporters are ready.",
+            found.join(", ")
+        )
+    } else {
+        "Running in Native Rust AMR Studio mode; export ramses.nml and run_pymses.py for HPC execution."
+            .to_string()
+    };
+
+    RamsesBridgeStatus {
+        toolkit: "ramses".to_string(),
+        native_engine: "Instant Rust AMR Octree Solver".to_string(),
+        native_available: true,
+        external_engine: "RAMSES / Pymses / yt".to_string(),
+        external_available,
+        ramses_available,
+        ramses_version,
+        pymses_available,
+        pymses_version,
+        yt_available,
+        yt_version,
+        default_engine: "native_rust".to_string(),
+        export_format: "ramses.nml + run_pymses.py".to_string(),
+        message,
+    }
+}
+
+/// Cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 2.5s`), path-free local probe.
+pub fn probe_local_ramses_bridge() -> RamsesBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((captured_at, ref status)) = *guard {
+            if captured_at.elapsed() < BRIDGE_CACHE_TTL {
+                return status.clone();
+            }
+        }
+    }
+    let fresh = probe_local_ramses_bridge_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+/// Abramowitz & Stegun (7.1.26) error function approximation (max error < 1.5e-7).
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+/// Mean molecular weight transitioning smoothly from ionized (~0.60) to neutral/molecular (~1.22).
+fn mean_molecular_weight(n_h: f64, temp_k: f64) -> f64 {
+    let x_ion = 1.0 / (1.0 + (8000.0 / temp_k.max(10.0)).powf(3.0));
+    let x_mol = 1.0 / (1.0 + (100.0 / n_h.max(1e-8)).powf(1.5));
+    let mu_neutral = 1.22 + 0.90 * x_mol * (1.0 - x_ion);
+    0.60 * x_ion + mu_neutral * (1.0 - x_ion)
+}
+
+/// Cooling-equilibrium ISM/CGM thermal curve T_eq(n_H) in Kelvin.
+fn equilibrium_temperature_k(n_h: f64, rt_enabled: bool, redshift: f64) -> f64 {
+    let log_n = n_h.max(1e-7).log10();
+    // Smooth transition: hot CGM/ICM (~1e6 K at n < 1e-3) -> WNM (1e4 K) -> CNM/molecular (15-80 K)
+    let w_hot = 1.0 / (1.0 + ((log_n + 3.0) * 2.2).exp());
+    let w_cold = 1.0 / (1.0 + (-(log_n - 0.5) * 1.6).exp());
+    let t_hot = 1.2e6 * (1.0 + 0.08 * redshift).min(2.5);
+    let t_warm = if rt_enabled { 1.4e4 } else { 9.0e3 };
+    let t_cold = if rt_enabled { 45.0 } else { 15.0 };
+    let t_base = w_hot * t_hot + (1.0 - w_hot) * ((1.0 - w_cold) * t_warm + w_cold * t_cold);
+    let t_cmb = 2.7255 * (1.0 + redshift.max(0.0));
+    t_base.max(t_cmb)
+}
+
+fn validate_finite(name: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err(format!("Parameter '{name}' must be finite."));
+    }
+    Ok(())
+}
+
+/// Resolve whether a request runs in cosmological (`cosmo=.true.`) or isolated (`cosmo=.false.`) mode.
+pub fn resolve_cosmo_enabled(
+    req: &RamsesToolkitRequest,
+    resolved_preset: Option<RamsesPreset>,
+) -> bool {
+    req.cosmo_enabled.unwrap_or_else(|| {
+        resolved_preset
+            .map(|p| p.is_cosmological())
+            .unwrap_or(true)
+    })
+}
+
+/// Validate and normalize request parameters, returning `Err` on unknown preset or non-finite values.
+pub fn validate_request(req: &RamsesToolkitRequest) -> Result<(Option<RamsesPreset>, RamsesToolkitRequest), String> {
+    let resolved_preset = match req.preset.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match RamsesPreset::from_name(raw) {
+            Some(p) => Some(p),
+            None => return Err(format!("Unknown RAMSES preset '{raw}'.")),
+        },
+        _ => None,
+    };
+
+    validate_finite("box_len_mpc_h", req.box_len_mpc_h)?;
+    validate_finite("redshift", req.redshift)?;
+    validate_finite("m_refine", req.m_refine)?;
+    validate_finite("t_floor_k", req.t_floor_k)?;
+    validate_finite("gamma_poly", req.gamma_poly)?;
+    validate_finite("n_star_cm3", req.n_star_cm3)?;
+    validate_finite("mach_number", req.mach_number)?;
+    validate_finite("virial_alpha", req.virial_alpha)?;
+    validate_finite("b_turb", req.b_turb)?;
+    validate_finite("plasma_beta", req.plasma_beta)?;
+    validate_finite("eps_star_base", req.eps_star_base)?;
+
+    let cosmo_enabled = resolve_cosmo_enabled(req, resolved_preset);
+    let mut clean = req.clone();
+    clean.preset = resolved_preset.map(|p| p.id().to_string());
+    clean.run_name = sanitize_identifier(&req.run_name, "ramses_amr_run");
+    clean.cosmo_enabled = Some(cosmo_enabled);
+    clean.box_len_mpc_h = req.box_len_mpc_h.clamp(1.0e-5, 500.0);
+    clean.redshift = if cosmo_enabled {
+        req.redshift.clamp(0.0, 20.0)
+    } else {
+        0.0
+    };
+    clean.levelmin = req.levelmin.clamp(4, 12);
+    clean.levelmax = req.levelmax.clamp(clean.levelmin + 1, 24);
+    clean.m_refine = req.m_refine.clamp(1.0, 64.0);
+    clean.jeans_ncells = req.jeans_ncells.clamp(1, 64);
+    clean.t_floor_k = req.t_floor_k.clamp(5.0, 1.0e6);
+    clean.gamma_poly = req.gamma_poly.clamp(1.0, 2.5);
+    clean.n_star_cm3 = req.n_star_cm3.clamp(1.0e-3, 1.0e5);
+    clean.mach_number = req.mach_number.clamp(0.3, 40.0);
+    clean.virial_alpha = req.virial_alpha.clamp(0.2, 20.0);
+    clean.b_turb = req.b_turb.clamp(0.25, 1.0);
+    clean.plasma_beta = req.plasma_beta.clamp(0.05, 1.0e4);
+    clean.eps_star_base = req.eps_star_base.clamp(1.0e-4, 0.5);
+
+    Ok((resolved_preset, clean))
+}
+
+/// Generate a reproducible `ramses.nml` Fortran namelist matching the validated parameters.
+pub fn generate_ramses_nml(req: &RamsesToolkitRequest) -> String {
+    let run_id = sanitize_identifier(&req.run_name, "ramses_amr_run");
+    let resolved_preset = req.preset.as_deref().and_then(RamsesPreset::from_name);
+    let cosmo_enabled = resolve_cosmo_enabled(req, resolved_preset);
+    let cosmo_flag = if cosmo_enabled { ".true." } else { ".false." };
+    let hydro_flag = ".true.";
+    let rt_flag = if req.rt_enabled { ".true." } else { ".false." };
+    let riemann_solver = if req.mhd_enabled { "hlld" } else { "hllc" };
+    let n_levels = (req.levelmax.saturating_sub(req.levelmin) + 1) as usize;
+    let m_refine_list = vec![format!("{:.1}", req.m_refine); n_levels].join(", ");
+    let jeans_list = vec![format!("{}", req.jeans_ncells); n_levels].join(", ");
+    let aexp_init = 1.0 / (1.0 + req.redshift.max(0.0));
+
+    let header_meta = if cosmo_enabled {
+        format!(
+            "! Run: {run_id} | Mode: cosmological | Box: {box_len:.5} Mpc/h | z = {z:.3} | Levels: {lmin}..{lmax}",
+            box_len = req.box_len_mpc_h,
+            z = req.redshift,
+            lmin = req.levelmin,
+            lmax = req.levelmax,
+        )
+    } else {
+        format!(
+            "! Run: {run_id} | Mode: isolated | Box: {box_len:.5} Mpc | Levels: {lmin}..{lmax}",
+            box_len = req.box_len_mpc_h,
+            lmin = req.levelmin,
+            lmax = req.levelmax,
+        )
+    };
+
+    let init_params = if cosmo_enabled {
+        format!(
+            "&INIT_PARAMS\n\
+filetype='grafic'\n\
+initfile(1)='ic_{run_id}'\n\
+aexp_ini={aexp:.6}\n\
+/",
+            aexp = aexp_init,
+        )
+    } else {
+        format!(
+            "&INIT_PARAMS\n\
+filetype='ascii'\n\
+initfile(1)='ic_{run_id}'\n\
+nregion=1\n\
+region_type(1)='square'\n\
+x_center=0.5\n\
+y_center=0.5\n\
+z_center=0.5\n\
+length_x=1.0\n\
+length_y=1.0\n\
+length_z=1.0\n\
+/"
+        )
+    };
+
+    let physics_uvb = if cosmo_enabled {
+        "haardt_madau=.true.\nz_reion=8.5\n"
+    } else {
+        "haardt_madau=.false.\n"
+    };
+
+    let mut nml = format!(
+        "! RAMSES AMR Namelist generated by HaloSight RAMSES/Pymses Studio\n\
+{header_meta}\n\
+\n\
+&RUN_PARAMS\n\
+cosmo={cosmo_flag}\n\
+pic=.true.\n\
+poisson=.true.\n\
+hydro={hydro_flag}\n\
+rt={rt_flag}\n\
+nrestart=0\n\
+nremap=10\n\
+nsubcycle=1,2\n\
+verbose=.false.\n\
+/\n\
+\n\
+{init_params}\n\
+\n\
+&AMR_PARAMS\n\
+levelmin={lmin}\n\
+levelmax={lmax}\n\
+ngridmax=2000000\n\
+npartmax=4000000\n\
+boxlen={box_len:.6}\n\
+/\n\
+\n\
+&HYDRO_PARAMS\n\
+gamma=1.6666667\n\
+courant_factor={cfl:.2}\n\
+scheme='muscl'\n\
+slope_type=1\n\
+riemann='{riemann}'\n\
+/\n\
+\n\
+&PHYSICS_PARAMS\n\
+cooling=.true.\n\
+{physics_uvb}\
+T2_star={t_floor:.2}\n\
+g_star={gamma_poly:.4}\n\
+n_star={n_star:.4}\n\
+eps_star={eps_star:.4}\n\
+/\n\
+\n\
+&REFINE_PARAMS\n\
+m_refine={m_refine_list}\n\
+jeans_refine={jeans_list}\n\
+interpol_var=1\n\
+interpol_type=0\n\
+/\n",
+        box_len = req.box_len_mpc_h,
+        lmin = req.levelmin,
+        lmax = req.levelmax,
+        cfl = CFL_COURANT,
+        riemann = riemann_solver,
+        t_floor = req.t_floor_k,
+        gamma_poly = req.gamma_poly,
+        n_star = req.n_star_cm3,
+        eps_star = req.eps_star_base,
+        m_refine_list = m_refine_list,
+        jeans_list = jeans_list,
+    );
+
+    if req.rt_enabled {
+        nml.push_str(
+            "\n&RT_PARAMS\n\
+rt_c_fraction=0.01\n\
+rt_star=.true.\n\
+rt_esc_frac=0.20\n\
+rt_flux_scheme='glf'\n\
+/\n",
+        );
+    }
+
+    nml
+}
+
+/// Generate a reproducible `run_pymses.py` analysis script for Pymses / yt.
+pub fn generate_pymses_script(req: &RamsesToolkitRequest, summary: &RamsesSummary) -> String {
+    let run_id = sanitize_identifier(&req.run_name, "ramses_amr_run");
+    format!(
+        r#"#!/usr/bin/env python3
+"""Reproducible Pymses / yt AMR Octree Analysis Script (HaloSight RAMSES Studio).
+
+Run ID      : {run_id}
+AMR Levels  : levelmin={lmin}, levelmax={lmax} (dx_min={dx_min:.3} pc)
+Truelove NJ : min N_J={min_nj:.2} ({truelove_str})
+Turbulence  : Mach={mach:.2}, alpha_vir={alpha:.2}, eps_ff={eps_ff:.4}
+"""
+
+from pathlib import Path
+import numpy as np
+
+RUN_ID = "{run_id}"
+OUTPUT_DIR = Path("./output_00001")
+LEVELMIN = {lmin}
+LEVELMAX = {lmax}
+T_FLOOR_K = {t_floor:.2}
+GAMMA_POLY = {gamma_poly:.4}
+N_STAR_CM3 = {n_star:.4}
+
+
+def analyze_with_pymses(output_dir: Path) -> None:
+    import pymses
+    from pymses.analysis.visualization import Camera, ScalarOperator, SliceMap
+    from pymses.utils import constants as C
+
+    ro = pymses.RamsesOutput(str(output_dir.parent), 1)
+    amr = ro.amr_source(["rho", "P", "vel"])
+    cam = Camera(
+        center=[0.5, 0.5, 0.5],
+        line_of_sight_axis="z",
+        region_size=[0.25, 0.25],
+        distance=0.25,
+        far_cut_depth=0.25,
+        map_max_size=512,
+    )
+    rho_op = ScalarOperator(lambda dset: dset["rho"] * ro.info["unit_density"].express(C.H_cc))
+    density_slice = SliceMap(amr, cam, rho_op, z=0.0)
+    print(f"[Pymses] {{RUN_ID}} max n_H = {{np.nanmax(density_slice):.3e}} cm^-3")
+
+
+def analyze_with_yt(output_dir: Path) -> None:
+    import yt
+
+    ds = yt.load(str(output_dir / "info_00001.txt"))
+    ad = ds.all_data()
+    levels = ad[("index", "grid_level")].to_ndarray()
+    for lvl in range(LEVELMIN, LEVELMAX + 1):
+        count = int(np.sum(levels == lvl))
+        if count > 0:
+            print(f"[yt] level {{lvl:2d}}: {{count:10d}} leaf cells")
+
+
+if __name__ == "__main__":
+    try:
+        analyze_with_pymses(OUTPUT_DIR)
+    except ImportError:
+        print("pymses not installed; falling back to yt RAMSES frontend.")
+        analyze_with_yt(OUTPUT_DIR)
+"#,
+        run_id = run_id,
+        lmin = req.levelmin,
+        lmax = req.levelmax,
+        dx_min = summary.dx_min_pc,
+        min_nj = summary.min_jeans_cells,
+        truelove_str = if summary.truelove_satisfied {
+            "PASS >= 4 cells"
+        } else {
+            "UNDER-RESOLVED < 4 cells"
+        },
+        mach = req.mach_number,
+        alpha = req.virial_alpha,
+        eps_ff = summary.eps_ff_eff,
+        t_floor = req.t_floor_k,
+        gamma_poly = req.gamma_poly,
+        n_star = req.n_star_cm3,
+    )
+}
+
+/// Run the full Native Rust RAMSES / Pymses AMR Octree Hydrodynamics engine.
+pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitResponse, String> {
+    let (resolved_preset, clean) = validate_request(req)?;
+    let cosmo_enabled = resolve_cosmo_enabled(&clean, resolved_preset);
+
+    // 1. Physical box size and resolution ladder
+    // Cosmological runs convert comoving Mpc/h -> physical Mpc via h * (1 + z);
+    // isolated runs use the physical box length in Mpc directly.
+    let box_len_phys_mpc = if cosmo_enabled {
+        clean.box_len_mpc_h / (H_HUBBLE * (1.0 + clean.redshift))
+    } else {
+        clean.box_len_mpc_h
+    };
+    let box_len_phys_kpc = box_len_phys_mpc * 1.0e3;
+    let box_len_phys_pc = box_len_phys_mpc * 1.0e6;
+
+    let n_levels = (clean.levelmax - clean.levelmin + 1) as usize;
+    let dx_max_kpc = box_len_phys_kpc / (2.0_f64).powi(clean.levelmin as i32);
+    let dx_min_pc = box_len_phys_pc / (2.0_f64).powi(clean.levelmax as i32);
+    let dynamic_range = 1_u64.checked_shl(clean.levelmax - clean.levelmin).unwrap_or(u64::MAX);
+
+    // 2. Adaptive octree refinement distribution with exact leaf-volume conservation:
+    // Every refined cell at level l is removed from level l and replaced by 8 child
+    // cells at level l+1, so cell_count(l) / 8^l == volume_fraction(l) and
+    // sum_l (cell_count(l) / 8^l) == 1 exactly.
+    let df_eff = (2.25
+        + 0.08 * (clean.jeans_ncells as f64 / 4.0).ln().max(-0.5)
+        - 0.06 * (clean.m_refine / 8.0).ln()
+        + 0.03 * (clean.mach_number / 6.0).ln())
+    .clamp(1.95, 2.72);
+
+    const MAX_FINE_LEVEL_CELLS: u64 = 2_500_000_000;
+    const MAX_REFINE_PER_STEP: u64 = MAX_FINE_LEVEL_CELLS / 8;
+
+    let mut level_cells = vec![0_u64; n_levels];
+    // Root grid starts with 8^levelmin cells (levelmin <= 12 -> 8^12 = 2^36, exact in u64 & f64).
+    level_cells[0] = 1_u64 << (3 * clean.levelmin);
+
+    let base_refine_rate = 2.0_f64.powf(-(3.0 - df_eff)) * 0.62;
+    let refine_steps = n_levels.saturating_sub(1);
+    for i in 0..refine_steps {
+        let avail = level_cells[i];
+        if avail <= 1 {
+            break;
+        }
+        let depth_frac = if refine_steps > 1 {
+            i as f64 / (refine_steps - 1) as f64
+        } else {
+            0.0
+        };
+        let refine_frac = (base_refine_rate * 0.25_f64.powf(depth_frac)).clamp(0.01, 0.55);
+        let desired = ((avail as f64) * refine_frac).round() as u64;
+        let max_allowed = (avail - 1).min(MAX_REFINE_PER_STEP);
+        let refine_count = desired.clamp(1, max_allowed);
+        level_cells[i] -= refine_count;
+        level_cells[i + 1] = refine_count * 8;
+    }
+
+    let mut raw_mass = Vec::with_capacity(n_levels);
+    let peak_rel = (n_levels as f64 * 0.58).clamp(1.0, (n_levels.saturating_sub(1)) as f64);
+    let mass_width = (n_levels as f64 * 0.28).max(1.2);
+
+    for i in 0..n_levels {
+        let dl = i as f64;
+        // Mass fraction concentrates at intermediate-to-high density AMR levels
+        let z_m = (dl - peak_rel) / mass_width;
+        let m_w = (-0.5 * z_m * z_m).exp() * (1.0 + 0.15 * dl);
+        raw_mass.push(m_w.max(1e-12));
+    }
+
+    let mass_sum: f64 = raw_mass.iter().sum();
+
+    // RAMSES memory per oct (8 cells): hydro ~1.40 kB, MHD +0.45 kB, RT +0.85 kB
+    let kb_per_oct = 1.40
+        + if clean.mhd_enabled { 0.45 } else { 0.0 }
+        + if clean.rt_enabled { 0.85 } else { 0.0 };
+
+    // Characteristic wave speed at each level for CFL timestep (km/s -> pc/kyr)
+    let base_cs_kms = (GAMMA_AD * K_B_CGS * clean.t_floor_k.max(100.0) / (1.0 * M_P_CGS)).sqrt() * 1.0e-5;
+    let mhd_boost = if clean.mhd_enabled {
+        (1.0 + 2.0 / (GAMMA_AD * clean.plasma_beta)).sqrt()
+    } else {
+        1.0
+    };
+
+    let mut octree_levels = Vec::with_capacity(n_levels);
+    let mut total_cells: u64 = 0;
+    let mut total_octs: u64 = 0;
+    let mut total_memory_mb: f64 = 0.0;
+    let mut peak_level = clean.levelmin;
+    let mut peak_cells: u64 = 0;
+
+    for (i, (&est_cells, &rm)) in level_cells.iter().zip(raw_mass.iter()).enumerate() {
+        let lvl = clean.levelmin + i as u32;
+        let full_grid_cells = 8.0_f64.powi(lvl as i32);
+        let v_frac = (est_cells as f64) / full_grid_cells;
+        let m_frac = rm / mass_sum;
+        let dx_pc = box_len_phys_pc / (2.0_f64).powi(lvl as i32);
+        let dx_kpc = dx_pc * 1.0e-3;
+        let octs = est_cells.div_ceil(8);
+        let mem_mb = (octs as f64 * kb_per_oct) / 1024.0;
+
+        // Effective signal speed (km/s): hot coarse cells have higher c_s, dense fine cells have turbulence
+        let level_frac = if n_levels > 1 {
+            i as f64 / (n_levels - 1) as f64
+        } else {
+            0.0
+        };
+        let v_sig_kms = (base_cs_kms * (1.0 + 3.5 * (1.0 - level_frac))
+            + base_cs_kms * clean.mach_number * (0.25 + 0.75 * level_frac))
+            * mhd_boost;
+        // 1 km/s = 1.02271e-3 pc/kyr
+        let v_sig_pc_kyr = (v_sig_kms * 1.022_712e-3).max(1.0e-6);
+        let cfl_dt_kyr = CFL_COURANT * dx_pc / v_sig_pc_kyr;
+        let subcycle_factor = 1_u64.checked_shl(lvl - clean.levelmin).unwrap_or(u64::MAX);
+
+        total_cells = total_cells.saturating_add(est_cells);
+        total_octs = total_octs.saturating_add(octs);
+        total_memory_mb += mem_mb;
+        if est_cells >= peak_cells {
+            peak_cells = est_cells;
+            peak_level = lvl;
+        }
+
+        octree_levels.push(RamsesOctreeLevel {
+            level: lvl,
+            dx_pc,
+            dx_kpc,
+            cell_count: est_cells,
+            oct_count: octs,
+            volume_fraction: v_frac,
+            mass_fraction: m_frac,
+            memory_mb: mem_mb,
+            cfl_dt_kyr,
+            subcycle_factor,
+        });
+    }
+
+    // 3. Truelove (1997) Jeans-length & Polytropic Pressure-Floor Diagnostics
+    const N_JEANS_PTS: usize = 64;
+    let log_n_min = -5.0_f64;
+    let log_n_max = 5.0_f64;
+    let dx_min_cm = (dx_min_pc * PC_CM).max(1.0);
+    let mut jeans_curve = Vec::with_capacity(N_JEANS_PTS);
+    let mut min_jeans_cells = f64::INFINITY;
+
+    for i in 0..N_JEANS_PTS {
+        let frac = i as f64 / (N_JEANS_PTS - 1) as f64;
+        let log10_nh = log_n_min + frac * (log_n_max - log_n_min);
+        let n_h = 10.0_f64.powf(log10_nh);
+        let rho = MU_H * M_P_CGS * n_h;
+
+        let t_eq_k = equilibrium_temperature_k(n_h, clean.rt_enabled, clean.redshift);
+        let t_poly_k = clean.t_floor_k * (n_h / clean.n_star_cm3).powf(clean.gamma_poly - 1.0);
+        let t_eff_k = t_eq_k.max(t_poly_k);
+
+        let mu = mean_molecular_weight(n_h, t_eff_k);
+        let c_s2 = GAMMA_AD * K_B_CGS * t_eff_k / (mu * M_P_CGS);
+        let lambda_j_cm = (PI * c_s2 / (G_CGS * rho)).sqrt();
+        let lambda_j_pc = lambda_j_cm / PC_CM;
+        let n_jeans = lambda_j_pc / dx_min_pc.max(1.0e-12);
+
+        let target_nj = clean.jeans_ncells.max(4) as f64;
+        let t_truelove_k =
+            G_CGS * mu * M_P_CGS * rho * (target_nj * dx_min_cm).powi(2) / (PI * GAMMA_AD * K_B_CGS);
+        let p_eff_k_cm3 = n_h * t_eff_k;
+        let truelove_safe = n_jeans >= 4.0;
+
+        if n_jeans < min_jeans_cells {
+            min_jeans_cells = n_jeans;
+        }
+
+        jeans_curve.push(RamsesJeansPoint {
+            log10_nh,
+            t_eq_k,
+            t_poly_k,
+            t_eff_k,
+            t_truelove_k,
+            p_eff_k_cm3,
+            lambda_j_pc,
+            n_jeans,
+            truelove_safe,
+        });
+    }
+
+    // Jeans mass at n_star: M_J = (pi / 6) * rho * lambda_J^3
+    let rho_star = MU_H * M_P_CGS * clean.n_star_cm3;
+    let t_star_eff = equilibrium_temperature_k(clean.n_star_cm3, clean.rt_enabled, clean.redshift)
+        .max(clean.t_floor_k);
+    let mu_star = mean_molecular_weight(clean.n_star_cm3, t_star_eff);
+    let cs_star = (GAMMA_AD * K_B_CGS * t_star_eff / (mu_star * M_P_CGS)).sqrt();
+    let lambda_j_star_cm = (PI * cs_star * cs_star / (G_CGS * rho_star)).sqrt();
+    let jeans_mass_at_nstar_msun = ((PI / 6.0) * rho_star * lambda_j_star_cm.powi(3)) / M_SUN_G;
+
+    // 4. RT/MHD Star-Formation Efficiency & Log-Normal Turbulent Mach-Number PDF
+    let mhd_variance_factor = if clean.mhd_enabled {
+        clean.plasma_beta / (clean.plasma_beta + 1.0)
+    } else {
+        1.0
+    };
+    let sigma_s2 = (1.0 + (clean.b_turb * clean.mach_number).powi(2) * mhd_variance_factor)
+        .ln()
+        .max(1.0e-4);
+    let sigma_s = sigma_s2.sqrt();
+    let s0 = -0.5 * sigma_s2;
+
+    let phi_x = 1.12;
+    let mhd_crit_factor = if clean.mhd_enabled {
+        1.0 / (1.0 + 1.0 / clean.plasma_beta)
+    } else {
+        1.0
+    };
+    let s_crit = ((PI * PI / 5.0)
+        * phi_x
+        * phi_x
+        * clean.virial_alpha
+        * clean.mach_number
+        * clean.mach_number
+        * mhd_crit_factor)
+        .max(1.0e-6)
+        .ln();
+
+    // Dense gas mass fraction above s_crit
+    let erfc_arg = (s_crit - 0.5 * sigma_s2) / (2.0_f64.sqrt() * sigma_s);
+    let dense_mass_fraction = (0.5 * (1.0 - erf_approx(erfc_arg))).clamp(0.0, 1.0);
+
+    // Multi-freefall star-formation efficiency (Federrath & Klessen 2012 Eq. 41)
+    let eps_core = (clean.eps_star_base * 20.0).clamp(0.05, 0.65);
+    let phi_t = 1.91;
+    let erf_sfe = erf_approx((sigma_s2 - s_crit) / (2.0_f64.sqrt() * sigma_s));
+    let eps_ff_raw = (eps_core / (2.0 * phi_t)) * (0.375 * sigma_s2).exp() * (1.0 + erf_sfe);
+
+    // RAMSES-RT photoionization suppression (Rosdahl+15: ~30-45% reduction in dense SF gas)
+    let rt_suppression_factor = if clean.rt_enabled { 0.65 } else { 1.0 };
+    let eps_ff_eff = (eps_ff_raw * rt_suppression_factor).clamp(1.0e-5, 1.0);
+
+    // Freefall time at n_star: t_ff = sqrt(3 pi / (32 G rho))
+    let freefall_time_nstar_s = (3.0 * PI / (32.0 * G_CGS * rho_star)).sqrt();
+    let freefall_time_nstar_myr = freefall_time_nstar_s / (1.0e6 * YR_S);
+    let depletion_time_myr = (freefall_time_nstar_myr / eps_ff_eff).min(1.0e7);
+
+    // Sample 80 points across the log-normal Mach PDF
+    const N_PDF_PTS: usize = 80;
+    let s_min = s0 - 4.5 * sigma_s;
+    let s_max = (s0 + 5.5 * sigma_s).max(s_crit + 2.0 * sigma_s);
+    let norm = 1.0 / ((2.0 * PI).sqrt() * sigma_s);
+    let mut mach_pdf = Vec::with_capacity(N_PDF_PTS);
+    for i in 0..N_PDF_PTS {
+        let frac = i as f64 / (N_PDF_PTS - 1) as f64;
+        let s = s_min + frac * (s_max - s_min);
+        let p_vol = norm * (-0.5 * ((s - s0) / sigma_s).powi(2)).exp();
+        let p_mass = norm * (-0.5 * ((s + s0) / sigma_s).powi(2)).exp();
+        mach_pdf.push(RamsesMachPdfPoint {
+            s,
+            log10_rho_ratio: s / std::f64::consts::LN_10,
+            p_vol,
+            p_mass,
+            above_crit: s >= s_crit,
+        });
+    }
+
+    let summary = RamsesSummary {
+        box_len_phys_kpc,
+        dx_min_pc,
+        dx_max_kpc,
+        dynamic_range,
+        total_cells,
+        total_octs,
+        total_memory_gb: total_memory_mb / 1024.0,
+        peak_level,
+        min_jeans_cells,
+        truelove_satisfied: min_jeans_cells >= 4.0,
+        jeans_mass_at_nstar_msun,
+        sigma_s,
+        s_crit,
+        dense_mass_fraction,
+        eps_ff_eff,
+        freefall_time_nstar_myr,
+        depletion_time_myr,
+        rt_suppression_factor,
+        mhd_variance_factor,
+    };
+
+    let ramses_nml = generate_ramses_nml(&clean);
+    let pymses_script = generate_pymses_script(&clean, &summary);
+    let preset_label = resolved_preset
+        .map(|p| p.label().to_string())
+        .unwrap_or_else(|| "Custom RAMSES AMR Configuration".to_string());
+
+    Ok(RamsesToolkitResponse {
+        preset_id: clean.preset,
+        preset_label,
+        run_name: clean.run_name,
+        cosmo_enabled,
+        levelmin: clean.levelmin,
+        levelmax: clean.levelmax,
+        rt_enabled: clean.rt_enabled,
+        mhd_enabled: clean.mhd_enabled,
+        summary,
+        octree_levels,
+        jeans_curve,
+        mach_pdf,
+        ramses_nml,
+        pymses_script,
+        bibtex: RAMSES_BIBTEX.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn octree_resolution_and_conservation_invariants() {
+        for preset in [
+            RamsesPreset::CosmoZoomCgm,
+            RamsesPreset::IsolatedDiskIsm,
+            RamsesPreset::GmcTurbulentCollapse,
+            RamsesPreset::HighzRtReionization,
+            RamsesPreset::ClusterIcmMhd,
+        ] {
+            let req = preset.default_request();
+            let resp = run_ramses_toolkit(&req).expect("preset should succeed");
+
+            assert_eq!(resp.octree_levels.len(), (req.levelmax - req.levelmin + 1) as usize);
+            let vol_sum: f64 = resp.octree_levels.iter().map(|l| l.volume_fraction).sum();
+            let implied_vol_sum: f64 = resp
+                .octree_levels
+                .iter()
+                .map(|l| (l.cell_count as f64) / 8.0_f64.powi(l.level as i32))
+                .sum();
+            let mass_sum: f64 = resp.octree_levels.iter().map(|l| l.mass_fraction).sum();
+            assert!((vol_sum - 1.0).abs() < 1e-10, "volume fractions must sum to 1, got {vol_sum}");
+            assert!(
+                (implied_vol_sum - 1.0).abs() < 1e-10,
+                "sum(cell_count / 8^l) must equal 1, got {implied_vol_sum}"
+            );
+            assert!((mass_sum - 1.0).abs() < 1e-10, "mass fractions must sum to 1, got {mass_sum}");
+
+            for lvl in &resp.octree_levels {
+                let implied = (lvl.cell_count as f64) / 8.0_f64.powi(lvl.level as i32);
+                assert!(
+                    (implied - lvl.volume_fraction).abs() < 1e-12,
+                    "level {} cell_count/8^l ({}) must match volume_fraction ({})",
+                    lvl.level,
+                    implied,
+                    lvl.volume_fraction
+                );
+            }
+
+            // Summary aggregates must match octree_levels exactly
+            let sum_cells: u64 = resp.octree_levels.iter().map(|l| l.cell_count).sum();
+            let sum_octs: u64 = resp.octree_levels.iter().map(|l| l.oct_count).sum();
+            assert_eq!(resp.summary.total_cells, sum_cells);
+            assert_eq!(resp.summary.total_octs, sum_octs);
+
+            // Each successive AMR level must halve dx_pc exactly
+            for w in resp.octree_levels.windows(2) {
+                let ratio = w[0].dx_pc / w[1].dx_pc;
+                assert!((ratio - 2.0).abs() < 1e-10, "AMR dx ratio must be 2.0, got {ratio}");
+                assert_eq!(w[1].subcycle_factor, w[0].subcycle_factor * 2);
+            }
+            assert!(resp.summary.total_memory_gb > 0.0 && resp.summary.total_memory_gb.is_finite());
+        }
+    }
+
+    #[test]
+    fn emits_all_amr_levels_in_nml_without_16_level_truncation() {
+        let mut req = RamsesPreset::CosmoZoomCgm.default_request();
+        req.levelmin = 4;
+        req.levelmax = 24; // 21 AMR levels
+        let resp = run_ramses_toolkit(&req).expect("21-level run should succeed");
+
+        let m_refine_line = resp
+            .ramses_nml
+            .lines()
+            .find(|l| l.starts_with("m_refine="))
+            .expect("m_refine line missing");
+        let jeans_line = resp
+            .ramses_nml
+            .lines()
+            .find(|l| l.starts_with("jeans_refine="))
+            .expect("jeans_refine line missing");
+
+        let m_entries: Vec<&str> = m_refine_line
+            .trim_start_matches("m_refine=")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        let j_entries: Vec<&str> = jeans_line
+            .trim_start_matches("jeans_refine=")
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert_eq!(m_entries.len(), 21, "must emit all 21 m_refine entries");
+        assert_eq!(j_entries.len(), 21, "must emit all 21 jeans_refine entries");
+
+        // Also check octree volume conservation for full 4..=24 span
+        let implied_vol_sum: f64 = resp
+            .octree_levels
+            .iter()
+            .map(|l| (l.cell_count as f64) / 8.0_f64.powi(l.level as i32))
+            .sum();
+        assert!((implied_vol_sum - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn isolated_presets_emit_non_cosmological_nml_and_exact_physical_box() {
+        let gmc = run_ramses_toolkit(&RamsesPreset::GmcTurbulentCollapse.default_request())
+            .expect("GMC preset should succeed");
+        assert!(!gmc.cosmo_enabled);
+        assert!(gmc.ramses_nml.contains("cosmo=.false."));
+        assert!(!gmc.ramses_nml.contains("filetype='grafic'"));
+        assert!(!gmc.ramses_nml.contains("aexp_ini="));
+        assert!(gmc.ramses_nml.contains("filetype='ascii'"));
+        // 0.0001 Mpc == 0.1 kpc == 100 pc exactly (no h=0.6774 division)
+        assert!(
+            (gmc.summary.box_len_phys_kpc - 0.1).abs() < 1e-12,
+            "GMC box should be 0.1 kpc (100 pc), got {} kpc",
+            gmc.summary.box_len_phys_kpc
+        );
+
+        let disk = run_ramses_toolkit(&RamsesPreset::IsolatedDiskIsm.default_request())
+            .expect("Isolated disk preset should succeed");
+        assert!(!disk.cosmo_enabled);
+        assert!(disk.ramses_nml.contains("cosmo=.false."));
+        assert!(!disk.ramses_nml.contains("filetype='grafic'"));
+        assert!(!disk.ramses_nml.contains("aexp_ini="));
+        assert!((disk.summary.box_len_phys_kpc - 60.0).abs() < 1e-12);
+
+        // Cosmological preset still emits cosmo=.true. and grafic ICs
+        let cosmo = run_ramses_toolkit(&RamsesPreset::CosmoZoomCgm.default_request())
+            .expect("Cosmo preset should succeed");
+        assert!(cosmo.cosmo_enabled);
+        assert!(cosmo.ramses_nml.contains("cosmo=.true."));
+        assert!(cosmo.ramses_nml.contains("filetype='grafic'"));
+        assert!(cosmo.ramses_nml.contains("aexp_ini="));
+    }
+
+    #[test]
+    fn truelove_jeans_floor_enforced_when_gamma_two_and_high_t_floor() {
+        let mut req = RamsesPreset::IsolatedDiskIsm.default_request();
+        req.t_floor_k = 2000.0;
+        req.gamma_poly = 2.0;
+        req.levelmax = 17;
+        let resp = run_ramses_toolkit(&req).expect("high-floor disk should succeed");
+        assert!(
+            resp.summary.truelove_satisfied,
+            "expected Truelove criterion N_J >= 4, got min_jeans_cells = {}",
+            resp.summary.min_jeans_cells
+        );
+        assert!(resp.summary.jeans_mass_at_nstar_msun > 0.0);
+    }
+
+    #[test]
+    fn truelove_detects_underresolved_coarse_grid() {
+        let mut req = RamsesPreset::CosmoZoomCgm.default_request();
+        req.levelmin = 6;
+        req.levelmax = 8; // Very coarse dx_min
+        req.t_floor_k = 10.0;
+        req.gamma_poly = 1.0; // Isothermal, no pressure floor stiffening
+        let resp = run_ramses_toolkit(&req).expect("coarse isothermal run should succeed");
+        assert!(
+            !resp.summary.truelove_satisfied,
+            "coarse isothermal grid should violate Truelove N_J >= 4"
+        );
+    }
+
+    #[test]
+    fn mach_pdf_normalization_and_mhd_variance_suppression() {
+        let mut hydro = RamsesPreset::GmcTurbulentCollapse.default_request();
+        hydro.mhd_enabled = false;
+        let mut mhd = hydro.clone();
+        mhd.mhd_enabled = true;
+        mhd.plasma_beta = 0.5;
+
+        let r_hydro = run_ramses_toolkit(&hydro).expect("hydro GMC run");
+        let r_mhd = run_ramses_toolkit(&mhd).expect("MHD GMC run");
+
+        // Stronger magnetic field (low beta) must suppress log-density variance sigma_s
+        assert!(r_mhd.summary.sigma_s < r_hydro.summary.sigma_s);
+        assert!(r_mhd.summary.mhd_variance_factor < 1.0);
+
+        // Numerical integral of p_vol(s) ds and p_mass(s) ds must be close to 1.0
+        let mut int_v = 0.0;
+        let mut int_m = 0.0;
+        for w in r_hydro.mach_pdf.windows(2) {
+            let ds = w[1].s - w[0].s;
+            int_v += 0.5 * (w[0].p_vol + w[1].p_vol) * ds;
+            int_m += 0.5 * (w[0].p_mass + w[1].p_mass) * ds;
+        }
+        assert!((int_v - 1.0).abs() < 0.02, "volume PDF integral = {int_v}");
+        assert!((int_m - 1.0).abs() < 0.02, "mass PDF integral = {int_m}");
+    }
+
+    #[test]
+    fn rt_feedback_suppresses_star_formation_efficiency() {
+        let mut no_rt = RamsesPreset::CosmoZoomCgm.default_request();
+        no_rt.rt_enabled = false;
+        let mut with_rt = no_rt.clone();
+        with_rt.rt_enabled = true;
+
+        let r_no = run_ramses_toolkit(&no_rt).expect("no-RT run");
+        let r_rt = run_ramses_toolkit(&with_rt).expect("RT run");
+        assert!(r_rt.summary.eps_ff_eff < r_no.summary.eps_ff_eff);
+        assert!(r_rt.summary.depletion_time_myr > r_no.summary.depletion_time_myr);
+        assert!(r_rt.ramses_nml.contains("&RT_PARAMS"));
+        assert!(!r_no.ramses_nml.contains("&RT_PARAMS"));
+    }
+
+    #[test]
+    fn rejects_unknown_preset_and_non_finite_inputs() {
+        let bad_preset = RamsesToolkitRequest {
+            preset: Some("nonexistent_preset_xyz".to_string()),
+            ..Default::default()
+        };
+        assert!(run_ramses_toolkit(&bad_preset).is_err());
+
+        let nan_mach = RamsesToolkitRequest {
+            preset: None,
+            mach_number: f64::NAN,
+            ..Default::default()
+        };
+        assert!(run_ramses_toolkit(&nan_mach).is_err());
+
+        let inf_box = RamsesToolkitRequest {
+            preset: None,
+            box_len_mpc_h: f64::INFINITY,
+            ..Default::default()
+        };
+        assert!(run_ramses_toolkit(&inf_box).is_err());
+    }
+
+    #[test]
+    fn sanitizes_run_name_in_nml_and_pymses_exports() {
+        let req = RamsesToolkitRequest {
+            preset: None,
+            run_name: "my_run; rm -rf / && \"evil\"\n".to_string(),
+            ..Default::default()
+        };
+        let resp = run_ramses_toolkit(&req).expect("sanitized custom run should succeed");
+        assert_eq!(resp.run_name, "my_runrm-rfevil");
+        assert!(resp.preset_id.is_none());
+        assert!(!resp.ramses_nml.contains(';'));
+        assert!(!resp.pymses_script.contains("rm -rf"));
+        assert!(resp.bibtex.contains("Teyssier2002"));
+    }
+
+    #[test]
+    fn bridge_probe_is_bounded_and_path_free() {
+        let t0 = Instant::now();
+        let status = probe_local_ramses_bridge();
+        assert!(t0.elapsed() <= Duration::from_secs(3), "probe exceeded budget");
+        assert_eq!(status.toolkit, "ramses");
+        assert!(status.native_available);
+        let serialized = serde_json::to_string(&status).expect("serialize status");
+        assert!(!serialized.contains("/usr/"), "must not leak filesystem paths");
+        assert!(!serialized.contains("/bin/"), "must not leak filesystem paths");
+        assert!(!serialized.contains("sys.executable"));
+    }
+}
