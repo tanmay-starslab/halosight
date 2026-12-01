@@ -3718,7 +3718,8 @@ pub fn format_voigt_apj_latex(result: &VoigtLmResult, object_name: &str) -> Stri
     let _ = writeln!(
         out,
         "\\tablecaption{{Joint Levenberg--Marquardt Voigt Profile Fit: {} ({})}}",
-        object_name, lines_label
+        crate::vo_interop::escape_latex(object_name),
+        crate::vo_interop::escape_latex(&lines_label)
     );
     let _ = writeln!(
         out,
@@ -5057,5 +5058,44 @@ mod tests {
         assert_eq!(parsed.vel_kms.len(), n_rows);
         assert!((parsed.vel_kms[0] - (-100.0)).abs() < 1e-12);
         assert!((parsed.vel_kms[n_rows - 1] - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_format_voigt_apj_latex_escapes_special_characters() {
+        let res = VoigtLmResult {
+            converged: true,
+            iterations: 5,
+            n_data: 12,
+            n_free_params: 2,
+            dof: 10,
+            chi2: 10.0,
+            chi2_red: 1.0,
+            aic: 16.0,
+            bic: 17.0,
+            log10_n_total: 14.2,
+            log10_n_total_err: 0.05,
+            resolving_power: Some(18_000.0),
+            lsf: None,
+            components: vec![],
+            transitions: vec![TransitionFitOutput {
+                line_id: "OVI_1032".into(),
+                label: "O_VI 1032 & 100%".into(),
+                lambda_rest_a: 1031.9261,
+                f_osc: 0.1325,
+                gamma_s: 4.17e8,
+                vel_kms: vec![],
+                flux_obs: vec![],
+                flux_err: vec![],
+                model_flux: vec![],
+                residuals_sigma: vec![],
+                component_fluxes: vec![],
+            }],
+            covariance: vec![],
+            apj_latex: String::new(),
+            csv: String::new(),
+        };
+        let tex = format_voigt_apj_latex(&res, r"TNG50_Subhalo #488530 ($10^{12}$) \input{x}");
+        assert!(tex.contains(r"TNG50\_Subhalo \#488530 (\$10\textasciicircum{}\{12\}\$) \textbackslash{}input\{x\}"));
+        assert!(tex.contains(r"O\_VI 1032 \& 100\%"));
     }
 }

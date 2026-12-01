@@ -153,14 +153,42 @@ pub fn escape_xml(input: &str) -> String {
     out
 }
 
-/// Unescape standard XML entities and numeric character references.
+/// Escape text safely for LaTeX / AASTeX (`\`, `{`, `}`, `$`, `&`, `#`, `_`, `%`, `~`, `^`).
+pub fn escape_latex(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '$' => out.push_str("\\$"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Unescape standard XML entities and numeric character references in O(N) time.
 pub fn unescape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi_rel) = input[i + 1..].find(';') {
+            // Bound entity lookahead to 16 bytes so repeated '&' without ';' cannot cause O(N^2) scans.
+            let mut end = (i + 1 + 16).min(bytes.len());
+            while end < bytes.len() && !input.is_char_boundary(end) {
+                end += 1;
+            }
+            if let Some(semi_rel) = input[i + 1..end].find(';') {
                 let entity = &input[i + 1..i + 1 + semi_rel];
                 let decoded = match entity {
                     "amp" => Some('&'),
@@ -385,8 +413,19 @@ fn find_tag_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[open_end..close_start])
 }
 
+const MAX_VOTABLE_XML_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VOTABLE_PARAMS: usize = 4_096;
+const MAX_VOTABLE_FIELDS: usize = 4_096;
+const MAX_VOTABLE_ROWS: usize = 1_000_000;
+
 /// Parse an IVOA VOTable 1.3/1.4 XML string (`TABLEDATA`) into a [`VotableDocument`].
 pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
+    if xml.len() > MAX_VOTABLE_XML_BYTES {
+        return Err(format!(
+            "VOTable XML input ({} bytes) exceeds maximum allowed size ({MAX_VOTABLE_XML_BYTES} bytes)",
+            xml.len()
+        ));
+    }
     if !xml.contains("<VOTABLE") {
         return Err("Missing <VOTABLE> root element".to_string());
     }
@@ -395,7 +434,7 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
         .find("<RESOURCE")
         .and_then(|s| xml[s..].find('>').map(|e| &xml[s..=s + e]))
         .and_then(|tag| extract_xml_attr(tag, "name"))
-        .unwrap_or_else(|| "CosmicGasStudio".to_string());
+        .unwrap_or_else(|| "HaloSight".to_string());
 
     let table_tag = xml
         .find("<TABLE")
@@ -445,6 +484,11 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             None
         };
         if let Some(name) = extract_xml_attr(tag, "name") {
+            if params.len() >= MAX_VOTABLE_PARAMS {
+                return Err(format!(
+                    "VOTable exceeds maximum allowed <PARAM> count ({MAX_VOTABLE_PARAMS})"
+                ));
+            }
             let value = extract_xml_attr(tag, "value").unwrap_or_default();
             let datatype = extract_xml_attr(tag, "datatype")
                 .map(|d| VotableDatatype::from_xml_str(&d))
@@ -485,6 +529,11 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             cursor = tag_end;
             None
         };
+        if fields.len() >= MAX_VOTABLE_FIELDS {
+            return Err(format!(
+                "VOTable exceeds maximum allowed <FIELD> count ({MAX_VOTABLE_FIELDS})"
+            ));
+        }
         let name = extract_xml_attr(tag, "name")
             .or_else(|| extract_xml_attr(tag, "ID"))
             .unwrap_or_else(|| format!("col_{}", fields.len()));
@@ -512,6 +561,11 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     if let Some(td_block) = find_tag_block(xml, "TABLEDATA") {
         let mut tr_pos = 0usize;
         while let Some(tr_rel) = td_block[tr_pos..].find("<TR") {
+            if rows.len() >= MAX_VOTABLE_ROWS {
+                return Err(format!(
+                    "VOTable exceeds maximum allowed <TR> row count ({MAX_VOTABLE_ROWS})"
+                ));
+            }
             let tr_start = tr_pos + tr_rel;
             let Some(tr_open_end) = td_block[tr_start..].find('>') else {
                 break;
@@ -704,12 +758,13 @@ pub fn build_voigt_components_votable(
         })
         .collect();
 
+    let safe_z = if redshift.is_finite() { redshift } else { 0.0 };
     VotableDocument {
-        resource_name: "CosmicGasStudio_SightlineVoigt".into(),
+        resource_name: "HaloSight_SightlineVoigt".into(),
         table_id: "cgs_voigt_components".into(),
         table_name: format!("{object_name} Voigt Components"),
         description: format!(
-            "Synthetic absorption-line Voigt components and column densities generated by Cosmic Gas Studio v{ENGINE_VERSION} for {object_name} ({suite}, z={redshift:.4})."
+            "Synthetic absorption-line Voigt components and column densities generated by HaloSight v{ENGINE_VERSION} for {object_name} ({suite}, z={safe_z:.4})."
         ),
         coosys: VotableCoosys::default(),
         params: vec![
@@ -733,7 +788,7 @@ pub fn build_voigt_components_votable(
             },
             VotableParam {
                 name: "REDSHIFT".into(),
-                value: format!("{redshift:.5}"),
+                value: format!("{safe_z:.5}"),
                 datatype: VotableDatatype::Double,
                 ucd: Some("src.redshift".into()),
                 unit: None,
@@ -967,12 +1022,13 @@ pub fn build_absorber_summary_votable(
         })
         .collect();
 
+    let safe_z = if redshift.is_finite() { redshift } else { 0.0 };
     VotableDocument {
-        resource_name: "CosmicGasStudio_AbsorberSummary".into(),
+        resource_name: "HaloSight_AbsorberSummary".into(),
         table_id: "cgs_absorber_summary".into(),
         table_name: format!("{object_name} Active Absorber Summary"),
         description: format!(
-            "Per-ion sightline absorber summary (log N, W_lambda, N_comp, v_c, Delta v_90) generated by Cosmic Gas Studio v{ENGINE_VERSION} for {object_name} ({suite}, z={redshift:.4})."
+            "Per-ion sightline absorber summary (log N, W_lambda, N_comp, v_c, Delta v_90) generated by HaloSight v{ENGINE_VERSION} for {object_name} ({suite}, z={safe_z:.4})."
         ),
         coosys: VotableCoosys::default(),
         params: vec![
@@ -996,7 +1052,7 @@ pub fn build_absorber_summary_votable(
             },
             VotableParam {
                 name: "REDSHIFT".into(),
-                value: format!("{redshift:.5}"),
+                value: format!("{safe_z:.5}"),
                 datatype: VotableDatatype::Double,
                 ucd: Some("src.redshift".into()),
                 unit: None,
@@ -1143,12 +1199,14 @@ pub fn build_radial_profiles_votable(
         })
         .collect();
 
+    let safe_r200 = if profile.r200c_kpc.is_finite() { profile.r200c_kpc } else { 0.0 };
+    let safe_m200 = if profile.m200c_msun.is_finite() { profile.m200c_msun } else { 0.0 };
     VotableDocument {
-        resource_name: "CosmicGasStudio_RadialProfiles".into(),
+        resource_name: "HaloSight_RadialProfiles".into(),
         table_id: "cgs_radial_profiles".into(),
         table_name: format!("{object_name} Radial Thermodynamic Profiles"),
         description: format!(
-            "3D spherical radial thermodynamic profiles (n_e, T_mw, T_sl, K, P_th, t_cool/t_ff, Z) computed by Cosmic Gas Studio v{ENGINE_VERSION} for {object_name} ({suite})."
+            "3D spherical radial thermodynamic profiles (n_e, T_mw, T_sl, K, P_th, t_cool/t_ff, Z) computed by HaloSight v{ENGINE_VERSION} for {object_name} ({suite})."
         ),
         coosys: VotableCoosys::default(),
         params: vec![
@@ -1163,7 +1221,7 @@ pub fn build_radial_profiles_votable(
             },
             VotableParam {
                 name: "R200C_KPC".into(),
-                value: format!("{:.3}", profile.r200c_kpc),
+                value: format!("{safe_r200:.3}"),
                 datatype: VotableDatatype::Double,
                 ucd: Some("phys.size.radius".into()),
                 unit: Some("kpc".into()),
@@ -1172,7 +1230,7 @@ pub fn build_radial_profiles_votable(
             },
             VotableParam {
                 name: "M200C_MSUN".into(),
-                value: format!("{:.4e}", profile.m200c_msun),
+                value: format!("{safe_m200:.4e}"),
                 datatype: VotableDatatype::Double,
                 ucd: Some("phys.mass".into()),
                 unit: Some("solMass".into()),
@@ -1312,11 +1370,11 @@ pub fn build_catalog_table_votable(table: &CatalogTable, max_rows: usize) -> Vot
     }
 
     VotableDocument {
-        resource_name: "CosmicGasStudio_Catalog".into(),
+        resource_name: "HaloSight_Catalog".into(),
         table_id: sanitize_xml_id(&table.name),
         table_name: table.name.clone(),
         description: format!(
-            "Galaxy/sightline catalog ({} rows, family {:?}) exported by Cosmic Gas Studio v{ENGINE_VERSION}.",
+            "Galaxy/sightline catalog ({} rows, family {:?}) exported by HaloSight v{ENGINE_VERSION}.",
             rows.len(),
             table.family
         ),
@@ -1414,14 +1472,14 @@ pub fn build_dynamic_catalog_votable(
         .collect();
 
     VotableDocument {
-        resource_name: "CosmicGasStudio_Catalog".into(),
+        resource_name: "HaloSight_Catalog".into(),
         table_id: sanitize_xml_id(table_name),
         table_name: table_name.to_string(),
         description: description.to_string(),
         coosys: VotableCoosys::default(),
         params: vec![VotableParam {
             name: "GENERATOR".into(),
-            value: format!("Cosmic Gas Studio v{ENGINE_VERSION}"),
+            value: format!("HaloSight v{ENGINE_VERSION}"),
             datatype: VotableDatatype::Char,
             ucd: Some("meta.software".into()),
             unit: None,
@@ -1652,6 +1710,10 @@ pub fn build_xmlrpc_response(value: &XmlRpcValue) -> String {
     xml
 }
 
+const MAX_XMLRPC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XMLRPC_DEPTH: usize = 64;
+const MAX_XMLRPC_COLLECTION_LEN: usize = 100_000;
+
 struct XmlCursor<'a> {
     src: &'a str,
     pos: usize,
@@ -1693,7 +1755,12 @@ impl<'a> XmlCursor<'a> {
         Some(slice)
     }
 
-    fn parse_value(&mut self) -> Result<XmlRpcValue, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<XmlRpcValue, String> {
+        if depth > MAX_XMLRPC_DEPTH {
+            return Err(format!(
+                "XML-RPC nesting depth exceeds maximum allowed ({MAX_XMLRPC_DEPTH})"
+            ));
+        }
         if !self.consume_literal("<value>") {
             return Err("Expected <value> in XML-RPC payload".to_string());
         }
@@ -1727,6 +1794,11 @@ impl<'a> XmlCursor<'a> {
                 if self.consume_literal("</struct>") {
                     break;
                 }
+                if map.len() >= MAX_XMLRPC_COLLECTION_LEN {
+                    return Err(format!(
+                        "XML-RPC <struct> exceeds maximum member count ({MAX_XMLRPC_COLLECTION_LEN})"
+                    ));
+                }
                 if !self.consume_literal("<member>") {
                     return Err("Expected <member> inside <struct>".to_string());
                 }
@@ -1736,7 +1808,7 @@ impl<'a> XmlCursor<'a> {
                 let key = self
                     .read_until("</name>")
                     .ok_or_else(|| "Unterminated <name>".to_string())?;
-                let v = self.parse_value()?;
+                let v = self.parse_value(depth + 1)?;
                 if !self.consume_literal("</member>") {
                     return Err("Expected </member>".to_string());
                 }
@@ -1753,7 +1825,12 @@ impl<'a> XmlCursor<'a> {
                     if self.consume_literal("</data>") {
                         break;
                     }
-                    items.push(self.parse_value()?);
+                    if items.len() >= MAX_XMLRPC_COLLECTION_LEN {
+                        return Err(format!(
+                            "XML-RPC <array> exceeds maximum element count ({MAX_XMLRPC_COLLECTION_LEN})"
+                        ));
+                    }
+                    items.push(self.parse_value(depth + 1)?);
                 }
             } else {
                 let _ = self.consume_literal("<data/>");
@@ -1778,9 +1855,15 @@ impl<'a> XmlCursor<'a> {
 
 /// Parse an XML-RPC `<methodResponse>` string into an [`XmlRpcValue`], propagating `<fault>` errors.
 pub fn parse_xmlrpc_response(xml: &str) -> Result<XmlRpcValue, String> {
+    if xml.len() > MAX_XMLRPC_BYTES {
+        return Err(format!(
+            "XML-RPC response ({} bytes) exceeds maximum allowed size ({MAX_XMLRPC_BYTES} bytes)",
+            xml.len()
+        ));
+    }
     if let Some(fault_pos) = xml.find("<fault>") {
         let mut cur = XmlCursor::new(&xml[fault_pos + "<fault>".len()..]);
-        if let Ok(XmlRpcValue::Struct(map)) = cur.parse_value() {
+        if let Ok(XmlRpcValue::Struct(map)) = cur.parse_value(0) {
             let msg = map
                 .get("faultString")
                 .and_then(XmlRpcValue::as_str)
@@ -1793,7 +1876,7 @@ pub fn parse_xmlrpc_response(xml: &str) -> Result<XmlRpcValue, String> {
         .find("<value>")
         .ok_or_else(|| "XML-RPC response missing <value>".to_string())?;
     let mut cur = XmlCursor::new(&xml[param_pos..]);
-    cur.parse_value()
+    cur.parse_value(0)
 }
 
 /// Build the SAMP 1.3 `samp.hub.notifyAll` message struct for `table.load.votable`,
@@ -1809,14 +1892,10 @@ pub fn build_samp_message(
     let mut params = BTreeMap::new();
     match mtype {
         "coord.pointAt.sky" => {
-            params.insert(
-                "ra".into(),
-                XmlRpcValue::String(format!("{:.6}", ra_deg.unwrap_or(0.0))),
-            );
-            params.insert(
-                "dec".into(),
-                XmlRpcValue::String(format!("{:.6}", dec_deg.unwrap_or(0.0))),
-            );
+            let safe_ra = ra_deg.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let safe_dec = dec_deg.filter(|v| v.is_finite()).unwrap_or(0.0);
+            params.insert("ra".into(), XmlRpcValue::String(format!("{safe_ra:.6}")));
+            params.insert("dec".into(), XmlRpcValue::String(format!("{safe_dec:.6}")));
         }
         _ => {
             if let Some(u) = url {
@@ -2793,7 +2872,7 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
     add("Morton2003", "UV resonance line wavelengths and oscillator strengths");
 
     let mut software_items: Vec<String> = vec![
-        format!("Cosmic Gas Studio v{ENGINE_VERSION}"),
+        format!("HaloSight v{ENGINE_VERSION}"),
         if cloudy_l.contains("c23") || cloudy_l.contains("fg20") {
             "CLOUDY c17.03 \\citep{Ferland2017} (approximate FG20 offsets)".into()
         } else {
@@ -2917,26 +2996,27 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    let safe_z = if ctx.redshift.is_finite() { ctx.redshift } else { 0.0 };
     let target_desc = if ctx.galaxy_label.trim().is_empty() {
         "the analyzed hydrodynamic halo".to_string()
     } else {
         format!(
             "{} ($z = {:.2}$)",
-            ctx.galaxy_label.trim(),
-            ctx.redshift
+            escape_latex(ctx.galaxy_label.trim()),
+            safe_z
         )
     };
 
     let sim_sentence = if !sim_phrase.is_empty() {
         format!(
-            "We analyze {} drawn from the {} simulation suite using \\textsc{{Cosmic Gas Studio}} (v{}).",
+            "We analyze {} drawn from the {} simulation suite using \\textsc{{HaloSight}} (v{}).",
             target_desc,
             sim_phrase.join(" and "),
             ENGINE_VERSION
         )
     } else {
         format!(
-            "We analyze {} using \\textsc{{Cosmic Gas Studio}} (v{}).",
+            "We analyze {} using \\textsc{{HaloSight}} (v{}).",
             target_desc, ENGINE_VERSION
         )
     };
@@ -3076,13 +3156,13 @@ mod tests {
     #[test]
     fn xmlrpc_call_and_response_round_trip() {
         let mut meta = BTreeMap::new();
-        meta.insert("samp.name".into(), XmlRpcValue::String("Cosmic Gas Studio".into()));
+        meta.insert("samp.name".into(), XmlRpcValue::String("HaloSight".into()));
         let call = build_xmlrpc_call(
             "samp.hub.declareMetadata",
             &[XmlRpcValue::String("priv-key".into()), XmlRpcValue::Struct(meta)],
         );
         assert!(call.contains("<methodName>samp.hub.declareMetadata</methodName>"));
-        assert!(call.contains("Cosmic Gas Studio"));
+        assert!(call.contains("HaloSight"));
 
         let mut reg = BTreeMap::new();
         reg.insert("samp.private-key".into(), XmlRpcValue::String("k-42".into()));
@@ -3255,5 +3335,73 @@ mod tests {
         assert_eq!(parsed.rows.len(), 1);
         assert_eq!(parsed.rows[0][1], "OVI");
         assert_eq!(parsed.rows[0][9], "DETECTED");
+    }
+
+    #[test]
+    fn xmlrpc_rejects_deep_nesting_and_unescape_xml_handles_ampersand_flood() {
+        // Deeply nested <array> must fail cleanly instead of overflowing the stack
+        let mut nested = String::from("<methodResponse><params><param>");
+        for _ in 0..200 {
+            nested.push_str("<value><array><data>");
+        }
+        nested.push_str("<value><string>leaf</string></value>");
+        for _ in 0..200 {
+            nested.push_str("</data></array></value>");
+        }
+        nested.push_str("</param></params></methodResponse>");
+        let err = parse_xmlrpc_response(&nested).unwrap_err();
+        assert!(
+            err.contains("nesting depth"),
+            "expected nesting depth error, got: {err}"
+        );
+
+        // Repeated '&' without ';' must remain linear-time and preserve characters
+        let amps = "&".repeat(10_000);
+        assert_eq!(unescape_xml(&amps).len(), 10_000);
+    }
+
+    #[test]
+    fn latex_escaping_and_nan_guards_in_citations_votable_and_samp() {
+        assert_eq!(
+            escape_latex(r"A_B 100% C&D $E #F {G} \H ~I ^J"),
+            r"A\_B 100\% C\&D \$E \#F \{G\} \textbackslash{}H \textasciitilde{}I \textasciicircum{}J"
+        );
+
+        let ctx = CitationContext {
+            suite: "TNG50-1".into(),
+            scale: "CGM".into(),
+            galaxy_label: r"TNG50_Subhalo #488530 (100% H&He $10^{12}$ \input{x})".into(),
+            redshift: f64::NAN,
+            cloudy_model: "c17-fg11".into(),
+            render_mode: "absorption".into(),
+            active_overlays: vec![],
+            active_modules: vec![],
+            include_vo_interop: false,
+        };
+        let bib = generate_citations(&ctx);
+        assert!(bib.methods_latex.contains(r"\textsc{HaloSight}"));
+        assert!(bib.software_latex.contains("HaloSight v"));
+        assert!(bib.methods_latex.contains(r"TNG50\_Subhalo \#488530"));
+        assert!(bib.methods_latex.contains(r"\textbackslash{}input\{x\}"));
+        assert!(!bib.methods_latex.contains("NaN"));
+
+        // VOTable & SAMP must sanitize NaN/Inf and emit HaloSight branding
+        let doc = build_voigt_components_votable("Obj", "TNG50-1", f64::NAN, &[]);
+        let xml = write_votable_xml(&doc);
+        assert!(xml.contains("HaloSight v"));
+        assert!(!xml.contains("NaN"));
+        assert!(!xml.contains("Cosmic Gas Studio"));
+
+        let samp = build_samp_message(
+            "coord.pointAt.sky",
+            None,
+            "target",
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        );
+        let samp_xml = build_xmlrpc_call("samp.hub.notifyAll", &[samp]);
+        assert!(!samp_xml.contains("NaN"));
+        assert!(!samp_xml.contains("inf"));
     }
 }
