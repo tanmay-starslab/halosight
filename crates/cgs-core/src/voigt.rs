@@ -84,6 +84,21 @@ pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
 
     // Fast exact 8-point Gauss-Hermite wing path when |z|^2 = u^2 + a^2 >= 100 (|z| >= 10)
     if r2 >= 100.0 {
+        // Guard against intermediate squaring overflow (|z| >= 1e75 -> d_k^2 > 1e300, |z| >= 1.34e154 -> r2 = Inf).
+        // For r2 > 1e150, the next asymptotic term is O(1/r2) < 1e-150, so the leading term is exact to 0.5 ULP.
+        if r2 > 1.0e150 {
+            if !r2.is_finite() {
+                if !a.is_finite() || !u.is_finite() {
+                    return 0.0;
+                }
+                let m = a.max(u);
+                let a_hat = a / m;
+                let u_hat = u / m;
+                return (INV_SQRT_PI * a_hat / (a_hat * a_hat + u_hat * u_hat)) / m;
+            }
+            return INV_SQRT_PI * a / r2;
+        }
+
         let sr = u2 - a2;
         let si2 = 4.0 * a2 * u2;
 
@@ -2877,5 +2892,54 @@ mod tests {
         }
         assert!(max_abs_err < 1e-12);
         assert!(max_rel_err < 1e-11);
+    }
+
+    #[test]
+    fn test_faddeeva_voigt_h_large_argument_no_overflow() {
+        // Regime 1: |z| >= 1.34e77 (r2 > 1e150, finite r2, where GH8 d_k^2 would overflow to Inf)
+        for &(a, u) in &[(1.0, 1.0e80), (1.0e80, 1.0), (1.0e80, 1.0e80), (1.0, 1.0e120)] {
+            let got = faddeeva_voigt_h(a, u);
+            let expected = INV_SQRT_PI * a / (a * a + u * u);
+            assert!(
+                got.is_finite() && got >= 0.0,
+                "faddeeva_voigt_h({a:.3e}, {u:.3e}) not finite/non-negative: {got}"
+            );
+            let rel_err = (got - expected).abs() / expected.max(f64::MIN_POSITIVE);
+            assert!(
+                rel_err < 1.0e-14,
+                "faddeeva_voigt_h({a:.3e}, {u:.3e}) asymptotic mismatch: got={got:.15e}, exp={expected:.15e}"
+            );
+        }
+
+        // Regime 2: |z| >= 1.34e154 (u^2 + a^2 overflows to Inf) — must return finite value, never NaN
+        for &(a, u) in &[
+            (1.0, 1.0e160),
+            (1.0e160, 1.0),
+            (1.0e200, 1.0e200),
+            (1.0e300, 1.0e300),
+            (1.0, f64::MAX / 2.0),
+        ] {
+            let got = faddeeva_voigt_h(a, u);
+            assert!(
+                got.is_finite() && got >= 0.0,
+                "faddeeva_voigt_h({a:.3e}, {u:.3e}) overflowed to non-finite: {got}"
+            );
+        }
+        // Rescaled asymptotic accuracy at (1e200, 1e200)
+        let diag = faddeeva_voigt_h(1.0e200, 1.0e200);
+        let diag_exp = (INV_SQRT_PI / 2.0) / 1.0e200;
+        assert!((diag - diag_exp).abs() / diag_exp < 1.0e-14);
+
+        // Continuity across the r2 = 1e150 GH8 -> asymptotic handoff
+        let below = faddeeva_voigt_h(1.0, 0.999e75);
+        let above = faddeeva_voigt_h(1.0, 1.001e75);
+        assert!(below.is_finite() && above.is_finite() && below > 0.0 && above > 0.0);
+        assert!((below / above - (1.001_f64 / 0.999_f64).powi(2)).abs() < 1.0e-12);
+
+        // Non-finite inputs: Inf -> 0.0; NaN matches existing Weideman `.max(0.0)` clamping -> 0.0
+        assert_eq!(faddeeva_voigt_h(1.0, f64::INFINITY), 0.0);
+        assert_eq!(faddeeva_voigt_h(f64::INFINITY, 1.0), 0.0);
+        assert_eq!(faddeeva_voigt_h(f64::NAN, 1.0), 0.0);
+        assert_eq!(faddeeva_voigt_h(1.0, f64::NAN), 0.0);
     }
 }

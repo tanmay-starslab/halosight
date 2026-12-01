@@ -1360,45 +1360,55 @@ pub fn cast_compound_periodic_ray(
         }
     }
 
+    const WRAP_TRACE_BATCH_SIZE: usize = 256;
+
     // 2. Precompute monotonic z(s) lookup table once (O(L_total)) and trace all periodic-wrap
-    //    KD-tree segments in parallel across Rayon workers.
-    let (z_lut, traced_segments) = rayon::join(
+    //    KD-tree segments in bounded parallel batches so per-wrap trace buffers are drained and
+    //    released per batch instead of accumulating simultaneously across all wraps.
+    let (z_lut, (raw_cells, wrap_cell_counts)) = rayon::join(
         || RedshiftProperLut::new(z0, total_length_kpc),
         || {
-            wrap_specs
-                .par_iter()
-                .map(|spec| {
-                    let mut seg_cells = index.trace_voronoi_bisector_unclipped(
-                        snapshot,
-                        spec.origin_kpc,
-                        dir,
-                        spec.length_kpc,
-                    );
-                    // Absorb any sub-1e-12 FP residual on the final cell of the wrap so path conservation is exact
-                    let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
-                    if let Some(last) = seg_cells.last_mut() {
-                        let resid = spec.length_kpc - seg_sum;
-                        if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
-                            last.2 += resid;
-                            last.1 += 0.5 * resid;
+            let mut raw_cells: Vec<(usize, f64, f64)> = Vec::new();
+            let mut wrap_cell_counts: Vec<usize> = Vec::with_capacity(wrap_specs.len());
+            for batch in wrap_specs.chunks(WRAP_TRACE_BATCH_SIZE) {
+                let batch_traced: Vec<Vec<(usize, f64, f64)>> = batch
+                    .par_iter()
+                    .map(|spec| {
+                        let mut seg_cells = index.trace_voronoi_bisector_unclipped(
+                            snapshot,
+                            spec.origin_kpc,
+                            dir,
+                            spec.length_kpc,
+                        );
+                        // Absorb any sub-1e-12 FP residual on the final cell of the wrap so path conservation is exact
+                        let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
+                        if let Some(last) = seg_cells.last_mut() {
+                            let resid = spec.length_kpc - seg_sum;
+                            if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
+                                last.2 += resid;
+                                last.1 += 0.5 * resid;
+                            }
                         }
+                        seg_cells
+                    })
+                    .collect();
+
+                let batch_cells: usize = batch_traced.iter().map(Vec::len).sum();
+                raw_cells.reserve(batch_cells);
+                for (spec, seg_cells) in batch.iter().zip(batch_traced) {
+                    wrap_cell_counts.push(seg_cells.len());
+                    for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
+                        raw_cells.push((cell_idx, spec.s_start_kpc + local_s_mid, dl_kpc));
                     }
-                    seg_cells
-                })
-                .collect::<Vec<_>>()
+                }
+            }
+            (raw_cells, wrap_cell_counts)
         },
     );
 
-    let total_cells: usize = traced_segments.iter().map(Vec::len).sum();
-    let mut raw_cells: Vec<(usize, f64, f64)> = Vec::with_capacity(total_cells);
     let mut segments: Vec<CompoundRaySegment> = Vec::with_capacity(wrap_specs.len());
 
-    for (spec, seg_cells) in wrap_specs.into_iter().zip(traced_segments) {
-        let n_seg_cells = seg_cells.len();
-        for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
-            raw_cells.push((cell_idx, spec.s_start_kpc + local_s_mid, dl_kpc));
-        }
-
+    for (spec, n_seg_cells) in wrap_specs.into_iter().zip(wrap_cell_counts) {
         let z_seg_start = z_lut.eval(spec.s_start_kpc);
         let z_seg_end = z_lut.eval(spec.s_end_kpc);
         let seg_dx = absorption_path_length_dx(z_seg_start, z_seg_end);
@@ -3095,5 +3105,56 @@ mod tests {
             assert!((seg.z_end - advance_redshift_proper(z0, seg.s_end_kpc)).abs() < 1e-11);
         }
         assert!((res.z_end - advance_redshift_proper(z0, total_len)).abs() < 1e-11);
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_multi_batch_wrap_consistency() {
+        // Exercise > 256 periodic wraps so batched parallel tracing drains multiple batches
+        // cleanly without losing wrap ordering, cell counts, or path conservation.
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        let index = SpatialIndex::build(&snap);
+        let l_box = snap.meta.box_size_kpc.max(200.0);
+        let total_len = 280.3 * l_box;
+        let z0 = 0.25;
+        let res = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [17.5, 31.2, 64.8],
+            [0.98, 0.14, 0.14],
+            total_len,
+            z0,
+            true,
+        );
+        assert!(
+            res.n_wraps > 256,
+            "expected > 256 wraps to span multiple trace batches, got {}",
+            res.n_wraps
+        );
+        assert_eq!(res.segments.len(), res.n_wraps);
+        assert!(
+            (res.covered_length_kpc - total_len).abs() < 1e-6,
+            "multi-batch path conservation mismatch: {} vs {}",
+            res.covered_length_kpc,
+            total_len
+        );
+        let seg_cell_sum: usize = res.segments.iter().map(|s| s.num_cells).sum();
+        assert_eq!(seg_cell_sum, res.ray.samples.len());
+        for (i, seg) in res.segments.iter().enumerate() {
+            assert_eq!(seg.wrap_index, i);
+            if i > 0 {
+                assert!(
+                    (seg.s_start_kpc - res.segments[i - 1].s_end_kpc).abs() < 1e-9,
+                    "segment discontinuity at wrap {i}"
+                );
+            }
+        }
+        for w in res.ray.samples.windows(2) {
+            assert!(
+                w[1].s_kpc >= w[0].s_kpc,
+                "samples out of order across batches: {} < {}",
+                w[1].s_kpc,
+                w[0].s_kpc
+            );
+        }
     }
 }
