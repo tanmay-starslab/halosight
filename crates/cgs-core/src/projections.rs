@@ -453,10 +453,15 @@ pub fn project_multi_messenger_maps(
             .collect()
     };
     let n_ratios = ratio_slots.iter().filter(|s| s.is_some()).count();
+    let n_slots = n_maps + n_ratios;
+    let last = (size as i32) - 1;
 
     struct ThreadAcc {
-        num_grids: Vec<Vec<f64>>,
-        den_grids: Vec<Vec<f64>>,
+        /// Contiguous pixel-interleaved buffer: `grids[p_idx * n_slots + slot]`.
+        /// Slots `0..n_maps` hold map numerators; slots `n_maps..n_slots` hold ratio denominators.
+        grids: Vec<f64>,
+        /// Reusable L1-resident scratch buffer for single-pass `(p_idx, kernel_weight)` splatting.
+        stencil: Vec<(usize, f64)>,
         lx_soft: f64,
         lx_hard: f64,
         y500_3d: f64,
@@ -465,8 +470,8 @@ pub fn project_multi_messenger_maps(
     }
 
     let make_acc = || ThreadAcc {
-        num_grids: (0..n_maps).map(|_| vec![0.0_f64; n_pix]).collect(),
-        den_grids: (0..n_ratios).map(|_| vec![0.0_f64; n_pix]).collect(),
+        grids: vec![0.0_f64; n_pix * n_slots],
+        stencil: Vec::with_capacity(256),
         lx_soft: 0.0,
         lx_hard: 0.0,
         y500_3d: 0.0,
@@ -474,7 +479,7 @@ pub fn project_multi_messenger_maps(
         tsl_den_global: 0.0,
     };
 
-    // Bound the number of fold accumulators (each holds n_maps + n_ratios n_pix f64 grids).
+    // Bound the number of fold accumulators (each holds n_slots * n_pix f64 values).
     let min_len = (snapshot.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
 
     let acc = (0..snapshot.len())
@@ -552,11 +557,13 @@ pub fn project_multi_messenger_maps(
             let inv_r_max_pix = pix_kpc / r_max_kpc;
             let inv_r_max_pix2 = inv_r_max_pix * inv_r_max_pix;
 
-            // Compute full-stencil kernel normalization BEFORE viewport clipping using exact
-            // circular chord bounds (skips ~21% square-corner work where q >= 1 and W == 0).
+            // Single-pass M4 kernel + sqrt stencil over exact circular chord bounds:
+            // accumulates full unclipped w_sum while recording in-viewport (p_idx, w) pairs.
+            a.stencil.clear();
             let mut w_sum = 0.0_f64;
             for oy in -r_pix..=r_pix {
-                let dy_p = (cy + oy) as f64 - py_f;
+                let iy = cy + oy;
+                let dy_p = (iy as f64) - py_f;
                 let ddy2 = (dy_p * dy_p) * inv_r_max_pix2;
                 if ddy2 >= 1.0 {
                     continue;
@@ -564,15 +571,23 @@ pub fn project_multi_messenger_maps(
                 let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
                 let ix0 = ((px_f - x_half).floor() as i32).max(cx - r_pix);
                 let ix1 = ((px_f + x_half).ceil() as i32).min(cx + r_pix);
+                let in_y = iy >= 0 && iy <= last;
+                let row_off = if in_y { (iy as usize) * size } else { 0 };
                 for ix in ix0..=ix1 {
-                    let dx_p = ix as f64 - px_f;
+                    let dx_p = (ix as f64) - px_f;
                     let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
                     if q2 < 1.0 {
-                        w_sum += m4_kernel_weight(q2.sqrt());
+                        let w = m4_kernel_weight(q2.sqrt());
+                        if w > 0.0 {
+                            w_sum += w;
+                            if in_y && ix >= 0 && ix <= last {
+                                a.stencil.push((row_off + (ix as usize), w));
+                            }
+                        }
                     }
                 }
             }
-            if w_sum <= 1e-18 {
+            if w_sum <= 1e-18 || a.stencil.is_empty() {
                 return a;
             }
             let inv_w_sum_area = inv_pix_area / w_sum;
@@ -588,38 +603,37 @@ pub fn project_multi_messenger_maps(
                 0.0
             };
 
-            let mut vals_num = [0.0_f64; MAX_PROJECTION_MAPS];
-            let mut vals_den = [0.0_f64; MAX_PROJECTION_MAPS];
+            let mut vals = [0.0_f64; MAX_PROJECTION_MAPS * 2];
             for (m_idx, &kind) in maps_req.iter().enumerate() {
                 match kind {
                     ProjectionMapKind::XraySoftSb => {
-                        vals_num[m_idx] =
+                        vals[m_idx] =
                             eps_soft * (vol_kpc3 * KPC_TO_CM) * sb_prefactor * inv_w_sum_area;
                     }
                     ProjectionMapKind::XrayHardSb => {
-                        vals_num[m_idx] =
+                        vals[m_idx] =
                             eps_hard * (vol_kpc3 * KPC_TO_CM) * sb_prefactor * inv_w_sum_area;
                     }
                     ProjectionMapKind::Tsl => {
                         if w_sl_cell > 0.0 {
-                            vals_num[m_idx] = w_sl_cell * (temp_k * K_B_KEV_K) * inv_w_sum_area;
+                            vals[m_idx] = w_sl_cell * (temp_k * K_B_KEV_K) * inv_w_sum_area;
                             if let Some(r_idx) = ratio_slots[m_idx] {
-                                vals_den[r_idx] = w_sl_cell * inv_w_sum_area;
+                                vals[n_maps + r_idx] = w_sl_cell * inv_w_sum_area;
                             }
                         }
                     }
                     ProjectionMapKind::ComptonY => {
-                        vals_num[m_idx] = y_integrand_kpc2 * inv_w_sum_area;
+                        vals[m_idx] = y_integrand_kpc2 * inv_w_sum_area;
                     }
                     ProjectionMapKind::Ksz => {
-                        vals_num[m_idx] =
+                        vals[m_idx] =
                             ksz_prefactor * ne * v_los * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                     }
                     ProjectionMapKind::FrbDm => {
-                        vals_num[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
+                        vals[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
                     }
                     ProjectionMapKind::FaradayRm => {
-                        vals_num[m_idx] = RM_PREFACTOR
+                        vals[m_idx] = RM_PREFACTOR
                             * ne
                             * b_par
                             * inv_1pz2
@@ -627,73 +641,36 @@ pub fn project_multi_messenger_maps(
                             * inv_w_sum_area;
                     }
                     ProjectionMapKind::HiColumn => {
-                        vals_num[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        vals[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                     }
                     ProjectionMapKind::IonColumn(ion) => {
                         let n_ion =
                             evaluate_cell_linear_snapshot(VolumeField::Ion(ion), snapshot, i, z);
-                        vals_num[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        vals[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                     }
                     ProjectionMapKind::HiMoment1 => {
                         let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
-                        vals_num[m_idx] = w_hi * v_los;
+                        vals[m_idx] = w_hi * v_los;
                         if let Some(r_idx) = ratio_slots[m_idx] {
-                            vals_den[r_idx] = w_hi;
+                            vals[n_maps + r_idx] = w_hi;
                         }
                     }
                 }
             }
 
-            let ix_min = (cx - r_pix).max(0);
-            let ix_max = (cx + r_pix).min((size as i32) - 1);
-            let iy_min = (cy - r_pix).max(0);
-            let iy_max = (cy + r_pix).min((size as i32) - 1);
-
-            for iy in iy_min..=iy_max {
-                let dy_p = (iy as f64) - py_f;
-                let ddy2 = (dy_p * dy_p) * inv_r_max_pix2;
-                if ddy2 >= 1.0 {
-                    continue;
-                }
-                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                let ix0 = ((px_f - x_half).floor() as i32).max(ix_min);
-                let ix1 = ((px_f + x_half).ceil() as i32).min(ix_max);
-                if ix0 > ix1 {
-                    continue;
-                }
-                let row_off = (iy as usize) * size;
-                for ix in ix0..=ix1 {
-                    let dx_p = (ix as f64) - px_f;
-                    let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
-                    if q2 >= 1.0 {
-                        continue;
-                    }
-                    let w = m4_kernel_weight(q2.sqrt());
-                    if w <= 0.0 {
-                        continue;
-                    }
-                    let p_idx = row_off + (ix as usize);
-                    for m_idx in 0..n_maps {
-                        a.num_grids[m_idx][p_idx] += vals_num[m_idx] * w;
-                    }
-                    for r_idx in 0..n_ratios {
-                        a.den_grids[r_idx][p_idx] += vals_den[r_idx] * w;
-                    }
+            let vals_slice = &vals[..n_slots];
+            for &(p_idx, w) in &a.stencil {
+                let dst = &mut a.grids[p_idx * n_slots..(p_idx + 1) * n_slots];
+                for (d, &v) in dst.iter_mut().zip(vals_slice) {
+                    *d += v * w;
                 }
             }
 
             a
         })
-        .reduce(make_acc, |mut a, b| {
-            for m in 0..n_maps {
-                for p in 0..n_pix {
-                    a.num_grids[m][p] += b.num_grids[m][p];
-                }
-            }
-            for r in 0..n_ratios {
-                for p in 0..n_pix {
-                    a.den_grids[r][p] += b.den_grids[r][p];
-                }
+        .reduce_with(|mut a, b| {
+            for (x, &y) in a.grids.iter_mut().zip(&b.grids) {
+                *x += y;
             }
             a.lx_soft += b.lx_soft;
             a.lx_hard += b.lx_hard;
@@ -701,22 +678,27 @@ pub fn project_multi_messenger_maps(
             a.tsl_num_global += b.tsl_num_global;
             a.tsl_den_global += b.tsl_den_global;
             a
-        });
+        })
+        .unwrap_or_else(make_acc);
 
     let mut out_maps = Vec::with_capacity(n_maps);
     for (m_idx, &kind) in maps_req.iter().enumerate() {
         let mut values = Vec::with_capacity(n_pix);
         if let Some(r_idx) = ratio_slots[m_idx] {
-            let num = &acc.num_grids[m_idx];
-            let den = &acc.den_grids[r_idx];
+            let den_slot = n_maps + r_idx;
             for p in 0..n_pix {
-                let d = den[p];
-                let v = if d > 1e-35 { num[p] / d } else { 0.0 };
+                let base = p * n_slots;
+                let d = acc.grids[base + den_slot];
+                let v = if d > 1e-35 {
+                    acc.grids[base + m_idx] / d
+                } else {
+                    0.0
+                };
                 values.push(v as f32);
             }
         } else {
-            for &v in &acc.num_grids[m_idx] {
-                values.push(v as f32);
+            for p in 0..n_pix {
+                values.push(acc.grids[p * n_slots + m_idx] as f32);
             }
         }
 
@@ -1248,5 +1230,288 @@ mod tests {
         assert!(vec_dot(base.los, rolled.los) > 1.0 - 1e-12);
         assert!(vec_dot(rolled.right, base.up) > 1.0 - 1e-12);
         assert!(vec_dot(rolled.up, base.right) < -1.0 + 1e-12);
+    }
+
+    #[test]
+    fn flat_single_pass_projections_match_two_pass_reference_to_1e12() {
+        let snap = GasSnapshot::generate_synthetic_cgm(2_048, 7777);
+        let size = 48usize;
+        let n_pix = size * size;
+        let half_ext = 200.0_f64;
+        let cam = ProjectionCamera::from_angles(33.0, 19.0, 12.0);
+        let maps = vec![
+            ProjectionMapKind::XraySoftSb,
+            ProjectionMapKind::XrayHardSb,
+            ProjectionMapKind::Tsl,
+            ProjectionMapKind::ComptonY,
+            ProjectionMapKind::Ksz,
+            ProjectionMapKind::FrbDm,
+            ProjectionMapKind::FaradayRm,
+            ProjectionMapKind::HiColumn,
+            ProjectionMapKind::HiMoment1,
+            ProjectionMapKind::IonColumn(IonId::OVI),
+            ProjectionMapKind::IonColumn(IonId::MgII),
+        ];
+
+        let cfg = ProjectionConfig {
+            maps: maps.clone(),
+            size,
+            half_extent_kpc: half_ext,
+            camera: cam,
+        };
+        let bundle = project_multi_messenger_maps(&snap, &cfg);
+        assert_eq!(bundle.maps.len(), maps.len());
+
+        // Independent two-pass Vec<Vec<f64>> scalar reference implementation
+        let pix_kpc = (2.0 * half_ext) / (size as f64);
+        let inv_pix_kpc = 1.0 / pix_kpc;
+        let inv_pix_area = 1.0 / (pix_kpc * pix_kpc);
+        let center = snap.effective_center_kpc();
+        let z = snap.meta.redshift.max(0.0);
+        let inv_1pz = 1.0 / (1.0 + z);
+        let inv_1pz2 = inv_1pz * inv_1pz;
+        let sb_prefactor =
+            1.0 / (4.0 * std::f64::consts::PI * (1.0 + z).powi(4) * ARCMIN2_PER_SR);
+        let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
+        let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5 * T_CMB_K * 1.0e6;
+        let has_bfield = snap.has_bfield();
+        let r500_sq = (0.65 * snap.meta.rvir_kpc).max(1e-3).powi(2);
+
+        let ratio_slots: Vec<Option<usize>> = {
+            let mut idx = 0usize;
+            maps.iter()
+                .map(|m| {
+                    if m.is_ratio() {
+                        let cur = idx;
+                        idx += 1;
+                        Some(cur)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let n_ratios = ratio_slots.iter().filter(|s| s.is_some()).count();
+        let mut ref_num = vec![vec![0.0_f64; n_pix]; maps.len()];
+        let mut ref_den = vec![vec![0.0_f64; n_pix]; n_ratios];
+        let (mut ref_lx_soft, mut ref_lx_hard, mut ref_y500) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut ref_tsl_num, mut ref_tsl_den) = (0.0_f64, 0.0_f64);
+
+        for i in 0..snap.len() {
+            let dx = snap.x_kpc[i] as f64 - center[0];
+            let dy = snap.y_kpc[i] as f64 - center[1];
+            let dz = snap.z_kpc[i] as f64 - center[2];
+            let r2_3d = dx * dx + dy * dy + dz * dz;
+            let nh = (snap.nh_cm3[i] as f64).max(0.0);
+            let x_hi = snap.neutral_fraction(i);
+            let ne = snap.electron_density_with_neutral_fraction(i, x_hi);
+            let temp_k = (snap.temp_k[i] as f64).max(0.0);
+            let z_met = (snap.metallicity_zsun[i] as f64).max(0.0);
+            let vol_kpc3 = cell_volume_kpc3(&snap, i);
+            let vol_cm3 = vol_kpc3 * KPC3_TO_CM3;
+
+            let eps_soft = if temp_k >= XRAY_T_MIN_K {
+                ne * nh * xray_cooling_soft_cgs(temp_k, z_met)
+            } else {
+                0.0
+            };
+            let eps_hard = if temp_k >= XRAY_T_MIN_K {
+                ne * nh * xray_cooling_hard_cgs(temp_k, z_met)
+            } else {
+                0.0
+            };
+            ref_lx_soft += eps_soft * vol_cm3;
+            ref_lx_hard += eps_hard * vol_cm3;
+            let w_sl_cell = if temp_k >= TSL_T_MIN_K {
+                let inv_sqrt_t = 1.0 / temp_k.sqrt();
+                let w_sl = ne * nh * (inv_sqrt_t * inv_sqrt_t.sqrt()) * vol_kpc3;
+                ref_tsl_num += w_sl * (temp_k * K_B_KEV_K);
+                ref_tsl_den += w_sl;
+                w_sl
+            } else {
+                0.0
+            };
+            let y_integrand_kpc2 = tsz_prefactor * ne * temp_k * (vol_kpc3 * KPC_TO_CM);
+            if r2_3d <= r500_sq {
+                ref_y500 += y_integrand_kpc2;
+            }
+
+            let u = dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2];
+            let v = dx * cam.up[0] + dy * cam.up[1] + dz * cam.up[2];
+            let h_kpc = (snap.hsml_kpc[i] as f64).max(0.5 * pix_kpc);
+            let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt();
+            let r_max_kpc = h_kpc
+                .max(MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
+                .max(1.35 * pix_kpc)
+                .min((MAX_KERNEL_RADIUS_PIX as f64) * pix_kpc);
+            if u + r_max_kpc < -half_ext
+                || u - r_max_kpc > half_ext
+                || v + r_max_kpc < -half_ext
+                || v - r_max_kpc > half_ext
+            {
+                continue;
+            }
+
+            let px_f = (u + half_ext) * inv_pix_kpc - 0.5;
+            let py_f = (v + half_ext) * inv_pix_kpc - 0.5;
+            let r_pix = (r_max_kpc * inv_pix_kpc).ceil() as i32;
+            let cx = px_f.round() as i32;
+            let cy = py_f.round() as i32;
+            let inv_r = pix_kpc / r_max_kpc;
+            let mut w_sum = 0.0_f64;
+            for oy in -r_pix..=r_pix {
+                let dy_p = (cy + oy) as f64 - py_f;
+                for ox in -r_pix..=r_pix {
+                    let dx_p = (cx + ox) as f64 - px_f;
+                    let q = (dx_p * dx_p + dy_p * dy_p).sqrt() * inv_r;
+                    w_sum += m4_kernel_weight(q);
+                }
+            }
+            if w_sum <= 1e-18 {
+                continue;
+            }
+            let inv_w_sum_area = inv_pix_area / w_sum;
+            let v_los = (snap.vx_kms[i] as f64) * cam.los[0]
+                + (snap.vy_kms[i] as f64) * cam.los[1]
+                + (snap.vz_kms[i] as f64) * cam.los[2];
+            let b_par = if has_bfield {
+                let b = snap.b_field_ug(i);
+                b[0] * cam.los[0] + b[1] * cam.los[1] + b[2] * cam.los[2]
+            } else {
+                0.0
+            };
+
+            let mut vals_num = [0.0_f64; MAX_PROJECTION_MAPS];
+            let mut vals_den = [0.0_f64; MAX_PROJECTION_MAPS];
+            for (m_idx, &kind) in maps.iter().enumerate() {
+                match kind {
+                    ProjectionMapKind::XraySoftSb => {
+                        vals_num[m_idx] =
+                            eps_soft * (vol_kpc3 * KPC_TO_CM) * sb_prefactor * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::XrayHardSb => {
+                        vals_num[m_idx] =
+                            eps_hard * (vol_kpc3 * KPC_TO_CM) * sb_prefactor * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::Tsl => {
+                        if w_sl_cell > 0.0 {
+                            vals_num[m_idx] = w_sl_cell * (temp_k * K_B_KEV_K) * inv_w_sum_area;
+                            if let Some(r_idx) = ratio_slots[m_idx] {
+                                vals_den[r_idx] = w_sl_cell * inv_w_sum_area;
+                            }
+                        }
+                    }
+                    ProjectionMapKind::ComptonY => {
+                        vals_num[m_idx] = y_integrand_kpc2 * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::Ksz => {
+                        vals_num[m_idx] =
+                            ksz_prefactor * ne * v_los * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::FrbDm => {
+                        vals_num[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::FaradayRm => {
+                        vals_num[m_idx] = RM_PREFACTOR
+                            * ne
+                            * b_par
+                            * inv_1pz2
+                            * (vol_kpc3 * KPC_TO_PC)
+                            * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::HiColumn => {
+                        vals_num[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::IonColumn(ion) => {
+                        let n_ion =
+                            evaluate_cell_linear_snapshot(VolumeField::Ion(ion), &snap, i, z);
+                        vals_num[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                    }
+                    ProjectionMapKind::HiMoment1 => {
+                        let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        vals_num[m_idx] = w_hi * v_los;
+                        if let Some(r_idx) = ratio_slots[m_idx] {
+                            vals_den[r_idx] = w_hi;
+                        }
+                    }
+                }
+            }
+
+            let last = size as i32 - 1;
+            for iy in (cy - r_pix).max(0)..=(cy + r_pix).min(last) {
+                let dy_p = (iy as f64) - py_f;
+                for ix in (cx - r_pix).max(0)..=(cx + r_pix).min(last) {
+                    let dx_p = (ix as f64) - px_f;
+                    let w = m4_kernel_weight((dx_p * dx_p + dy_p * dy_p).sqrt() * inv_r);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let p_idx = (iy as usize) * size + (ix as usize);
+                    for m_idx in 0..maps.len() {
+                        ref_num[m_idx][p_idx] += vals_num[m_idx] * w;
+                    }
+                    for r_idx in 0..n_ratios {
+                        ref_den[r_idx][p_idx] += vals_den[r_idx] * w;
+                    }
+                }
+            }
+        }
+
+        let ref_tsl_global = if ref_tsl_den > 0.0 {
+            ref_tsl_num / ref_tsl_den
+        } else {
+            0.0
+        };
+        assert!(
+            (bundle.lx_soft_erg_s - ref_lx_soft).abs() <= 1e-12 * ref_lx_soft.abs().max(1.0)
+        );
+        assert!(
+            (bundle.lx_hard_erg_s - ref_lx_hard).abs() <= 1e-12 * ref_lx_hard.abs().max(1.0)
+        );
+        assert!((bundle.y500_kpc2 - ref_y500).abs() <= 1e-12 * ref_y500.abs().max(1.0));
+        assert!(
+            (bundle.t_sl_global_kev - ref_tsl_global).abs()
+                <= 1e-12 * ref_tsl_global.abs().max(1.0)
+        );
+
+        for (m_idx, &kind) in maps.iter().enumerate() {
+            let got = &bundle.maps[m_idx];
+            for p in 0..n_pix {
+                let exp_f64 = if let Some(r_idx) = ratio_slots[m_idx] {
+                    let d = ref_den[r_idx][p];
+                    if d > 1e-35 {
+                        ref_num[m_idx][p] / d
+                    } else {
+                        0.0
+                    }
+                } else {
+                    ref_num[m_idx][p]
+                };
+                let exp = exp_f64 as f32;
+                let tol = 1e-12 * (exp as f64).abs().max(1e-30);
+                assert!(
+                    ((got.values[p] as f64) - (exp as f64)).abs() <= tol,
+                    "map {:?} pixel {p}: {} vs {}",
+                    kind,
+                    got.values[p],
+                    exp
+                );
+            }
+
+            // Also confirm multi-map fused output matches single-map projection exactly.
+            let single = project_multi_messenger_maps(
+                &snap,
+                &ProjectionConfig {
+                    maps: vec![kind],
+                    size,
+                    half_extent_kpc: half_ext,
+                    camera: cam,
+                },
+            );
+            assert_eq!(
+                got.values, single.maps[0].values,
+                "fused vs single-map mismatch for {kind:?}"
+            );
+        }
     }
 }

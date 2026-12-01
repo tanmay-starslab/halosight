@@ -8,8 +8,11 @@
 
 use crate::catalog::{CatalogFamily, JoinedCatalogStore};
 use crate::snapshot::GasSnapshot;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Canonical Hahn+07 / Forero-Romero+09 $T$-Web cosmic web morphological environment class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -91,94 +94,178 @@ impl C64 {
     }
 }
 
-/// In-place 1D radix-2 Cooley-Tukey FFT (`inverse == false` for forward, `true` for inverse with `1/N`).
-fn fft1d_radix2(buf: &mut [C64], inverse: bool) {
-    let n = buf.len();
-    debug_assert!(n.is_power_of_two(), "FFT length must be power of two");
-    if n <= 1 {
-        return;
-    }
+/// Cached 1D radix-2 FFT plan (bit-reversal indices + exact per-stage twiddles).
+struct FftPlan1D {
+    n: usize,
+    bit_rev: Vec<usize>,
+    twiddles_fwd: Vec<C64>,
+    twiddles_inv: Vec<C64>,
+}
 
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
+impl FftPlan1D {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two(), "FFT length must be power of two");
+        let mut bit_rev = vec![0usize; n];
+        let mut j = 0usize;
+        for slot in bit_rev.iter_mut().skip(1) {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
             j ^= bit;
-            bit >>= 1;
+            *slot = j;
         }
-        j ^= bit;
-        if i < j {
-            buf.swap(i, j);
+
+        let mut twiddles_fwd = vec![C64::default(); n.saturating_sub(1)];
+        let mut twiddles_inv = vec![C64::default(); n.saturating_sub(1)];
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let offset = half - 1;
+            let step = 2.0 * PI / (len as f64);
+            for k in 0..half {
+                let ang = step * (k as f64);
+                let (s, c) = ang.sin_cos();
+                twiddles_fwd[offset + k] = C64::new(c, -s);
+                twiddles_inv[offset + k] = C64::new(c, s);
+            }
+            len <<= 1;
+        }
+
+        Self {
+            n,
+            bit_rev,
+            twiddles_fwd,
+            twiddles_inv,
         }
     }
 
-    // Cooley-Tukey butterfly stages
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen = C64::new(ang.cos(), ang.sin());
-        let half = len >> 1;
-        for start in (0..n).step_by(len) {
-            let mut w = C64::new(1.0, 0.0);
-            for k in 0..half {
-                let u = buf[start + k];
-                let v = buf[start + k + half].mul(w);
-                buf[start + k] = u.add(v);
-                buf[start + k + half] = u.sub(v);
-                w = w.mul(wlen);
+    #[inline]
+    fn fft_in_place(&self, buf: &mut [C64], inverse: bool) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        if n <= 1 {
+            return;
+        }
+
+        for (i, &j) in self.bit_rev.iter().enumerate() {
+            if i < j {
+                buf.swap(i, j);
             }
         }
-        len <<= 1;
-    }
 
-    if inverse {
-        let inv_n = 1.0 / (n as f64);
-        for x in buf.iter_mut() {
-            *x = x.scale(inv_n);
+        let twiddles = if inverse {
+            &self.twiddles_inv
+        } else {
+            &self.twiddles_fwd
+        };
+
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let stage_tw = &twiddles[half - 1..half - 1 + half];
+            for chunk in buf.chunks_exact_mut(len) {
+                let (lo, hi) = chunk.split_at_mut(half);
+                for k in 0..half {
+                    let u = lo[k];
+                    let v = hi[k].mul(stage_tw[k]);
+                    lo[k] = u.add(v);
+                    hi[k] = u.sub(v);
+                }
+            }
+            len <<= 1;
+        }
+
+        if inverse {
+            let inv_n = 1.0 / (n as f64);
+            for x in buf.iter_mut() {
+                *x = x.scale(inv_n);
+            }
         }
     }
 }
 
+fn get_or_build_fft_plan(n: usize) -> Arc<FftPlan1D> {
+    static PLAN_CACHE: OnceLock<Mutex<HashMap<usize, Arc<FftPlan1D>>>> = OnceLock::new();
+    let cache = PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(&n) {
+            return Arc::clone(p);
+        }
+    }
+    let built = Arc::new(FftPlan1D::new(n));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(n, Arc::clone(&built));
+    }
+    built
+}
+
+/// Separable in-place 3D radix-2 FFT on an `n x n x n` flattened grid `(iz * n + iy) * n + ix`,
+/// parallelized across slabs with cached twiddles and a reusable contiguous `scratch` buffer
+/// (zero per-pencil heap allocations).
+fn fft3d_radix2_with_scratch(data: &mut [C64], scratch: &mut [C64], n: usize, inverse: bool) {
+    let slab_size = n * n;
+    let total = slab_size * n;
+    debug_assert_eq!(data.len(), total);
+    debug_assert_eq!(scratch.len(), total);
+
+    let plan = get_or_build_fft_plan(n);
+
+    // 1. X-axis passes (contiguous slices of length n)
+    data.par_chunks_exact_mut(n).for_each(|row| {
+        plan.fft_in_place(row, inverse);
+    });
+
+    // 2. Y-axis passes (parallel across iz slabs, one reusable line buffer per Rayon thread)
+    data.par_chunks_exact_mut(slab_size)
+        .for_each_init(|| vec![C64::default(); n], |line, slab| {
+            for ix in 0..n {
+                for iy in 0..n {
+                    line[iy] = slab[iy * n + ix];
+                }
+                plan.fft_in_place(line, inverse);
+                for iy in 0..n {
+                    slab[iy * n + ix] = line[iy];
+                }
+            }
+        });
+
+    // 3. Z-axis passes (blocked gather + 1D FFT into contiguous scratch, then parallel scatter)
+    const BLOCK: usize = 16;
+    let block = BLOCK.min(slab_size).max(1);
+    scratch
+        .par_chunks_mut(block * n)
+        .enumerate()
+        .for_each(|(blk_idx, dst_blk)| {
+            let yx_base = blk_idx * block;
+            let count = dst_blk.len() / n;
+            // Cache-friendly blocked gather from z-slabs
+            for iz in 0..n {
+                let src_row = &data[iz * slab_size + yx_base..iz * slab_size + yx_base + count];
+                for p in 0..count {
+                    dst_blk[p * n + iz] = src_row[p];
+                }
+            }
+            for p in 0..count {
+                plan.fft_in_place(&mut dst_blk[p * n..(p + 1) * n], inverse);
+            }
+        });
+
+    data.par_chunks_exact_mut(slab_size)
+        .enumerate()
+        .for_each(|(iz, slab)| {
+            for (yx, dst) in slab.iter_mut().enumerate() {
+                *dst = scratch[yx * n + iz];
+            }
+        });
+}
+
 /// Separable in-place 3D radix-2 FFT on an `n x n x n` flattened grid `(iz * n + iy) * n + ix`.
+#[allow(dead_code)]
 fn fft3d_radix2(data: &mut [C64], n: usize, inverse: bool) {
-    debug_assert_eq!(data.len(), n * n * n);
-    let mut line = vec![C64::default(); n];
-
-    // X-axis passes (contiguous slices)
-    for iz in 0..n {
-        for iy in 0..n {
-            let base = (iz * n + iy) * n;
-            fft1d_radix2(&mut data[base..base + n], inverse);
-        }
-    }
-
-    // Y-axis passes
-    for iz in 0..n {
-        for ix in 0..n {
-            for iy in 0..n {
-                line[iy] = data[(iz * n + iy) * n + ix];
-            }
-            fft1d_radix2(&mut line, inverse);
-            for iy in 0..n {
-                data[(iz * n + iy) * n + ix] = line[iy];
-            }
-        }
-    }
-
-    // Z-axis passes
-    for iy in 0..n {
-        for ix in 0..n {
-            for iz in 0..n {
-                line[iz] = data[(iz * n + iy) * n + ix];
-            }
-            fft1d_radix2(&mut line, inverse);
-            for iz in 0..n {
-                data[(iz * n + iy) * n + ix] = line[iz];
-            }
-        }
-    }
+    let mut scratch = vec![C64::default(); n * n * n];
+    fft3d_radix2_with_scratch(data, &mut scratch, n, inverse);
 }
 
 /// Exact Jacobi symmetric 3x3 eigendecomposition.
@@ -358,7 +445,8 @@ pub fn classify_tweb_from_grid(
         };
         delta_k.push(C64::new(d, 0.0));
     }
-    fft3d_radix2(&mut delta_k, grid_n, false);
+    let mut scratch = vec![C64::default(); total];
+    fft3d_radix2_with_scratch(&mut delta_k, &mut scratch, grid_n, false);
 
     // Precompute 1D physical wavevectors k_m = (2*pi/L) * signed_m
     let half_n = grid_n / 2;
@@ -379,7 +467,7 @@ pub fn classify_tweb_from_grid(
     let rs2_half = 0.5 * smoothing_mpc.max(0.0).powi(2);
 
     // Compute smoothed overdensity field in real space
-    let mut smooth_k = vec![C64::default(); total];
+    let mut work = vec![C64::default(); total];
     for (iz, &kz) in k_diag.iter().enumerate() {
         for (iy, &ky) in k_diag.iter().enumerate() {
             let row_base = (iz * grid_n + iy) * grid_n;
@@ -387,47 +475,67 @@ pub fn classify_tweb_from_grid(
                 let k2 = kx * kx + ky * ky + kz * kz;
                 let idx = row_base + ix;
                 let w = (-k2 * rs2_half).exp();
-                smooth_k[idx] = delta_k[idx].scale(w);
+                work[idx] = delta_k[idx].scale(w);
             }
         }
     }
-    fft3d_radix2(&mut smooth_k, grid_n, true);
-    let delta_smooth: Vec<f64> = smooth_k.iter().map(|c| c.re).collect();
+    fft3d_radix2_with_scratch(&mut work, &mut scratch, grid_n, true);
+    let delta_smooth: Vec<f64> = work.iter().map(|c| c.re).collect();
 
-    // Six unique symmetric components of T_ij = F^-1[(k_i * k_j / k^2) * exp(-k^2 R_s^2 / 2) * delta_hat]
-    let comp_pairs: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+    // Six unique symmetric components of T_ij = F^-1[(k_i * k_j / k^2) * exp(-k^2 R_s^2 / 2) * delta_hat].
+    // Since every T_ij is purely real, pair them as (A + i*B) to cut 6 inverse 3D FFTs down to 3.
+    let paired_comps: [((usize, usize), (usize, usize)); 3] = [
+        ((0, 0), (1, 1)),
+        ((2, 2), (0, 1)),
+        ((0, 2), (1, 2)),
+    ];
     let mut t_comps: Vec<Vec<f64>> = Vec::with_capacity(6);
-    let mut work = vec![C64::default(); total];
 
-    for &(ci, cj) in &comp_pairs {
-        let is_diag = ci == cj;
+    for &((ai, aj), (bi, bj)) in &paired_comps {
+        let a_diag = ai == aj;
+        let b_diag = bi == bj;
         for iz in 0..grid_n {
             let kz_d = k_diag[iz];
-            let kz_c = if is_diag { k_diag[iz] } else { k_off[iz] };
+            let kz_a = if a_diag { k_diag[iz] } else { k_off[iz] };
+            let kz_b = if b_diag { k_diag[iz] } else { k_off[iz] };
             for iy in 0..grid_n {
                 let ky_d = k_diag[iy];
-                let ky_c = if is_diag { k_diag[iy] } else { k_off[iy] };
+                let ky_a = if a_diag { k_diag[iy] } else { k_off[iy] };
+                let ky_b = if b_diag { k_diag[iy] } else { k_off[iy] };
+                let row_base = (iz * grid_n + iy) * grid_n;
                 for ix in 0..grid_n {
                     let kx_d = k_diag[ix];
-                    let kx_c = if is_diag { k_diag[ix] } else { k_off[ix] };
                     let k2 = kx_d * kx_d + ky_d * ky_d + kz_d * kz_d;
-                    let idx = (iz * grid_n + iy) * grid_n + ix;
+                    let idx = row_base + ix;
                     if k2 <= 0.0 {
                         work[idx] = C64::default();
                     } else {
-                        let kvec = [kx_c, ky_c, kz_c];
-                        let factor = (kvec[ci] * kvec[cj] / k2) * (-k2 * rs2_half).exp();
-                        work[idx] = delta_k[idx].scale(factor);
+                        let kx_a = if a_diag { k_diag[ix] } else { k_off[ix] };
+                        let kx_b = if b_diag { k_diag[ix] } else { k_off[ix] };
+                        let ka = [kx_a, ky_a, kz_a];
+                        let kb = [kx_b, ky_b, kz_b];
+                        let gauss_over_k2 = (-k2 * rs2_half).exp() / k2;
+                        let fa = (ka[ai] * ka[aj]) * gauss_over_k2;
+                        let fb = (kb[bi] * kb[bj]) * gauss_over_k2;
+                        // delta_k * (fa + i * fb) = (re*fa - im*fb) + i*(im*fa + re*fb)
+                        let dk_c = delta_k[idx];
+                        work[idx] = C64::new(
+                            dk_c.re * fa - dk_c.im * fb,
+                            dk_c.im * fa + dk_c.re * fb,
+                        );
                     }
                 }
             }
         }
-        fft3d_radix2(&mut work, grid_n, true);
-        let real_comp: Vec<f64> = work
-            .iter()
-            .map(|c| if c.re.abs() < 1e-12 { 0.0 } else { c.re })
-            .collect();
-        t_comps.push(real_comp);
+        fft3d_radix2_with_scratch(&mut work, &mut scratch, grid_n, true);
+        let mut comp_a = Vec::with_capacity(total);
+        let mut comp_b = Vec::with_capacity(total);
+        for c in &work {
+            comp_a.push(if c.re.abs() < 1e-12 { 0.0 } else { c.re });
+            comp_b.push(if c.im.abs() < 1e-12 { 0.0 } else { c.im });
+        }
+        t_comps.push(comp_a);
+        t_comps.push(comp_b);
     }
 
     let mut classes = Vec::with_capacity(total);
@@ -1100,5 +1208,165 @@ mod tests {
             + res.fractions.f_vol_sheet
             + res.fractions.f_vol_void;
         assert!((vol_sum - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fft3d_radix2_matches_direct_dft_reference_to_1e11() {
+        let n = 8usize;
+        let total = n * n * n;
+        let mut input = Vec::with_capacity(total);
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let f = (iz * 17 + iy * 7 + ix * 3) as f64;
+                    input.push(C64::new((0.37 * f).sin(), (0.29 * f + 0.5).cos()));
+                }
+            }
+        }
+
+        let direct_dft3d = |src: &[C64], inverse: bool| -> Vec<C64> {
+            let sign = if inverse { 1.0 } else { -1.0 };
+            let scale = if inverse { 1.0 / (total as f64) } else { 1.0 };
+            let mut out = vec![C64::default(); total];
+            for kz in 0..n {
+                for ky in 0..n {
+                    for kx in 0..n {
+                        let mut sum = C64::default();
+                        for iz in 0..n {
+                            for iy in 0..n {
+                                for ix in 0..n {
+                                    let phase = sign
+                                        * 2.0
+                                        * PI
+                                        * ((kx * ix + ky * iy + kz * iz) as f64)
+                                        / (n as f64);
+                                    let (s, c) = phase.sin_cos();
+                                    sum = sum.add(src[(iz * n + iy) * n + ix].mul(C64::new(c, s)));
+                                }
+                            }
+                        }
+                        out[(kz * n + ky) * n + kx] = sum.scale(scale);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut fwd = input.clone();
+        fft3d_radix2(&mut fwd, n, false);
+        let ref_fwd = direct_dft3d(&input, false);
+        let max_fwd_err = fwd
+            .iter()
+            .zip(ref_fwd.iter())
+            .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_fwd_err < 1e-11, "3D FFT forward max err = {max_fwd_err:.3e}");
+
+        let mut inv = fwd.clone();
+        fft3d_radix2(&mut inv, n, true);
+        let ref_inv = direct_dft3d(&fwd, true);
+        let max_inv_err = inv
+            .iter()
+            .zip(ref_inv.iter())
+            .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_inv_err < 1e-11, "3D FFT inverse max err = {max_inv_err:.3e}");
+    }
+
+    #[test]
+    fn tweb_paired_inverse_ffts_match_unpaired_reference_to_1e11() {
+        let n = 16usize;
+        let total = n * n * n;
+        let box_mpc = 24.0;
+        let smoothing_mpc = 1.8;
+        let lambda_th = 0.05;
+
+        let mut density = vec![0.0_f64; total];
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let x = ix as f64;
+                    let y = iy as f64;
+                    let z = iz as f64;
+                    density[(iz * n + iy) * n + ix] = 1.0
+                        + 2.5 * (-((x - 5.2).powi(2) + (y - 9.7).powi(2) + (z - 7.1).powi(2)) / 9.0).exp()
+                        + 0.4 * (0.31 * x + 0.19 * y - 0.23 * z).sin()
+                        + 0.2 * (0.53 * y + 0.41 * z).cos();
+                }
+            }
+        }
+
+        let res = classify_tweb_from_grid(&density, n, box_mpc, smoothing_mpc, lambda_th).unwrap();
+
+        // Direct unpaired reference using separate 3D IFFTs per T_ij component
+        let mean_rho = density.iter().sum::<f64>() / (total as f64);
+        let mut delta_k: Vec<C64> = density
+            .iter()
+            .map(|&r| C64::new(r / mean_rho - 1.0, 0.0))
+            .collect();
+        fft3d_radix2(&mut delta_k, n, false);
+
+        let half_n = n / 2;
+        let dk = 2.0 * PI / box_mpc;
+        let k_diag: Vec<f64> = (0..n)
+            .map(|m| (if m <= half_n { m as f64 } else { (m as isize - n as isize) as f64 }) * dk)
+            .collect();
+        let k_off: Vec<f64> = (0..n)
+            .map(|m| if m == half_n { 0.0 } else { k_diag[m] })
+            .collect();
+        let rs2_half = 0.5 * smoothing_mpc * smoothing_mpc;
+
+        let comp_pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+        let mut ref_t = Vec::with_capacity(6);
+        for &(ci, cj) in &comp_pairs {
+            let is_diag = ci == cj;
+            let mut buf = vec![C64::default(); total];
+            for iz in 0..n {
+                let kz_d = k_diag[iz];
+                let kz_c = if is_diag { k_diag[iz] } else { k_off[iz] };
+                for iy in 0..n {
+                    let ky_d = k_diag[iy];
+                    let ky_c = if is_diag { k_diag[iy] } else { k_off[iy] };
+                    for ix in 0..n {
+                        let kx_d = k_diag[ix];
+                        let kx_c = if is_diag { k_diag[ix] } else { k_off[ix] };
+                        let k2 = kx_d * kx_d + ky_d * ky_d + kz_d * kz_d;
+                        let idx = (iz * n + iy) * n + ix;
+                        if k2 > 0.0 {
+                            let kv = [kx_c, ky_c, kz_c];
+                            let factor = (kv[ci] * kv[cj] / k2) * (-k2 * rs2_half).exp();
+                            buf[idx] = delta_k[idx].scale(factor);
+                        }
+                    }
+                }
+            }
+            fft3d_radix2(&mut buf, n, true);
+            ref_t.push(
+                buf.iter()
+                    .map(|c| if c.re.abs() < 1e-12 { 0.0 } else { c.re })
+                    .collect::<Vec<f64>>(),
+            );
+        }
+
+        let mut max_ev_err = 0.0_f64;
+        for idx in 0..total {
+            let ev = eigenvalues_sym3x3(
+                ref_t[0][idx],
+                ref_t[1][idx],
+                ref_t[2][idx],
+                ref_t[3][idx],
+                ref_t[4][idx],
+                ref_t[5][idx],
+            );
+            max_ev_err = max_ev_err
+                .max((res.lambda1[idx] - ev[0]).abs())
+                .max((res.lambda2[idx] - ev[1]).abs())
+                .max((res.lambda3[idx] - ev[2]).abs());
+            assert_eq!(
+                res.classes[idx],
+                CosmicWebClass::from_eigenvalues(ev[0], ev[1], ev[2], lambda_th)
+            );
+        }
+        assert!(max_ev_err < 1e-11, "T-Web paired IFFT eigenvalue max err = {max_ev_err:.3e}");
     }
 }

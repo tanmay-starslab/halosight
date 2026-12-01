@@ -1,4 +1,5 @@
 import { settingsStore, type StudioSettings } from '../state/settings';
+import { formatMathHtml } from '../utils/mathFormat';
 
 export const TOOLTIP_ANCHOR_SELECTOR =
   '[data-tooltip], [data-tip], [data-tip-title], [data-cgs-title], [data-native-title], [title]';
@@ -335,7 +336,8 @@ export class UnifiedTooltipController {
     head.setAttribute('data-tip-slot', 'head');
 
     const title = document.createElement('span');
-    title.className = 'cgs-tip-title';
+    title.className = 'cgs-tip-title cgs-math';
+    title.classList.add('cgs-tip-title', 'cgs-math');
     title.setAttribute('data-tip-slot', 'title');
 
     const shortcut = document.createElement('kbd');
@@ -347,12 +349,14 @@ export class UnifiedTooltipController {
     head.appendChild(shortcut);
 
     const body = document.createElement('div');
-    body.className = 'cgs-tip-body';
+    body.className = 'cgs-tip-body cgs-math';
+    body.classList.add('cgs-tip-body', 'cgs-math');
     body.setAttribute('data-tip-slot', 'body');
     body.hidden = true;
 
     const physics = document.createElement('div');
-    physics.className = 'cgs-tip-physics';
+    physics.className = 'cgs-tip-physics cgs-math';
+    physics.classList.add('cgs-tip-physics', 'cgs-math');
     physics.setAttribute('data-tip-slot', 'physics');
     physics.hidden = true;
 
@@ -585,7 +589,7 @@ export class UnifiedTooltipController {
       return;
     }
 
-    this.titleEl.textContent = payload.title;
+    this.titleEl.innerHTML = showTitle ? formatMathHtml(payload.title) : '';
     this.titleEl.hidden = !showTitle;
 
     this.shortcutEl.textContent = payload.shortcut;
@@ -593,10 +597,10 @@ export class UnifiedTooltipController {
 
     this.headEl.hidden = !showTitle && !showShortcut;
 
-    this.bodyEl.textContent = payload.body;
+    this.bodyEl.innerHTML = showBody ? formatMathHtml(payload.body) : '';
     this.bodyEl.hidden = !showBody;
 
-    this.physicsEl.textContent = payload.physics;
+    this.physicsEl.innerHTML = showPhysics ? formatMathHtml(payload.physics) : '';
     this.physicsEl.hidden = !showPhysics;
 
     // Measure off-frame before showing
