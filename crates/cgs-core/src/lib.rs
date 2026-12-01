@@ -105,6 +105,7 @@ pub mod voigt;
 pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
+pub mod vpfit_toolkit;
 pub mod xray;
 pub mod xray_binary;
 pub mod xrism_sz;
@@ -849,6 +850,15 @@ pub use volume::{
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
+};
+pub use vpfit_toolkit::{
+    builtin_vpfit_presets, evaluate_vpfit_studio, format_voigtfit_py, format_vpfit_f26,
+    lookup_vpfit_ion, recover_thermal_turbulent, supported_vpfit_ions, synthesize_ion_flux,
+    thermal_turbulent_b_kms, vpfit_bibtex, VpfitBridgeStatus, VpfitComponentInput,
+    VpfitExternalToolStatus, VpfitIonSpec, VpfitIonSpectrumResult, VpfitObservedIon,
+    VpfitPresetSpec, VpfitRequest, VpfitResolvedComponent, VpfitResult, VpfitTieGroup,
+    VpfitTransitionSpec, MAX_VPFIT_COMPONENTS, MAX_VPFIT_IONS, MAX_VPFIT_OBSERVED_PIXELS,
+    MAX_VPFIT_TIE_GROUPS,
 };
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

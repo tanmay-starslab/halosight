@@ -40,6 +40,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVpfitToolkit'
   | 'onOpenBlindFinder'
   | 'onOpenBayesianLab'
   | 'onOpenIonZoom'
@@ -176,6 +177,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'explainer',
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
+  },
+  {
+    id: 'vpfit-toolkit',
+    actionKey: 'onOpenVpfitToolkit',
+    title: 'VPFIT / VoigtFit Studio',
+    description: 'Tied thermal and turbulent multi-ion Voigt modeling with .f26 and VoigtFit export.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['vpfit', 'voigtfit', 'f26', 'thermal', 'turbulent', 'tying', 'absorber'],
   },
   {
     id: 'blind-finder',

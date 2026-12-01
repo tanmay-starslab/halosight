@@ -6199,3 +6199,114 @@ use std::io::Read;
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn test_vpfit_toolkit_run_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Default preset evaluation
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/vpfit/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "cos_halos_cgm",
+                            "z_sys": 0.225,
+                            "resolving_power": 20000.0,
+                            "snr": 32.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["preset"], "cos_halos_cgm");
+        assert!(j["chi2_red"].as_f64().unwrap() > 0.0);
+        assert!(j["vpfit_f26"].as_str().unwrap().contains("%%"));
+        assert!(j["voigtfit_py"].as_str().unwrap().contains("import VoigtFit"));
+        assert!(j["bibtex"].as_str().unwrap().contains("Carswell2014"));
+        assert!(j["bibtex"].as_str().unwrap().contains("Krogager2018"));
+
+        // Verify thermal+turbulent tying b_HI > b_CIV for group "a"
+        let comps = j["resolved_components"].as_array().unwrap();
+        let b_hi = comps
+            .iter()
+            .find(|c| c["ion"] == "HI" && c["tie_b_group"] == "a")
+            .unwrap()["b_total_kms"]
+            .as_f64()
+            .unwrap();
+        let b_civ = comps
+            .iter()
+            .find(|c| c["ion"] == "CIV" && c["tie_b_group"] == "a")
+            .unwrap()["b_total_kms"]
+            .as_f64()
+            .unwrap();
+        assert!(b_hi > b_civ);
+
+        // 2. Reject unsupported ion with 400
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/vpfit/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "components": [{
+                                "id": "bad1",
+                                "ion": "UnobtainiumIX",
+                                "log10_n_cm2": 14.0,
+                                "v_kms": 0.0,
+                                "b_kms": 15.0
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_vpfit_toolkit_bridge_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/vpfit/bridge")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["native_available"], true);
+        assert!(j["native_engine"]
+            .as_str()
+            .unwrap()
+            .contains("Native Rust"));
+        assert!(j["vpfit"]["invocation_example"]
+            .as_str()
+            .unwrap()
+            .contains("vpfit.f26"));
+        assert!(j["voigtfit"]["invocation_example"]
+            .as_str()
+            .unwrap()
+            .contains("run_voigtfit.py"));
+    }

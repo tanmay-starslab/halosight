@@ -942,6 +942,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
+  let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
@@ -1333,6 +1334,15 @@ function bootstrap(): void {
     (m) =>
       new m.VoigtLabModal({
         getActiveSpectra: () => spectra.getActiveSpectra(),
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const vpfitToolkitModal = createLazyModal(
+    'vpfitToolkit',
+    () => import('./components/VpfitToolkitModal'),
+    (m) =>
+      new m.VpfitToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
@@ -2297,6 +2307,11 @@ function bootstrap(): void {
       case 'voigt-lab':
       case 'voigt':
         openVoigtLab();
+        return true;
+      case 'vpfit':
+      case 'vpfit-toolkit':
+      case 'voigtfit':
+        openVpfitToolkit({ preset: presetId ?? undefined });
         return true;
       case 'agn-smbh':
       case 'agn':
@@ -3529,6 +3544,10 @@ function bootstrap(): void {
     void voigtLabModal.open('demo_cos_ovi');
   };
 
+  openVpfitToolkit = (opts?: { preset?: string | null; popout?: boolean }) => {
+    void vpfitToolkitModal.open(opts);
+  };
+
   openBlindFinder = () => {
     void blindFinderModal.open();
   };
@@ -4413,6 +4432,7 @@ function bootstrap(): void {
 
   const labsHubModal = new LabsHubModal({
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenIonZoom: () => openIonZoomFromHub(),
@@ -5688,9 +5708,18 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
+    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow) {
+    if (dlToolkit && !deepLinkedWorkflow) {
+      requestAnimationFrame(() => {
+        if (dlToolkit === 'vpfit' || dlToolkit === 'vpfit-toolkit' || dlToolkit === 'voigtfit') {
+          openVpfitToolkit({ preset: dlPreset, popout: true });
+        } else {
+          openLabByDeepLinkId(dlToolkit, dlPreset);
+        }
+      });
+    } else if (dlLab && !deepLinkedWorkflow) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

@@ -1027,6 +1027,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
         )
+        // VPFIT / VoigtFit Multi-Component Absorber Studio
+        .route("/api/toolkits/vpfit/run", post(vpfit_toolkit_run_handler))
+        .route("/api/toolkits/vpfit/bridge", get(vpfit_toolkit_bridge_handler))
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
@@ -1165,6 +1168,75 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+async fn vpfit_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::VpfitRequest>,
+) -> impl axum::response::IntoResponse {
+    match cgs_core::evaluate_vpfit_studio(&req) {
+        Ok(res) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(res))),
+        Err(msg) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ),
+    }
+}
+
+fn find_executable_in_path(names: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
+    let vpfit_path = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
+    let voigtfit_path = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+
+    let vpfit_available = vpfit_path.is_some();
+    let voigtfit_available = voigtfit_path.is_some();
+    let recommended_mode = if vpfit_available || voigtfit_available {
+        "dual_engine_bridge"
+    } else {
+        "native_rust"
+    }
+    .to_string();
+
+    cgs_core::VpfitBridgeStatus {
+        native_engine: "HaloSight Native Rust Faddeeva/Voigt Engine".to_string(),
+        native_available: true,
+        vpfit: cgs_core::VpfitExternalToolStatus {
+            name: "VPFIT (Carswell & Webb 2014)".to_string(),
+            available: vpfit_available,
+            executable_path: vpfit_path,
+            install_hint: "Install VPFIT v12+ from https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+                .to_string(),
+            invocation_example: "vpfit < vpfit.f26".to_string(),
+        },
+        voigtfit: cgs_core::VpfitExternalToolStatus {
+            name: "VoigtFit (Krogager 2018)".to_string(),
+            available: voigtfit_available,
+            executable_path: voigtfit_path,
+            install_hint: "pip install VoigtFit".to_string(),
+            invocation_example: "python3 run_voigtfit.py".to_string(),
+        },
+        recommended_mode,
+        workflow_note: "Evaluate tied thermal/turbulent models instantaneously in the native Rust engine, then export vpfit.f26 or run_voigtfit.py for local full-covariance minimization."
+            .to_string(),
+    }
+}
+
+async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(detect_vpfit_bridge_status()),
+    )
 }
 
 #[cfg(test)]
