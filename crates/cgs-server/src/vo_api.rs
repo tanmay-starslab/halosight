@@ -553,8 +553,7 @@ pub struct SampStatusResponse {
     pub hub_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lockfile_path: Option<String>,
+    pub lockfile_detected: bool,
     pub peers: Vec<SampPeerInfo>,
     pub status_message: String,
 }
@@ -656,7 +655,7 @@ async fn probe_samp_hub_with_lockfile(
     client: &reqwest::Client,
     lockfile_override: Option<&PathBuf>,
 ) -> SampStatusResponse {
-    let (path, lockfile) = match load_local_samp_lockfile(lockfile_override).await {
+    let (_path, lockfile) = match load_local_samp_lockfile(lockfile_override).await {
         Ok(v) => v,
         Err(msg) => {
             return SampStatusResponse {
@@ -664,7 +663,7 @@ async fn probe_samp_hub_with_lockfile(
                 connected: false,
                 hub_url: None,
                 profile_version: None,
-                lockfile_path: None,
+                lockfile_detected: false,
                 peers: vec![],
                 status_message: msg,
             };
@@ -686,7 +685,7 @@ async fn probe_samp_hub_with_lockfile(
                 connected: false,
                 hub_url: Some(lockfile.hub_xmlrpc_url),
                 profile_version: Some(lockfile.profile_version),
-                lockfile_path: Some(path.to_string_lossy().into_owned()),
+                lockfile_detected: true,
                 peers: vec![],
                 status_message: SAMP_OFFLINE_MSG.to_string(),
             };
@@ -782,7 +781,7 @@ async fn probe_samp_hub_with_lockfile(
         connected: true,
         hub_url: Some(lockfile.hub_xmlrpc_url),
         profile_version: Some(lockfile.profile_version),
-        lockfile_path: Some(path.to_string_lossy().into_owned()),
+        lockfile_detected: true,
         peers,
         status_message: peer_summary,
     }
@@ -1579,6 +1578,12 @@ mod tests {
             probe_samp_hub_with_lockfile(&state.samp_http_client, Some(&lockfile_path)).await;
         assert!(status.hub_detected);
         assert!(status.connected);
+        assert!(status.lockfile_detected);
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(
+            !serialized.contains(&lockfile_path.to_string_lossy().to_string()),
+            "SAMP status JSON must not leak raw host lockfile path: {serialized}"
+        );
         assert_eq!(status.peers.len(), 1);
         assert_eq!(status.peers[0].name, "TOPCAT");
 

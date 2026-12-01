@@ -284,6 +284,9 @@ def detect_code_type(f) -> int:
     return code_id
 
 
+MAX_NPY_HEADER_BYTES = 65536
+
+
 def _read_npy_header_only(stream) -> dict[str, Any]:
     """Read ONLY the NPY v1/v2/v3 header (dtype, shape, fortran_order) without reading payload."""
     magic = stream.read(6)
@@ -294,13 +297,28 @@ def _read_npy_header_only(stream) -> dict[str, Any]:
         raise ValueError("Truncated NPY version")
     major = ver[0]
     if major == 1:
-        hlen = struct.unpack("<H", stream.read(2))[0]
+        raw_hlen = stream.read(2)
+        if len(raw_hlen) < 2:
+            raise ValueError("Truncated NPY v1 header length")
+        hlen = struct.unpack("<H", raw_hlen)[0]
     elif major in (2, 3):
-        hlen = struct.unpack("<I", stream.read(4))[0]
+        raw_hlen = stream.read(4)
+        if len(raw_hlen) < 4:
+            raise ValueError("Truncated NPY v2/v3 header length")
+        hlen = struct.unpack("<I", raw_hlen)[0]
     else:
         raise ValueError(f"Unsupported NPY version {major}")
-    raw_hdr = stream.read(hlen).decode("latin1").strip()
+    if hlen > MAX_NPY_HEADER_BYTES:
+        raise ValueError(
+            f"NPY header length {hlen} exceeds MAX_NPY_HEADER_BYTES ({MAX_NPY_HEADER_BYTES})"
+        )
+    raw_hdr_bytes = stream.read(hlen)
+    if len(raw_hdr_bytes) < hlen:
+        raise ValueError("Truncated NPY header payload")
+    raw_hdr = raw_hdr_bytes.decode("latin1").strip()
     meta = ast.literal_eval(raw_hdr)
+    if not isinstance(meta, dict):
+        raise ValueError("Invalid NPY header: expected dict literal")
     shape = list(meta.get("shape", ()))
     dtype = str(meta.get("descr", "unknown"))
     return {

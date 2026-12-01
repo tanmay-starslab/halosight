@@ -4,6 +4,7 @@
 //! - `POST /api/history/load`
 //! - `GET  /api/history/active`
 
+use crate::pyneb_toolkit_api::{run_bounded_command, BoundedCommandError};
 use crate::{resolve_python_executable, tng_api, AppState};
 use axum::{
     extract::State,
@@ -16,8 +17,41 @@ use cgs_core::merger_tree::{
 };
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 const ALLOWED_TREE_EXTS: &[&str] = &["hdf5", "h5", "json"];
+const HISTORY_BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HISTORY_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HISTORY_STDERR_BYTES: usize = 64 * 1024;
+
+fn sanitized_file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_string()
+}
+
+async fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let label = sanitized_file_label(path);
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("Failed to read '{label}': {e}"))?;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("Failed to read '{label}': {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Merger tree JSON '{label}' exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("Merger tree JSON '{label}' is not valid UTF-8: {e}"))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CachedTngTreeRef {
@@ -85,13 +119,17 @@ pub fn validate_tree_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
 
-    let canonical = std::fs::canonicalize(&expanded)
-        .map_err(|e| format!("Merger tree file '{}' not found: {e}", expanded.display()))?;
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
+        format!(
+            "Merger tree file '{}' not found: {e}",
+            sanitized_file_label(&expanded)
+        )
+    })?;
 
     if !canonical.is_file() {
         return Err(format!(
             "Merger tree path '{}' must be a readable file",
-            canonical.display()
+            sanitized_file_label(&canonical)
         ));
     }
 
@@ -109,7 +147,7 @@ pub fn validate_tree_path(raw: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn load_tree_from_hdf5(
+async fn load_tree_from_hdf5(
     path: &Path,
     bh_mergers_path: Option<&Path>,
     bh_details_path: Option<&Path>,
@@ -121,9 +159,10 @@ fn load_tree_from_hdf5(
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
     {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-        return parse_sublink_json(&raw);
+        let raw = read_bounded_json_file(path, MAX_HISTORY_JSON_BYTES).await?;
+        return tokio::task::spawn_blocking(move || parse_sublink_json(&raw))
+            .await
+            .map_err(|e| format!("Merger tree JSON parse worker failed: {e}"))?;
     }
 
     let bridge = locate_catalog_bridge_script().ok_or_else(|| {
@@ -132,6 +171,7 @@ fn load_tree_from_hdf5(
     let python = resolve_python_executable();
 
     let mut args = vec![
+        bridge.to_string_lossy().into_owned(),
         "--extract-tree".to_string(),
         path.to_string_lossy().into_owned(),
     ];
@@ -148,25 +188,51 @@ fn load_tree_from_hdf5(
         args.push(sid.to_string());
     }
 
-    let output = std::process::Command::new(&python)
-        .arg(&bridge)
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("Failed to launch {python} tng_catalog_bridge.py: {e}"))?;
+    let output = run_bounded_command(
+        &python,
+        &args,
+        HISTORY_BRIDGE_TIMEOUT,
+        MAX_HISTORY_JSON_BYTES,
+        MAX_HISTORY_STDERR_BYTES,
+    )
+    .await
+    .map_err(|err| match err {
+        BoundedCommandError::Timeout => format!(
+            "Merger tree HDF5 bridge timed out after {}s",
+            HISTORY_BRIDGE_TIMEOUT.as_secs()
+        ),
+        BoundedCommandError::Spawn(e) => {
+            format!("Failed to launch Python merger-tree HDF5 bridge: {e}")
+        }
+        BoundedCommandError::Io(e) => {
+            format!("Failed reading output from merger-tree HDF5 bridge: {e}")
+        }
+    })?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Merger tree HDF5 bridge error: {}", err.trim()));
     }
+    if output.stdout_truncated {
+        return Err(format!(
+            "Merger tree HDF5 bridge output exceeded maximum allowed size ({MAX_HISTORY_JSON_BYTES} bytes)"
+        ));
+    }
 
     let stdout_str = String::from_utf8(output.stdout)
         .map_err(|e| format!("Non-UTF8 output from tng_catalog_bridge.py: {e}"))?;
-    parse_sublink_json(&stdout_str)
+    tokio::task::spawn_blocking(move || parse_sublink_json(&stdout_str))
+        .await
+        .map_err(|e| format!("Merger tree JSON parse worker failed: {e}"))?
 }
 
-fn load_history_blocking(
+async fn validate_tree_path_async(raw: String) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || validate_tree_path(&raw))
+        .await
+        .map_err(|e| format!("Path validation worker failed: {e}"))?
+}
+
+async fn load_history(
     req: &HistoryLoadRequest,
     cache_root: &Path,
 ) -> Result<AssemblyHistory, String> {
@@ -176,7 +242,10 @@ fn load_history_blocking(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return build_demo_assembly_history(preset);
+        let preset_owned = preset.to_string();
+        return tokio::task::spawn_blocking(move || build_demo_assembly_history(&preset_owned))
+            .await
+            .map_err(|e| format!("Demo assembly history worker failed: {e}"))?;
     }
 
     let bh_mergers = match req
@@ -185,7 +254,7 @@ fn load_history_blocking(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(p) => Some(validate_tree_path(p)?),
+        Some(p) => Some(validate_tree_path_async(p.to_string()).await?),
         None => None,
     };
 
@@ -195,7 +264,7 @@ fn load_history_blocking(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(p) => Some(validate_tree_path(p)?),
+        Some(p) => Some(validate_tree_path_async(p.to_string()).await?),
         None => None,
     };
 
@@ -205,13 +274,13 @@ fn load_history_blocking(
         let sub_id = tng_api::validate_subhalo_id(cached.subhalo_id)?;
         let dir = tng_api::subhalo_cache_dir(cache_root, sim_info.name, snap, sub_id);
         let mpb_path = dir.join("mpb.hdf5");
-        if !mpb_path.is_file() {
+        let is_file = tokio::fs::metadata(&mpb_path)
+            .await
+            .is_ok_and(|m| m.is_file());
+        if !is_file {
             return Err(format!(
-                "No cached mpb.hdf5 found for {} Snap {} Subhalo {} (expected {}). Fetch it via TNG Explorer first.",
-                sim_info.name,
-                snap,
-                sub_id,
-                mpb_path.display()
+                "No cached mpb.hdf5 found for {} Snap {} Subhalo {}. Fetch it via TNG Explorer first.",
+                sim_info.name, snap, sub_id
             ));
         }
         let mut hist = load_tree_from_hdf5(
@@ -219,19 +288,21 @@ fn load_history_blocking(
             bh_mergers.as_deref(),
             bh_details.as_deref(),
             Some(sub_id as i64),
-        )?;
+        )
+        .await?;
         hist.meta.sim_name = sim_info.name.to_string();
         return Ok(hist);
     }
 
     if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical = validate_tree_path(raw_path)?;
+        let canonical = validate_tree_path_async(raw_path.to_string()).await?;
         return load_tree_from_hdf5(
             &canonical,
             bh_mergers.as_deref(),
             bh_details.as_deref(),
             req.subhalo_id,
-        );
+        )
+        .await;
     }
 
     Err(
@@ -246,28 +317,25 @@ pub async fn history_load_handler(
     Json(req): Json<HistoryLoadRequest>,
 ) -> Response {
     let cache_root = state.cache.root().to_path_buf();
-    let state_clone = state.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<AssemblyHistory, String> {
-        let history = load_history_blocking(&req, &cache_root)?;
-        let mut guard = state_clone
-            .active_history
-            .write()
-            .map_err(|_| "Active history lock poisoned".to_string())?;
-        *guard = Some(history.clone());
-        Ok(history)
-    })
-    .await;
+    let history = match load_history(&req, &cache_root).await {
+        Ok(h) => h,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
 
-    match res {
-        Ok(Ok(history)) => (StatusCode::OK, Json(history)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(e) => (
+    match state.active_history.write() {
+        Ok(mut guard) => {
+            *guard = Some(history.clone());
+            (StatusCode::OK, Json(history)).into_response()
+        }
+        Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("History load worker failed: {e}") })),
+            Json(serde_json::json!({ "error": "Active history lock poisoned" })),
         )
             .into_response(),
     }
@@ -320,6 +388,38 @@ mod tests {
         assert!(validate_tree_path("").is_err());
         assert!(validate_tree_path("/tmp/../etc/passwd").is_err());
         assert!(validate_tree_path("tree\0.hdf5").is_err());
+    }
+
+    #[test]
+    fn validate_tree_path_redacts_host_directory_in_error() {
+        let err = validate_tree_path("/nonexistent_secret_dir/alice/missing_tree.hdf5")
+            .expect_err("missing file must error");
+        assert!(
+            !err.contains("nonexistent_secret_dir") && !err.contains("alice"),
+            "error must not leak host directory components: {err}"
+        );
+        assert!(err.contains("missing_tree.hdf5"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_file_rejects_oversized_payload() {
+        let path = std::env::temp_dir().join(format!(
+            "cgs-history-bounded-json-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "x".repeat(512)).unwrap();
+        let err = read_bounded_json_file(&path, 128)
+            .await
+            .expect_err("oversized JSON file must be rejected");
+        assert!(err.contains("exceeds maximum allowed size"));
+        assert!(
+            !err.contains(&path.parent().unwrap().to_string_lossy().to_string()),
+            "oversized JSON error must not leak parent directory: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

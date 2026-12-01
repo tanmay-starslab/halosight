@@ -1400,7 +1400,7 @@ export class ProjectBundleModal {
   private async downloadCurrentBundle(): Promise<void> {
     const report = (await this.validateDraftWithServer(false)) ?? this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
-    const slug = buildProjectSlug(bundle.title, 'cosmic-gas-project');
+    const slug = buildProjectSlug(bundle.title, 'halosight-project');
     triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(bundle, null, 2)}\n`, 'application/json');
     this.setStatus(
       'ok',

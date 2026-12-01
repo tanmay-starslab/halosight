@@ -11,6 +11,7 @@ Numerical Accuracy & Correctness Benchmark for Cosmic Gas Studio:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -22,18 +23,19 @@ import h5py
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CGS_BIN = REPO_ROOT / "target" / "release" / "cgs"
+CGS_BIN = Path(os.environ.get("CGS_BIN", str(REPO_ROOT / "target" / "release" / "cgs")))
 LUT_BIN = REPO_ROOT / "crates" / "cgs-core" / "data" / "cloudy_ions_16.bin"
 LUT_META = REPO_ROOT / "crates" / "cgs-core" / "data" / "cloudy_ions_meta.json"
 
-TNG50_CUTOUT = Path("/scratch/tsingh65/cgm_work/data/gal/488530/cutout_slim_R400.hdf5")
-THOR_SIGHTLINE = Path(
-    "/scratch/tsingh65/cgm_work/data/gal/488530/library/sightlines/rand_b050_a193_s22.npz"
-)
-GRID_IONS_HDF5 = Path(
-    "/scratch/tsingh65/SBI_CGM/data/30_ionization_tables/thor_cloudy_v2_fg11_reference/"
-    "e91c1054b8be38ceb4f47d267a4bf8504b4b1985b3140255a1f3a4315727a464/10_tables/grid_ions.hdf5"
-)
+
+def _env_path(var_name: str) -> Path | None:
+    raw = os.environ.get(var_name, "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+TNG50_CUTOUT: Path | None = _env_path("CGS_BENCH_TNG50_CUTOUT")
+THOR_SIGHTLINE: Path | None = _env_path("CGS_BENCH_THOR_SIGHTLINE")
+GRID_IONS_HDF5: Path | None = _env_path("CGS_BENCH_GRID_IONS_HDF5")
 
 # Mapping from our 16 canonical ions to (HDF5 element dataset, 0-based ion state index)
 ION_TO_HDF5 = {
@@ -116,7 +118,18 @@ def quadrilinear_interp_uniform(
     return out
 
 
-def benchmark_cloudy_lut_vs_hdf5() -> dict:
+def benchmark_cloudy_lut_vs_hdf5(
+    *,
+    tng50_cutout: Path | None = None,
+    grid_ions_hdf5: Path | None = None,
+) -> dict:
+    cutout_path = tng50_cutout or TNG50_CUTOUT
+    grid_path = grid_ions_hdf5 or GRID_IONS_HDF5
+    if cutout_path is None or grid_path is None:
+        raise ValueError(
+            "tng50_cutout and grid_ions_hdf5 must be provided via CLI flags or "
+            "CGS_BENCH_TNG50_CUTOUT / CGS_BENCH_GRID_IONS_HDF5 env vars."
+        )
     print("=" * 78)
     print("PART 1: Embedded cloudy_ions_16.bin vs. Full-Resolution grid_ions.hdf5")
     print("=" * 78)
@@ -132,7 +145,7 @@ def benchmark_cloudy_lut_vs_hdf5() -> dict:
     lut_z = np.asarray(meta["redshifts"], dtype=np.float64)
 
     # Load 20,000 real TNG50-1 gas cells spanning the full CGM/ISM phase space
-    with h5py.File(TNG50_CUTOUT, "r") as f:
+    with h5py.File(cutout_path, "r") as f:
         hdr = f["Header"].attrs
         h = float(hdr["HubbleParam"])
         a = 1.0 / (1.0 + float(hdr["Redshift"]))
@@ -161,7 +174,7 @@ def benchmark_cloudy_lut_vs_hdf5() -> dict:
     z_mixed = rng.uniform(0.0, 3.0, size=log_nh.shape)
 
     results = {}
-    with h5py.File(GRID_IONS_HDF5, "r") as hf:
+    with h5py.File(grid_path, "r") as hf:
         h5_z = np.asarray(hf.attrs["redshift"], dtype=np.float64)
         h5_nh = np.asarray(hf.attrs["dens"], dtype=np.float64)
         h5_met = np.asarray(hf.attrs["metal"], dtype=np.float64)
@@ -254,11 +267,23 @@ def benchmark_cloudy_lut_vs_hdf5() -> dict:
     return results
 
 
-def run_cgs_raycast(origin: np.ndarray, direction: np.ndarray, length: float, step_kpc: float | None) -> dict:
+def run_cgs_raycast(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    length: float,
+    step_kpc: float | None,
+    *,
+    tng50_cutout: Path | None = None,
+    cgs_bin: Path | None = None,
+) -> dict:
+    cutout_path = tng50_cutout or TNG50_CUTOUT
+    binary_path = cgs_bin or CGS_BIN
+    if cutout_path is None:
+        raise ValueError("tng50_cutout must be provided via --tng50-cutout or CGS_BENCH_TNG50_CUTOUT")
     cmd = [
-        str(CGS_BIN),
+        str(binary_path),
         "raycast",
-        f"--snapshot={TNG50_CUTOUT}",
+        f"--snapshot={cutout_path}",
         f"--origin={origin[0]:.6f},{origin[1]:.6f},{origin[2]:.6f}",
         f"--direction={direction[0]:.8f},{direction[1]:.8f},{direction[2]:.8f}",
         f"--length={length:.6f}",
@@ -271,13 +296,25 @@ def run_cgs_raycast(origin: np.ndarray, direction: np.ndarray, length: float, st
     return json.loads(proc.stdout)
 
 
-def benchmark_salsa_vs_fixed_and_thor() -> dict:
+def benchmark_salsa_vs_fixed_and_thor(
+    *,
+    tng50_cutout: Path | None = None,
+    thor_sightline: Path | None = None,
+    cgs_bin: Path | None = None,
+) -> dict:
+    cutout_path = tng50_cutout or TNG50_CUTOUT
+    sightline_path = thor_sightline or THOR_SIGHTLINE
+    if cutout_path is None or sightline_path is None:
+        raise ValueError(
+            "tng50_cutout and thor_sightline must be provided via CLI flags or "
+            "CGS_BENCH_TNG50_CUTOUT / CGS_BENCH_THOR_SIGHTLINE env vars."
+        )
     print("\n" + "=" * 78)
     print("PART 2: Exact SALSA Voronoi Bisector vs. Fixed-Step (512 & 8192) & THOR")
     print("=" * 78)
 
     # Load exact THOR sightline geometry for TNG50-1 subhalo 488530
-    thor = np.load(THOR_SIGHTLINE, allow_pickle=True)
+    thor = np.load(sightline_path, allow_pickle=False)
     geom = json.loads(str(thor["geom"]))
     start_kpc = np.asarray(geom["start_kpc"], dtype=np.float64)
     end_kpc = np.asarray(geom["end_kpc"], dtype=np.float64)
@@ -285,7 +322,7 @@ def benchmark_salsa_vs_fixed_and_thor() -> dict:
     n_los = n_los / np.linalg.norm(n_los)
 
     # Match hdf5_mmap_bridge.py's median coordinate centering
-    with h5py.File(TNG50_CUTOUT, "r") as f:
+    with h5py.File(cutout_path, "r") as f:
         hdr = f["Header"].attrs
         h = float(hdr["HubbleParam"])
         a = 1.0 / (1.0 + float(hdr["Redshift"]))
@@ -297,12 +334,28 @@ def benchmark_salsa_vs_fixed_and_thor() -> dict:
     full_length = float(np.linalg.norm(end_kpc - start_kpc))
     origin_rel = start_kpc - center_median
 
-    print(f"Snapshot:       {TNG50_CUTOUT.name} (TNG50-1 subhalo 488530)")
-    print(f"THOR sightline: {THOR_SIGHTLINE.name} (b = {geom['b_kpc']:.2f} kpc, L = {full_length:.2f} kpc)")
+    print(f"Snapshot:       {cutout_path.name} (TNG50-1 subhalo 488530)")
+    print(f"THOR sightline: {sightline_path.name} (b = {geom['b_kpc']:.2f} kpc, L = {full_length:.2f} kpc)")
 
-    res_salsa = run_cgs_raycast(origin_rel, n_los, full_length, step_kpc=None)
-    res_512 = run_cgs_raycast(origin_rel, n_los, full_length, step_kpc=full_length / 512.0)
-    res_8192 = run_cgs_raycast(origin_rel, n_los, full_length, step_kpc=full_length / 8192.0)
+    res_salsa = run_cgs_raycast(
+        origin_rel, n_los, full_length, step_kpc=None, tng50_cutout=cutout_path, cgs_bin=cgs_bin
+    )
+    res_512 = run_cgs_raycast(
+        origin_rel,
+        n_los,
+        full_length,
+        step_kpc=full_length / 512.0,
+        tng50_cutout=cutout_path,
+        cgs_bin=cgs_bin,
+    )
+    res_8192 = run_cgs_raycast(
+        origin_rel,
+        n_los,
+        full_length,
+        step_kpc=full_length / 8192.0,
+        tng50_cutout=cutout_path,
+        cgs_bin=cgs_bin,
+    )
 
     print(
         f"\n{'Mode':<20} {'Raycast ms':>11} {'Segments':>10} {'|Σdl - L| [kpc]':>17} {'log10(N_H)':>12}"
@@ -383,13 +436,60 @@ def benchmark_salsa_vs_fixed_and_thor() -> dict:
     }
 
 
-def main() -> int:
-    for p in (CGS_BIN, LUT_BIN, LUT_META, TNG50_CUTOUT, GRID_IONS_HDF5):
-        if not p.exists():
-            print(f"ERROR: Missing required file: {p}", file=sys.stderr)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="HaloSight SALSA Voronoi & CLOUDY LUT numerical accuracy benchmark."
+    )
+    parser.add_argument(
+        "--cgs-bin",
+        type=Path,
+        default=CGS_BIN,
+        help="Path to the cgs CLI binary (default: $CGS_BIN or target/release/cgs).",
+    )
+    parser.add_argument(
+        "--tng50-cutout",
+        type=Path,
+        default=_env_path("CGS_BENCH_TNG50_CUTOUT"),
+        help="Path to TNG50 HDF5 cutout (or set CGS_BENCH_TNG50_CUTOUT).",
+    )
+    parser.add_argument(
+        "--thor-sightline",
+        type=Path,
+        default=_env_path("CGS_BENCH_THOR_SIGHTLINE"),
+        help="Path to THOR sightline .npz file (or set CGS_BENCH_THOR_SIGHTLINE).",
+    )
+    parser.add_argument(
+        "--grid-ions-hdf5",
+        type=Path,
+        default=_env_path("CGS_BENCH_GRID_IONS_HDF5"),
+        help="Path to CLOUDY grid_ions.hdf5 table (or set CGS_BENCH_GRID_IONS_HDF5).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    required = [
+        ("--cgs-bin", args.cgs_bin),
+        ("LUT_BIN", LUT_BIN),
+        ("LUT_META", LUT_META),
+        ("--tng50-cutout / CGS_BENCH_TNG50_CUTOUT", args.tng50_cutout),
+        ("--thor-sightline / CGS_BENCH_THOR_SIGHTLINE", args.thor_sightline),
+        ("--grid-ions-hdf5 / CGS_BENCH_GRID_IONS_HDF5", args.grid_ions_hdf5),
+    ]
+    for label, p in required:
+        if p is None or not p.exists():
+            print(f"ERROR: Missing required file ({label}): {p}", file=sys.stderr)
             return 1
-    benchmark_cloudy_lut_vs_hdf5()
-    benchmark_salsa_vs_fixed_and_thor()
+    benchmark_cloudy_lut_vs_hdf5(
+        tng50_cutout=args.tng50_cutout,
+        grid_ions_hdf5=args.grid_ions_hdf5,
+    )
+    benchmark_salsa_vs_fixed_and_thor(
+        tng50_cutout=args.tng50_cutout,
+        thor_sightline=args.thor_sightline,
+        cgs_bin=args.cgs_bin,
+    )
     return 0
 
 

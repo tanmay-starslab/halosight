@@ -280,6 +280,13 @@ describe('Guided Science Workflows v2 — 10 Scale-Ladder Pipelines & Integrity 
     assert.equal(engine.getActiveWorkflow(), null);
   });
 
+  it('uses HaloSight branding in exported Python workflow scripts and snippets', () => {
+    const script = exportWorkflowPython('milky-way-gaia-assembly');
+    assert.ok(script.includes('HaloSight -- Guided Science Workflow Pipeline'));
+    assert.ok(script.includes('HaloSight status ='));
+    assert.equal(script.includes('Cosmic Gas Studio'), false);
+  });
+
   it('covers all 4 Cosmic Gas Studio scales and key Wave 62A/62B/61A/61B labs across the 10 workflows', () => {
     const scalesCovered = new Set(SCIENCE_WORKFLOWS.map((w) => w.targetScale));
     for (const requiredScale of ['ISM', 'CGM', 'ICM', 'IGM'] as const) {
