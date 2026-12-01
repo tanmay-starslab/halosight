@@ -1,10 +1,61 @@
 import { API_BASE } from '../api/client';
+import { IONS_16 } from '../data/catalog';
 import { snrPerPixel } from '../lib/kinematics';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { store } from '../state/store';
 import type { IonSpectrum, StudioState } from '../types';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+
+/** Maximum uploaded 1D spectrum size (16 MB) to prevent main-thread stalls / tab OOM. */
+export const MAX_VOIGT_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+const FALLBACK_OVI_ATOMIC = { fOsc: 0.1325, gamma: 4.149e8 } as const;
+
+/**
+ * Look up oscillator strength `fOsc` and radiative damping constant `gamma` [s^-1]
+ * from `IONS_16` by `ionId`, falling back to the nearest catalog rest wavelength.
+ */
+export function resolveIonAtomicConstants(
+  ionId: string,
+  wavelengthA: number,
+): { fOsc: number; gamma: number } {
+  const trimmed = ionId.trim();
+  if (trimmed) {
+    const exact = IONS_16.find((m) => m.id === trimmed);
+    if (exact) return { fOsc: exact.fOsc, gamma: exact.gamma };
+    const lower = trimmed.toLowerCase();
+    const ci = IONS_16.find((m) => m.id.toLowerCase() === lower);
+    if (ci) return { fOsc: ci.fOsc, gamma: ci.gamma };
+  }
+  if (Number.isFinite(wavelengthA) && wavelengthA > 0 && IONS_16.length > 0) {
+    let best = IONS_16[0];
+    let bestDist = Math.abs(best.wavelengthA - wavelengthA);
+    for (let i = 1; i < IONS_16.length; i += 1) {
+      const dist = Math.abs(IONS_16[i].wavelengthA - wavelengthA);
+      if (dist < bestDist) {
+        best = IONS_16[i];
+        bestDist = dist;
+      }
+    }
+    return { fOsc: best.fOsc, gamma: best.gamma };
+  }
+  return { fOsc: FALLBACK_OVI_ATOMIC.fOsc, gamma: FALLBACK_OVI_ATOMIC.gamma };
+}
+
+/**
+ * Chunked O(N) Uint8Array -> base64 encoder avoiding O(N^2) byte-by-byte string concatenation
+ * and `Function.prototype.apply` argument stack overflow.
+ */
+export function encodeBytesToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000; // 32 KiB
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length))));
+  }
+  return btoa(parts.join(''));
+}
 
 export type VoigtLabSourceId = 'demo_cos_ovi' | 'demo_hires_mgii' | 'active_ion' | 'uploaded';
 
@@ -823,6 +874,7 @@ export class VoigtLabModal {
   private contNodesInfoEl!: HTMLElement;
 
   private ro: ResizeObserver | null = null;
+  private focusTrap!: ModalFocusTrap;
   private readonly onWindowPointerUp = (): void => {
     if (this.draggingCompIdx !== null) {
       this.draggingCompIdx = null;
@@ -1236,6 +1288,7 @@ export class VoigtLabModal {
     });
     const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
     if (dialog) this.ro.observe(dialog);
+    this.focusTrap = new ModalFocusTrap(dialog ?? this.el);
   }
 
   isOpen(): boolean {
@@ -1246,6 +1299,7 @@ export class VoigtLabModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    this.focusTrap.activate();
     uisfx.play('popover-open');
 
     this.sourceSelEl.value = initialSource;
@@ -1267,6 +1321,7 @@ export class VoigtLabModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    this.focusTrap.activate();
     uisfx.play('popover-open');
 
     this.sourceSelEl.value = 'active_ion';
@@ -1282,6 +1337,7 @@ export class VoigtLabModal {
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -1361,14 +1417,15 @@ export class VoigtLabModal {
           }))
         : [{ v_center_kms: 0, log10_n_cm2: Math.max(12.5, spec.logNTotal || 14.0), b_kms: 20 }];
 
+    const atomic = resolveIonAtomicConstants(spec.ionId, spec.wavelengthA);
     const data: LoadedSpectrumData = {
       format: 'sightline',
       object_name: `${st.activeObject.name} (${spec.label})`,
       line_id: spec.ionId,
       label: spec.label,
       lambda_rest_a: spec.wavelengthA,
-      f_osc: 0.1325,
-      gamma_s: 4.149e8,
+      f_osc: atomic.fOsc,
+      gamma_s: atomic.gamma,
       redshift: z,
       resolving_power: r,
       vel_kms: vel,
@@ -1447,7 +1504,7 @@ export class VoigtLabModal {
     }
     if (this.aodResult) {
       const cls = this.aodResult.hidden_saturation ? 'vl-chip vl-chip-sat' : 'vl-chip vl-chip-thin';
-      chips.push(`<span class="${cls}">${this.aodResult.diagnostic_label}</span>`);
+      chips.push(`<span class="${cls}">${escapeHtml(this.aodResult.diagnostic_label)}</span>`);
     }
     this.metricsStripEl.innerHTML = chips.join('');
   }
@@ -1610,7 +1667,7 @@ export class VoigtLabModal {
         .map(
           (m) => `
           <tr>
-            <td style="font-weight:600;">${m.line.label}</td>
+            <td style="font-weight:600;">${escapeHtml(m.line.label)}</td>
             <td>${m.line.lambda_rest_a.toFixed(2)}</td>
             <td>${m.line.f_osc > 0 ? m.line.f_osc.toFixed(3) : 'em'}</td>
             <td>${m.delta_v_kms >= 0 ? '+' : ''}${m.delta_v_kms.toFixed(0)}</td>
@@ -1625,6 +1682,15 @@ export class VoigtLabModal {
   }
 
   private async handleUploadedFile(file: File): Promise<void> {
+    if (file.size > MAX_VOIGT_UPLOAD_BYTES) {
+      const maxMb = (MAX_VOIGT_UPLOAD_BYTES / (1024 * 1024)).toFixed(0);
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      this.setStatus(
+        `Upload failed: ${file.name} (${sizeMb} MB) exceeds the ${maxMb} MB 1D spectrum limit`,
+        'warn',
+      );
+      return;
+    }
     this.setStatus(`Parsing ${file.name}…`, 'warn');
     const isFits = /\.(fits|fit|fts)$/i.test(file.name);
     const lam = Number(this.uploadLamInputEl.value);
@@ -1639,10 +1705,7 @@ export class VoigtLabModal {
       if (isFits) {
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
-        let bin = '';
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        const b64 = btoa(bin);
-        payload.fits_base64 = b64;
+        payload.fits_base64 = encodeBytesToBase64(bytes);
       } else {
         const text = await file.text();
         payload.text = text;
@@ -2620,6 +2683,7 @@ export class VoigtLabModal {
   destroy(): void {
     window.removeEventListener('pointerup', this.onWindowPointerUp);
     window.removeEventListener('keydown', this.onWindowKeyDown);
+    this.focusTrap.destroy();
     this.ro?.disconnect();
     this.unsubStore?.();
     this.el.remove();

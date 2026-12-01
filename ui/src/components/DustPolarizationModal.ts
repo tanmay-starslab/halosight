@@ -4,6 +4,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -424,6 +425,9 @@ function fmtCompact(val: number, digits = 2): string {
 }
 
 export class DustPolarizationModal {
+  private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubStore: (() => void) | null = null;
+  private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: DustPolTabId = 'stokes';
@@ -480,7 +484,7 @@ export class DustPolarizationModal {
     this.renderShell();
     this.bindEvents();
 
-    store.subscribe((_state, changed) => {
+    this._unsubStore = store.subscribe((_state, changed) => {
       if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
@@ -492,6 +496,8 @@ export class DustPolarizationModal {
   }
 
   open(tab?: DustPolTabId): void {
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -506,6 +512,8 @@ export class DustPolarizationModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.resizeObserver?.disconnect();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.classList.remove('open');
@@ -967,7 +975,7 @@ export class DustPolarizationModal {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.openFlag) this.redrawActiveTab();
       });
-      this.resizeObserver.observe(this.el);
+      this._roTargetEl = this.el;
     }
   }
 
@@ -2379,5 +2387,16 @@ export class DustPolarizationModal {
       baseline: 'top',
     });
     ctx.restore();
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this._unsubStore?.();
+    this._unsubStore = null;
+    this.el.remove();
   }
 }
