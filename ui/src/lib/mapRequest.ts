@@ -31,6 +31,8 @@ export interface MapRenderBody {
   n_pix: number;
   /** Selected object's scale; the server picks the matching demo when no snapshot is loaded. */
   scale?: string;
+  /** Forces a built-in demo snapshot (`cgm` or `icm`) even if a local HDF5 snapshot is loaded. */
+  demo_scale?: string;
 }
 
 /** Server-side map cap, as for projections. */

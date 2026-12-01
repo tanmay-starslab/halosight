@@ -7,6 +7,7 @@ import {
   normalizeWorkspaceId,
   parseWorkspaceFromSearch,
   sanitizeSyncPayload,
+  WORKSPACES,
   WORKSPACE_SYNC_CHANNEL,
   WorkspaceRouter,
   type BroadcastChannelLike,
@@ -101,9 +102,44 @@ function buildMinimalFits2D(width: number, height: number, pixels: number[]): Ar
   return out;
 }
 
+test('WORKSPACES exposes updated top-level labels and descriptions', () => {
+  assert.deepEqual(
+    WORKSPACES.map((w) => [w.id, w.label]),
+    [
+      ['cgm', '3D View'],
+      ['fits', '2D Maps'],
+      ['spectra', 'Spectra'],
+      ['studio', 'Studio'],
+    ],
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'cgm')?.description,
+    'Interactive 3D volume, multi-scale explorer, and sightline spectra',
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'fits')?.description,
+    'Live 3D-synced 2D projections, FITS/WCS imaging, contours, apertures, and PV slits',
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'spectra')?.description,
+    'Full-window 1D spectroscopy workbench and Voigt fitting',
+  );
+  assert.equal(
+    WORKSPACES.find((w) => w.id === 'studio')?.description,
+    'Labs Hub, 30 Dual-Engine Toolkits, and Agent Workspace',
+  );
+});
+
 test('normalizeWorkspaceId & parseWorkspaceFromSearch handle canonical ids, aliases, and fallbacks', () => {
   assert.equal(normalizeWorkspaceId('cgm'), 'cgm');
+  assert.equal(normalizeWorkspaceId('3d'), 'cgm');
+  assert.equal(normalizeWorkspaceId('3d-view'), 'cgm');
+  assert.equal(normalizeWorkspaceId('3D View'), 'cgm');
   assert.equal(normalizeWorkspaceId('FITS'), 'fits');
+  assert.equal(normalizeWorkspaceId('maps'), 'fits');
+  assert.equal(normalizeWorkspaceId('2d-maps'), 'fits');
+  assert.equal(normalizeWorkspaceId('2D Maps'), 'fits');
+  assert.equal(normalizeWorkspaceId('imaging'), 'fits');
   assert.equal(normalizeWorkspaceId('spectra'), 'spectra');
   assert.equal(normalizeWorkspaceId('studio'), 'studio');
   assert.equal(normalizeWorkspaceId('2d'), 'fits');
@@ -112,6 +148,8 @@ test('normalizeWorkspaceId & parseWorkspaceFromSearch handle canonical ids, alia
   assert.equal(normalizeWorkspaceId('invalid'), null);
 
   assert.equal(parseWorkspaceFromSearch('?workspace=fits'), 'fits');
+  assert.equal(parseWorkspaceFromSearch('?workspace=maps'), 'fits');
+  assert.equal(parseWorkspaceFromSearch('?workspace=3d-view'), 'cgm');
   assert.equal(parseWorkspaceFromSearch('?theme=light&workspace=spectra'), 'spectra');
   assert.equal(parseWorkspaceFromSearch('?ws=studio'), 'studio');
   assert.equal(parseWorkspaceFromSearch('?workspace=unknown'), 'cgm');

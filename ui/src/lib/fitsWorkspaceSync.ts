@@ -1,0 +1,381 @@
+import type { MapRenderBody } from './mapRequest';
+import type { FieldId, RayGeometry, ScaleId } from '../types';
+
+export type Map2DAxisId = 'xy' | 'xz' | 'yz';
+
+export interface Map2DAxisMeta {
+  id: Map2DAxisId;
+  label: string;
+  shortLabel: string;
+}
+
+export const MAP_2D_AXES: readonly Map2DAxisMeta[] = [
+  { id: 'xy', label: 'XY (Face-On)', shortLabel: 'XY' },
+  { id: 'xz', label: 'XZ (Edge-On)', shortLabel: 'XZ' },
+  { id: 'yz', label: 'YZ (Side)', shortLabel: 'YZ' },
+] as const;
+
+export type Map2DFieldId =
+  | 'nH'
+  | 'HI'
+  | 'OVI'
+  | 'MgII'
+  | 'CIV'
+  | 'OVII'
+  | 'OVIII'
+  | 'T'
+  | 'Z'
+  | 'Pth'
+  | 'K'
+  | 'vel_los'
+  | 'velsigma_los';
+
+export interface Map2DFieldMeta {
+  id: Map2DFieldId;
+  label: string;
+  unit: string;
+  extensive: boolean;
+  signed?: boolean;
+}
+
+export const MAP_2D_FIELDS: readonly Map2DFieldMeta[] = [
+  { id: 'nH', label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'HI', label: 'H I Column', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'OVI', label: 'O VI Column', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'MgII', label: 'Mg II Column', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'CIV', label: 'C IV Column', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'OVII', label: 'O VII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'OVIII', label: 'O VIII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true },
+  { id: 'T', label: 'Temperature', unit: 'log₁₀(K)', extensive: false },
+  { id: 'Z', label: 'Metallicity', unit: 'log₁₀(Z/Z☉)', extensive: false },
+  { id: 'Pth', label: 'Thermal Pressure', unit: 'log₁₀(K cm⁻³)', extensive: false },
+  { id: 'K', label: 'Gas Entropy', unit: 'log₁₀(K cm²)', extensive: false },
+  { id: 'vel_los', label: 'Velocity LOS', unit: 'km/s', extensive: false, signed: true },
+  { id: 'velsigma_los', label: 'LOS Dispersion', unit: 'km/s', extensive: false },
+] as const;
+
+export const MAP_2D_FIELD_BY_ID: Readonly<Record<Map2DFieldId, Map2DFieldMeta>> =
+  MAP_2D_FIELDS.reduce(
+    (acc, item) => {
+      acc[item.id] = item;
+      return acc;
+    },
+    {} as Record<Map2DFieldId, Map2DFieldMeta>,
+  );
+
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '-': '⁻',
+  '+': '⁺',
+  '0': '⁰',
+  '1': '¹',
+  '2': '²',
+  '3': '³',
+  '4': '⁴',
+  '5': '⁵',
+  '6': '⁶',
+  '7': '⁷',
+  '8': '⁸',
+  '9': '⁹',
+};
+
+/** Format backend unit strings (e.g. `log10(cm^-2)`) into clean Unicode display text. */
+export function formatMapUnitUnicode(unit: string): string {
+  return unit
+    .replace(/\blog10\b/g, 'log₁₀')
+    .replace(/\blog_10\b/g, 'log₁₀')
+    .replace(/\^([+-]?\d+)/g, (_, exp: string) =>
+      exp
+        .split('')
+        .map((ch) => SUPERSCRIPT_MAP[ch] ?? ch)
+        .join(''),
+    );
+}
+
+/** Map a 3D View `FieldId` to the closest supported backend 2D projection field. */
+export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
+  switch (field) {
+    case 'nH':
+    case 'HI':
+    case 'OVI':
+    case 'MgII':
+    case 'CIV':
+    case 'OVII':
+    case 'OVIII':
+    case 'T':
+    case 'Z':
+    case 'Pth':
+    case 'K':
+      return field;
+    case 'EM':
+      return 'OVII';
+    case 'tcool':
+      return 'T';
+    case 'Mach':
+      return 'velsigma_los';
+    case 'NeVIII':
+      return 'OVI';
+    default:
+      return 'nH';
+  }
+}
+
+export function isMap2DAxisId(raw: string): raw is Map2DAxisId {
+  return raw === 'xy' || raw === 'xz' || raw === 'yz';
+}
+
+export function isMap2DFieldId(raw: string): raw is Map2DFieldId {
+  return Object.prototype.hasOwnProperty.call(MAP_2D_FIELD_BY_ID, raw);
+}
+
+/** Build a `POST /api/maps/render` request body for the live 2D Maps workspace. */
+export function buildLive2DMapRequest(
+  fieldId: Map2DFieldId,
+  axis: Map2DAxisId,
+  scale?: ScaleId,
+  nPix = 256,
+  widthRvir = 2.0,
+  isLocalSnapshot = false,
+): MapRenderBody {
+  const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
+  const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
+  return {
+    field: meta.id,
+    method: meta.extensive ? 'column' : 'weighted',
+    weight: 'mass',
+    view: axis,
+    width_rvir: Math.min(20, Math.max(0.05, widthRvir)),
+    n_pix: Math.min(512, Math.max(32, Math.round(nPix))),
+    ...(scale ? { scale } : {}),
+    ...(demoScale ? { demo_scale: demoScale } : {}),
+  };
+}
+
+export interface BackendMapIdentity {
+  displayObjectName: string;
+  dataSource: 'live-backend' | 'backend-demo';
+  snapshotName: string | null;
+}
+
+/**
+ * Resolve truthful object labeling and data-source provenance for a `/api/maps/render` response.
+ * Prevents a built-in CGM/ICM demo snapshot (or a previously loaded local HDF5 snapshot) from
+ * being mislabeled as an unrelated catalog galaxy.
+ */
+export function resolveBackendMapIdentity(
+  obj: { id: string; name: string; hdf5Path?: string },
+  respSnapshotName: string | undefined,
+  isLocalSnapshot: boolean,
+): BackendMapIdentity {
+  const snapName = typeof respSnapshotName === 'string' && respSnapshotName.trim().length > 0
+    ? respSnapshotName.trim()
+    : null;
+  if (isLocalSnapshot) {
+    return {
+      displayObjectName: snapName ?? obj.name,
+      dataSource: 'live-backend',
+      snapshotName: snapName,
+    };
+  }
+  const normSnap = snapName?.toLowerCase() ?? '';
+  const matchesObj =
+    normSnap.length > 0 &&
+    (normSnap === obj.name.trim().toLowerCase() || normSnap === obj.id.trim().toLowerCase());
+  if (matchesObj) {
+    return {
+      displayObjectName: obj.name,
+      dataSource: 'live-backend',
+      snapshotName: snapName,
+    };
+  }
+  return {
+    displayObjectName: snapName ? `${snapName} (Demo)` : `${obj.name} (Backend Demo)`,
+    dataSource: 'backend-demo',
+    snapshotName: snapName,
+  };
+}
+
+export interface ProjectedRay2D {
+  /** Normalized horizontal coordinate relative to map half-extent (may exceed [-1, 1] if off-map). */
+  nx: number;
+  /** Normalized vertical coordinate relative to map half-extent (may exceed [-1, 1] if off-map). */
+  ny: number;
+  /** Normalized impact-parameter ring radius (`bKpc / mapHalfExtentKpc`). */
+  bNorm: number;
+  /** True when `(nx, ny)` falls within `[-1, 1] x [-1, 1]` of the rendered map. */
+  inBounds: boolean;
+}
+
+/**
+ * Project the active 3D sightline's orthogonal impact point onto the active 2D projection plane.
+ * Uses the exact same ray direction and orthogonal impact vector `(px, py, pz)` as `api/client.ts`,
+ * scaled by physical `bKpc = impactB * objectHalfBoxKpc` and normalized by `mapHalfExtentKpc`.
+ */
+export function projectRayTo2DMap(
+  ray: RayGeometry,
+  axis: Map2DAxisId,
+  objectHalfBoxKpc?: number,
+  mapHalfExtentKpc?: number,
+): ProjectedRay2D {
+  const impactFrac = Math.max(0, Math.min(0.95, Number.isFinite(ray.impactB) ? ray.impactB : 0));
+  const phi = ((Number.isFinite(ray.azimuthDeg) ? ray.azimuthDeg : 0) * Math.PI) / 180;
+  const theta = ((Number.isFinite(ray.inclinationDeg) ? ray.inclinationDeg : 60) * Math.PI) / 180;
+
+  const dx = Math.sin(theta) * Math.cos(phi);
+  const dy = Math.cos(theta);
+  const dz = Math.sin(theta) * Math.sin(phi);
+
+  const rx = Math.abs(dy) > 0.9 ? 1 : 0;
+  const ry = Math.abs(dy) > 0.9 ? 0 : 1;
+  const rz = 0;
+
+  let px = dy * rz - dz * ry;
+  let py = dz * rx - dx * rz;
+  let pz = dx * ry - dy * rx;
+  const plen = Math.hypot(px, py, pz) || 1;
+  px /= plen;
+  py /= plen;
+  pz /= plen;
+
+  const extentRatio =
+    objectHalfBoxKpc !== undefined &&
+    mapHalfExtentKpc !== undefined &&
+    Number.isFinite(objectHalfBoxKpc) &&
+    objectHalfBoxKpc > 0 &&
+    Number.isFinite(mapHalfExtentKpc) &&
+    mapHalfExtentKpc > 0
+      ? objectHalfBoxKpc / mapHalfExtentKpc
+      : 1;
+  const bNorm = impactFrac * extentRatio;
+
+  const bx = px * bNorm;
+  const by = py * bNorm;
+  const bz = pz * bNorm;
+
+  const nx = axis === 'yz' ? by : bx;
+  const ny = axis === 'xy' ? by : bz;
+  const inBounds = Math.abs(nx) <= 1 && Math.abs(ny) <= 1;
+
+  return { nx, ny, bNorm, inBounds };
+}
+
+export type Map2DDataSource = 'live-backend' | 'backend-demo' | 'procedural-fallback' | 'local-fits';
+
+export interface Live2DSyncSnapshot {
+  syncWith3D: boolean;
+  axis: Map2DAxisId;
+  field: Map2DFieldId;
+  loadedFitsPath: string | null;
+  dataSource: Map2DDataSource;
+}
+
+/**
+ * Pure state machine governing Live 3D Sync, projection axis/field selection,
+ * and returning from a local FITS file back to live 3D projection in `FitsWorkspace`.
+ */
+export class Live2DSyncController {
+  private syncWith3D = true;
+  private axis: Map2DAxisId = 'xy';
+  private field: Map2DFieldId;
+  private loadedFitsPath: string | null = null;
+  private dataSource: Map2DDataSource = 'procedural-fallback';
+
+  constructor(initialField: FieldId = 'OVI', initialAxis: Map2DAxisId = 'xy') {
+    this.field = mapStoreFieldTo2DField(initialField);
+    this.axis = initialAxis;
+  }
+
+  getSnapshot(): Live2DSyncSnapshot {
+    return {
+      syncWith3D: this.syncWith3D,
+      axis: this.axis,
+      field: this.field,
+      loadedFitsPath: this.loadedFitsPath,
+      dataSource: this.dataSource,
+    };
+  }
+
+  isLiveSynced(): boolean {
+    return this.syncWith3D && this.loadedFitsPath === null;
+  }
+
+  setDataSource(source: Map2DDataSource): void {
+    this.dataSource = source;
+  }
+
+  onFitsLoaded(path: string): void {
+    this.loadedFitsPath = path;
+    this.syncWith3D = false;
+    this.dataSource = 'local-fits';
+  }
+
+  setAxis(nextAxis: Map2DAxisId): { changed: boolean; returnedFromFits: boolean; shouldFetch: boolean } {
+    const returnedFromFits = this.loadedFitsPath !== null;
+    const changed = this.axis !== nextAxis || returnedFromFits;
+    this.axis = nextAxis;
+    if (returnedFromFits) {
+      this.loadedFitsPath = null;
+      this.syncWith3D = true;
+    }
+    return {
+      changed,
+      returnedFromFits,
+      shouldFetch: changed,
+    };
+  }
+
+  setField(nextField: Map2DFieldId): { changed: boolean; returnedFromFits: boolean; shouldFetch: boolean } {
+    const returnedFromFits = this.loadedFitsPath !== null;
+    const changed = this.field !== nextField || returnedFromFits;
+    this.field = nextField;
+    if (returnedFromFits) {
+      this.loadedFitsPath = null;
+      this.syncWith3D = true;
+    }
+    return {
+      changed,
+      returnedFromFits,
+      shouldFetch: changed,
+    };
+  }
+
+  toggleSyncWith3D(currentStoreField?: FieldId): {
+    syncWith3D: boolean;
+    returnedFromFits: boolean;
+    shouldFetch: boolean;
+  } {
+    if (this.loadedFitsPath !== null) {
+      this.loadedFitsPath = null;
+      this.syncWith3D = true;
+      if (currentStoreField) {
+        this.field = mapStoreFieldTo2DField(currentStoreField);
+      }
+      return {
+        syncWith3D: true,
+        returnedFromFits: true,
+        shouldFetch: true,
+      };
+    }
+
+    this.syncWith3D = !this.syncWith3D;
+    if (this.syncWith3D && currentStoreField) {
+      this.field = mapStoreFieldTo2DField(currentStoreField);
+    }
+    return {
+      syncWith3D: this.syncWith3D,
+      returnedFromFits: false,
+      shouldFetch: this.syncWith3D,
+    };
+  }
+
+  onStoreFieldChanged(nextStoreField: FieldId): { changed: boolean; shouldFetch: boolean } {
+    if (!this.isLiveSynced()) {
+      return { changed: false, shouldFetch: false };
+    }
+    const mapped = mapStoreFieldTo2DField(nextStoreField);
+    if (mapped === this.field) {
+      return { changed: false, shouldFetch: false };
+    }
+    this.field = mapped;
+    return { changed: true, shouldFetch: true };
+  }
+}
