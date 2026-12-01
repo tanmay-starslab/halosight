@@ -6199,3 +6199,103 @@ use std::io::Read;
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn post_toolkits_galfit_run_returns_sersic_fit_and_statmorph() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Valid preset fit (Exponential Disk n = 1)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/galfit/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "exp_disk_n1",
+                            "width": 48,
+                            "height": 48,
+                            "psf_fwhm_px": 2.0,
+                            "snr": 0.0,
+                            "max_iter": 35,
+                            "object_name": "UGC_TEST"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["width"], 48);
+        assert_eq!(j["height"], 48);
+        let sersic_n = j["fitted_model"]["sersic"]["n"].as_f64().unwrap();
+        assert!(
+            (sersic_n - 1.0).abs() < 0.08,
+            "expected recovered n ~ 1.0, got {sersic_n}"
+        );
+        let asym = j["statmorph"]["asymmetry_a"].as_f64().unwrap();
+        assert!(asym < 1e-4, "expected symmetric A ~ 0, got {asym}");
+        assert!(j["galfit_feedme"].as_str().unwrap().contains("0) sersic"));
+        assert!(j["run_statmorph_py"]
+            .as_str()
+            .unwrap()
+            .contains("statmorph.source_morphology"));
+        assert!(j["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("Peng2010AJ....139.2097P"));
+        assert!(j["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("RodriguezGomez2019MNRAS.483.4140R"));
+
+        // 2. Reject invalid image dimensions
+        let resp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/galfit/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "image": [1.0, 2.0, 3.0],
+                            "width": 4,
+                            "height": 4
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Dual-Engine bridge status endpoint returns structured engine_mode
+        let resp_status = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/galfit/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_status.status(), StatusCode::OK);
+        let status_bytes = axum::body::to_bytes(resp_status.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let sj: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        let mode = sj["engine_mode"].as_str().unwrap();
+        assert!(mode == "dual_engine" || mode == "native_rust");
+        assert!(sj["install_hint"].as_str().unwrap().contains("statmorph"));
+    }

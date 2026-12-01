@@ -61,6 +61,7 @@ export type LabHubActionKey =
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
   | 'onOpenMorphEnv'
+  | 'onOpenGalfitToolkit'
   | 'onOpenMhdTopology'
   | 'onOpenDustPolarization'
   | 'onOpenProtoDisk'
@@ -367,6 +368,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'morph-web',
     keywords: ['morphology', 'sersic', 'gini', 'environment', 'cas'],
+  },
+  {
+    id: 'galfit-toolkit',
+    actionKey: 'onOpenGalfitToolkit',
+    title: 'GALFIT / statmorph Studio',
+    description: '2D Sersic and disk fitting, PSF convolution, CAS, Gini-M20, and galfit.feedme export.',
+    category: 'galaxy-ism',
+    icon: 'morph-web',
+    keywords: ['galfit', 'statmorph', 'sersic', 'morphology', 'gini', 'm20', 'cas', 'feedme'],
   },
   {
     id: 'mhd-topology',

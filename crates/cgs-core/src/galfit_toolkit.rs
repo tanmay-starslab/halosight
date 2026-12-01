@@ -1,0 +1,2363 @@
+//! GALFIT / `statmorph` 2D Galaxy Morphology Studio
+//! (Peng et al. 2002, 2010; Lotz et al. 2004, 2008; Rodriguez-Gomez et al. 2019).
+//!
+//! Provides:
+//! - Multi-component 2D elliptical Sérsic (`n`, `R_e`, `q`, `PA`, `m_tot`) + exponential disk
+//!   (`R_s`, `q`, `PA`, `m_tot`) + constant sky forward modeler with central sub-pixel
+//!   oversampling and separable 2D Gaussian PSF convolution.
+//! - Fast Levenberg-Marquardt (LM) 2D residual fitter on 2D FITS/snapshot cutouts or built-in
+//!   synthetic galaxy benchmarks.
+//! - Exact non-parametric `statmorph` diagnostics: Concentration $C = 5\log_{10}(r_{80}/r_{20})$,
+//!   Asymmetry $A$, Smoothness $S$, Gini $G$, $M_{20}$, and Lotz+08 merger statistic $S(G, M_{20})$.
+//! - Canonical `galfit.feedme` parameter deck generator, `run_statmorph.py` reproducible Python
+//!   exporter, and ADS BibTeX references (`Peng2010AJ....139.2097P`,
+//!   `RodriguezGomez2019MNRAS.483.4140R`).
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+/// Maximum supported cutout dimension along each axis for synchronous API fitting.
+pub const MAX_CUTOUT_DIM: usize = 256;
+/// Minimum supported cutout dimension along each axis.
+pub const MIN_CUTOUT_DIM: usize = 16;
+/// Default photometric magnitude zeropoint (AB mag).
+pub const DEFAULT_MAG_ZEROPOINT: f64 = 25.0;
+/// Exact conversion factor $R_e / R_s$ for an exponential ($n = 1$) disk ($b_1 \approx 1.67834699$).
+pub const EXP_DISK_RE_OVER_RS: f64 = 1.678_346_990_016_660_5;
+
+/// Built-in galaxy morphology benchmark presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GalfitPreset {
+    /// Pure exponential disk ($n = 1.0$, $q = 0.65$, $\mathrm{PA} = 35^\circ$).
+    ExpDiskN1,
+    /// Classical de Vaucouleurs elliptical ($n = 4.0$, $q = 0.80$, $\mathrm{PA} = -25^\circ$).
+    DeVaucouleursN4,
+    /// Two-component bulge ($n = 3.5$) + exponential disk ($n = 1.0$) spiral galaxy.
+    BulgeDiskSpiral,
+    /// Disturbed late-stage merger with secondary tidal clump (elevated $A$, high $G$–$M_{20}$).
+    MergerAsymmetric,
+    /// High-redshift compact JWST spheroid ($n = 2.5$, small $R_e$).
+    JwstCompactSpheroid,
+}
+
+impl GalfitPreset {
+    pub fn from_str_loose(raw: Option<&str>) -> Self {
+        match raw
+            .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+            .as_deref()
+        {
+            Some("devaucouleurs_n4") | Some("devaucouleurs") | Some("elliptical") | Some("n4") => {
+                Self::DeVaucouleursN4
+            }
+            Some("bulge_disk_spiral") | Some("bulge_disk") | Some("spiral") => {
+                Self::BulgeDiskSpiral
+            }
+            Some("merger_asymmetric") | Some("merger") | Some("disturbed") => {
+                Self::MergerAsymmetric
+            }
+            Some("jwst_compact_spheroid") | Some("jwst_compact") | Some("compact") => {
+                Self::JwstCompactSpheroid
+            }
+            _ => Self::ExpDiskN1,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ExpDiskN1 => "exp_disk_n1",
+            Self::DeVaucouleursN4 => "devaucouleurs_n4",
+            Self::BulgeDiskSpiral => "bulge_disk_spiral",
+            Self::MergerAsymmetric => "merger_asymmetric",
+            Self::JwstCompactSpheroid => "jwst_compact_spheroid",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExpDiskN1 => "Exponential Disk (n = 1)",
+            Self::DeVaucouleursN4 => "de Vaucouleurs Elliptical (n = 4)",
+            Self::BulgeDiskSpiral => "Bulge + Exponential Disk Spiral",
+            Self::MergerAsymmetric => "Asymmetric Merger / Tidal Clump",
+            Self::JwstCompactSpheroid => "JWST Compact Spheroid (n = 2.5)",
+        }
+    }
+}
+
+/// 2D elliptical Sérsic profile component (GALFIT convention).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SersicComponent {
+    /// Center X coordinate in pixels (0-indexed pixel centers).
+    pub x0: f64,
+    /// Center Y coordinate in pixels (0-indexed pixel centers).
+    pub y0: f64,
+    /// Integrated total magnitude $m_{\mathrm{tot}}$ relative to `mag_zeropoint`.
+    pub m_tot: f64,
+    /// Effective (half-light) radius $R_e$ along the major axis in pixels.
+    pub r_e: f64,
+    /// Sérsic index $n$ ($n=1$ exponential disk, $n=4$ de Vaucouleurs).
+    pub n: f64,
+    /// Axis ratio $q = b / a \in (0, 1]$.
+    pub q: f64,
+    /// Position angle in degrees (GALFIT convention: 0° = +y North, +90° = -x East).
+    pub pa_deg: f64,
+}
+
+/// 2D elliptical exponential disk component (GALFIT `expdisk`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ExpDiskComponent {
+    /// Center X coordinate in pixels.
+    pub x0: f64,
+    /// Center Y coordinate in pixels.
+    pub y0: f64,
+    /// Integrated total magnitude $m_{\mathrm{tot}}$.
+    pub m_tot: f64,
+    /// Exponential scale length $R_s$ along the major axis in pixels.
+    pub r_s: f64,
+    /// Axis ratio $q = b / a \in (0, 1]$.
+    pub q: f64,
+    /// Position angle in degrees (GALFIT convention).
+    pub pa_deg: f64,
+}
+
+/// Complete multi-component GALFIT forward model specification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalfitModelSpec {
+    pub sersic: SersicComponent,
+    pub exp_disk: Option<ExpDiskComponent>,
+    pub sky_level: f64,
+    pub mag_zeropoint: f64,
+    pub psf_fwhm_px: f64,
+}
+
+/// 1$\sigma$ formal parameter uncertainties from $(J^T W J)^{-1}$.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SersicUncertainties {
+    pub x0: f64,
+    pub y0: f64,
+    pub m_tot: f64,
+    pub r_e: f64,
+    pub n: f64,
+    pub q: f64,
+    pub pa_deg: f64,
+    pub sky_level: f64,
+}
+
+/// Fit convergence and goodness-of-fit diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalfitFitStats {
+    pub converged: bool,
+    pub iterations: usize,
+    pub chi2: f64,
+    pub dof: usize,
+    pub reduced_chi2: f64,
+    pub rms_residual: f64,
+    pub peak_residual_frac: f64,
+    pub bulge_to_total: f64,
+}
+
+/// Exact `statmorph`-style non-parametric morphology diagnostics
+/// (Conselice+03 CAS, Lotz+04/08 Gini–$M_{20}$, Rodriguez-Gomez+19).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatmorphDiagnostics {
+    pub centroid_x: f64,
+    pub centroid_y: f64,
+    pub r_petrosian_px: f64,
+    pub r_half_px: f64,
+    pub r20_px: f64,
+    pub r80_px: f64,
+    pub concentration_c: f64,
+    pub asymmetry_a: f64,
+    pub smoothness_s: f64,
+    pub gini: f64,
+    pub m20: f64,
+    pub s_g_m20: f64,
+    pub is_merger: bool,
+    pub morph_class: String,
+    pub ellipticity_mom: f64,
+    pub pa_mom_deg: f64,
+}
+
+/// 1D azimuthally averaged radial surface brightness profile for Data vs. Model comparison.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialProfilePoint {
+    pub r_px: f64,
+    pub data_flux: f64,
+    pub model_flux: f64,
+    pub residual_flux: f64,
+}
+
+/// Request payload for `POST /api/toolkits/galfit/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalfitToolkitRequest {
+    /// Optional built-in preset name (`exp_disk_n1`, `devaucouleurs_n4`, `bulge_disk_spiral`,
+    /// `merger_asymmetric`, `jwst_compact_spheroid`).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Optional user-supplied 2D cutout image (row-major `width * height` flux values).
+    #[serde(default)]
+    pub image: Option<Vec<f64>>,
+    /// Cutout width in pixels (defaults to 64 for presets; required if `image` is given).
+    #[serde(default)]
+    pub width: Option<usize>,
+    /// Cutout height in pixels (defaults to 64 for presets; required if `image` is given).
+    #[serde(default)]
+    pub height: Option<usize>,
+    /// Optional Gaussian PSF FWHM in pixels (defaults to 2.2 px; 0 disables PSF convolution).
+    #[serde(default)]
+    pub psf_fwhm_px: Option<f64>,
+    /// Optional photometric magnitude zeropoint (defaults to 25.0 AB mag).
+    #[serde(default)]
+    pub mag_zeropoint: Option<f64>,
+    /// Optional pixel scale in arcsec/pixel for `galfit.feedme` metadata (defaults to 0.06).
+    #[serde(default)]
+    pub plate_scale_arcsec: Option<f64>,
+    /// Optional SNR for synthetic preset noise injection (defaults to 80.0; 0 = noiseless).
+    #[serde(default)]
+    pub snr: Option<f64>,
+    /// Optional deterministic RNG seed for synthetic presets.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Fit a two-component Sérsic + exponential disk model instead of single Sérsic.
+    #[serde(default)]
+    pub include_exp_disk: Option<bool>,
+    /// Optional initial Sérsic guess override (if omitted, estimated automatically from moments).
+    #[serde(default)]
+    pub initial_sersic: Option<SersicComponent>,
+    /// Optional initial exponential disk guess override.
+    #[serde(default)]
+    pub initial_exp_disk: Option<ExpDiskComponent>,
+    /// Optional maximum Levenberg-Marquardt iterations (defaults to 35, clamped to [1, 100]).
+    #[serde(default)]
+    pub max_iter: Option<usize>,
+    /// Optional object label for exported `galfit.feedme` and `run_statmorph.py`.
+    #[serde(default)]
+    pub object_name: Option<String>,
+}
+
+/// Complete response payload for `POST /api/toolkits/galfit/run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalfitToolkitResponse {
+    pub preset_id: String,
+    pub object_name: String,
+    pub width: usize,
+    pub height: usize,
+    pub plate_scale_arcsec: f64,
+    pub mag_zeropoint: f64,
+    pub psf_fwhm_px: f64,
+    pub fitted_model: GalfitModelSpec,
+    pub uncertainties: SersicUncertainties,
+    pub fit_stats: GalfitFitStats,
+    pub statmorph: StatmorphDiagnostics,
+    pub radial_profile: Vec<RadialProfilePoint>,
+    pub data_image: Vec<f64>,
+    pub model_image: Vec<f64>,
+    pub residual_image: Vec<f64>,
+    pub galfit_feedme: String,
+    pub run_statmorph_py: String,
+    pub bibtex: String,
+}
+
+/// High-accuracy Lanczos approximation to $\ln\Gamma(z)$ for $z > 0$.
+pub fn ln_gamma(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = z.max(1e-6);
+    if z < 0.5 {
+        return PI.ln() - (PI * z).sin().abs().max(1e-300).ln() - ln_gamma(1.0 - z);
+    }
+    let zm1 = z - 1.0;
+    let mut x = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        x += c / (zm1 + i as f64);
+    }
+    let t = zm1 + 7.5;
+    0.5 * (2.0 * PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
+}
+
+/// Ciotti & Bertin (1999) asymptotic expansion for the Sérsic constant $b_n$
+/// satisfying $\Gamma(2n) = 2\gamma(2n, b_n)$.
+#[inline]
+pub fn sersic_bn_exact(n: f64) -> f64 {
+    let n = n.clamp(0.2, 12.0);
+    if n < 0.36 {
+        // MacArthur et al. (2003) low-n polynomial fit
+        0.019_45 - 0.8902 * n + 10.95 * n * n - 19.67 * n.powi(3) + 13.43 * n.powi(4)
+    } else {
+        2.0 * n - (1.0 / 3.0)
+            + 4.0 / (405.0 * n)
+            + 46.0 / (25_515.0 * n * n)
+            + 131.0 / (1_148_175.0 * n.powi(3))
+            - 2_194_697.0 / (30_690_717_750.0 * n.powi(4))
+    }
+}
+
+/// Convert integrated magnitude $m_{\mathrm{tot}}$ to total flux given `mag_zeropoint`.
+#[inline]
+pub fn mag_to_flux(m_tot: f64, mag_zeropoint: f64) -> f64 {
+    10.0_f64.powf(-0.4 * (m_tot - mag_zeropoint))
+}
+
+/// Convert positive total flux to integrated magnitude given `mag_zeropoint`.
+#[inline]
+pub fn flux_to_mag(flux: f64, mag_zeropoint: f64) -> f64 {
+    mag_zeropoint - 2.5 * flux.max(1e-12).log10()
+}
+
+/// Compute surface brightness $I_e$ at $r = R_e$ for an elliptical Sérsic profile
+/// such that the exact 2D integral over $\mathbb{R}^2$ equals $F_{\mathrm{tot}}$.
+#[inline]
+pub fn sersic_ie_from_flux(f_tot: f64, r_e: f64, n: f64, q: f64) -> f64 {
+    let r_e = r_e.max(0.2);
+    let n = n.clamp(0.2, 10.0);
+    let q = q.clamp(0.08, 1.0);
+    let bn = sersic_bn_exact(n);
+    let ln_denom = (2.0 * PI * q * r_e * r_e * n).ln() + bn + ln_gamma(2.0 * n) - 2.0 * n * bn.ln();
+    f_tot.max(1e-12) * (-ln_denom).exp()
+}
+
+/// Elliptical radius $r_{\mathrm{ell}}$ in GALFIT convention (PA = 0° along +y, +90° along -x).
+#[inline]
+fn elliptical_radius(dx: f64, dy: f64, q: f64, sin_pa: f64, cos_pa: f64) -> f64 {
+    let x_maj = -dx * sin_pa + dy * cos_pa;
+    let y_min = dx * cos_pa + dy * sin_pa;
+    let inv_q = 1.0 / q.clamp(0.08, 1.0);
+    (x_maj * x_maj + (y_min * inv_q) * (y_min * inv_q)).sqrt()
+}
+
+/// Evaluate a 2D elliptical Sérsic component onto a `width x height` image, adding into `out`.
+/// Uses 5x5 sub-pixel oversampling within $r_{\mathrm{ell}} < 3.5$ px to integrate steep
+/// $n \ge 3$ central cusps accurately (Peng et al. 2002 §2.2).
+pub fn add_sersic_component(
+    out: &mut [f64],
+    width: usize,
+    height: usize,
+    comp: &SersicComponent,
+    mag_zeropoint: f64,
+) {
+    let n = comp.n.clamp(0.2, 10.0);
+    let r_e = comp.r_e.max(0.25);
+    let q = comp.q.clamp(0.08, 1.0);
+    let bn = sersic_bn_exact(n);
+    let inv_n = 1.0 / n;
+    let f_tot = mag_to_flux(comp.m_tot, mag_zeropoint);
+    let ie = sersic_ie_from_flux(f_tot, r_e, n, q);
+    let pa_rad = comp.pa_deg.to_radians();
+    let (sin_pa, cos_pa) = pa_rad.sin_cos();
+
+    const SUB: usize = 5;
+    const INV_SUB2: f64 = 1.0 / ((SUB * SUB) as f64);
+
+    for y in 0..height {
+        let dy0 = y as f64 - comp.y0;
+        let row_off = y * width;
+        for x in 0..width {
+            let dx0 = x as f64 - comp.x0;
+            let r0 = elliptical_radius(dx0, dy0, q, sin_pa, cos_pa);
+            let val = if r0 < 3.5 {
+                let mut acc = 0.0;
+                for sy in 0..SUB {
+                    let oy = (sy as f64 + 0.5) / (SUB as f64) - 0.5;
+                    for sx in 0..SUB {
+                        let ox = (sx as f64 + 0.5) / (SUB as f64) - 0.5;
+                        let r = elliptical_radius(dx0 + ox, dy0 + oy, q, sin_pa, cos_pa).max(1e-4);
+                        let arg = -bn * ((r / r_e).powf(inv_n) - 1.0);
+                        acc += ie * arg.clamp(-700.0, 700.0).exp();
+                    }
+                }
+                acc * INV_SUB2
+            } else {
+                let arg = -bn * ((r0 / r_e).powf(inv_n) - 1.0);
+                ie * arg.clamp(-700.0, 700.0).exp()
+            };
+            out[row_off + x] += val;
+        }
+    }
+}
+
+/// Evaluate a 2D elliptical exponential disk component onto a `width x height` image, adding into `out`.
+pub fn add_exp_disk_component(
+    out: &mut [f64],
+    width: usize,
+    height: usize,
+    comp: &ExpDiskComponent,
+    mag_zeropoint: f64,
+) {
+    let r_s = comp.r_s.max(0.25);
+    let q = comp.q.clamp(0.08, 1.0);
+    let f_tot = mag_to_flux(comp.m_tot, mag_zeropoint);
+    let i0 = f_tot / (2.0 * PI * q * r_s * r_s);
+    let pa_rad = comp.pa_deg.to_radians();
+    let (sin_pa, cos_pa) = pa_rad.sin_cos();
+
+    const SUB: usize = 3;
+    const INV_SUB2: f64 = 1.0 / ((SUB * SUB) as f64);
+
+    for y in 0..height {
+        let dy0 = y as f64 - comp.y0;
+        let row_off = y * width;
+        for x in 0..width {
+            let dx0 = x as f64 - comp.x0;
+            let r0 = elliptical_radius(dx0, dy0, q, sin_pa, cos_pa);
+            let val = if r0 < 2.5 {
+                let mut acc = 0.0;
+                for sy in 0..SUB {
+                    let oy = (sy as f64 + 0.5) / (SUB as f64) - 0.5;
+                    for sx in 0..SUB {
+                        let ox = (sx as f64 + 0.5) / (SUB as f64) - 0.5;
+                        let r = elliptical_radius(dx0 + ox, dy0 + oy, q, sin_pa, cos_pa);
+                        acc += i0 * (-r / r_s).clamp(-700.0, 0.0).exp();
+                    }
+                }
+                acc * INV_SUB2
+            } else {
+                i0 * (-r0 / r_s).clamp(-700.0, 0.0).exp()
+            };
+            out[row_off + x] += val;
+        }
+    }
+}
+
+/// Build a normalized 1D Gaussian PSF kernel from FWHM in pixels.
+pub fn build_gaussian_psf_1d(fwhm_px: f64) -> Vec<f64> {
+    if fwhm_px <= 1e-3 {
+        return vec![1.0];
+    }
+    let sigma = fwhm_px / (2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt());
+    let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as isize;
+    let mut k = Vec::with_capacity((2 * half + 1) as usize);
+    let mut sum = 0.0;
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    for dx in -half..=half {
+        let v = (-(dx as f64 * dx as f64) * inv_2s2).exp();
+        k.push(v);
+        sum += v;
+    }
+    for v in &mut k {
+        *v /= sum;
+    }
+    k
+}
+
+/// Separable 2D Gaussian PSF convolution with edge-clamped boundary conditions.
+pub fn convolve_gaussian_psf(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    fwhm_px: f64,
+) -> Vec<f64> {
+    if fwhm_px <= 1e-3 || width == 0 || height == 0 {
+        return image.to_vec();
+    }
+    let kernel = build_gaussian_psf_1d(fwhm_px);
+    if kernel.len() == 1 {
+        return image.to_vec();
+    }
+    let half = (kernel.len() / 2) as isize;
+    let mut tmp = vec![0.0; width * height];
+    let mut out = vec![0.0; width * height];
+
+    // Horizontal pass
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - half).clamp(0, width as isize - 1) as usize;
+                acc += image[row + sx] * kv;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    // Vertical pass
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - half).clamp(0, height as isize - 1) as usize;
+                acc += tmp[sy * width + x] * kv;
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+/// Forward-model a complete `GalfitModelSpec` (Sérsic + optional exponential disk, convolved with
+/// the Gaussian PSF, plus constant sky background).
+pub fn render_galfit_model(spec: &GalfitModelSpec, width: usize, height: usize) -> Vec<f64> {
+    let mut intrinsic = vec![0.0; width * height];
+    add_sersic_component(
+        &mut intrinsic,
+        width,
+        height,
+        &spec.sersic,
+        spec.mag_zeropoint,
+    );
+    if let Some(ref disk) = spec.exp_disk {
+        add_exp_disk_component(&mut intrinsic, width, height, disk, spec.mag_zeropoint);
+    }
+    let mut convolved = convolve_gaussian_psf(&intrinsic, width, height, spec.psf_fwhm_px);
+    if spec.sky_level.abs() > 0.0 {
+        for px in &mut convolved {
+            *px += spec.sky_level;
+        }
+    }
+    convolved
+}
+
+/// Deterministic xorshift64* PRNG for reproducible synthetic benchmark noise.
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_uniform(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn next_gaussian(&mut self) -> f64 {
+        let u1 = self.next_uniform().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.next_uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Synthesize a benchmark 2D cutout image for a given `GalfitPreset`.
+pub fn synthesize_preset_cutout(
+    preset: GalfitPreset,
+    width: usize,
+    height: usize,
+    psf_fwhm_px: f64,
+    mag_zeropoint: f64,
+    snr: f64,
+    seed: u64,
+) -> (Vec<f64>, GalfitModelSpec) {
+    let cx = (width as f64 - 1.0) * 0.5;
+    let cy = (height as f64 - 1.0) * 0.5;
+    let scale = (width.min(height) as f64) / 64.0;
+
+    let (spec, extra_clump) = match preset {
+        GalfitPreset::ExpDiskN1 => (
+            GalfitModelSpec {
+                sersic: SersicComponent {
+                    x0: cx,
+                    y0: cy,
+                    m_tot: 15.2,
+                    r_e: 9.5 * scale,
+                    n: 1.0,
+                    q: 0.65,
+                    pa_deg: 35.0,
+                },
+                exp_disk: None,
+                sky_level: 1.2,
+                mag_zeropoint,
+                psf_fwhm_px,
+            },
+            None,
+        ),
+        GalfitPreset::DeVaucouleursN4 => (
+            GalfitModelSpec {
+                sersic: SersicComponent {
+                    x0: cx,
+                    y0: cy,
+                    m_tot: 14.8,
+                    r_e: 8.0 * scale,
+                    n: 4.0,
+                    q: 0.80,
+                    pa_deg: -25.0,
+                },
+                exp_disk: None,
+                sky_level: 1.0,
+                mag_zeropoint,
+                psf_fwhm_px,
+            },
+            None,
+        ),
+        GalfitPreset::BulgeDiskSpiral => (
+            GalfitModelSpec {
+                sersic: SersicComponent {
+                    x0: cx,
+                    y0: cy,
+                    m_tot: 16.0,
+                    r_e: 3.6 * scale,
+                    n: 3.5,
+                    q: 0.85,
+                    pa_deg: 20.0,
+                },
+                exp_disk: Some(ExpDiskComponent {
+                    x0: cx,
+                    y0: cy,
+                    m_tot: 15.1,
+                    r_s: 7.5 * scale,
+                    q: 0.55,
+                    pa_deg: 28.0,
+                }),
+                sky_level: 1.0,
+                mag_zeropoint,
+                psf_fwhm_px,
+            },
+            None,
+        ),
+        GalfitPreset::MergerAsymmetric => (
+            GalfitModelSpec {
+                sersic: SersicComponent {
+                    x0: cx - 3.0 * scale,
+                    y0: cy - 1.5 * scale,
+                    m_tot: 15.3,
+                    r_e: 7.0 * scale,
+                    n: 2.2,
+                    q: 0.72,
+                    pa_deg: 48.0,
+                },
+                exp_disk: None,
+                sky_level: 1.0,
+                mag_zeropoint,
+                psf_fwhm_px,
+            },
+            Some(SersicComponent {
+                x0: cx + 7.5 * scale,
+                y0: cy + 4.5 * scale,
+                m_tot: 15.9,
+                r_e: 4.2 * scale,
+                n: 1.2,
+                q: 0.60,
+                pa_deg: -15.0,
+            }),
+        ),
+        GalfitPreset::JwstCompactSpheroid => (
+            GalfitModelSpec {
+                sersic: SersicComponent {
+                    x0: cx,
+                    y0: cy,
+                    m_tot: 16.4,
+                    r_e: 4.5 * scale,
+                    n: 2.5,
+                    q: 0.76,
+                    pa_deg: 62.0,
+                },
+                exp_disk: None,
+                sky_level: 0.8,
+                mag_zeropoint,
+                psf_fwhm_px,
+            },
+            None,
+        ),
+    };
+
+    let mut intrinsic = vec![0.0; width * height];
+    add_sersic_component(&mut intrinsic, width, height, &spec.sersic, mag_zeropoint);
+    if let Some(ref disk) = spec.exp_disk {
+        add_exp_disk_component(&mut intrinsic, width, height, disk, mag_zeropoint);
+    }
+    if let Some(ref clump) = extra_clump {
+        add_sersic_component(&mut intrinsic, width, height, clump, mag_zeropoint);
+    }
+    let mut img = convolve_gaussian_psf(&intrinsic, width, height, psf_fwhm_px);
+    for px in &mut img {
+        *px += spec.sky_level;
+    }
+
+    if snr > 0.0 {
+        let peak = img
+            .iter()
+            .copied()
+            .fold(0.0_f64, |acc, v| acc.max(v - spec.sky_level));
+        let noise_floor = (peak / snr).max(1e-4);
+        let mut rng = XorShift64::new(seed);
+        for px in &mut img {
+            let sig_noise = ((px.max(0.0) * noise_floor * 0.15) + noise_floor * noise_floor).sqrt();
+            *px += rng.next_gaussian() * sig_noise;
+        }
+    }
+
+    (img, spec)
+}
+
+/// Estimate sky background from the border pixels (median of outer 2-pixel rim).
+pub fn estimate_border_sky(image: &[f64], width: usize, height: usize) -> f64 {
+    let mut border = Vec::with_capacity(4 * (width + height));
+    for y in 0..height {
+        for x in 0..width {
+            if x < 2 || x + 2 >= width || y < 2 || y + 2 >= height {
+                let v = image[y * width + x];
+                if v.is_finite() {
+                    border.push(v);
+                }
+            }
+        }
+    }
+    if border.is_empty() {
+        return 0.0;
+    }
+    border.sort_by(|a, b| a.total_cmp(b));
+    border[border.len() / 2]
+}
+
+/// Estimate initial Sérsic parameters directly from image moments and border sky.
+pub fn estimate_initial_sersic(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    mag_zeropoint: f64,
+) -> (SersicComponent, f64) {
+    let sky = estimate_border_sky(image, width, height);
+    let mut sum_f = 0.0;
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    for y in 0..height {
+        for x in 0..width {
+            let f = (image[y * width + x] - sky).max(0.0);
+            sum_f += f;
+            sum_x += f * x as f64;
+            sum_y += f * y as f64;
+        }
+    }
+    let (x0, y0) = if sum_f > 1e-9 {
+        (sum_x / sum_f, sum_y / sum_f)
+    } else {
+        ((width as f64 - 1.0) * 0.5, (height as f64 - 1.0) * 0.5)
+    };
+
+    let mut mxx = 0.0;
+    let mut myy = 0.0;
+    let mut mxy = 0.0;
+    for y in 0..height {
+        let dy = y as f64 - y0;
+        for x in 0..width {
+            let dx = x as f64 - x0;
+            let f = (image[y * width + x] - sky).max(0.0);
+            mxx += f * dx * dx;
+            myy += f * dy * dy;
+            mxy += f * dx * dy;
+        }
+    }
+    let (r_e, q, pa_deg) = if sum_f > 1e-9 {
+        mxx /= sum_f;
+        myy /= sum_f;
+        mxy /= sum_f;
+        let tr = mxx + myy;
+        let diff = mxx - myy;
+        let disc = (diff * diff + 4.0 * mxy * mxy).sqrt();
+        let lam1 = (0.5 * (tr + disc)).max(0.5);
+        let lam2 = (0.5 * (tr - disc)).max(0.1);
+        let q_est = (lam2 / lam1).sqrt().clamp(0.25, 0.98);
+        let r_e_est = (lam1.sqrt() * 1.15).clamp(1.5, (width.min(height) as f64) * 0.35);
+        // Principal axis angle in image coordinates (from +x toward +y)
+        let theta_x = 0.5 * (2.0 * mxy).atan2(mxx - myy);
+        // Convert to GALFIT PA (0 deg = +y, +90 deg = -x): theta_galfit = pi/2 - theta_x
+        let mut pa = (PI * 0.5 - theta_x).to_degrees();
+        while pa > 90.0 {
+            pa -= 180.0;
+        }
+        while pa < -90.0 {
+            pa += 180.0;
+        }
+        (r_e_est, q_est, pa)
+    } else {
+        (6.0, 0.8, 0.0)
+    };
+
+    let m_tot = flux_to_mag(sum_f.max(1.0), mag_zeropoint);
+    (
+        SersicComponent {
+            x0,
+            y0,
+            m_tot,
+            r_e,
+            n: 1.8,
+            q,
+            pa_deg,
+        },
+        sky,
+    )
+}
+
+/// Solve an $M \times M$ linear system $A x = b$ via Gaussian elimination with partial pivoting.
+fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut max_val = a[col][col].abs();
+        for (row, rvec) in a.iter().enumerate().skip(col + 1) {
+            let v = rvec[col].abs();
+            if v > max_val {
+                max_val = v;
+                pivot_row = row;
+            }
+        }
+        if max_val < 1e-18 || !max_val.is_finite() {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..n {
+            let factor = a[row][col] / diag;
+            a[row][col] = 0.0;
+            for k in (col + 1)..n {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let mut sum = b[row];
+        for k in (row + 1)..n {
+            sum -= a[row][k] * x[k];
+        }
+        x[row] = sum / a[row][row];
+        if !x[row].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// Invert a small symmetric positive-definite matrix using column-wise linear solves.
+fn invert_small_matrix(mat: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    let n = mat.len();
+    let mut inv = vec![vec![0.0; n]; n];
+    for j in 0..n {
+        let mut rhs = vec![0.0; n];
+        rhs[j] = 1.0;
+        let col = solve_linear_system(mat.to_vec(), rhs)?;
+        for i in 0..n {
+            inv[i][j] = col[i];
+        }
+    }
+    Some(inv)
+}
+
+fn clamp_params(p: &mut [f64], width: usize, height: usize, two_comp: bool) {
+    let w = width as f64;
+    let h = height as f64;
+    let rmax = w.min(h) * 0.65;
+    p[0] = p[0].clamp(2.0, w - 3.0); // x0
+    p[1] = p[1].clamp(2.0, h - 3.0); // y0
+    p[2] = p[2].clamp(5.0, 35.0); // m_tot
+    p[3] = p[3].clamp(0.4, rmax); // r_e
+    p[4] = p[4].clamp(0.3, 8.0); // n
+    p[5] = p[5].clamp(0.12, 1.0); // q
+    // Wrap PA into [-90, 90]
+    while p[6] > 90.0 {
+        p[6] -= 180.0;
+    }
+    while p[6] < -90.0 {
+        p[6] += 180.0;
+    }
+    // p[7] = sky (unbounded finite)
+    if two_comp && p.len() >= 12 {
+        p[8] = p[8].clamp(5.0, 35.0); // disk m_tot
+        p[9] = p[9].clamp(0.5, rmax); // disk r_s
+        p[10] = p[10].clamp(0.12, 1.0); // disk q
+        while p[11] > 90.0 {
+            p[11] -= 180.0;
+        }
+        while p[11] < -90.0 {
+            p[11] += 180.0;
+        }
+    }
+}
+
+fn params_to_spec(
+    p: &[f64],
+    mag_zeropoint: f64,
+    psf_fwhm_px: f64,
+    two_comp: bool,
+) -> GalfitModelSpec {
+    let sersic = SersicComponent {
+        x0: p[0],
+        y0: p[1],
+        m_tot: p[2],
+        r_e: p[3],
+        n: p[4],
+        q: p[5],
+        pa_deg: p[6],
+    };
+    let exp_disk = if two_comp && p.len() >= 12 {
+        Some(ExpDiskComponent {
+            x0: p[0],
+            y0: p[1],
+            m_tot: p[8],
+            r_s: p[9],
+            q: p[10],
+            pa_deg: p[11],
+        })
+    } else {
+        None
+    };
+    GalfitModelSpec {
+        sersic,
+        exp_disk,
+        sky_level: p[7],
+        mag_zeropoint,
+        psf_fwhm_px,
+    }
+}
+
+/// Fast Levenberg-Marquardt 2D residual fitter for single-Sérsic or Sérsic + Exponential Disk.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_galfit_2d_lm(
+    data: &[f64],
+    width: usize,
+    height: usize,
+    initial: &GalfitModelSpec,
+    max_iter: usize,
+) -> (GalfitModelSpec, SersicUncertainties, GalfitFitStats, Vec<f64>) {
+    let npix = width * height;
+    let two_comp = initial.exp_disk.is_some();
+    let npar = if two_comp { 12 } else { 8 };
+
+    // Estimate per-pixel 1-sigma weight from border MAD + Poisson floor
+    let sky_est = estimate_border_sky(data, width, height);
+    let mut border_abs_dev = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            if x < 3 || x + 3 >= width || y < 3 || y + 3 >= height {
+                border_abs_dev.push((data[y * width + x] - sky_est).abs());
+            }
+        }
+    }
+    border_abs_dev.sort_by(|a, b| a.total_cmp(b));
+    let mad = border_abs_dev
+        .get(border_abs_dev.len() / 2)
+        .copied()
+        .unwrap_or(1e-3);
+    let peak = data
+        .iter()
+        .copied()
+        .fold(0.0_f64, |acc, v| acc.max(v - sky_est));
+    let sigma_sky = (1.4826 * mad).max(peak * 1e-4).max(1e-5);
+
+    let inv_var: Vec<f64> = data
+        .iter()
+        .map(|&v| {
+            let signal = (v - sky_est).max(0.0);
+            let var = sigma_sky * sigma_sky + 0.05 * sigma_sky * signal;
+            1.0 / var.max(1e-12)
+        })
+        .collect();
+
+    let mut params = vec![
+        initial.sersic.x0,
+        initial.sersic.y0,
+        initial.sersic.m_tot,
+        initial.sersic.r_e,
+        initial.sersic.n,
+        initial.sersic.q,
+        initial.sersic.pa_deg,
+        initial.sky_level,
+    ];
+    if let Some(ref d) = initial.exp_disk {
+        params.extend_from_slice(&[d.m_tot, d.r_s, d.q, d.pa_deg]);
+    }
+    clamp_params(&mut params, width, height, two_comp);
+
+    let step_sizes: Vec<f64> = if two_comp {
+        vec![
+            1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3, 2e-3, 5e-3, 2e-3, 5e-2,
+        ]
+    } else {
+        vec![1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 2e-3, 5e-2, 1e-3]
+    };
+
+    let eval_chi2 = |model: &[f64]| -> f64 {
+        let mut c2 = 0.0;
+        for i in 0..npix {
+            let r = data[i] - model[i];
+            c2 += r * r * inv_var[i];
+        }
+        c2
+    };
+
+    let mut cur_spec = params_to_spec(
+        &params,
+        initial.mag_zeropoint,
+        initial.psf_fwhm_px,
+        two_comp,
+    );
+    let mut cur_model = render_galfit_model(&cur_spec, width, height);
+    let mut cur_chi2 = eval_chi2(&cur_model);
+
+    let mut lambda = 1e-2_f64;
+    let mut converged = false;
+    let mut iters = 0usize;
+    let mut last_jtj = vec![vec![0.0; npar]; npar];
+
+    for iter in 0..max_iter.clamp(1, 100) {
+        iters = iter + 1;
+
+        // Build Jacobian columns via forward differences
+        let mut jac = vec![vec![0.0; npix]; npar];
+        for j in 0..npar {
+            let h = step_sizes[j];
+            let mut p_pert = params.clone();
+            p_pert[j] += h;
+            let spec_p = params_to_spec(
+                &p_pert,
+                initial.mag_zeropoint,
+                initial.psf_fwhm_px,
+                two_comp,
+            );
+            let mod_p = render_galfit_model(&spec_p, width, height);
+            let inv_h = 1.0 / h;
+            for i in 0..npix {
+                jac[j][i] = (mod_p[i] - cur_model[i]) * inv_h;
+            }
+        }
+
+        // Accumulate normal equations J^T W J and J^T W r
+        let mut jtj = vec![vec![0.0; npar]; npar];
+        let mut jtr = vec![0.0; npar];
+        for i in 0..npix {
+            let w = inv_var[i];
+            let r = data[i] - cur_model[i];
+            for j in 0..npar {
+                let wj = w * jac[j][i];
+                jtr[j] += wj * r;
+                for k in j..npar {
+                    jtj[j][k] += wj * jac[k][i];
+                }
+            }
+        }
+        for j in 0..npar {
+            for k in 0..j {
+                jtj[j][k] = jtj[k][j];
+            }
+        }
+        last_jtj = jtj.clone();
+
+        // Try damped step
+        let mut accepted = false;
+        for _ in 0..6 {
+            let mut a = jtj.clone();
+            for (j, row) in a.iter_mut().enumerate().take(npar) {
+                let d = row[j].max(1e-8);
+                row[j] += lambda * d;
+            }
+            if let Some(delta) = solve_linear_system(a, jtr.clone()) {
+                let mut cand = params.clone();
+                for j in 0..npar {
+                    cand[j] += delta[j];
+                }
+                clamp_params(&mut cand, width, height, two_comp);
+                let cand_spec = params_to_spec(
+                    &cand,
+                    initial.mag_zeropoint,
+                    initial.psf_fwhm_px,
+                    two_comp,
+                );
+                let cand_model = render_galfit_model(&cand_spec, width, height);
+                let cand_chi2 = eval_chi2(&cand_model);
+                if cand_chi2 < cur_chi2 {
+                    let rel_improv = (cur_chi2 - cand_chi2) / cur_chi2.max(1e-12);
+                    params = cand;
+                    cur_spec = cand_spec;
+                    cur_model = cand_model;
+                    cur_chi2 = cand_chi2;
+                    lambda = (lambda * 0.35).max(1e-7);
+                    accepted = true;
+                    if rel_improv < 1e-6 {
+                        converged = true;
+                    }
+                    break;
+                }
+            }
+            lambda = (lambda * 5.0).min(1e7);
+        }
+
+        if converged || !accepted && lambda >= 1e6 {
+            converged = true;
+            break;
+        }
+    }
+
+    // Compute formal 1-sigma uncertainties from (J^T W J)^-1 scaled by max(1, reduced_chi2)
+    let dof = npix.saturating_sub(npar).max(1);
+    let reduced_chi2 = cur_chi2 / (dof as f64);
+    let scale_var = reduced_chi2.max(1.0);
+    let mut diag_reg = last_jtj;
+    for (j, row) in diag_reg.iter_mut().enumerate() {
+        row[j] += 1e-9;
+    }
+    let errs: Vec<f64> = if let Some(cov) = invert_small_matrix(&diag_reg) {
+        (0..8)
+            .map(|j| (cov[j][j].abs() * scale_var).sqrt())
+            .collect()
+    } else {
+        vec![0.05, 0.05, 0.05, 0.1, 0.1, 0.02, 1.0, sigma_sky]
+    };
+
+    let uncertainties = SersicUncertainties {
+        x0: errs[0],
+        y0: errs[1],
+        m_tot: errs[2],
+        r_e: errs[3],
+        n: errs[4],
+        q: errs[5],
+        pa_deg: errs[6],
+        sky_level: errs[7],
+    };
+
+    let mut sum_sq_res = 0.0;
+    let mut max_abs_res = 0.0_f64;
+    for i in 0..npix {
+        let r = data[i] - cur_model[i];
+        sum_sq_res += r * r;
+        max_abs_res = max_abs_res.max(r.abs());
+    }
+    let rms_residual = (sum_sq_res / (npix as f64)).sqrt();
+    let peak_residual_frac = max_abs_res / peak.max(1e-9);
+
+    let f_bulge = mag_to_flux(cur_spec.sersic.m_tot, cur_spec.mag_zeropoint);
+    let f_disk = cur_spec
+        .exp_disk
+        .as_ref()
+        .map(|d| mag_to_flux(d.m_tot, cur_spec.mag_zeropoint))
+        .unwrap_or(0.0);
+    let bulge_to_total = (f_bulge / (f_bulge + f_disk).max(1e-12)).clamp(0.0, 1.0);
+
+    let stats = GalfitFitStats {
+        converged,
+        iterations: iters,
+        chi2: cur_chi2,
+        dof,
+        reduced_chi2,
+        rms_residual,
+        peak_residual_frac,
+        bulge_to_total,
+    };
+
+    (cur_spec, uncertainties, stats, cur_model)
+}
+
+/// Bilinear interpolation of a 2D image at floating-point pixel coordinates `(x, y)`.
+#[inline]
+fn sample_bilinear(image: &[f64], width: usize, height: usize, x: f64, y: f64) -> Option<f64> {
+    if x < 0.0 || y < 0.0 || x > (width as f64 - 1.0) || y > (height as f64 - 1.0) {
+        return None;
+    }
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let v00 = image[y0 * width + x0];
+    let v10 = image[y0 * width + x1];
+    let v01 = image[y1 * width + x0];
+    let v11 = image[y1 * width + x1];
+    let top = v00 * (1.0 - fx) + v10 * fx;
+    let bot = v01 * (1.0 - fx) + v11 * fx;
+    Some(top * (1.0 - fy) + bot * fy)
+}
+
+/// Compute exact non-parametric `statmorph` diagnostics on a 2D image cutout
+/// (sky-subtracted internally using border median or caller-supplied `sky_level`).
+pub fn compute_statmorph_diagnostics(
+    image: &[f64],
+    width: usize,
+    height: usize,
+    sky_level_opt: Option<f64>,
+) -> StatmorphDiagnostics {
+    let sky = sky_level_opt.unwrap_or_else(|| estimate_border_sky(image, width, height));
+    let sub: Vec<f64> = image.iter().map(|&v| v - sky).collect();
+
+    // 1. Flux-weighted centroid and second moments (on positive flux)
+    let mut sum_f = 0.0;
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    for y in 0..height {
+        for x in 0..width {
+            let f = sub[y * width + x].max(0.0);
+            sum_f += f;
+            sum_x += f * x as f64;
+            sum_y += f * y as f64;
+        }
+    }
+    let (cx, cy) = if sum_f > 1e-12 {
+        (sum_x / sum_f, sum_y / sum_f)
+    } else {
+        ((width as f64 - 1.0) * 0.5, (height as f64 - 1.0) * 0.5)
+    };
+
+    let mut mxx = 0.0;
+    let mut myy = 0.0;
+    let mut mxy = 0.0;
+    for y in 0..height {
+        let dy = y as f64 - cy;
+        for x in 0..width {
+            let dx = x as f64 - cx;
+            let f = sub[y * width + x].max(0.0);
+            mxx += f * dx * dx;
+            myy += f * dy * dy;
+            mxy += f * dx * dy;
+        }
+    }
+    let (ellipticity_mom, pa_mom_deg) = if sum_f > 1e-12 {
+        mxx /= sum_f;
+        myy /= sum_f;
+        mxy /= sum_f;
+        let tr = mxx + myy;
+        let diff = mxx - myy;
+        let disc = (diff * diff + 4.0 * mxy * mxy).sqrt();
+        let lam1 = (0.5 * (tr + disc)).max(1e-9);
+        let lam2 = (0.5 * (tr - disc)).max(0.0);
+        let q = (lam2 / lam1).sqrt().clamp(0.0, 1.0);
+        let theta_x = 0.5 * (2.0 * mxy).atan2(mxx - myy);
+        let mut pa = (PI * 0.5 - theta_x).to_degrees();
+        while pa > 90.0 {
+            pa -= 180.0;
+        }
+        while pa < -90.0 {
+            pa += 180.0;
+        }
+        (1.0 - q, pa)
+    } else {
+        (0.0, 0.0)
+    };
+
+    // 2. Circular Petrosian radius r_P where eta(r) = I_annulus(0.8r..1.25r) / I_mean(<r) = 0.2
+    let max_r = (width.min(height) as f64) * 0.48;
+    let mut r_petrosian = (max_r * 0.45).max(3.0);
+    let mut prev_r = 1.5;
+    let mut prev_eta = 1.0;
+    let mut found_rp = false;
+
+    let mut r_samples = Vec::new();
+    let mut r = 1.5_f64;
+    while r <= max_r {
+        r_samples.push(r);
+        r += 0.5;
+    }
+
+    for &rc in &r_samples {
+        let mut ann_sum = 0.0;
+        let mut ann_cnt = 0usize;
+        let mut inc_sum = 0.0;
+        let mut inc_cnt = 0usize;
+        let r_lo = 0.8 * rc;
+        let r_hi = 1.25 * rc;
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let f = sub[y * width + x];
+                if dist <= rc {
+                    inc_sum += f;
+                    inc_cnt += 1;
+                }
+                if dist >= r_lo && dist <= r_hi {
+                    ann_sum += f;
+                    ann_cnt += 1;
+                }
+            }
+        }
+        if inc_cnt > 0 && ann_cnt > 0 && inc_sum > 1e-12 {
+            let mean_inc = inc_sum / (inc_cnt as f64);
+            let mean_ann = ann_sum / (ann_cnt as f64);
+            let eta = mean_ann / mean_inc;
+            if eta <= 0.2 && prev_eta > 0.2 {
+                let frac = (prev_eta - 0.2) / (prev_eta - eta).max(1e-12);
+                r_petrosian = prev_r + frac * (rc - prev_r);
+                found_rp = true;
+                break;
+            }
+            prev_r = rc;
+            prev_eta = eta;
+        }
+    }
+    if !found_rp {
+        r_petrosian = (max_r * 0.55).max(3.0);
+    }
+    let r_ap = (1.5 * r_petrosian).min(max_r);
+
+    // 3. Exact circular Concentration C = 5 * log10(r80 / r20) and half-light radius r50
+    let mut pix_r_f: Vec<(f64, f64)> = Vec::with_capacity(width * height);
+    let mut total_ap_flux = 0.0;
+    for y in 0..height {
+        let dy = y as f64 - cy;
+        for x in 0..width {
+            let dx = x as f64 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= r_ap {
+                let f = sub[y * width + x].max(0.0);
+                pix_r_f.push((dist, f));
+                total_ap_flux += f;
+            }
+        }
+    }
+    pix_r_f.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let radius_at_fraction = |frac: f64| -> f64 {
+        let target = frac * total_ap_flux;
+        let mut cum = 0.0;
+        let mut prev_dist = 0.0;
+        let mut prev_cum = 0.0;
+        for &(dist, f) in &pix_r_f {
+            cum += f;
+            if cum >= target {
+                let t = (target - prev_cum) / (cum - prev_cum).max(1e-12);
+                return (prev_dist + t * (dist - prev_dist)).max(0.25);
+            }
+            prev_dist = dist;
+            prev_cum = cum;
+        }
+        r_ap.max(0.25)
+    };
+
+    let r20_px = radius_at_fraction(0.20);
+    let r_half_px = radius_at_fraction(0.50);
+    let r80_px = radius_at_fraction(0.80).max(r20_px * 1.01);
+    let concentration_c = 5.0 * (r80_px / r20_px).log10();
+
+    // 4. Asymmetry A = min_{x_a, y_a} sum |I - I_180| / sum |I| within 1.5 r_P
+    let eval_asym = |ax: f64, ay: f64| -> f64 {
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for y in 0..height {
+            let dy = y as f64 - ay;
+            for x in 0..width {
+                let dx = x as f64 - ax;
+                if dx * dx + dy * dy <= r_ap * r_ap {
+                    let f = sub[y * width + x];
+                    let rx = 2.0 * ax - x as f64;
+                    let ry = 2.0 * ay - y as f64;
+                    if let Some(f180) = sample_bilinear(&sub, width, height, rx, ry) {
+                        num += (f - f180).abs();
+                        den += f.abs();
+                    }
+                }
+            }
+        }
+        if den > 1e-12 {
+            num / den
+        } else {
+            0.0
+        }
+    };
+
+    // Coarse-to-fine 2D search around (cx, cy) for minimum asymmetry center
+    let mut best_ax = cx;
+    let mut best_ay = cy;
+    let mut best_a = eval_asym(cx, cy);
+    for &step in &[0.5_f64, 0.15, 0.04] {
+        let mut improved = true;
+        let mut guard = 0;
+        while improved && guard < 8 {
+            improved = false;
+            guard += 1;
+            let cur_x = best_ax;
+            let cur_y = best_ay;
+            for &dy in &[-step, 0.0, step] {
+                for &dx in &[-step, 0.0, step] {
+                    if dx == 0.0 && dy == 0.0 {
+                        continue;
+                    }
+                    let cand_a = eval_asym(cur_x + dx, cur_y + dy);
+                    if cand_a + 1e-9 < best_a {
+                        best_a = cand_a;
+                        best_ax = cur_x + dx;
+                        best_ay = cur_y + dy;
+                        improved = true;
+                    }
+                }
+            }
+        }
+    }
+    let asymmetry_a = if best_a < 1e-10 { 0.0 } else { best_a };
+
+    // 5. Smoothness / Clumpiness S = sum |I - I_smooth| / sum |I| in annulus [0.25 r_P, 1.5 r_P]
+    let box_half = ((0.25 * r_petrosian) * 0.5).round().clamp(1.0, 8.0) as isize;
+    let mut smooth_num = 0.0;
+    let mut smooth_den = 0.0;
+    let r_inner_s = 0.25 * r_petrosian;
+    for y in 0..height {
+        let dy = y as f64 - cy;
+        for x in 0..width {
+            let dx = x as f64 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= r_inner_s && dist <= r_ap {
+                let mut acc = 0.0;
+                let mut cnt = 0usize;
+                for ky in -box_half..=box_half {
+                    let sy = (y as isize + ky).clamp(0, height as isize - 1) as usize;
+                    for kx in -box_half..=box_half {
+                        let sx = (x as isize + kx).clamp(0, width as isize - 1) as usize;
+                        acc += sub[sy * width + sx];
+                        cnt += 1;
+                    }
+                }
+                let smoothed = acc / (cnt as f64);
+                let f = sub[y * width + x];
+                smooth_num += (f - smoothed).max(0.0);
+                smooth_den += f.abs();
+            }
+        }
+    }
+    let smoothness_s = if smooth_den > 1e-12 {
+        (smooth_num / smooth_den).clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+
+    // 6. Gini segmentation map (pixels within 1.5 r_P above surface brightness at r_P)
+    let mut ann_rp_sum = 0.0;
+    let mut ann_rp_cnt = 0usize;
+    for y in 0..height {
+        let dy = y as f64 - cy;
+        for x in 0..width {
+            let dx = x as f64 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= 0.85 * r_petrosian && dist <= 1.15 * r_petrosian {
+                ann_rp_sum += sub[y * width + x];
+                ann_rp_cnt += 1;
+            }
+        }
+    }
+    let mu_rp = if ann_rp_cnt > 0 {
+        (ann_rp_sum / (ann_rp_cnt as f64)).max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut seg_pixels: Vec<(f64, f64, f64)> = Vec::new(); // (flux, x, y)
+    for y in 0..height {
+        let dy = y as f64 - cy;
+        for x in 0..width {
+            let dx = x as f64 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let f = sub[y * width + x];
+            if dist <= r_ap && f >= mu_rp && f > 0.0 {
+                seg_pixels.push((f, x as f64, y as f64));
+            }
+        }
+    }
+    if seg_pixels.len() < 4 {
+        seg_pixels.clear();
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let f = sub[y * width + x];
+                if dist <= r_ap && f > 0.0 {
+                    seg_pixels.push((f, x as f64, y as f64));
+                }
+            }
+        }
+    }
+
+    // Lotz+04 Eq. 1: Gini coefficient
+    let gini = if seg_pixels.len() >= 2 {
+        let mut vals: Vec<f64> = seg_pixels.iter().map(|&(f, _, _)| f.abs()).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let n = vals.len() as f64;
+        let mean = vals.iter().sum::<f64>() / n;
+        if mean > 1e-15 {
+            let mut sum_g = 0.0;
+            for (idx, &v) in vals.iter().enumerate() {
+                let i1 = (idx + 1) as f64;
+                sum_g += (2.0 * i1 - n - 1.0) * v;
+            }
+            (sum_g / (mean * n * (n - 1.0))).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    // Lotz+04 Eq. 2–3: M_20 (second-order moment of brightest 20% of pixels)
+    let m20 = if seg_pixels.len() >= 2 {
+        let mut seg_f_tot = 0.0;
+        let mut seg_xc = 0.0;
+        let mut seg_yc = 0.0;
+        for &(f, x, y) in &seg_pixels {
+            seg_f_tot += f;
+            seg_xc += f * x;
+            seg_yc += f * y;
+        }
+        seg_xc /= seg_f_tot.max(1e-12);
+        seg_yc /= seg_f_tot.max(1e-12);
+
+        let mut m_tot = 0.0;
+        for &(f, x, y) in &seg_pixels {
+            let dx = x - seg_xc;
+            let dy = y - seg_yc;
+            m_tot += f * (dx * dx + dy * dy);
+        }
+
+        let mut desc = seg_pixels.clone();
+        desc.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let target_20 = 0.20 * seg_f_tot;
+        let mut cum_f = 0.0;
+        let mut m_20_sum = 0.0;
+        for &(f, x, y) in &desc {
+            let dx = x - seg_xc;
+            let dy = y - seg_yc;
+            let r2 = dx * dx + dy * dy;
+            if cum_f + f >= target_20 {
+                let rem = (target_20 - cum_f).max(0.0);
+                m_20_sum += rem * r2;
+                break;
+            }
+            cum_f += f;
+            m_20_sum += f * r2;
+        }
+        if m_tot > 1e-12 && m_20_sum > 1e-15 {
+            (m_20_sum / m_tot).log10()
+        } else {
+            -2.0
+        }
+    } else {
+        -2.0
+    };
+
+    let s_g_m20 = gini + 0.14 * m20 - 0.33;
+    let is_merger = s_g_m20 > 0.0 || asymmetry_a > 0.35;
+    let morph_class = if is_merger {
+        "Merger / Disturbed".to_string()
+    } else if concentration_c >= 3.5 || (gini >= 0.54 && m20 <= -1.75) {
+        "Early-Type (E/S0)".to_string()
+    } else {
+        "Late-Type (Disk / Spiral)".to_string()
+    };
+
+    StatmorphDiagnostics {
+        centroid_x: cx,
+        centroid_y: cy,
+        r_petrosian_px: r_petrosian,
+        r_half_px,
+        r20_px,
+        r80_px,
+        concentration_c,
+        asymmetry_a,
+        smoothness_s,
+        gini,
+        m20,
+        s_g_m20,
+        is_merger,
+        morph_class,
+        ellipticity_mom,
+        pa_mom_deg,
+    }
+}
+
+/// Compute 1D azimuthally averaged radial profile comparing Data, Model, and Residual.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_radial_profile(
+    data: &[f64],
+    model: &[f64],
+    width: usize,
+    height: usize,
+    x0: f64,
+    y0: f64,
+    sky: f64,
+    n_bins: usize,
+) -> Vec<RadialProfilePoint> {
+    let max_r = (width.min(height) as f64) * 0.48;
+    let bins = n_bins.clamp(8, 64);
+    let dr = max_r / (bins as f64);
+    let mut sum_d = vec![0.0; bins];
+    let mut sum_m = vec![0.0; bins];
+    let mut counts = vec![0usize; bins];
+
+    for y in 0..height {
+        let dy = y as f64 - y0;
+        for x in 0..width {
+            let dx = x as f64 - x0;
+            let r = (dx * dx + dy * dy).sqrt();
+            let b = (r / dr).floor() as usize;
+            if b < bins {
+                let idx = y * width + x;
+                sum_d[b] += data[idx] - sky;
+                sum_m[b] += model[idx] - sky;
+                counts[b] += 1;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(bins);
+    for b in 0..bins {
+        if counts[b] > 0 {
+            let c = counts[b] as f64;
+            let df = sum_d[b] / c;
+            let mf = sum_m[b] / c;
+            out.push(RadialProfilePoint {
+                r_px: (b as f64 + 0.5) * dr,
+                data_flux: df,
+                model_flux: mf,
+                residual_flux: df - mf,
+            });
+        }
+    }
+    out
+}
+
+/// Generate a canonical GALFIT 3.0 `galfit.feedme` parameter deck (Peng et al. 2010).
+pub fn generate_galfit_feedme(
+    object_name: &str,
+    spec: &GalfitModelSpec,
+    width: usize,
+    height: usize,
+    plate_scale_arcsec: f64,
+) -> String {
+    let safe_name = object_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let safe_name = if safe_name.is_empty() {
+        "galaxy".to_string()
+    } else {
+        safe_name
+    };
+    let psf_box = ((spec.psf_fwhm_px * 7.0).ceil() as usize).clamp(15, 65) | 1;
+
+    let mut out = format!(
+        "#==============================================================================\n\
+         # GALFIT 3.0 Parameter File (generated by HaloSight GALFIT/statmorph Studio)\n\
+         # Reference: Peng et al. (2002, AJ, 124, 266; 2010, AJ, 139, 2097)\n\
+         #==============================================================================\n\n\
+         A) {safe_name}_cutout.fits     # Input data image (FITS file)\n\
+         B) {safe_name}_galfit_out.fits # Output data image block\n\
+         C) none                        # Sigma image name (made from data if blank or \"none\")\n\
+         D) {safe_name}_psf.fits        # Input PSF image and (optional) diffusion kernel\n\
+         E) 1                           # PSF fine sampling factor relative to data\n\
+         F) none                        # Bad pixel mask (FITS image or ASCII coord list)\n\
+         G) none                        # File with parameter constraints (ASCII file)\n\
+         H) 1    {width:<4} 1    {height:<4}     # Image region to fit (xmin xmax ymin ymax)\n\
+         I) {psf_box:<4} {psf_box:<4}                 # Size of the convolution box (x y)\n\
+         J) {zp:.4}                     # Magnitude photometric zeropoint\n\
+         K) {ps:.4}  {ps:.4}            # Plate scale (dx dy)   [arcsec per pixel]\n\
+         O) regular                     # Display type (regular, curses, both)\n\
+         P) 0                           # Options: 0=normal run; 1,2=make model/imgblock & quit\n\n\
+         # Component number: 1\n\
+         0) sersic                      # Object type\n\
+         1) {x0:.3}  {y0:.3}  1 1       # position x, y        [pixel]\n\
+         3) {mtot:.4}      1            # total magnitude\n\
+         4) {re:.4}      1              # R_e (effective radius) [pix]\n\
+         5) {n:.4}      1               # Sersic exponent (deVauc=4, expdisk=1)\n\
+         9) {q:.4}      1               # axis ratio (b/a)\n\
+         10) {pa:.3}     1              # position angle (PA)  [Degrees: Up=0, Left=90]\n\
+         Z) 0                           # Skip this model in output image?  (yes=1, no=0)\n",
+        zp = spec.mag_zeropoint,
+        ps = plate_scale_arcsec,
+        x0 = spec.sersic.x0 + 1.0, // GALFIT uses 1-indexed FITS coordinates
+        y0 = spec.sersic.y0 + 1.0,
+        mtot = spec.sersic.m_tot,
+        re = spec.sersic.r_e,
+        n = spec.sersic.n,
+        q = spec.sersic.q,
+        pa = spec.sersic.pa_deg,
+    );
+
+    let mut comp_idx = 2;
+    if let Some(ref disk) = spec.exp_disk {
+        out.push_str(&format!(
+            "\n# Component number: {comp_idx}\n\
+             0) expdisk                     # Object type\n\
+             1) {x0:.3}  {y0:.3}  1 1       # position x, y        [pixel]\n\
+             3) {mtot:.4}      1            # total magnitude\n\
+             4) {rs:.4}      1              # R_s (disk scale length) [pix]\n\
+             9) {q:.4}      1               # axis ratio (b/a)\n\
+             10) {pa:.3}     1              # position angle (PA)  [Degrees: Up=0, Left=90]\n\
+             Z) 0                           # Skip this model in output image?  (yes=1, no=0)\n",
+            x0 = disk.x0 + 1.0,
+            y0 = disk.y0 + 1.0,
+            mtot = disk.m_tot,
+            rs = disk.r_s,
+            q = disk.q,
+            pa = disk.pa_deg,
+        ));
+        comp_idx += 1;
+    }
+
+    out.push_str(&format!(
+        "\n# Component number: {comp_idx}\n\
+         0) sky                         # Object type\n\
+         1) {sky:.5}      1             # sky background       [ADU counts]\n\
+         2) 0.0000      0               # dsky/dx (sky gradient in x)\n\
+         3) 0.0000      0               # dsky/dy (sky gradient in y)\n\
+         Z) 0                           # Skip this model in output image?  (yes=1, no=0)\n",
+        sky = spec.sky_level,
+    ));
+
+    out
+}
+
+/// Generate a reproducible `run_statmorph.py` Python script using `astropy`, `photutils`, and
+/// `statmorph` (Rodriguez-Gomez et al. 2019).
+pub fn generate_run_statmorph_py(
+    object_name: &str,
+    spec: &GalfitModelSpec,
+    diag: &StatmorphDiagnostics,
+) -> String {
+    let safe_name = object_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let safe_name = if safe_name.is_empty() {
+        "galaxy".to_string()
+    } else {
+        safe_name
+    };
+    let psf_sigma = (spec.psf_fwhm_px / (2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt())).max(0.1);
+
+    format!(
+        "#!/usr/bin/env python3\n\
+         \"\"\"Reproducible statmorph 2D morphology pipeline for {safe_name}.\n\
+         Generated by HaloSight GALFIT / statmorph Studio.\n\
+         References: Rodriguez-Gomez et al. (2019, MNRAS, 483, 4140); Lotz et al. (2004, AJ, 128, 163).\n\
+         \"\"\"\n\n\
+         import numpy as np\n\
+         from astropy.convolution import Gaussian2DKernel\n\
+         from astropy.io import fits\n\
+         from astropy.stats import sigma_clipped_stats\n\
+         import photutils.segmentation as seg\n\
+         import statmorph\n\n\
+         IMAGE_FITS = \"{safe_name}_cutout.fits\"\n\
+         PSF_SIGMA_PX = {psf_sigma:.4}\n\
+         GAIN = 100.0\n\n\n\
+         def main() -> None:\n\
+         \x20   image = fits.getdata(IMAGE_FITS).astype(np.float64)\n\
+         \x20   _, median, std = sigma_clipped_stats(image, sigma=3.0)\n\
+         \x20   data = image - median\n\n\
+         \x20   threshold = 1.5 * std\n\
+         \x20   segm = seg.detect_sources(data, threshold, npixels=5)\n\
+         \x20   if segm is None:\n\
+         \x20       raise RuntimeError(\"No source detected above 1.5-sigma threshold.\")\n\n\
+         \x20   psf_size = int(max(9, np.ceil(PSF_SIGMA_PX * 7.0))) | 1\n\
+         \x20   psf = Gaussian2DKernel(PSF_SIGMA_PX, x_size=psf_size, y_size=psf_size).array\n\
+         \x20   psf /= psf.sum()\n\n\
+         \x20   source_morphs = statmorph.source_morphology(data, segm, gain=GAIN, psf=psf)\n\
+         \x20   m = source_morphs[0]\n\n\
+         \x20   print(f\"Object: {safe_name}\")\n\
+         \x20   print(f\"C = {{m.concentration:.3f}}  (HaloSight: {c:.3})\")\n\
+         \x20   print(f\"A = {{m.asymmetry:.4f}}  (HaloSight: {a:.4})\")\n\
+         \x20   print(f\"S = {{m.smoothness:.4f}}  (HaloSight: {s:.4})\")\n\
+         \x20   print(f\"G = {{m.gini:.4f}}  (HaloSight: {g:.4})\")\n\
+         \x20   print(f\"M20 = {{m.m20:.4f}}  (HaloSight: {m20:.4})\")\n\
+         \x20   print(f\"Sersic n = {{m.sersic_n:.3f}}  (HaloSight: {n:.3})\")\n\
+         \x20   print(f\"Sersic R_e = {{m.sersic_rhalf:.3f}} px  (HaloSight: {re:.3} px)\")\n\n\n\
+         if __name__ == \"__main__\":\n\
+         \x20   main()\n",
+        c = diag.concentration_c,
+        a = diag.asymmetry_a,
+        s = diag.smoothness_s,
+        g = diag.gini,
+        m20 = diag.m20,
+        n = spec.sersic.n,
+        re = spec.sersic.r_e,
+    )
+}
+
+/// Canonical ADS BibTeX references for GALFIT (Peng+02/10), `statmorph` (Rodriguez-Gomez+19),
+/// and Gini–$M_{20}$ (Lotz+04).
+pub fn galfit_statmorph_bibtex() -> String {
+    r#"@ARTICLE{Peng2010AJ....139.2097P,
+  author = {{Peng}, Chien Y. and {Ho}, Luis C. and {Impey}, Chris D. and {Rix}, Hans-Walter},
+  title = "{Detailed Decomposition of Galaxy Images. II. Beyond Axisymmetric Models}",
+  journal = {\aj},
+  year = 2010,
+  month = jun,
+  volume = {139},
+  number = {6},
+  pages = {2097-2129},
+  doi = {10.1088/0004-6256/139/6/2097}
+}
+
+@ARTICLE{Peng2002AJ....124..266P,
+  author = {{Peng}, Chien Y. and {Ho}, Luis C. and {Impey}, Chris D. and {Rix}, Hans-Walter},
+  title = "{Detailed Structural Decomposition of Galaxy Images}",
+  journal = {\aj},
+  year = 2002,
+  month = jul,
+  volume = {124},
+  number = {1},
+  pages = {266-293},
+  doi = {10.1086/340952}
+}
+
+@ARTICLE{RodriguezGomez2019MNRAS.483.4140R,
+  author = {{Rodriguez-Gomez}, Vicente and {Snyder}, Gregory F. and {Lotz}, Jennifer M. and {Nelson}, Dylan and {Pillepich}, Annalisa and {Springel}, Volker and {Genel}, Shy and {Weinberger}, Rainer and {Tacchella}, Sandro and {Pakmor}, R{\"u}diger and {Torrey}, Paul and {Marinacci}, Federico and {Vogelsberger}, Mark and {Hernquist}, Lars and {Thilker}, David A.},
+  title = "{The optical morphologies of galaxies in the IllustrisTNG simulation: a comparison to Pan-STARRS observations}",
+  journal = {\mnras},
+  year = 2019,
+  month = mar,
+  volume = {483},
+  number = {3},
+  pages = {4140-4159},
+  doi = {10.1093/mnras/sty3345}
+}
+
+@ARTICLE{Lotz2004AJ....128..163L,
+  author = {{Lotz}, Jennifer M. and {Primack}, Joel and {Madau}, Piero},
+  title = "{A New Nonparametric Approach to Galaxy Morphological Classification}",
+  journal = {\aj},
+  year = 2004,
+  month = jul,
+  volume = {128},
+  number = {1},
+  pages = {163-182},
+  doi = {10.1086/421849}
+}"#
+    .to_string()
+}
+
+/// Optional local external-engine bridge detection status (Dual-Engine pattern).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalMorphologyBridgeStatus {
+    pub engine_mode: String,
+    pub native_engine: String,
+    pub galfit_available: bool,
+    pub galfit_path: Option<String>,
+    pub statmorph_available: bool,
+    pub python_path: Option<String>,
+    pub install_hint: String,
+}
+
+fn find_executable_in_path(name: &str) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Detect whether local `galfit` or Python `statmorph` binaries are installed on `PATH`
+/// (read-only, zero user-controlled arguments, SSRF-safe).
+pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
+    let galfit_path = find_executable_in_path("galfit");
+    let python_path = find_executable_in_path("python3").or_else(|| find_executable_in_path("python"));
+
+    let statmorph_available = python_path
+        .as_deref()
+        .map(|py| {
+            std::process::Command::new(py)
+                .args(["-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('statmorph') else 1)"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    let galfit_available = galfit_path.is_some();
+    let engine_mode = if galfit_available || statmorph_available {
+        "dual_engine".to_string()
+    } else {
+        "native_rust".to_string()
+    };
+
+    ExternalMorphologyBridgeStatus {
+        engine_mode,
+        native_engine: "HaloSight Rust 2D Sersic LM + CAS/Gini-M20".to_string(),
+        galfit_available,
+        galfit_path,
+        statmorph_available,
+        python_path,
+        install_hint: "pip install statmorph photutils astropy  |  galfit: https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html".to_string(),
+    }
+}
+
+fn validate_sersic_guess(c: &SersicComponent) -> Result<(), String> {
+    if !(c.x0.is_finite()
+        && c.y0.is_finite()
+        && c.m_tot.is_finite()
+        && c.r_e.is_finite()
+        && c.n.is_finite()
+        && c.q.is_finite()
+        && c.pa_deg.is_finite())
+    {
+        return Err("initial_sersic contains non-finite (NaN/Inf) values.".to_string());
+    }
+    if c.r_e <= 0.0 || c.n <= 0.0 || c.q <= 0.0 || c.q > 1.0 {
+        return Err("initial_sersic requires r_e > 0, n > 0, and 0 < q <= 1.".to_string());
+    }
+    Ok(())
+}
+
+fn validate_exp_disk_guess(c: &ExpDiskComponent) -> Result<(), String> {
+    if !(c.x0.is_finite()
+        && c.y0.is_finite()
+        && c.m_tot.is_finite()
+        && c.r_s.is_finite()
+        && c.q.is_finite()
+        && c.pa_deg.is_finite())
+    {
+        return Err("initial_exp_disk contains non-finite (NaN/Inf) values.".to_string());
+    }
+    if c.r_s <= 0.0 || c.q <= 0.0 || c.q > 1.0 {
+        return Err("initial_exp_disk requires r_s > 0 and 0 < q <= 1.".to_string());
+    }
+    Ok(())
+}
+
+/// Top-level entry point for `POST /api/toolkits/galfit/run`.
+pub fn run_galfit_toolkit(req: &GalfitToolkitRequest) -> Result<GalfitToolkitResponse, String> {
+    let mag_zeropoint = req.mag_zeropoint.unwrap_or(DEFAULT_MAG_ZEROPOINT);
+    if !mag_zeropoint.is_finite() || !(-50.0..=50.0).contains(&mag_zeropoint) {
+        return Err("mag_zeropoint must be finite and within [-50, 50].".to_string());
+    }
+    let psf_raw = req.psf_fwhm_px.unwrap_or(2.2);
+    if !psf_raw.is_finite() {
+        return Err("psf_fwhm_px must be finite.".to_string());
+    }
+    let psf_fwhm_px = psf_raw.clamp(0.0, 15.0);
+
+    let plate_raw = req.plate_scale_arcsec.unwrap_or(0.06);
+    if !plate_raw.is_finite() {
+        return Err("plate_scale_arcsec must be finite.".to_string());
+    }
+    let plate_scale_arcsec = plate_raw.clamp(1e-4, 10.0);
+
+    if let Some(snr_raw) = req.snr {
+        if !snr_raw.is_finite() || snr_raw < 0.0 {
+            return Err("snr must be finite and >= 0.".to_string());
+        }
+    }
+    if let Some(ref s) = req.initial_sersic {
+        validate_sersic_guess(s)?;
+    }
+    if let Some(ref d) = req.initial_exp_disk {
+        validate_exp_disk_guess(d)?;
+    }
+
+    let max_iter = req.max_iter.unwrap_or(35).clamp(1, 100);
+    let preset = GalfitPreset::from_str_loose(req.preset.as_deref());
+
+    let (data_image, width, height, preset_id, object_name, auto_two_comp) =
+        if let Some(ref img) = req.image {
+            let w = req.width.unwrap_or(0);
+            let h = req.height.unwrap_or(0);
+            if !(MIN_CUTOUT_DIM..=MAX_CUTOUT_DIM).contains(&w)
+                || !(MIN_CUTOUT_DIM..=MAX_CUTOUT_DIM).contains(&h)
+            {
+                return Err(format!(
+                    "Cutout dimensions ({w}x{h}) must be within {MIN_CUTOUT_DIM}..={MAX_CUTOUT_DIM}."
+                ));
+            }
+            if img.len() != w * h {
+                return Err(format!(
+                    "Image length ({}) does not match width * height ({}).",
+                    img.len(),
+                    w * h
+                ));
+            }
+            if img.iter().any(|v| !v.is_finite()) {
+                return Err("Image contains non-finite (NaN/Inf) pixel values.".to_string());
+            }
+            let name = req
+                .object_name
+                .clone()
+                .unwrap_or_else(|| "custom_cutout".to_string());
+            (img.clone(), w, h, "custom".to_string(), name, false)
+        } else {
+            let w = req
+                .width
+                .unwrap_or(64)
+                .clamp(MIN_CUTOUT_DIM, MAX_CUTOUT_DIM);
+            let h = req
+                .height
+                .unwrap_or(64)
+                .clamp(MIN_CUTOUT_DIM, MAX_CUTOUT_DIM);
+            let snr = req.snr.unwrap_or(80.0).clamp(0.0, 1e5);
+            let seed = req.seed.unwrap_or(42);
+            let (img, _truth) =
+                synthesize_preset_cutout(preset, w, h, psf_fwhm_px, mag_zeropoint, snr, seed);
+            let name = req
+                .object_name
+                .clone()
+                .unwrap_or_else(|| preset.id().to_string());
+            (
+                img,
+                w,
+                h,
+                preset.id().to_string(),
+                name,
+                preset == GalfitPreset::BulgeDiskSpiral,
+            )
+        };
+
+    let include_exp_disk = req.include_exp_disk.unwrap_or(auto_two_comp);
+    let (est_sersic, est_sky) = estimate_initial_sersic(&data_image, width, height, mag_zeropoint);
+    let init_sersic = req.initial_sersic.unwrap_or(est_sersic);
+    let init_disk = if include_exp_disk {
+        Some(req.initial_exp_disk.unwrap_or(ExpDiskComponent {
+            x0: init_sersic.x0,
+            y0: init_sersic.y0,
+            m_tot: init_sersic.m_tot + 0.5,
+            r_s: (init_sersic.r_e * 1.35).max(2.0),
+            q: (init_sersic.q * 0.85).clamp(0.25, 0.95),
+            pa_deg: init_sersic.pa_deg,
+        }))
+    } else {
+        None
+    };
+
+    let initial_spec = GalfitModelSpec {
+        sersic: init_sersic,
+        exp_disk: init_disk,
+        sky_level: est_sky,
+        mag_zeropoint,
+        psf_fwhm_px,
+    };
+
+    let (fitted_model, uncertainties, fit_stats, model_image) =
+        fit_galfit_2d_lm(&data_image, width, height, &initial_spec, max_iter);
+
+    let residual_image: Vec<f64> = data_image
+        .iter()
+        .zip(&model_image)
+        .map(|(&d, &m)| d - m)
+        .collect();
+
+    let statmorph = compute_statmorph_diagnostics(
+        &data_image,
+        width,
+        height,
+        Some(fitted_model.sky_level),
+    );
+
+    let radial_profile = compute_radial_profile(
+        &data_image,
+        &model_image,
+        width,
+        height,
+        fitted_model.sersic.x0,
+        fitted_model.sersic.y0,
+        fitted_model.sky_level,
+        24,
+    );
+
+    let galfit_feedme = generate_galfit_feedme(
+        &object_name,
+        &fitted_model,
+        width,
+        height,
+        plate_scale_arcsec,
+    );
+    let run_statmorph_py = generate_run_statmorph_py(&object_name, &fitted_model, &statmorph);
+    let bibtex = galfit_statmorph_bibtex();
+
+    Ok(GalfitToolkitResponse {
+        preset_id,
+        object_name,
+        width,
+        height,
+        plate_scale_arcsec,
+        mag_zeropoint,
+        psf_fwhm_px,
+        fitted_model,
+        uncertainties,
+        fit_stats,
+        statmorph,
+        radial_profile,
+        data_image,
+        model_image,
+        residual_image,
+        galfit_feedme,
+        run_statmorph_py,
+        bibtex,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_exact_sersic_n1_exponential_disk() {
+        let w = 64;
+        let h = 64;
+        let truth = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 31.5,
+                y0: 31.5,
+                m_tot: 15.0,
+                r_e: 9.0,
+                n: 1.0,
+                q: 0.65,
+                pa_deg: 30.0,
+            },
+            exp_disk: None,
+            sky_level: 1.5,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let img = render_galfit_model(&truth, w, h);
+
+        // Start from perturbed initial guess
+        let init = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 30.8,
+                y0: 32.1,
+                m_tot: 15.4,
+                r_e: 7.5,
+                n: 1.8,
+                q: 0.78,
+                pa_deg: 18.0,
+            },
+            exp_disk: None,
+            sky_level: 1.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let (fit, _err, stats, _model) = fit_galfit_2d_lm(&img, w, h, &init, 45);
+        assert!(stats.converged);
+        assert!(
+            (fit.sersic.n - 1.0).abs() < 0.03,
+            "expected n=1.0, got {:.4}",
+            fit.sersic.n
+        );
+        assert!(
+            (fit.sersic.r_e - 9.0).abs() < 0.15,
+            "expected R_e=9.0, got {:.4}",
+            fit.sersic.r_e
+        );
+        assert!(
+            (fit.sersic.q - 0.65).abs() < 0.02,
+            "expected q=0.65, got {:.4}",
+            fit.sersic.q
+        );
+        assert!(
+            (fit.sersic.pa_deg - 30.0).abs() < 1.0,
+            "expected PA=30, got {:.3}",
+            fit.sersic.pa_deg
+        );
+        assert!(
+            (fit.sersic.m_tot - 15.0).abs() < 0.03,
+            "expected m_tot=15.0, got {:.4}",
+            fit.sersic.m_tot
+        );
+    }
+
+    #[test]
+    fn recovers_exact_sersic_n4_de_vaucouleurs() {
+        let w = 64;
+        let h = 64;
+        let truth = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 31.5,
+                y0: 31.5,
+                m_tot: 14.8,
+                r_e: 8.0,
+                n: 4.0,
+                q: 0.80,
+                pa_deg: -25.0,
+            },
+            exp_disk: None,
+            sky_level: 1.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.2,
+        };
+        let img = render_galfit_model(&truth, w, h);
+
+        let init = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 32.0,
+                y0: 31.0,
+                m_tot: 15.2,
+                r_e: 6.5,
+                n: 2.5,
+                q: 0.72,
+                pa_deg: -10.0,
+            },
+            exp_disk: None,
+            sky_level: 0.5,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.2,
+        };
+        let (fit, _err, stats, _model) = fit_galfit_2d_lm(&img, w, h, &init, 50);
+        assert!(stats.converged);
+        assert!(
+            (fit.sersic.n - 4.0).abs() < 0.12,
+            "expected n=4.0, got {:.4}",
+            fit.sersic.n
+        );
+        assert!(
+            (fit.sersic.r_e - 8.0).abs() < 0.35,
+            "expected R_e=8.0, got {:.4}",
+            fit.sersic.r_e
+        );
+        assert!(
+            (fit.sersic.q - 0.80).abs() < 0.02,
+            "expected q=0.80, got {:.4}",
+            fit.sersic.q
+        );
+    }
+
+    #[test]
+    fn symmetric_galaxy_has_zero_asymmetry() {
+        let w = 64;
+        let h = 64;
+        let sym = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 31.5,
+                y0: 31.5,
+                m_tot: 15.0,
+                r_e: 8.5,
+                n: 1.5,
+                q: 0.70,
+                pa_deg: 40.0,
+            },
+            exp_disk: None,
+            sky_level: 2.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let img = render_galfit_model(&sym, w, h);
+        let diag = compute_statmorph_diagnostics(&img, w, h, Some(2.0));
+        assert!(
+            diag.asymmetry_a.abs() < 1e-6,
+            "expected A == 0 for symmetric galaxy, got {:.8}",
+            diag.asymmetry_a
+        );
+        assert!((diag.centroid_x - 31.5).abs() < 1e-4);
+        assert!((diag.centroid_y - 31.5).abs() < 1e-4);
+        assert!(diag.gini > 0.25 && diag.gini < 0.95);
+        assert!(diag.m20 < -0.8 && diag.m20 > -3.5);
+    }
+
+    #[test]
+    fn concentration_increases_with_sersic_index_and_merger_is_asymmetric() {
+        let (img_n1, _) =
+            synthesize_preset_cutout(GalfitPreset::ExpDiskN1, 64, 64, 2.0, 25.0, 0.0, 1);
+        let (img_n4, _) =
+            synthesize_preset_cutout(GalfitPreset::DeVaucouleursN4, 64, 64, 2.0, 25.0, 0.0, 1);
+        let (img_merger, _) =
+            synthesize_preset_cutout(GalfitPreset::MergerAsymmetric, 64, 64, 2.0, 25.0, 0.0, 1);
+
+        let d1 = compute_statmorph_diagnostics(&img_n1, 64, 64, Some(1.2));
+        let d4 = compute_statmorph_diagnostics(&img_n4, 64, 64, Some(1.0));
+        let dm = compute_statmorph_diagnostics(&img_merger, 64, 64, Some(1.0));
+
+        assert!(
+            d4.concentration_c > d1.concentration_c + 0.5,
+            "expected C(n=4)={:.2} > C(n=1)={:.2}",
+            d4.concentration_c,
+            d1.concentration_c
+        );
+        assert!(
+            dm.asymmetry_a > 0.20,
+            "expected merger asymmetry > 0.20, got {:.4}",
+            dm.asymmetry_a
+        );
+    }
+
+    #[test]
+    fn exports_valid_galfit_feedme_statmorph_py_and_bibtex() {
+        let req = GalfitToolkitRequest {
+            preset: Some("bulge_disk_spiral".to_string()),
+            image: None,
+            width: Some(48),
+            height: Some(48),
+            psf_fwhm_px: Some(2.0),
+            mag_zeropoint: Some(25.0),
+            plate_scale_arcsec: Some(0.06),
+            snr: Some(100.0),
+            seed: Some(7),
+            include_exp_disk: Some(true),
+            initial_sersic: None,
+            initial_exp_disk: None,
+            max_iter: Some(25),
+            object_name: Some("NGC_1300".to_string()),
+        };
+        let resp = run_galfit_toolkit(&req).expect("toolkit run succeeds");
+        assert_eq!(resp.width, 48);
+        assert_eq!(resp.height, 48);
+        assert_eq!(resp.data_image.len(), 48 * 48);
+        assert_eq!(resp.model_image.len(), 48 * 48);
+        assert_eq!(resp.residual_image.len(), 48 * 48);
+        assert!(resp.galfit_feedme.contains("0) sersic"));
+        assert!(resp.galfit_feedme.contains("0) expdisk"));
+        assert!(resp.galfit_feedme.contains("0) sky"));
+        assert!(resp.galfit_feedme.contains("NGC_1300_cutout.fits"));
+        assert!(resp.run_statmorph_py.contains("statmorph.source_morphology"));
+        assert!(resp.bibtex.contains("Peng2010AJ....139.2097P"));
+        assert!(resp.bibtex.contains("RodriguezGomez2019MNRAS.483.4140R"));
+    }
+
+    #[test]
+    fn rejects_non_finite_parameters_and_detects_bridge_status() {
+        let bad_req = GalfitToolkitRequest {
+            preset: Some("exp_disk_n1".to_string()),
+            image: None,
+            width: Some(32),
+            height: Some(32),
+            psf_fwhm_px: Some(f64::NAN),
+            mag_zeropoint: Some(25.0),
+            plate_scale_arcsec: Some(0.06),
+            snr: Some(80.0),
+            seed: Some(1),
+            include_exp_disk: Some(false),
+            initial_sersic: None,
+            initial_exp_disk: None,
+            max_iter: Some(10),
+            object_name: None,
+        };
+        assert!(run_galfit_toolkit(&bad_req).is_err());
+
+        let mut bad_zp = bad_req.clone();
+        bad_zp.psf_fwhm_px = Some(2.0);
+        bad_zp.mag_zeropoint = Some(f64::INFINITY);
+        assert!(run_galfit_toolkit(&bad_zp).is_err());
+
+        let bridge = detect_external_galfit_bridge();
+        assert!(bridge.engine_mode == "dual_engine" || bridge.engine_mode == "native_rust");
+        assert!(!bridge.native_engine.is_empty());
+        assert!(bridge.install_hint.contains("statmorph"));
+    }
+}

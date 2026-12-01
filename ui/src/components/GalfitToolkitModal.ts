@@ -1,0 +1,1122 @@
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { iconSvg } from './IconSprite';
+
+export interface GalfitToolkitModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+export interface GalfitSersicComponent {
+  x0: number;
+  y0: number;
+  m_tot: number;
+  r_e: number;
+  n: number;
+  q: number;
+  pa_deg: number;
+}
+
+export interface GalfitExpDiskComponent {
+  x0: number;
+  y0: number;
+  m_tot: number;
+  r_s: number;
+  q: number;
+  pa_deg: number;
+}
+
+export interface GalfitModelSpec {
+  sersic: GalfitSersicComponent;
+  exp_disk: GalfitExpDiskComponent | null;
+  sky_level: number;
+  mag_zeropoint: number;
+  psf_fwhm_px: number;
+}
+
+export interface GalfitUncertainties {
+  x0: number;
+  y0: number;
+  m_tot: number;
+  r_e: number;
+  n: number;
+  q: number;
+  pa_deg: number;
+  sky_level: number;
+}
+
+export interface GalfitFitStats {
+  converged: boolean;
+  iterations: number;
+  chi2: number;
+  dof: number;
+  reduced_chi2: number;
+  rms_residual: number;
+  peak_residual_frac: number;
+  bulge_to_total: number;
+}
+
+export interface StatmorphDiagnostics {
+  centroid_x: number;
+  centroid_y: number;
+  r_petrosian_px: number;
+  r_half_px: number;
+  r20_px: number;
+  r80_px: number;
+  concentration_c: number;
+  asymmetry_a: number;
+  smoothness_s: number;
+  gini: number;
+  m20: number;
+  s_g_m20: number;
+  is_merger: boolean;
+  morph_class: string;
+  ellipticity_mom: number;
+  pa_mom_deg: number;
+}
+
+export interface GalfitRadialPoint {
+  r_px: number;
+  data_flux: number;
+  model_flux: number;
+  residual_flux: number;
+}
+
+export interface GalfitToolkitResponse {
+  preset_id: string;
+  object_name: string;
+  width: number;
+  height: number;
+  plate_scale_arcsec: number;
+  mag_zeropoint: number;
+  psf_fwhm_px: number;
+  fitted_model: GalfitModelSpec;
+  uncertainties: GalfitUncertainties;
+  fit_stats: GalfitFitStats;
+  statmorph: StatmorphDiagnostics;
+  radial_profile: GalfitRadialPoint[];
+  data_image: number[];
+  model_image: number[];
+  residual_image: number[];
+  galfit_feedme: string;
+  run_statmorph_py: string;
+  bibtex: string;
+}
+
+export interface ExternalMorphologyBridgeStatus {
+  engine_mode: 'dual_engine' | 'native_rust';
+  native_engine: string;
+  galfit_available: boolean;
+  galfit_path: string | null;
+  statmorph_available: boolean;
+  python_path: string | null;
+  install_hint: string;
+}
+
+type ExportTab = 'feedme' | 'statmorph' | 'bibtex';
+type StretchMode = 'asinh' | 'log' | 'linear';
+
+export const GALFIT_PRESETS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'exp_disk_n1', label: 'Exponential Disk (n = 1)' },
+  { id: 'devaucouleurs_n4', label: 'de Vaucouleurs Elliptical (n = 4)' },
+  { id: 'bulge_disk_spiral', label: 'Bulge + Disk Spiral' },
+  { id: 'merger_asymmetric', label: 'Asymmetric Merger' },
+  { id: 'jwst_compact_spheroid', label: 'JWST Compact Spheroid' },
+];
+const PRESETS = GALFIT_PRESETS;
+
+let stylesInjected = false;
+function ensureGalfitStyles(): void {
+  if (stylesInjected || typeof document === 'undefined') return;
+  stylesInjected = true;
+  if (document.getElementById('cgs-galfit-toolkit-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-galfit-toolkit-styles';
+  style.textContent = `
+    .gf-backdrop {
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      z-index: 1090;
+    }
+    .gf-backdrop.gf-fullwindow {
+      padding: 0;
+      background: var(--bg-canvas, #0b0e14);
+    }
+    .gf-card {
+      width: min(1320px, calc(100vw - 28px));
+      height: min(820px, calc(100vh - 28px));
+      max-height: calc(100vh - 28px);
+      background: rgba(13, 17, 24, 0.98);
+      border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.16));
+      border-radius: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color: var(--text-primary, #e6edf3);
+    }
+    .gf-backdrop.gf-fullwindow .gf-card {
+      width: 100vw;
+      height: 100vh;
+      max-height: 100vh;
+      border-radius: 0;
+      border: none;
+      box-shadow: none;
+    }
+    [data-theme='light'] .gf-card {
+      background: #faf9f5;
+      border-color: rgba(17, 19, 24, 0.18);
+      color: #141821;
+      box-shadow: 0 20px 56px rgba(17, 19, 24, 0.22);
+    }
+    .gf-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.1));
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    [data-theme='light'] .gf-header {
+      border-bottom-color: rgba(17, 19, 24, 0.12);
+    }
+    .gf-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .gf-icon-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(56, 189, 248, 0.16);
+      color: #38bdf8;
+      flex-shrink: 0;
+    }
+    [data-theme='light'] .gf-icon-badge {
+      background: rgba(2, 132, 199, 0.12);
+      color: #0369a1;
+    }
+    .gf-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .gf-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .gf-select, .gf-input-num {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: inherit;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    [data-theme='light'] .gf-select,
+    [data-theme='light'] .gf-input-num {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.22);
+      color: #141821;
+    }
+    .gf-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--text-secondary, #9fb0c3);
+    }
+    [data-theme='light'] .gf-field {
+      color: #465063;
+    }
+    .gf-btn {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: inherit;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .gf-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+    [data-theme='light'] .gf-btn {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.22);
+      color: #141821;
+    }
+    [data-theme='light'] .gf-btn:hover {
+      background: #eef1f5;
+    }
+    .gf-btn-primary {
+      background: #0284c7;
+      border-color: #0284c7;
+      color: #ffffff;
+    }
+    .gf-btn-primary:hover {
+      background: #0369a1;
+    }
+    [data-theme='light'] .gf-btn-primary {
+      background: #0369a1;
+      border-color: #0369a1;
+      color: #ffffff;
+    }
+    .gf-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+      gap: 12px;
+      padding: 12px 14px;
+      overflow: auto;
+    }
+    @media (max-width: 960px) {
+      .gf-body {
+        grid-template-columns: 1fr;
+      }
+    }
+    .gf-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .gf-panel {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    [data-theme='light'] .gf-panel {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.12);
+    }
+    .gf-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .gf-panel-title {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary, #9fb0c3);
+    }
+    [data-theme='light'] .gf-panel-title {
+      color: #465063;
+    }
+    .gf-canvas-triptych {
+      width: 100%;
+      height: 250px;
+      display: block;
+      border-radius: 6px;
+      background: #080b10;
+    }
+    .gf-canvas-gm20 {
+      width: 100%;
+      height: 215px;
+      display: block;
+      border-radius: 6px;
+      background: #080b10;
+    }
+    [data-theme='light'] .gf-canvas-gm20 {
+      background: #f5f7fa;
+    }
+    .gf-metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .gf-metric {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 7px;
+      padding: 6px 8px;
+    }
+    [data-theme='light'] .gf-metric {
+      background: #f4f6f9;
+      border-color: rgba(17, 19, 24, 0.1);
+    }
+    .gf-metric-k {
+      font-size: 11px;
+      color: var(--text-secondary, #9fb0c3);
+    }
+    [data-theme='light'] .gf-metric-k {
+      color: #465063;
+    }
+    .gf-metric-v {
+      font-size: 13px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+    .gf-tabs {
+      display: flex;
+      gap: 6px;
+    }
+    .gf-tab {
+      background: transparent;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: inherit;
+      border-radius: 6px;
+      padding: 3px 9px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .gf-tab.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: #38bdf8;
+      color: #e0f2fe;
+    }
+    [data-theme='light'] .gf-tab {
+      border-color: rgba(17, 19, 24, 0.18);
+      color: #2c3442;
+    }
+    [data-theme='light'] .gf-tab.active {
+      background: rgba(2, 132, 199, 0.14);
+      border-color: #0284c7;
+      color: #0c4a6e;
+    }
+    .gf-code {
+      margin: 0;
+      padding: 9px 10px;
+      background: #0a0e14;
+      color: #d7e3f0;
+      border-radius: 7px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      overflow: auto;
+      max-height: 230px;
+      white-space: pre;
+    }
+    [data-theme='light'] .gf-code {
+      background: #f1f5f9;
+      color: #0f172a;
+    }
+    .gf-btn:focus-visible,
+    .gf-tab:focus-visible,
+    .gf-select:focus-visible,
+    .gf-input-num:focus-visible {
+      outline: 2px solid #38bdf8;
+      outline-offset: 2px;
+    }
+    [data-theme='light'] .gf-btn:focus-visible,
+    [data-theme='light'] .gf-tab:focus-visible,
+    [data-theme='light'] .gf-select:focus-visible,
+    [data-theme='light'] .gf-input-num:focus-visible {
+      outline-color: #0284c7;
+    }
+    .gf-engine-pill {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.12);
+      color: #bae6fd;
+      white-space: nowrap;
+    }
+    [data-theme='light'] .gf-engine-pill {
+      border-color: rgba(2, 132, 199, 0.35);
+      background: rgba(2, 132, 199, 0.1);
+      color: #0369a1;
+    }
+    .gf-status {
+      font-size: 11px;
+      color: var(--text-secondary, #9fb0c3);
+    }
+    [data-theme='light'] .gf-status {
+      color: #465063;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+function viridisColor(t: number): [number, number, number] {
+  const x = Math.max(0, Math.min(1, t));
+  const r = Math.round(255 * Math.min(1, Math.max(0, 0.267 + x * (0.004 + x * (1.89 - 1.17 * x)))));
+  const g = Math.round(255 * Math.min(1, Math.max(0, 0.004 + x * (1.41 - 0.50 * x))));
+  const b = Math.round(255 * Math.min(1, Math.max(0, 0.329 + x * (1.44 - x * (2.67 - 1.04 * x)))));
+  return [r, g, b];
+}
+
+function divergingColor(t: number): [number, number, number] {
+  // t in [-1, 1]: blue (-1) -> neutral (0) -> red (+1)
+  const x = Math.max(-1, Math.min(1, t));
+  if (x < 0) {
+    const u = -x;
+    return [
+      Math.round(235 * (1 - u) + 37 * u),
+      Math.round(238 * (1 - u) + 99 * u),
+      Math.round(244 * (1 - u) + 235 * u),
+    ];
+  }
+  const u = x;
+  return [
+    Math.round(235 * (1 - u) + 220 * u),
+    Math.round(238 * (1 - u) + 38 * u),
+    Math.round(244 * (1 - u) + 38 * u),
+  ];
+}
+
+export function stretchValue(v: number, vmin: number, vmax: number, mode: StretchMode): number {
+  if (!Number.isFinite(v) || !Number.isFinite(vmin) || !Number.isFinite(vmax)) return 0;
+  const span = Math.max(vmax - vmin, 1e-9);
+  const norm = Math.max(0, Math.min(1, (v - vmin) / span));
+  if (mode === 'linear') return norm;
+  if (mode === 'log') return Math.log10(1 + 999 * norm) / 3;
+  return Math.asinh(25 * norm) / Math.asinh(25);
+}
+
+function fmtFinite(v: number, digits: number): string {
+  return Number.isFinite(v) ? v.toFixed(digits) : '--';
+}
+
+export class GalfitToolkitModal {
+  public readonly el: HTMLElement;
+  private readonly opts: GalfitToolkitModalOptions;
+  private isOpenFlag = false;
+  private fullWindowMode = false;
+  private loading = false;
+
+  private presetId = 'exp_disk_n1';
+  private includeExpDisk = false;
+  private psfFwhmPx = 2.2;
+  private snr = 80;
+  private stretch: StretchMode = 'asinh';
+  private exportTab: ExportTab = 'feedme';
+  private lastResult: GalfitToolkitResponse | null = null;
+  private bridgeChecked = false;
+  private readonly handleKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
+      ev.preventDefault();
+      this.close();
+    }
+  };
+
+  constructor(opts: GalfitToolkitModalOptions = {}) {
+    this.opts = opts;
+    ensureGalfitStyles();
+    this.el = this.buildDom();
+    this.bindEvents();
+  }
+
+  public isOpen(): boolean {
+    return this.isOpenFlag;
+  }
+
+  public setFullWindowMode(enabled: boolean): void {
+    this.fullWindowMode = enabled;
+    this.el.classList.toggle('gf-fullwindow', enabled);
+  }
+
+  public open(presetOverride?: string, fullWindow = false): void {
+    ensureGalfitStyles();
+    if (fullWindow) {
+      this.fullWindowMode = true;
+    }
+    if (presetOverride && PRESETS.some((p) => p.id === presetOverride)) {
+      this.presetId = presetOverride;
+      this.includeExpDisk = presetOverride === 'bulge_disk_spiral';
+      const presetSel = this.el.querySelector<HTMLSelectElement>('[data-gf-preset]');
+      if (presetSel) presetSel.value = this.presetId;
+      const twoCompChk = this.el.querySelector<HTMLInputElement>('[data-gf-twocomp]');
+      if (twoCompChk) twoCompChk.checked = this.includeExpDisk;
+    }
+    this.el.classList.toggle('gf-fullwindow', this.fullWindowMode);
+    this.el.classList.add('open');
+    this.el.style.display = 'flex';
+    this.isOpenFlag = true;
+    window.addEventListener('keydown', this.handleKeyDown);
+    if (!this.bridgeChecked) {
+      this.bridgeChecked = true;
+      void this.probeExternalBridge();
+    }
+    if (!this.lastResult || presetOverride) {
+      void this.runFit();
+    } else {
+      this.renderAll();
+    }
+  }
+
+  public close(opts?: { silent?: boolean }): void {
+    if (!this.isOpenFlag) return;
+    this.isOpenFlag = false;
+    window.removeEventListener('keydown', this.handleKeyDown);
+    this.el.classList.remove('open');
+    this.el.style.display = 'none';
+    if (!opts?.silent) {
+      this.opts.onClose?.();
+    }
+  }
+
+  private buildDom(): HTMLElement {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop gf-backdrop';
+    backdrop.style.display = 'none';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-label', 'GALFIT / statmorph 2D Morphology Studio');
+
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop && !this.fullWindowMode) {
+        this.close();
+      }
+    });
+
+    const presetOptionsHtml = PRESETS.map(
+      (p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`,
+    ).join('');
+
+    backdrop.innerHTML = `
+      <div class="gf-card">
+        <div class="gf-header">
+          <div class="gf-title-wrap">
+            <span class="gf-icon-badge" aria-hidden="true">${iconSvg('scatter', 15)}</span>
+            <h2 class="gf-title">GALFIT / statmorph 2D Morphology Studio</h2>
+            <span class="gf-engine-pill" data-gf-engine>Native Rust</span>
+            <span class="gf-status" data-gf-status role="status" aria-live="polite">Ready</span>
+          </div>
+          <div class="gf-controls">
+            <label class="gf-field">
+              <span>Preset</span>
+              <select class="gf-select" data-gf-preset>${presetOptionsHtml}</select>
+            </label>
+            <label class="gf-field">
+              <input type="checkbox" data-gf-twocomp />
+              <span>Bulge + Disk</span>
+            </label>
+            <label class="gf-field">
+              <span>PSF (px)</span>
+              <input type="number" class="gf-input-num" data-gf-psf min="0" max="10" step="0.2" value="2.2" style="width:56px" />
+            </label>
+            <label class="gf-field">
+              <span>S/N</span>
+              <input type="number" class="gf-input-num" data-gf-snr min="0" max="500" step="10" value="80" style="width:60px" />
+            </label>
+            <select class="gf-select" data-gf-stretch aria-label="Image stretch">
+              <option value="asinh">asinh</option>
+              <option value="log">log</option>
+              <option value="linear">linear</option>
+            </select>
+            <button type="button" class="gf-btn gf-btn-primary" data-gf-run>Fit 2D</button>
+            <button type="button" class="gf-btn" data-gf-popout title="Open full-window pop-out">Pop-out</button>
+            <button type="button" class="gf-btn" data-gf-close aria-label="Close">Close</button>
+          </div>
+        </div>
+        <div class="gf-body">
+          <div class="gf-col">
+            <div class="gf-panel">
+              <div class="gf-panel-head">
+                <span class="gf-panel-title">Data / Model / Residual (2D Cutout)</span>
+                <span class="gf-status" data-gf-fit-badge></span>
+              </div>
+              <canvas class="gf-canvas-triptych" data-gf-triptych></canvas>
+            </div>
+            <div class="gf-panel">
+              <div class="gf-panel-head">
+                <span class="gf-panel-title">Fitted Parametric &amp; statmorph Metrics</span>
+              </div>
+              <div class="gf-metrics-grid" data-gf-metrics></div>
+            </div>
+          </div>
+          <div class="gf-col">
+            <div class="gf-panel">
+              <div class="gf-panel-head">
+                <span class="gf-panel-title">Gini vs M<sub>20</sub> (Lotz+04/08)</span>
+                <span class="gf-status" data-gf-morph-class></span>
+              </div>
+              <canvas class="gf-canvas-gm20" data-gf-gm20></canvas>
+            </div>
+            <div class="gf-panel" style="flex:1 1 auto;">
+              <div class="gf-panel-head">
+                <div class="gf-tabs" role="tablist" aria-label="Export deck format">
+                  <button type="button" class="gf-tab active" role="tab" aria-selected="true" data-gf-tab="feedme">galfit.feedme</button>
+                  <button type="button" class="gf-tab" role="tab" aria-selected="false" data-gf-tab="statmorph">run_statmorph.py</button>
+                  <button type="button" class="gf-tab" role="tab" aria-selected="false" data-gf-tab="bibtex">BibTeX</button>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="gf-btn" data-gf-copy>Copy</button>
+                  <button type="button" class="gf-btn" data-gf-download>Download</button>
+                </div>
+              </div>
+              <pre class="gf-code" data-gf-code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    return backdrop;
+  }
+
+  private bindEvents(): void {
+    const root = this.el;
+
+    const presetSel = root.querySelector<HTMLSelectElement>('[data-gf-preset]');
+    const twoCompChk = root.querySelector<HTMLInputElement>('[data-gf-twocomp]');
+    const psfInp = root.querySelector<HTMLInputElement>('[data-gf-psf]');
+    const snrInp = root.querySelector<HTMLInputElement>('[data-gf-snr]');
+    const stretchSel = root.querySelector<HTMLSelectElement>('[data-gf-stretch]');
+
+    if (presetSel) {
+      presetSel.value = this.presetId;
+      presetSel.addEventListener('change', () => {
+        this.presetId = presetSel.value;
+        this.includeExpDisk = this.presetId === 'bulge_disk_spiral';
+        if (twoCompChk) twoCompChk.checked = this.includeExpDisk;
+        void this.runFit();
+      });
+    }
+    if (twoCompChk) {
+      twoCompChk.checked = this.includeExpDisk;
+      twoCompChk.addEventListener('change', () => {
+        this.includeExpDisk = twoCompChk.checked;
+        void this.runFit();
+      });
+    }
+    if (psfInp) {
+      psfInp.addEventListener('change', () => {
+        this.psfFwhmPx = Math.max(0, Math.min(10, Number(psfInp.value) || 0));
+      });
+    }
+    if (snrInp) {
+      snrInp.addEventListener('change', () => {
+        this.snr = Math.max(0, Math.min(500, Number(snrInp.value) || 0));
+      });
+    }
+    if (stretchSel) {
+      stretchSel.addEventListener('change', () => {
+        this.stretch = stretchSel.value as StretchMode;
+        this.renderTriptych();
+      });
+    }
+
+    root.querySelector<HTMLButtonElement>('[data-gf-run]')?.addEventListener('click', () => {
+      void this.runFit();
+    });
+
+    root.querySelector<HTMLButtonElement>('[data-gf-popout]')?.addEventListener('click', () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('toolkit', 'galfit');
+      url.searchParams.set('preset', this.presetId);
+      window.open(url.toString(), '_blank', 'noopener');
+    });
+
+    root.querySelector<HTMLButtonElement>('[data-gf-close]')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-gf-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.gfTab as ExportTab;
+        if (!tab) return;
+        this.exportTab = tab;
+        root.querySelectorAll<HTMLButtonElement>('[data-gf-tab]').forEach((b) => {
+          const active = b.dataset.gfTab === tab;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        this.renderExportCode();
+      });
+    });
+
+    root.querySelector<HTMLButtonElement>('[data-gf-copy]')?.addEventListener('click', () => {
+      const text = this.currentExportText();
+      if (!text) return;
+      void navigator.clipboard?.writeText(text);
+      this.opts.onNotify?.('Copied to clipboard', this.currentExportFilename());
+    });
+
+    root.querySelector<HTMLButtonElement>('[data-gf-download]')?.addEventListener('click', () => {
+      const text = this.currentExportText();
+      if (!text) return;
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = this.currentExportFilename();
+      a.click();
+      URL.revokeObjectURL(href);
+    });
+  }
+
+  private currentExportText(): string {
+    if (!this.lastResult) return '';
+    if (this.exportTab === 'feedme') return this.lastResult.galfit_feedme;
+    if (this.exportTab === 'statmorph') return this.lastResult.run_statmorph_py;
+    return this.lastResult.bibtex;
+  }
+
+  private currentExportFilename(): string {
+    if (this.exportTab === 'feedme') return 'galfit.feedme';
+    if (this.exportTab === 'statmorph') return 'run_statmorph.py';
+    return 'galfit_statmorph.bib';
+  }
+
+  private setStatus(msg: string): void {
+    const el = this.el.querySelector<HTMLElement>('[data-gf-status]');
+    if (el) el.textContent = msg;
+  }
+
+  private async probeExternalBridge(): Promise<void> {
+    const pill = this.el.querySelector<HTMLElement>('[data-gf-engine]');
+    if (!pill) return;
+    try {
+      const res = await fetch('/api/toolkits/galfit/status');
+      if (!res.ok) return;
+      const status = (await res.json()) as ExternalMorphologyBridgeStatus;
+      if (status.engine_mode === 'dual_engine') {
+        const parts: string[] = [];
+        if (status.galfit_available) parts.push('GALFIT');
+        if (status.statmorph_available) parts.push('statmorph');
+        pill.textContent = `Dual-Engine (${parts.join(' + ')})`;
+        pill.title = status.install_hint;
+      } else {
+        pill.textContent = 'Native Rust';
+        pill.title = status.install_hint;
+      }
+    } catch {
+      // Offline / static preview: keep Native Rust default
+    }
+  }
+
+  private async runFit(): Promise<void> {
+    if (this.loading) return;
+    this.loading = true;
+    this.setStatus('Fitting 2D model...');
+
+    try {
+      const res = await fetch('/api/toolkits/galfit/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preset: this.presetId,
+          width: 64,
+          height: 64,
+          psf_fwhm_px: this.psfFwhmPx,
+          snr: this.snr,
+          include_exp_disk: this.includeExpDisk,
+          max_iter: 40,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.text();
+        throw new Error(err || `HTTP ${res.status}`);
+      }
+      this.lastResult = (await res.json()) as GalfitToolkitResponse;
+      this.setStatus(
+        this.lastResult.fit_stats.converged
+          ? `Converged (${this.lastResult.fit_stats.iterations} iter)`
+          : `Max iter (${this.lastResult.fit_stats.iterations})`,
+      );
+      this.renderAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus(`Fit error: ${msg}`);
+      this.opts.onNotify?.('GALFIT fit failed', msg);
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  private renderAll(): void {
+    this.renderMetrics();
+    this.renderTriptych();
+    this.renderGiniM20();
+    this.renderExportCode();
+  }
+
+  private renderMetrics(): void {
+    const r = this.lastResult;
+    const grid = this.el.querySelector<HTMLElement>('[data-gf-metrics]');
+    const badge = this.el.querySelector<HTMLElement>('[data-gf-fit-badge]');
+    const mClass = this.el.querySelector<HTMLElement>('[data-gf-morph-class]');
+    if (!r || !grid) return;
+
+    const s = r.fitted_model.sersic;
+    const u = r.uncertainties;
+    const st = r.statmorph;
+    const fs = r.fit_stats;
+
+    if (badge) {
+      badge.innerHTML = `χ²<sub>ν</sub> = ${fmtFinite(fs.reduced_chi2, 2)} | B/T = ${fmtFinite(fs.bulge_to_total, 2)}`;
+    }
+    if (mClass) {
+      mClass.textContent = st.morph_class;
+    }
+
+    const items: Array<{ k: string; v: string }> = [
+      { k: 'Sérsic n', v: `${fmtFinite(s.n, 2)} ± ${fmtFinite(u.n, 2)}` },
+      { k: 'R<sub>e</sub> (px)', v: `${fmtFinite(s.r_e, 2)} ± ${fmtFinite(u.r_e, 2)}` },
+      { k: 'Axis Ratio q', v: `${fmtFinite(s.q, 2)} ± ${fmtFinite(u.q, 2)}` },
+      { k: 'PA (°)', v: `${fmtFinite(s.pa_deg, 1)} ± ${fmtFinite(u.pa_deg, 1)}` },
+      { k: 'm<sub>tot</sub> (AB)', v: `${fmtFinite(s.m_tot, 2)} ± ${fmtFinite(u.m_tot, 2)}` },
+      { k: 'Concentration C', v: fmtFinite(st.concentration_c, 2) },
+      { k: 'Asymmetry A', v: fmtFinite(st.asymmetry_a, 3) },
+      { k: 'Smoothness S', v: fmtFinite(st.smoothness_s, 3) },
+      { k: 'Gini G', v: fmtFinite(st.gini, 3) },
+      { k: 'M<sub>20</sub>', v: fmtFinite(st.m20, 3) },
+      { k: 'S(G, M<sub>20</sub>)', v: fmtFinite(st.s_g_m20, 3) },
+      { k: 'r<sub>P</sub> (px)', v: fmtFinite(st.r_petrosian_px, 1) },
+    ];
+
+    grid.innerHTML = items
+      .map(
+        (it) =>
+          `<div class="gf-metric"><div class="gf-metric-k">${it.k}</div><div class="gf-metric-v">${escapeHtml(it.v)}</div></div>`,
+      )
+      .join('');
+  }
+
+  private renderTriptych(): void {
+    const r = this.lastResult;
+    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-gf-triptych]');
+    if (!r || !canvas) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(480, canvas.clientWidth || 720);
+    const cssH = Math.max(220, canvas.clientHeight || 250);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#080b10';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const pad = 12;
+    const topLabelH = 22;
+    const panelSize = Math.floor(Math.min((cssW - pad * 4) / 3, cssH - topLabelH - pad));
+    const startX = Math.floor((cssW - (panelSize * 3 + pad * 2)) * 0.5);
+    const startY = topLabelH;
+
+    const sky = r.fitted_model.sky_level;
+    let vmax = 1e-6;
+    for (let i = 0; i < r.data_image.length; i++) {
+      const v = r.data_image[i] - sky;
+      if (v > vmax) vmax = v;
+    }
+    let resMax = 1e-6;
+    for (let i = 0; i < r.residual_image.length; i++) {
+      const a = Math.abs(r.residual_image[i]);
+      if (a > resMax) resMax = a;
+    }
+
+    const panels: Array<{ title: string; pixels: number[]; diverging: boolean }> = [
+      { title: 'Data Cutout', pixels: r.data_image, diverging: false },
+      { title: 'GALFIT Model', pixels: r.model_image, diverging: false },
+      { title: 'Residual (Data - Model)', pixels: r.residual_image, diverging: true },
+    ];
+
+    const off = document.createElement('canvas');
+    off.width = r.width;
+    off.height = r.height;
+    const offCtx = off.getContext('2d');
+    if (!offCtx) return;
+
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+
+    panels.forEach((panel, idx) => {
+      const px = startX + idx * (panelSize + pad);
+      ctx.fillStyle = '#d7e3f0';
+      ctx.fillText(panel.title, px + panelSize * 0.5, 15);
+
+      const imgData = offCtx.createImageData(r.width, r.height);
+      const buf = imgData.data;
+      for (let y = 0; y < r.height; y++) {
+        // Flip y so North (+y) is up
+        const srcRow = (r.height - 1 - y) * r.width;
+        const dstRow = y * r.width;
+        for (let x = 0; x < r.width; x++) {
+          const val = panel.pixels[srcRow + x];
+          let rgb: [number, number, number];
+          if (panel.diverging) {
+            rgb = divergingColor(val / resMax);
+          } else {
+            const t = stretchValue(val - sky, 0, vmax, this.stretch);
+            rgb = viridisColor(t);
+          }
+          const o = (dstRow + x) * 4;
+          buf[o] = rgb[0];
+          buf[o + 1] = rgb[1];
+          buf[o + 2] = rgb[2];
+          buf[o + 3] = 255;
+        }
+      }
+      offCtx.putImageData(imgData, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(off, px, startY, panelSize, panelSize);
+
+      // Subtle border
+      ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px + 0.5, startY + 0.5, panelSize - 1, panelSize - 1);
+
+      // Centroid crosshair on Data and Model panels
+      if (!panel.diverging) {
+        const cx = px + (r.fitted_model.sersic.x0 / Math.max(1, r.width - 1)) * panelSize;
+        const cy = startY + (1 - r.fitted_model.sersic.y0 / Math.max(1, r.height - 1)) * panelSize;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx - 5, cy);
+        ctx.lineTo(cx + 5, cy);
+        ctx.moveTo(cx, cy - 5);
+        ctx.lineTo(cx, cy + 5);
+        ctx.stroke();
+      }
+    });
+  }
+
+  private renderGiniM20(): void {
+    const r = this.lastResult;
+    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-gf-gm20]');
+    if (!r || !canvas) return;
+
+    const isLight = store.get().theme === 'light';
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(300, canvas.clientWidth || 420);
+    const cssH = Math.max(190, canvas.clientHeight || 215);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = isLight ? '#f5f7fa' : '#080b10';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const ml = 46;
+    const mr = 14;
+    const mt = 14;
+    const mb = 32;
+    const pw = cssW - ml - mr;
+    const ph = cssH - mt - mb;
+
+    // X: M20 from -0.6 (left) to -3.0 (right, standard Lotz+08 convention)
+    const m20Left = -0.6;
+    const m20Right = -3.0;
+    const gMin = 0.3;
+    const gMax = 0.82;
+
+    const toX = (m20: number): number => ml + ((m20 - m20Left) / (m20Right - m20Left)) * pw;
+    const toY = (g: number): number => mt + ((gMax - g) / (gMax - gMin)) * ph;
+
+    // Grid
+    ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.1)' : 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1;
+    for (const mTick of [-1.0, -1.5, -2.0, -2.5]) {
+      const x = toX(mTick);
+      ctx.beginPath();
+      ctx.moveTo(x, mt);
+      ctx.lineTo(x, mt + ph);
+      ctx.stroke();
+    }
+    for (const gTick of [0.4, 0.5, 0.6, 0.7]) {
+      const y = toY(gTick);
+      ctx.beginPath();
+      ctx.moveTo(ml, y);
+      ctx.lineTo(ml + pw, y);
+      ctx.stroke();
+    }
+
+    // Lotz+08 merger boundary: G = -0.14 * M20 + 0.33
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(toX(m20Left), toY(-0.14 * m20Left + 0.33));
+    ctx.lineTo(toX(m20Right), toY(-0.14 * m20Right + 0.33));
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // E/S0 vs Disk boundary: G = 0.14 * M20 + 0.80 (Lotz+08)
+    ctx.strokeStyle = isLight ? '#0369a1' : '#38bdf8';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(toX(-1.67), toY(0.14 * -1.67 + 0.80));
+    ctx.lineTo(toX(m20Right), toY(0.14 * m20Right + 0.80));
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Region labels (no raw LaTeX)
+    ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+    ctx.fillStyle = '#f97316';
+    ctx.textAlign = 'left';
+    ctx.fillText('Mergers', ml + 8, mt + 14);
+    ctx.fillStyle = isLight ? '#0369a1' : '#38bdf8';
+    ctx.textAlign = 'right';
+    ctx.fillText('E / S0', ml + pw - 8, mt + 28);
+    ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+    ctx.fillText('Disk / Spiral', ml + pw - 8, mt + ph - 10);
+
+    // Axes border
+    ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.35)' : 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(ml, mt, pw, ph);
+
+    // Axis ticks & labels
+    ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
+    ctx.font = '10px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    for (const mTick of [-1.0, -1.5, -2.0, -2.5]) {
+      ctx.fillText(mTick.toFixed(1), toX(mTick), mt + ph + 13);
+    }
+    ctx.fillText('M₂₀', ml + pw * 0.5, cssH - 4);
+
+    ctx.textAlign = 'right';
+    for (const gTick of [0.4, 0.5, 0.6, 0.7]) {
+      ctx.fillText(gTick.toFixed(1), ml - 6, toY(gTick) + 3);
+    }
+    ctx.save();
+    ctx.translate(12, mt + ph * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('Gini (G)', 0, 0);
+    ctx.restore();
+
+    // Active galaxy point
+    const gx = Math.max(ml + 4, Math.min(ml + pw - 4, toX(r.statmorph.m20)));
+    const gy = Math.max(mt + 4, Math.min(mt + ph - 4, toY(r.statmorph.gini)));
+    ctx.fillStyle = r.statmorph.is_merger ? '#ef4444' : '#22c55e';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  private renderExportCode(): void {
+    const el = this.el.querySelector<HTMLElement>('[data-gf-code]');
+    if (!el) return;
+    el.textContent = this.currentExportText();
+  }
+}

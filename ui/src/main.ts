@@ -933,6 +933,7 @@ function bootstrap(): void {
   let performRedo = (): void => {};
   let openIfuViewer = (_initialPath?: string): void => {};
   let openMorphEnv = (): void => {};
+  let openGalfitToolkit = (_presetId?: string, _fullWindow?: boolean): void => {};
   let openMultiMessenger = (): void => {};
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
@@ -2286,6 +2287,11 @@ function bootstrap(): void {
       case 'outflows':
         openOutflowsLab();
         return true;
+      case 'galfit':
+      case 'galfit-toolkit':
+      case 'statmorph':
+        openGalfitToolkit(presetId ?? undefined, false);
+        return true;
       case 'adaptive-lod':
       case 'svo':
         openAdaptiveLod();
@@ -2708,6 +2714,18 @@ function bootstrap(): void {
     () => import('./components/MorphEnvModal'),
     (m) =>
       new m.MorphEnvModal({
+        onNotify: (msg, sub) => {
+          showToast(msg, sub);
+        },
+      }),
+    lazyModalBase,
+  );
+
+  const galfitToolkitModal = createLazyModal(
+    'galfitToolkit',
+    () => import('./components/GalfitToolkitModal'),
+    (m) =>
+      new m.GalfitToolkitModal({
         onNotify: (msg, sub) => {
           showToast(msg, sub);
         },
@@ -3375,6 +3393,10 @@ function bootstrap(): void {
 
   openMorphEnv = () => {
     void morphEnvModal.open();
+  };
+
+  openGalfitToolkit = (presetId?: string, fullWindow = false) => {
+    void galfitToolkitModal.open(presetId, fullWindow);
   };
 
   openMultiMessenger = () => {
@@ -4434,6 +4456,7 @@ function bootstrap(): void {
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
+    onOpenGalfitToolkit: () => openGalfitToolkit(),
     onOpenMhdTopology: () => openMhdTopology(),
     onOpenDustPolarization: () => openDustPolarization(),
     onOpenProtoDisk: () => openProtoDisk(),
@@ -5688,9 +5711,14 @@ function bootstrap(): void {
     if (dlPalette) {
       applyPaletteFromParam(dlPalette);
     }
+    const dlToolkit = (deepParams.get('toolkit') ?? '').trim().toLowerCase();
     const dlLab = (deepParams.get('lab') ?? '').trim();
     const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !deepLinkedWorkflow) {
+    if (dlToolkit === 'galfit' || dlToolkit === 'galfit-toolkit' || dlToolkit === 'statmorph') {
+      requestAnimationFrame(() => {
+        openGalfitToolkit(dlPreset ?? undefined, true);
+      });
+    } else if (dlLab && !deepLinkedWorkflow) {
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });

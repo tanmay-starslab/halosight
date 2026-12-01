@@ -51,6 +51,7 @@ pub mod frame;
 pub mod frb_tomography;
 pub mod galactic_dynamics;
 pub mod galaxy_props;
+pub mod galfit_toolkit;
 pub mod grb_afterglow;
 pub mod gw_smbh;
 pub mod habitability_ebm;
@@ -313,6 +314,18 @@ pub use galaxy_props::{
     synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
     GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
     G_KPC_KMS2_PER_MSUN,
+};
+pub use galfit_toolkit::{
+    add_exp_disk_component, add_sersic_component, build_gaussian_psf_1d, compute_radial_profile,
+    compute_statmorph_diagnostics, convolve_gaussian_psf, detect_external_galfit_bridge,
+    estimate_border_sky, estimate_initial_sersic, fit_galfit_2d_lm, flux_to_mag,
+    galfit_statmorph_bibtex, generate_galfit_feedme, generate_run_statmorph_py,
+    ln_gamma as galfit_ln_gamma, mag_to_flux, render_galfit_model, run_galfit_toolkit,
+    sersic_bn_exact, sersic_ie_from_flux, synthesize_preset_cutout, ExpDiskComponent,
+    ExternalMorphologyBridgeStatus, GalfitFitStats, GalfitModelSpec, GalfitPreset,
+    GalfitToolkitRequest, GalfitToolkitResponse, RadialProfilePoint as GalfitRadialProfilePoint,
+    SersicComponent, SersicUncertainties, StatmorphDiagnostics, DEFAULT_MAG_ZEROPOINT,
+    EXP_DISK_RE_OVER_RS, MAX_CUTOUT_DIM, MIN_CUTOUT_DIM,
 };
 pub use grb_afterglow::{
     analyze_grb_afterglow, beaming_factor_fb, blandford_mckee_gamma, blastwave_gamma_at_time,

@@ -1027,6 +1027,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
         )
+        // Wave 32 Scientific Toolkits: GALFIT / statmorph 2D Morphology Studio
+        .route("/api/toolkits/galfit/run", post(galfit_toolkit_run_handler))
+        .route(
+            "/api/toolkits/galfit/status",
+            get(galfit_toolkit_status_handler),
+        )
         // Hugging Face Disk-Cached Proxy, Hosted Sightlines, Portals & WebSockets
         .route("/api/hf-cache", get(routes_hosted::hf_cache_query_handler))
         .route("/api/hf/{*path}", get(routes_hosted::hf_proxy_handler))
@@ -1165,6 +1171,42 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+/// `POST /api/toolkits/galfit/run` — Run the GALFIT / `statmorph` 2D Morphology Studio
+/// (2D multi-component elliptical Sérsic + exponential disk LM fit + PSF convolution +
+/// exact CAS / Gini–$M_{20}$ diagnostics + `galfit.feedme` / `run_statmorph.py` / BibTeX).
+pub async fn galfit_toolkit_run_handler(
+    axum::Json(req): axum::Json<cgs_core::GalfitToolkitRequest>,
+) -> impl axum::response::IntoResponse {
+    let result = tokio::task::spawn_blocking(move || cgs_core::run_galfit_toolkit(&req)).await;
+    match result {
+        Ok(Ok(resp)) => (axum::http::StatusCode::OK, axum::Json(serde_json::json!(resp))),
+        Ok(Err(msg)) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": msg })),
+        ),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("GALFIT task failed: {join_err}") })),
+        ),
+    }
+}
+
+/// `GET /api/toolkits/galfit/status` — Detect local external GALFIT / `statmorph`
+/// availability for the Dual-Engine bridge (read-only, zero user-controlled arguments).
+pub async fn galfit_toolkit_status_handler() -> impl axum::response::IntoResponse {
+    let result = tokio::task::spawn_blocking(cgs_core::detect_external_galfit_bridge).await;
+    match result {
+        Ok(status) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!(status)),
+        ),
+        Err(join_err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("GALFIT status probe failed: {join_err}") })),
+        ),
+    }
 }
 
 #[cfg(test)]
