@@ -785,8 +785,19 @@ export class CambClassToolkitModal {
     this.root.querySelector('#camb-copy-btn')?.addEventListener('click', () => {
       const content = this.currentExportText();
       if (!content) return;
-      void navigator.clipboard?.writeText(content);
-      this.opts.onNotify?.('Copied to clipboard', this.currentExportFilename());
+      const filename = this.currentExportFilename();
+      const write = navigator.clipboard?.writeText(content);
+      if (write) {
+        void write
+          .then(() => {
+            this.opts.onNotify?.('Copied to clipboard', filename);
+          })
+          .catch(() => {
+            this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the export pane');
+          });
+      } else {
+        this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the export pane');
+      }
     });
 
     this.root.querySelector('#camb-download-btn')?.addEventListener('click', () => {

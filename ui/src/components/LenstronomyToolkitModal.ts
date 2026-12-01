@@ -699,8 +699,19 @@ export class LenstronomyToolkitModal {
 
     this.el.querySelector('[data-action="copy-py"]')?.addEventListener('click', () => {
       if (!this.data) return;
-      void navigator.clipboard?.writeText(this.data.run_lenstronomy_py);
-      this.opts.onNotify?.('Copied run_lenstronomy.py', this.data.preset_label);
+      const label = this.data.preset_label;
+      const write = navigator.clipboard?.writeText(this.data.run_lenstronomy_py);
+      if (write) {
+        void write
+          .then(() => {
+            this.opts.onNotify?.('Copied run_lenstronomy.py', label);
+          })
+          .catch(() => {
+            this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the Python script pane');
+          });
+      } else {
+        this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the Python script pane');
+      }
     });
 
     this.el.querySelector('[data-action="download-py"]')?.addEventListener('click', () => {
@@ -711,8 +722,18 @@ export class LenstronomyToolkitModal {
 
     this.el.querySelector('[data-action="copy-bib"]')?.addEventListener('click', () => {
       if (!this.data) return;
-      void navigator.clipboard?.writeText(this.data.bibtex);
-      this.opts.onNotify?.('Copied lenstronomy BibTeX', 'Birrer & Amara (2018)');
+      const write = navigator.clipboard?.writeText(this.data.bibtex);
+      if (write) {
+        void write
+          .then(() => {
+            this.opts.onNotify?.('Copied lenstronomy BibTeX', 'Birrer & Amara (2018)');
+          })
+          .catch(() => {
+            this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the BibTeX pane');
+          });
+      } else {
+        this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the BibTeX pane');
+      }
     });
   }
 

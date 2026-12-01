@@ -756,8 +756,18 @@ export class EnzoGrackleToolkitModal {
         downloadTextFile('run_grackle.py', this.data.run_grackle_py);
         this.opts.onNotify?.('Exported run_grackle.py', this.data.run_name);
       } else if (action === 'copy-bibtex' && this.data) {
-        void navigator.clipboard?.writeText(this.data.bibtex);
-        this.opts.onNotify?.('Copied BibTeX', 'Bryan+14, Smith+17, Turk+11');
+        const write = navigator.clipboard?.writeText(this.data.bibtex);
+        if (write) {
+          void write
+            .then(() => {
+              this.opts.onNotify?.('Copied BibTeX', 'Bryan+14, Smith+17, Turk+11');
+            })
+            .catch(() => {
+              this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the BibTeX pane');
+            });
+        } else {
+          this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the BibTeX pane');
+        }
       }
     });
 

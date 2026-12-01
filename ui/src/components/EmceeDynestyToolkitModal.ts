@@ -563,8 +563,18 @@ export class EmceeDynestyToolkitModal {
 
     this.dialog.querySelector('[data-action="copy-script"]')?.addEventListener('click', () => {
       if (!this.lastResponse) return;
-      void navigator.clipboard?.writeText(this.lastResponse.python_script);
-      this.opts.onNotify?.('Copied run_emcee_dynesty.py', 'Ready for local Python emcee/dynesty');
+      const write = navigator.clipboard?.writeText(this.lastResponse.python_script);
+      if (write) {
+        void write
+          .then(() => {
+            this.opts.onNotify?.('Copied run_emcee_dynesty.py', 'Ready for local Python emcee/dynesty');
+          })
+          .catch(() => {
+            this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the script pane');
+          });
+      } else {
+        this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the script pane');
+      }
     });
 
     this.dialog.querySelector('[data-action="download-script"]')?.addEventListener('click', () => {
@@ -580,8 +590,18 @@ export class EmceeDynestyToolkitModal {
 
     this.dialog.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
       if (!this.lastResponse) return;
-      void navigator.clipboard?.writeText(this.lastResponse.bibtex);
-      this.opts.onNotify?.('Copied BibTeX citations', 'Foreman-Mackey+13 & Speagle 2020');
+      const write = navigator.clipboard?.writeText(this.lastResponse.bibtex);
+      if (write) {
+        void write
+          .then(() => {
+            this.opts.onNotify?.('Copied BibTeX citations', 'Foreman-Mackey+13 & Speagle 2020');
+          })
+          .catch(() => {
+            this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the BibTeX pane');
+          });
+      } else {
+        this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the BibTeX pane');
+      }
     });
 
     this.keydownHandler = (e: KeyboardEvent) => {
