@@ -1058,6 +1058,11 @@ pub fn generate_preset_gri_cutout(
     }
 }
 
+/// V-band dust optical depth per unit dust surface density `[pc^2 / Msun]` for MW `R_V = 3.1` dust:
+/// `kappa_{V,ext} ~ 2.8e4 cm^2/g`, `1 Msun/pc^2 = 2.0885e-4 g/cm^2` => `tau_V = 5.85 * Sigma_dust`
+/// (`A_V = (2.5 / ln 10) * tau_V ~ 6.35 * Sigma_dust`).
+const TAU_V_PER_SIGMA_DUST_MSUN_PC2: f64 = 5.85;
+
 /// Render a 2D `(g, r, i)` optical cutout directly from a `GasSnapshot`'s `PartType4` stars
 /// (with gas-derived dust attenuation screen), falling back cleanly when stars are absent.
 fn project_snapshot_gri_cutout(
@@ -1130,8 +1135,10 @@ fn project_snapshot_gri_cutout(
             0.0
         };
         if dust_m > 0.0 {
-            // Calibrated A_V ~ 0.05 * Sigma_dust [Msun / pc^2]
-            tau_v_map[(iy as usize) * size + (ix as usize)] += 0.045 * (dust_m / px_area_pc2);
+            // MW R_V = 3.1 dust: kappa_{V,ext} ~ 2.8e4 cm^2/g, 1 Msun/pc^2 = 2.0885e-4 g/cm^2
+            // => tau_V = 5.85 * Sigma_dust [Msun / pc^2] (A_V ~ 6.35 * Sigma_dust)
+            tau_v_map[(iy as usize) * size + (ix as usize)] +=
+                TAU_V_PER_SIGMA_DUST_MSUN_PC2 * (dust_m / px_area_pc2);
         }
     }
 
@@ -1657,5 +1664,156 @@ mod tests {
         assert!(!is_williams09_quiescent(1.05, 0.72)); // Blue SF disk
         assert!(!is_williams09_quiescent(1.90, 1.75)); // Dusty SF beyond V-J = 1.6
         assert!(!is_williams09_quiescent(1.50, 1.25)); // Below diagonal 0.88*1.25 + 0.69 = 1.79
+    }
+
+    #[test]
+    fn dust_optical_depth_coefficient_matches_mw_rv31_physics() {
+        // MW R_V = 3.1 dust (Draine 2003 / Weingartner & Draine 2001):
+        // kappa_{V,ext} ~ 2.8e4 cm^2/g, 1 Msun/pc^2 = 2.0885e-4 g/cm^2
+        let kappa_v_ext_cm2_g = 2.8e4_f64;
+        let msun_per_pc2_cgs = 2.0885e-4_f64;
+        let expected_tau_v_per_sigma = kappa_v_ext_cm2_g * msun_per_pc2_cgs; // 5.8478
+        assert!(
+            (TAU_V_PER_SIGMA_DUST_MSUN_PC2 - expected_tau_v_per_sigma).abs() < 0.01,
+            "Expected tau_V/Sigma_dust ~ {:.4}, got {}",
+            expected_tau_v_per_sigma,
+            TAU_V_PER_SIGMA_DUST_MSUN_PC2
+        );
+        let av_per_sigma = (2.5 / std::f64::consts::LN_10) * TAU_V_PER_SIGMA_DUST_MSUN_PC2;
+        assert!(
+            (av_per_sigma - 6.35).abs() < 0.02,
+            "Expected A_V/Sigma_dust ~ 6.35 mag/(Msun/pc^2), got {:.4}",
+            av_per_sigma
+        );
+    }
+
+    #[test]
+    fn project_snapshot_gri_cutout_dust_optical_depth_realistic_sigma_dust() {
+        use crate::snapshot::{SimFormat, SnapshotMeta, StarParticles};
+
+        let size = 32usize;
+        let rvir_kpc = 100.0; // fov_kpc = (100 * 0.24).clamp(24, 64) = 24.0 kpc
+        let fov_kpc = 24.0;
+        let half_fov = 0.5 * fov_kpc;
+        let px_scale_kpc = fov_kpc / (size as f64);
+        let px_area_pc2 = (px_scale_kpc * 1000.0).powi(2);
+
+        // Realistic MW-like disk dust surface density: Sigma_dust = 0.10 Msun/pc^2
+        // (corresponding to Sigma_gas ~ 16.7 Msun/pc^2 at Z = Zsun, D/G = 0.006).
+        let sigma_dust_msun_pc2 = 0.10_f64;
+        let cell_dust_msun = (sigma_dust_msun_pc2 * px_area_pc2) as f32;
+        let cell_gas_msun = ((sigma_dust_msun_pc2 / 0.006) * px_area_pc2) as f32;
+
+        // Place one gas cell at the center of every pixel in the FOV so every star sees
+        // the exact uniform dust surface density Sigma_dust.
+        let n_cells = size * size;
+        let mut x_kpc = Vec::with_capacity(n_cells);
+        let mut y_kpc = Vec::with_capacity(n_cells);
+        for iy in 0..size {
+            let py = -half_fov + (iy as f64 + 0.5) * px_scale_kpc;
+            for ix in 0..size {
+                let px = -half_fov + (ix as f64 + 0.5) * px_scale_kpc;
+                x_kpc.push(px as f32);
+                y_kpc.push(py as f32);
+            }
+        }
+
+        // Place 64 stars behind the midplane (z = -1 kpc => plos < 0 => depth_frac = 0.72),
+        // well inside the FOV so Gaussian PSF kernels are not clipped at the image border.
+        let n_stars = 64usize;
+        let stars = StarParticles {
+            x_kpc: vec![0.0; n_stars],
+            y_kpc: vec![0.0; n_stars],
+            z_kpc: vec![-1.0; n_stars],
+            hsml_kpc: vec![px_scale_kpc as f32; n_stars],
+            lum_g: vec![1.0; n_stars],
+            lum_r: vec![1.0; n_stars],
+            lum_i: vec![1.0; n_stars],
+            ..StarParticles::default()
+        };
+
+        let make_snap = |with_explicit_dust: bool| GasSnapshot {
+            meta: SnapshotMeta {
+                name: "test_dust_screen".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: 200.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: x_kpc.clone(),
+            y_kpc: y_kpc.clone(),
+            z_kpc: vec![0.0; n_cells],
+            vx_kms: vec![0.0; n_cells],
+            vy_kms: vec![0.0; n_cells],
+            vz_kms: vec![0.0; n_cells],
+            nh_cm3: vec![1.0; n_cells],
+            temp_k: vec![1.0e4; n_cells],
+            metallicity_zsun: vec![1.0; n_cells],
+            hsml_kpc: vec![px_scale_kpc as f32; n_cells],
+            mass_msun: vec![cell_gas_msun; n_cells],
+            x_hi: vec![0.5; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: if with_explicit_dust {
+                vec![cell_dust_msun; n_cells]
+            } else {
+                Vec::new()
+            },
+            stars: Some(stars.clone()),
+            black_holes: None,
+        };
+
+        let expected_tau_v_tot = 5.85 * sigma_dust_msun_pc2; // 0.585
+        let expected_tau_v_eff = 0.72 * expected_tau_v_tot; // 0.4212
+        let expected_av_mag = (2.5 / std::f64::consts::LN_10) * expected_tau_v_eff; // ~0.4573 mag
+
+        for with_explicit_dust in [true, false] {
+            let snap = make_snap(with_explicit_dust);
+            let (g_img, r_img, i_img, fov, phot, _src) =
+                project_snapshot_gri_cutout(&snap, OpticalView::FaceOn, size);
+            assert!((fov - fov_kpc).abs() < 1e-9);
+            assert!(
+                (phot.av_dust_mag - expected_av_mag).abs() < 1e-3,
+                "with_explicit_dust={}: expected A_V ~ {:.4} mag (tau_V_eff={:.4}), got {:.4} mag",
+                with_explicit_dust,
+                expected_av_mag,
+                expected_tau_v_eff,
+                phot.av_dust_mag
+            );
+
+            // Verify integrated g, r, i band attenuation matches exp(-k_band * tau_V_eff)
+            let sum_g: f64 = g_img.iter().map(|&v| v as f64).sum();
+            let sum_r: f64 = r_img.iter().map(|&v| v as f64).sum();
+            let sum_i: f64 = i_img.iter().map(|&v| v as f64).sum();
+            let unatt = n_stars as f64;
+            assert!(
+                (sum_g / unatt - (-1.21 * expected_tau_v_eff).exp()).abs() < 1e-4,
+                "g-band transmission mismatch: got {}, expected {}",
+                sum_g / unatt,
+                (-1.21 * expected_tau_v_eff).exp()
+            );
+            assert!(
+                (sum_r / unatt - (-0.87 * expected_tau_v_eff).exp()).abs() < 1e-4,
+                "r-band transmission mismatch: got {}, expected {}",
+                sum_r / unatt,
+                (-0.87 * expected_tau_v_eff).exp()
+            );
+            assert!(
+                (sum_i / unatt - (-0.67 * expected_tau_v_eff).exp()).abs() < 1e-4,
+                "i-band transmission mismatch: got {}, expected {}",
+                sum_i / unatt,
+                (-0.67 * expected_tau_v_eff).exp()
+            );
+        }
     }
 }
