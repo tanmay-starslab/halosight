@@ -466,6 +466,7 @@ export class LssBaoModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: LssBaoModalOptions = {}) {
@@ -494,8 +495,9 @@ export class LssBaoModal {
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -504,7 +506,7 @@ export class LssBaoModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -514,7 +516,7 @@ export class LssBaoModal {
 
   destroy(): void {
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.unsubStore?.();
     this.unsubStore = null;
@@ -524,7 +526,11 @@ export class LssBaoModal {
     this.destroy();
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending =
+      this.fetchTimer !== null ||
+      this.abortCtrl !== null ||
+      this.benchAbortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -534,6 +540,9 @@ export class LssBaoModal {
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
     this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private attachResizeObserver(): void {

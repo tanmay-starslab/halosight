@@ -5,9 +5,11 @@ import { describe, it } from 'node:test';
 
 import { ChemEvoModal } from '../ChemEvoModal';
 import { CosmicRaysModal } from '../CosmicRaysModal';
+import { LssBaoModal } from '../LssBaoModal';
 import { ProtoDiskModal } from '../ProtoDiskModal';
 import { StarforgeGmcModal } from '../StarforgeGmcModal';
 import { StellarEvoModal } from '../StellarEvoModal';
+import { StellarWindModal } from '../StellarWindModal';
 
 const UI_SRC = resolve(process.cwd(), 'src');
 
@@ -325,6 +327,75 @@ describe('Astrophysics labs UI modals hardening (XSS, AbortController, races, le
       assert.equal(storeUnsubbed, 1, 'CosmicRaysModal.destroy() must unsubscribe from store');
     } finally {
       (globalThis as Record<string, unknown>).window = origWindow;
+    }
+  });
+
+  it('marks cached modals dirty on close when a debounced or in-flight request is canceled and recomputes on reopen', () => {
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    const origRaf = globalThis.requestAnimationFrame;
+    const clearedTimers: number[] = [];
+    (globalThis as Record<string, unknown>).window = {
+      clearTimeout: (id: number) => clearedTimers.push(id),
+    };
+    globalThis.requestAnimationFrame = (() => 1) as typeof requestAnimationFrame;
+
+    try {
+      const cases = [
+        { name: 'StellarEvoModal', Ctor: StellarEvoModal, hasBenchmarks: true },
+        { name: 'LssBaoModal', Ctor: LssBaoModal, hasBenchmarks: true },
+        { name: 'ProtoDiskModal', Ctor: ProtoDiskModal, hasBenchmarks: true },
+        { name: 'StellarWindModal', Ctor: StellarWindModal, hasBenchmarks: false },
+      ];
+
+      for (const { name, Ctor, hasBenchmarks } of cases) {
+        const modal = Object.create(Ctor.prototype) as Record<string, unknown>;
+        let refreshCalls = 0;
+        let redrawCalls = 0;
+        const ctrl = new AbortController();
+
+        modal.openFlag = true;
+        modal.needsRefresh = false;
+        modal.data = { cached: true };
+        if (hasBenchmarks) {
+          modal.benchmarks = { cached: true };
+        }
+        modal.fetchTimer = 42;
+        modal.abortCtrl = ctrl;
+        modal.benchAbortCtrl = null;
+        modal.reqSeq = 1;
+        modal.resizeObserver = null;
+        modal.opts = {};
+        modal.el = {
+          classList: { add: () => {}, remove: () => {} },
+          setAttribute: () => {},
+          querySelector: () => null,
+        };
+        modal.attachResizeObserver = () => {};
+        modal.detachResizeObserver = () => {};
+        modal.syncTabButtons = () => {};
+        modal.refreshAll = async () => {
+          refreshCalls += 1;
+        };
+        modal.redrawActiveTab = () => {
+          redrawCalls += 1;
+        };
+
+        (modal.close as (opts?: { silent?: boolean }) => void)({ silent: true });
+        assert.equal(ctrl.signal.aborted, true, `${name}: close() must abort pending request`);
+        assert.equal(modal.needsRefresh, true, `${name}: close() must mark modal dirty when canceling pending work`);
+
+        (modal.open as () => void)();
+        assert.equal(refreshCalls, 1, `${name}: reopen after canceled request must recompute even with cached data`);
+        assert.equal(modal.needsRefresh, false, `${name}: open() must clear needsRefresh after scheduling refresh`);
+        assert.equal(redrawCalls, 0, `${name}: open() should refresh instead of only redrawing stale data`);
+
+        // Closing when nothing is pending must NOT mark dirty
+        (modal.close as (opts?: { silent?: boolean }) => void)({ silent: true });
+        assert.equal(modal.needsRefresh, false, `${name}: idle close() must not mark modal dirty`);
+      }
+    } finally {
+      (globalThis as Record<string, unknown>).window = origWindow;
+      globalThis.requestAnimationFrame = origRaf;
     }
   });
 

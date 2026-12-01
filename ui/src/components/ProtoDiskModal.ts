@@ -412,6 +412,7 @@ export class ProtoDiskModal {
 
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
+  private needsRefresh = false;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: ProtoDiskModalOptions = {}) {
@@ -440,8 +441,9 @@ export class ProtoDiskModal {
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
-    if (!this.data || !this.benchmarks) {
-      void this.refreshAll(true);
+    if (this.needsRefresh || !this.data || !this.benchmarks) {
+      this.needsRefresh = false;
+      void this.refreshAll(!this.benchmarks);
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
@@ -450,7 +452,7 @@ export class ProtoDiskModal {
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -460,7 +462,7 @@ export class ProtoDiskModal {
 
   destroy(): void {
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.unsubStore?.();
     this.unsubStore = null;
@@ -470,7 +472,8 @@ export class ProtoDiskModal {
     this.destroy();
   }
 
-  private cancelPendingRequests(): void {
+  private cancelPendingRequests(markDirty = false): void {
+    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -478,6 +481,9 @@ export class ProtoDiskModal {
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq += 1;
+    if (hadPending && markDirty) {
+      this.needsRefresh = true;
+    }
   }
 
   private attachResizeObserver(): void {
