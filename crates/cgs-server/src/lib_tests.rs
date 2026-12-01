@@ -7165,8 +7165,92 @@ use std::io::Read;
         )
         .unwrap();
         assert!(j["available"].is_boolean());
+        assert!(
+            j["binary_path"].is_null(),
+            "GET /api/toolkits/cloudy/status must omit/redact raw host binary_path: {j}"
+        );
         assert!(!j["engine_mode"].as_str().unwrap().is_empty());
         assert!(!j["install_hint"].as_str().unwrap().is_empty());
+
+        // Unit check: redact_cloudy_bridge_status strips raw host path while preserving availability
+        let raw_status = cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
+            available: true,
+            binary_path: Some("/home/researcher/cloudy/c23.01/source/cloudy.exe".to_string()),
+            engine_mode: "Native Rust + Local CLOUDY Bridge".to_string(),
+            install_hint: "hint".to_string(),
+        };
+        let redacted = crate::redact_cloudy_bridge_status(raw_status);
+        assert!(redacted.available);
+        assert!(redacted.binary_path.is_none());
+
+        // POST /api/toolkits/cloudy/run must also redact external_bridge.binary_path
+        let run_resp = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-cloudy-run-redact",
+        ))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/cloudy/run")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_json: serde_json::Value = serde_json::from_slice(
+            &run_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            run_json["external_bridge"]["binary_path"].is_null(),
+            "POST /api/toolkits/cloudy/run must redact external_bridge.binary_path"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_kinematics_xcorr_endpoint_runs_on_blocking_pool() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-xcorr");
+        let app = build_router(state);
+
+        let vel_kms: Vec<f64> = (-20..=20).map(|i| i as f64 * 5.0).collect();
+        let flux_a: Vec<f64> = vel_kms
+            .iter()
+            .map(|&v| 1.0 - 0.6 * (-((v - 0.0) / 15.0).powi(2)).exp())
+            .collect();
+        let flux_b: Vec<f64> = vel_kms
+            .iter()
+            .map(|&v| 1.0 - 0.6 * (-((v - 20.0) / 15.0).powi(2)).exp())
+            .collect();
+
+        let payload = serde_json::json!({
+            "vel_kms": vel_kms,
+            "flux_a": flux_a,
+            "flux_b": flux_b,
+            "max_lag_kms": 80.0
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/xcorr")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(
+            (j["dv_peak_kms"].as_f64().unwrap() - 20.0).abs() <= 5.0,
+            "expected peak lag near +20 km/s, got {j}"
+        );
+        assert!(j["r_max"].as_f64().unwrap() > 0.9);
     }
     #[tokio::test]
     async fn test_axum_cigale_toolkit_run_endpoint() {

@@ -1663,17 +1663,54 @@ async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
     (axum::http::StatusCode::OK, axum::Json(status))
 }
 
+/// Strip raw host filesystem paths from CLOUDY external bridge status before serializing HTTP responses.
+fn redact_cloudy_bridge_status(
+    mut status: cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus,
+) -> cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
+    status.binary_path = None;
+    status
+}
+
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
 async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
-) -> axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitResponse> {
-    axum::Json(cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req))
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(move || {
+        let mut resp = cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req);
+        resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
+        resp
+    })
+    .await
+    {
+        Ok(resp) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("CLOUDY toolkit worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
-async fn cloudy_toolkit_status_handler(
-) -> axum::Json<cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus> {
-    axum::Json(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+async fn cloudy_toolkit_status_handler() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match tokio::task::spawn_blocking(|| {
+        redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+    })
+    .await
+    {
+        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
+        Err(e) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": format!("CLOUDY bridge probe worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
