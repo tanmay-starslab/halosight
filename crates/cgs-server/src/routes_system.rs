@@ -1607,6 +1607,9 @@ mod bounded_http_tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
         static TEST_TELEMETRY_CLIENTS: AtomicUsize = AtomicUsize::new(0);
         let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        // Pre-warm the telemetry stats cache so the initial t=0 tick does not stall
+        // behind a cold sysinfo /proc scan under parallel test load.
+        let _ = collect_telemetry_async(&state).await;
 
         let state_for_route = state.clone();
         let app = Router::new().route(
@@ -1623,9 +1626,9 @@ mod bounded_http_tests {
                                 socket,
                                 st,
                                 guard,
-                                Duration::from_millis(60),
-                                Duration::from_millis(40),
                                 Duration::from_millis(120),
+                                Duration::from_millis(40),
+                                Duration::from_millis(300),
                                 Duration::from_millis(500),
                             )
                         })

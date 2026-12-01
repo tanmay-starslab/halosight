@@ -1068,18 +1068,8 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
                 }
             };
 
-            let mut guard = match hub.state.write() {
-                Ok(g) => g,
-                Err(_) => {
-                    return Some(rpc_err(
-                        id,
-                        RPC_ERR_INTERNAL,
-                        "Live session lock poisoned",
-                        None,
-                    ));
-                }
-            };
-
+            // Validate all supplied fields before acquiring the write guard or
+            // mutating any session state so invalid requests never partially apply.
             if let Some(req_seq) = params.sequence {
                 if req_seq == u64::MAX {
                     return if is_notification {
@@ -1093,6 +1083,118 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
                         ))
                     };
                 }
+            }
+
+            let norm_proj = match params.projection.as_deref() {
+                Some(proj_raw) => match normalize_projection(proj_raw) {
+                    Some(norm) => Some(norm),
+                    None => {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(
+                                id,
+                                RPC_ERR_INVALID_PARAMS,
+                                format!("Unsupported projection '{proj_raw}'. Expected 'perspective' or 'ortho'."),
+                                None,
+                            ))
+                        };
+                    }
+                },
+                None => None,
+            };
+
+            let preset_val = match params.preset.as_deref() {
+                Some(preset) => match validate_bounded_str("preset", preset) {
+                    Ok(v) => {
+                        let p = v.to_ascii_lowercase();
+                        if p.is_empty() { None } else { Some(p) }
+                    }
+                    Err(msg) => {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None))
+                        };
+                    }
+                },
+                None => None,
+            };
+
+            let fov_val = match params.fov {
+                Some(fov) => {
+                    if !fov.is_finite() {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, "fov must be finite", None))
+                        };
+                    }
+                    Some(fov.clamp(15.0, 90.0))
+                }
+                None => None,
+            };
+
+            let az_val = match params.azimuth {
+                Some(az) => {
+                    if !az.is_finite() {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, "azimuth must be finite", None))
+                        };
+                    }
+                    Some(az.rem_euclid(360.0))
+                }
+                None => None,
+            };
+
+            let el_val = match params.elevation {
+                Some(el) => {
+                    if !el.is_finite() {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, "elevation must be finite", None))
+                        };
+                    }
+                    Some(el.clamp(-89.9, 89.9))
+                }
+                None => None,
+            };
+
+            let dist_val = match params.distance {
+                Some(dist) => {
+                    if !dist.is_finite() || dist <= 0.0 {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(
+                                id,
+                                RPC_ERR_INVALID_PARAMS,
+                                "distance must be a positive finite number",
+                                None,
+                            ))
+                        };
+                    }
+                    Some(dist.clamp(0.05, 50.0))
+                }
+                None => None,
+            };
+
+            let mut guard = match hub.state.write() {
+                Ok(g) => g,
+                Err(_) => {
+                    return Some(rpc_err(
+                        id,
+                        RPC_ERR_INTERNAL,
+                        "Live session lock poisoned",
+                        None,
+                    ));
+                }
+            };
+
+            if let Some(req_seq) = params.sequence {
                 if req_seq <= guard.sequence {
                     let cur = guard.sequence;
                     return if is_notification {
@@ -1112,64 +1214,24 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
                 }
             }
 
-            if let Some(proj_raw) = params.projection.as_deref() {
-                let Some(norm) = normalize_projection(proj_raw) else {
-                    return Some(rpc_err(
-                        id,
-                        RPC_ERR_INVALID_PARAMS,
-                        format!("Unsupported projection '{proj_raw}'. Expected 'perspective' or 'ortho'."),
-                        None,
-                    ));
-                };
+            if let Some(norm) = norm_proj {
                 guard.projection = norm.to_string();
                 guard.camera.projection = norm.to_string();
             }
-
-            if let Some(preset) = params.preset {
-                let bounded = match validate_bounded_str("preset", &preset) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        return if is_notification {
-                            None
-                        } else {
-                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None))
-                        };
-                    }
-                };
-                let p = bounded.to_ascii_lowercase();
-                if !p.is_empty() {
-                    guard.camera.preset = Some(p);
-                }
+            if let Some(p) = preset_val {
+                guard.camera.preset = Some(p);
             }
-
-            if let Some(fov) = params.fov {
-                if !fov.is_finite() {
-                    return Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, "fov must be finite", None));
-                }
-                guard.camera.fov = fov.clamp(15.0, 90.0);
+            if let Some(fov) = fov_val {
+                guard.camera.fov = fov;
             }
-            if let Some(az) = params.azimuth {
-                if !az.is_finite() {
-                    return Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, "azimuth must be finite", None));
-                }
-                guard.camera.azimuth = az.rem_euclid(360.0);
+            if let Some(az) = az_val {
+                guard.camera.azimuth = az;
             }
-            if let Some(el) = params.elevation {
-                if !el.is_finite() {
-                    return Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, "elevation must be finite", None));
-                }
-                guard.camera.elevation = el.clamp(-89.9, 89.9);
+            if let Some(el) = el_val {
+                guard.camera.elevation = el;
             }
-            if let Some(dist) = params.distance {
-                if !dist.is_finite() || dist <= 0.0 {
-                    return Some(rpc_err(
-                        id,
-                        RPC_ERR_INVALID_PARAMS,
-                        "distance must be a positive finite number",
-                        None,
-                    ));
-                }
-                guard.camera.distance = dist.clamp(0.05, 50.0);
+            if let Some(dist) = dist_val {
+                guard.camera.distance = dist;
             }
 
             guard.sequence = params
@@ -3377,7 +3439,7 @@ mod tests {
             }),
             serde_json::json!({
                 "jsonrpc": "2.0", "id": 7, "method": "set_camera",
-                "params": { "preset": big }
+                "params": { "projection": "ortho", "preset": big }
             }),
         ];
 
@@ -3402,6 +3464,8 @@ mod tests {
         assert_eq!(snap.sequence, 0);
         assert_eq!(snap.field, "OVI");
         assert_eq!(snap.halo, "cgm-488530");
+        assert_eq!(snap.projection, "perspective");
+        assert_eq!(snap.camera.projection, "perspective");
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
 
@@ -164,10 +164,13 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = resolve_confined_hf_url(state, &proxy_path)?;
     let cache_path = state.cache.safe_path(entry.scale, &rel)?;
-    fetch_and_cache_to_disk(state, &upstream_url, &cache_path, Some(Duration::from_secs(4)))
-        .await
-        .ok()?;
-    tokio::fs::read(&cache_path).await.ok()
+    let (mut file, _hdr) =
+        fetch_and_cache_to_disk(state, &upstream_url, &cache_path, Some(Duration::from_secs(4)))
+            .await
+            .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await.ok()?;
+    Some(bytes)
 }
 
 /// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
@@ -324,8 +327,8 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     let content_type = proxy_content_type(&rel);
     match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
-        Ok(cache_header) => match stream_cached_file_response(
-            &cache_path,
+        Ok((file, cache_header)) => match stream_opened_file_response(
+            file,
             content_type,
             cache_header,
             None,
@@ -420,14 +423,14 @@ async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskC
     }
 }
 
-/// Stream a cached file directly from disk with bounded chunk memory (`DISK_STREAM_CHUNK_BYTES`).
-async fn stream_cached_file_response(
-    path: &Path,
+/// Stream an already-opened cached file directly from disk with bounded chunk memory
+/// (`DISK_STREAM_CHUNK_BYTES`).
+async fn stream_opened_file_response(
+    file: tokio::fs::File,
     content_type: &'static str,
     cache_header: &'static str,
     cache_control: Option<&'static str>,
 ) -> Result<Response, std::io::Error> {
-    let file = tokio::fs::File::open(path).await?;
     let len = file.metadata().await?.len();
     let stream = ReaderStream::with_capacity(file, DISK_STREAM_CHUNK_BYTES);
     let mut headers = HeaderMap::new();
@@ -440,6 +443,18 @@ async fn stream_cached_file_response(
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
     Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
+/// Stream a cached file directly from disk with bounded chunk memory (`DISK_STREAM_CHUNK_BYTES`).
+#[cfg(test)]
+async fn stream_cached_file_response(
+    path: &Path,
+    content_type: &'static str,
+    cache_header: &'static str,
+    cache_control: Option<&'static str>,
+) -> Result<Response, std::io::Error> {
+    let file = tokio::fs::File::open(path).await?;
+    stream_opened_file_response(file, content_type, cache_header, cache_control).await
 }
 
 /// Stream an upstream HTTP response body directly to a sibling temp file, enforce `cap` bytes,
@@ -495,8 +510,9 @@ async fn stream_response_to_disk_cache(
     tmp_guard.disarm();
 
     let cache_clone = Arc::clone(cache);
+    let dest_owned = dest.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let _ = cache_clone.prune_if_due();
+        let _ = cache_clone.prune_if_due_excluding(Some(&dest_owned));
     });
 
     Ok(written as u64)
@@ -506,8 +522,28 @@ async fn stream_response_to_disk_cache(
 /// using per-path singleflight deduplication, a global download concurrency semaphore,
 /// and direct streaming to disk (zero full-file RAM buffering).
 ///
-/// Returns the cache header status (`"HIT"`, `"MISS"`, or `"STALE"`).
+/// Pins `cache_path` against concurrent TTL/LRU pruning until the file descriptor is
+/// opened, returning the open file handle alongside the cache header status
+/// (`"HIT"`, `"MISS"`, or `"STALE"`).
 async fn fetch_and_cache_to_disk(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    let _pin = state.cache.pin_path(cache_path);
+    let cache_header =
+        fetch_and_cache_to_disk_inner(state, upstream_url, cache_path, req_timeout).await?;
+    let file = tokio::fs::File::open(cache_path).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed opening cached HF asset: {e}"),
+        )
+    })?;
+    Ok((file, cache_header))
+}
+
+async fn fetch_and_cache_to_disk_inner(
     state: &AppState,
     upstream_url: &str,
     cache_path: &Path,
@@ -842,14 +878,14 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
     let content_type = proxy_content_type(path_part);
 
     match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
-        Ok(cache_header) => {
+        Ok((file, cache_header)) => {
             let cache_control = if cache_header == "STALE" {
                 Some("public, max-age=300")
             } else {
                 Some("public, max-age=86400")
             };
-            match stream_cached_file_response(
-                &cache_path,
+            match stream_opened_file_response(
+                file,
                 content_type,
                 cache_header,
                 cache_control,
@@ -1124,11 +1160,11 @@ pub(crate) async fn portals_asset_handler(
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
-            if let Ok(cache_header) =
+            if let Ok((file, cache_header)) =
                 fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await
             {
                 if let Ok(resp) =
-                    stream_cached_file_response(&cache_path, content_type, cache_header, None).await
+                    stream_opened_file_response(file, content_type, cache_header, None).await
                 {
                     return resp;
                 }
@@ -1723,9 +1759,10 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let cache_path = safe_join_relative(&hf_cache_root, path_part)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
-        let cache_header =
+        let (mut file, cache_header) =
             fetch_and_cache_to_disk(state, &full_url, &cache_path, None).await?;
-        let bytes = tokio::fs::read(&cache_path).await.map_err(|e| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed reading cached HF asset: {e}"),
@@ -1753,10 +1790,11 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             let fallback_root = state.cache.root().join("portals-fallback");
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
-            if let Ok(cache_header) =
+            if let Ok((mut file, cache_header)) =
                 fetch_and_cache_to_disk(state, &upstream_url, &cache_path, None).await
             {
-                if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+                let mut bytes = Vec::new();
+                if file.read_to_end(&mut bytes).await.is_ok() {
                     return Ok((bytes, cache_header));
                 }
             }
@@ -2565,7 +2603,11 @@ mod tests {
         let mut misses = 0usize;
         let mut hits = 0usize;
         for h in handles {
-            match h.await.unwrap().unwrap() {
+            let (mut file, hdr) = h.await.unwrap().unwrap();
+            let mut body = Vec::new();
+            file.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"SINGLEFLIGHT_CUBE_PAYLOAD");
+            match hdr {
                 "MISS" => misses += 1,
                 "HIT" => hits += 1,
                 other => panic!("unexpected cache header: {other}"),
@@ -2601,6 +2643,73 @@ mod tests {
             "releasing a permit must unblock waiting downloader"
         );
         drop(p2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hf_download_larger_than_cache_quota_remains_readable_for_leader_and_followers() {
+        use axum::{routing::get, Router};
+
+        let payload = vec![0x5A_u8; 4096];
+        let payload_for_route = payload.clone();
+        let app = Router::new().route(
+            "/oversize.bin",
+            get(move || {
+                let body = payload_for_route.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    body
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-hf-prune-protect-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache"));
+        // Force a cache quota smaller than the 4 KiB asset and zero prune interval so
+        // pruning runs immediately on every write.
+        state.cache = Arc::new(
+            DiskCache::new(root.join("cache"))
+                .with_max_bytes(64)
+                .with_prune_interval(Duration::ZERO),
+        );
+        let url = format!("http://{addr}/oversize.bin");
+        let cache_path = root.join("cache").join("hf").join("oversize.bin");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let st = state.clone();
+            let u = url.clone();
+            let p = cache_path.clone();
+            handles.push(tokio::spawn(async move {
+                fetch_and_cache_to_disk(&st, &u, &p, None).await
+            }));
+        }
+
+        for h in handles {
+            let (mut file, _hdr) = h
+                .await
+                .unwrap()
+                .expect("active download must not be pruned before readers open it");
+            let mut got = Vec::new();
+            file.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, payload);
+        }
+
+        // Once all pin guards are dropped, a subsequent prune sweep can evict the oversized entry.
+        let report = state.cache.prune_now();
+        assert_eq!(report.lru_removed, 1);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&root);
