@@ -1577,6 +1577,7 @@ pub fn synthesize_mock_sps(
     req: &MockSpsRequest,
     active_snapshot: Option<&GasSnapshot>,
 ) -> MockSpsResult {
+    let t0 = Instant::now();
     let preset_spec = req.preset.spec();
     let half_extent_kpc = preset_spec.half_extent_kpc;
 
@@ -1601,15 +1602,24 @@ pub fn synthesize_mock_sps(
         (generate_preset_stars(req.preset, half_extent_kpc), false)
     };
 
-    synthesize_mock_sps_with_stars(req, stars, used_active_snapshot)
+    synthesize_mock_sps_with_stars_timed(req, stars, used_active_snapshot, t0)
 }
 
+#[cfg(test)]
 fn synthesize_mock_sps_with_stars(
     req: &MockSpsRequest,
     stars: Vec<SpsStarParticle>,
     used_active_snapshot: bool,
 ) -> MockSpsResult {
-    let t0 = Instant::now();
+    synthesize_mock_sps_with_stars_timed(req, stars, used_active_snapshot, Instant::now())
+}
+
+fn synthesize_mock_sps_with_stars_timed(
+    req: &MockSpsRequest,
+    stars: Vec<SpsStarParticle>,
+    used_active_snapshot: bool,
+    t0: Instant,
+) -> MockSpsResult {
     let preset_spec = req.preset.spec();
     let tel_spec = req.telescope.spec();
 
