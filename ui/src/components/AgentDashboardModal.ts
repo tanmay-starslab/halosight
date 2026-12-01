@@ -172,6 +172,8 @@ export interface AgentPlanAndRunInput {
   goal: string;
   policy?: 'ask' | 'auto_readonly' | 'full_auto';
   confirmed?: boolean;
+  taskId?: string;
+  confirmedTool?: string;
   maxSteps?: number;
   allowlist?: Record<AiToolId, boolean>;
   provider?: string;
@@ -187,6 +189,8 @@ export interface AgentPlanAndRunPayload {
   goal: string;
   tool_policy: 'ask' | 'auto_readonly' | 'full_auto';
   confirmed: boolean;
+  task_id?: string;
+  confirmed_tool?: string;
   max_steps: number;
   tool_allowlist?: Record<AiToolId, boolean>;
   provider?: string;
@@ -210,6 +214,12 @@ export function buildAgentPlanAndRunPayload(
     confirmed: Boolean(input.confirmed),
     max_steps: maxSteps,
   };
+  if (input.taskId?.trim()) {
+    payload.task_id = input.taskId.trim();
+  }
+  if (input.confirmed && input.confirmedTool?.trim()) {
+    payload.confirmed_tool = input.confirmedTool.trim();
+  }
   if (input.allowlist) {
     payload.tool_allowlist = { ...input.allowlist };
   }
@@ -1226,7 +1236,10 @@ export class AgentDashboardModal {
     });
 
     card.querySelector<HTMLButtonElement>('[data-agent-confirm-run]')?.addEventListener('click', () => {
-      void this.runAutonomousGoal(true);
+      void this.runAutonomousGoal(true, {
+        taskId: this.agentResult?.task?.id,
+        confirmedTool: this.agentResult?.pending_step?.tool,
+      });
     });
 
     card.querySelectorAll<HTMLButtonElement>('[data-open-artifact]').forEach((btn) => {
@@ -1248,7 +1261,10 @@ export class AgentDashboardModal {
     this.renderBody();
   }
 
-  private async runAutonomousGoal(confirmed: boolean): Promise<void> {
+  private async runAutonomousGoal(
+    confirmed: boolean,
+    resume?: { taskId?: string; confirmedTool?: string },
+  ): Promise<void> {
     if (this.agentBusy || !this.agentGoal.trim()) return;
     this.agentBusy = true;
     this.agentError = '';
@@ -1260,6 +1276,8 @@ export class AgentDashboardModal {
         goal: this.agentGoal,
         policy: this.agentPolicy,
         confirmed,
+        taskId: resume?.taskId,
+        confirmedTool: resume?.confirmedTool,
         maxSteps: this.agentMaxSteps,
         allowlist: this.toolAllowlist,
         provider: this.provider,

@@ -494,6 +494,19 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.equal(livePayload.api_key, 'sk-test-1234');
     assert.equal(livePayload.max_steps, 3);
 
+    // Confirming a paused step forwards task_id and confirmed_tool to resume without re-running prior steps
+    const resumePayload = buildAgentPlanAndRunPayload({
+      goal: 'Cast a sightline at 60 kpc and save report',
+      policy: 'auto_readonly',
+      confirmed: true,
+      taskId: 'task-42',
+      confirmedTool: 'save_artifact',
+      maxSteps: 5,
+    });
+    assert.equal(resumePayload.confirmed, true);
+    assert.equal(resumePayload.task_id, 'task-42');
+    assert.equal(resumePayload.confirmed_tool, 'save_artifact');
+
     // Step chain formatting uses ASCII arrows (zero middle dots)
     assert.equal(
       formatAgentStepChain(
@@ -512,6 +525,8 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes('/api/ai/agent/plan-and-run'), 'must call POST /api/ai/agent/plan-and-run');
     assert.ok(code.includes('data-agent-step-chain'), 'must render step-by-step chain trace');
     assert.ok(code.includes('data-agent-confirm-run'), 'must render confirmation button when paused');
+    assert.ok(code.includes('confirmedTool: this.agentResult?.pending_step?.tool'), 'confirm button must scope confirmation to pending_step.tool');
+    assert.ok(code.includes('taskId: this.agentResult?.task?.id'), 'confirm button must resume paused task_id');
     assert.ok(code.includes('data-open-artifact='), 'must expose 1-click Artifact links');
   });
 });

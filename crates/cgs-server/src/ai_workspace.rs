@@ -1485,6 +1485,7 @@ struct AiWorkspaceInner {
     next_id: AtomicU64,
     tasks: RwLock<Vec<AiTask>>,
     cancel_flags: RwLock<HashMap<String, Arc<AtomicBool>>>,
+    paused_agent_runs: RwLock<HashMap<String, PausedAgentRun>>,
     artifacts: RwLock<Vec<AiArtifact>>,
     automations: RwLock<Vec<AiAutomation>>,
     skills_dir: PathBuf,
@@ -1522,6 +1523,7 @@ impl AiWorkspaceState {
                 next_id: AtomicU64::new(1),
                 tasks: RwLock::new(Vec::new()),
                 cancel_flags: RwLock::new(HashMap::new()),
+                paused_agent_runs: RwLock::new(HashMap::new()),
                 artifacts: RwLock::new(Vec::new()),
                 automations: RwLock::new(starter_automations()),
                 skills_dir,
@@ -1577,6 +1579,7 @@ impl AiWorkspaceState {
                 next_id: AtomicU64::new(1),
                 tasks: RwLock::new(Vec::new()),
                 cancel_flags: RwLock::new(HashMap::new()),
+                paused_agent_runs: RwLock::new(HashMap::new()),
                 artifacts: RwLock::new(Vec::new()),
                 automations: RwLock::new(starter_automations()),
                 skills_dir,
@@ -1720,6 +1723,9 @@ pub async fn tasks_cancel_handler(
         if let Some(flag) = flags.get(&id) {
             flag.store(true, Ordering::SeqCst);
         }
+    }
+    if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
+        paused.remove(&id);
     }
 
     let updated = {
@@ -4301,7 +4307,7 @@ pub struct AgentStepOutcome {
     pub output: Value,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AgentPlanAndRunRequest {
     pub goal: String,
     #[serde(default, alias = "policy")]
@@ -4315,6 +4321,10 @@ pub struct AgentPlanAndRunRequest {
     pub tool_allowlist: Option<ToolAllowlistInput>,
     #[serde(default)]
     pub confirmed: bool,
+    /// Optional canonical tool name that the user explicitly confirmed for the next
+    /// confirmation-gated step. When set, confirmation only authorizes this exact tool.
+    #[serde(default)]
+    pub confirmed_tool: Option<String>,
     #[serde(default)]
     pub max_steps: Option<usize>,
     #[serde(default)]
@@ -4338,6 +4348,30 @@ pub struct AgentPlanAndRunRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+}
+
+/// Privacy invariant: NEVER expose BYO-LLM `api_key` in Debug logs.
+impl fmt::Debug for AgentPlanAndRunRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentPlanAndRunRequest")
+            .field("goal", &self.goal)
+            .field("tool_policy", &self.tool_policy)
+            .field("tool_allowlist", &self.tool_allowlist)
+            .field("confirmed", &self.confirmed)
+            .field("confirmed_tool", &self.confirmed_tool)
+            .field("max_steps", &self.max_steps)
+            .field("task_id", &self.task_id)
+            .field("register_artifact", &self.register_artifact)
+            .field("artifact_name", &self.artifact_name)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("use_server_env", &self.use_server_env)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4372,6 +4406,52 @@ pub struct AgentPlanAndRunResponse {
 enum LlmTurnDecision {
     ToolCall(AgentPlannedStep),
     Final(String),
+}
+
+#[derive(Debug, Clone)]
+enum PausedAgentContinuation {
+    Llm {
+        messages: Vec<ProxyMessage>,
+        pending_step: AgentPlannedStep,
+    },
+    Offline {
+        remaining_steps: Vec<AgentPlannedStep>,
+        total_planned: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PausedAgentRun {
+    goal: String,
+    max_steps: usize,
+    pending_tool: String,
+    pending_step: AgentPlannedStep,
+    step_outcomes: Vec<AgentStepOutcome>,
+    collected_artifacts: Vec<AiArtifact>,
+    last_failed_status: Option<StatusCode>,
+    continuation: PausedAgentContinuation,
+}
+
+fn try_consume_step_confirmation(
+    needs_confirm: bool,
+    remaining_step_confirmations: &mut usize,
+    confirmed_tool: &mut Option<String>,
+    canonical_tool: &str,
+) -> bool {
+    if !needs_confirm {
+        return true;
+    }
+    if *remaining_step_confirmations == 0 {
+        return false;
+    }
+    if let Some(expected) = confirmed_tool.as_deref() {
+        if !expected.eq_ignore_ascii_case(canonical_tool) {
+            return false;
+        }
+    }
+    *remaining_step_confirmations -= 1;
+    *confirmed_tool = None;
+    true
 }
 
 fn default_model_for_provider(provider: AiProvider) -> &'static str {
@@ -4413,8 +4493,8 @@ fn parse_impact_kpc_from_goal(goal: &str) -> f64 {
 fn detect_survey_id_from_goal(goal_lower: &str) -> &'static str {
     if goal_lower.contains("cubs") {
         "cubs"
-    } else if goal_lower.contains("casbah") {
-        "casbah"
+    } else if goal_lower.contains("cos-dwarfs") || goal_lower.contains("cos_dwarfs") {
+        "cos_dwarfs"
     } else {
         "cos_halos"
     }
@@ -4422,15 +4502,13 @@ fn detect_survey_id_from_goal(goal_lower: &str) -> &'static str {
 
 fn detect_ion_from_goal(goal_lower: &str) -> &'static str {
     if goal_lower.contains("o vi") || goal_lower.contains("ovi") || goal_lower.contains("o_vi") {
-        "O VI"
+        "OVI"
     } else if goal_lower.contains("mg ii") || goal_lower.contains("mgii") {
-        "Mg II"
+        "MgII"
     } else if goal_lower.contains("c iv") || goal_lower.contains("civ") {
-        "C IV"
-    } else if goal_lower.contains("si iii") || goal_lower.contains("siiii") {
-        "Si III"
+        "CIV"
     } else {
-        "H I"
+        "HI"
     }
 }
 
@@ -4538,6 +4616,7 @@ pub fn plan_offline_scientific_workflow(goal: &str, max_steps: usize) -> Vec<Age
             arguments: json!({
                 "survey_id": survey_id,
                 "ion": ion,
+                "use_x_alt": true,
                 "sim_x": [25.0, 50.0, 85.0, 125.0, 175.0],
                 "sim_y": [14.7, 14.3, 13.9, 13.5, 13.1]
             }),
@@ -5091,6 +5170,15 @@ pub async fn agent_plan_and_run_handler(
     };
 
     // Create a new tracked task or attach to an existing task_id (respecting pre-cancelled tasks).
+    let mut resumed_paused: Option<PausedAgentRun> = None;
+    let mut confirmed_tool = req
+        .confirmed_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut remaining_step_confirmations: usize = if req.confirmed { 1 } else { 0 };
+
     let (task_id, cancel_flag): (String, Arc<AtomicBool>) = if let Some(existing_id) = req
         .task_id
         .as_deref()
@@ -5121,6 +5209,10 @@ pub async fn agent_plan_and_run_handler(
             task.status = AiTaskStatus::Cancelled;
             task.updated_at_ms = ts_start;
             let cancelled_task = task.clone();
+            drop(guard);
+            if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
+                paused.remove(existing_id);
+            }
             return (
                 StatusCode::CONFLICT,
                 Json(AgentPlanAndRunResponse {
@@ -5146,6 +5238,71 @@ pub async fn agent_plan_and_run_handler(
             )
                 .into_response();
         }
+
+        // Check if this task_id has a paused agent run awaiting per-step confirmation.
+        let paused_opt = state
+            .ai_workspace
+            .inner
+            .paused_agent_runs
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(existing_id));
+
+        if let Some(paused) = paused_opt {
+            let tool_matches = confirmed_tool
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(&paused.pending_tool));
+            if !req.confirmed || !tool_matches {
+                let err_msg = if !req.confirmed {
+                    format!(
+                        "Paused step tool '{}' requires explicit confirmation (pass confirmed: true)",
+                        paused.pending_tool
+                    )
+                } else {
+                    format!(
+                        "Confirmed tool '{}' does not match pending step tool '{}'",
+                        confirmed_tool.as_deref().unwrap_or(""),
+                        paused.pending_tool
+                    )
+                };
+                let task_snapshot = task.clone();
+                drop(guard);
+                let pending_step_resp = paused.pending_step.clone();
+                let steps_resp = paused.step_outcomes.clone();
+                let artifacts_resp = paused.collected_artifacts.clone();
+                let paused_goal = paused.goal.clone();
+                let paused_max_steps = paused.max_steps;
+                if let Ok(mut map) = state.ai_workspace.inner.paused_agent_runs.write() {
+                    map.insert(existing_id.to_string(), paused);
+                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(AgentPlanAndRunResponse {
+                        ok: false,
+                        mode,
+                        status: AgentRunStatus::AwaitingConfirmation,
+                        goal: paused_goal,
+                        policy: req.tool_policy,
+                        max_steps: paused_max_steps,
+                        steps_executed: steps_resp.len(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        synthesis: String::new(),
+                        task: task_snapshot,
+                        steps: steps_resp,
+                        artifacts: artifacts_resp,
+                        artifact: None,
+                        requires_confirmation: Some(true),
+                        pending_step: Some(pending_step_resp),
+                        blocked_tool: None,
+                        cancelled: None,
+                        error: Some(err_msg),
+                    }),
+                )
+                    .into_response();
+            }
+            resumed_paused = Some(paused);
+        }
+
         task.status = AiTaskStatus::Running;
         task.updated_at_ms = ts_start;
         let flag = existing_flag.unwrap_or_else(|| {
@@ -5181,6 +5338,9 @@ pub async fn agent_plan_and_run_handler(
                 if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
                     flags.remove(&removed.id);
                 }
+                if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
+                    paused.remove(&removed.id);
+                }
             }
             guard.push(initial_task);
         }
@@ -5206,129 +5366,231 @@ pub async fn agent_plan_and_run_handler(
             .unwrap_or(false)
     };
 
-    let mut step_outcomes: Vec<AgentStepOutcome> = Vec::new();
-    let mut collected_artifacts: Vec<AiArtifact> = Vec::new();
+    let (goal, max_steps, mut step_outcomes, mut collected_artifacts, mut last_failed_status, resumed_continuation) =
+        if let Some(paused) = resumed_paused {
+            (
+                paused.goal,
+                paused.max_steps,
+                paused.step_outcomes,
+                paused.collected_artifacts,
+                paused.last_failed_status,
+                Some(paused.continuation),
+            )
+        } else {
+            (goal, max_steps, Vec::new(), Vec::new(), None, None)
+        };
     let mut final_synthesis: Option<String> = None;
 
-    // Shared step guard + execution closure helper logic executed inline per step.
-    if let Some((provider, model, endpoint, api_key)) = live_llm_config {
+    let build_cancelled_response = |step_outcomes: Vec<AgentStepOutcome>,
+                                    collected_artifacts: Vec<AiArtifact>,
+                                    total_steps: usize,
+                                    trace_summary: String|
+     -> Response {
+        let task = finalize_agent_task(
+            &state,
+            &task_id,
+            AiTaskStatus::Cancelled,
+            step_outcomes.len(),
+            total_steps,
+            "Agent run cancelled by user".into(),
+            Some(ToolCallTrace {
+                tool: "agent".into(),
+                status: "cancelled".into(),
+                summary: trace_summary,
+                timestamp_ms: now_ms(),
+            }),
+        );
+        (
+            StatusCode::CONFLICT,
+            Json(AgentPlanAndRunResponse {
+                ok: false,
+                mode,
+                status: AgentRunStatus::Cancelled,
+                goal: goal.clone(),
+                policy: req.tool_policy,
+                max_steps,
+                steps_executed: step_outcomes.len(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                synthesis: String::new(),
+                task,
+                steps: step_outcomes,
+                artifacts: collected_artifacts,
+                artifact: None,
+                requires_confirmation: None,
+                pending_step: None,
+                blocked_tool: None,
+                cancelled: Some(true),
+                error: Some("Agent run cancelled by user".into()),
+            }),
+        )
+            .into_response()
+    };
+
+    // Determine whether we are executing the LLM branch or the offline planner branch.
+    let use_offline_branch = match resumed_continuation {
+        Some(PausedAgentContinuation::Offline { .. }) => true,
+        Some(PausedAgentContinuation::Llm { .. }) => false,
+        None => live_llm_config.is_none(),
+    };
+
+    if !use_offline_branch {
+        let Some((provider, model, endpoint, api_key)) = live_llm_config else {
+            if let Some(PausedAgentContinuation::Llm {
+                messages,
+                pending_step,
+            }) = resumed_continuation
+            {
+                if let Ok(mut map) = state.ai_workspace.inner.paused_agent_runs.write() {
+                    map.insert(
+                        task_id.clone(),
+                        PausedAgentRun {
+                            goal,
+                            max_steps,
+                            pending_tool: pending_step.tool.clone(),
+                            pending_step: pending_step.clone(),
+                            step_outcomes,
+                            collected_artifacts,
+                            last_failed_status,
+                            continuation: PausedAgentContinuation::Llm {
+                                messages,
+                                pending_step,
+                            },
+                        },
+                    );
+                }
+            }
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Cannot resume an LLM-mode paused task without LLM provider configuration",
+            );
+        };
         let system_prompt = build_agent_system_prompt(req.tool_allowlist.as_ref());
         let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
         let max_tokens = req.max_tokens.unwrap_or(1024).clamp(128, 4096);
-        let mut messages = vec![ProxyMessage {
-            role: "user".into(),
-            content: goal.clone(),
-        }];
 
-        for step_idx in 1..=max_steps {
+        let (mut messages, mut pending_to_execute) = match resumed_continuation {
+            Some(PausedAgentContinuation::Llm {
+                messages,
+                pending_step,
+            }) => (messages, Some(pending_step)),
+            _ => (
+                vec![ProxyMessage {
+                    role: "user".into(),
+                    content: goal.clone(),
+                }],
+                None,
+            ),
+        };
+
+        let mut tools_executed = step_outcomes.len();
+        let mut llm_turns = 0usize;
+        let max_llm_turns = max_steps.saturating_add(3);
+
+        // Execute either a resumed pending step first, or request the next LLM turn,
+        // counting strictly executed tool steps against `max_steps`.
+        while tools_executed < max_steps && llm_turns < max_llm_turns {
             if is_cancelled() {
-                let task = finalize_agent_task(
-                    &state,
-                    &task_id,
-                    AiTaskStatus::Cancelled,
-                    step_outcomes.len(),
+                return build_cancelled_response(
+                    step_outcomes,
+                    collected_artifacts,
                     max_steps,
-                    "Agent run cancelled by user".into(),
-                    Some(ToolCallTrace {
-                        tool: "agent".into(),
-                        status: "cancelled".into(),
-                        summary: format!("Cancelled before step {step_idx}"),
-                        timestamp_ms: now_ms(),
-                    }),
+                    format!("Cancelled before step {}", tools_executed + 1),
                 );
-                return (
-                    StatusCode::CONFLICT,
-                    Json(AgentPlanAndRunResponse {
-                        ok: false,
-                        mode,
-                        status: AgentRunStatus::Cancelled,
-                        goal,
-                        policy: req.tool_policy,
-                        max_steps,
-                        steps_executed: step_outcomes.len(),
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        synthesis: String::new(),
-                        task,
-                        steps: step_outcomes,
-                        artifacts: collected_artifacts,
-                        artifact: None,
-                        requires_confirmation: None,
-                        pending_step: None,
-                        blocked_tool: None,
-                        cancelled: Some(true),
-                        error: Some("Agent run cancelled by user".into()),
-                    }),
-                )
-                    .into_response();
             }
 
-            let llm_reply = match invoke_llm_completion(
-                &state,
-                provider,
-                &model,
-                endpoint.as_deref(),
-                api_key.as_deref(),
-                &system_prompt,
-                &messages,
-                temperature,
-                max_tokens,
-            )
-            .await
-            {
-                Ok(text) => text,
-                Err((err_status, err_msg)) => {
-                    let task = finalize_agent_task(
-                        &state,
-                        &task_id,
-                        AiTaskStatus::Failed,
-                        step_outcomes.len(),
-                        max_steps,
-                        err_msg.clone(),
-                        Some(ToolCallTrace {
-                            tool: "llm".into(),
-                            status: "failed".into(),
-                            summary: err_msg.clone(),
-                            timestamp_ms: now_ms(),
-                        }),
-                    );
-                    return (
-                        err_status,
-                        Json(AgentPlanAndRunResponse {
-                            ok: false,
-                            mode,
-                            status: AgentRunStatus::Failed,
-                            goal,
-                            policy: req.tool_policy,
+            let decision = if let Some(resumed_step) = pending_to_execute.take() {
+                LlmTurnDecision::ToolCall(resumed_step)
+            } else {
+                llm_turns += 1;
+                let llm_reply = match invoke_llm_completion(
+                    &state,
+                    provider,
+                    &model,
+                    endpoint.as_deref(),
+                    api_key.as_deref(),
+                    &system_prompt,
+                    &messages,
+                    temperature,
+                    max_tokens,
+                )
+                .await
+                {
+                    Ok(text) => text,
+                    Err((err_status, err_msg)) => {
+                        if is_cancelled() {
+                            return build_cancelled_response(
+                                step_outcomes,
+                                collected_artifacts,
+                                max_steps,
+                                format!("Cancelled during LLM turn {llm_turns}"),
+                            );
+                        }
+                        let task = finalize_agent_task(
+                            &state,
+                            &task_id,
+                            AiTaskStatus::Failed,
+                            step_outcomes.len(),
                             max_steps,
-                            steps_executed: step_outcomes.len(),
-                            latency_ms: started.elapsed().as_millis() as u64,
-                            synthesis: String::new(),
-                            task,
-                            steps: step_outcomes,
-                            artifacts: collected_artifacts,
-                            artifact: None,
-                            requires_confirmation: None,
-                            pending_step: None,
-                            blocked_tool: None,
-                            cancelled: None,
-                            error: Some(err_msg),
-                        }),
-                    )
-                        .into_response();
+                            err_msg.clone(),
+                            Some(ToolCallTrace {
+                                tool: "llm".into(),
+                                status: "failed".into(),
+                                summary: err_msg.clone(),
+                                timestamp_ms: now_ms(),
+                            }),
+                        );
+                        return (
+                            err_status,
+                            Json(AgentPlanAndRunResponse {
+                                ok: false,
+                                mode,
+                                status: AgentRunStatus::Failed,
+                                goal,
+                                policy: req.tool_policy,
+                                max_steps,
+                                steps_executed: step_outcomes.len(),
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                synthesis: String::new(),
+                                task,
+                                steps: step_outcomes,
+                                artifacts: collected_artifacts,
+                                artifact: None,
+                                requires_confirmation: None,
+                                pending_step: None,
+                                blocked_tool: None,
+                                cancelled: None,
+                                error: Some(err_msg),
+                            }),
+                        )
+                            .into_response();
+                    }
+                };
+
+                // Re-check cancellation immediately after awaiting the LLM call before any tool execution.
+                if is_cancelled() {
+                    return build_cancelled_response(
+                        step_outcomes,
+                        collected_artifacts,
+                        max_steps,
+                        format!("Cancelled after LLM turn {llm_turns}"),
+                    );
                 }
+
+                messages.push(ProxyMessage {
+                    role: "assistant".into(),
+                    content: llm_reply.clone(),
+                });
+
+                parse_llm_turn_decision(&llm_reply)
             };
 
-            messages.push(ProxyMessage {
-                role: "assistant".into(),
-                content: llm_reply.clone(),
-            });
-
-            match parse_llm_turn_decision(&llm_reply) {
+            match decision {
                 LlmTurnDecision::Final(synth) => {
                     final_synthesis = Some(synth);
                     break;
                 }
                 LlmTurnDecision::ToolCall(planned) => {
+                    let step_idx = tools_executed + 1;
                     let Some(meta) = resolve_automation_tool(&planned.tool) else {
                         let obs = format!(
                             "Observation from step {step_idx}: Tool '{}' is not executable. Choose one of the allowed executable tools or return final synthesis.",
@@ -5341,8 +5603,10 @@ pub async fn agent_plan_and_run_handler(
                         continue;
                     };
 
+                    // Always check canonical `meta.name` so explicit denies in Map allowlists
+                    // (e.g. {"survey": true, "survey_catalog": false}) cannot be bypassed via aliases.
                     if let Some(ref allowlist) = req.tool_allowlist {
-                        if !allowlist.is_allowed(&planned.tool) && !allowlist.is_allowed(meta.name) {
+                        if !allowlist.is_allowed(meta.name) {
                             let err_msg = format!(
                                 "Tool '{}' is blocked by the active tool allowlist",
                                 meta.name
@@ -5395,11 +5659,41 @@ pub async fn agent_plan_and_run_handler(
                         }
                         ToolExecutionPolicy::FullAuto => false,
                     };
-                    if needs_confirm && !req.confirmed {
+                    if !try_consume_step_confirmation(
+                        needs_confirm,
+                        &mut remaining_step_confirmations,
+                        &mut confirmed_tool,
+                        meta.name,
+                    ) {
+                        let canonical_pending = AgentPlannedStep {
+                            tool: meta.name.into(),
+                            arguments: planned.arguments,
+                            rationale: planned.rationale,
+                        };
                         let err_msg = format!(
-                            "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass confirmed: true)",
+                            "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass task_id and confirmed: true)",
                             meta.name, req.tool_policy
                         );
+                        if let Ok(mut paused_map) =
+                            state.ai_workspace.inner.paused_agent_runs.write()
+                        {
+                            paused_map.insert(
+                                task_id.clone(),
+                                PausedAgentRun {
+                                    goal: goal.clone(),
+                                    max_steps,
+                                    pending_tool: meta.name.to_string(),
+                                    pending_step: canonical_pending.clone(),
+                                    step_outcomes: step_outcomes.clone(),
+                                    collected_artifacts: collected_artifacts.clone(),
+                                    last_failed_status,
+                                    continuation: PausedAgentContinuation::Llm {
+                                        messages: messages.clone(),
+                                        pending_step: canonical_pending.clone(),
+                                    },
+                                },
+                            );
+                        }
                         let task = finalize_agent_task(
                             &state,
                             &task_id,
@@ -5431,11 +5725,7 @@ pub async fn agent_plan_and_run_handler(
                                 artifacts: collected_artifacts,
                                 artifact: None,
                                 requires_confirmation: Some(true),
-                                pending_step: Some(AgentPlannedStep {
-                                    tool: meta.name.into(),
-                                    arguments: planned.arguments,
-                                    rationale: planned.rationale,
-                                }),
+                                pending_step: Some(canonical_pending),
                                 blocked_tool: None,
                                 cancelled: None,
                                 error: Some(err_msg),
@@ -5444,12 +5734,24 @@ pub async fn agent_plan_and_run_handler(
                             .into_response();
                     }
 
+                    if is_cancelled() {
+                        return build_cancelled_response(
+                            step_outcomes,
+                            collected_artifacts,
+                            max_steps,
+                            format!("Cancelled before executing '{}'", meta.name),
+                        );
+                    }
+
                     let step_started = Instant::now();
                     let (step_status, step_val, step_art) =
                         execute_scientific_tool(&state, meta.name, &planned.arguments, &task_id)
                             .await;
                     let step_latency_ms = step_started.elapsed().as_millis() as u64;
                     let ok_step = step_status.is_success();
+                    if !ok_step {
+                        last_failed_status = Some(step_status);
+                    }
                     let summary = if ok_step {
                         summarize_tool_output(meta.name, &step_val)
                     } else {
@@ -5489,6 +5791,7 @@ pub async fn agent_plan_and_run_handler(
                         artifact_name: art_name,
                         output: step_val.clone(),
                     });
+                    tools_executed += 1;
 
                     messages.push(ProxyMessage {
                         role: "user".into(),
@@ -5499,63 +5802,139 @@ pub async fn agent_plan_and_run_handler(
                             &step_val,
                         ),
                     });
+
+                    if is_cancelled() {
+                        return build_cancelled_response(
+                            step_outcomes,
+                            collected_artifacts,
+                            max_steps,
+                            format!("Cancelled after step {step_idx} ({})", meta.name),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Reserve one final synthesis-only LLM turn when the tool-call budget was reached
+        // without an explicit `final` decision, while keeping executed tools <= max_steps.
+        if final_synthesis.is_none() && !is_cancelled() {
+            messages.push(ProxyMessage {
+                role: "user".into(),
+                content: format!(
+                    "Tool execution budget reached ({tools_executed}/{max_steps} steps). Do not call any more tools. Respond now with ONLY a single JSON object: {{\"action\":\"final\",\"synthesis\":\"<concise markdown synthesis citing observed values>\"}}"
+                ),
+            });
+            match invoke_llm_completion(
+                &state,
+                provider,
+                &model,
+                endpoint.as_deref(),
+                api_key.as_deref(),
+                &system_prompt,
+                &messages,
+                temperature,
+                max_tokens,
+            )
+            .await
+            {
+                Ok(reply) => {
+                    if is_cancelled() {
+                        return build_cancelled_response(
+                            step_outcomes,
+                            collected_artifacts,
+                            max_steps,
+                            "Cancelled after final synthesis turn".into(),
+                        );
+                    }
+                    if let LlmTurnDecision::Final(synth) = parse_llm_turn_decision(&reply) {
+                        if !synth.trim().is_empty() {
+                            final_synthesis = Some(synth);
+                        }
+                    }
+                }
+                Err((err_status, err_msg)) => {
+                    if is_cancelled() {
+                        return build_cancelled_response(
+                            step_outcomes,
+                            collected_artifacts,
+                            max_steps,
+                            "Cancelled during final synthesis turn".into(),
+                        );
+                    }
+                    let task = finalize_agent_task(
+                        &state,
+                        &task_id,
+                        AiTaskStatus::Failed,
+                        step_outcomes.len(),
+                        max_steps,
+                        err_msg.clone(),
+                        Some(ToolCallTrace {
+                            tool: "llm".into(),
+                            status: "failed".into(),
+                            summary: err_msg.clone(),
+                            timestamp_ms: now_ms(),
+                        }),
+                    );
+                    return (
+                        err_status,
+                        Json(AgentPlanAndRunResponse {
+                            ok: false,
+                            mode,
+                            status: AgentRunStatus::Failed,
+                            goal,
+                            policy: req.tool_policy,
+                            max_steps,
+                            steps_executed: step_outcomes.len(),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            synthesis: String::new(),
+                            task,
+                            steps: step_outcomes,
+                            artifacts: collected_artifacts,
+                            artifact: None,
+                            requires_confirmation: None,
+                            pending_step: None,
+                            blocked_tool: None,
+                            cancelled: None,
+                            error: Some(err_msg),
+                        }),
+                    )
+                        .into_response();
                 }
             }
         }
     } else {
-        // Deterministic offline scientific workflow planner fallback.
-        let planned_steps = plan_offline_scientific_workflow(&goal, max_steps);
-        let total_planned = planned_steps.len().max(1);
+        // Deterministic offline scientific workflow planner fallback (or resumed offline steps).
+        let (planned_steps, total_planned) = match resumed_continuation {
+            Some(PausedAgentContinuation::Offline {
+                remaining_steps,
+                total_planned,
+            }) => (remaining_steps, total_planned.max(1)),
+            _ => {
+                let steps = plan_offline_scientific_workflow(&goal, max_steps);
+                let total = steps.len().max(1);
+                (steps, total)
+            }
+        };
 
-        for (idx, planned) in planned_steps.into_iter().enumerate() {
-            let step_idx = idx + 1;
+        for idx in 0..planned_steps.len() {
+            let planned = &planned_steps[idx];
+            let step_idx = step_outcomes.len() + 1;
             if is_cancelled() {
-                let task = finalize_agent_task(
-                    &state,
-                    &task_id,
-                    AiTaskStatus::Cancelled,
-                    step_outcomes.len(),
+                return build_cancelled_response(
+                    step_outcomes,
+                    collected_artifacts,
                     total_planned,
-                    "Agent run cancelled by user".into(),
-                    Some(ToolCallTrace {
-                        tool: "agent".into(),
-                        status: "cancelled".into(),
-                        summary: format!("Cancelled before step {step_idx}"),
-                        timestamp_ms: now_ms(),
-                    }),
+                    format!("Cancelled before step {step_idx}"),
                 );
-                return (
-                    StatusCode::CONFLICT,
-                    Json(AgentPlanAndRunResponse {
-                        ok: false,
-                        mode,
-                        status: AgentRunStatus::Cancelled,
-                        goal,
-                        policy: req.tool_policy,
-                        max_steps,
-                        steps_executed: step_outcomes.len(),
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        synthesis: String::new(),
-                        task,
-                        steps: step_outcomes,
-                        artifacts: collected_artifacts,
-                        artifact: None,
-                        requires_confirmation: None,
-                        pending_step: None,
-                        blocked_tool: None,
-                        cancelled: Some(true),
-                        error: Some("Agent run cancelled by user".into()),
-                    }),
-                )
-                    .into_response();
             }
 
             let Some(meta) = resolve_automation_tool(&planned.tool) else {
                 continue;
             };
 
+            // Check canonical `meta.name` only so explicit denies in Map allowlists cannot be bypassed.
             if let Some(ref allowlist) = req.tool_allowlist {
-                if !allowlist.is_allowed(&planned.tool) && !allowlist.is_allowed(meta.name) {
+                if !allowlist.is_allowed(meta.name) {
                     let err_msg = format!(
                         "Tool '{}' is blocked by the active tool allowlist",
                         meta.name
@@ -5591,7 +5970,7 @@ pub async fn agent_plan_and_run_handler(
                             artifacts: collected_artifacts,
                             artifact: None,
                             requires_confirmation: None,
-                            pending_step: Some(planned),
+                            pending_step: Some(planned.clone()),
                             blocked_tool: Some(meta.name.into()),
                             cancelled: None,
                             error: Some(err_msg),
@@ -5606,11 +5985,39 @@ pub async fn agent_plan_and_run_handler(
                 ToolExecutionPolicy::AutoReadonly => !meta.read_only || meta.requires_confirmation,
                 ToolExecutionPolicy::FullAuto => false,
             };
-            if needs_confirm && !req.confirmed {
+            if !try_consume_step_confirmation(
+                needs_confirm,
+                &mut remaining_step_confirmations,
+                &mut confirmed_tool,
+                meta.name,
+            ) {
+                let canonical_pending = AgentPlannedStep {
+                    tool: meta.name.into(),
+                    arguments: planned.arguments.clone(),
+                    rationale: planned.rationale.clone(),
+                };
                 let err_msg = format!(
-                    "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass confirmed: true)",
+                    "Step {step_idx} tool '{}' requires explicit confirmation under policy '{:?}' (pass task_id and confirmed: true)",
                     meta.name, req.tool_policy
                 );
+                if let Ok(mut paused_map) = state.ai_workspace.inner.paused_agent_runs.write() {
+                    paused_map.insert(
+                        task_id.clone(),
+                        PausedAgentRun {
+                            goal: goal.clone(),
+                            max_steps,
+                            pending_tool: meta.name.to_string(),
+                            pending_step: canonical_pending.clone(),
+                            step_outcomes: step_outcomes.clone(),
+                            collected_artifacts: collected_artifacts.clone(),
+                            last_failed_status,
+                            continuation: PausedAgentContinuation::Offline {
+                                remaining_steps: planned_steps[idx..].to_vec(),
+                                total_planned,
+                            },
+                        },
+                    );
+                }
                 let task = finalize_agent_task(
                     &state,
                     &task_id,
@@ -5642,11 +6049,7 @@ pub async fn agent_plan_and_run_handler(
                         artifacts: collected_artifacts,
                         artifact: None,
                         requires_confirmation: Some(true),
-                        pending_step: Some(AgentPlannedStep {
-                            tool: meta.name.into(),
-                            arguments: planned.arguments,
-                            rationale: planned.rationale,
-                        }),
+                        pending_step: Some(canonical_pending),
                         blocked_tool: None,
                         cancelled: None,
                         error: Some(err_msg),
@@ -5660,6 +6063,9 @@ pub async fn agent_plan_and_run_handler(
                 execute_scientific_tool(&state, meta.name, &planned.arguments, &task_id).await;
             let step_latency_ms = step_started.elapsed().as_millis() as u64;
             let ok_step = step_status.is_success();
+            if !ok_step {
+                last_failed_status = Some(step_status);
+            }
             let summary = if ok_step {
                 summarize_tool_output(meta.name, &step_val)
             } else {
@@ -5692,19 +6098,152 @@ pub async fn agent_plan_and_run_handler(
                 step: step_idx,
                 tool: meta.name.into(),
                 status: if ok_step { "completed" } else { "failed" }.into(),
-                rationale: planned.rationale,
+                rationale: planned.rationale.clone(),
                 summary,
                 latency_ms: step_latency_ms,
                 artifact_id: art_id,
                 artifact_name: art_name,
                 output: step_val,
             });
+
+            if is_cancelled() {
+                return build_cancelled_response(
+                    step_outcomes,
+                    collected_artifacts,
+                    total_planned,
+                    format!("Cancelled after step {step_idx} ({})", meta.name),
+                );
+            }
         }
+    }
+
+    // Never finalize a cancelled task as completed or register a success artifact.
+    if is_cancelled() {
+        return build_cancelled_response(
+            step_outcomes,
+            collected_artifacts,
+            max_steps,
+            "Cancelled before finalization".into(),
+        );
+    }
+
+    // Check for any unrecovered tool step failures: never finalize failed runs as Completed
+    // or register a misleading success report artifact.
+    let unrecovered_failures: Vec<&AgentStepOutcome> = step_outcomes
+        .iter()
+        .enumerate()
+        .filter(|(idx, st)| {
+            st.status != "completed"
+                && !step_outcomes[idx + 1..]
+                    .iter()
+                    .any(|later| later.tool == st.tool && later.status == "completed")
+        })
+        .map(|(_, st)| st)
+        .collect();
+
+    if !unrecovered_failures.is_empty() {
+        let first_fail = unrecovered_failures[0];
+        let err_msg = format!(
+            "Agent run failed at step {} ({}): {}",
+            first_fail.step, first_fail.tool, first_fail.summary
+        );
+        let failed_task = finalize_agent_task(
+            &state,
+            &task_id,
+            AiTaskStatus::Failed,
+            step_outcomes.len(),
+            step_outcomes.len().max(1),
+            err_msg.clone(),
+            Some(ToolCallTrace {
+                tool: first_fail.tool.clone(),
+                status: "failed".into(),
+                summary: err_msg.clone(),
+                timestamp_ms: now_ms(),
+            }),
+        );
+        if failed_task.status == AiTaskStatus::Cancelled {
+            return build_cancelled_response(
+                step_outcomes,
+                collected_artifacts,
+                max_steps,
+                "Cancelled during failure finalization".into(),
+            );
+        }
+        return (
+            last_failed_status.unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(AgentPlanAndRunResponse {
+                ok: false,
+                mode,
+                status: AgentRunStatus::Failed,
+                goal,
+                policy: req.tool_policy,
+                max_steps,
+                steps_executed: step_outcomes.len(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                synthesis: String::new(),
+                task: failed_task,
+                steps: step_outcomes,
+                artifacts: collected_artifacts,
+                artifact: None,
+                requires_confirmation: None,
+                pending_step: None,
+                blocked_tool: None,
+                cancelled: None,
+                error: Some(err_msg),
+            }),
+        )
+            .into_response();
     }
 
     let synthesis = final_synthesis
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| build_offline_synthesis(&goal, &step_outcomes));
+
+    let final_task = finalize_agent_task(
+        &state,
+        &task_id,
+        AiTaskStatus::Completed,
+        step_outcomes.len(),
+        step_outcomes.len().max(1),
+        format!(
+            "Completed {} step(s) in {} ms",
+            step_outcomes.len(),
+            started.elapsed().as_millis()
+        ),
+        Some(ToolCallTrace {
+            tool: "synthesis".into(),
+            status: "completed".into(),
+            summary: format!("Synthesized scientific report across {} step(s)", step_outcomes.len()),
+            timestamp_ms: now_ms(),
+        }),
+    );
+
+    if final_task.status == AiTaskStatus::Cancelled {
+        return (
+            StatusCode::CONFLICT,
+            Json(AgentPlanAndRunResponse {
+                ok: false,
+                mode,
+                status: AgentRunStatus::Cancelled,
+                goal,
+                policy: req.tool_policy,
+                max_steps,
+                steps_executed: step_outcomes.len(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                synthesis: String::new(),
+                task: final_task,
+                steps: step_outcomes,
+                artifacts: collected_artifacts,
+                artifact: None,
+                requires_confirmation: None,
+                pending_step: None,
+                blocked_tool: None,
+                cancelled: Some(true),
+                error: Some("Agent run cancelled by user".into()),
+            }),
+        )
+            .into_response();
+    }
 
     let synthesis_artifact = if req.register_artifact {
         let art_name = req
@@ -5729,25 +6268,6 @@ pub async fn agent_plan_and_run_handler(
     if let Some(ref art) = synthesis_artifact {
         collected_artifacts.push(art.clone());
     }
-
-    let final_task = finalize_agent_task(
-        &state,
-        &task_id,
-        AiTaskStatus::Completed,
-        step_outcomes.len(),
-        step_outcomes.len().max(1),
-        format!(
-            "Completed {} step(s) in {} ms",
-            step_outcomes.len(),
-            started.elapsed().as_millis()
-        ),
-        Some(ToolCallTrace {
-            tool: "synthesis".into(),
-            status: "completed".into(),
-            summary: format!("Synthesized scientific report across {} step(s)", step_outcomes.len()),
-            timestamp_ms: now_ms(),
-        }),
-    );
 
     Json(AgentPlanAndRunResponse {
         ok: true,
@@ -5808,8 +6328,28 @@ fn finalize_agent_task(
     final_trace: Option<ToolCallTrace>,
 ) -> AiTask {
     let ts = now_ms();
+    let flag_cancelled = state
+        .ai_workspace
+        .inner
+        .cancel_flags
+        .read()
+        .ok()
+        .and_then(|flags| flags.get(task_id).map(|f| f.load(Ordering::SeqCst)))
+        .unwrap_or(false);
+    if status.is_terminal() {
+        if let Ok(mut paused) = state.ai_workspace.inner.paused_agent_runs.write() {
+            paused.remove(task_id);
+        }
+    }
     if let Ok(mut guard) = state.ai_workspace.inner.tasks.write() {
         if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            if (task.status == AiTaskStatus::Cancelled || flag_cancelled)
+                && status != AiTaskStatus::Cancelled
+            {
+                task.status = AiTaskStatus::Cancelled;
+                task.updated_at_ms = ts;
+                return task.clone();
+            }
             task.status = status;
             task.progress = if status == AiTaskStatus::Completed {
                 100
@@ -5827,8 +6367,12 @@ fn finalize_agent_task(
     AiTask {
         id: task_id.to_string(),
         title: "Agent Run".into(),
-        status,
-        progress: if status == AiTaskStatus::Completed {
+        status: if flag_cancelled {
+            AiTaskStatus::Cancelled
+        } else {
+            status
+        },
+        progress: if !flag_cancelled && status == AiTaskStatus::Completed {
             100
         } else {
             0
@@ -5881,6 +6425,28 @@ mod tests {
     async fn read_json(resp: axum::response::Response) -> Value {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn load_demo_snapshot(app: &Router) {
+        let open_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path_or_preset": "demo-cgm",
+                            "num_cells": 4000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -8392,6 +8958,7 @@ mod tests {
     #[tokio::test]
     async fn agent_plan_and_run_offline_multistep_executes_chain_and_registers_artifact() {
         let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-offline")));
+        load_demo_snapshot(&app).await;
 
         let resp = app
             .clone()
@@ -8458,6 +9025,7 @@ mod tests {
     #[tokio::test]
     async fn agent_plan_and_run_pauses_for_confirmation_on_ask_and_write_tools() {
         let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-confirm")));
+        load_demo_snapshot(&app).await;
 
         // 1. Under `ask` policy without confirmed=true, pauses before step 1 with 409
         let ask_resp = app
@@ -8721,6 +9289,7 @@ mod tests {
             true,
         );
         let app = test_app_with_workspace(ws);
+        load_demo_snapshot(&app).await;
 
         let resp = app
             .oneshot(
@@ -8756,5 +9325,450 @@ mod tests {
             .contains("Measured CGM sightline at 45 kpc"));
         assert!(body["artifact"]["id"].is_string());
         assert_eq!(turn_counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_per_step_consent_requires_separate_confirmation_for_each_gated_step(
+    ) {
+        let app =
+            test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-per-step")));
+        load_demo_snapshot(&app).await;
+
+        // 1. Offline mode under `ask` policy with 2 steps pauses before step 1 (`raycast`)
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "tool_policy": "ask",
+                            "confirmed": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::CONFLICT);
+        let b1 = read_json(r1).await;
+        assert_eq!(b1["status"], "awaiting_confirmation");
+        assert_eq!(b1["pending_step"]["tool"], "raycast");
+        let task_id = b1["task"]["id"].as_str().unwrap().to_string();
+
+        // 2. Confirming step 1 executes ONLY `raycast` and pauses again before step 2 (`voigt_fit`)
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "tool_policy": "ask",
+                            "task_id": task_id,
+                            "confirmed": true,
+                            "confirmed_tool": "raycast"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CONFLICT);
+        let b2 = read_json(r2).await;
+        assert_eq!(b2["status"], "awaiting_confirmation");
+        assert_eq!(b2["steps_executed"], 1);
+        assert_eq!(b2["steps"][0]["tool"], "raycast");
+        assert_eq!(b2["pending_step"]["tool"], "voigt_fit");
+
+        // 3. Passing a mismatched `confirmed_tool` does NOT authorize `voigt_fit`
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "tool_policy": "ask",
+                            "task_id": task_id,
+                            "confirmed": true,
+                            "confirmed_tool": "raycast"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::CONFLICT);
+        let b3 = read_json(r3).await;
+        assert_eq!(b3["status"], "awaiting_confirmation");
+        assert_eq!(b3["pending_step"]["tool"], "voigt_fit");
+
+        // 4. Confirming `voigt_fit` resumes the paused task without re-running `raycast`
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 50 kpc and fit Voigt profile",
+                            "tool_policy": "ask",
+                            "task_id": task_id,
+                            "confirmed": true,
+                            "confirmed_tool": "voigt_fit"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        let b4 = read_json(r4).await;
+        assert_eq!(b4["ok"], true);
+        assert_eq!(b4["status"], "completed");
+        assert_eq!(b4["steps_executed"], 2);
+        assert_eq!(b4["steps"][0]["tool"], "raycast");
+        assert_eq!(b4["steps"][1]["tool"], "voigt_fit");
+        let raycast_completed_traces = b4["task"]["tool_trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["tool"] == "raycast" && t["status"] == "completed")
+            .count();
+        assert_eq!(raycast_completed_traces, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_enforces_explicit_canonical_deny_over_legacy_alias() {
+        let mock_llm = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                // Model invokes legacy alias `"survey"` which maps to canonical `"survey_catalog"`.
+                let content = r#"{"action":"tool_call","tool":"survey","arguments":{"num_rays":4},"rationale":"Run survey via alias"}"#;
+                Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("agent-alias-deny"),
+            Duration::from_secs(10),
+            MAX_PROXY_RESPONSE_BYTES,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Run an absorber survey",
+                            "tool_policy": "full_auto",
+                            "tool_allowlist": {
+                                "survey": true,
+                                "survey_catalog": false
+                            },
+                            "provider": "openai_compatible",
+                            "model": "mock-astro-agent",
+                            "base_url": format!("http://{addr}/v1/chat/completions")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], "blocked");
+        assert_eq!(body["blocked_tool"], "survey_catalog");
+        assert_eq!(body["steps_executed"], 0);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_failed_tool_step_returns_failed_without_success_artifact() {
+        let turn_counter = Arc::new(AtomicU64::new(0));
+        let counter_clone = turn_counter.clone();
+
+        let mock_llm = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Json<Value>| {
+                let c = counter_clone.clone();
+                async move {
+                    let turn = c.fetch_add(1, Ordering::SeqCst);
+                    let content = if turn == 0 {
+                        // Invalid 200-char artifact name causes `save_artifact` to return 400 Bad Request.
+                        let bad_name = "x".repeat(200);
+                        json!({
+                            "action": "tool_call",
+                            "tool": "save_artifact",
+                            "arguments": {
+                                "name": bad_name,
+                                "format": "markdown",
+                                "content": "test"
+                            },
+                            "rationale": "Attempt artifact save with invalid name"
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"action":"final","synthesis":"Attempted to save artifact."}"#.to_string()
+                    };
+                    Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("agent-failed-step"),
+            Duration::from_secs(10),
+            MAX_PROXY_RESPONSE_BYTES,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Save an invalid artifact",
+                            "tool_policy": "full_auto",
+                            "provider": "openai_compatible",
+                            "model": "mock-astro-agent",
+                            "base_url": format!("http://{addr}/v1/chat/completions")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], "failed");
+        assert_eq!(body["task"]["status"], "failed");
+        assert!(body.get("artifact").is_none() || body["artifact"].is_null());
+        assert_eq!(body["steps"][0]["status"], "failed");
+        assert!(body["error"].as_str().unwrap().contains("save_artifact"));
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_cancellation_during_llm_turn_and_finalize_never_overwrites_cancelled(
+    ) {
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("agent-cancel-race"),
+            Duration::from_secs(10),
+            MAX_PROXY_RESPONSE_BYTES,
+            true,
+        );
+        let app = test_app_with_workspace(ws.clone());
+
+        // Pre-create a task so we know its task_id and cancel_flag.
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Cancel mid-LLM" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let task_id = read_json(create_resp).await["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ws_for_mock = ws.clone();
+        let task_id_for_mock = task_id.clone();
+        let mock_llm = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Json<Value>| {
+                let ws_inner = ws_for_mock.clone();
+                let tid = task_id_for_mock.clone();
+                async move {
+                    // Simulate concurrent user cancellation while LLM call is in flight.
+                    if let Ok(flags) = ws_inner.inner.cancel_flags.read() {
+                        if let Some(flag) = flags.get(&tid) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let content = r#"{"action":"tool_call","tool":"raycast","arguments":{"impact_kpc":45.0},"rationale":"Should not execute after cancel"}"#;
+                    Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast sightline at 45 kpc",
+                            "task_id": task_id,
+                            "tool_policy": "full_auto",
+                            "provider": "openai_compatible",
+                            "model": "mock-astro-agent",
+                            "base_url": format!("http://{addr}/v1/chat/completions")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], "cancelled");
+        assert_eq!(body["cancelled"], true);
+        assert_eq!(body["steps_executed"], 0);
+        assert_eq!(body["task"]["status"], "cancelled");
+
+        // Verify finalize_agent_task never overwrites AiTaskStatus::Cancelled with Completed.
+        let tmp = temp_skills_dir("agent-cancel-finalize");
+        let test_state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_ai_workspace(ws);
+        let finalized = finalize_agent_task(
+            &test_state,
+            &task_id,
+            AiTaskStatus::Completed,
+            1,
+            1,
+            "Should not overwrite".into(),
+            None,
+        );
+        assert_eq!(finalized.status, AiTaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_llm_reserves_final_synthesis_turn_at_max_steps_1() {
+        let turn_counter = Arc::new(AtomicU64::new(0));
+        let counter_clone = turn_counter.clone();
+
+        let mock_llm = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Json<Value>| {
+                let c = counter_clone.clone();
+                async move {
+                    let turn = c.fetch_add(1, Ordering::SeqCst);
+                    let content = if turn == 0 {
+                        r#"{"action":"tool_call","tool":"raycast","arguments":{"impact_kpc":45.0,"snr":25.0},"rationale":"Cast sightline at 45 kpc"}"#
+                    } else {
+                        r#"{"action":"final","synthesis":"Live LLM synthesis for single-step raycast at 45 kpc."}"#
+                    };
+                    Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("agent-max-steps-1"),
+            Duration::from_secs(10),
+            MAX_PROXY_RESPONSE_BYTES,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+        load_demo_snapshot(&app).await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Cast a sightline at 45 kpc",
+                            "max_steps": 1,
+                            "tool_policy": "auto_readonly",
+                            "provider": "openai_compatible",
+                            "model": "mock-astro-agent",
+                            "base_url": format!("http://{addr}/v1/chat/completions")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["mode"], "llm");
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["steps_executed"], 1);
+        assert_eq!(
+            body["synthesis"],
+            "Live LLM synthesis for single-step raycast at 45 kpc."
+        );
+        assert_eq!(turn_counter.load(Ordering::SeqCst), 2);
     }
 }
