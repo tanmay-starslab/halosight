@@ -1008,9 +1008,17 @@ pub fn advance_redshift_comoving(z_start: f64, dl_comoving_kpc: f64) -> f64 {
 /// $dX = [(1 + z)^2 / E(z)]\,dz$, combining this integrator with [`absorption_path_length_dx`]
 /// gives the exact differential absorption path length
 /// $dX / dl_{\mathrm{prop}} = (H_0 / c)(1 + z)^3$.
+/// Maximum finite redshift ceiling for proper-distance RK4 integration, preventing
+/// finite-time blowup to `Inf`/`NaN` at the cosmic lookback horizon $c\,t_{\mathrm{univ}}(z_0)$.
+const Z_HORIZON_MAX: f64 = 1000.0;
+
 pub fn advance_redshift_proper(z_start: f64, dl_proper_kpc: f64) -> f64 {
-    if !z_start.is_finite() || !dl_proper_kpc.is_finite() || dl_proper_kpc <= 0.0 {
-        return z_start.max(0.0);
+    if !z_start.is_finite() {
+        return 0.0;
+    }
+    let z_init = z_start.clamp(0.0, Z_HORIZON_MAX);
+    if !dl_proper_kpc.is_finite() || dl_proper_kpc <= 0.0 || z_init >= Z_HORIZON_MAX {
+        return z_init;
     }
     let h0_over_c_per_kpc = (COSMO_H0_KMS_MPC * 1.0e-3) / C_LIGHT_KMS;
     let dz_dl = |z: f64| -> f64 { h0_over_c_per_kpc * (1.0 + z) * cosmo_e_z(z) };
@@ -1018,13 +1026,32 @@ pub fn advance_redshift_proper(z_start: f64, dl_proper_kpc: f64) -> f64 {
     // Sub-step every <= 10 proper Mpc so RK4 maintains < 1e-12 relative accuracy even for Gpc rays
     let n_steps = ((dl_proper_kpc / 10_000.0).ceil() as usize).clamp(1, 100_000);
     let h = dl_proper_kpc / (n_steps as f64);
-    let mut z = z_start.max(0.0);
+    let mut z = z_init;
     for _ in 0..n_steps {
+        if z >= Z_HORIZON_MAX {
+            return Z_HORIZON_MAX;
+        }
         let k1 = dz_dl(z);
-        let k2 = dz_dl(z + 0.5 * h * k1);
-        let k3 = dz_dl(z + 0.5 * h * k2);
-        let k4 = dz_dl(z + h * k3);
-        z += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        let z2 = z + 0.5 * h * k1;
+        if !z2.is_finite() || z2 >= Z_HORIZON_MAX {
+            return Z_HORIZON_MAX;
+        }
+        let k2 = dz_dl(z2);
+        let z3 = z + 0.5 * h * k2;
+        if !z3.is_finite() || z3 >= Z_HORIZON_MAX {
+            return Z_HORIZON_MAX;
+        }
+        let k3 = dz_dl(z3);
+        let z4 = z + h * k3;
+        if !z4.is_finite() || z4 >= Z_HORIZON_MAX {
+            return Z_HORIZON_MAX;
+        }
+        let k4 = dz_dl(z4);
+        let z_next = z + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        if !z_next.is_finite() || z_next >= Z_HORIZON_MAX {
+            return Z_HORIZON_MAX;
+        }
+        z = z_next;
     }
     z
 }
@@ -1045,7 +1072,7 @@ struct RedshiftProperLut {
 impl RedshiftProperLut {
     fn new(z_start: f64, total_length_kpc: f64) -> Self {
         let z0 = if z_start.is_finite() {
-            z_start.max(0.0)
+            z_start.clamp(0.0, Z_HORIZON_MAX)
         } else {
             0.0
         };
@@ -1074,16 +1101,43 @@ impl RedshiftProperLut {
         let mut dz_ds_nodes = Vec::with_capacity(n_steps + 1);
         let mut z = z0;
         z_nodes.push(z);
-        dz_ds_nodes.push(dz_dl(z));
+        dz_ds_nodes.push(if z >= Z_HORIZON_MAX { 0.0 } else { dz_dl(z) });
 
         for _ in 0..n_steps {
+            if z >= Z_HORIZON_MAX {
+                z = Z_HORIZON_MAX;
+                z_nodes.push(z);
+                dz_ds_nodes.push(0.0);
+                continue;
+            }
             let k1 = dz_dl(z);
-            let k2 = dz_dl(z + 0.5 * h * k1);
-            let k3 = dz_dl(z + 0.5 * h * k2);
-            let k4 = dz_dl(z + h * k3);
-            z += (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+            let z2 = z + 0.5 * h * k1;
+            let z_next = if !z2.is_finite() || z2 >= Z_HORIZON_MAX {
+                Z_HORIZON_MAX
+            } else {
+                let k2 = dz_dl(z2);
+                let z3 = z + 0.5 * h * k2;
+                if !z3.is_finite() || z3 >= Z_HORIZON_MAX {
+                    Z_HORIZON_MAX
+                } else {
+                    let k3 = dz_dl(z3);
+                    let z4 = z + h * k3;
+                    if !z4.is_finite() || z4 >= Z_HORIZON_MAX {
+                        Z_HORIZON_MAX
+                    } else {
+                        let k4 = dz_dl(z4);
+                        let cand = z + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+                        if !cand.is_finite() || cand >= Z_HORIZON_MAX {
+                            Z_HORIZON_MAX
+                        } else {
+                            cand
+                        }
+                    }
+                }
+            };
+            z = z_next;
             z_nodes.push(z);
-            dz_ds_nodes.push(dz_dl(z));
+            dz_ds_nodes.push(if z >= Z_HORIZON_MAX { 0.0 } else { dz_dl(z) });
         }
 
         Self {
@@ -1123,7 +1177,12 @@ impl RedshiftProperLut {
         let h11 = t3 - t2;
         let m_a = self.step_kpc * self.dz_ds_nodes[idx];
         let m_b = self.step_kpc * self.dz_ds_nodes[idx + 1];
-        (h00 * z_a + h10 * m_a + h01 * z_b + h11 * m_b).clamp(z_a, z_b)
+        let val = h00 * z_a + h10 * m_a + h01 * z_b + h11 * m_b;
+        if val.is_finite() {
+            val.clamp(z_a, z_b)
+        } else {
+            z_b
+        }
     }
 
     #[inline]
@@ -3200,5 +3259,39 @@ mod tests {
             assert_eq!(res.total_nh_cm2, 0.0);
             assert!(res.multi_messenger.path_length_kpc.is_finite());
         }
+    }
+
+    #[test]
+    fn test_advance_redshift_proper_and_lut_cap_at_horizon_without_inf_or_nan() {
+        // Beyond the cosmic lookback horizon c * t_univ(0) ~ 4.2e6 kpc
+        for &dl in &[5.0e6, 5.0e7, 1.0e12] {
+            let z = advance_redshift_proper(0.0, dl);
+            assert!(z.is_finite(), "advance_redshift_proper(0, {dl}) must be finite, got {z}");
+            assert!(
+                (0.0..=Z_HORIZON_MAX).contains(&z),
+                "expected z in [0, {Z_HORIZON_MAX}], got {z}"
+            );
+            assert!(
+                (z - Z_HORIZON_MAX).abs() < 1e-12,
+                "expected horizon saturation at Z_HORIZON_MAX for dl={dl}, got {z}"
+            );
+
+            let lut = RedshiftProperLut::new(0.0, dl);
+            assert!(lut.z_end().is_finite() && lut.z_end() <= Z_HORIZON_MAX);
+            for frac in [0.0, 0.25, 0.5, 0.85, 0.99, 1.0, 1.5] {
+                let s = frac * dl;
+                let z_eval = lut.eval(s);
+                assert!(
+                    z_eval.is_finite() && (0.0..=Z_HORIZON_MAX).contains(&z_eval),
+                    "RedshiftProperLut::eval({s}) produced non-finite or out-of-range {z_eval}"
+                );
+            }
+        }
+
+        // Non-finite inputs must also remain finite
+        assert_eq!(advance_redshift_proper(f64::NAN, 100.0), 0.0);
+        assert_eq!(advance_redshift_proper(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(advance_redshift_proper(0.5, f64::INFINITY), 0.5);
+        assert_eq!(advance_redshift_proper(0.5, f64::NAN), 0.5);
     }
 }

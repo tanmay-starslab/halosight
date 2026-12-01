@@ -667,8 +667,17 @@ impl InterpCoords4D {
 
     #[inline]
     fn from_log(log_nh: f64, log_z: f64, log_t: f64, redshift: f64) -> Self {
+        let z_safe = if redshift.is_finite() {
+            redshift
+        } else {
+            REDSHIFT_GRID[0]
+        };
+        let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
+        let log_z_safe = if log_z.is_finite() { log_z } else { Z_MIN };
+        let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
+
         // Non-uniform redshift grid [0.0, 0.5, 1.0, 2.0, 3.0]
-        let z_clamped = redshift.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+        let z_clamped = z_safe.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
         let mut iz_r0 = 0usize;
         for (k, &zg) in REDSHIFT_GRID.iter().enumerate().take(Z_RED_LEN - 1) {
             if z_clamped >= zg {
@@ -680,9 +689,11 @@ impl InterpCoords4D {
         let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
 
         let x_nh =
-            ((log_nh.clamp(NH_MIN, NH_MAX) - NH_MIN) / (NH_MAX - NH_MIN)) * (NH_LEN - 1) as f64;
-        let x_z = ((log_z.clamp(Z_MIN, Z_MAX) - Z_MIN) / (Z_MAX - Z_MIN)) * (Z_LEN - 1) as f64;
-        let x_t = ((log_t.clamp(T_MIN, T_MAX) - T_MIN) / (T_MAX - T_MIN)) * (T_LEN - 1) as f64;
+            ((log_nh_safe.clamp(NH_MIN, NH_MAX) - NH_MIN) / (NH_MAX - NH_MIN)) * (NH_LEN - 1) as f64;
+        let x_z =
+            ((log_z_safe.clamp(Z_MIN, Z_MAX) - Z_MIN) / (Z_MAX - Z_MIN)) * (Z_LEN - 1) as f64;
+        let x_t =
+            ((log_t_safe.clamp(T_MIN, T_MAX) - T_MIN) / (T_MAX - T_MIN)) * (T_LEN - 1) as f64;
 
         let i_nh0 = (x_nh.floor() as usize).min(NH_LEN - 2);
         let i_z0 = (x_z.floor() as usize).min(Z_LEN - 2);
@@ -2353,6 +2364,31 @@ mod tests {
                 entry.f_ion,
                 direct
             );
+        }
+    }
+
+    #[test]
+    fn test_interp_coords_4d_from_log_guards_non_finite_inputs() {
+        let bad_cases = [
+            (f64::NAN, -1.0, 5.0, 0.5),
+            (-3.0, f64::NAN, 5.0, 0.5),
+            (-3.0, -1.0, f64::NAN, 0.5),
+            (-3.0, -1.0, 5.0, f64::NAN),
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+        ];
+        for (lnh, lz, lt, z) in bad_cases {
+            let c = InterpCoords4D::from_log(lnh, lz, lt, z);
+            assert!(c.fz_r.is_finite() && (0.0..=1.0).contains(&c.fz_r));
+            assert!(c.f_nh.is_finite() && (0.0..=1.0).contains(&c.f_nh));
+            assert!(c.f_z.is_finite() && (0.0..=1.0).contains(&c.f_z));
+            assert!(c.f_t.is_finite() && (0.0..=1.0).contains(&c.f_t));
+            assert!(c.iz_r0 < Z_RED_LEN - 1);
+            assert!(c.i_nh0 < NH_LEN - 1);
+            assert!(c.i_z0 < Z_LEN - 1);
+            assert!(c.i_t0 < T_LEN - 1);
+            if let Some(logf) = c.eval_log10_fraction(0) {
+                assert!(logf.is_finite());
+            }
         }
     }
 }
