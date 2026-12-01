@@ -943,10 +943,37 @@ struct InflightGuard {
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.inflight.lock() {
-            map.remove(&self.key);
-        }
+        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+        drop(map);
         self.notify.notify_waiters();
+    }
+}
+
+enum InflightSlot {
+    Leader(InflightGuard),
+    Follower(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+}
+
+fn acquire_inflight_slot(
+    inflight: &LocalVizInflightLevels,
+    key: &LocalVizCacheKey,
+) -> InflightSlot {
+    let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(key) {
+        // Pin and register the waiter while still holding `map` so a leader dropping
+        // `InflightGuard` immediately after key lookup cannot lose our wakeup.
+        let mut notified = Box::pin(Arc::clone(existing).notified_owned());
+        notified.as_mut().enable();
+        InflightSlot::Follower(notified)
+    } else {
+        let notify = Arc::new(Notify::new());
+        map.insert(key.clone(), Arc::clone(&notify));
+        InflightSlot::Leader(InflightGuard {
+            inflight: Arc::clone(inflight),
+            key: key.clone(),
+            notify,
+        })
     }
 }
 
@@ -1167,32 +1194,13 @@ async fn get_or_compute_cached_level(
 
         // Single-flight coalescing: if a prewarm or sibling request is already computing this
         // exact `(ver, field, n, level_idx)` cube, await its completion instead of duplicating CPU.
-        let (wait_notify, inflight_guard) = {
-            let mut map = state
-                .local_viz_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&cache_key) {
-                (Some(Arc::clone(existing)), None)
-            } else {
-                let notify = Arc::new(Notify::new());
-                map.insert(cache_key.clone(), Arc::clone(&notify));
-                (
-                    None,
-                    Some(InflightGuard {
-                        inflight: Arc::clone(&state.local_viz_inflight),
-                        key: cache_key.clone(),
-                        notify,
-                    }),
-                )
+        let _inflight_guard = match acquire_inflight_slot(&state.local_viz_inflight, &cache_key) {
+            InflightSlot::Follower(notified) => {
+                notified.await;
+                continue;
             }
+            InflightSlot::Leader(guard) => guard,
         };
-
-        if let Some(notify) = wait_notify {
-            notify.notified().await;
-            continue;
-        }
-        let _inflight_guard = inflight_guard;
 
         // Re-check in-memory cache in case a sibling populated it right before we took the slot
         if let Ok(mut guard) = state.local_viz_cache.write() {
@@ -1631,5 +1639,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_a);
         let _ = std::fs::remove_dir_all(&tmp_b);
         let _ = std::fs::remove_dir_all(&tmp_c);
+    }
+
+    #[tokio::test]
+    async fn test_inflight_follower_does_not_hang_when_leader_drops_immediately() {
+        let inflight = new_local_viz_inflight();
+        let key: LocalVizCacheKey = (42, "nH".to_string(), 16, 0);
+
+        let leader_guard = match acquire_inflight_slot(&inflight, &key) {
+            InflightSlot::Leader(guard) => guard,
+            InflightSlot::Follower(_) => panic!("first caller must become leader"),
+        };
+
+        let follower_a = match acquire_inflight_slot(&inflight, &key) {
+            InflightSlot::Follower(notified) => notified,
+            InflightSlot::Leader(_) => panic!("second caller must become follower"),
+        };
+        let follower_b = match acquire_inflight_slot(&inflight, &key) {
+            InflightSlot::Follower(notified) => notified,
+            InflightSlot::Leader(_) => panic!("third caller must become follower"),
+        };
+
+        // Drop the leader's InflightGuard immediately after followers looked up the key
+        // and released the lock, BEFORE either follower polls its `notified` future.
+        drop(leader_guard);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            follower_a.await;
+            follower_b.await;
+        })
+        .await
+        .expect("followers must not deadlock when leader drops InflightGuard before await");
+
+        assert!(inflight.lock().unwrap().is_empty());
+        assert!(matches!(
+            acquire_inflight_slot(&inflight, &key),
+            InflightSlot::Leader(_)
+        ));
     }
 }
