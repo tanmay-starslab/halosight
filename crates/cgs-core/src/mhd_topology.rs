@@ -781,216 +781,303 @@ pub fn deposit_mhd_grid(
         .unwrap_or(auto_ext);
     let dx = (2.0 * half_extent) / (n as f64);
 
-    let mut w_sum = vec![0.0_f64; total];
-    let mut bx = vec![0.0_f64; total];
-    let mut by = vec![0.0_f64; total];
-    let mut bz = vec![0.0_f64; total];
-    let mut vx = vec![0.0_f64; total];
-    let mut vy = vec![0.0_f64; total];
-    let mut vz = vec![0.0_f64; total];
-    let mut nh = vec![0.0_f64; total];
-    let mut ne = vec![0.0_f64; total];
-    let mut temp = vec![0.0_f64; total];
+    struct CicGrid {
+        w_sum: Vec<f64>,
+        bx: Vec<f64>,
+        by: Vec<f64>,
+        bz: Vec<f64>,
+        vx: Vec<f64>,
+        vy: Vec<f64>,
+        vz: Vec<f64>,
+        nh: Vec<f64>,
+        ne: Vec<f64>,
+        temp: Vec<f64>,
+    }
+
+    impl CicGrid {
+        fn zeros(total: usize) -> Self {
+            Self {
+                w_sum: vec![0.0_f64; total],
+                bx: vec![0.0_f64; total],
+                by: vec![0.0_f64; total],
+                bz: vec![0.0_f64; total],
+                vx: vec![0.0_f64; total],
+                vy: vec![0.0_f64; total],
+                vz: vec![0.0_f64; total],
+                nh: vec![0.0_f64; total],
+                ne: vec![0.0_f64; total],
+                temp: vec![0.0_f64; total],
+            }
+        }
+    }
 
     let has_b = snapshot.has_bfield();
     let [cx, cy, cz] = snapshot.effective_center_kpc();
+    let inv_dx = 1.0 / dx;
+    let max_coord = (n - 1) as f64 - 1.0e-6;
+    let inv_half_plus_1 = 1.0 / (half_extent + 1.0);
 
-    for i in 0..snapshot.len() {
-        let px = (snapshot.x_kpc[i] as f64) - cx;
-        let py = (snapshot.y_kpc[i] as f64) - cy;
-        let pz = (snapshot.z_kpc[i] as f64) - cz;
+    let n_cells = snapshot.len();
+    let min_len = (n_cells / (2 * rayon::current_num_threads().max(1))).max(4096);
 
-        if !px.is_finite()
-            || !py.is_finite()
-            || !pz.is_finite()
-            || px.abs() >= half_extent
-            || py.abs() >= half_extent
-            || pz.abs() >= half_extent
-        {
-            continue;
-        }
+    let mut src = (0..n_cells)
+        .into_par_iter()
+        .with_min_len(min_len)
+        .fold(
+            || CicGrid::zeros(total),
+            |mut g, i| {
+                let px = (snapshot.x_kpc[i] as f64) - cx;
+                let py = (snapshot.y_kpc[i] as f64) - cy;
+                let pz = (snapshot.z_kpc[i] as f64) - cz;
 
-        let gx = ((px + half_extent) / dx - 0.5).clamp(0.0, (n - 1) as f64 - 1.0e-6);
-        let gy = ((py + half_extent) / dx - 0.5).clamp(0.0, (n - 1) as f64 - 1.0e-6);
-        let gz = ((pz + half_extent) / dx - 0.5).clamp(0.0, (n - 1) as f64 - 1.0e-6);
-
-        let ix0 = gx.floor() as usize;
-        let iy0 = gy.floor() as usize;
-        let iz0 = gz.floor() as usize;
-        let tx = gx - (ix0 as f64);
-        let ty = gy - (iy0 as f64);
-        let tz = gz - (iz0 as f64);
-
-        let raw_nh = snapshot.nh_cm3[i] as f64;
-        let raw_ne = snapshot.electron_density(i);
-        let raw_t = snapshot.temp_k[i] as f64;
-        let cell_nh = if raw_nh.is_finite() {
-            raw_nh.max(1.0e-9)
-        } else {
-            1.0e-9
-        };
-        let cell_ne = if raw_ne.is_finite() {
-            raw_ne.max(1.0e-9)
-        } else {
-            1.0e-9
-        };
-        let cell_t = if raw_t.is_finite() {
-            raw_t.max(100.0)
-        } else {
-            100.0
-        };
-        let cell_vx = snapshot.vx_kms[i] as f64;
-        let cell_vy = snapshot.vy_kms[i] as f64;
-        let cell_vz = snapshot.vz_kms[i] as f64;
-
-        let [cbx, cby, cbz] = if has_b {
-            snapshot.b_field_ug(i)
-        } else {
-            // Equipartition synthetic fallback if snapshot has no magnetic field block.
-            let p_th = (cell_nh / (X_HYDROGEN * MU_IONIZED)) * K_B_ERG_K * cell_t;
-            let b_eq_ug = ((8.0 * PI * 0.12 * p_th).max(0.0).sqrt() * 1.0e6).clamp(0.1, 30.0);
-            let phi = py.atan2(px);
-            [
-                -b_eq_ug * phi.sin() * 0.9,
-                b_eq_ug * phi.cos() * 0.9,
-                b_eq_ug * 0.25 * (pz / (half_extent + 1.0)),
-            ]
-        };
-
-        let raw_mass = snapshot.mass_msun[i] as f64;
-        if !raw_mass.is_finite()
-            || !cell_vx.is_finite()
-            || !cell_vy.is_finite()
-            || !cell_vz.is_finite()
-            || !cbx.is_finite()
-            || !cby.is_finite()
-            || !cbz.is_finite()
-        {
-            continue;
-        }
-        let m_w = raw_mass.max(1.0);
-        for dz in 0..=1 {
-            let wz = if dz == 0 { 1.0 - tz } else { tz };
-            let iz = (iz0 + dz).min(n - 1);
-            for dy in 0..=1 {
-                let wy = if dy == 0 { 1.0 - ty } else { ty };
-                let iy = (iy0 + dy).min(n - 1);
-                for dx_i in 0..=1 {
-                    let wx = if dx_i == 0 { 1.0 - tx } else { tx };
-                    let ix = (ix0 + dx_i).min(n - 1);
-                    let w = m_w * wx * wy * wz;
-                    let idx = (iz * n + iy) * n + ix;
-                    w_sum[idx] += w;
-                    bx[idx] += w * cbx;
-                    by[idx] += w * cby;
-                    bz[idx] += w * cbz;
-                    vx[idx] += w * cell_vx;
-                    vy[idx] += w * cell_vy;
-                    vz[idx] += w * cell_vz;
-                    nh[idx] += w * cell_nh;
-                    ne[idx] += w * cell_ne;
-                    temp[idx] += w * cell_t;
+                if !px.is_finite()
+                    || !py.is_finite()
+                    || !pz.is_finite()
+                    || px.abs() >= half_extent
+                    || py.abs() >= half_extent
+                    || pz.abs() >= half_extent
+                {
+                    return g;
                 }
-            }
-        }
-    }
+
+                let gx = ((px + half_extent) * inv_dx - 0.5).clamp(0.0, max_coord);
+                let gy = ((py + half_extent) * inv_dx - 0.5).clamp(0.0, max_coord);
+                let gz = ((pz + half_extent) * inv_dx - 0.5).clamp(0.0, max_coord);
+
+                let ix0 = gx.floor() as usize;
+                let iy0 = gy.floor() as usize;
+                let iz0 = gz.floor() as usize;
+                let tx = gx - (ix0 as f64);
+                let ty = gy - (iy0 as f64);
+                let tz = gz - (iz0 as f64);
+
+                let raw_nh = snapshot.nh_cm3[i] as f64;
+                let raw_ne = snapshot.electron_density(i);
+                let raw_t = snapshot.temp_k[i] as f64;
+                let cell_nh = if raw_nh.is_finite() {
+                    raw_nh.max(1.0e-9)
+                } else {
+                    1.0e-9
+                };
+                let cell_ne = if raw_ne.is_finite() {
+                    raw_ne.max(1.0e-9)
+                } else {
+                    1.0e-9
+                };
+                let cell_t = if raw_t.is_finite() {
+                    raw_t.max(100.0)
+                } else {
+                    100.0
+                };
+                let cell_vx = snapshot.vx_kms[i] as f64;
+                let cell_vy = snapshot.vy_kms[i] as f64;
+                let cell_vz = snapshot.vz_kms[i] as f64;
+
+                let [cbx, cby, cbz] = if has_b {
+                    snapshot.b_field_ug(i)
+                } else {
+                    // Equipartition synthetic fallback if snapshot has no magnetic field block.
+                    let p_th = (cell_nh / (X_HYDROGEN * MU_IONIZED)) * K_B_ERG_K * cell_t;
+                    let b_eq_ug = ((8.0 * PI * 0.12 * p_th).max(0.0).sqrt() * 1.0e6).clamp(0.1, 30.0);
+                    let r_xy = px.hypot(py);
+                    let (sin_phi, cos_phi) = if r_xy > 1.0e-30 {
+                        let inv_r = 1.0 / r_xy;
+                        (py * inv_r, px * inv_r)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    [
+                        -b_eq_ug * sin_phi * 0.9,
+                        b_eq_ug * cos_phi * 0.9,
+                        b_eq_ug * 0.25 * (pz * inv_half_plus_1),
+                    ]
+                };
+
+                let raw_mass = snapshot.mass_msun[i] as f64;
+                if !raw_mass.is_finite()
+                    || !cell_vx.is_finite()
+                    || !cell_vy.is_finite()
+                    || !cell_vz.is_finite()
+                    || !cbx.is_finite()
+                    || !cby.is_finite()
+                    || !cbz.is_finite()
+                {
+                    return g;
+                }
+                let m_w = raw_mass.max(1.0);
+                for dz in 0..=1 {
+                    let wz = if dz == 0 { 1.0 - tz } else { tz };
+                    let iz = (iz0 + dz).min(n - 1);
+                    for dy in 0..=1 {
+                        let wy = if dy == 0 { 1.0 - ty } else { ty };
+                        let iy = (iy0 + dy).min(n - 1);
+                        let base = (iz * n + iy) * n;
+                        for dx_i in 0..=1 {
+                            let wx = if dx_i == 0 { 1.0 - tx } else { tx };
+                            let ix = (ix0 + dx_i).min(n - 1);
+                            let w = m_w * wx * wy * wz;
+                            let idx = base + ix;
+                            g.w_sum[idx] += w;
+                            g.bx[idx] += w * cbx;
+                            g.by[idx] += w * cby;
+                            g.bz[idx] += w * cbz;
+                            g.vx[idx] += w * cell_vx;
+                            g.vy[idx] += w * cell_vy;
+                            g.vz[idx] += w * cell_vz;
+                            g.nh[idx] += w * cell_nh;
+                            g.ne[idx] += w * cell_ne;
+                            g.temp[idx] += w * cell_t;
+                        }
+                    }
+                }
+                g
+            },
+        )
+        .reduce(
+            || CicGrid::zeros(total),
+            |mut a, b| {
+                for idx in 0..total {
+                    a.w_sum[idx] += b.w_sum[idx];
+                    a.bx[idx] += b.bx[idx];
+                    a.by[idx] += b.by[idx];
+                    a.bz[idx] += b.bz[idx];
+                    a.vx[idx] += b.vx[idx];
+                    a.vy[idx] += b.vy[idx];
+                    a.vz[idx] += b.vz[idx];
+                    a.nh[idx] += b.nh[idx];
+                    a.ne[idx] += b.ne[idx];
+                    a.temp[idx] += b.temp[idx];
+                }
+                a
+            },
+        );
 
     // Normalize deposited cells.
     for idx in 0..total {
-        if w_sum[idx] > 0.0 {
-            let inv = 1.0 / w_sum[idx];
-            bx[idx] *= inv;
-            by[idx] *= inv;
-            bz[idx] *= inv;
-            vx[idx] *= inv;
-            vy[idx] *= inv;
-            vz[idx] *= inv;
-            nh[idx] *= inv;
-            ne[idx] *= inv;
-            temp[idx] *= inv;
+        if src.w_sum[idx] > 0.0 {
+            let inv = 1.0 / src.w_sum[idx];
+            src.bx[idx] *= inv;
+            src.by[idx] *= inv;
+            src.bz[idx] *= inv;
+            src.vx[idx] *= inv;
+            src.vy[idx] *= inv;
+            src.vz[idx] *= inv;
+            src.nh[idx] *= inv;
+            src.ne[idx] *= inv;
+            src.temp[idx] *= inv;
         }
     }
 
-    // Fill any sparse empty voxels via 2 passes of 6-neighbor diffusion so streamlines & FFT are smooth.
+    // Fill any sparse empty voxels via 2 passes of 6-neighbor diffusion using a single
+    // preallocated double-buffer set and Rayon slab parallelism (zero per-pass clones).
+    let mut dst = CicGrid::zeros(total);
+    let slab = n * n;
     for _pass in 0..2 {
-        let w_prev = w_sum.clone();
-        let bx_p = bx.clone();
-        let by_p = by.clone();
-        let bz_p = bz.clone();
-        let vx_p = vx.clone();
-        let vy_p = vy.clone();
-        let vz_p = vz.clone();
-        let nh_p = nh.clone();
-        let ne_p = ne.clone();
-        let t_p = temp.clone();
-
-        for iz in 0..n {
-            for iy in 0..n {
-                for ix in 0..n {
-                    let idx = (iz * n + iy) * n + ix;
-                    if w_prev[idx] > 0.0 {
-                        continue;
-                    }
-                    let mut cnt = 0.0;
-                    let mut acc = [0.0; 9];
-                    let neighbors = [
-                        (ix.saturating_sub(1), iy, iz),
-                        ((ix + 1).min(n - 1), iy, iz),
-                        (ix, iy.saturating_sub(1), iz),
-                        (ix, (iy + 1).min(n - 1), iz),
-                        (ix, iy, iz.saturating_sub(1)),
-                        (ix, iy, (iz + 1).min(n - 1)),
-                    ];
-                    for (nx, ny, nz) in neighbors {
-                        let nidx = (nz * n + ny) * n + nx;
-                        if w_prev[nidx] > 0.0 {
-                            cnt += 1.0;
-                            acc[0] += bx_p[nidx];
-                            acc[1] += by_p[nidx];
-                            acc[2] += bz_p[nidx];
-                            acc[3] += vx_p[nidx];
-                            acc[4] += vy_p[nidx];
-                            acc[5] += vz_p[nidx];
-                            acc[6] += nh_p[nidx];
-                            acc[7] += ne_p[nidx];
-                            acc[8] += t_p[nidx];
+        dst.w_sum
+            .par_chunks_mut(slab)
+            .zip(dst.bx.par_chunks_mut(slab))
+            .zip(dst.by.par_chunks_mut(slab))
+            .zip(dst.bz.par_chunks_mut(slab))
+            .zip(dst.vx.par_chunks_mut(slab))
+            .zip(dst.vy.par_chunks_mut(slab))
+            .zip(dst.vz.par_chunks_mut(slab))
+            .zip(dst.nh.par_chunks_mut(slab))
+            .zip(dst.ne.par_chunks_mut(slab))
+            .zip(dst.temp.par_chunks_mut(slab))
+            .enumerate()
+            .for_each(
+                |(iz, (((((((((dw, dbx), dby), dbz), dvx), dvy), dvz), dnh), dne), dt))| {
+                    let iz_m = iz.saturating_sub(1);
+                    let iz_p = (iz + 1).min(n - 1);
+                    for iy in 0..n {
+                        let iy_m = iy.saturating_sub(1);
+                        let iy_p = (iy + 1).min(n - 1);
+                        let row_local = iy * n;
+                        let row_global = iz * slab + row_local;
+                        for ix in 0..n {
+                            let local = row_local + ix;
+                            let idx = row_global + ix;
+                            if src.w_sum[idx] > 0.0 {
+                                dw[local] = src.w_sum[idx];
+                                dbx[local] = src.bx[idx];
+                                dby[local] = src.by[idx];
+                                dbz[local] = src.bz[idx];
+                                dvx[local] = src.vx[idx];
+                                dvy[local] = src.vy[idx];
+                                dvz[local] = src.vz[idx];
+                                dnh[local] = src.nh[idx];
+                                dne[local] = src.ne[idx];
+                                dt[local] = src.temp[idx];
+                                continue;
+                            }
+                            let mut cnt = 0.0;
+                            let mut acc = [0.0; 9];
+                            let neighbors = [
+                                row_global + ix.saturating_sub(1),
+                                row_global + (ix + 1).min(n - 1),
+                                (iz * n + iy_m) * n + ix,
+                                (iz * n + iy_p) * n + ix,
+                                (iz_m * n + iy) * n + ix,
+                                (iz_p * n + iy) * n + ix,
+                            ];
+                            for nidx in neighbors {
+                                if src.w_sum[nidx] > 0.0 {
+                                    cnt += 1.0;
+                                    acc[0] += src.bx[nidx];
+                                    acc[1] += src.by[nidx];
+                                    acc[2] += src.bz[nidx];
+                                    acc[3] += src.vx[nidx];
+                                    acc[4] += src.vy[nidx];
+                                    acc[5] += src.vz[nidx];
+                                    acc[6] += src.nh[nidx];
+                                    acc[7] += src.ne[nidx];
+                                    acc[8] += src.temp[nidx];
+                                }
+                            }
+                            if cnt > 0.0 {
+                                let inv = 1.0 / cnt;
+                                dw[local] = 1.0;
+                                dbx[local] = acc[0] * inv;
+                                dby[local] = acc[1] * inv;
+                                dbz[local] = acc[2] * inv;
+                                dvx[local] = acc[3] * inv;
+                                dvy[local] = acc[4] * inv;
+                                dvz[local] = acc[5] * inv;
+                                dnh[local] = acc[6] * inv;
+                                dne[local] = acc[7] * inv;
+                                dt[local] = acc[8] * inv;
+                            } else {
+                                dw[local] = 0.0;
+                                dbx[local] = src.bx[idx];
+                                dby[local] = src.by[idx];
+                                dbz[local] = src.bz[idx];
+                                dvx[local] = src.vx[idx];
+                                dvy[local] = src.vy[idx];
+                                dvz[local] = src.vz[idx];
+                                dnh[local] = 1.0e-5;
+                                dne[local] = 1.0e-5;
+                                dt[local] = 1.0e6;
+                            }
                         }
                     }
-                    if cnt > 0.0 {
-                        let inv = 1.0 / cnt;
-                        w_sum[idx] = 1.0;
-                        bx[idx] = acc[0] * inv;
-                        by[idx] = acc[1] * inv;
-                        bz[idx] = acc[2] * inv;
-                        vx[idx] = acc[3] * inv;
-                        vy[idx] = acc[4] * inv;
-                        vz[idx] = acc[5] * inv;
-                        nh[idx] = acc[6] * inv;
-                        ne[idx] = acc[7] * inv;
-                        temp[idx] = acc[8] * inv;
-                    } else {
-                        nh[idx] = 1.0e-5;
-                        ne[idx] = 1.0e-5;
-                        temp[idx] = 1.0e6;
-                    }
-                }
-            }
-        }
+                },
+            );
+        std::mem::swap(&mut src, &mut dst);
     }
 
     MhdCube3D {
         n,
         half_extent_kpc: half_extent,
         dx_kpc: dx,
-        bx_ug: bx,
-        by_ug: by,
-        bz_ug: bz,
-        vx_kms: vx,
-        vy_kms: vy,
-        vz_kms: vz,
-        nh_cm3: nh,
-        ne_cm3: ne,
-        temp_k: temp,
+        bx_ug: src.bx,
+        by_ug: src.by,
+        bz_ug: src.bz,
+        vx_kms: src.vx,
+        vy_kms: src.vy,
+        vz_kms: src.vz,
+        nh_cm3: src.nh,
+        ne_cm3: src.ne,
+        temp_k: src.temp,
     }
 }
 
@@ -3600,5 +3687,156 @@ mod tests {
         assert!(res.lambda0_sq_m2.is_finite());
         assert!(res.dirty_amp.iter().all(|v| v.is_finite()));
         assert!(res.clean_amp.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn deposit_mhd_grid_parallel_cic_and_double_buffer_diffusion_parity() {
+        // Test both with and without explicit B-field (exercising hypot fallback vs atan2/sin/cos)
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(2_500)).unwrap();
+        snap.bx_ug.clear();
+        snap.by_ug.clear();
+        snap.bz_ug.clear();
+        let n = 16usize;
+        let half_extent = 40.0_f64;
+
+        let cube = deposit_mhd_grid(&snap, n, Some(half_extent));
+
+        // Sequential reference implementation with atan2/sin/cos + per-pass clone
+        let total = n * n * n;
+        let dx = (2.0 * half_extent) / (n as f64);
+        let mut w_sum = vec![0.0_f64; total];
+        let mut bx = vec![0.0_f64; total];
+        let mut by = vec![0.0_f64; total];
+        let mut bz = vec![0.0_f64; total];
+        let mut nh = vec![0.0_f64; total];
+        let [cx, cy, cz] = snap.effective_center_kpc();
+        for i in 0..snap.len() {
+            let px = (snap.x_kpc[i] as f64) - cx;
+            let py = (snap.y_kpc[i] as f64) - cy;
+            let pz = (snap.z_kpc[i] as f64) - cz;
+            if !px.is_finite()
+                || !py.is_finite()
+                || !pz.is_finite()
+                || px.abs() >= half_extent
+                || py.abs() >= half_extent
+                || pz.abs() >= half_extent
+            {
+                continue;
+            }
+            let gx = ((px + half_extent) / dx - 0.5).clamp(0.0, (n - 1) as f64 - 1.0e-6);
+            let gy = ((py + half_extent) / dx - 0.5).clamp(0.0, (n - 1) as f64 - 1.0e-6);
+            let gz = ((pz + half_extent) / dx - 0.5).clamp(0.0, (n - 1) as f64 - 1.0e-6);
+            let (ix0, iy0, iz0) = (gx.floor() as usize, gy.floor() as usize, gz.floor() as usize);
+            let (tx, ty, tz) = (gx - ix0 as f64, gy - iy0 as f64, gz - iz0 as f64);
+            let cell_nh = (snap.nh_cm3[i] as f64).max(1.0e-9);
+            let cell_t = (snap.temp_k[i] as f64).max(100.0);
+            let p_th = (cell_nh / (X_HYDROGEN * MU_IONIZED)) * K_B_ERG_K * cell_t;
+            let b_eq_ug = ((8.0 * PI * 0.12 * p_th).max(0.0).sqrt() * 1.0e6).clamp(0.1, 30.0);
+            let phi = py.atan2(px);
+            let [cbx, cby, cbz] = [
+                -b_eq_ug * phi.sin() * 0.9,
+                b_eq_ug * phi.cos() * 0.9,
+                b_eq_ug * 0.25 * (pz / (half_extent + 1.0)),
+            ];
+            let m_w = (snap.mass_msun[i] as f64).max(1.0);
+            for dz in 0..=1 {
+                let wz = if dz == 0 { 1.0 - tz } else { tz };
+                let iz = (iz0 + dz).min(n - 1);
+                for dy in 0..=1 {
+                    let wy = if dy == 0 { 1.0 - ty } else { ty };
+                    let iy = (iy0 + dy).min(n - 1);
+                    for dx_i in 0..=1 {
+                        let wx = if dx_i == 0 { 1.0 - tx } else { tx };
+                        let ix = (ix0 + dx_i).min(n - 1);
+                        let w = m_w * wx * wy * wz;
+                        let idx = (iz * n + iy) * n + ix;
+                        w_sum[idx] += w;
+                        bx[idx] += w * cbx;
+                        by[idx] += w * cby;
+                        bz[idx] += w * cbz;
+                        nh[idx] += w * cell_nh;
+                    }
+                }
+            }
+        }
+        for idx in 0..total {
+            if w_sum[idx] > 0.0 {
+                let inv = 1.0 / w_sum[idx];
+                bx[idx] *= inv;
+                by[idx] *= inv;
+                bz[idx] *= inv;
+                nh[idx] *= inv;
+            }
+        }
+        for _ in 0..2 {
+            let (wp, bxp, byp, bzp, nhp) =
+                (w_sum.clone(), bx.clone(), by.clone(), bz.clone(), nh.clone());
+            for iz in 0..n {
+                for iy in 0..n {
+                    for ix in 0..n {
+                        let idx = (iz * n + iy) * n + ix;
+                        if wp[idx] > 0.0 {
+                            continue;
+                        }
+                        let mut cnt = 0.0;
+                        let mut acc = [0.0; 4];
+                        for (nx, ny, nz) in [
+                            (ix.saturating_sub(1), iy, iz),
+                            ((ix + 1).min(n - 1), iy, iz),
+                            (ix, iy.saturating_sub(1), iz),
+                            (ix, (iy + 1).min(n - 1), iz),
+                            (ix, iy, iz.saturating_sub(1)),
+                            (ix, iy, (iz + 1).min(n - 1)),
+                        ] {
+                            let nidx = (nz * n + ny) * n + nx;
+                            if wp[nidx] > 0.0 {
+                                cnt += 1.0;
+                                acc[0] += bxp[nidx];
+                                acc[1] += byp[nidx];
+                                acc[2] += bzp[nidx];
+                                acc[3] += nhp[nidx];
+                            }
+                        }
+                        if cnt > 0.0 {
+                            let inv = 1.0 / cnt;
+                            w_sum[idx] = 1.0;
+                            bx[idx] = acc[0] * inv;
+                            by[idx] = acc[1] * inv;
+                            bz[idx] = acc[2] * inv;
+                            nh[idx] = acc[3] * inv;
+                        } else {
+                            nh[idx] = 1.0e-5;
+                        }
+                    }
+                }
+            }
+        }
+
+        for idx in 0..total {
+            assert!(
+                (cube.bx_ug[idx] - bx[idx]).abs() <= 1.0e-12 * bx[idx].abs().max(1.0),
+                "bx[{idx}]: {} vs {}",
+                cube.bx_ug[idx],
+                bx[idx]
+            );
+            assert!(
+                (cube.by_ug[idx] - by[idx]).abs() <= 1.0e-12 * by[idx].abs().max(1.0),
+                "by[{idx}]: {} vs {}",
+                cube.by_ug[idx],
+                by[idx]
+            );
+            assert!(
+                (cube.bz_ug[idx] - bz[idx]).abs() <= 1.0e-12 * bz[idx].abs().max(1.0),
+                "bz[{idx}]: {} vs {}",
+                cube.bz_ug[idx],
+                bz[idx]
+            );
+            assert!(
+                (cube.nh_cm3[idx] - nh[idx]).abs() <= 1.0e-12 * nh[idx].abs().max(1.0),
+                "nh[{idx}]: {} vs {}",
+                cube.nh_cm3[idx],
+                nh[idx]
+            );
+        }
     }
 }

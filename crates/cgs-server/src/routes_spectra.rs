@@ -1392,9 +1392,9 @@ pub(crate) async fn ray_cast_handler(
         let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
         let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
         let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
-        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
-        let kin_refs: Vec<SpectrumKinematics> =
-            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
+        let kin_refs: Vec<&SpectrumKinematics> =
+            spectra.iter().map(|s| &s.kinematics).collect();
         let diag = flag_sightline_anomalies(
             &loaded.snapshot,
             &rc.samples,
@@ -2188,9 +2188,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             snr,
             &sanitized,
         );
-        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
-        let kin_refs: Vec<SpectrumKinematics> =
-            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
+        let kin_refs: Vec<&SpectrumKinematics> =
+            spectra.iter().map(|s| &s.kinematics).collect();
         let diag = flag_sightline_anomalies(
             &loaded.snapshot,
             &rc.samples,

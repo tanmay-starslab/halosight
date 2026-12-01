@@ -1410,6 +1410,9 @@ fn project_snapshot_matched(
                 col_ovi: vec![0.0; n_pix],
             };
             let need_non_ion = !field.is_ion_column();
+            let mut stencil: Vec<(usize, f64)> = Vec::with_capacity(1089);
+            let mut wx_buf = [0.0_f64; 33];
+            let mut dx2_buf = [0.0_f64; 33];
 
             for i in start..end {
                 let dx = snap.x_kpc[i] as f64 - center[0];
@@ -1469,7 +1472,7 @@ fn project_snapshot_matched(
                         CompareField::Z => met,
                         CompareField::K => {
                             let ne = (nh * NE_OVER_NH_IONIZED).max(1.0e-12);
-                            K_B_KEV * temp * ne.powf(-2.0 / 3.0)
+                            K_B_KEV * temp * (ne * ne).cbrt().recip()
                         }
                         CompareField::Pth => {
                             let ne = (nh * NE_OVER_NH_IONIZED).max(1.0e-12);
@@ -1481,21 +1484,38 @@ fn project_snapshot_matched(
                     0.0
                 };
 
+                let r2_max = 4.41 * h_pix * h_pix;
                 let inv_2s2 = 1.0 / (2.0 * h_pix * h_pix);
                 let y_min = (iy0 - reach).max(0) as usize;
                 let y_max = (iy0 + reach).min(grid_size as isize - 1) as usize;
                 let x_min = (ix0 - reach).max(0) as usize;
                 let x_max = (ix0 + reach).min(grid_size as isize - 1) as usize;
+                let x_len = x_max - x_min + 1;
 
-                // Normalized Gaussian footprint weights
+                // Separable 2D Gaussian footprint weights: exp(-(dx^2+dy^2)*inv_2s2) = wx[dx] * wy[dy]
+                // with at most 33 + 33 1D exp() calls and single-pass stencil capture.
+                for k in 0..x_len {
+                    let dx_p = ((x_min + k) as f64) - fx;
+                    let dx2 = dx_p * dx_p;
+                    dx2_buf[k] = dx2;
+                    wx_buf[k] = (-dx2 * inv_2s2).exp();
+                }
+
+                stencil.clear();
                 let mut w_sum = 0.0;
                 for py in y_min..=y_max {
                     let dy_p = (py as f64) - fy;
-                    for px in x_min..=x_max {
-                        let dx_p = (px as f64) - fx;
-                        let r2 = dx_p * dx_p + dy_p * dy_p;
-                        if r2 <= 4.41 * h_pix * h_pix {
-                            w_sum += (-r2 * inv_2s2).exp();
+                    let dy2 = dy_p * dy_p;
+                    if dy2 > r2_max {
+                        continue;
+                    }
+                    let wy = (-dy2 * inv_2s2).exp();
+                    let row = py * grid_size;
+                    for k in 0..x_len {
+                        if dx2_buf[k] + dy2 <= r2_max {
+                            let w = wx_buf[k] * wy;
+                            w_sum += w;
+                            stencil.push((row + x_min + k, w));
                         }
                     }
                 }
@@ -1504,28 +1524,18 @@ fn project_snapshot_matched(
                 }
                 let inv_w = 1.0 / w_sum;
 
-                for py in y_min..=y_max {
-                    let dy_p = (py as f64) - fy;
-                    let row = py * grid_size;
-                    for px in x_min..=x_max {
-                        let dx_p = (px as f64) - fx;
-                        let r2 = dx_p * dx_p + dy_p * dy_p;
-                        if r2 > 4.41 * h_pix * h_pix {
-                            continue;
-                        }
-                        let w = (-r2 * inv_2s2).exp() * inv_w;
-                        let idx = row + px;
-                        acc.col_hi[idx] += w * dcol_hi;
-                        acc.col_mgii[idx] += w * dcol_mgii;
-                        acc.col_civ[idx] += w * dcol_civ;
-                        acc.col_ovi[idx] += w * dcol_ovi;
-                        if need_non_ion {
-                            let mw = w * mass;
-                            acc.field_num[idx] += mw * field_val;
-                            acc.field_den[idx] += mw;
-                        } else {
-                            acc.field_den[idx] += w * mass;
-                        }
+                for &(idx, w_raw) in &stencil {
+                    let w = w_raw * inv_w;
+                    acc.col_hi[idx] += w * dcol_hi;
+                    acc.col_mgii[idx] += w * dcol_mgii;
+                    acc.col_civ[idx] += w * dcol_civ;
+                    acc.col_ovi[idx] += w * dcol_ovi;
+                    if need_non_ion {
+                        let mw = w * mass;
+                        acc.field_num[idx] += mw * field_val;
+                        acc.field_den[idx] += mw;
+                    } else {
+                        acc.field_den[idx] += w * mass;
                     }
                 }
             }
@@ -1755,26 +1765,44 @@ fn compute_phase_space_diff(
     let d_nh = (PHASE_LOG_NH_MAX - PHASE_LOG_NH_MIN) / (n_bins as f64);
     let d_t = (PHASE_LOG_T_MAX - PHASE_LOG_T_MIN) / (n_bins as f64);
 
+    let inv_d_nh = 1.0 / d_nh;
+    let inv_d_t = 1.0 / d_t;
+
     let build_hist = |snap: &GasSnapshot| -> Vec<f64> {
-        let mut h = vec![0.0_f64; n2];
-        let mut total = 0.0_f64;
-        for i in 0..snap.len() {
-            let nh = (snap.nh_cm3[i] as f64).max(1.0e-12).log10();
-            let tt = (snap.temp_k[i] as f64).max(10.0).log10();
-            let m = (snap.mass_msun[i] as f64).max(0.0);
-            if m <= 0.0 {
-                continue;
-            }
-            let bx = (((nh - PHASE_LOG_NH_MIN) / d_nh).floor() as isize)
-                .clamp(0, n_bins as isize - 1) as usize;
-            let by = (((tt - PHASE_LOG_T_MIN) / d_t).floor() as isize)
-                .clamp(0, n_bins as isize - 1) as usize;
-            h[by * n_bins + bx] += m;
-            total += m;
-        }
+        let (mut h, total) = (0..snap.len())
+            .into_par_iter()
+            .with_min_len(4096)
+            .fold(
+                || (vec![0.0_f64; n2], 0.0_f64),
+                |(mut local_h, mut local_total), i| {
+                    let m = (snap.mass_msun[i] as f64).max(0.0);
+                    if m <= 0.0 {
+                        return (local_h, local_total);
+                    }
+                    let nh = (snap.nh_cm3[i] as f64).max(1.0e-12).log10();
+                    let tt = (snap.temp_k[i] as f64).max(10.0).log10();
+                    let bx = (((nh - PHASE_LOG_NH_MIN) * inv_d_nh).floor() as isize)
+                        .clamp(0, n_bins as isize - 1) as usize;
+                    let by = (((tt - PHASE_LOG_T_MIN) * inv_d_t).floor() as isize)
+                        .clamp(0, n_bins as isize - 1) as usize;
+                    local_h[by * n_bins + bx] += m;
+                    local_total += m;
+                    (local_h, local_total)
+                },
+            )
+            .reduce(
+                || (vec![0.0_f64; n2], 0.0_f64),
+                |(mut a_h, a_t), (b_h, b_t)| {
+                    for (dst, src) in a_h.iter_mut().zip(b_h.iter()) {
+                        *dst += *src;
+                    }
+                    (a_h, a_t + b_t)
+                },
+            );
         if total > 0.0 {
+            let inv_total = 1.0 / total;
             for v in &mut h {
-                *v /= total;
+                *v *= inv_total;
             }
         }
         h
@@ -2616,5 +2644,141 @@ mod tests {
         assert!(res.radial_profiles[0].log_ne_a > res.radial_profiles[0].log_ne_b);
         assert!(res.apj_latex.contains("\\begin{deluxetable}"));
         assert!(res.csv_summary.contains("r_over_r200"));
+    }
+
+    #[test]
+    fn multisim_compare_separable_gaussian_and_parallel_phase_hist_parity() {
+        // 1. Separable 2D Gaussian splatting vs naive non-separable 2-pass exp() (<= 1e-12 rel err)
+        let grid_size = 32usize;
+        let h_pix = 4.3_f64;
+        let reach = (h_pix * 2.1).ceil() as isize;
+        let fx = 14.37_f64;
+        let fy = 17.82_f64;
+        let ix0 = fx.round() as isize;
+        let iy0 = fy.round() as isize;
+        let y_min = (iy0 - reach).max(0) as usize;
+        let y_max = (iy0 + reach).min(grid_size as isize - 1) as usize;
+        let x_min = (ix0 - reach).max(0) as usize;
+        let x_max = (ix0 + reach).min(grid_size as isize - 1) as usize;
+        let inv_2s2 = 1.0 / (2.0 * h_pix * h_pix);
+        let r2_max = 4.41 * h_pix * h_pix;
+
+        // Naive reference
+        let mut ref_w_sum = 0.0_f64;
+        for py in y_min..=y_max {
+            let dy_p = (py as f64) - fy;
+            for px in x_min..=x_max {
+                let dx_p = (px as f64) - fx;
+                let r2 = dx_p * dx_p + dy_p * dy_p;
+                if r2 <= r2_max {
+                    ref_w_sum += (-r2 * inv_2s2).exp();
+                }
+            }
+        }
+        let mut ref_grid = vec![0.0_f64; grid_size * grid_size];
+        for py in y_min..=y_max {
+            let dy_p = (py as f64) - fy;
+            for px in x_min..=x_max {
+                let dx_p = (px as f64) - fx;
+                let r2 = dx_p * dx_p + dy_p * dy_p;
+                if r2 <= r2_max {
+                    ref_grid[py * grid_size + px] = (-r2 * inv_2s2).exp() / ref_w_sum;
+                }
+            }
+        }
+
+        // Separable fast path
+        let x_len = x_max - x_min + 1;
+        let mut wx_buf = [0.0_f64; 33];
+        let mut dx2_buf = [0.0_f64; 33];
+        for k in 0..x_len {
+            let dx_p = ((x_min + k) as f64) - fx;
+            let dx2 = dx_p * dx_p;
+            dx2_buf[k] = dx2;
+            wx_buf[k] = (-dx2 * inv_2s2).exp();
+        }
+        let mut fast_w_sum = 0.0_f64;
+        let mut stencil = Vec::new();
+        for py in y_min..=y_max {
+            let dy_p = (py as f64) - fy;
+            let dy2 = dy_p * dy_p;
+            if dy2 > r2_max {
+                continue;
+            }
+            let wy = (-dy2 * inv_2s2).exp();
+            let row = py * grid_size;
+            for k in 0..x_len {
+                if dx2_buf[k] + dy2 <= r2_max {
+                    let w = wx_buf[k] * wy;
+                    fast_w_sum += w;
+                    stencil.push((row + x_min + k, w));
+                }
+            }
+        }
+        let mut fast_grid = vec![0.0_f64; grid_size * grid_size];
+        for &(idx, w_raw) in &stencil {
+            fast_grid[idx] = w_raw / fast_w_sum;
+        }
+        for idx in 0..(grid_size * grid_size) {
+            let err = (fast_grid[idx] - ref_grid[idx]).abs();
+            assert!(
+                err <= 1.0e-12 * ref_grid[idx].abs().max(1.0e-15),
+                "separable Gaussian pixel {idx}: err={err:.3e}"
+            );
+        }
+
+        // 2. cbrt().recip() parity vs powf(-2/3)
+        for &ne in &[1.0e-12_f64, 1.0e-6, 1.0e-3, 0.15, 12.5, 1.0e4] {
+            let ref_val = ne.powf(-2.0 / 3.0);
+            let fast_val = (ne * ne).cbrt().recip();
+            let rel_err = (fast_val - ref_val).abs() / ref_val;
+            assert!(rel_err <= 1.0e-12, "ne={ne}: rel_err={rel_err:.3e}");
+        }
+
+        // 3. Parallel compute_phase_space_diff vs sequential reference histogram
+        let (snap_a, _) = synthesize_suite_snapshot(&SimTargetSpec::preset_eagle_mw());
+        let (snap_b, _) = synthesize_suite_snapshot(&SimTargetSpec::preset_fire2_m12i());
+        let n_bins = 24usize;
+        let (diff_par, w1_par, w1_nh_par, w1_t_par) =
+            compute_phase_space_diff(&snap_a, &snap_b, n_bins);
+
+        let d_nh = (PHASE_LOG_NH_MAX - PHASE_LOG_NH_MIN) / (n_bins as f64);
+        let d_t = (PHASE_LOG_T_MAX - PHASE_LOG_T_MIN) / (n_bins as f64);
+        let seq_hist = |snap: &GasSnapshot| -> Vec<f64> {
+            let mut h = vec![0.0_f64; n_bins * n_bins];
+            let mut total = 0.0_f64;
+            for i in 0..snap.len() {
+                let nh = (snap.nh_cm3[i] as f64).max(1.0e-12).log10();
+                let tt = (snap.temp_k[i] as f64).max(10.0).log10();
+                let m = (snap.mass_msun[i] as f64).max(0.0);
+                if m <= 0.0 {
+                    continue;
+                }
+                let bx = (((nh - PHASE_LOG_NH_MIN) / d_nh).floor() as isize)
+                    .clamp(0, n_bins as isize - 1) as usize;
+                let by = (((tt - PHASE_LOG_T_MIN) / d_t).floor() as isize)
+                    .clamp(0, n_bins as isize - 1) as usize;
+                h[by * n_bins + bx] += m;
+                total += m;
+            }
+            if total > 0.0 {
+                for v in &mut h {
+                    *v /= total;
+                }
+            }
+            h
+        };
+        let ha_seq = seq_hist(&snap_a);
+        let hb_seq = seq_hist(&snap_b);
+        assert!(w1_par.is_finite() && w1_nh_par.is_finite() && w1_t_par.is_finite());
+        for idx in 0..(n_bins * n_bins) {
+            let ref_diff = (ha_seq[idx] - hb_seq[idx]) as f32;
+            assert!(
+                (diff_par.phase_diff[idx] - ref_diff).abs() <= 1.0e-6,
+                "phase bin {idx}: par={} vs seq={}",
+                diff_par.phase_diff[idx],
+                ref_diff
+            );
+        }
     }
 }
