@@ -4367,6 +4367,11 @@ export class SpectraPane {
         </div>
       </div>
 
+      <div class="beginner-callout spectra-beginner-callout" data-beginner-callout="spectra-intuition" role="note" aria-label="Beginner scientific intuition">
+        <span class="beginner-callout-badge">Intuition</span>
+        <span class="beginner-callout-text">Dips in normalized flux trace intervening halo gas absorbing background quasar light; velocity v = 0 km/s marks the host galaxy systemic frame.</span>
+      </div>
+
       <section
         class="physical-intuition-strip physical-intuition-strip--compact"
         data-slot="physical-intuition-strip"
