@@ -454,6 +454,13 @@ export class PynebToolkitModal {
   private statusAbortController: AbortController | null = null;
   private runRequestGen = 0;
   private statusRequestGen = 0;
+  private previouslyFocused: HTMLElement | null = null;
+  private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.openFlag && e.key === 'Escape') {
+      e.preventDefault();
+      this.close();
+    }
+  };
 
   constructor(opts: PynebToolkitModalOptions = {}) {
     this.onNotify = opts.onNotify;
@@ -463,6 +470,7 @@ export class PynebToolkitModal {
     this.el.className = 'modal-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'PyNeb Nebular Diagnostics Studio');
 
     this.el.addEventListener('click', (e) => {
@@ -477,8 +485,18 @@ export class PynebToolkitModal {
   }
 
   open(): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    document.addEventListener('keydown', this.handleKeyDown);
+    const dialog = this.el.querySelector<HTMLElement>('.pyneb-modal-dialog') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     if (!this.unsubscribeTheme) {
       let lastTheme = store.get().theme;
       this.unsubscribeTheme = store.subscribe((state) => {
@@ -500,7 +518,9 @@ export class PynebToolkitModal {
 
   close(_opts?: { silent?: boolean }): void {
     this.openFlag = false;
+    document.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this.runRequestGen += 1;
     this.statusRequestGen += 1;
     if (this.runAbortController) {
@@ -512,6 +532,18 @@ export class PynebToolkitModal {
       this.statusAbortController = null;
     }
     this.loading = false;
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    document.removeEventListener('keydown', this.handleKeyDown);
+    this.unsubscribeTheme?.();
+    this.unsubscribeTheme = undefined;
+    this.el.remove();
   }
 
   private renderShell(): void {

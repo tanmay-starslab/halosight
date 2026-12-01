@@ -457,10 +457,12 @@ export class ColossusToolkitModal {
   private lastResult: ColossusToolkitResponse | null = null;
   private bridgeStatus: ColossusExternalBridgeStatus | null = null;
   private abortCtrl: AbortController | null = null;
+  private statusAbortCtrl: AbortController | null = null;
   private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPresetId: string | null = null;
   private requestGen = 0;
   private isOpen = false;
+  private previouslyFocused: HTMLElement | null = null;
   private keyHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(opts: ColossusToolkitModalOptions = {}) {
@@ -477,10 +479,18 @@ export class ColossusToolkitModal {
     }
     if (!this.backdrop) return;
 
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.backdrop.classList.toggle('popout', Boolean(opts?.popout));
     this.backdrop.classList.add('open');
     this.backdrop.setAttribute('aria-hidden', 'false');
     this.isOpen = true;
+    const dialog = this.backdrop.querySelector<HTMLElement>('.colossus-tk-card') ?? this.backdrop;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
 
     if (opts?.presetId) {
@@ -498,10 +508,16 @@ export class ColossusToolkitModal {
     this.clearDebounceTimer();
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.statusAbortCtrl?.abort();
+    this.statusAbortCtrl = null;
     if (this.backdrop) {
       this.backdrop.classList.remove('open');
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (this.isOpen) {
       this.isOpen = false;
       uisfx.play('popover-close');
@@ -824,13 +840,24 @@ export class ColossusToolkitModal {
   }
 
   private async fetchBridgeStatus(): Promise<void> {
+    this.statusAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.statusAbortCtrl = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/colossus/status`);
-      if (!resp.ok) return;
-      this.bridgeStatus = (await resp.json()) as ColossusExternalBridgeStatus;
+      const resp = await fetch(`${API_BASE}/api/toolkits/colossus/status`, {
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || ctrl.signal.aborted || !this.isOpen) return;
+      const status = (await resp.json()) as ColossusExternalBridgeStatus;
+      if (ctrl.signal.aborted || !this.isOpen) return;
+      this.bridgeStatus = status;
       this.renderBridgeBadge();
     } catch {
-      // Keep native Rust badge if probe is unavailable
+      // Keep native Rust badge if probe is unavailable or aborted
+    } finally {
+      if (this.statusAbortCtrl === ctrl) {
+        this.statusAbortCtrl = null;
+      }
     }
   }
 

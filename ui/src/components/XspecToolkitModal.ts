@@ -488,6 +488,7 @@ export class XspecToolkitModal {
   private runAbortController: AbortController | null = null;
   private bridgeAbortController: AbortController | null = null;
   private requestGen = 0;
+  private previouslyFocused: HTMLElement | null = null;
 
   constructor(options: XspecToolkitModalOptions = {}) {
     this.options = options;
@@ -496,6 +497,7 @@ export class XspecToolkitModal {
     this.backdrop = document.createElement('div');
     this.el = this.backdrop;
     this.backdrop.className = 'xspec-backdrop modal-backdrop';
+    this.backdrop.setAttribute('aria-hidden', 'true');
     this.backdrop.innerHTML = this.renderShellHtml();
     document.body.appendChild(this.backdrop);
 
@@ -529,8 +531,17 @@ export class XspecToolkitModal {
   }
 
   public open(): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.backdrop.classList.add('open');
+    this.backdrop.setAttribute('aria-hidden', 'false');
+    const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .xspec-modal, .xspec-card') ?? this.backdrop;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     if (!this.bridgeChecked) {
       void this.fetchBridgeStatus();
@@ -551,6 +562,11 @@ export class XspecToolkitModal {
     this.bridgeAbortController?.abort();
     this.bridgeAbortController = null;
     this.backdrop.classList.remove('open');
+    this.backdrop.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     uisfx.play('popover-close');
     this.options.onClose?.();
   }

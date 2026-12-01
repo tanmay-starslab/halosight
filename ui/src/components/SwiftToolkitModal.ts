@@ -650,6 +650,7 @@ export class SwiftToolkitModal {
   private runRequestGen = 0;
   private statusRequestGen = 0;
   private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(opts: SwiftToolkitModalOptions = {}) {
@@ -678,9 +679,19 @@ export class SwiftToolkitModal {
       this.syncControlsFromRequest();
     }
 
+    this.previouslyFocused =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     this.isOpen = true;
     this.backdrop.classList.add('open');
     this.backdrop.setAttribute('aria-hidden', 'false');
+    const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .swt-card, .swt-modal') ?? this.backdrop;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
 
     void this.fetchBridgeStatus();
     void this.runModel();
@@ -697,6 +708,10 @@ export class SwiftToolkitModal {
       this.backdrop.classList.remove('open');
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
+    if (this.previouslyFocused && typeof document !== 'undefined' && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
   }
 
   public destroy(): void {

@@ -548,6 +548,7 @@ export class EazySextractorToolkitModal {
   private readonly onWindowResize = (): void => {
     this.redrawCanvases();
   };
+  private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'Escape' && this.isOpen()) {
       this.close();
@@ -562,6 +563,7 @@ export class EazySextractorToolkitModal {
     this.el.className = 'ezs-backdrop';
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'EAZY Photo-z and SExtractor SEP Studio');
 
     const dialog = document.createElement('div');
@@ -618,10 +620,19 @@ export class EazySextractorToolkitModal {
   }
 
   open(initialTab?: EazySepTabId): void {
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (initialTab) this.activeTab = initialTab;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     this.syncTabButtons();
     this.render();
+    const dialog = this.el.querySelector<HTMLElement>('.ezs-dialog') ?? this.el;
+    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
+    const firstFocusable = dialog.querySelector<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    (firstFocusable ?? dialog).focus();
     if (!this.data && !this.loading) {
       void this.runPipeline();
     } else {
@@ -641,6 +652,11 @@ export class EazySextractorToolkitModal {
   close(): void {
     this.abortPendingRun();
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
   }
 
   destroy(): void {

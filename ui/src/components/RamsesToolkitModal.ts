@@ -533,6 +533,7 @@ export class RamsesToolkitModal {
     this.el = document.createElement('div');
     this.el.className = 'ramses-backdrop';
     this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
   }
 
   public isOpen(): boolean {
@@ -555,6 +556,7 @@ export class RamsesToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpenFlag = true;
     this.root.hidden = false;
+    this.root.setAttribute('aria-hidden', 'false');
     this.syncControlsFromParams();
     this.bindGlobalListeners();
     uisfx.play('popover-open');
@@ -573,6 +575,7 @@ export class RamsesToolkitModal {
     this.unbindGlobalListeners();
     if (this.root) {
       this.root.hidden = true;
+      this.root.setAttribute('aria-hidden', 'true');
     }
     if (this.previousFocus && document.contains(this.previousFocus)) {
       this.previousFocus.focus();

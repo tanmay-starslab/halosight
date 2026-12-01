@@ -1,5 +1,5 @@
 /**
- * Verified NASA ADS primary-literature registry for Cosmic Gas Studio.
+ * Verified NASA ADS primary-literature registry for HaloSight.
  *
  * Every entry pins a canonical 19-character NASA ADS bibcode, primary DOI
  * (where applicable), and ready-to-paste BibTeX record. Optional `lodestoneRef`
@@ -934,7 +934,7 @@ export function formatBibtexBundle(entries: readonly LiteratureEntry[]): string 
     blocks.push(entry.bibtex.trim());
   }
   if (blocks.length === 0) return '';
-  return `% Cosmic Gas Studio verified NASA ADS citations (${blocks.length} entries)\n\n${blocks.join('\n\n')}\n`;
+  return `% HaloSight verified NASA ADS citations (${blocks.length} entries)\n\n${blocks.join('\n\n')}\n`;
 }
 
 /**
