@@ -79,6 +79,7 @@ pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
 pub mod transients_api;
+pub mod swift_toolkit_api;
 pub mod trident_yt_api;
 pub mod halotools_toolkit_api;
 pub mod universal_import_api;
@@ -1160,6 +1161,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/trident-yt/run",
             post(trident_yt_api::trident_yt_run_handler),
+        )
+        // External Astronomy Toolkits: SWIFT / swiftsimio Cosmological SPH Studio
+        .route(
+            "/api/toolkits/swift/status",
+            get(swift_toolkit_api::swift_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/swift/run",
+            post(swift_toolkit_api::swift_toolkit_run_handler),
         )
         // MESA 1D Stellar Evolution & Kippenhahn Studio (Paxton+11/19)
         .route(
