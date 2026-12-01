@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import type { CosmicObject, SpectraControls } from '../../types';
-import { castSightlineRay, openNativeSnapshot } from '../client';
+import { castSightlineRay, fetchRadialProfiles, openNativeSnapshot } from '../client';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -92,5 +92,55 @@ describe('openNativeSnapshot', () => {
       throw new TypeError('fetch failed');
     }) as typeof fetch;
     await assert.rejects(openNativeSnapshot('/data/snap_099.hdf5'), /not reachable/);
+  });
+});
+
+describe('offline virial radial profile fallback', () => {
+  it('clamps non-finite, negative, zero, and inverted radial bounds to finite physical values', async () => {
+    stubFetch(503, { error: 'offline' });
+    const res = await fetchRadialProfiles({
+      n_bins: Number.NaN,
+      r200c_kpc: -50,
+      m200c_msun: 0,
+      r_min_kpc: -10,
+      r_max_kpc: Number.NaN,
+      halo_meta: {
+        scale: 'CGM',
+        r200c: Number.NaN,
+        m200c: Number.POSITIVE_INFINITY,
+        redshift: Number.NaN,
+      },
+    });
+
+    assert.equal(res.bins.length, 24);
+    assert.ok(res.r200c_kpc > 0 && Number.isFinite(res.r200c_kpc));
+    assert.ok(res.m200c_msun > 0 && Number.isFinite(res.m200c_msun));
+    assert.equal(res.redshift, 0);
+    assert.ok(res.latex.includes('% HaloSight Virial Reference Table'));
+    assert.equal(res.latex.includes('Cosmic Gas Studio'), false);
+
+    for (const bin of res.bins) {
+      assert.ok(Number.isFinite(bin.r_inner_kpc) && bin.r_inner_kpc > 0);
+      assert.ok(Number.isFinite(bin.r_mid_kpc) && bin.r_mid_kpc > bin.r_inner_kpc);
+      assert.ok(Number.isFinite(bin.r_outer_kpc) && bin.r_outer_kpc > bin.r_mid_kpc);
+      assert.ok(Number.isFinite(bin.ne_cm3) && bin.ne_cm3 > 0);
+      assert.ok(Number.isFinite(bin.t_mw_k) && bin.t_mw_k > 0);
+      assert.ok(Number.isFinite(bin.entropy_kev_cm2));
+      assert.ok(Number.isFinite(bin.tcool_over_tff));
+    }
+
+    // Also test inverted r_min_kpc > r_max_kpc and tiny r_min_kpc
+    const inverted = await fetchRadialProfiles({
+      r_min_kpc: 500,
+      r_max_kpc: 10,
+      r200c_kpc: 200,
+      m200c_msun: 1e12,
+    });
+    assert.ok(inverted.bins[0].r_inner_kpc >= 500 - 1e-6);
+    assert.ok(inverted.bins[inverted.bins.length - 1].r_outer_kpc >= 500 * 1.1 - 1e-6);
+    for (const bin of inverted.bins) {
+      assert.ok(Number.isFinite(bin.r_mid_kpc));
+      assert.ok(bin.r_outer_kpc > bin.r_inner_kpc);
+    }
   });
 });
