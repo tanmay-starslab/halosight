@@ -60,6 +60,10 @@ describe('SwiftToolkitModal configuration, registration, and UI invariants', () 
     assert.match(modalSrc, /abortPendingRequests\(\)/);
     assert.match(modalSrc, /\/api\/toolkits\/swift\/status/);
     assert.match(modalSrc, /\/api\/toolkits\/swift\/run/);
+    // Baryon fraction plot x-axis lower bound aligns with swt-m500 slider min="11.5" and clamps marker
+    assert.match(modalSrc, /id="swt-m500"[^>]*min="11\.5"/);
+    assert.match(modalSrc, /const xMin = 11\.5;/);
+    assert.match(modalSrc, /clamp\(this\.lastResult\.log_m500c_msun,\s*xMin,\s*xMax\)/);
   });
 
   it('is registered in LabsHubModal, toolkitRegistry, and main.ts with pop-out parity', () => {

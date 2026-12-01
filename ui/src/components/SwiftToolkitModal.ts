@@ -1259,10 +1259,11 @@ export class SwiftToolkitModal {
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
-    const xMin = 12.0;
+    const xMin = 11.5;
     const xMax = 15.3;
     const yMin = 0.0;
     const yMax = 0.18;
+    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
     const toX = (x: number) => pad.l + ((x - xMin) / (xMax - xMin)) * pw;
     const toY = (y: number) => pad.t + ph - ((y - yMin) / (yMax - yMin)) * ph;
 
@@ -1304,9 +1305,9 @@ export class SwiftToolkitModal {
     drawCurve((p) => p.f_star, '#f59e0b');
     drawCurve((p) => p.f_gas_obs_fiducial, '#e2e8f0', true);
 
-    // Target halo marker
-    const tx = toX(this.lastResult.log_m500c_msun);
-    const ty = toY(this.lastResult.kpi.target_f_baryon_500c);
+    // Target halo marker (clamped to plot domain so it never overlaps axis labels)
+    const tx = toX(clamp(this.lastResult.log_m500c_msun, xMin, xMax));
+    const ty = toY(clamp(this.lastResult.kpi.target_f_baryon_500c, yMin, yMax));
     ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
     ctx.arc(tx, ty, 5, 0, Math.PI * 2);

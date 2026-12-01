@@ -493,16 +493,20 @@ fn compute_halo_baryon_fractions(
     z: f64,
     req: &SwiftToolkitRequest,
 ) -> (f64, f64, f64) {
-    // Stellar mass fraction f_star(<R500c): peaks near log M_500c ~ 12.1 and falls off in clusters.
+    // Stellar mass fraction f_star(<R500c): peaks near log M_500c ~ 12.15 and falls off in clusters.
+    // Smoothly blend AGN suppression across the peak so f_star(M_500c) is continuous for any agn_feedback_scale.
     let dm_star = log_m500c - 12.15;
     let sn_mod = 1.0 / (0.65 + 0.35 * req.sn_feedback_scale);
     let agn_star_mod = 1.0 / (0.82 + 0.18 * req.agn_feedback_scale);
+    let agn_weight = 1.0 / (1.0 + (-dm_star / 0.25).exp());
+    let agn_blend = 1.0 + agn_weight * (agn_star_mod - 1.0);
     let z_star_mod = (1.0 + 0.08 * z).min(1.35);
-    let f_star_raw = if dm_star >= 0.0 {
-        0.036 * sn_mod * agn_star_mod * z_star_mod * 10.0_f64.powf(-0.36 * dm_star)
+    let base_star = if dm_star >= 0.0 {
+        10.0_f64.powf(-0.36 * dm_star)
     } else {
-        0.036 * sn_mod * z_star_mod * 10.0_f64.powf(0.55 * dm_star)
+        10.0_f64.powf(0.55 * dm_star)
     };
+    let f_star_raw = 0.036 * sn_mod * agn_blend * z_star_mod * base_star;
     let f_star = f_star_raw.clamp(0.001, 0.35 * COSMIC_F_BARYON);
 
     // Characteristic expulsion halo mass log10(M_char / M_sun) governed by AGN + SN feedback.
@@ -740,17 +744,96 @@ from swiftsimio.visualisation.projection import project_gas
 SNAPSHOT_PATH = "{snap_id}.hdf5"
 CATALOG_PATH = "{cat_id}.hdf5"
 TARGET_LOG_M500C = {log_m500c:.3}
+# Optional explicit (x, y, z) halo center in Mpc; None resolves from SOAP/VELOCIraptor catalog.
+TARGET_HALO_CENTER_MPC = None
 BOX_SIZE_CMPC = {box_cmpc:.2}
 REDSHIFT = {z:.4}
 
 
+def _read_h5_dataset_in_units(fh, dset_path, target_unit, fallback_unit_attr, cgs_base_unit):
+    dset = fh[dset_path]
+    arr = np.asarray(dset[:], dtype=np.float64)
+    conv_cgs = dset.attrs.get("Conversion factor to CGS (not including cosmological corrections)")
+    if conv_cgs is not None:
+        a_scale = 1.0
+        a_exp = dset.attrs.get("a-scale exponent")
+        if a_exp is not None and "Header" in fh and "Scale-factor" in fh["Header"].attrs:
+            a_val = float(np.atleast_1d(fh["Header"].attrs["Scale-factor"])[0])
+            a_scale = a_val ** float(np.atleast_1d(a_exp)[0])
+        factor = float(np.atleast_1d(conv_cgs)[0]) * a_scale
+        return unyt.unyt_array(arr * factor, cgs_base_unit).to(target_unit)
+    if "Units" in fh and fallback_unit_attr in fh["Units"].attrs:
+        unit_cgs = float(np.atleast_1d(fh["Units"].attrs[fallback_unit_attr])[0])
+        return unyt.unyt_array(arr * unit_cgs, cgs_base_unit).to(target_unit)
+    return unyt.unyt_array(arr, target_unit)
+
+
+def load_soap_catalog_and_target_center(catalog_path, target_log_m500c):
+    """Load SOAP/VELOCIraptor halo masses (Msun) and select the halo closest to target_log_m500c."""
+    # Prefer swiftsimio unit-aware SOAP reader when supported, falling back to h5py + HDF5 unit metadata.
+    try:
+        cat = sw.load(catalog_path)
+        so = getattr(cat, "spherical_overdensity_500_crit", None)
+        if so is not None:
+            m500c = so.total_mass.to("Msun")
+            mgas = so.gas_mass.to("Msun")
+            mstar = so.stellar_mass.to("Msun")
+            centres = None
+            if hasattr(cat, "input_halos") and hasattr(cat.input_halos, "halo_centre"):
+                centres = cat.input_halos.halo_centre.to("Mpc")
+            elif hasattr(so, "centre_of_mass"):
+                centres = so.centre_of_mass.to("Mpc")
+            center_mpc = None
+            pos = m500c.value > 0.0
+            if centres is not None and np.any(pos):
+                valid_idx = np.flatnonzero(pos)
+                best = valid_idx[int(np.argmin(np.abs(np.log10(m500c.value[valid_idx]) - target_log_m500c)))]
+                center_mpc = [unyt.unyt_quantity(float(v), "Mpc") for v in centres[best].value]
+            return center_mpc, m500c, mgas, mstar
+    except Exception:
+        pass
+
+    try:
+        import h5py
+        with h5py.File(catalog_path, "r") as fh:
+            m500c = _read_h5_dataset_in_units(fh, "SO/500_crit/TotalMass", "Msun", "Unit mass in cgs (U_M)", "g")
+            mgas = _read_h5_dataset_in_units(fh, "SO/500_crit/GasMass", "Msun", "Unit mass in cgs (U_M)", "g")
+            mstar = _read_h5_dataset_in_units(fh, "SO/500_crit/StellarMass", "Msun", "Unit mass in cgs (U_M)", "g")
+            centres = None
+            for cpath in ("InputHalos/HaloCentre", "SO/500_crit/CentreOfMass", "BoundSubhalo/CentreOfMass"):
+                if cpath in fh:
+                    centres = _read_h5_dataset_in_units(fh, cpath, "Mpc", "Unit length in cgs (U_L)", "cm")
+                    break
+            center_mpc = None
+            pos = m500c.value > 0.0
+            if centres is not None and np.any(pos):
+                valid_idx = np.flatnonzero(pos)
+                best = valid_idx[int(np.argmin(np.abs(np.log10(m500c.value[valid_idx]) - target_log_m500c)))]
+                center_mpc = [unyt.unyt_quantity(float(v), "Mpc") for v in centres[best].value]
+            return center_mpc, m500c, mgas, mstar
+    except Exception as exc:
+        print(f"SOAP/VELOCIraptor catalog lookup skipped: {{exc}}")
+        return None, None, None, None
+
+
 def main():
-    # 1. Load SWIFT snapshot metadata and spatial mask
+    # 1. Resolve target halo center from SOAP/VELOCIraptor catalog (or explicit override / box midpoint fallback)
+    catalog_center, m500c_msun, mgas_msun, mstar_msun = load_soap_catalog_and_target_center(
+        CATALOG_PATH, TARGET_LOG_M500C
+    )
+
     mask = sw.mask(SNAPSHOT_PATH)
     boxsize = mask.metadata.boxsize
-    # Restrict to a 4 cMpc sub-region centered on the target halo
-    half_width = unyt.unyt_quantity(2.0, "Mpc")
-    center = [0.5 * boxsize[0], 0.5 * boxsize[1], 0.5 * boxsize[2]]
+    half_width = unyt.unyt_quantity(2.0, "Mpc").to(boxsize.units)
+    if TARGET_HALO_CENTER_MPC is not None:
+        center = [unyt.unyt_quantity(float(c), "Mpc").to(boxsize.units) for c in TARGET_HALO_CENTER_MPC]
+    elif catalog_center is not None:
+        center = [c.to(boxsize.units) for c in catalog_center]
+    else:
+        print("Falling back to simulation box midpoint for spatial mask.")
+        center = [0.5 * boxsize[0], 0.5 * boxsize[1], 0.5 * boxsize[2]]
+
+    # Restrict to a 4 Mpc sub-region centered on the selected target halo
     load_region = [[c - half_width, c + half_width] for c in center]
     mask.constrain_spatial(load_region)
     data = sw.load(SNAPSHOT_PATH, mask=mask)
@@ -780,18 +863,20 @@ def main():
     )
     print(f"Projected gas map shape: {{gas_map.shape}}, max={{gas_map.max():.3e}}")
 
-    # 4. Optional SOAP / VELOCIraptor halo baryon fraction f_b(<R500c)
-    try:
-        import h5py
-        with h5py.File(CATALOG_PATH, "r") as fh:
-            m500c = fh["SO/500_crit/TotalMass"][:]
-            mgas = fh["SO/500_crit/GasMass"][:]
-            mstar = fh["SO/500_crit/StellarMass"][:]
-            sel = m500c > 10.0 ** (TARGET_LOG_M500C - 0.15)
-            fb = (mgas[sel] + mstar[sel]) / np.maximum(m500c[sel], 1e-30)
-            print(f"Median f_b(<R500c) for log10(M500c)>{{TARGET_LOG_M500C-0.15:.2f}}: {{np.median(fb):.4f}}")
-    except Exception as exc:
-        print(f"SOAP/VELOCIraptor catalog step skipped: {{exc}}")
+    # 4. SOAP / VELOCIraptor halo baryon fraction f_b(<R500c) in Msun units
+    if m500c_msun is not None and mgas_msun is not None and mstar_msun is not None:
+        m_cut = 10.0 ** (TARGET_LOG_M500C - 0.15)
+        sel = m500c_msun.to("Msun").value > m_cut
+        if np.any(sel):
+            fb = (mgas_msun.to("Msun").value[sel] + mstar_msun.to("Msun").value[sel]) / np.maximum(
+                m500c_msun.to("Msun").value[sel], 1e-30
+            )
+            print(
+                f"Median f_b(<R500c) for log10(M500c/Msun)>{{TARGET_LOG_M500C-0.15:.2f}} "
+                f"(N={{int(np.sum(sel))}}): {{np.median(fb):.4f}}"
+            )
+        else:
+            print(f"No halos found with log10(M500c/Msun) > {{TARGET_LOG_M500C-0.15:.2f}}")
 
 
 if __name__ == "__main__":
@@ -968,11 +1053,11 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
     let (target_f_gas, target_f_star, target_f_baryon) =
         compute_halo_baryon_fractions(req.log_m500c_msun, req.redshift, req);
 
-    // 1. Halo baryon fraction curve f_b(<R500c) across 10^12.0 .. 10^15.3 M_sun
+    // 1. Halo baryon fraction curve f_b(<R500c) across 10^11.5 .. 10^15.3 M_sun
     let n_mass = 45usize;
     let mut baryon_fraction_curve = Vec::with_capacity(n_mass);
     for i in 0..n_mass {
-        let log_m = 12.0 + (i as f64) * (15.3 - 12.0) / ((n_mass - 1) as f64);
+        let log_m = 11.5 + (i as f64) * (15.3 - 11.5) / ((n_mass - 1) as f64);
         let (f_gas, f_star, f_baryon) = compute_halo_baryon_fractions(log_m, req.redshift, req);
         baryon_fraction_curve.push(BaryonFractionPoint {
             log_m500c_msun: log_m,
@@ -1403,5 +1488,64 @@ mod tests {
         assert!(!serialized.contains("python_executable"));
         assert!(!serialized.contains("/usr/"));
         assert!(!serialized.contains("/home/"));
+    }
+
+    #[test]
+    fn f_star_is_continuous_across_peak_mass_for_non_unit_agn_scale() {
+        let mut cases = vec![SwiftToolkitRequest::from_preset(
+            SwiftPresetId::FlamingoJetFgasM8,
+        )];
+        let mut low_agn = SwiftToolkitRequest::from_preset(SwiftPresetId::EagleXl);
+        low_agn.agn_feedback_scale = 0.25;
+        cases.push(low_agn);
+        let mut high_agn = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoL1M8);
+        high_agn.agn_feedback_scale = 2.4;
+        cases.push(high_agn);
+
+        for req in cases {
+            let eps = 1e-4;
+            let (_, f_star_below, _) = compute_halo_baryon_fractions(12.15 - eps, req.redshift, &req);
+            let (_, f_star_at, _) = compute_halo_baryon_fractions(12.15, req.redshift, &req);
+            let (_, f_star_above, _) = compute_halo_baryon_fractions(12.15 + eps, req.redshift, &req);
+            assert!(
+                (f_star_above - f_star_below).abs() < 1e-4,
+                "discontinuity in f_star at 12.15 for agn_scale={}: below={f_star_below}, at={f_star_at}, above={f_star_above}",
+                req.agn_feedback_scale
+            );
+            assert!((f_star_at - f_star_below).abs() < 1e-4);
+            assert!((f_star_above - f_star_at).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn baryon_fraction_curve_covers_full_slider_mass_domain() {
+        let req = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoL1M8);
+        let res = run_swift_toolkit(&req).unwrap();
+        let first = res.baryon_fraction_curve.first().unwrap();
+        let last = res.baryon_fraction_curve.last().unwrap();
+        assert!((first.log_m500c_msun - 11.5).abs() < 1e-9);
+        assert!((last.log_m500c_msun - 15.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exported_swiftsimio_script_resolves_target_halo_converts_units_and_guards_empty_sel() {
+        let req = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoJetFgasM8);
+        let script = generate_swiftsimio_script(&req);
+        let lookup_idx = script
+            .find("load_soap_catalog_and_target_center(")
+            .expect("script should resolve target halo from SOAP catalog");
+        let constrain_idx = script
+            .find("mask.constrain_spatial(load_region)")
+            .expect("script should constrain spatial mask");
+        assert!(
+            lookup_idx < constrain_idx,
+            "target halo catalog lookup must happen before mask.constrain_spatial"
+        );
+        assert!(script.contains("TARGET_HALO_CENTER_MPC"));
+        assert!(script.contains("Conversion factor to CGS"));
+        assert!(script.contains("Unit mass in cgs (U_M)"));
+        assert!(script.contains(".to(\"Msun\")"));
+        assert!(script.contains("if np.any(sel):"));
+        assert!(script.contains("0.5 * boxsize[0]"));
     }
 }
