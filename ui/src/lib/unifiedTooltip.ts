@@ -267,11 +267,14 @@ export class UnifiedTooltipController {
   private bodyEl: HTMLElement | null = null;
   private physicsEl: HTMLElement | null = null;
 
+  private static readonly HIDE_GRACE_MS = 150;
+
   private activeAnchor: Element | null = null;
   private describedAnchor: Element | null = null;
   private prevDescribedBy: string | null = null;
   private visible = false;
   private showTimer: ReturnType<typeof setTimeout> | null = null;
+  private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private installed = false;
   private lastPointerDownAt = 0;
   private observer: MutationObserver | null = null;
@@ -438,11 +441,31 @@ export class UnifiedTooltipController {
     });
   }
 
+  private clearHideTimer(): void {
+    if (this.hideTimer !== null) {
+      clearTimeout(this.hideTimer);
+      this.hideTimer = null;
+    }
+  }
+
   private clearTimer(): void {
     if (this.showTimer !== null) {
       clearTimeout(this.showTimer);
       this.showTimer = null;
     }
+    this.clearHideTimer();
+  }
+
+  private scheduleHide(delayMs = UnifiedTooltipController.HIDE_GRACE_MS): void {
+    this.clearHideTimer();
+    if (!this.visible) {
+      this.hide();
+      return;
+    }
+    this.hideTimer = setTimeout(() => {
+      this.hideTimer = null;
+      this.hide();
+    }, delayMs);
   }
 
   private linkDescribedBy(anchor: Element): void {
@@ -469,6 +492,16 @@ export class UnifiedTooltipController {
 
   private handlePointerOver(e: PointerEvent): void {
     if (e.pointerType === 'touch') return;
+    // WCAG 1.4.13 (Hoverable): keep tooltip open when pointer moves onto the tooltip card itself
+    if (
+      this.el &&
+      e.target &&
+      typeof this.el.contains === 'function' &&
+      this.el.contains(e.target as Node)
+    ) {
+      this.clearHideTimer();
+      return;
+    }
     if (isElementLike(e.target)) {
       promoteAncestorTitles(e.target);
     }
@@ -483,6 +516,7 @@ export class UnifiedTooltipController {
     }
 
     if (anchor === this.activeAnchor && (this.visible || this.showTimer !== null)) {
+      this.clearHideTimer();
       return;
     }
 
@@ -492,14 +526,37 @@ export class UnifiedTooltipController {
   private handlePointerOut(e: PointerEvent): void {
     if (!this.activeAnchor) return;
     const related = e.relatedTarget;
-    if (
-      related &&
-      typeof this.activeAnchor.contains === 'function' &&
-      this.activeAnchor.contains(related as Node)
-    ) {
-      return;
+    if (related) {
+      if (
+        typeof this.activeAnchor.contains === 'function' &&
+        this.activeAnchor.contains(related as Node)
+      ) {
+        this.clearHideTimer();
+        return;
+      }
+      if (
+        this.el &&
+        typeof this.el.contains === 'function' &&
+        this.el.contains(related as Node)
+      ) {
+        this.clearHideTimer();
+        return;
+      }
     }
-    this.hide();
+    const target = e.target;
+    const fromAnchor =
+      !target ||
+      (typeof this.activeAnchor.contains === 'function' &&
+        this.activeAnchor.contains(target as Node));
+    const fromTooltip =
+      Boolean(
+        this.el &&
+          target &&
+          typeof this.el.contains === 'function' &&
+          this.el.contains(target as Node),
+      );
+    if (!fromAnchor && !fromTooltip) return;
+    this.scheduleHide();
   }
 
   private handleFocusIn(e: FocusEvent): void {

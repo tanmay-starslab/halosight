@@ -709,6 +709,10 @@ export class AgentDashboardModal {
   private headerTitleEl!: HTMLHeadingElement;
   private statusEl!: HTMLDivElement;
   private bodyEl!: HTMLDivElement;
+  private unsubSettings: (() => void) | null = null;
+  private refreshAbortCtrl: AbortController | null = null;
+  private refreshSeq = 0;
+  private destroyed = false;
 
   constructor(options: AgentDashboardModalOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
@@ -720,7 +724,7 @@ export class AgentDashboardModal {
     this.toolAllowlist = { ...this.getToolAllowlist() };
 
     this.syncProxyConfigFromSettings(settingsStore.get());
-    settingsStore.subscribe((settings, changed) => {
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
       if (changed.has('aiProvider') || changed.has('aiModelId') || changed.has('aiBaseUrl')) {
         this.syncProxyConfigFromSettings(settings);
         if (this.openState && this.activeTab === 'tools') {
@@ -929,6 +933,9 @@ export class AgentDashboardModal {
     this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
+    this.refreshAbortCtrl?.abort();
+    this.refreshAbortCtrl = null;
+    this.refreshSeq += 1;
     this.el.hidden = true;
     this.el.classList.remove('open');
     if (!opts?.silent) {
@@ -941,6 +948,13 @@ export class AgentDashboardModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.openState = false;
+    this.refreshAbortCtrl?.abort();
+    this.refreshAbortCtrl = null;
+    this.refreshSeq += 1;
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('cgs:ai-config-changed', this.onAiConfigChanged);
     }
@@ -956,54 +970,78 @@ export class AgentDashboardModal {
   }
 
   async refreshAll(): Promise<void> {
+    if (this.destroyed) return;
+    this.refreshAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.refreshAbortCtrl = ctrl;
+    const seq = ++this.refreshSeq;
+    const isCurrent = (): boolean =>
+      !this.destroyed && !ctrl.signal.aborted && seq === this.refreshSeq;
+    const abortableFetch: typeof fetch = (input, init) =>
+      this.fetchImpl(input, { ...init, signal: ctrl.signal });
+
     this.loading = true;
     this.errorBanner = '';
     this.updateStatusBanner();
 
     try {
       const [tasksRes, artRes, skillsRes, autoRes, toolsRes, detected] = await Promise.all([
-        this.fetchImpl(this.apiUrl('/api/ai/tasks')),
-        this.fetchImpl(this.apiUrl('/api/ai/artifacts')),
-        this.fetchImpl(this.apiUrl('/api/ai/skills')),
-        this.fetchImpl(this.apiUrl('/api/ai/automations')),
-        this.fetchImpl(this.apiUrl('/api/ai/tools')),
-        detectLocalAiProviders(this.apiBase, this.fetchImpl).catch(() => null),
+        abortableFetch(this.apiUrl('/api/ai/tasks')),
+        abortableFetch(this.apiUrl('/api/ai/artifacts')),
+        abortableFetch(this.apiUrl('/api/ai/skills')),
+        abortableFetch(this.apiUrl('/api/ai/automations')),
+        abortableFetch(this.apiUrl('/api/ai/tools')),
+        detectLocalAiProviders(this.apiBase, abortableFetch).catch(() => null),
       ]);
+      if (!isCurrent()) return;
+
+      const [tasksData, artData, skillsData, autoData, manifestData] = await Promise.all([
+        tasksRes.ok ? (tasksRes.json() as Promise<{ tasks?: AiTask[] }>) : Promise.resolve(null),
+        artRes.ok ? (artRes.json() as Promise<{ artifacts?: AiArtifact[] }>) : Promise.resolve(null),
+        skillsRes.ok
+          ? (skillsRes.json() as Promise<{ skills?: AiSkill[]; skills_dir?: string }>)
+          : Promise.resolve(null),
+        autoRes.ok
+          ? (autoRes.json() as Promise<{ automations?: AiAutomation[] }>)
+          : Promise.resolve(null),
+        toolsRes.ok ? (toolsRes.json() as Promise<AiToolsManifest>) : Promise.resolve(null),
+      ]);
+      if (!isCurrent()) return;
 
       if (detected) {
         this.detectedProviders = detected;
         this.syncDefaultUseServerEnv();
       }
-
-      if (tasksRes.ok) {
-        const data = (await tasksRes.json()) as { tasks?: AiTask[] };
-        this.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      if (tasksData) {
+        this.tasks = Array.isArray(tasksData.tasks) ? tasksData.tasks : [];
       }
-      if (artRes.ok) {
-        const data = (await artRes.json()) as { artifacts?: AiArtifact[] };
-        this.artifacts = Array.isArray(data.artifacts) ? data.artifacts : [];
+      if (artData) {
+        this.artifacts = Array.isArray(artData.artifacts) ? artData.artifacts : [];
       }
-      if (skillsRes.ok) {
-        const data = (await skillsRes.json()) as { skills?: AiSkill[]; skills_dir?: string };
-        this.skills = Array.isArray(data.skills) ? data.skills : [];
-        if (typeof data.skills_dir === 'string' && data.skills_dir) {
-          this.skillsDir = data.skills_dir;
+      if (skillsData) {
+        this.skills = Array.isArray(skillsData.skills) ? skillsData.skills : [];
+        if (typeof skillsData.skills_dir === 'string' && skillsData.skills_dir) {
+          this.skillsDir = skillsData.skills_dir;
         }
       }
-      if (autoRes.ok) {
-        const data = (await autoRes.json()) as { automations?: AiAutomation[] };
-        this.automations = Array.isArray(data.automations) ? data.automations : [];
+      if (autoData) {
+        this.automations = Array.isArray(autoData.automations) ? autoData.automations : [];
       }
-      if (toolsRes.ok) {
-        this.manifest = (await toolsRes.json()) as AiToolsManifest;
+      if (manifestData) {
+        this.manifest = manifestData;
       }
     } catch {
+      if (!isCurrent()) return;
       this.errorBanner = 'Unable to reach workspace API. Showing cached state.';
     } finally {
-      this.loading = false;
-      this.updateStatusBanner();
-      this.renderNav();
-      this.renderBody();
+      if (isCurrent()) {
+        this.loading = false;
+        if (this.openState) {
+          this.updateStatusBanner();
+          this.renderNav();
+          this.renderBody();
+        }
+      }
     }
   }
 

@@ -602,7 +602,7 @@ function installWindowHdf5DropOverlay(
       </div>
       <div class="cgs-dnd-title">Drop FITS, HDF5, Spectrum Table, or DS9 Region</div>
       <div class="cgs-dnd-sub">
-        Auto-routes to 2D FITS, 1D Spectra, or CGM &amp; 3D workspace
+        Auto-routes to 2D Maps, Spectra, or 3D View workspace
       </div>
       <div class="cgs-dnd-badges mono">
         <span>.fits / .fits.gz</span>
@@ -714,12 +714,12 @@ function installWindowHdf5DropOverlay(
     }
     if (primary.category === 'spectrum-table') {
       handlers.onActivateWorkspace('spectra');
-      showToast('Routed to 1D Spectra workspace', primary.filename);
+      showToast('Routed to Spectra workspace', primary.filename);
       return;
     }
     if (primary.category === 'ds9-region') {
       handlers.onActivateWorkspace('fits');
-      showToast('Routed to 2D FITS workspace', primary.filename);
+      showToast('Routed to 2D Maps workspace', primary.filename);
       return;
     }
     uisfx.play('click');
@@ -5170,7 +5170,7 @@ function bootstrap(): void {
     },
     onStartMissionFitsGalaxy: () => {
       activateWorkspace('fits');
-      showToast('2D FITS Workspace', 'Inspect WCS coordinates, zscale stretch, and aperture photometry');
+      showToast('2D Maps Workspace', 'Live 3D-synced projections, WCS coordinates, zscale stretch, and aperture photometry');
     },
     onPopOutToolkit: (toolkitId: string) => {
       popOutToolkit(toolkitId);

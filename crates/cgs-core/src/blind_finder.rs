@@ -618,15 +618,14 @@ pub fn detect_absorption_lines(
     filter_scales_kms: &[f64],
 ) -> MatchedFilterResult {
     let n = wave_a.len().min(flux_norm.len()).min(flux_norm_err.len());
-    let scales: Vec<f64> = if filter_scales_kms.is_empty() {
-        DEFAULT_FILTER_SCALES_KMS.to_vec()
-    } else {
-        filter_scales_kms
-            .iter()
-            .copied()
-            .filter(|&s| s.is_finite() && s > 1.0 && s <= 500.0)
-            .collect()
-    };
+    let mut scales: Vec<f64> = filter_scales_kms
+        .iter()
+        .copied()
+        .filter(|&s| s.is_finite() && s > 1.0 && s <= 500.0)
+        .collect();
+    if scales.is_empty() {
+        scales = DEFAULT_FILTER_SCALES_KMS.to_vec();
+    }
     let sigma_thresh = sigma_thresh.clamp(2.0, 20.0);
 
     if n < 5 {
@@ -1316,13 +1315,13 @@ pub fn identify_doublet_systems(
 
         // One-to-one matching of detected features to catalog transitions at z_init
         let mut pairs: Vec<(usize, &'static AtomicLineEntry, f64)> = Vec::new();
-        for det in detections {
+        for (det_pos, det) in detections.iter().enumerate() {
             for &line in &catalog {
                 let lam_exp = line.lambda_rest_a * (1.0 + z_init);
                 let dv = C_KMS * (det.lambda_obs_a - lam_exp) / lam_exp.max(1e-6);
                 let tol = vel_tol.max(0.5 * det.fwhm_kms).min(120.0);
                 if dv.abs() <= tol {
-                    pairs.push((det.index, line, dv));
+                    pairs.push((det_pos, line, dv));
                 }
             }
         }
@@ -1336,13 +1335,13 @@ pub fn identify_doublet_systems(
         let mut used_line: Vec<&'static str> = Vec::new();
         let mut matched_raw: Vec<(usize, &'static AtomicLineEntry)> = Vec::new();
 
-        for (d_idx, line, _dv) in pairs {
-            if used_det[d_idx] || used_line.contains(&line.id) {
+        for (det_pos, line, _dv) in pairs {
+            if used_det[det_pos] || used_line.contains(&line.id) {
                 continue;
             }
-            used_det[d_idx] = true;
+            used_det[det_pos] = true;
             used_line.push(line.id);
-            matched_raw.push((d_idx, line));
+            matched_raw.push((det_pos, line));
         }
 
         if matched_raw.len() < 2 {
@@ -1352,8 +1351,8 @@ pub fn identify_doublet_systems(
         // Refine z_abs via inverse-variance weighted mean of matched lines
         let mut zr_num = 0.0_f64;
         let mut zr_den = 0.0_f64;
-        for &(d_idx, line) in &matched_raw {
-            let det = &detections[d_idx];
+        for &(det_pos, line) in &matched_raw {
+            let det = &detections[det_pos];
             let z_i = det.lambda_obs_a / line.lambda_rest_a - 1.0;
             let sig_z = (det.lambda_err_a / line.lambda_rest_a).max(1e-6);
             let w = 1.0 / (sig_z * sig_z);
@@ -1365,14 +1364,14 @@ pub fn identify_doublet_systems(
 
         let mut matched_lines: Vec<MatchedSystemLine> = matched_raw
             .iter()
-            .map(|&(d_idx, line)| {
-                let det = &detections[d_idx];
+            .map(|&(det_pos, line)| {
+                let det = &detections[det_pos];
                 let lam_exp = line.lambda_rest_a * (1.0 + z_abs);
                 let dv = C_KMS * (det.lambda_obs_a - lam_exp) / lam_exp.max(1e-6);
                 let ew_r_ma = (det.ew_obs_a / (1.0 + z_abs).max(0.1)) * 1000.0;
                 let ew_r_err_ma = (det.ew_obs_err_a / (1.0 + z_abs).max(0.1)) * 1000.0;
                 MatchedSystemLine {
-                    detection_index: d_idx,
+                    detection_index: det.index,
                     line_id: line.id.to_string(),
                     ion: line.ion.to_string(),
                     label: line.label.to_string(),
@@ -3403,5 +3402,65 @@ mod tests {
                 "Expected O VI match at 1e-15 ({label})"
             );
         }
+    }
+
+    #[test]
+    fn detect_absorption_lines_falls_back_when_all_filter_scales_are_invalid() {
+        let wave: Vec<f64> = (0..64).map(|i| 4000.0 + 0.1 * i as f64).collect();
+        let flux = vec![1.0_f64; 64];
+        let err = vec![0.02_f64; 64];
+
+        for invalid_scales in [&[0.5][..], &[600.0][..], &[f64::NAN, -5.0, f64::INFINITY][..]] {
+            let res = detect_absorption_lines(&wave, &flux, &err, 4.0, invalid_scales);
+            assert_eq!(res.filter_scales_kms, DEFAULT_FILTER_SCALES_KMS);
+            assert_eq!(res.snr_profile.len(), 64);
+            assert_eq!(res.best_scale_kms.len(), 64);
+        }
+    }
+
+    #[test]
+    fn identify_doublet_systems_handles_non_contiguous_and_duplicate_detection_indices() {
+        let z_true = 0.5000_f64;
+        let mk_det = |index: usize, lambda_rest_a: f64, ew_obs_a: f64| {
+            let lam = lambda_rest_a * (1.0 + z_true);
+            DetectedLine {
+                index,
+                lambda_obs_a: lam,
+                lambda_err_a: 0.02,
+                lambda_min_a: lam - 0.5,
+                lambda_max_a: lam + 0.5,
+                pix_start: 8,
+                pix_end: 12,
+                significance_sigma: 12.0,
+                best_scale_kms: 25.0,
+                ew_obs_a,
+                ew_obs_err_a: 0.02,
+                fwhm_a: 0.6,
+                fwhm_kms: 45.0,
+                v_min_kms: -40.0,
+                v_max_kms: 40.0,
+                flux_min: 0.55,
+                peak_tau_a: 0.60,
+            }
+        };
+
+        // Non-contiguous indices exceeding detections.len() (previously panicked on out-of-bounds)
+        let dets_oob = vec![mk_det(42, 2796.354, 0.60), mk_det(99, 2803.531, 0.35)];
+        let sys_oob = identify_doublet_systems(&dets_oob, 60.0);
+        assert_eq!(sys_oob.len(), 1);
+        assert!((sys_oob[0].z_abs - z_true).abs() < 1e-4);
+        let mut matched_indices: Vec<usize> = sys_oob[0]
+            .matched_lines
+            .iter()
+            .map(|m| m.detection_index)
+            .collect();
+        matched_indices.sort_unstable();
+        assert_eq!(matched_indices, vec![42, 99]);
+
+        // Duplicate det.index values should not alias each other in used_det
+        let dets_dup = vec![mk_det(7, 2796.354, 0.60), mk_det(7, 2803.531, 0.35)];
+        let sys_dup = identify_doublet_systems(&dets_dup, 60.0);
+        assert_eq!(sys_dup.len(), 1);
+        assert_eq!(sys_dup[0].matched_lines.len(), 2);
     }
 }

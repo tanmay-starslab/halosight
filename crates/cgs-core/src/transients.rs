@@ -805,12 +805,21 @@ pub fn kilonova_component_state(
         m_g * kilonova_r_process_eps_cgs(tp) * kilonova_thermalization_eff(tp, m_ej_msun, v_c)
     });
     let r_exp = v_cms * (t_days.max(0.02) * DAY_S);
+    let t_lo = if t_floor_k.is_finite() {
+        t_floor_k.clamp(100.0, 3.5e4)
+    } else {
+        1500.0
+    };
     let t_exp = if l_bol > 0.0 && r_exp > 0.0 {
         (l_bol / (4.0 * PI * SIGMA_SB_CGS * r_exp * r_exp)).powf(0.25)
     } else {
-        t_floor_k
+        t_lo
     };
-    let t_eff = t_exp.clamp(t_floor_k, 3.5e4);
+    let t_eff = if t_exp.is_finite() {
+        t_exp.clamp(t_lo, 3.5e4)
+    } else {
+        t_lo
+    };
     let r_ph = if l_bol > 0.0 {
         (l_bol / (4.0 * PI * SIGMA_SB_CGS * t_eff.powi(4))).sqrt()
     } else {
@@ -1209,7 +1218,11 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
     let t0 = Instant::now();
     let spec = req.kind.preset_spec();
 
-    let z = req.redshift.unwrap_or(spec.redshift).clamp(0.0005, 5.0);
+    let z = req
+        .redshift
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.redshift)
+        .clamp(0.0005, 5.0);
     let d_l_mpc = req
         .distance_mpc
         .or(spec.distance_mpc)
@@ -1217,32 +1230,83 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
         .unwrap_or_else(|| transient_luminosity_distance_mpc(z));
     let distance_modulus = 5.0 * (d_l_mpc * 1.0e6 / 10.0).log10();
 
-    let m_ej = req.m_ej_msun.unwrap_or(spec.m_ej_msun).clamp(0.01, 40.0);
-    let m_ni = req.m_ni_msun.unwrap_or(spec.m_ni_msun).clamp(0.0, 5.0);
-    let e_51 = req.e_kin_51.unwrap_or(spec.e_kin_51).clamp(0.001, 30.0);
-    let kappa = req.kappa_cgs.unwrap_or(spec.kappa_cgs).clamp(0.02, 15.0);
-    let r0_rsun = req.r0_rsun.unwrap_or(spec.r0_rsun).clamp(1e-4, 2500.0);
+    let m_ej = req
+        .m_ej_msun
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.m_ej_msun)
+        .clamp(0.01, 40.0);
+    let m_ni = req
+        .m_ni_msun
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.m_ni_msun)
+        .clamp(0.0, 5.0);
+    let e_51 = req
+        .e_kin_51
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.e_kin_51)
+        .clamp(0.001, 30.0);
+    let kappa = req
+        .kappa_cgs
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.kappa_cgs)
+        .clamp(0.02, 15.0);
+    let r0_rsun = req
+        .r0_rsun
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.r0_rsun)
+        .clamp(1e-4, 2500.0);
 
-    let m_blue = req.m_blue_msun.unwrap_or(spec.m_blue_msun).clamp(0.001, 0.12);
-    let v_blue = req.v_blue_c.unwrap_or(spec.v_blue_c).clamp(0.05, 0.45);
+    let m_blue = req
+        .m_blue_msun
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.m_blue_msun)
+        .clamp(0.001, 0.12);
+    let v_blue = req
+        .v_blue_c
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.v_blue_c)
+        .clamp(0.05, 0.45);
     let k_blue = req
         .kappa_blue_cgs
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.kappa_blue_cgs)
         .clamp(0.1, 3.0);
-    let m_red = req.m_red_msun.unwrap_or(spec.m_red_msun).clamp(0.001, 0.20);
-    let v_red = req.v_red_c.unwrap_or(spec.v_red_c).clamp(0.03, 0.35);
+    let m_red = req
+        .m_red_msun
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.m_red_msun)
+        .clamp(0.001, 0.20);
+    let v_red = req
+        .v_red_c
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.v_red_c)
+        .clamp(0.03, 0.35);
     let k_red = req
         .kappa_red_cgs
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.kappa_red_cgs)
         .clamp(1.0, 30.0);
 
     let log10_mbh = req
         .log10_mbh_msun
+        .filter(|v| v.is_finite())
         .unwrap_or(spec.log10_mbh_msun)
         .clamp(4.5, 9.5);
-    let m_star = req.m_star_msun.unwrap_or(spec.m_star_msun).clamp(0.1, 20.0);
-    let bh_spin = req.bh_spin.unwrap_or(spec.bh_spin).clamp(0.0, 0.998);
-    let tde_eff = req.tde_efficiency.unwrap_or(0.10).clamp(0.01, 0.30);
+    let m_star = req
+        .m_star_msun
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.m_star_msun)
+        .clamp(0.1, 20.0);
+    let bh_spin = req
+        .bh_spin
+        .filter(|v| v.is_finite())
+        .unwrap_or(spec.bh_spin)
+        .clamp(0.0, 0.998);
+    let tde_eff = req
+        .tde_efficiency
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.10)
+        .clamp(0.01, 0.30);
 
     let n_pts = req.n_points.unwrap_or(110).clamp(40, 260);
 
@@ -1720,21 +1784,45 @@ pub fn compute_snr_feedback(
     let t0 = Instant::now();
     let use_snap = req.use_snapshot_ism && snapshot_env.is_some();
 
-    let e_sn_51 = req.e_sn_51.unwrap_or(1.0).clamp(0.05, 50.0);
-    let m_ej = req.m_ej_msun.unwrap_or(5.0).clamp(0.5, 40.0);
+    let e_sn_51 = req
+        .e_sn_51
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.05, 50.0);
+    let m_ej = req
+        .m_ej_msun
+        .filter(|v| v.is_finite())
+        .unwrap_or(5.0)
+        .clamp(0.5, 40.0);
     let (n_h, z_zsun, c_s_kms) = if let (true, Some(env)) = (use_snap, snapshot_env.as_ref()) {
         (
-            req.n_h_cm3.unwrap_or(env.median_nh_cm3).clamp(1e-4, 1e4),
+            req.n_h_cm3
+                .filter(|v| v.is_finite())
+                .unwrap_or(env.median_nh_cm3)
+                .clamp(1e-4, 1e4),
             req.metallicity_zsun
+                .filter(|v| v.is_finite())
                 .unwrap_or(env.median_z_zsun)
                 .clamp(0.01, 5.0),
-            req.c_s_kms.unwrap_or(env.median_cs_kms).clamp(1.0, 200.0),
+            req.c_s_kms
+                .filter(|v| v.is_finite())
+                .unwrap_or(env.median_cs_kms)
+                .clamp(1.0, 200.0),
         )
     } else {
         (
-            req.n_h_cm3.unwrap_or(1.0).clamp(1e-4, 1e4),
-            req.metallicity_zsun.unwrap_or(1.0).clamp(0.01, 5.0),
-            req.c_s_kms.unwrap_or(10.0).clamp(1.0, 200.0),
+            req.n_h_cm3
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .clamp(1e-4, 1e4),
+            req.metallicity_zsun
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.01, 5.0),
+            req.c_s_kms
+                .filter(|v| v.is_finite())
+                .unwrap_or(10.0)
+                .clamp(1.0, 200.0),
         )
     };
 
@@ -2469,5 +2557,51 @@ mod tests {
         assert!(bm.at2017gfo_photometry.len() >= 25);
         assert!(bm.tde_benchmarks.len() >= 4);
         assert!(!bm.hills_plane_curve.is_empty());
+    }
+
+    #[test]
+    fn test_kilonova_t_floor_and_nan_transient_requests_are_safe() {
+        let (l1, t1, r1) = kilonova_component_state(1.0, 0.02, 0.25, 0.5, 5.0e4);
+        assert!(l1.is_finite() && t1.is_finite() && r1.is_finite());
+        let (l2, t2, r2) = kilonova_component_state(1.0, 0.02, 0.25, 0.5, f64::NAN);
+        assert!(l2.is_finite() && t2.is_finite() && r2.is_finite());
+
+        let lc_req = TransientLightcurveRequest {
+            redshift: Some(f64::NAN),
+            m_ej_msun: Some(f64::NAN),
+            m_ni_msun: Some(f64::NAN),
+            e_kin_51: Some(f64::NAN),
+            kappa_cgs: Some(f64::NAN),
+            r0_rsun: Some(f64::NAN),
+            m_blue_msun: Some(f64::NAN),
+            v_blue_c: Some(f64::NAN),
+            kappa_blue_cgs: Some(f64::NAN),
+            m_red_msun: Some(f64::NAN),
+            v_red_c: Some(f64::NAN),
+            kappa_red_cgs: Some(f64::NAN),
+            log10_mbh_msun: Some(f64::NAN),
+            m_star_msun: Some(f64::NAN),
+            bh_spin: Some(f64::NAN),
+            tde_efficiency: Some(f64::NAN),
+            ..Default::default()
+        };
+        let lc = compute_transient_lightcurve(&lc_req);
+        assert!(!lc.lightcurve.is_empty());
+        assert!(lc
+            .lightcurve
+            .iter()
+            .all(|p| p.l_bol_erg_s.is_finite() && p.m_bol_abs.is_finite()));
+
+        let snr_req = SnrFeedbackRequest {
+            e_sn_51: Some(f64::NAN),
+            m_ej_msun: Some(f64::NAN),
+            n_h_cm3: Some(f64::NAN),
+            metallicity_zsun: Some(f64::NAN),
+            c_s_kms: Some(f64::NAN),
+            ..Default::default()
+        };
+        let snr = compute_snr_feedback(&snr_req, None);
+        assert!(snr.p_term_msun_kms.is_finite() && snr.r_sf_pc.is_finite());
+        assert!(snr.evolution.iter().all(|p| p.radius_pc.is_finite()));
     }
 }

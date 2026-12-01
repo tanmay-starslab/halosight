@@ -107,4 +107,13 @@ describe('RamsesToolkitModal presets, formatting, WCAG invariants, and registrat
     assert.match(mainSrc, /onOpenRamsesToolkit:\s*\(\)\s*=>\s*openRamsesToolkit\(\)/);
     assert.match(mainSrc, /case 'ramses-toolkit':/);
   });
+
+  it('supports Light theme via theme CSS variables and [data-theme=light] overrides', () => {
+    const modalSrc = src('components/RamsesToolkitModal.ts');
+    assert.ok(modalSrc.includes('var(--bg-surface-solid'));
+    assert.ok(modalSrc.includes('var(--text-primary'));
+    assert.ok(modalSrc.includes('var(--border-subtle'));
+    assert.ok(modalSrc.includes("[data-theme='light'] .ramses-dialog"));
+    assert.ok(modalSrc.includes("[data-theme='light'] .ramses-header"));
+  });
 });

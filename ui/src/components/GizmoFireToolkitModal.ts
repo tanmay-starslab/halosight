@@ -241,138 +241,138 @@ export function fmtFinite(val: number | null | undefined, digits = 2, fallback =
   return val.toFixed(digits);
 }
 
-const STYLE_ELEMENT_ID = 'gf-toolkit-modal-styles';
+const STYLE_ELEMENT_ID = 'gizmo-fire-toolkit-modal-styles';
 
 function ensureStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(STYLE_ELEMENT_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
-.gf-backdrop {
+.gizmo-fire-backdrop {
   position: fixed;
   inset: 0;
   z-index: 1200;
-  background: rgba(6, 10, 18, 0.78);
+  background: var(--modal-scrim, rgba(6, 10, 18, 0.78));
   backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
 }
-.gf-backdrop.gf-popout {
+.gizmo-fire-backdrop.gizmo-fire-popout {
   padding: 0;
-  background: #0b101b;
+  background: var(--bg-canvas, #0b101b);
 }
-.gf-dialog {
+.gizmo-fire-dialog {
   width: min(1240px, 96vw);
   height: min(860px, 94vh);
-  background: #0e1422;
-  color: #e6edf7;
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: var(--bg-surface-solid, #0e1422);
+  color: var(--text-primary, #e6edf7);
+  border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.24));
   border-radius: 14px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-modal, 0 24px 64px rgba(0, 0, 0, 0.55));
   font-family: ${UI_SANS};
 }
-.gf-backdrop.gf-popout .gf-dialog {
+.gizmo-fire-backdrop.gizmo-fire-popout .gizmo-fire-dialog {
   width: 100vw;
   height: 100vh;
   border-radius: 0;
   border: none;
 }
-.gf-header {
+.gizmo-fire-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 14px 18px;
-  background: #121a2b;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--bg-chrome, #121a2b);
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
 }
-.gf-title-group h2 {
+.gizmo-fire-title-group h2 {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
-  color: #f8fafc;
+  color: var(--text-primary, #f8fafc);
 }
-.gf-subtitle {
+.gizmo-fire-subtitle {
   margin: 2px 0 0;
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-muted, #94a3b8);
 }
-.gf-header-actions {
+.gizmo-fire-header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.gf-btn {
-  background: #1b263d;
-  color: #e2e8f0;
-  border: 1px solid rgba(148, 163, 184, 0.28);
+.gizmo-fire-btn {
+  background: var(--bg-surface-2, #1b263d);
+  color: var(--text-primary, #e2e8f0);
+  border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.28));
   border-radius: 8px;
   padding: 6px 11px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
-.gf-btn:hover { background: #243352; }
-.gf-btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
-.gf-btn-primary {
+.gizmo-fire-btn:hover { background: var(--bg-hover, #243352); }
+.gizmo-fire-btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+.gizmo-fire-btn-primary {
   background: #0284c7;
   border-color: #38bdf8;
   color: #ffffff;
 }
-.gf-btn-primary:hover { background: #0369a1; }
-.gf-body {
+.gizmo-fire-btn-primary:hover { background: #0369a1; }
+.gizmo-fire-body {
   display: grid;
   grid-template-columns: 310px 1fr;
   flex: 1;
   min-height: 0;
 }
-.gf-sidebar {
+.gizmo-fire-sidebar {
   padding: 14px;
-  border-right: 1px solid rgba(148, 163, 184, 0.16);
+  border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  background: #101726;
+  background: var(--bg-surface, #101726);
 }
-.gf-field {
+.gizmo-fire-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.gf-field label {
+.gizmo-fire-field label {
   font-size: 12px;
-  color: #cbd5e1;
+  color: var(--text-secondary, #cbd5e1);
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
-.gf-field select,
-.gf-field input[type="text"] {
-  background: #0b111e;
-  color: #f1f5f9;
-  border: 1px solid rgba(148, 163, 184, 0.26);
+.gizmo-fire-field select,
+.gizmo-fire-field input[type="text"] {
+  background: var(--bg-canvas, #0b111e);
+  color: var(--text-primary, #f1f5f9);
+  border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.26));
   border-radius: 6px;
   padding: 6px 8px;
   font-size: 12px;
 }
-.gf-field input[type="range"] {
+.gizmo-fire-field input[type="range"] {
   width: 100%;
   accent-color: #38bdf8;
 }
-.gf-checkbox-row {
+.gizmo-fire-checkbox-row {
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: #cbd5e1;
+  color: var(--text-secondary, #cbd5e1);
 }
-.gf-main {
+.gizmo-fire-main {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -381,37 +381,37 @@ function ensureStyles(): void {
   gap: 12px;
   overflow-y: auto;
 }
-.gf-kpi-grid {
+.gizmo-fire-kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 8px;
 }
-.gf-kpi {
-  background: #131c2e;
-  border: 1px solid rgba(148, 163, 184, 0.16);
+.gizmo-fire-kpi {
+  background: var(--bg-surface-2, #131c2e);
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
   border-radius: 9px;
   padding: 9px 11px;
 }
-.gf-kpi-label {
+.gizmo-fire-kpi-label {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted, #94a3b8);
   margin-bottom: 3px;
 }
-.gf-kpi-val {
+.gizmo-fire-kpi-val {
   font-size: 15px;
   font-weight: 600;
-  color: #f8fafc;
+  color: var(--text-primary, #f8fafc);
   font-family: ${UI_MONO};
 }
-.gf-tablist {
+.gizmo-fire-tablist {
   display: flex;
   gap: 6px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
   padding-bottom: 8px;
 }
-.gf-tab {
+.gizmo-fire-tab {
   background: transparent;
-  color: #94a3b8;
+  color: var(--text-muted, #94a3b8);
   border: 1px solid transparent;
   border-radius: 7px;
   padding: 6px 12px;
@@ -419,56 +419,102 @@ function ensureStyles(): void {
   font-weight: 500;
   cursor: pointer;
 }
-.gf-tab[aria-selected="true"] {
-  background: #1b2842;
-  color: #f8fafc;
+.gizmo-fire-tab[aria-selected="true"] {
+  background: var(--bg-surface-2, #1b2842);
+  color: var(--text-primary, #f8fafc);
   border-color: rgba(56, 189, 248, 0.45);
 }
-.gf-canvas-wrap {
+.gizmo-fire-canvas-wrap {
   flex: 1;
   min-height: 360px;
-  background: #090e18;
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--canvas-bg, #090e18);
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.18));
   border-radius: 10px;
   position: relative;
   overflow: hidden;
 }
-.gf-canvas-wrap canvas {
+.gizmo-fire-canvas-wrap canvas {
   width: 100%;
   height: 100%;
   display: block;
 }
-.gf-script-pane {
+.gizmo-fire-script-pane {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
-.gf-code-block {
-  background: #090e18;
-  border: 1px solid rgba(148, 163, 184, 0.2);
+.gizmo-fire-code-block {
+  background: var(--canvas-bg, #090e18);
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   border-radius: 8px;
   padding: 10px 12px;
   font-family: ${UI_MONO};
   font-size: 11.5px;
-  color: #cbd5e1;
+  color: var(--text-secondary, #cbd5e1);
   overflow: auto;
   max-height: 220px;
   white-space: pre;
   margin: 0;
 }
-.gf-status-bar {
+.gizmo-fire-status-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-size: 11.5px;
-  color: #94a3b8;
+  color: var(--text-muted, #94a3b8);
   padding: 8px 16px;
-  border-top: 1px solid rgba(148, 163, 184, 0.16);
-  background: #101726;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+  background: var(--bg-chrome, #101726);
+}
+[data-theme='light'] .gizmo-fire-dialog {
+  background: var(--bg-surface-solid, #fcfcf9);
+  color: var(--text-primary, #111318);
+  border-color: var(--border-strong, rgba(17, 19, 24, 0.18));
+  box-shadow: var(--shadow-modal, 0 20px 56px rgba(17, 19, 24, 0.22));
+}
+[data-theme='light'] .gizmo-fire-header,
+[data-theme='light'] .gizmo-fire-sidebar,
+[data-theme='light'] .gizmo-fire-status-bar {
+  background: var(--bg-chrome, #f5f5f0);
+  border-color: var(--border-subtle, rgba(17, 19, 24, 0.12));
+}
+[data-theme='light'] .gizmo-fire-btn {
+  background: #ffffff;
+  color: #141821;
+  border-color: rgba(17, 19, 24, 0.2);
+}
+[data-theme='light'] .gizmo-fire-btn:hover {
+  background: rgba(17, 19, 24, 0.06);
+}
+[data-theme='light'] .gizmo-fire-btn-primary {
+  background: #0284c7;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+[data-theme='light'] .gizmo-fire-field select,
+[data-theme='light'] .gizmo-fire-field input[type="text"] {
+  background: #ffffff;
+  color: #141821;
+  border-color: rgba(17, 19, 24, 0.22);
+}
+[data-theme='light'] .gizmo-fire-kpi {
+  background: #f3f3ee;
+  border-color: rgba(17, 19, 24, 0.12);
+}
+[data-theme='light'] .gizmo-fire-tab[aria-selected="true"] {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0c4a6e;
+  border-color: rgba(2, 132, 199, 0.35);
+}
+[data-theme='light'] .gizmo-fire-canvas-wrap,
+[data-theme='light'] .gizmo-fire-code-block {
+  background: #f7f7f2;
+  border-color: rgba(17, 19, 24, 0.14);
+  color: #1e293b;
 }
 @media (max-width: 860px) {
-  .gf-body { grid-template-columns: 1fr; }
-  .gf-sidebar { max-height: 280px; border-right: none; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }
+  .gizmo-fire-body { grid-template-columns: 1fr; }
+  .gizmo-fire-sidebar { max-height: 280px; border-right: none; border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16)); }
 }
 `;
   document.head.appendChild(style);
@@ -561,7 +607,7 @@ export class GizmoFireToolkitModal {
     if (!this.overlay) {
       this.mountDom();
     } else if (this.overlay) {
-      this.overlay.classList.toggle('gf-popout', this.isPopout);
+      this.overlay.classList.toggle('gizmo-fire-popout', this.isPopout);
       this.syncControlsFromConfig();
     }
 
@@ -639,7 +685,7 @@ export class GizmoFireToolkitModal {
       focusables[0].focus();
       return;
     }
-    const dialog = this.overlay.querySelector<HTMLElement>('.gf-dialog');
+    const dialog = this.overlay.querySelector<HTMLElement>('.gizmo-fire-dialog');
     dialog?.focus();
   }
 
@@ -648,7 +694,7 @@ export class GizmoFireToolkitModal {
     const focusables = this.getFocusableElements();
     if (focusables.length === 0) {
       e.preventDefault();
-      const dialog = this.overlay.querySelector<HTMLElement>('.gf-dialog');
+      const dialog = this.overlay.querySelector<HTMLElement>('.gizmo-fire-dialog');
       dialog?.focus();
       return;
     }
@@ -692,7 +738,7 @@ export class GizmoFireToolkitModal {
 
   private mountDom(): void {
     const overlay = this.el;
-    overlay.className = `gf-backdrop${this.isPopout ? ' gf-popout' : ''}`;
+    overlay.className = `gizmo-fire-backdrop${this.isPopout ? ' gizmo-fire-popout' : ''}`;
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
     overlay.setAttribute('aria-labelledby', 'gf-modal-title');
@@ -707,110 +753,110 @@ export class GizmoFireToolkitModal {
       .join('');
 
     overlay.innerHTML = `
-      <div class="gf-dialog" tabindex="-1">
-        <header class="gf-header">
-          <div class="gf-title-group">
+      <div class="gizmo-fire-dialog" tabindex="-1">
+        <header class="gizmo-fire-header">
+          <div class="gizmo-fire-title-group">
             <h2 id="gf-modal-title">GIZMO / FIRE-2 Feedback &amp; Outflow Analysis Studio</h2>
-            <p class="gf-subtitle">Hopkins (2015) and Wetzel et al. (2023) dual-engine bursty SFH, CGM outflow, and KS depletion studio</p>
+            <p class="gizmo-fire-subtitle">Hopkins (2015) and Wetzel et al. (2023) dual-engine bursty SFH, CGM outflow, and KS depletion studio</p>
           </div>
-          <div class="gf-header-actions">
-            <button type="button" class="gf-btn" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
-            <button type="button" class="gf-btn gf-btn-primary" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
-            <button type="button" class="gf-btn" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
+          <div class="gizmo-fire-header-actions">
+            <button type="button" class="gizmo-fire-btn" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
+            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
+            <button type="button" class="gizmo-fire-btn" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
           </div>
         </header>
 
-        <div class="gf-body">
-          <aside class="gf-sidebar" aria-label="Simulation parameters">
-            <div class="gf-field">
+        <div class="gizmo-fire-body">
+          <aside class="gizmo-fire-sidebar" aria-label="Simulation parameters">
+            <div class="gizmo-fire-field">
               <label for="gf-preset">FIRE-2 Halo Preset</label>
               <select id="gf-preset">${presetOptions}</select>
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-halo-id">Halo Identifier</label>
               <input id="gf-halo-id" type="text" maxlength="64" value="${escapeHtml(this.config.halo_id)}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-mvir"><span>log<sub>10</sub>(M<sub>vir</sub> / M<sub>&odot;</sub>)</span><output id="gf-mvir-out">${this.config.log_mvir_msun.toFixed(2)}</output></label>
               <input id="gf-mvir" type="range" min="8.5" max="13.5" step="0.05" value="${this.config.log_mvir_msun}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-mstar"><span>log<sub>10</sub>(M<sub>*</sub> / M<sub>&odot;</sub>)</span><output id="gf-mstar-out">${this.config.log_mstar_msun.toFixed(2)}</output></label>
               <input id="gf-mstar" type="range" min="5.0" max="12.0" step="0.05" value="${this.config.log_mstar_msun}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-redshift"><span>Redshift z</span><output id="gf-redshift-out">${this.config.redshift.toFixed(2)}</output></label>
               <input id="gf-redshift" type="range" min="0.0" max="6.0" step="0.05" value="${this.config.redshift}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-fgas"><span>Gas Fraction f<sub>gas</sub></span><output id="gf-fgas-out">${this.config.gas_fraction.toFixed(2)}</output></label>
               <input id="gf-fgas" type="range" min="0.02" max="0.85" step="0.01" value="${this.config.gas_fraction}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-z"><span>Metallicity Z / Z<sub>&odot;</sub></span><output id="gf-z-out">${this.config.metallicity_zsun.toFixed(2)}</output></label>
               <input id="gf-z" type="range" min="0.02" max="2.5" step="0.02" value="${this.config.metallicity_zsun}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-burst"><span>SFH Burstiness &sigma;<sub>SFR</sub> (dex)</span><output id="gf-burst-out">${this.config.burstiness_dex.toFixed(2)}</output></label>
               <input id="gf-burst" type="range" min="0.05" max="1.20" step="0.02" value="${this.config.burstiness_dex}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-sgas"><span>&Sigma;<sub>gas</sub> (M<sub>&odot;</sub> pc<sup>&minus;2</sup>)</span><output id="gf-sgas-out">${this.config.sigma_gas_msun_pc2.toFixed(1)}</output></label>
               <input id="gf-sgas" type="range" min="1.0" max="1000.0" step="1.0" value="${this.config.sigma_gas_msun_pc2}" />
             </div>
-            <div class="gf-field">
+            <div class="gizmo-fire-field">
               <label for="gf-fb"><span>Feedback Momentum Boost</span><output id="gf-fb-out">${this.config.feedback_boost.toFixed(2)}x</output></label>
               <input id="gf-fb" type="range" min="0.2" max="3.0" step="0.05" value="${this.config.feedback_boost}" />
             </div>
-            <label class="gf-checkbox-row" for="gf-cr">
+            <label class="gizmo-fire-checkbox-row" for="gf-cr">
               <input id="gf-cr" type="checkbox"${this.config.cr_feedback ? ' checked' : ''} />
               <span>Enable FIRE-2+CR Cosmic Ray Pressure Support</span>
             </label>
           </aside>
 
-          <section class="gf-main" aria-label="GIZMO FIRE-2 diagnostics">
-            <div class="gf-kpi-grid" id="gf-kpi-grid" aria-live="polite"></div>
+          <section class="gizmo-fire-main" aria-label="GIZMO FIRE-2 diagnostics">
+            <div class="gizmo-fire-kpi-grid" id="gf-kpi-grid" aria-live="polite"></div>
 
-            <div class="gf-tablist" role="tablist" aria-label="Analysis views">
-              <button type="button" class="gf-tab" role="tab" data-tab="sfh" aria-selected="true">Bursty SFH &amp; Loading</button>
-              <button type="button" class="gf-tab" role="tab" data-tab="cgm" aria-selected="false">Multiphase CGM Profiles</button>
-              <button type="button" class="gf-tab" role="tab" data-tab="ks" aria-selected="false">Kennicutt-Schmidt &amp; GMC</button>
-              <button type="button" class="gf-tab" role="tab" data-tab="script" aria-selected="false">Python &amp; BibTeX</button>
+            <div class="gizmo-fire-tablist" role="tablist" aria-label="Analysis views">
+              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="sfh" aria-selected="true">Bursty SFH &amp; Loading</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="cgm" aria-selected="false">Multiphase CGM Profiles</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="ks" aria-selected="false">Kennicutt-Schmidt &amp; GMC</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="script" aria-selected="false">Python &amp; BibTeX</button>
             </div>
 
-            <div class="gf-canvas-wrap" id="gf-canvas-wrap">
+            <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap">
               <canvas id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
             </div>
 
-            <div class="gf-script-pane" id="gf-script-pane" style="display:none;">
+            <div class="gizmo-fire-script-pane" id="gf-script-pane" style="display:none;">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>gizmo_analysis Python Script</strong>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gf-btn" data-copy="gizmo">Copy Script</button>
-                  <button type="button" class="gf-btn" data-download="gizmo">Download .py</button>
+                  <button type="button" class="gizmo-fire-btn" data-copy="gizmo">Copy Script</button>
+                  <button type="button" class="gizmo-fire-btn" data-download="gizmo">Download .py</button>
                 </div>
               </div>
-              <pre class="gf-code-block" id="gf-code-gizmo"></pre>
+              <pre class="gizmo-fire-code-block" id="gf-code-gizmo"></pre>
 
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>fire_studio Multiphase Rendering Script</strong>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gf-btn" data-copy="studio">Copy Script</button>
-                  <button type="button" class="gf-btn" data-download="studio">Download .py</button>
+                  <button type="button" class="gizmo-fire-btn" data-copy="studio">Copy Script</button>
+                  <button type="button" class="gizmo-fire-btn" data-download="studio">Download .py</button>
                 </div>
               </div>
-              <pre class="gf-code-block" id="gf-code-studio"></pre>
+              <pre class="gizmo-fire-code-block" id="gf-code-studio"></pre>
 
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>BibTeX Citations</strong>
-                <button type="button" class="gf-btn" data-copy="bibtex">Copy BibTeX</button>
+                <button type="button" class="gizmo-fire-btn" data-copy="bibtex">Copy BibTeX</button>
               </div>
-              <pre class="gf-code-block" id="gf-code-bibtex"></pre>
+              <pre class="gizmo-fire-code-block" id="gf-code-bibtex"></pre>
             </div>
           </section>
         </div>
 
-        <footer class="gf-status-bar">
+        <footer class="gizmo-fire-status-bar">
           <span id="gf-engine-status" aria-live="polite">Engine: Native Rust GIZMO/FIRE-2 solver ready</span>
           <span id="gf-bridge-status">Probing local gizmo_analysis / fire_studio bridge</span>
         </footer>
@@ -924,8 +970,18 @@ export class GizmoFireToolkitModal {
             : kind === 'studio'
               ? this.result.run_fire_studio_py
               : this.result.bibtex;
-        void navigator.clipboard?.writeText(text);
-        this.opts.onNotify?.('Copied to clipboard', kind ?? 'export');
+        const write = navigator.clipboard?.writeText(text);
+        if (write) {
+          void write
+            .then(() => {
+              this.opts.onNotify?.('Copied to clipboard', kind ?? 'export');
+            })
+            .catch(() => {
+              this.opts.onNotify?.('Clipboard permission denied', 'Copy manually from the script pane');
+            });
+        } else {
+          this.opts.onNotify?.('Clipboard unavailable', 'Copy manually from the script pane');
+        }
       });
     });
 
@@ -1088,7 +1144,7 @@ export class GizmoFireToolkitModal {
     grid.innerHTML = cards
       .map(
         (c) =>
-          `<div class="gf-kpi"><div class="gf-kpi-label">${c.labelHtml}</div><div class="gf-kpi-val">${escapeHtml(
+          `<div class="gizmo-fire-kpi"><div class="gizmo-fire-kpi-label">${c.labelHtml}</div><div class="gizmo-fire-kpi-val">${escapeHtml(
             c.value,
           )}</div></div>`,
       )

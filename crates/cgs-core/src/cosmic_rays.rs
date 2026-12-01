@@ -853,14 +853,24 @@ fn build_preset_background(
     req: &CosmicRayTransportRequest,
 ) -> HaloBackground {
     let r_kpc = build_log_radius_grid(n_shells, r_min_kpc, r_max_kpc);
-    let b0 = req.b0_ug.unwrap_or(preset.b0_ug).clamp(0.1, 500.0);
+    let b0 = req
+        .b0_ug
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset.b0_ug)
+        .clamp(0.1, 500.0);
     let v_adv0 = req
         .v_adv0_kms
+        .filter(|v| v.is_finite())
         .unwrap_or(preset.v_adv0_kms)
         .clamp(0.0, 2000.0);
-    let sfr = req.sfr_msun_yr.unwrap_or(preset.sfr_msun_yr).clamp(0.005, 1000.0);
+    let sfr = req
+        .sfr_msun_yr
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset.sfr_msun_yr)
+        .clamp(0.005, 1000.0);
     let sigma_gas = req
         .sigma_gas_msun_pc2
+        .filter(|v| v.is_finite())
         .unwrap_or(preset.sigma_gas_msun_pc2)
         .clamp(0.5, 5.0e4);
 
@@ -1030,10 +1040,10 @@ fn build_snapshot_background(
             bg.nh_cm3[k] = (nh_acc[k] / w_sum[k]).clamp(1.0e-6, 1.0e4);
             bg.ne_cm3[k] = (ne_acc[k] / w_sum[k]).clamp(1.0e-7, 1.0e4);
             bg.temp_k[k] = (t_acc[k] / w_sum[k]).clamp(1.0e4, 1.0e8);
-            if req.b0_ug.is_none() {
+            if req.b0_ug.filter(|v| v.is_finite()).is_none() {
                 bg.b_ug[k] = (b_acc[k] / w_sum[k]).clamp(0.03, 500.0);
             }
-            if req.v_adv0_kms.is_none() {
+            if req.v_adv0_kms.filter(|v| v.is_finite()).is_none() {
                 bg.v_adv_kms[k] = (vr_acc[k] / w_sum[k]).clamp(0.0, 2000.0);
             }
         }
@@ -1048,14 +1058,14 @@ fn build_snapshot_background(
     if z_w > 0.0 {
         bg.metallicity_zsun = (z_acc / z_w).clamp(0.02, 2.5);
     }
-    if req.sfr_msun_yr.is_none() && total_sfr > 1.0e-3 {
+    if req.sfr_msun_yr.filter(|v| v.is_finite()).is_none() && total_sfr > 1.0e-3 {
         bg.sfr_msun_yr = total_sfr.clamp(0.005, 1000.0);
     }
-    if req.sigma_gas_msun_pc2.is_none() && inner_gas_mass_msun > 1.0e6 {
+    if req.sigma_gas_msun_pc2.filter(|v| v.is_finite()).is_none() && inner_gas_mass_msun > 1.0e6 {
         let area_pc2 = PI * (r_disk_kpc * 1.0e3).powi(2);
         bg.sigma_gas_msun_pc2 = (inner_gas_mass_msun / area_pc2).clamp(1.0, 5.0e4);
     }
-    if req.b0_ug.is_none() && !bg.b_ug.is_empty() {
+    if req.b0_ug.filter(|v| v.is_finite()).is_none() && !bg.b_ug.is_empty() {
         bg.b0_ug = bg.b_ug[0];
     }
 
@@ -1283,23 +1293,39 @@ pub fn compute_gamma_calorimetry(
         .unwrap_or(CrHaloPresetId::Fire2M12i);
     let preset = get_cr_preset(preset_id);
 
-    let sfr = req.sfr_msun_yr.unwrap_or(preset.sfr_msun_yr).clamp(0.005, 1000.0);
+    let sfr = req
+        .sfr_msun_yr
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset.sfr_msun_yr)
+        .clamp(0.005, 1000.0);
     let sigma_gas = req
         .sigma_gas_msun_pc2
+        .filter(|v| v.is_finite())
         .unwrap_or(preset.sigma_gas_msun_pc2)
         .clamp(0.5, 5.0e4);
     let log_k = req
         .log10_kappa_par
+        .filter(|v| v.is_finite())
         .unwrap_or(preset.log10_kappa_par)
         .clamp(27.0, 31.0);
     let aniso = req
         .anisotropy_factor
+        .filter(|v| v.is_finite())
         .unwrap_or(preset.anisotropy_factor)
         .clamp(0.1, 1.0);
-    let eps_cr = req.epsilon_cr.unwrap_or(preset.epsilon_cr).clamp(0.0, 0.5);
-    let b0 = req.b0_ug.unwrap_or(preset.b0_ug).clamp(0.1, 500.0);
+    let eps_cr = req
+        .epsilon_cr
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset.epsilon_cr)
+        .clamp(0.0, 0.5);
+    let b0 = req
+        .b0_ug
+        .filter(|v| v.is_finite())
+        .unwrap_or(preset.b0_ug)
+        .clamp(0.1, 500.0);
     let v_adv0 = req
         .v_adv0_kms
+        .filter(|v| v.is_finite())
         .unwrap_or(preset.v_adv0_kms)
         .clamp(0.0, 2000.0);
     let mode = req.transport_mode.unwrap_or(preset.transport_mode);
@@ -1322,7 +1348,10 @@ pub fn compute_gamma_calorimetry(
     } else {
         0.0
     };
-    let f_cal_halo = halo_hadronic_frac.unwrap_or(0.015).clamp(0.0, 1.0);
+    let f_cal_halo = halo_hadronic_frac
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.015)
+        .clamp(0.0, 1.0);
     let f_cal = if eps_cr > 0.0 {
         (f_cal_disk + (1.0 - f_cal_disk) * f_cal_halo).clamp(0.0, 1.0)
     } else {
@@ -1676,9 +1705,14 @@ pub fn analyze_cosmic_rays(
     let t0 = Instant::now();
 
     let n_shells = req.n_shells.unwrap_or(DEFAULT_N_SHELLS).clamp(16, 256);
-    let r_min_kpc = req.r_min_kpc.unwrap_or(DEFAULT_R_MIN_KPC).clamp(0.05, 20.0);
+    let r_min_kpc = req
+        .r_min_kpc
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_R_MIN_KPC)
+        .clamp(0.05, 20.0);
     let r_max_kpc = req
         .r_max_kpc
+        .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_R_MAX_KPC)
         .clamp(r_min_kpc * 2.0, 2000.0);
 
@@ -1698,14 +1732,17 @@ pub fn analyze_cosmic_rays(
     let mode = req.transport_mode.unwrap_or(preset_spec.transport_mode);
     let log10_kappa_par = req
         .log10_kappa_par
+        .filter(|v| v.is_finite())
         .unwrap_or(preset_spec.log10_kappa_par)
         .clamp(27.0, 31.0);
     let anisotropy = req
         .anisotropy_factor
+        .filter(|v| v.is_finite())
         .unwrap_or(preset_spec.anisotropy_factor)
         .clamp(0.1, 1.0);
     let epsilon_cr = req
         .epsilon_cr
+        .filter(|v| v.is_finite())
         .unwrap_or(preset_spec.epsilon_cr)
         .clamp(0.0, 0.5);
 
@@ -2747,5 +2784,41 @@ mod tests {
         assert!(tex.contains("\\begin{deluxetable*}"));
         assert!(tex.contains("\\end{deluxetable*}"));
         assert!(tex.contains("P_{\\rm CR}/P_{\\rm th}"));
+    }
+
+    #[test]
+    fn nan_optional_request_fields_do_not_panic_or_poison_outputs() {
+        let req = CosmicRayTransportRequest {
+            r_min_kpc: Some(f64::NAN),
+            r_max_kpc: Some(f64::NAN),
+            log10_kappa_par: Some(f64::NAN),
+            anisotropy_factor: Some(f64::NAN),
+            epsilon_cr: Some(f64::NAN),
+            b0_ug: Some(f64::NAN),
+            v_adv0_kms: Some(f64::NAN),
+            sfr_msun_yr: Some(f64::NAN),
+            sigma_gas_msun_pc2: Some(f64::NAN),
+            ..Default::default()
+        };
+        let res = analyze_cosmic_rays(&req, None);
+        assert!(!res.shells.is_empty());
+        assert!(res
+            .shells
+            .iter()
+            .all(|p| p.r_kpc.is_finite() && p.e_cr_cgs.is_finite()));
+
+        let gamma_req = GammaCalorimetryRequest {
+            preset: None,
+            sfr_msun_yr: Some(f64::NAN),
+            sigma_gas_msun_pc2: Some(f64::NAN),
+            log10_kappa_par: Some(f64::NAN),
+            anisotropy_factor: Some(f64::NAN),
+            epsilon_cr: Some(f64::NAN),
+            b0_ug: Some(f64::NAN),
+            v_adv0_kms: Some(f64::NAN),
+            transport_mode: None,
+        };
+        let gamma = compute_gamma_calorimetry(&gamma_req, Some(f64::NAN));
+        assert!(gamma.f_cal.is_finite() && gamma.l_gamma_erg_s.is_finite());
     }
 }
