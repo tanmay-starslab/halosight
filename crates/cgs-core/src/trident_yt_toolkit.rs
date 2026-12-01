@@ -536,7 +536,7 @@ const ION_CATALOG: &[IonLineData] = &[
         ion: "Si II",
         trident_line: "Si II 1260",
         rest_wave_a: 1260.4221,
-        f_osc: 1.220,
+        f_osc: 1.180,
         atomic_mass_amu: 28.085,
         log_t_peak: 4.20,
         sigma_log_t: 0.32,
@@ -547,7 +547,7 @@ const ION_CATALOG: &[IonLineData] = &[
         ion: "Si III",
         trident_line: "Si III 1206",
         rest_wave_a: 1206.500,
-        f_osc: 1.670,
+        f_osc: 1.630,
         atomic_mass_amu: 28.085,
         log_t_peak: 4.55,
         sigma_log_t: 0.32,
@@ -601,7 +601,9 @@ const ION_CATALOG: &[IonLineData] = &[
     IonLineData {
         ion: "O VIII",
         trident_line: "O VIII 18.97",
-        rest_wave_a: 18.9671,
+        // f-weighted blended Lya1/Lya2 doublet centroid (18.9671 f=0.2775 + 18.9725 f=0.1387 -> 18.9689 A),
+        // matching `ionization::ION_SPECS`, `voigt_fit`, and UI tables.
+        rest_wave_a: 18.9689,
         f_osc: 0.416,
         atomic_mass_amu: 15.999,
         log_t_peak: 6.42,
@@ -2098,6 +2100,32 @@ mod tests {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ion_catalog_matches_canonical_ionization_specs() {
+        use crate::ionization::IonId;
+        let checks = [
+            ("Si II", IonId::SiII),
+            ("Si III", IonId::SiIII),
+            ("O VIII", IonId::OVIII),
+        ];
+        for (name, ion_id) in checks {
+            let entry = lookup_ion(name);
+            let spec = ion_id.spec();
+            assert!(
+                (entry.rest_wave_a - spec.lambda_a).abs() < 1e-4,
+                "{name}: trident rest_wave_a={} != ionization::ION_SPECS {}",
+                entry.rest_wave_a,
+                spec.lambda_a
+            );
+            assert!(
+                (entry.f_osc - spec.f_osc).abs() < 1e-4,
+                "{name}: trident f_osc={} != ionization::ION_SPECS {}",
+                entry.f_osc,
+                spec.f_osc
+            );
         }
     }
 }

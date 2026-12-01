@@ -1515,6 +1515,7 @@ mod tests {
             index: SpatialIndex::build(&snapshot),
             snapshot,
             source: "demo-igm".into(),
+            version: 0,
         };
         let ray = vo_full_box_ray(&loaded, 45.0, 0.2);
         let samples = loaded.index.cast_ray(&loaded.snapshot, &ray).samples;

@@ -12,6 +12,9 @@
 //! - Canonical `run_bagpipes.py` script generator (`bagpipes.galaxy`, `bagpipes.fit`,
 //!   `fit_instructions`) and ADS BibTeX (`Carnall2018MNRAS.480.4379C`, `Carnall2019MNRAS.490..417C`).
 
+use crate::cosmology::{
+    planck18_cosmic_age_gyr, planck18_luminosity_distance_mpc, planck18_redshift_from_cosmic_age,
+};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -19,18 +22,10 @@ use std::f64::consts::PI;
 const C_KMS: f64 = 299_792.458;
 /// Speed of light in Angstrom/s.
 const C_ANGSTROM_S: f64 = 2.997_924_58e18;
-/// Flat LCDM H0 in km/s/Mpc (Bagpipes default cosmology).
-const H0_KMS_MPC: f64 = 70.0;
-/// Matter density parameter.
-const OMEGA_M: f64 = 0.3;
-/// Dark energy density parameter.
-const OMEGA_L: f64 = 0.7;
 /// Solar luminosity in erg/s.
 const L_SUN_ERG_S: f64 = 3.828e33;
 /// Megaparsec in cm.
 const MPC_CM: f64 = 3.085_677_581e24;
-/// Hubble time 1/H0 in Gyr for H0 = 70 km/s/Mpc.
-const T_HUBBLE_GYR: f64 = 977.792_221_68 / H0_KMS_MPC;
 
 /// Star formation history parameterization supported by Bagpipes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,63 +462,19 @@ fn finite_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     }
 }
 
-/// Dimensionless Hubble parameter E(z) = H(z)/H0 for flat LCDM.
-#[inline]
-fn ez(z: f64) -> f64 {
-    let zp1 = 1.0 + z.max(0.0);
-    (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt()
-}
-
-/// Cosmic age t(z) in Gyr via 64-point Gauss-midpoint integration of 1/((1+z')E(z')).
+/// Cosmic age t(z) in Gyr under canonical Planck 2018 flat LCDM (H0 = 67.4, Om = 0.315, OL = 0.685).
 pub fn cosmic_age_gyr(z: f64) -> f64 {
-    let z_clamped = z.max(0.0);
-    // Transform u = 1 / (1 + z'), u in (0, 1/(1+z)]
-    // dt = (1/H0) * du / sqrt(Omega_m / u + Omega_L * u^2)
-    let u_max = 1.0 / (1.0 + z_clamped);
-    let n = 128usize;
-    let du = u_max / n as f64;
-    let mut sum = 0.0;
-    for i in 0..n {
-        let u = (i as f64 + 0.5) * du;
-        let denom = (OMEGA_M / u + OMEGA_L * u * u).sqrt();
-        sum += du / denom;
-    }
-    T_HUBBLE_GYR * sum
+    planck18_cosmic_age_gyr(z)
 }
 
-/// Invert cosmic age t (Gyr) to redshift z via bisection.
+/// Invert cosmic age t (Gyr) to redshift z via bisection under canonical Planck 2018 flat LCDM.
 pub fn redshift_from_cosmic_age(t_gyr: f64) -> f64 {
-    let t0 = cosmic_age_gyr(0.0);
-    if t_gyr >= t0 {
-        return 0.0;
-    }
-    if t_gyr <= 0.05 {
-        return 40.0;
-    }
-    let mut lo = 0.0_f64;
-    let mut hi = 40.0_f64;
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        if cosmic_age_gyr(mid) > t_gyr {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
+    planck18_redshift_from_cosmic_age(t_gyr)
 }
 
-/// Luminosity distance d_L(z) in Mpc for flat LCDM.
+/// Luminosity distance d_L(z) in Mpc under canonical Planck 2018 flat LCDM (H0 = 67.4, Om = 0.315, OL = 0.685).
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
-    let z_clamped = z.max(1e-4);
-    let n = 128usize;
-    let dz = z_clamped / n as f64;
-    let mut integral = 0.0;
-    for i in 0..n {
-        let zi = (i as f64 + 0.5) * dz;
-        integral += dz / ez(zi);
-    }
-    (1.0 + z_clamped) * (C_KMS / H0_KMS_MPC) * integral
+    planck18_luminosity_distance_mpc(z)
 }
 
 /// Evaluate unnormalized SFH at cosmic time `t_gyr` given observation cosmic age `t_obs_gyr`.
@@ -1583,11 +1534,11 @@ mod tests {
     #[test]
     fn test_cosmic_age_and_luminosity_distance() {
         let t0 = cosmic_age_gyr(0.0);
-        assert!((t0 - 13.47).abs() < 0.25, "t(0) expected ~13.47 Gyr, got {t0}");
+        assert!((t0 - 13.797).abs() < 0.1, "Planck18 t(0) expected ~13.797 Gyr, got {t0}");
         let t1 = cosmic_age_gyr(1.0);
-        assert!(t1 > 5.4 && t1 < 6.1, "t(1) expected ~5.75 Gyr, got {t1}");
+        assert!(t1 > 5.7 && t1 < 6.0, "Planck18 t(1) expected ~5.86 Gyr, got {t1}");
         let dl1 = luminosity_distance_mpc(1.0);
-        assert!((dl1 - 6607.0).abs() < 150.0, "d_L(1) expected ~6607 Mpc, got {dl1}");
+        assert!((dl1 - 6802.5).abs() < 5.0, "Planck18 d_L(1) expected ~6802.5 Mpc, got {dl1}");
     }
 
     #[test]

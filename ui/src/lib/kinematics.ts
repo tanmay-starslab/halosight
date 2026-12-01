@@ -23,13 +23,13 @@ export function snrPerPixel(snrRes: number, dvKms: number, R: number): number {
 }
 
 /**
- * Savage & Sembach (1991, ApJ 379, 245) Apparent Optical Depth constant:
- *   m_e c / (pi e^2) in cm^-2 / ((km/s) * Angstrom)
+ * Savage & Sembach (1991, ApJ 379, 245) Apparent Optical Depth constant (CODATA 2018 exact):
+ *   m_e c / (pi e^2) * 1e13 = 3.767885e14 cm^-2 / ((km/s) * Angstrom)
  * so that:
  *   N_a(v) [cm^-2 / (km/s)] = (AOD_CONST / (f_osc * lambda0_A)) * tau_a(v)
  *   N_AOD  [cm^-2]          = integral N_a(v) dv
  */
-export const AOD_CONST = 3.768e14;
+export const AOD_CONST = 3.767885e14;
 
 export interface IonAtomicLine {
   id: string;
@@ -47,7 +47,9 @@ export interface IonAtomicLine {
  */
 export const ION_ATOMIC_TABLE: ReadonlyArray<IonAtomicLine> = [
   { id: 'HI_1216', ion: 'HI', label: 'HI 1216', lambda0A: 1215.6701, fOsc: 0.4164, gammaS: 6.265e8 },
+  { id: 'OI_1302', ion: 'OI', label: 'OI 1302', lambda0A: 1302.1685, fOsc: 0.0480, gammaS: 5.65e8 },
   { id: 'MgII_2796', ion: 'MgII', label: 'MgII 2796', lambda0A: 2796.3543, fOsc: 0.6155, gammaS: 2.625e8 },
+  { id: 'FeII_2600', ion: 'FeII', label: 'FeII 2600', lambda0A: 2600.1729, fOsc: 0.2394, gammaS: 2.70e8 },
   { id: 'SiII_1260', ion: 'SiII', label: 'SiII 1260', lambda0A: 1260.4221, fOsc: 1.18, gammaS: 2.95e9 },
   { id: 'CII_1335', ion: 'CII', label: 'CII 1335', lambda0A: 1334.5323, fOsc: 0.1278, gammaS: 2.88e8 },
   { id: 'SiIII_1206', ion: 'SiIII', label: 'SiIII 1206', lambda0A: 1206.500, fOsc: 1.63, gammaS: 2.48e9 },
@@ -735,7 +737,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 // Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition (T & b_nt)
 // ============================================================================
 
-/** Exact physical constant 2 k_B / m_u in km^2 s^-2 K^-1 (matching cgs-core). */
+/** Exact CODATA 2018 thermal broadening constant 2 k_B / u in km^2 s^-2 K^-1 (matching cgs-core). */
 export const TWO_KB_OVER_MP_KMS2_PER_K = 0.016628925;
 
 /** Exact atomic masses [amu] for all 16 studio ions and standard UV/EUV/X-ray species. */

@@ -1144,7 +1144,7 @@ export class GalpyToolkitModal {
 
     ctx.fillStyle = '#94a3b8';
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`Range: +/-${lim.toFixed(1)} kpc`, 10, 18);
+    ctx.fillText(`Range: \u00b1${lim.toFixed(1)} kpc`, 10, 18);
     if (stream.length > 0) {
       ctx.fillStyle = '#f59e0b';
       ctx.fillText('Leading', w - 130, 18);
@@ -1216,7 +1216,7 @@ export class GalpyToolkitModal {
     ctx.fillStyle = '#94a3b8';
     ctx.font = `11px ${UI_MONO}`;
     ctx.fillText(`R: 0 to ${rMax.toFixed(1)} kpc`, padL + 4, 16);
-    ctx.fillText(`z: +/-${zMax.toFixed(1)} kpc`, w - 125, 16);
+    ctx.fillText(`z: \u00b1${zMax.toFixed(1)} kpc`, w - 125, 16);
   }
 
   private drawRotationCurve(): void {

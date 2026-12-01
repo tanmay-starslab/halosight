@@ -5139,7 +5139,7 @@ use std::io::Read;
 
         let m_hi = 1.00794_f64;
         let m_civ = 12.011_f64;
-        let c_t = cgs_core::TWO_KB_OVER_MP_KMS2_PER_K;
+        let c_t = cgs_core::kinematics::TWO_KB_OVER_MP_KMS2_PER_K;
         let b_hi = (c_t * 1.0e4 / m_hi + 64.0).sqrt();
         let b_civ = (c_t * 1.0e4 / m_civ + 64.0).sqrt();
 
@@ -5680,6 +5680,7 @@ use std::io::Read;
             snapshot: loaded.snapshot.clone(),
             index: SpatialIndex::build(&loaded.snapshot),
             source: loaded.source.clone(),
+            version: 0,
         });
         assert!(state.replace_loaded_snapshot_if(&loaded, entry).is_none());
         assert_eq!(state.loaded.read().unwrap().as_ref().unwrap().source, "newer");

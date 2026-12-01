@@ -39,7 +39,7 @@ pub const KELVIN_PER_EV: f64 = 11_604.518_121_550_082;
 pub const DEFAULT_GAMMA: f64 = 5.0 / 3.0;
 pub const DEFAULT_XH: f64 = 0.76;
 pub const DEFAULT_MU_IONIZED: f64 = 4.0 / (3.0 + 5.0 * DEFAULT_XH);
-pub const DEFAULT_SOLAR_Z: f64 = 0.0127;
+pub const DEFAULT_SOLAR_Z: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 
 const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
 const RAMSES_BIN_MAGIC: &[u8; 8] = b"CGSRAM01";
@@ -615,7 +615,7 @@ impl UnitConversionSpec {
         } else {
             DEFAULT_XH
         };
-        match self.density_unit {
+        let mut nh = match self.density_unit {
             DensityUnit::NhCm3 => val,
             DensityUnit::GPerCm3 => rho_cgs_to_nh_cm3(val, xh),
             DensityUnit::MsunPerKpc3 => {
@@ -627,18 +627,19 @@ impl UnitConversionSpec {
                 rho_cgs_to_nh_cm3(rho_cgs, xh)
             }
             DensityUnit::CodeUnit => {
-                let mut rho_cgs = val * self.effective_unit_density_cgs();
-                if self.comoving_a_scaling {
-                    let a = self.safe_a();
-                    rho_cgs /= a * a * a;
-                }
-                if self.little_h_scaling {
-                    let h = self.safe_h();
-                    rho_cgs *= h * h;
-                }
+                let rho_cgs = val * self.effective_unit_density_cgs();
                 rho_cgs_to_nh_cm3(rho_cgs, xh)
             }
+        };
+        if self.comoving_a_scaling {
+            let a = self.safe_a();
+            nh /= a * a * a;
         }
+        if self.little_h_scaling {
+            let h = self.safe_h();
+            nh *= h * h;
+        }
+        nh
     }
 
     /// Convert thermal value (`T` or specific internal energy `u`) to physical `K`.
@@ -5569,5 +5570,40 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         assert!(sp.lum_g[0].is_finite());
         assert!(sp.age_gyr[0].is_finite());
         assert!(sp.metallicity_zsun[0].is_finite());
+    }
+
+    #[test]
+    fn test_density_to_nh_cm3_applies_comoving_a_and_little_h_for_all_units() {
+        let a = 0.5_f64;
+        let h = 0.7_f64;
+        let expected_factor = (h * h) / (a * a * a); // 0.49 / 0.125 = 3.92
+
+        for unit in [
+            DensityUnit::NhCm3,
+            DensityUnit::GPerCm3,
+            DensityUnit::MsunPerKpc3,
+            DensityUnit::Msun1e10PerKpc3,
+            DensityUnit::CodeUnit,
+        ] {
+            let mut phys = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
+            phys.density_unit = unit;
+            phys.scale_factor_a = a;
+            phys.hubble_h = h;
+            phys.comoving_a_scaling = false;
+            phys.little_h_scaling = false;
+
+            let mut comoving = phys.clone();
+            comoving.comoving_a_scaling = true;
+            comoving.little_h_scaling = true;
+
+            let val = 1.25e-4;
+            let nh_phys = phys.density_to_nh_cm3(val);
+            let nh_com = comoving.density_to_nh_cm3(val);
+            let ratio = nh_com / nh_phys;
+            assert!(
+                (ratio - expected_factor).abs() < 1e-12 * expected_factor,
+                "unit {unit:?}: expected h^2/a^3 = {expected_factor}, got ratio {ratio}"
+            );
+        }
     }
 }

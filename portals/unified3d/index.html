@@ -4836,7 +4836,8 @@ function attachParcel3DLayer(v) {
       void main() { vec2 p = gl_PointCoord * 2.0 - 1.0; float r = length(p); if (r > 1.0) discard;
         float core = 1.0 - smoothstep(0.08, 0.36, r);
         float halo = exp(-r * r * 5.2) * 0.72;
-        float ring = exp(-pow((r - 0.62) * 7.5, 2.0)) * 0.55;
+        float dr = (r - 0.62) * 7.5;
+        float ring = exp(-dr * dr) * 0.55;
         vec3 col = mix(uCol, vec3(1.0, 0.98, 0.90), core * 0.82);
         o = vec4(col, clamp((core + halo + ring) * uA, 0.0, 1.0)); }`,
     glslVersion: T.GLSL3,
@@ -5320,8 +5321,10 @@ function attachPartType3DLayer(v) {
         float r = length(p);
         if (r > 1.0) discard;
         float core = 1.0 - smoothstep(0.16, 0.32, r);
-        float photonRing = exp(-pow((r - 0.44) * 7.8, 2.0));
-        float outerGlow = exp(-pow((r - 0.48) * 3.4, 2.0)) * 0.42;
+        float pr = (r - 0.44) * 7.8;
+        float photonRing = exp(-pr * pr);
+        float og = (r - 0.48) * 3.4;
+        float outerGlow = exp(-og * og) * 0.42;
         vec3 col = mix(uCol, vec3(0.03, 0.03, 0.05), core);
         float alpha = clamp(core * 0.96 + photonRing * 0.95 + outerGlow, 0.0, 1.0);
         o = vec4(col, alpha);
@@ -6641,7 +6644,8 @@ function attachDopplerRay3DLayer(v) {
         if (r > 1.0) discard;
         float hotCore = 1.0 - smoothstep(0.04, 0.26, r);
         float body = 1.0 - smoothstep(0.34, 0.62, r);
-        float ring = exp(-pow((r - 0.58) * 10.5, 2.0));
+        float dr = (r - 0.58) * 10.5;
+        float ring = exp(-dr * dr);
         float halo = exp(-r * r * 4.2) * (uLight > 0.5 ? 0.45 : 0.76);
         vec3 coreLift = mix(vCol, vec3(1.0, 0.99, 0.96), hotCore * 0.34);
         vec3 rimCol = uLight > 0.5 ? vec3(0.08, 0.09, 0.13) : mix(vCol, vec3(1.0), 0.36);

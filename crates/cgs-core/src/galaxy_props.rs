@@ -754,10 +754,15 @@ pub fn compute_galaxy_kinematics(
                     let dy = stars.y_kpc[i] as f64 - center[1];
                     let dz = stars.z_kpc[i] as f64 - center[2];
                     if dx * dx + dy * dy + dz * dz <= ap2 {
-                        acc.0 += m * (stars.vx_kms[i] as f64);
-                        acc.1 += m * (stars.vy_kms[i] as f64);
-                        acc.2 += m * (stars.vz_kms[i] as f64);
-                        acc.3 += m;
+                        let vx = stars.vx_kms[i] as f64;
+                        let vy = stars.vy_kms[i] as f64;
+                        let vz = stars.vz_kms[i] as f64;
+                        if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                            acc.0 += m * vx;
+                            acc.1 += m * vy;
+                            acc.2 += m * vz;
+                            acc.3 += m;
+                        }
                     }
                 }
                 acc
@@ -788,10 +793,12 @@ pub fn compute_galaxy_kinematics(
                         let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
                         let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
                         let vz = stars.vz_kms[i] as f64 - bulk_vel[2];
-                        acc.0 += m * (ry * vz - rz * vy);
-                        acc.1 += m * (rz * vx - rx * vz);
-                        acc.2 += m * (rx * vy - ry * vx);
-                        acc.3 += m;
+                        if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                            acc.0 += m * (ry * vz - rz * vy);
+                            acc.1 += m * (rz * vx - rx * vz);
+                            acc.2 += m * (rx * vy - ry * vx);
+                            acc.3 += m;
+                        }
                     }
                 }
                 acc
@@ -883,6 +890,9 @@ pub fn compute_galaxy_kinematics(
             let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
             let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
             let vz = stars.vz_kms[i] as f64 - bulk_vel[2];
+            if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+                return a;
+            }
 
             // Disk-frame coordinates
             let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
@@ -1088,16 +1098,19 @@ pub fn compute_galaxy_kinematics(
                 let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
                 let yd = rx * y_hat[0] + ry * y_hat[1] + rz * y_hat[2];
                 let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
-                if zd.abs() > z_disk_cut {
+                if !zd.is_finite() || zd.abs() > z_disk_cut {
                     return bins;
                 }
                 let rc = (xd * xd + yd * yd).sqrt();
-                if rc <= 1e-6 || rc >= r_max_rot {
+                if !rc.is_finite() || rc <= 1e-6 || rc >= r_max_rot {
                     return bins;
                 }
                 let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
                 let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
                 let vz = stars.vz_kms[i] as f64 - bulk_vel[2];
+                if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+                    return bins;
+                }
                 let vxd = vx * x_hat[0] + vy * x_hat[1] + vz * x_hat[2];
                 let vyd = vx * y_hat[0] + vy * y_hat[1] + vz * y_hat[2];
                 let vzd = vx * l_hat[0] + vy * l_hat[1] + vz * l_hat[2];
@@ -1131,7 +1144,7 @@ pub fn compute_galaxy_kinematics(
             || vec![RotBinAcc::default(); n_rbins],
             |mut bins, i| {
                 let t = snap.temp_k[i] as f64;
-                if t > 1.0e5 {
+                if !t.is_finite() || t > 1.0e5 {
                     return bins;
                 }
                 let m = snap.mass_msun[i] as f64;
@@ -1144,16 +1157,19 @@ pub fn compute_galaxy_kinematics(
                 let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
                 let yd = rx * y_hat[0] + ry * y_hat[1] + rz * y_hat[2];
                 let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
-                if zd.abs() > z_disk_cut {
+                if !zd.is_finite() || zd.abs() > z_disk_cut {
                     return bins;
                 }
                 let rc = (xd * xd + yd * yd).sqrt();
-                if rc <= 1e-6 || rc >= r_max_rot {
+                if !rc.is_finite() || rc <= 1e-6 || rc >= r_max_rot {
                     return bins;
                 }
                 let vx = snap.vx_kms[i] as f64 - bulk_vel[0];
                 let vy = snap.vy_kms[i] as f64 - bulk_vel[1];
                 let vz = snap.vz_kms[i] as f64 - bulk_vel[2];
+                if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+                    return bins;
+                }
                 let vxd = vx * x_hat[0] + vy * x_hat[1] + vz * x_hat[2];
                 let vyd = vx * y_hat[0] + vy * y_hat[1] + vz * y_hat[2];
                 let vzd = vx * l_hat[0] + vy * l_hat[1] + vz * l_hat[2];
@@ -1557,5 +1573,44 @@ mod tests {
             );
         }
         assert!((res_a.circ_above_07_frac - res_b.circ_above_07_frac).abs() < 1e-12);
+    }
+
+    #[test]
+    fn galaxy_kinematics_ignores_non_finite_star_and_gas_velocities() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(6_000)).unwrap();
+        // Inject NaN and Inf velocities into stars inside the aperture and cold gas cells
+        if let Some(ref mut stars) = snap.stars {
+            assert!(stars.len() > 10);
+            stars.vx_kms[0] = f32::NAN;
+            stars.vy_kms[1] = f32::INFINITY;
+            stars.vz_kms[2] = f32::NEG_INFINITY;
+        }
+        snap.temp_k[0] = 1.0e4;
+        snap.vx_kms[0] = f32::NAN;
+        snap.temp_k[1] = 1.0e4;
+        snap.vy_kms[1] = f32::INFINITY;
+
+        let res = compute_galaxy_kinematics(&snap, &GalaxyKinematicsRequest::default());
+        assert!(res.j_star_kpc_kms.is_finite());
+        assert!(res.l_hat.iter().all(|v| v.is_finite()));
+        assert!(res.circ_above_07_frac.is_finite());
+        assert!(res.kappa_rot.is_finite());
+        assert!(res.b_over_a.is_finite() && res.c_over_a.is_finite());
+        assert!(res.circularity_hist.iter().all(|b| b.mass_frac.is_finite()));
+        for pt in &res.rotation_curve {
+            assert!(pt.v_circ_kms.is_finite());
+            if let Some(v) = pt.star_v_rot_kms {
+                assert!(v.is_finite());
+            }
+            if let Some(v) = pt.gas_v_rot_kms {
+                assert!(v.is_finite());
+            }
+            if let Some(v) = pt.star_sigma_kms {
+                assert!(v.is_finite());
+            }
+            if let Some(v) = pt.gas_sigma_kms {
+                assert!(v.is_finite());
+            }
+        }
     }
 }

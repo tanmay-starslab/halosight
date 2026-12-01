@@ -977,6 +977,7 @@ pub(crate) fn demo_voronoi_benchmark_snapshot() -> Arc<LoadedSnapshot> {
             snapshot,
             index,
             source: "demo-voronoi-cgm".to_string(),
+            version: 0,
         })
     }))
 }

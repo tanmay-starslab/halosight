@@ -606,7 +606,7 @@ export class CambClassToolkitModal {
         <div class="camb-modal-header">
           <div class="camb-modal-title-group">
             <h2 id="camb-class-modal-title" class="camb-modal-title">CAMB / CLASS Boltzmann Cosmology Studio</h2>
-            <div class="camb-modal-sub">CMB TT/TE/EE/BB, lensing potential, and matter P(k, z) with massive neutrinos and w0-wa dark energy</div>
+            <div class="camb-modal-sub">CMB TT/TE/EE/BB, lensing potential, and matter P(k, z) with massive neutrinos and w<sub>0</sub>&ndash;w<sub>a</sub> dark energy</div>
           </div>
           <div class="camb-modal-actions">
             <span id="camb-status-pill" class="camb-status-pill">Native Rust Solver</span>
@@ -643,16 +643,16 @@ export class CambClassToolkitModal {
                 <option value="linear">Linear Theory Only</option>
               </select>
             </div>
-            ${this.sliderMarkup('h0', 'H0 (km/s/Mpc)', 55, 82, 0.1, this.params.h0)}
-            ${this.sliderMarkup('omegaBH2', 'Omega_b h2', 0.018, 0.028, 0.0001, this.params.omegaBH2)}
-            ${this.sliderMarkup('omegaCH2', 'Omega_c h2', 0.08, 0.16, 0.0005, this.params.omegaCH2)}
-            ${this.sliderMarkup('tauReio', 'Optical Depth tau', 0.02, 0.12, 0.001, this.params.tauReio)}
-            ${this.sliderMarkup('ln10As', 'ln(10^10 A_s)', 2.6, 3.5, 0.005, this.params.ln10As)}
-            ${this.sliderMarkup('nS', 'Spectral Index n_s', 0.88, 1.05, 0.001, this.params.nS)}
-            ${this.sliderMarkup('sumMnuEv', 'Sum m_nu (eV)', 0.0, 0.6, 0.01, this.params.sumMnuEv)}
-            ${this.sliderMarkup('nEff', 'N_eff', 2.2, 4.2, 0.02, this.params.nEff)}
-            ${this.sliderMarkup('w0', 'Dark Energy w0', -1.5, -0.5, 0.01, this.params.w0)}
-            ${this.sliderMarkup('wa', 'Dark Energy wa', -1.5, 1.0, 0.02, this.params.wa)}
+            ${this.sliderMarkup('h0', 'H<sub>0</sub> (km s<sup>&minus;1</sup> Mpc<sup>&minus;1</sup>)', 55, 82, 0.1, this.params.h0)}
+            ${this.sliderMarkup('omegaBH2', '&Omega;<sub>b</sub> h<sup>2</sup>', 0.018, 0.028, 0.0001, this.params.omegaBH2)}
+            ${this.sliderMarkup('omegaCH2', '&Omega;<sub>c</sub> h<sup>2</sup>', 0.08, 0.16, 0.0005, this.params.omegaCH2)}
+            ${this.sliderMarkup('tauReio', 'Optical Depth &tau;', 0.02, 0.12, 0.001, this.params.tauReio)}
+            ${this.sliderMarkup('ln10As', 'ln(10<sup>10</sup> A<sub>s</sub>)', 2.6, 3.5, 0.005, this.params.ln10As)}
+            ${this.sliderMarkup('nS', 'Spectral Index n<sub>s</sub>', 0.88, 1.05, 0.001, this.params.nS)}
+            ${this.sliderMarkup('sumMnuEv', '&Sigma;m<sub>&nu;</sub> (eV)', 0.0, 0.6, 0.01, this.params.sumMnuEv)}
+            ${this.sliderMarkup('nEff', 'N<sub>eff</sub>', 2.2, 4.2, 0.02, this.params.nEff)}
+            ${this.sliderMarkup('w0', 'Dark Energy w<sub>0</sub>', -1.5, -0.5, 0.01, this.params.w0)}
+            ${this.sliderMarkup('wa', 'Dark Energy w<sub>a</sub>', -1.5, 1.0, 0.02, this.params.wa)}
             ${this.sliderMarkup('rTensor', 'Tensor-to-Scalar r', 0.0, 0.1, 0.002, this.params.rTensor)}
             ${this.sliderMarkup('redshiftPk', 'P(k) Redshift z', 0.0, 3.0, 0.05, this.params.redshiftPk)}
           </aside>
@@ -660,19 +660,19 @@ export class CambClassToolkitModal {
             <div id="camb-error-box" class="camb-error" style="display:none;" role="alert"></div>
             <div class="camb-kpi-row" aria-label="Derived cosmological parameters">
               <div class="camb-kpi-card">
-                <div class="camb-kpi-label">Sound Horizon r_d</div>
+                <div class="camb-kpi-label">Sound Horizon r<sub>d</sub></div>
                 <div id="camb-kpi-rd" class="camb-kpi-value">--</div>
               </div>
               <div class="camb-kpi-card">
-                <div class="camb-kpi-label">100 theta_*</div>
+                <div class="camb-kpi-label">100 &theta;<sub>*</sub></div>
                 <div id="camb-kpi-theta" class="camb-kpi-value">--</div>
               </div>
               <div class="camb-kpi-card">
-                <div class="camb-kpi-label">sigma_8 (z = 0)</div>
+                <div class="camb-kpi-label">&sigma;<sub>8</sub> (z = 0)</div>
                 <div id="camb-kpi-sigma8" class="camb-kpi-value">--</div>
               </div>
               <div class="camb-kpi-card">
-                <div class="camb-kpi-label">S_8</div>
+                <div class="camb-kpi-label">S<sub>8</sub></div>
                 <div id="camb-kpi-s8" class="camb-kpi-value">--</div>
               </div>
             </div>
@@ -690,7 +690,7 @@ export class CambClassToolkitModal {
                 <button type="button" class="camb-chip-btn" data-cmb-ch="te">TE</button>
                 <button type="button" class="camb-chip-btn" data-cmb-ch="ee">EE</button>
                 <button type="button" class="camb-chip-btn" data-cmb-ch="bb">BB (Tensor + Lensing)</button>
-                <button type="button" class="camb-chip-btn" data-cmb-ch="phiphi">Lensing phi-phi</button>
+                <button type="button" class="camb-chip-btn" data-cmb-ch="phiphi">Lensing &phi;&ndash;&phi;</button>
               </div>
               <div class="camb-canvas-wrap">
                 <canvas id="camb-cmb-canvas" class="camb-canvas"></canvas>
@@ -734,7 +734,7 @@ export class CambClassToolkitModal {
 
   private sliderMarkup(
     key: string,
-    label: string,
+    labelHtml: string,
     min: number,
     max: number,
     step: number,
@@ -743,7 +743,7 @@ export class CambClassToolkitModal {
     return `
       <div class="camb-field">
         <label class="camb-field-row" for="camb-slider-${key}">
-          <span>${escapeHtml(label)}</span>
+          <span>${labelHtml}</span>
           <span id="camb-val-${key}" class="camb-field-val">${safeFixed(val, 4)}</span>
         </label>
         <input id="camb-slider-${key}" class="camb-range" type="range" min="${min}" max="${max}" step="${step}" value="${val}" data-param="${key}" />
@@ -1171,7 +1171,7 @@ export class CambClassToolkitModal {
       const x = toX(tick);
       ctx.fillText(String(tick), x, pad.top + plotH + 16);
     }
-    ctx.fillText('Multipole l (log scale)', pad.left + plotW / 2, height - 8);
+    ctx.fillText('Multipole \u2113 (log scale)', pad.left + plotW / 2, height - 8);
 
     ctx.textAlign = 'right';
     for (let i = 0; i <= 4; i++) {
@@ -1182,11 +1182,11 @@ export class CambClassToolkitModal {
     }
 
     const titleMap: Record<CmbChannelId, string> = {
-      tt: 'CMB Temperature Spectrum D(l) TT (uK^2)',
-      te: 'CMB Cross-Spectrum D(l) TE (uK^2)',
-      ee: 'CMB E-Mode Polarization D(l) EE (uK^2)',
-      bb: 'CMB B-Mode Polarization D(l) BB (uK^2) - Total (blue) vs Lensing (amber)',
-      phiphi: 'CMB Lensing Potential 10^7 [L(L+1)]^2 C_L / 2pi',
+      tt: 'CMB Temperature Spectrum D(\u2113) TT (\u03bcK\u00b2)',
+      te: 'CMB Cross-Spectrum D(\u2113) TE (\u03bcK\u00b2)',
+      ee: 'CMB E-Mode Polarization D(\u2113) EE (\u03bcK\u00b2)',
+      bb: 'CMB B-Mode Polarization D(\u2113) BB (\u03bcK\u00b2) - Total (blue) vs Lensing (amber)',
+      phiphi: 'CMB Lensing Potential 10\u2077 [L(L+1)]\u00b2 C_L / 2\u03c0',
     };
     ctx.textAlign = 'left';
     ctx.fillStyle = '#e2e8f0';
@@ -1286,7 +1286,7 @@ export class CambClassToolkitModal {
       const x = pad.left + ((exp - xMin) / (xMax - xMin)) * plotW;
       ctx.fillText(`1e${exp}`, x, pad.top + plotH + 16);
     }
-    ctx.fillText('Wavenumber k (h/Mpc)', pad.left + plotW / 2, height - 8);
+    ctx.fillText('Wavenumber k (h Mpc\u207b\u00b9)', pad.left + plotW / 2, height - 8);
 
     ctx.textAlign = 'right';
     for (let exp = yMin; exp <= yMax; exp++) {
@@ -1298,7 +1298,7 @@ export class CambClassToolkitModal {
     ctx.fillStyle = '#e2e8f0';
     ctx.font = '12px system-ui, sans-serif';
     ctx.fillText(
-      `Matter Power Spectrum P(k, z=${safeFixed(this.params.redshiftPk, 2)}) - Nonlinear (orange), Linear (blue), Massless nu (dashed)`,
+      `Matter Power Spectrum P(k, z=${safeFixed(this.params.redshiftPk, 2)}) - Nonlinear (orange), Linear (blue), Massless \u03bd (dashed)`,
       pad.left + 4,
       18,
     );
@@ -1310,30 +1310,30 @@ export class CambClassToolkitModal {
     if (!tbody) return;
     const d = this.lastResponse.derived;
     const rows: [string, string, string][] = [
-      ['BAO Drag-Epoch Sound Horizon', 'r_d', `${safeFixed(d.r_d_mpc, 3)} Mpc`],
-      ['Recombination Sound Horizon', 'r_s(z_*)', `${safeFixed(d.r_s_star_mpc, 3)} Mpc`],
-      ['Acoustic Angular Scale', '100 theta_*', safeFixed(d.theta_star_100, 5)],
-      ['Matter Fluctuation Amplitude (z=0)', 'sigma_8(0)', safeFixed(d.sigma_8_z0, 4)],
-      ['Matter Fluctuation Amplitude (z)', 'sigma_8(z)', safeFixed(d.sigma_8_z, 4)],
-      ['Structure Growth Parameter', 'S_8', safeFixed(d.s_8, 4)],
-      ['Total Matter Density', 'Omega_m', safeFixed(d.omega_m, 4)],
-      ['Dark Energy Density', 'Omega_DE', safeFixed(d.omega_lambda, 4)],
-      ['Neutrino Mass Fraction', 'f_nu', safeFixed(d.f_nu, 5)],
-      ['Max Neutrino P(k) Suppression', 'Delta P / P', `-${safeFixed(d.max_nu_suppression_pct, 2)} %`],
-      ['Matter-Radiation Equality', 'z_eq', safeFixed(d.z_eq, 1)],
-      ['Equality Wavenumber', 'k_eq', `${safeFixed(d.k_eq_mpc, 5)} /Mpc`],
-      ['Recombination Redshift', 'z_*', safeFixed(d.z_star, 2)],
-      ['Drag Epoch Redshift', 'z_d', safeFixed(d.z_drag, 2)],
-      ['Angular Diameter Distance to CMB', 'D_A(z_*)', `${safeFixed(d.da_star_mpc, 3)} Mpc`],
-      ['Cosmic Age', 't_0', `${safeFixed(d.age_gyr, 3)} Gyr`],
+      ['BAO Drag-Epoch Sound Horizon', 'r<sub>d</sub>', `${safeFixed(d.r_d_mpc, 3)} Mpc`],
+      ['Recombination Sound Horizon', 'r<sub>s</sub>(z<sub>*</sub>)', `${safeFixed(d.r_s_star_mpc, 3)} Mpc`],
+      ['Acoustic Angular Scale', '100 &theta;<sub>*</sub>', safeFixed(d.theta_star_100, 5)],
+      ['Matter Fluctuation Amplitude (z=0)', '&sigma;<sub>8</sub>(0)', safeFixed(d.sigma_8_z0, 4)],
+      ['Matter Fluctuation Amplitude (z)', '&sigma;<sub>8</sub>(z)', safeFixed(d.sigma_8_z, 4)],
+      ['Structure Growth Parameter', 'S<sub>8</sub>', safeFixed(d.s_8, 4)],
+      ['Total Matter Density', '&Omega;<sub>m</sub>', safeFixed(d.omega_m, 4)],
+      ['Dark Energy Density', '&Omega;<sub>DE</sub>', safeFixed(d.omega_lambda, 4)],
+      ['Neutrino Mass Fraction', 'f<sub>&nu;</sub>', safeFixed(d.f_nu, 5)],
+      ['Max Neutrino P(k) Suppression', '&Delta;P / P', `-${safeFixed(d.max_nu_suppression_pct, 2)} %`],
+      ['Matter-Radiation Equality', 'z<sub>eq</sub>', safeFixed(d.z_eq, 1)],
+      ['Equality Wavenumber', 'k<sub>eq</sub>', `${safeFixed(d.k_eq_mpc, 5)} Mpc\u207b\u00b9`],
+      ['Recombination Redshift', 'z<sub>*</sub>', safeFixed(d.z_star, 2)],
+      ['Drag Epoch Redshift', 'z<sub>d</sub>', safeFixed(d.z_drag, 2)],
+      ['Angular Diameter Distance to CMB', 'D<sub>A</sub>(z<sub>*</sub>)', `${safeFixed(d.da_star_mpc, 3)} Mpc`],
+      ['Cosmic Age', 't<sub>0</sub>', `${safeFixed(d.age_gyr, 3)} Gyr`],
       ['Linear Growth Rate', 'f(z)', safeFixed(d.growth_rate_f_z, 4)],
-      ['Primordial Scalar Amplitude', 'A_s', safeExp(d.a_s, 4)],
-      ['First Acoustic Peak Multipole', 'l_peak1', String(d.ell_peak1)],
+      ['Primordial Scalar Amplitude', 'A<sub>s</sub>', safeExp(d.a_s, 4)],
+      ['First Acoustic Peak Multipole', '\u2113<sub>peak1</sub>', String(d.ell_peak1)],
     ];
     tbody.innerHTML = rows
       .map(
-        ([name, sym, val]) =>
-          `<tr><td>${escapeHtml(name)}</td><td>${escapeHtml(sym)}</td><td>${escapeHtml(val)}</td></tr>`,
+        ([name, symHtml, val]) =>
+          `<tr><td>${escapeHtml(name)}</td><td>${symHtml}</td><td>${escapeHtml(val)}</td></tr>`,
       )
       .join('');
   }

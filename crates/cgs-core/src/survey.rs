@@ -1257,7 +1257,13 @@ pub fn cast_survey_absorber_catalog(
     let target_ions: Vec<IonId> = if cfg.ions.is_empty() {
         ALL_IONS.to_vec()
     } else {
-        cfg.ions.clone()
+        let mut uniq: Vec<IonId> = Vec::with_capacity(cfg.ions.len().min(NUM_IONS));
+        for &ion in &cfg.ions {
+            if !uniq.contains(&ion) && uniq.len() < NUM_IONS {
+                uniq.push(ion);
+            }
+        }
+        uniq
     };
     let ion_names: Vec<String> = target_ions
         .iter()
@@ -2494,5 +2500,54 @@ mod tests {
         assert!((hi_ovi.median_signed_dv_kms - (-11.5)).abs() <= 1e-12);
         assert!(compute_kinematic_alignments(&rays, &ions, 0.0).is_empty());
         assert!(compute_kinematic_alignments(&rays, &ions[..1], 10.0).is_empty());
+    }
+
+    #[test]
+    fn cast_survey_absorber_catalog_deduplicates_and_caps_ions() {
+        let snap = GasSnapshot::generate_synthetic_cgm(256, 29);
+        let index = SpatialIndex::build(&snap);
+        let base_survey = SurveyConfig {
+            n_rays: 6,
+            seed: 42,
+            ..Default::default()
+        };
+
+        let clean_cfg = SurveyAbsorberCatalogConfig {
+            survey: base_survey,
+            ions: vec![IonId::HI, IonId::OVI],
+            spice: SpiceConfig::default(),
+            radial_bins: 4,
+        };
+        let dup_cfg = SurveyAbsorberCatalogConfig {
+            survey: base_survey,
+            ions: vec![IonId::HI, IonId::HI, IonId::OVI, IonId::HI, IonId::OVI],
+            spice: SpiceConfig::default(),
+            radial_bins: 4,
+        };
+
+        let clean = cast_survey_absorber_catalog(&snap, &index, &clean_cfg);
+        let dup = cast_survey_absorber_catalog(&snap, &index, &dup_cfg);
+
+        assert_eq!(dup.ion_summaries.len(), 2);
+        assert_eq!(dup.n_absorbers, clean.n_absorbers);
+        for (a, b) in clean.ion_summaries.iter().zip(dup.ion_summaries.iter()) {
+            assert_eq!(a.ion, b.ion);
+            assert_eq!(a.n_absorbers, b.n_absorbers);
+            assert!((a.mean_multiplicity - b.mean_multiplicity).abs() <= 1e-12);
+        }
+
+        // Passing > NUM_IONS entries is capped to NUM_IONS unique ions
+        let mut many_ions = Vec::new();
+        for _ in 0..3 {
+            many_ions.extend_from_slice(&ALL_IONS);
+        }
+        let capped_cfg = SurveyAbsorberCatalogConfig {
+            survey: base_survey,
+            ions: many_ions,
+            spice: SpiceConfig::default(),
+            radial_bins: 4,
+        };
+        let capped = cast_survey_absorber_catalog(&snap, &index, &capped_cfg);
+        assert_eq!(capped.ion_summaries.len(), NUM_IONS);
     }
 }
