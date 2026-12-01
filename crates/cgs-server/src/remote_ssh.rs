@@ -2953,6 +2953,21 @@ pub async fn remote_tunnel_proxy_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    remote_tunnel_proxy_middleware_with_limit(
+        state,
+        req,
+        next,
+        crate::bounded_http::MAX_UPSTREAM_BINARY_BYTES,
+    )
+    .await
+}
+
+async fn remote_tunnel_proxy_middleware_with_limit(
+    state: AppState,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+    max_resp_bytes: usize,
+) -> Response {
     let path = req.uri().path();
     if !is_remote_proxyable_api_path(path) || req.headers().contains_key(PROXY_LOOP_HEADER) {
         return next.run(req).await;
@@ -3042,8 +3057,15 @@ pub async fn remote_tunnel_proxy_middleware(
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
     let resp_headers = upstream_resp.headers().clone();
-    let resp_bytes = match upstream_resp.bytes().await {
+    let resp_bytes = match crate::bounded_http::read_bounded_bytes(upstream_resp, max_resp_bytes).await
+    {
         Ok(b) => b,
+        Err(err @ crate::bounded_http::BoundedReadError::TooLarge { .. }) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("Remote compute response exceeds proxy limit: {err}"),
+            );
+        }
         Err(err) => {
             return json_error(
                 StatusCode::BAD_GATEWAY,
@@ -4613,5 +4635,133 @@ Host raven
         );
 
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[tokio::test]
+    async fn remote_tunnel_proxy_enforces_bounded_upstream_response() {
+        use axum::routing::get;
+
+        let upstream = axum::Router::new()
+            .route("/api/cloudy/models", get(|| async { r#"{"models":["ok"]}"# }))
+            .route(
+                "/api/volume/oversized",
+                get(|| async { "X".repeat(2048) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-bounded-resp-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone()).with_remote_ssh_manager(
+            RemoteSshManager::new(
+                tmp_dir.clone(),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            ),
+        );
+        {
+            let mut st = state.remote_ssh.session.lock().unwrap();
+            *st = Some(ActiveRemoteSession {
+                state: ConnectionStateKind::Connected,
+                scheduler: SchedulerKind::Direct,
+                profile: RemoteClusterProfile {
+                    id: "bounded-resp-test".into(),
+                    name: "Bounded Resp Test".into(),
+                    ssh_host: "workstation".into(),
+                    user: None,
+                    port: None,
+                    scheduler: SchedulerKind::Direct,
+                    cpus: 2,
+                    ram_gb: 8,
+                    gpus: 0,
+                    gpu_type: None,
+                    partition: None,
+                    account: None,
+                    walltime: "01:00:00".into(),
+                    remote_binary: "cgs-server".into(),
+                    remote_cache_dir: None,
+                    remote_snapshot: None,
+                },
+                local_port: mock_port,
+                remote_node: "127.0.0.1".into(),
+                remote_port: mock_port,
+                job_id: None,
+                remote_pid: Some(12345),
+                rendezvous_file: None,
+                tunnel: Some(Box::new(MockTunnel {
+                    pid: 12345,
+                    alive: Arc::new(AtomicBool::new(true)),
+                })),
+                connected_since: 0,
+                error: None,
+                job_state: None,
+                auth_token: "deadbeef".into(),
+            });
+        }
+
+        let app = axum::Router::new()
+            .route("/api/cloudy/models", get(|| async { "local-fallback" }))
+            .route("/api/volume/oversized", get(|| async { "local-fallback" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                |State(s): State<AppState>, req, next| async move {
+                    remote_tunnel_proxy_middleware_with_limit(s, req, next, 512).await
+                },
+            ));
+
+        // 1. Valid bounded upstream response succeeds and carries remote target header
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(COMPUTE_TARGET_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("remote")
+        );
+        let ok_body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&ok_body[..], br#"{"models":["ok"]}"#);
+
+        // 2. Oversized upstream response is rejected with 502 Bad Gateway
+        let big_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/oversized")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), StatusCode::BAD_GATEWAY);
+        let big_body = big_resp.into_body().collect().await.unwrap().to_bytes();
+        let big_json: serde_json::Value = serde_json::from_slice(&big_body).unwrap();
+        assert!(
+            big_json["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("exceeds proxy limit"),
+            "unexpected error payload: {big_json}"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
