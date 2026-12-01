@@ -2719,7 +2719,7 @@ export class Observatory2DInspector {
     ctx.font = `600 8.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`v_rot centroid (${this.lastPvUnit || 'flux'})`, padL + 10, padT + 12.5);
+    ctx.fillText(`vᵣₒₜ centroid (${this.lastPvUnit || 'flux'})`, padL + 10, padT + 12.5);
     void this.lastPvCubeName;
   }
 

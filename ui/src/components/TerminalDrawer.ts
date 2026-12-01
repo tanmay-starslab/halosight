@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { settingsStore, type StudioSettings } from '../state/settingsStore';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -208,6 +209,10 @@ export class TerminalDrawer {
   private historyDraft = '';
   private entrySeq = 1;
   private returnFocusEl: HTMLElement | null = null;
+  private autoSaveArtifacts = false;
+  private unsubSettings: (() => void) | null = null;
+  private destroyed = false;
+  private savingEntryIds = new Set<string>();
 
   constructor(opts: TerminalDrawerOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
@@ -312,8 +317,32 @@ export class TerminalDrawer {
 
     this.el.append(header, this.bannerEl, this.presetsEl, this.logEl, this.formEl);
     this.bindEvents();
+    this.applyTerminalSettings(settingsStore.get());
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (
+        changed.has('terminalFontSize') ||
+        changed.has('terminalHeightPx') ||
+        changed.has('terminalAutoSaveArtifacts')
+      ) {
+        this.applyTerminalSettings(settings);
+        this.renderStatus();
+      }
+    });
     this.renderStatus();
     this.renderLog();
+  }
+
+  private applyTerminalSettings(
+    settings: Pick<
+      StudioSettings,
+      'terminalFontSize' | 'terminalHeightPx' | 'terminalAutoSaveArtifacts'
+    >,
+  ): void {
+    this.el.style.setProperty('--cgs-terminal-font-size', `${settings.terminalFontSize}px`);
+    this.el.style.setProperty('--cgs-terminal-height', `${settings.terminalHeightPx}px`);
+    this.el.dataset.terminalFontSize = String(settings.terminalFontSize);
+    this.el.dataset.terminalHeightPx = String(settings.terminalHeightPx);
+    this.autoSaveArtifacts = settings.terminalAutoSaveArtifacts;
   }
 
   private bindEvents(): void {
@@ -415,6 +444,13 @@ export class TerminalDrawer {
       this.metaEl.appendChild(authChip);
     }
 
+    if (this.autoSaveArtifacts) {
+      const autoChip = document.createElement('span');
+      autoChip.className = 'terminal-meta-chip terminal-meta-autosave';
+      autoChip.textContent = 'Auto-Save';
+      this.metaEl.appendChild(autoChip);
+    }
+
     if (enabled) {
       this.bannerEl.hidden = true;
       this.bannerEl.innerHTML = '';
@@ -498,12 +534,13 @@ export class TerminalDrawer {
         badges.appendChild(truncBadge);
       }
 
+      const isSaving = this.savingEntryIds.has(entry.id);
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'terminal-btn terminal-btn-artifact';
       saveBtn.dataset.saveArtifact = entry.id;
-      saveBtn.textContent = entry.savedArtifactLabel ?? 'Save as Artifact';
-      saveBtn.disabled = Boolean(entry.savedArtifactLabel);
+      saveBtn.textContent = entry.savedArtifactLabel ?? (isSaving ? 'Saving...' : 'Save as Artifact');
+      saveBtn.disabled = Boolean(entry.savedArtifactLabel) || isSaving;
       saveBtn.addEventListener('click', () => {
         void this.saveAsArtifact(entry, saveBtn);
       });
@@ -548,6 +585,7 @@ export class TerminalDrawer {
         return;
       }
       const data = (await resp.json()) as TerminalStatusPayload;
+      if (this.destroyed) return;
       this.status = data;
       this.renderStatus();
       this.renderLog();
@@ -602,7 +640,7 @@ export class TerminalDrawer {
           this.status.disabled_reason = data.error ?? this.status.disabled_reason;
         }
       } else {
-        this.entries.push({
+        const entry: TerminalEntry = {
           id,
           command: data.command ?? trimmed,
           cwd: data.cwd ?? this.status.cwd,
@@ -612,7 +650,11 @@ export class TerminalDrawer {
           truncated: Boolean(data.truncated),
           timed_out: Boolean(data.timed_out),
           duration_ms: data.duration_ms ?? 0,
-        });
+        };
+        this.entries.push(entry);
+        if (this.autoSaveArtifacts && !entry.timed_out && entry.exit_code === 0) {
+          void this.autoSaveEntryArtifact(entry);
+        }
       }
     } catch (err) {
       this.entries.push({
@@ -629,6 +671,7 @@ export class TerminalDrawer {
       });
     } finally {
       this.running = false;
+      if (this.destroyed) return;
       this.renderStatus();
       this.renderLog();
       if (this.openState && !this.inputEl.disabled) {
@@ -638,6 +681,8 @@ export class TerminalDrawer {
   }
 
   async saveAsArtifact(entry: TerminalEntry, btn: HTMLButtonElement): Promise<void> {
+    if (this.destroyed || entry.savedArtifactLabel || this.savingEntryIds.has(entry.id)) return;
+    this.savingEntryIds.add(entry.id);
     btn.disabled = true;
     btn.textContent = 'Saving...';
     try {
@@ -653,18 +698,23 @@ export class TerminalDrawer {
         throw new Error(errBody.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      if (this.destroyed) return;
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       btn.textContent = entry.savedArtifactLabel;
       uisfx.play('click');
       this.onNotify?.('Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
     } catch (err) {
-      btn.disabled = false;
-      btn.textContent = 'Save as Artifact';
-      this.onNotify?.(
-        'Artifact Save Failed',
-        err instanceof Error ? err.message : 'Could not save terminal output',
-      );
+      if (!this.destroyed) {
+        btn.disabled = false;
+        btn.textContent = 'Save as Artifact';
+        this.onNotify?.(
+          'Artifact Save Failed',
+          err instanceof Error ? err.message : 'Could not save terminal output',
+        );
+      }
+    } finally {
+      this.savingEntryIds.delete(entry.id);
     }
   }
 
@@ -704,7 +754,38 @@ export class TerminalDrawer {
     return this.openState;
   }
 
+  private async autoSaveEntryArtifact(entry: TerminalEntry): Promise<void> {
+    if (this.destroyed || entry.savedArtifactLabel || this.savingEntryIds.has(entry.id)) return;
+    this.savingEntryIds.add(entry.id);
+    try {
+      const payload = buildTerminalArtifactPayload(entry);
+      const resp = await fetch(`${this.apiBase}/api/ai/artifacts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      if (this.destroyed) return;
+      const ver = data.artifact?.version ?? 1;
+      entry.savedArtifactLabel = `Saved v${ver}`;
+      this.onNotify?.('Auto-Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
+    } catch {
+      // silent fallback for auto-save
+    } finally {
+      this.savingEntryIds.delete(entry.id);
+      if (!this.destroyed) {
+        this.renderLog();
+      }
+    }
+  }
+
   destroy(): void {
+    this.destroyed = true;
+    this.savingEntryIds.clear();
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.el.remove();
   }
 }

@@ -6201,6 +6201,83 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_sed_fitter_run_and_presets_axum() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-sed");
+        let app = build_router(state);
+
+        // 1. GET /api/sed-fitter/presets
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sed-fitter/presets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let presets_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(presets_json["presets"].as_array().unwrap().len() >= 4);
+        assert!(presets_json["filters"].as_array().unwrap().len() >= 20);
+
+        // 2. POST /api/sed-fitter/run with preset
+        let run_payload = serde_json::json!({
+            "preset_id": "star_forming_spiral",
+            "redshift": 0.25,
+            "dust_law": "calzetti2000",
+            "include_agn": false,
+            "apply_igm": true,
+            "n_walkers": 20,
+            "n_steps": 180,
+            "burn_fraction": 0.35,
+            "seed": 42
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sed-fitter/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(run_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let fit_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(fit_json["reduced_chi2"].as_f64().unwrap() < 4.0);
+        assert!(fit_json["posteriors"].as_array().unwrap().len() >= 5);
+        assert!(fit_json["band_residuals"].as_array().unwrap().len() >= 10);
+        assert!(fit_json["sed_curve"].as_array().unwrap().len() >= 100);
+        assert!(fit_json["csv_export"].as_str().unwrap().contains("log_mstar"));
+        assert!(fit_json["latex_export"].as_str().unwrap().contains("deluxetable*"));
+
+        // 3. Reject invalid photometry (< 3 bands)
+        let bad_payload = serde_json::json!({
+            "redshift": 0.5,
+            "photometry": [
+                { "band": "SDSS_g", "flux_ujy": 10.0, "flux_err_ujy": 1.0 }
+            ]
+        });
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sed-fitter/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_cloudy_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");
         let app = build_router(state);

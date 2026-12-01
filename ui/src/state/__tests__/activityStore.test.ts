@@ -1,0 +1,398 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import {
+  computeHitRatePct,
+  createActivityStore,
+  formatBytes,
+  formatDurationMs,
+  formatTimestamp,
+} from '../activityStore';
+
+function mockJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+describe('activityStore helpers', () => {
+  it('computes cache hit rates safely including zero-total edge cases', () => {
+    assert.equal(computeHitRatePct(0, 0), null);
+    assert.equal(computeHitRatePct(80, 20), 80);
+    assert.equal(computeHitRatePct(2, 1), 66.7);
+    assert.equal(computeHitRatePct(0, 5), 0);
+  });
+
+  it('formats byte counts, durations, and timestamps cleanly', () => {
+    assert.equal(formatBytes(512), '512 B');
+    assert.equal(formatBytes(2048), '2.0 KB');
+    assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
+    assert.equal(formatBytes(2.5 * 1024 * 1024 * 1024), '2.50 GB');
+
+    assert.equal(formatDurationMs(null), '--');
+    assert.equal(formatDurationMs(0.4), '<1 ms');
+    assert.equal(formatDurationMs(42.3), '42 ms');
+    assert.equal(formatDurationMs(1250), '1.25 s');
+
+    assert.equal(formatTimestamp(0), '--:--:--');
+    assert.match(formatTimestamp(1_700_000_000_000), /^\d{2}:\d{2}:\d{2}$/);
+  });
+});
+
+describe('activityStore lifecycle and polling', () => {
+  it('performs zero polling or timer scheduling while closed', () => {
+    let fetchCalls = 0;
+    let intervalSets = 0;
+
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return mockJsonResponse({});
+      },
+      setIntervalImpl: () => {
+        intervalSets += 1;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalImpl: () => {},
+    });
+
+    assert.equal(store.get().isOpen, false);
+    assert.equal(fetchCalls, 0);
+    assert.equal(intervalSets, 0);
+    store.dispose();
+  });
+
+  it('polls telemetry, archive downloads, and AI tasks only while open and stops cleanly on close', async () => {
+    const requestedUrls: string[] = [];
+    let activeTimers = 0;
+    let clearedTimers = 0;
+    let timerCallback: (() => void) | null = null;
+    let fakeNow = 1_700_000_000_000;
+
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      pollIntervalMs: 2500,
+      nowImpl: () => {
+        fakeNow += 12;
+        return fakeNow;
+      },
+      setIntervalImpl: (fn) => {
+        activeTimers += 1;
+        timerCallback = fn;
+        return activeTimers as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalImpl: () => {
+        clearedTimers += 1;
+        timerCallback = null;
+      },
+      fetchImpl: async (input) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.endsWith('/api/telemetry')) {
+          return mockJsonResponse({
+            engine_mode: 'native-kdtree-rayon',
+            uptime_sec: 120,
+            cpu_cores: 16,
+            rss_mb: 412.5,
+            ram_used_mb: 412,
+            ram_total_mb: 16384,
+            cache_files: 42,
+            cache_mb: 128.4,
+            last_raycast_ms: 8.4,
+            last_voigt_ms: 3.1,
+            last_voxelize_ms: 14.2,
+            local_viz_hits: 90,
+            local_viz_misses: 10,
+            local_viz_evictions: 2,
+            local_viz_entries: 18,
+            local_viz_bytes: 32 * 1024 * 1024,
+            object_cache_hits: 40,
+            object_cache_misses: 10,
+            object_cache_evictions: 1,
+            disk_cache_hits: 15,
+            disk_cache_misses: 5,
+          });
+        }
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            active_count: 1,
+            total_count: 2,
+            jobs: [
+              {
+                job_id: 'tng-arch-1',
+                filename: 'tng50_snap99_salsa.hdf5',
+                sim: 'TNG50-1',
+                snapshot: 99,
+                status: 'downloading',
+                bytes_downloaded: 50_000_000,
+                total_bytes: 100_000_000,
+                cache_hit: false,
+                error: null,
+                updated_unix_s: 1_700_000_000,
+              },
+              {
+                job_id: 'tng-arch-0',
+                filename: 'tng100_snap91_salsa.hdf5',
+                sim: 'TNG100-1',
+                snapshot: 91,
+                status: 'completed',
+                bytes_downloaded: 80_000_000,
+                total_bytes: 80_000_000,
+                cache_hit: true,
+                error: null,
+                updated_unix_s: 1_699_999_900,
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: [
+              {
+                id: 'task-1',
+                title: 'Batch Voigt fit across 24 sightlines',
+                status: 'running',
+                progress: 65,
+                skill_id: 'voigt-batch',
+                automation_id: null,
+                summary: 'Fitting O VI doublet',
+                updated_at_ms: 1_700_000_000_500,
+              },
+              {
+                id: 'task-0',
+                title: 'Archive sync sweep',
+                status: 'completed',
+                progress: 100,
+                skill_id: null,
+                automation_id: 'auto-1',
+                summary: 'Completed',
+                updated_at_ms: 1_699_999_950_000,
+              },
+            ],
+          });
+        }
+        return mockJsonResponse({}, 404);
+      },
+    });
+
+    store.open();
+    // Flush microtasks for immediate initial poll
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const snap = store.get();
+    assert.equal(snap.isOpen, true);
+    assert.equal(snap.online, true);
+    assert.equal(activeTimers, 1);
+    assert.equal(requestedUrls.length, 3);
+    assert.equal(snap.telemetry.cpuCores, 16);
+    assert.equal(snap.telemetry.lodHitRatePct, 90);
+    assert.equal(snap.telemetry.objectHitRatePct, 80);
+    assert.equal(snap.telemetry.diskHitRatePct, 75);
+    assert.equal(snap.activeArchiveCount, 1);
+    assert.equal(snap.archiveDownloads[0].progressPct, 50);
+    assert.equal(snap.activeTaskCount, 1);
+    assert.equal(snap.totalActiveCount, 2);
+    assert.equal(snap.apiTimings.length, 3);
+
+    // Close must clear interval and prevent further ticks
+    store.close();
+    assert.equal(store.get().isOpen, false);
+    assert.equal(clearedTimers, 1);
+    assert.equal(timerCallback, null);
+
+    const callsAfterClose = requestedUrls.length;
+    assert.equal(callsAfterClose, 3);
+    store.dispose();
+  });
+
+  it('caps API timing entries and supports clearApiTimings and offline fallback', async () => {
+    const store = createActivityStore({
+      maxApiTimings: 4,
+      fetchImpl: async () => {
+        throw new Error('network down');
+      },
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      store.recordApiTiming({
+        endpoint: `/api/test/${i}`,
+        status: 200,
+        durationMs: 10 + i,
+        ok: true,
+        timestampMs: 1_700_000_000_000 + i * 1000,
+      });
+    }
+    assert.equal(store.get().apiTimings.length, 4);
+    assert.equal(store.get().apiTimings[0].endpoint, '/api/test/5');
+
+    store.clearApiTimings();
+    assert.equal(store.get().apiTimings.length, 0);
+
+    await store.pollNow();
+    assert.equal(store.get().online, false);
+    assert.equal(store.get().apiTimings.length, 3);
+    assert.equal(store.get().apiTimings.every((t) => !t.ok && t.status === null), true);
+
+    store.dispose();
+  });
+
+  it('aborts in-flight fetches on close() and prevents stale poll finally from clobbering a reopened poll', async () => {
+    interface DeferredFetch {
+      url: string;
+      signal: AbortSignal | null | undefined;
+      resolve: (res: Response) => void;
+      reject: (err: unknown) => void;
+    }
+
+    const pending: DeferredFetch[] = [];
+    let timerCallback: (() => void) | null = null;
+
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      pollIntervalMs: 2500,
+      setIntervalImpl: (fn) => {
+        timerCallback = fn;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalImpl: () => {
+        timerCallback = null;
+      },
+      fetchImpl: (input, init) =>
+        new Promise<Response>((resolve, reject) => {
+          pending.push({
+            url: String(input),
+            signal: init?.signal,
+            resolve,
+            reject,
+          });
+        }),
+    });
+
+    // Poll #1 starts on open()
+    store.open();
+    assert.equal(store.get().isPolling, true);
+    assert.equal(pending.length, 3);
+    const poll1 = pending.slice(0, 3);
+    assert.equal(poll1.every((req) => req.signal && !req.signal.aborted), true);
+
+    // Close immediately aborts poll #1's AbortSignal
+    store.close();
+    assert.equal(store.get().isOpen, false);
+    assert.equal(store.get().isPolling, false);
+    assert.equal(poll1.every((req) => req.signal?.aborted === true), true);
+
+    // Rapid reopen before poll #1's aborted fetches settle starts poll #2
+    store.open();
+    assert.equal(store.get().isOpen, true);
+    assert.equal(store.get().isPolling, true);
+    assert.equal(pending.length, 6);
+    const poll2 = pending.slice(3, 6);
+    assert.equal(poll2.every((req) => req.signal && !req.signal.aborted), true);
+
+    // Now settle poll #1's aborted fetches; its finally block must NOT clobber poll #2
+    for (const req of poll1) {
+      req.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(store.get().isPolling, true);
+    assert.equal(store.get().online, false);
+
+    // An interval tick while poll #2 is still in flight must NOT launch overlapping poll #3
+    assert.ok(timerCallback, 'expected active polling interval');
+    (timerCallback as () => void)();
+    assert.equal(pending.length, 6);
+
+    // Now resolve poll #2 cleanly
+    for (const req of poll2) {
+      if (req.url.endsWith('/api/telemetry')) {
+        req.resolve(mockJsonResponse({ engine_mode: 'reopened-ok', cpu_cores: 8 }));
+      } else if (req.url.endsWith('/api/tng/spectra/archive/status')) {
+        req.resolve(mockJsonResponse({ jobs: [] }));
+      } else {
+        req.resolve(mockJsonResponse({ tasks: [] }));
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(store.get().isPolling, false);
+    assert.equal(store.get().online, true);
+    assert.equal(store.get().telemetry.engineMode, 'reopened-ok');
+    assert.equal(store.get().telemetry.cpuCores, 8);
+
+    store.dispose();
+  });
+
+  it('preserves snapshot: null and z_tag for non-catalog archive downloads instead of coercing to 0', async () => {
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: [
+              {
+                job_id: 'tng-ztag-1',
+                filename: 'tng50_z2.0_salsa.hdf5',
+                sim: 'TNG50-1',
+                snapshot: null,
+                z_tag: 'z2.0',
+                status: 'downloading',
+                bytes_downloaded: 1024,
+                total_bytes: 4096,
+                cache_hit: false,
+                error: null,
+                updated_unix_s: 1_700_000_000,
+              },
+              {
+                job_id: 'tng-missing-snap',
+                filename: 'tng100_custom.hdf5',
+                sim: 'TNG100-1',
+                status: 'pending',
+                bytes_downloaded: 0,
+                total_bytes: null,
+                cache_hit: false,
+                error: null,
+                updated_unix_s: 1_700_000_010,
+              },
+              {
+                job_id: 'tng-snap-zero',
+                filename: 'tng50_snap0.hdf5',
+                sim: 'TNG50-1',
+                snapshot: 0,
+                z_tag: 'z20.0',
+                status: 'completed',
+                bytes_downloaded: 2048,
+                total_bytes: 2048,
+                cache_hit: true,
+                error: null,
+                updated_unix_s: 1_700_000_020,
+              },
+            ],
+          });
+        }
+        return mockJsonResponse({});
+      },
+    });
+
+    await store.pollNow();
+    const jobs = store.get().archiveDownloads;
+    assert.equal(jobs.length, 3);
+
+    assert.equal(jobs[0].jobId, 'tng-ztag-1');
+    assert.equal(jobs[0].snapshot, null);
+    assert.equal(jobs[0].zTag, 'z2.0');
+
+    assert.equal(jobs[1].jobId, 'tng-missing-snap');
+    assert.equal(jobs[1].snapshot, null);
+    assert.equal(jobs[1].zTag, null);
+
+    assert.equal(jobs[2].jobId, 'tng-snap-zero');
+    assert.equal(jobs[2].snapshot, 0);
+    assert.equal(jobs[2].zTag, 'z20.0');
+
+    store.dispose();
+  });
+});
