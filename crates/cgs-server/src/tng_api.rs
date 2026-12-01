@@ -5333,7 +5333,13 @@ mod tests {
                     .method("POST")
                     .uri("/api/tng/search")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header("X-TNG-API-Key", format!("  \"api-key: {secret_key}\u{200B}\"  "))
+                    .header(
+                        "X-TNG-API-Key",
+                        axum::http::HeaderValue::from_bytes(
+                            format!("  \"api-key: {secret_key}\u{200B}\"  ").as_bytes(),
+                        )
+                        .unwrap(),
+                    )
                     .body(Body::from(
                         serde_json::json!({ "sim": "TNG50-1", "snap": 99 }).to_string(),
                     ))
