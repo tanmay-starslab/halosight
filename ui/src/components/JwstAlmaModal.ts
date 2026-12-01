@@ -101,10 +101,10 @@ interface NebularBptResult {
   map_oii: number[];
   map_oi: number[];
   map_ebv: number[];
-  map_log_oiii_hb: number[];
-  map_log_nii_ha: number[];
-  map_oh_true: number[];
-  map_oh_o3n2: number[];
+  map_log_oiii_hb: Array<number | null>;
+  map_log_nii_ha: Array<number | null>;
+  map_oh_true: Array<number | null>;
+  map_oh_o3n2: Array<number | null>;
   map_bpt_class: number[];
   spaxels: BptSpaxelPoint[];
   fractions: BptFractions;
@@ -1342,7 +1342,7 @@ export class JwstAlmaModal {
           if (this.mapLayer === 'bpt_class') {
             rgb = bptClassRgb(cls, isLight);
           } else {
-            let val = 0;
+            let val: number | null = 0;
             if (this.mapLayer === 'ha') {
               val = bpt.map_ha[idx] > 0 ? Math.log10(bpt.map_ha[idx]) : lo;
             } else if (this.mapLayer === 'ebv') {
@@ -1352,7 +1352,7 @@ export class JwstAlmaModal {
             } else {
               val = bpt.map_oh_true[idx];
             }
-            if (Number.isFinite(val)) {
+            if (val !== null && Number.isFinite(val)) {
               const t = (val - lo) / Math.max(1e-6, hi - lo);
               rgb = sampleRgb(cmap, t);
             }

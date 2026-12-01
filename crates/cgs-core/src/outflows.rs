@@ -467,12 +467,12 @@ pub struct LoadingProfileResult {
 pub struct BernoulliDiagnosticsResult {
     pub map_size: usize,
     pub half_extent_kpc: f64,
-    /// Flattened `map_size * map_size` edge-on meridional map of mass-weighted radial velocity $v_r$ [km/s] (NaN where empty).
-    pub map_vr_kms: Vec<f64>,
-    /// Flattened `map_size * map_size` edge-on map of $v_{B,\mathrm{pos}} / v_{\rm esc}(r)$ (`>1` escaping, `<1` fountain).
-    pub map_vb_over_vesc: Vec<f64>,
-    /// Flattened `map_size * map_size` edge-on map of mass-weighted $\log_{10}(T/\mathrm{K})$.
-    pub map_log_temp: Vec<f64>,
+    /// Flattened `map_size * map_size` edge-on meridional map of mass-weighted radial velocity $v_r$ [km/s] (`None` where empty).
+    pub map_vr_kms: Vec<Option<f64>>,
+    /// Flattened `map_size * map_size` edge-on map of $v_{B,\mathrm{pos}} / v_{\rm esc}(r)$ (`>1` escaping, `<1` fountain, `None` where empty).
+    pub map_vb_over_vesc: Vec<Option<f64>>,
+    /// Flattened `map_size * map_size` edge-on map of mass-weighted $\log_{10}(T/\mathrm{K})$ (`None` where empty).
+    pub map_log_temp: Vec<Option<f64>>,
 
     /// 2D $(\log_{10} T, v_{B,\mathrm{signed}})$ mass-flux histogram (`phase_bins * phase_bins`).
     pub phase_bins: usize,
@@ -1692,15 +1692,18 @@ pub fn compute_bernoulli_diagnostics(
         }
     }
 
-    let mut map_vr_kms = vec![f64::NAN; npix];
-    let mut map_vb_over_vesc = vec![f64::NAN; npix];
-    let mut map_log_temp = vec![f64::NAN; npix];
+    let mut map_vr_kms: Vec<Option<f64>> = vec![None; npix];
+    let mut map_vb_over_vesc: Vec<Option<f64>> = vec![None; npix];
+    let mut map_log_temp: Vec<Option<f64>> = vec![None; npix];
     for idx in 0..npix {
-        if w_map[idx] > 0.0 {
+        if w_map[idx].is_finite() && w_map[idx] > 0.0 {
             let inv = 1.0 / w_map[idx];
-            map_vr_kms[idx] = vr_map[idx] * inv;
-            map_vb_over_vesc[idx] = vbr_map[idx] * inv;
-            map_log_temp[idx] = logt_map[idx] * inv;
+            let vr = vr_map[idx] * inv;
+            let vbr = vbr_map[idx] * inv;
+            let logt = logt_map[idx] * inv;
+            map_vr_kms[idx] = vr.is_finite().then_some(vr);
+            map_vb_over_vesc[idx] = vbr.is_finite().then_some(vbr);
+            map_log_temp[idx] = logt.is_finite().then_some(logt);
         }
     }
 
@@ -3881,11 +3884,13 @@ mod tests {
             (r1.median_v_esc_kms - r2.median_v_esc_kms).abs() <= 1.0e-12
         );
         for i in 0..r1.map_vr_kms.len() {
-            if r1.map_vr_kms[i].is_nan() {
-                assert!(r2.map_vr_kms[i].is_nan());
-            } else {
-                let err = (r1.map_vr_kms[i] - r2.map_vr_kms[i]).abs();
-                assert!(err <= 1.0e-12 * r1.map_vr_kms[i].abs().max(1.0));
+            match (r1.map_vr_kms[i], r2.map_vr_kms[i]) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    let err = (a - b).abs();
+                    assert!(err <= 1.0e-12 * a.abs().max(1.0));
+                }
+                (a, b) => panic!("mismatch at pixel {i}: {a:?} vs {b:?}"),
             }
         }
     }
@@ -3983,5 +3988,23 @@ mod tests {
         // Confirm real blueshifted Mg II absorption was produced
         assert!(res_a.ew_abs_ang > 0.05, "expected non-trivial Mg II EW, got {}", res_a.ew_abs_ang);
         assert!(res_a.v_50_kms < -40.0, "expected blueshifted outflow v50, got {}", res_a.v_50_kms);
+    }
+
+    #[test]
+    fn bernoulli_diagnostics_json_roundtrip_and_no_nan_in_option_maps() {
+        let snap = build_uniform_foreground_slab(0.05, 1.0e4, 0.5, 100.0, 6.0, 2.0, 2.0, 6, 3, 0.5);
+        let req = OutflowAnalysisRequest {
+            map_size: Some(24),
+            ..Default::default()
+        };
+        let bern = compute_bernoulli_diagnostics(&snap, &req);
+        assert!(bern.map_vr_kms.iter().any(Option::is_none));
+        for map in [&bern.map_vr_kms, &bern.map_vb_over_vesc, &bern.map_log_temp] {
+            assert!(map.iter().flatten().all(|v| v.is_finite()));
+        }
+        let json = serde_json::to_string(&bern).expect("serialize BernoulliDiagnosticsResult");
+        let decoded: BernoulliDiagnosticsResult =
+            serde_json::from_str(&json).expect("round-trip deserialize BernoulliDiagnosticsResult");
+        assert_eq!(decoded.map_vr_kms.len(), bern.map_vr_kms.len());
     }
 }
